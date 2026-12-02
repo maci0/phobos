@@ -2916,3 +2916,16 @@ Verified: `scripts/test.sh Debug` with Zig 0.17.1 (1820 passed, 1 skipped,
 tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests
 tools/release/tests`, 121 passed). Release assets are built and published by
 the CI `publish` job on the tag push. No printer deployment was made.
+
+## 2026-12-02: release v0.6.1
+
+Requested: clean the tree, ignore what should be ignored, merge, and cut a
+patch release. No other branches, worktrees or open pull requests existed, so
+nothing was merged. `.gitignore` now lists `.mypy_cache/` and `.ruff_cache/`
+(CI runs both tools through uv; the caches were hidden only by the
+self-ignore files the tools write). Personal tool paths stay in
+`.git/info/exclude`. `build.zig.zon` moves from 0.6.0 to 0.6.1 and
+`docs/releases/v0.6.1.md` states that there are no functional changes.
+
+Verified: `scripts/test.sh Debug` with Zig 0.17.1 (1820 passed, 1 skipped,
+0 failed). No printer deployment was made.
