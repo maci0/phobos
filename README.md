@@ -167,7 +167,8 @@ cat phobos-v0.5.0-arm-linux-musleabihf | ssh root@192.168.0.150 \
 ```
 
 Wait until printing and calibration finish and heater targets are zero. Stop
-the existing API daemon before using port 7125 or its database. On an unmodified
+the existing API daemon before using port 7125 or its database; phobos exits
+with `AddressInUse` while another process listens on its port. On an unmodified
 Forge-X installation, stop only Moonraker with
 `chroot /data/.mod/.forge-x /opt/config/mod/.root/S65moonraker stop`.
 For an existing phobos installation, stop its supervisor or send SIGTERM to its

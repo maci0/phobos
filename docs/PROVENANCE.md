@@ -2849,3 +2849,21 @@ replacements.
 Verified with Zig 0.17.1: `zig fmt --check src build.zig`, `zig build`, the
 deprecation census (only name collisions and `parent_dir_path` remain), and
 `scripts/test.sh Debug` (1814 passed, 1 skipped, 0 failed).
+
+## 2026-12-02: refuse a listener port that is already in use
+
+Found while checking CLI error output: a second `phobos -d <same data>` bound
+the same 127.0.0.1 port and shared the database (`ss -ltnp` showed two
+listeners). `std.Io.net.IpAddress.listen` with `reuse_address` sets
+SO_REUSEPORT as well as SO_REUSEADDR (`lib/std/Io/Threaded.zig`
+`netListenIpPosix`). Clearing SO_REUSEPORT after `listen` did not stop a later
+bind, so `io.zig` `listenExclusive` now creates the socket with typed libc and
+sets SO_REUSEADDR only, as Moonraker's Tornado listener does. A second bind
+fails with `error.AddressInUse`, which the CLI reports with a hint.
+
+Verified: a new `io.zig` test failed before the change (second bind succeeded)
+and passes after, on 127.0.0.1 and ::1; all `io.zig` tests pass; a duplicate
+daemon exits 1 with the AddressInUse message; a restart while the port held
+three FIN-WAIT-2 sockets and one TIME-WAIT socket bound and answered
+`/server/info` with HTTP 200. The duplicate still opens the database and
+starts workers before its bind fails, as the listener binds last.

@@ -1,6 +1,6 @@
 //! Io bootstrap: a thin listener over `std.Io.net` running on the
 //! `std.Io.Threaded` backend. Owns the accept loop and per-connection task
-//! spawning. Socket I/O uses `std.Io`; TCP_NODELAY uses typed libc because
+//! spawning. Socket I/O uses `std.Io`; TCP_NODELAY and SO_REUSEPORT use typed libc because
 //! `std.Io.net` has no socket-option setter.
 
 const std = @import("std");
@@ -20,6 +20,54 @@ pub const CtxHandler = *const fn (ctx: *anyopaque, io: Io, stream: net.Stream) v
 /// the loop does not spin while connections close and free resources.
 const accept_retry_delay: Io.Duration = .fromSeconds(1);
 
+pub const ListenError = error{ SocketFailed, SocketOptionFailed, AddressInUse, AccessDenied, AddressUnavailable, Unexpected };
+
+/// A TCP listening socket with SO_REUSEADDR but not SO_REUSEPORT, like
+/// Moonraker's. std's `reuse_address` sets both, which lets a second daemon
+/// bind the same port and share the database, and std has no option for
+/// SO_REUSEADDR alone.
+fn listenExclusive(address: net.IpAddress) ListenError!net.Socket {
+    const family: c_uint = switch (address) {
+        .ip4 => std.c.AF.INET,
+        .ip6 => std.c.AF.INET6,
+    };
+    const rc = std.c.socket(family, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0);
+    if (rc < 0) return error.SocketFailed;
+    const fd: std.c.fd_t = rc;
+    errdefer _ = std.c.close(fd);
+    const enabled: c_int = 1;
+    if (std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.REUSEADDR, &enabled, @sizeOf(c_int)) != 0)
+        return error.SocketOptionFailed;
+    var storage: std.c.sockaddr.storage = undefined;
+    var len: std.c.socklen_t = switch (address) {
+        .ip4 => |a| len: {
+            const sa: *std.c.sockaddr.in = @ptrCast(&storage);
+            sa.* = .{ .port = std.mem.nativeToBig(u16, a.port), .addr = @bitCast(a.bytes) };
+            break :len @sizeOf(std.c.sockaddr.in);
+        },
+        .ip6 => |a| len: {
+            const sa: *std.c.sockaddr.in6 = @ptrCast(&storage);
+            sa.* = .{ .port = std.mem.nativeToBig(u16, a.port), .flowinfo = a.flow, .addr = a.bytes, .scope_id = a.interface.index };
+            break :len @sizeOf(std.c.sockaddr.in6);
+        },
+    };
+    if (std.c.bind(fd, @ptrCast(&storage), len) != 0) return switch (std.c.errno(@as(c_int, -1))) {
+        .ADDRINUSE => error.AddressInUse,
+        .ACCES => error.AccessDenied,
+        .ADDRNOTAVAIL => error.AddressUnavailable,
+        else => error.Unexpected,
+    };
+    if (std.c.listen(fd, net.default_kernel_backlog) != 0) return switch (std.c.errno(@as(c_int, -1))) {
+        .ADDRINUSE => error.AddressInUse,
+        else => error.Unexpected,
+    };
+    // Port 0 binds an ephemeral port; read back the one the kernel chose.
+    if (std.c.getsockname(fd, @ptrCast(&storage), &len) != 0) return error.Unexpected;
+    var bound = address;
+    bound.setPort(std.mem.bigToNative(u16, @as(*const std.c.sockaddr.in, @ptrCast(&storage)).port));
+    return .{ .handle = fd, .address = bound };
+}
+
 fn tcpNoDelay(socket: net.Socket) error{SocketOptionFailed}!void {
     const enabled: c_int = 1;
     if (std.c.setsockopt(socket.handle, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, &enabled, @sizeOf(c_int)) != 0)
@@ -30,10 +78,11 @@ pub const Listener = struct {
     server: net.Server,
 
     /// Bind a TCP listener to `host:port`. `port == 0` requests an
-    /// ephemeral port (read back later via `port()`).
+    /// ephemeral port (read back later via `port()`). A port another process
+    /// listens on fails with `error.AddressInUse`.
     pub fn bind(io: Io, host: []const u8, bind_port: u16) !Listener {
-        var addr = try net.IpAddress.parse(host, bind_port);
-        var server = try addr.listen(io, .{ .reuse_address = true });
+        const addr = try net.IpAddress.parse(host, bind_port);
+        var server: net.Server = .{ .socket = try listenExclusive(addr), .options = {} };
         errdefer server.deinit(io);
         // Linux inherits this flag on accept, including after WebSocket upgrade.
         try tcpNoDelay(server.socket);
@@ -118,6 +167,15 @@ test "accepted TCP sockets inherit NODELAY on both IP families" {
         try std.testing.expectEqual(@as(c_int, 1), enabled);
     }
     try std.testing.expectError(error.SocketOptionFailed, tcpNoDelay(.{ .handle = -1, .address = try net.IpAddress.parse("127.0.0.1", 0) }));
+}
+
+test "a second listener on a bound port fails with AddressInUse" {
+    const io = std.testing.io;
+    for ([_][]const u8{ "127.0.0.1", "::1" }) |host| {
+        var first = try Listener.bind(io, host, 0);
+        defer first.deinit(io);
+        try std.testing.expectError(error.AddressInUse, Listener.bind(io, host, first.port()));
+    }
 }
 
 test "fuzz TCP listeners preserve NODELAY across repeated accepts" {
