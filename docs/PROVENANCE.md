@@ -2929,3 +2929,24 @@ self-ignore files the tools write). Personal tool paths stay in
 
 Verified: `scripts/test.sh Debug` with Zig 0.17.1 (1820 passed, 1 skipped,
 0 failed). No printer deployment was made.
+
+## 2026-12-02: deploy v0.6.1 to the Forge-X printer
+
+Requested: deploy on the printer (192.168.0.150, Forge-X 1.4.2-beta-4-104).
+The printer was idle (`print_stats` complete, heater targets 0, idle timeout
+Idle). The published `phobos-arm-linux-musleabihf.zip` matched `SHA256SUMS`;
+its files were staged in `/data/phobos/.stage-v0.6.1`, rehashed on the
+printer and the staged binary reported `{"version":"0.6.1"}`. `/data/phobos`
+and the chroot's `/data/phobos` are one directory (same inode, `/data` bind
+mount). `S90phobos stop` ended v0.5.0 (PID 1643); the executable, `.version`,
+`release_info.json`, `LICENSE`, `S90phobos` and the database with its WAL and
+SHM files were copied to `/data/phobos/.backup-before-v0.6.1.20261202155052`;
+the v0.6.1 files replaced them and `S90phobos start` launched PID 3464.
+
+Verified after start: `/server/info` reports `klippy_state` ready, 26
+components, no failed components or warnings; printer objects return live
+temperatures; `/server/files/list?root=gcodes` lists 79 entries; a WebSocket
+upgrade on `/websocket` returns 101; Fluidd's page returns 200;
+`/data/phobos/phobos -o json --version` reports 0.6.1. The announcements
+`NameServerFailure` log lines predate this release (45 earlier occurrences).
+Rollback: stop `S90phobos`, copy the backup files back, start `S90phobos`.
