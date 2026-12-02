@@ -29,8 +29,9 @@ archive hash. The scanner's enclosing-git discovery is not source provenance
 for an archive extracted inside another repository; its commit was set to the
 downloaded Forge-X revision explicitly.
 
-The local Forge-X checkout remains at `95d1771d8161df5e93eacdf3ec501861e607e202`
-(`1.4.2-beta-4`). It was not updated. The downloaded branch has additional 3MF
+For that comparison, the local Forge-X checkout was at
+`95d1771d8161df5e93eacdf3ec501861e607e202` (`1.4.2-beta-4`). It was not updated
+as part of the comparison. The downloaded branch has additional 3MF
 preparation/error dialogs, so that local beta alone is an incomplete reference.
 
 Ignoring bytecode, caches and generated `__version__.py`, the pinned upstream

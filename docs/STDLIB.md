@@ -132,11 +132,16 @@ flowchart TD
     Component -->|leaf| Operation[Read or mutate through checked parent]
 ```
 
-Copies and uploads use `File.Atomic` replacement. A truncated upload file part
-discards its temporary file and preserves the existing destination. Each file
-part commits when its separator arrives; the multipart form is not a transaction.
-Directory copies also preserve completed entries if a later entry fails. A
-loaded gcode file is protected from mutation only while Klippy is ready and
+Copies and uploads use `File.Atomic` replacement. Uploads accept one file and
+keep it staged until the multipart form is parsed and the final destination and
+conversion are validated. Fields may follow the file; a truncated form or failed
+conversion preserves the existing destination. `finishUpload` and
+`prepareUpload` call `publishUpload` before returning, and `publishUpload`
+writes metadata after `replaceUpload`. A metadata error can therefore fail the
+upload before those functions return, while leaving the published file in place.
+A later print-start error also does not undo replacement. Directory copies preserve
+completed entries if a later entry fails.
+A loaded gcode file is protected from mutation only while Klippy is ready and
 print_stats is printing or paused. Listed linked files have read-only permissions.
 
 Metadata parsing uses a per-file arena backed by the stable file-manager

@@ -46,8 +46,8 @@ floating-point probes also pass for all five. The Cortex-A7 asset is installed
 on the printer. [Verification](perf/optimization-20261023/verification.json)
 records asset hashes and the scope of each check.
 
-Current [benchmarks](PERFORMANCE.md) compare these release binaries with
-Moonraker in two isolated KVM studies and fresh physical-printer trials.
+Archived [v0.2.3 benchmarks](PERFORMANCE.md) compare those release binaries with
+Moonraker in two isolated KVM studies and physical-printer trials on 2026-10-23.
 Scheduling delays remain recorded; fixed frequency and universal zero steal
 are not established. Other physical printer models are not certified.
 

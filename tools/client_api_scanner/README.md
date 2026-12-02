@@ -68,10 +68,15 @@ uv run --with pytest --with tree-sitter --with tree-sitter-typescript --with tre
   --basetemp=.scratch/client-api-scanner-tests
 ```
 
-## Known non-gaps
+## Interpreting extension gaps
 
-The remaining gaps are third-party plugins or client-specific extensions, also
-absent from core Moonraker: `machine.timelapse.*` (the `moonraker-timelapse`
-plugin), `server.helix.*` (HelixScreen ships its own Moonraker plugin), and
-HelixScreen's non-standard `server.files.get_file`. phobos returns `-32601` for
+The checked-in matrix records its pinned inputs, not the current runtime. Its
+`machine.timelapse.*` gaps predate phobos's native
+[timelapse component](../../docs/TIMELAPSE.md), which registers those names;
+capture still requires configuration and Forge-X macros; video encoding needs
+FFmpeg.
+Regenerate all method sets together before using the matrix to assess a new build.
+
+`server.helix.*` (HelixScreen's Moonraker plugin) and HelixScreen's non-standard
+`server.files.get_file` are outside core Moonraker. phobos returns `-32601` for
 unregistered methods. The scanner does not test how clients handle that error.

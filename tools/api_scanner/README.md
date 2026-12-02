@@ -6,8 +6,8 @@ scanner records declared surface changes when the vendored source changes.
 `api/api_surface.json` is the authoritative call list, alongside the hand-written
 [`API_SURFACE.md`](../../docs/api/API_SURFACE.md) inventory.
 Forge-X is tracked separately in [`api/forge_x_surface.json`](../../api/forge_x_surface.json).
-Its source revisions, missing calls, behavior differences and proposed startup
-profile are in [the Forge-X tracker](../../docs/api/FORGE_X.md).
+Its source revisions, implemented extensions, behavior differences and hardware
+verification limits are in [the Forge-X tracker](../../docs/api/FORGE_X.md).
 
 Parsing uses tree-sitter (`tree-sitter-python`): no regexes, no importing
 Moonraker. [`tools/client_api_scanner`](../client_api_scanner/README.md) uses the
@@ -32,6 +32,10 @@ From every `.py` under a Moonraker source root:
 - **Static and upload handlers**: `register_static_file_handler`, `register_upload_handler`.
 - **Debug endpoints**: `register_debug_endpoint(...)`, marked `debug_only: true`
   (Moonraker gates them behind its `--debug` flag at runtime).
+- **Router routes**: Tornado `add_handler(...)` and
+  `register_websocket_handler(...)` calls, including literal route tables in
+  loops. Literal paths are scored separately by the coverage gate; dynamic
+  paths are excluded.
 - **Notifications**: server-push `notify_*` names from `register_notification(...)`,
   `send_notification(...)`, and bare `notify_*` string literals (e.g. the printer
   status push `notify_status_update`).
@@ -125,8 +129,10 @@ target ABI correctness, runtime behavior or benchmark results. See the
 [coverage limits](../../docs/api/COVERAGE_HEATMAP.md) for what this gate proves.
 
 [CI](../../.github/workflows/ci.yml) runs scanner tests, upstream coverage and
-`table --check`. Forge-X coverage is a separate incomplete target; its missing
-timelapse calls are recorded rather than added to the upstream pass requirement.
+`table --check`, plus a separate Forge-X coverage gate using a
+`--compat forge-x` dump and `api/forge_x_surface.json`. Native timelapse names
+are registered; configuration, macro and hardware requirements remain in the
+[tracker](../../docs/api/FORGE_X.md) and [timelapse guide](../../docs/TIMELAPSE.md).
 
 ## Tests
 
@@ -153,6 +159,7 @@ Scanned `vendor/moonraker` (`0.10.1.dev20+g9008485`, commit `900848584374`):
 | Remote-method registration records | 14 |
 | Notifications | 27 |
 | Static/upload handlers | 6 |
+| Router route records | 5, including 4 literal paths |
 
 Two endpoint records have `<dynamic>` paths: the debug-registration wrapper in
 `application.py` and runtime Klippy-proxied registration in `klippy_connection.py`.
@@ -168,7 +175,7 @@ the scanner follows their registration calls.
 
 ## Known limitations
 
-- Only `register_*` call sites and `notify_*` string literals are analysed; a
+- Only the registration calls and `notify_*` literals described above are analysed; a
   registration built entirely from runtime data resolves to `"<dynamic>"`. The
   pinned baseline contains the debug wrapper and Klipper-proxied registrations.
 - Module-level `NAME = "string"` constants are resolved (e.g.

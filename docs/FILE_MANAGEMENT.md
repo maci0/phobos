@@ -12,13 +12,17 @@ sidecar adds the Forge-X `; MD5:` header. Linked/special entries, duplicate
 selected plates, malformed archives and invalid MD5 are rejected. The archive
 and selected G-code are limited to 2 GiB and the directory to 4,096 entries.
 
+Uploads accept one file. The multipart `checksum` field is not validated;
+the archive CRC/MD5 checks above apply specifically to Forge-X 3MF conversion.
 Multipart fields may follow the file. Staging remains private until the full
 form is valid; truncated bodies and failed conversions preserve the existing
 destination. Ordinary uploads keep the single-file staging path when the final
 destination is unchanged. Metadata, file events and optional print/queue handling
 use the existing upload flow. Extraction/processing/start/error prompts are
 sanitized and best effort, without command history. Preparation closes its prompt
-before handing control to print macros. See [Forge-X compatibility](api/FORGE_X.md).
+before handing control to print macros. Metadata and print handling run after
+publication, so a later failure does not restore the previous file. See
+[Forge-X compatibility](api/FORGE_X.md).
 
 Embedded `thumbnail begin` PNG blocks are decoded into
 `<gcode directory>/.thumbs/<gcode stem>-<width>x<height>.png`. Metadata returns

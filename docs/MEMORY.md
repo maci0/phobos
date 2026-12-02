@@ -1,10 +1,12 @@
 # Memory footprint
 
-Current measurements compare **phobos v0.2.3 with Moonraker**,
+These archived measurements compare **phobos v0.2.3 with Moonraker**,
 measured 2026-10-23. The ReleaseFast binaries come from the release matrix.
 The [performance report](PERFORMANCE.md) and [method](perf/optimization-20261023/METHOD.md) identify
 sources, executable hashes, fixtures, rates and measured scheduling limits.
-Every active graphic shows only the current build and Moonraker.
+Every graphic in this report shows v0.2.3 and Moonraker. These are not
+measurements of the latest release; see the [release overview](../README.md#status)
+and [change ledger](PROVENANCE.md) for subsequent changes.
 
 **Lower RSS is better.** KiB means 1,024 bytes. RSS counts resident pages,
 including executable text and allocator-retained pages, not total allocations

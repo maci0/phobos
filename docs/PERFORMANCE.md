@@ -1,13 +1,15 @@
 # Performance
 
-Current measurements compare **phobos v0.2.3 with Moonraker**, measured
+These archived measurements compare **phobos v0.2.3 with Moonraker**, measured
 2026-10-23. The candidate uses ReleaseFast, bulk ASCII JSON values, buffered
 encoding, reused SQLite statements, metadata-only file checks, compact console
 snapshots and bounded worker stacks. Its hashes match the release matrix.
 Exact source blobs, binary hashes, fixtures and controls accompany the
 [capture method](perf/optimization-20261023/METHOD.md). Earlier [results](perf/optimization-20261022/)
 and rejected/intermediate [experiments](perf/optimization-20261022-2/experiments/) remain archived.
-Every active graphic shows only the current build and Moonraker.
+Every graphic in this report shows v0.2.3 and Moonraker. These are not
+measurements of the latest release; subsequent changes are recorded in the
+[change ledger](PROVENANCE.md).
 
 Phobos has lower median p99 and sampled RSS in every measured HTTP case on both
 PCs and the printer. Remote large-config CPU remains 2.0% above Moonraker:

@@ -217,7 +217,8 @@ PYTHONPATH=tools uv run --with tree-sitter --with tree-sitter-python python -m a
 tools/coverage.sh
 
 # scanner's own tests
-uv run --with pytest --with tree-sitter --with tree-sitter-python python -m pytest tools/api_scanner/tests -q
+uv run --with pytest --with tree-sitter --with tree-sitter-python python -m pytest tools/api_scanner/tests -q \
+  --basetemp=.scratch/api-scanner-tests
 ```
 
 When upstream Moonraker adds or changes endpoints, `diff` lists what moved:

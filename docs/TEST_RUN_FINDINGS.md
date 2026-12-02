@@ -4,6 +4,10 @@ Vendored commit: `9008485` ("build: bump pillow to 12.2.0").
 Host: system Python 3.14; tests ran under uv-provisioned CPython 3.12.12.
 Date: 2026-06-01.
 
+This is a historical run against the vendored revision above. References to
+upstream source, dependencies and CI describe that snapshot, not current
+Moonraker or phobos CI. The local vendor patch is not distributed with phobos.
+
 ## Result
 
 The upstream Moonraker test suite does not run out of the box and cannot serve
