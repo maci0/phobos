@@ -24,7 +24,7 @@ Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep
 - **No raw OS**: no syscalls, no fork/exec, no `std.os`/`std.posix`/raw libc unless no Zig API. Platform exceptions (behind local wrappers): termios (`serial.zig`), system identity (`machine.zig`), V4L2 (`video_modes.zig`), CAN (`canbus.zig`), GPIO (`gpio_input.zig`), `statvfs`/`localtime` C shims, `TCP_NODELAY` (`io.zig`). See `docs/STDLIB.md`.
 - **Paths/addresses**: socket addresses from `socket.address`; file roots via `file_manager.Resolved` (mutate via checked handles, atomic replace). Timestamps: `std.Io.Clock`; secrets: `io.randomSecure` (propagate errors). Pass startup `io` through constructors; `clock_io` for early clocks.
 - **Timers**: `std.Io.Event.waitTimeout` with absolute deadline; since 0.17.1 it returns `error.Timeout` only once the deadline passes, so no spurious-wake retry loop. Signal event before joining worker.
-- **Stdlib**: `std.mem` (slice/search/copy), `std.fmt.bufPrint`/`bufPrintSentinel` (fixed buffers), `std.testing` (tests), `std.heap` only when fixed buffers insufficient.
+- **Stdlib**: `std.mem` (slice, `find*` search, copy), `std.mem.print`/`printSentinel` (fixed buffers), `Allocator.print` (owned strings), `std.testing` (tests), `std.heap` only when fixed buffers insufficient. No deprecated std aliases: `std.mem.indexOf*`, `std.fmt.bufPrint`/`allocPrint`, `std.meta.fieldNames` (use `@typeInfo(T).@"struct".field_names`), `std.heap.DebugAllocator` (use `SafeAllocator`).
 
 ## Ownership & allocators
 

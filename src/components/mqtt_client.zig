@@ -978,8 +978,8 @@ test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
     const tport = try freeTcpPort(io);
 
     // socat: TLS listener on tport, forwarding plaintext to the broker.
-    const listen = try std.fmt.allocPrint(alloc, "OPENSSL-LISTEN:{d},bind=127.0.0.1,cert={s},key={s},verify=0,reuseaddr,fork", .{ tport, cert, key });
-    const fwd = try std.fmt.allocPrint(alloc, "TCP:127.0.0.1:{d}", .{broker.port()});
+    const listen = try alloc.print("OPENSSL-LISTEN:{d},bind=127.0.0.1,cert={s},key={s},verify=0,reuseaddr,fork", .{ tport, cert, key });
+    const fwd = try alloc.print("TCP:127.0.0.1:{d}", .{broker.port()});
     var socat = std.process.spawn(io, .{ .argv = &.{ "socat", listen, fwd }, .stdout = .ignore, .stderr = .ignore }) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,

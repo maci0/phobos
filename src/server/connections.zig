@@ -974,7 +974,7 @@ test "fuzz_writeframe: random frames delivered in order, never crash" {
             var expected: usize = 0;
             for (ctl, 0..) |b, i| {
                 var buf: [8]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "f{d}", .{i}) catch continue;
+                const msg = std.mem.print(&buf, "f{d}", .{i}) catch continue;
                 if (b & 0x80 != 0) {
                     conns.detachWriter(io, c);
                     conns.attachWriter(io, c, &rec, RecordWriter.write);
@@ -986,7 +986,7 @@ test "fuzz_writeframe: random frames delivered in order, never crash" {
             // Order preserved: each frame index strictly increases.
             for (rec.frames.items, 0..) |f, i| {
                 var buf: [8]u8 = undefined;
-                const want = std.fmt.bufPrint(&buf, "f{d}", .{i}) catch unreachable;
+                const want = std.mem.print(&buf, "f{d}", .{i}) catch unreachable;
                 try std.testing.expectEqualStrings(want, f);
             }
         }
@@ -1005,7 +1005,7 @@ test "Fluidd subscriptions accept 262 printer objects and preserve the limit" {
     var objects: std.json.ObjectMap = .empty;
     const fluidd_object_count = 262;
     for (0..fluidd_object_count) |index| {
-        try objects.put(a, try std.fmt.allocPrint(a, "gcode_macro FLUIDD_{d}", .{index}), .null);
+        try objects.put(a, try a.print("gcode_macro FLUIDD_{d}", .{index}), .null);
     }
     try conns.replaceSubscriptions(aio, conn, .{ .object = objects });
     try std.testing.expectEqual(fluidd_object_count, conn.subs.count());
@@ -1014,7 +1014,7 @@ test "Fluidd subscriptions accept 262 printer objects and preserve the limit" {
     try std.testing.expectEqual(fluidd_object_count, aggregate.count());
     var index: usize = fluidd_object_count;
     while (index < max_subscription_objects) : (index += 1) {
-        try objects.put(a, try std.fmt.allocPrint(a, "gcode_macro FLUIDD_{d}", .{index}), .null);
+        try objects.put(a, try a.print("gcode_macro FLUIDD_{d}", .{index}), .null);
     }
     try conns.replaceSubscriptions(aio, conn, .{ .object = objects });
     try objects.put(a, "gcode_macro OVERFLOW", .null);

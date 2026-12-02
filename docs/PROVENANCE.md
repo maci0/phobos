@@ -2823,3 +2823,29 @@ refs and written frames.
 Verified with Zig 0.17.1: `zig fmt --check src`, `zig build`, and
 `scripts/test.sh Debug` (1814 passed, 1 skipped, 0 failed). Not run: ReleaseSafe,
 ReleaseFast, cross-compiled release matrix, device.
+
+## 2026-12-02: replace std APIs deprecated in Zig 0.17.1
+
+Requested: keep phobos idiomatic Zig. The compiler does not report deprecated
+declarations (std has no `@deprecated` uses), so the census came from every
+public std declaration whose doc comment says deprecated, matched against
+`src`. All replacements are the targets those comments name:
+`std.mem.indexOf*`/`lastIndexOf*` → `find*` (446 renames together with
+`std.fmt.bufPrint*` → `std.mem.print*`), `std.fmt.allocPrint*(a, ...)` →
+`a.print*(...)` (210), `std.meta.fieldNames(T)` →
+`@typeInfo(T).@"struct".field_names` (20; std marks it for removal after
+0.17.0), `std.heap.DebugAllocator` → `SafeAllocator` on `smp_allocator` as in
+`app.zig`'s existing tests (4), `std.{Auto,String}ArrayHashMapUnmanaged` →
+`std.array_hash_map.{Auto,String}` (4), `std.mem.copyForwards` → `@memmove`
+with equal-length slices (5; two destinations were longer than their
+sources), `std.unicode.utf8Decode` used only as a validity check →
+`utf8ValidateSlice` (2), `std.fs.path.resolve` → `resolveAlloc` (2),
+`std.fs.max_path_bytes` → `std.Io.Dir.max_path_bytes` (1), and a defaulted
+`ArenaAllocator.State` → `.init` (1). The fmt, mem and path aliases are plain
+forwarders in 0.17.1, so behavior is unchanged. `std.testing.TmpDir.parent_dir_path`
+stays: std names no replacement and still uses it. AGENTS.md lists the
+replacements.
+
+Verified with Zig 0.17.1: `zig fmt --check src build.zig`, `zig build`, the
+deprecation census (only name collisions and `parent_dir_path` remain), and
+`scripts/test.sh Debug` (1814 passed, 1 skipped, 0 failed).

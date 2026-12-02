@@ -102,7 +102,7 @@ fn parseFloat(s: []const u8) Error!f64 {
     const t = std.mem.trim(u8, s, &std.ascii.whitespace);
     try validateSeparators(t);
     // std.fmt.parseFloat also reads hexadecimal floats; Python float() does not.
-    if (std.mem.indexOfAny(u8, t, "xX") != null) return error.InvalidParams;
+    if (std.mem.findAny(u8, t, "xX") != null) return error.InvalidParams;
     return std.fmt.parseFloat(f64, t) catch error.InvalidParams;
 }
 
@@ -302,7 +302,7 @@ test "fuzz optionalList returns trimmed non-empty items" {
             defer testing.allocator.free(items);
             for (items) |item| {
                 try testing.expect(item.len > 0);
-                try testing.expect(std.mem.indexOfScalar(u8, item, ',') == null);
+                try testing.expect(std.mem.findScalar(u8, item, ',') == null);
                 try testing.expectEqualStrings(std.mem.trim(u8, item, &std.ascii.whitespace), item);
             }
         }

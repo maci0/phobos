@@ -160,7 +160,7 @@ const EtagServer = struct {
             const line = r.interface.takeDelimiterInclusive('\n') catch break;
             if (line.len <= 2) break; // blank line terminates headers
             if (line.len >= 13 and std.ascii.eqlIgnoreCase(line[0..13], "if-none-match") and
-                std.mem.indexOf(u8, line, "\"v1\"") != null) has_inm = true;
+                std.mem.find(u8, line, "\"v1\"") != null) has_inm = true;
         }
         var wbuf: [512]u8 = undefined;
         var w = stream.writer(self.io, &wbuf);
@@ -181,7 +181,7 @@ test "getConditional: 200 returns body + ETag; conditional re-fetch returns 304"
     var srv = try EtagServer.bind(io);
     defer srv.deinit();
     const p = srv.port();
-    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/feed", .{p});
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/feed", .{p});
     defer testing.allocator.free(url);
 
     // First fetch: no validator → 200 with body + ETag.
@@ -224,7 +224,7 @@ test "getConditional omits opaque ETag bytes that cannot be stored as JSON text"
     var serving = try aio.concurrent(EtagServer.serveOne, .{&server});
     defer serving.cancel(aio);
     var url_buf: [96]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{server.port()});
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.port()});
     var done: Io.Event = .unset;
     var fetching = try aio.concurrent(Task.run, .{ arena.allocator(), aio, url, &done });
     defer _ = fetching.cancel(aio) catch {};
@@ -268,7 +268,7 @@ test "getConditional asks for identity and rejects a gzip body" {
     var accept_len: usize = 0;
     var server_task = io.async(Gzip.serve, .{ &srv, &accept, &accept_len });
     defer server_task.cancel(io);
-    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/feed", .{srv.port()});
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/feed", .{srv.port()});
     defer testing.allocator.free(url);
     try testing.expectError(error.HttpContentEncodingUnsupported, getConditional(testing.allocator, io, url, null));
     server_task.await(io);
@@ -305,7 +305,7 @@ test "requestToWriter streams a bounded response through the native request API"
     var serving = try aio.concurrent(EtagServer.serveOne, .{&server});
     defer serving.cancel(aio);
     var url_buf: [96]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{server.port()});
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.port()});
     var buffer: [16]u8 = undefined;
     var writer = Io.Writer.fixed(&buffer);
     var client: http.Client = .{ .allocator = std.heap.smp_allocator, .io = aio };

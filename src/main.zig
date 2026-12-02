@@ -609,13 +609,13 @@ test "fuzz schemaSelected never panics" {
 test "renderSchema is clispec 0.3 and filters" {
     const doc = try renderSchema(std.testing.allocator, "");
     defer std.testing.allocator.free(doc);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"clispec\":\"0.3\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"name\":\"dump-api\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc, "\"name\":\"--compat\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"clispec\":\"0.3\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"dump-api\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--compat\"") != null);
     const one = try renderSchema(std.testing.allocator, "serve");
     defer std.testing.allocator.free(one);
-    try std.testing.expect(std.mem.indexOf(u8, one, "\"name\":\"serve\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, one, "\"name\":\"dump-api\"") == null);
+    try std.testing.expect(std.mem.find(u8, one, "\"name\":\"serve\"") != null);
+    try std.testing.expect(std.mem.find(u8, one, "\"name\":\"dump-api\"") == null);
 }
 
 test "dumpApi: output contains server.info and server.config" {
@@ -631,8 +631,8 @@ test "dumpApi: output contains server.info and server.config" {
     const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"server.info\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"server.config\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"server.info\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"server.config\"") != null);
 }
 
 test "dumpApi: output contains WS-only methods" {
@@ -648,8 +648,8 @@ test "dumpApi: output contains WS-only methods" {
     const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"server.connection.identify\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"server.websocket.id\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"server.connection.identify\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"server.websocket.id\"") != null);
 }
 
 test "dumpApi: output contains upstream and timelapse notifications" {
@@ -685,10 +685,10 @@ test "dumpApi: output contains all four router routes" {
     const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"/server/jsonrpc\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"/websocket\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"/klippysocket\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"/server/redirect\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"/server/jsonrpc\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"/websocket\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"/klippysocket\"") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"/server/redirect\"") != null);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
     defer parsed.deinit();
@@ -898,7 +898,7 @@ test "fuzz startup rejects malformed config without leaking its partial parser" 
             smith.bytesWithHash(&bytes, 0);
             for (&bytes) |*byte| byte.* = 'a' + byte.* % 26;
             var buf: [128]u8 = undefined;
-            const data = try std.fmt.bufPrint(&buf, "[database]\nbackend: {s}\n[broken\n", .{bytes});
+            const data = try std.mem.print(&buf, "[database]\nbackend: {s}\n[broken\n", .{bytes});
             try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad.conf", .data = data });
             const path = try tmp.dir.realPathFileAlloc(std.testing.io, "bad.conf", std.testing.allocator);
             defer std.testing.allocator.free(path);

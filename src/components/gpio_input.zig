@@ -43,7 +43,7 @@ pub fn parsePin(source: []const u8) !Pin {
         }
         text = text[1..];
     }
-    if (std.mem.indexOfScalar(u8, text, '/')) |slash| {
+    if (std.mem.findScalar(u8, text, '/')) |slash| {
         if (!std.mem.startsWith(u8, text, "gpiochip")) return error.InvalidPin;
         pin.chip = std.fmt.parseInt(u32, text["gpiochip".len..slash], 10) catch return error.InvalidPin;
         text = text[slash + 1 ..];
@@ -58,7 +58,7 @@ pub const Input = struct {
 
     pub fn open(io: Io, root: []const u8, pin: Pin) !Input {
         var path: [Io.Dir.max_path_bytes]u8 = undefined;
-        const chip = try Io.Dir.cwd().openFile(io, try std.fmt.bufPrint(&path, "{s}/gpiochip{d}", .{ root, pin.chip }), .{});
+        const chip = try Io.Dir.cwd().openFile(io, try std.mem.print(&path, "{s}/gpiochip{d}", .{ root, pin.chip }), .{});
         defer chip.close(io);
         return request(io, chip, pin);
     }

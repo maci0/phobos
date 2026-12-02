@@ -174,7 +174,7 @@ fn parseOutput(alloc: std.mem.Allocator, output: []const u8) !std.json.Value {
 
 fn rootPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, root: []const u8, path: []const u8) !file_manager.Resolved {
     const files = ctx.files orelse return error.EstimatorNotAvailable;
-    return file_manager.resolveRequestPath(files, alloc, try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, std.mem.trim(u8, path, "/") }));
+    return file_manager.resolveRequestPath(files, alloc, try alloc.print("{s}/{s}", .{ root, std.mem.trim(u8, path, "/") }));
 }
 
 fn toolPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, name: []const u8) !file_manager.Resolved {
@@ -288,11 +288,11 @@ fn processedVersion(io: Io, file: Io.File, alloc: std.mem.Allocator) !?[]const u
             read += 1;
             continue;
         }
-        _ = std.unicode.utf8Decode(buffer[read..][0..length]) catch {
+        if (!std.unicode.utf8ValidateSlice(buffer[read..][0..length])) {
             read += 1;
             continue;
-        };
-        std.mem.copyForwards(u8, buffer[written..][0..length], buffer[read..][0..length]);
+        }
+        @memmove(buffer[written..][0..length], buffer[read..][0..length]);
         read += length;
         written += length;
     }
@@ -551,7 +551,7 @@ test "handleEstimate: filename resolves under the gcodes root" {
     try testing.expectError(error.InvalidParams, handleEstimate(@ptrCast(&ctx), .null, a));
     // A path outside the gcodes root, even one that exists relative to cwd,
     // is not found.
-    const outside = try std.fmt.allocPrint(a, "{{\"filename\":\"{s}/outside.gcode\"}}", .{base});
+    const outside = try a.print("{{\"filename\":\"{s}/outside.gcode\"}}", .{base});
     try testing.expectError(error.GcodeNotFound, handleEstimate(@ptrCast(&ctx), try mkParams(a, outside), a));
     try testing.expectError(error.GcodeNotFound, handleEstimate(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"../outside.gcode\"}"), a));
     try testing.expectError(error.InvalidParams, handleEstimate(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"/job.gcode\",\"estimator_config\":\"../x.json\"}"), a));
@@ -676,7 +676,7 @@ test "analysis endpoints run native injected commands over private snapshots" {
     }
     const processed = try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/job ; $(touch nope).gcode", a, .limited(1024));
     try testing.expect(std.mem.startsWith(u8, processed, "G1 X1\n"));
-    try testing.expect(std.mem.indexOf(u8, processed, "; Processed by klipper_estimator v0.4.0") != null);
+    try testing.expect(std.mem.find(u8, processed, "; Processed by klipper_estimator v0.4.0") != null);
     const forced = try mkParams(a, try ts.postJson(a, "/server/analysis/process", "{\"filename\":\"job ; $(touch nope).gcode\",\"force\":true}"));
     try testing.expect(!forced.object.get("result").?.object.get("bypassed").?.bool);
     const unavailable = try mkParams(a, try ts.postJson(a, "/server/analysis/dump_config", "{}"));
@@ -713,14 +713,14 @@ test "analysis native runner timeout cancels the child and leaves the source unt
     const start = Io.Clock.Timestamp.now(ts.io, .awake);
     const response = try ts.postJson(testing.allocator, "/server/analysis/process", "{\"filename\":\"job ; $(touch nope).gcode\"}");
     defer testing.allocator.free(response);
-    try testing.expect(std.mem.indexOf(u8, response, "Klipper Estimator timed out") != null);
+    try testing.expect(std.mem.find(u8, response, "Klipper Estimator timed out") != null);
     try testing.expect(start.untilNow(ts.io).raw.toMilliseconds() < 3000);
     const original = try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/job ; $(touch nope).gcode", testing.allocator, .limited(1024));
     defer testing.allocator.free(original);
     try testing.expectEqualStrings("G1 X1\n", original);
     const info = try ts.get(testing.allocator, "/server/info");
     defer testing.allocator.free(info);
-    try testing.expect(std.mem.indexOf(u8, info, "\"result\"") != null);
+    try testing.expect(std.mem.find(u8, info, "\"result\"") != null);
 }
 
 test "analysis releases Core and refuses changed or newly printing source files" {
@@ -754,7 +754,7 @@ test "analysis releases Core and refuses changed or newly printing source files"
     const response = try ts.postJson(testing.allocator, "/server/analysis/process", "{\"filename\":\"job ; $(touch nope).gcode\"}");
     defer testing.allocator.free(response);
     try testing.expect(backend.entered);
-    try testing.expect(std.mem.indexOf(u8, response, "\"code\":409") != null);
+    try testing.expect(std.mem.find(u8, response, "\"code\":409") != null);
     const changed = try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/job ; $(touch nope).gcode", testing.allocator, .limited(1024));
     defer testing.allocator.free(changed);
     try testing.expectEqualStrings("newer contents\n", changed);
@@ -763,7 +763,7 @@ test "analysis releases Core and refuses changed or newly printing source files"
     const printing = try ts.postJson(testing.allocator, "/server/analysis/process", "{\"filename\":\"job ; $(touch nope).gcode\"}");
     defer testing.allocator.free(printing);
     try testing.expect(backend.entered);
-    try testing.expect(std.mem.indexOf(u8, printing, "File currently in use") != null);
+    try testing.expect(std.mem.find(u8, printing, "File currently in use") != null);
     const preserved = try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/job ; $(touch nope).gcode", testing.allocator, .limited(1024));
     defer testing.allocator.free(preserved);
     try testing.expectEqualStrings("newer contents\n", preserved);
@@ -771,7 +771,7 @@ test "analysis releases Core and refuses changed or newly printing source files"
     const already_printing = try ts.postJson(testing.allocator, "/server/analysis/process", "{\"filename\":\"job ; $(touch nope).gcode\"}");
     defer testing.allocator.free(already_printing);
     try testing.expect(!backend.entered);
-    try testing.expect(std.mem.indexOf(u8, already_printing, "File currently in use") != null);
+    try testing.expect(std.mem.find(u8, already_printing, "File currently in use") != null);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var unavailable: AnalysisCtx = .{ .io = ts.io, .files = ts.app.file_ctx };
@@ -799,12 +799,12 @@ test "analysis validates runner JSON before returning or replacing a config" {
         backend.output = output;
         const result = try ts.postJson(testing.allocator, "/server/analysis/estimate", "{\"filename\":\"job ; $(touch nope).gcode\"}");
         defer testing.allocator.free(result);
-        try testing.expect(std.mem.indexOf(u8, result, "Invalid Klipper Estimator output") != null);
+        try testing.expect(std.mem.find(u8, result, "Invalid Klipper Estimator output") != null);
     }
     backend.output = "[]";
     const result = try ts.postJson(testing.allocator, "/server/analysis/dump_config", "{\"dest_config\":\"retained.json\"}");
     defer testing.allocator.free(result);
-    try testing.expect(std.mem.indexOf(u8, result, "Invalid Klipper Estimator output") != null);
+    try testing.expect(std.mem.find(u8, result, "Invalid Klipper Estimator output") != null);
     const retained = try ts.tmp.dir.readFileAlloc(ts.io, "config/retained.json", testing.allocator, .limited(1024));
     defer testing.allocator.free(retained);
     try testing.expectEqualStrings("{\"old\":true}", retained);
@@ -815,7 +815,7 @@ test "analysis validates runner JSON before returning or replacing a config" {
     try ts.tmp.dir.symLink(ts.io, outside, "config/escape", .{ .is_directory = true });
     const escape = try ts.postJson(testing.allocator, "/server/analysis/dump_config", "{\"dest_config\":\"escape/unsafe.json\"}");
     defer testing.allocator.free(escape);
-    try testing.expect(std.mem.indexOf(u8, escape, "Forbidden") != null);
+    try testing.expect(std.mem.find(u8, escape, "Forbidden") != null);
     try testing.expectError(error.FileNotFound, ts.tmp.dir.openFile(ts.io, "outside/unsafe.json", .{}));
 }
 
@@ -857,7 +857,7 @@ test "analysis command waits release Core and serialize concurrent runner invoca
     try second.await(ts.io);
     try testing.expectEqual(@as(u32, 1), backend.peak.load(.acquire));
     try testing.expectEqual(@as(u32, 2), backend.calls.load(.acquire));
-    for (requests.replies) |reply| try testing.expect(std.mem.indexOf(u8, reply.?, "\"total_time\":42.5") != null);
+    for (requests.replies) |reply| try testing.expect(std.mem.find(u8, reply.?, "\"total_time\":42.5") != null);
 }
 
 test "analysis timeout joins a callback that returns output while cancellation is pending" {
@@ -953,7 +953,7 @@ test "fuzz hasDotDot: matches a whole-segment scan" {
             for (&buf) |*c| c.* = alphabet[smith.value(u8) % alphabet.len];
             const path = buf[0 .. smith.value(u8) % (buf.len + 1)];
             const expected = std.mem.eql(u8, path, "..") or std.mem.startsWith(u8, path, "../") or
-                std.mem.endsWith(u8, path, "/..") or std.mem.indexOf(u8, path, "/../") != null;
+                std.mem.endsWith(u8, path, "/..") or std.mem.find(u8, path, "/../") != null;
             try testing.expectEqual(expected, hasDotDot(path));
         }
     }.run, .{});
@@ -1025,7 +1025,7 @@ test "fuzz estimator footer snapshots retain only the final matching version" {
             const actual = (try processedVersion(testing.io, file, testing.allocator)).?;
             defer testing.allocator.free(actual);
             var expected: [32]u8 = undefined;
-            try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "v2.{d}", .{version_number}), actual);
+            try testing.expectEqualStrings(try std.mem.print(&expected, "v2.{d}", .{version_number}), actual);
         }
     }.run, .{});
 }
@@ -1042,7 +1042,7 @@ test "fuzz injected estimate and processing use checked snapshots and retain byp
             const force = smith.value(bool);
             const marker = if (previous) "G1 X1\n; Processed by klipper_estimator v1.0\n" else "G1 X1\n";
             try ts.tmp.dir.writeFile(ts.io, .{ .sub_path = "gcodes/job ; $(touch nope).gcode", .data = marker });
-            const request = try std.fmt.allocPrint(a, "{{\"filename\":\"job ; $(touch nope).gcode\",\"force\":{s}}}", .{if (force) "true" else "false"});
+            const request = try a.print("{{\"filename\":\"job ; $(touch nope).gcode\",\"force\":{s}}}", .{if (force) "true" else "false"});
             const response = try mkParams(a, try ts.postJson(a, "/server/analysis/process", request));
             const result = response.object.get("result").?;
             try testing.expectEqual(previous, result.object.get("prev_processed").?.bool);

@@ -475,7 +475,7 @@ fn genJobId(io: std.Io, alloc: std.mem.Allocator, seq: u32) ![]u8 {
     const ns = clock.monotonicNanos(io);
     // 16 hex ns + 4 hex seq → unique even within one nanosecond.
     var buf: [20]u8 = undefined;
-    const s = try std.fmt.bufPrint(&buf, "{X:0>16}{X:0>4}", .{ ns, seq & 0xFFFF });
+    const s = try std.mem.print(&buf, "{X:0>16}{X:0>4}", .{ ns, seq & 0xFFFF });
     return alloc.dupe(u8, s);
 }
 
@@ -1139,7 +1139,7 @@ test "handleDeleteJob: by job_ids removes specific jobs" {
 
     // Delete first job by id
     var del_buf: [128]u8 = undefined;
-    const del_str = try std.fmt.bufPrint(&del_buf, "{{\"job_ids\":[\"{s}\"]}}", .{first_id});
+    const del_str = try std.mem.print(&del_buf, "{{\"job_ids\":[\"{s}\"]}}", .{first_id});
     const p2 = try mkParams(a, del_str);
     const result = try handleDeleteJob(@ptrCast(&ctx), p2, a);
     try testing.expectEqual(@as(usize, 1), result.object.get("queued_jobs").?.array.items.len);
@@ -1284,7 +1284,7 @@ test "handleJump: moves job to front of queue" {
     const last_id = jobs_init.items[2].object.get("job_id").?.string;
 
     var jump_buf: [128]u8 = undefined;
-    const jump_str = try std.fmt.bufPrint(&jump_buf, "{{\"job_id\":\"{s}\"}}", .{last_id});
+    const jump_str = try std.mem.print(&jump_buf, "{{\"job_id\":\"{s}\"}}", .{last_id});
     const p2 = try mkParams(a, jump_str);
     const result = try handleJump(@ptrCast(&ctx), p2, a);
     const jobs_after = result.object.get("queued_jobs").?.array;

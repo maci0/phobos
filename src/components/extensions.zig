@@ -28,7 +28,7 @@ pub const ExtensionsCtx = struct {
     io: ?Io = null,
     klippy: ?*KlippyCtx = null,
     /// Agent and method names are owned here. Core guards both maps.
-    agents: std.StringArrayHashMapUnmanaged(u64) = .empty,
+    agents: std.array_hash_map.String(u64) = .empty,
     methods: std.StringHashMapUnmanaged(u64) = .empty,
     pending_mutex: Io.Mutex = .init,
     pending: std.AutoHashMapUnmanaged(u64, *Waiter) = .empty,
@@ -211,7 +211,7 @@ pub fn handleRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const payload = waiter.payload orelse return error.OutOfMemory;
     const response = try std.json.parseFromSliceLeaky(std.json.Value, alloc, payload, .{ .allocate = .alloc_always });
     if (response.object.get("result")) |result| if (result != .null) return result;
-    const message = try std.fmt.allocPrint(alloc, "Agent {s} RPC error", .{name});
+    const message = try alloc.print("Agent {s} RPC error", .{name});
     try jsonrpc.setErrorReply(alloc, params, .failed_dependency, message);
     const carrier = params.object.getPtr(jsonrpc.method_key).?;
     try carrier.object.put(alloc, "data", response.object.get("error") orelse .null);

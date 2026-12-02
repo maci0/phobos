@@ -229,7 +229,7 @@ pub const PanelDue = struct {
         if (std.mem.eql(u8, cmd, "M36")) return self.fileResponse(a, args);
         const raw = std.mem.trim(u8, line, " \t\r\n");
         const script = if (self.enable_checksum) blk: {
-            const end = std.mem.lastIndexOfScalar(u8, raw, '*').?;
+            const end = std.mem.findScalarLast(u8, raw, '*').?;
             const offset = @intFromPtr(cmd.ptr) - @intFromPtr(raw.ptr);
             break :blk raw[offset..end];
         } else raw;
@@ -245,7 +245,7 @@ pub const PanelDue = struct {
 
     fn processingError(self: *PanelDue, line: []const u8) void {
         var buf: [max_line]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "!! GCode Processing Error: {s}", .{line}) catch "!! GCode Processing Error";
+        const text = std.mem.print(&buf, "!! GCode Processing Error: {s}", .{line}) catch "!! GCode Processing Error";
         self.last_response.set(text);
     }
 
@@ -256,17 +256,17 @@ pub const PanelDue = struct {
         if (std.mem.eql(u8, cmd, "M23") or std.mem.eql(u8, cmd, "M32")) {
             if (args.len == 0 or args[0].len == 0) return error.InvalidParams;
             const filename = try cleanFilename(a, args[0]);
-            if (std.mem.eql(u8, cmd, "M23")) return std.fmt.allocPrint(a, "M23 {s}", .{filename});
+            if (std.mem.eql(u8, cmd, "M23")) return a.print("M23 {s}", .{filename});
             var escaped: std.ArrayList(u8) = .empty;
             for (filename) |byte| {
                 if (byte == '"') try escaped.append(a, '\\');
                 try escaped.append(a, byte);
             }
-            return std.fmt.allocPrint(a, "SDCARD_PRINT_FILE FILENAME=\"{s}\"", .{escaped.items});
+            return a.print("SDCARD_PRINT_FILE FILENAME=\"{s}\"", .{escaped.items});
         }
         if (std.mem.eql(u8, cmd, "M290")) {
             if (args.len == 0 or args[0].len < 2) return error.InvalidParams;
-            return std.fmt.allocPrint(a, "SET_GCODE_OFFSET Z_ADJUST={s} MOVE=1", .{args[0][1..]});
+            return a.print("SET_GCODE_OFFSET Z_ADJUST={s} MOVE=1", .{args[0][1..]});
         }
         if (std.mem.eql(u8, cmd, "M292")) {
             if (args.len == 0 or args[0].len < 2) return error.InvalidParams;
@@ -287,7 +287,7 @@ pub const PanelDue = struct {
                 self.mbox_sequence +%= 1;
                 var response: std.json.ObjectMap = .empty;
                 try response.put(a, "msgBox.mode", .{ .integer = 3 });
-                try response.put(a, "msgBox.msg", .{ .string = try std.fmt.allocPrint(a, "Please confirm your intent to run {s}. Press OK to continue, or CANCEL to abort.", .{name}) });
+                try response.put(a, "msgBox.msg", .{ .string = try a.print("Please confirm your intent to run {s}. Press OK to continue, or CANCEL to abort.", .{name}) });
                 try response.put(a, "msgBox.seq", .{ .integer = self.mbox_sequence });
                 try response.put(a, "msgBox.title", .{ .string = "Confirmation Dialog" });
                 try response.put(a, "msgBox.controls", .{ .integer = 0 });
@@ -304,7 +304,7 @@ pub const PanelDue = struct {
     fn respond(self: *PanelDue, a: Allocator, response: anytype) !void {
         const encoded = try std.json.Stringify.valueAlloc(a, response, .{});
         if (encoded.len > max_response) return error.ResponseTooLarge;
-        const bytes = try std.fmt.allocPrint(self.gpa, "{s}\r\n", .{encoded});
+        const bytes = try self.gpa.print("{s}\r\n", .{encoded});
         errdefer self.gpa.free(bytes);
         if (try self.output.put(self.io.?, &.{bytes}, 0) == 0) return error.QueueFull;
     }
@@ -320,14 +320,14 @@ pub const PanelDue = struct {
     }
 
     pub fn handleGcodeResponse(self: *PanelDue, response: []const u8) void {
-        if (std.mem.startsWith(u8, response, "!!") or std.mem.indexOf(u8, response, "Klipper state") != null) {
+        if (std.mem.startsWith(u8, response, "!!") or std.mem.find(u8, response, "Klipper state") != null) {
             self.last_response.set(response);
             return;
         }
         var keys = std.mem.tokenizeAny(u8, self.non_trivial_keys, ",\n");
         while (keys.next()) |raw| {
             const key = std.mem.trim(u8, raw, " \t\r");
-            if (key.len > 0 and std.mem.indexOf(u8, response, key) != null) {
+            if (key.len > 0 and std.mem.find(u8, response, key) != null) {
                 self.last_response.set(response);
                 return;
             }
@@ -364,7 +364,7 @@ pub const PanelDue = struct {
         if (field(status, "gcode_move", "speed_factor")) |v| self.speed_factor = number(v, self.speed_factor);
         if (field(status, "gcode_move", "extrude_factor")) |v| self.extrude_factor = number(v, self.extrude_factor);
         if (field(status, "toolhead", "homed_axes")) |v| if (v == .string) {
-            for ("xyz", &self.homed) |axis, *homed| homed.* = @intFromBool(std.mem.indexOfScalar(u8, v.string, axis) != null);
+            for ("xyz", &self.homed) |axis, *homed| homed.* = @intFromBool(std.mem.findScalar(u8, v.string, axis) != null);
         };
         if (field(status, "toolhead", "extruder")) |v| if (v == .string) self.extruder.set(v.string);
         if (field(status, "virtual_sdcard", "progress")) |v| self.progress = number(v, self.progress);
@@ -509,7 +509,7 @@ pub const PanelDue = struct {
             var it = dir.iterate();
             while (try it.next(self.io.?)) |entry| {
                 if (entries.items.len == max_files) return error.ResponseTooLarge;
-                const child_rel = if (resolved.rel.len == 0) entry.name else try std.fmt.allocPrint(a, "{s}/{s}", .{ resolved.rel, entry.name });
+                const child_rel = if (resolved.rel.len == 0) entry.name else try a.print("{s}/{s}", .{ resolved.rel, entry.name });
                 if (Files.FileCtx.pathExcluded(self.files.?.excludes, resolved.root.name, child_rel)) continue;
                 const kind = if (entry.kind == .unknown) (try dir.statFile(self.io.?, entry.name, .{ .follow_symlinks = false })).kind else entry.kind;
                 if (kind != .directory and kind != .file) continue;
@@ -520,7 +520,7 @@ pub const PanelDue = struct {
                     } else false;
                     if (!std.mem.eql(u8, resolved.root.name, "gcodes") or !is_gcode) continue;
                 }
-                try entries.append(.{ .string = if (kind == .directory) try std.fmt.allocPrint(a, "*{s}", .{entry.name}) else try a.dupe(u8, entry.name) });
+                try entries.append(.{ .string = if (kind == .directory) try a.print("*{s}", .{entry.name}) else try a.dupe(u8, entry.name) });
             }
             std.mem.sort(Value, entries.items, {}, struct {
                 fn less(_: void, left: Value, right: Value) bool {
@@ -537,7 +537,7 @@ pub const PanelDue = struct {
         var path = params.p orelse return error.InvalidParams;
         if (std.mem.startsWith(u8, path, "0:/")) path = path[3..] else path = std.mem.trimStart(u8, path, "/");
         if (path.len == 0) return error.InvalidParams;
-        if (!std.mem.startsWith(u8, path, "gcodes/")) path = try std.fmt.allocPrint(a, "gcodes/{s}", .{path});
+        if (!std.mem.startsWith(u8, path, "gcodes/")) path = try a.print("gcodes/{s}", .{path});
         _ = try Files.deleteFileImpl(self.files.?, a, path);
     }
 
@@ -595,7 +595,7 @@ pub const PanelDue = struct {
                         if (err == error.Canceled) return;
                         if (err == error.KlippyDisconnected and (std.mem.eql(u8, script, "RESTART") or std.mem.eql(u8, script, "FIRMWARE_RESTART"))) continue;
                         var buf: [max_line]u8 = undefined;
-                        const message = std.fmt.bufPrint(&buf, "!! Error executing script {s}", .{script}) catch "!! Error executing script";
+                        const message = std.mem.print(&buf, "!! Error executing script {s}", .{script}) catch "!! Error executing script";
                         self.core.?.run(io, handleGcodeResponse, .{ self, message });
                         continue;
                     };
@@ -667,7 +667,7 @@ pub const PanelDue = struct {
 
     fn applyConfig(self: *PanelDue, a: Allocator, info: Value, config: Value) !void {
         const version = get(info, "software_version");
-        self.firmware.set(try std.fmt.allocPrint(a, "Repetier | Klipper {s}", .{if (version == .string) version.string else ""}));
+        self.firmware.set(try a.print("Repetier | Klipper {s}", .{if (version == .string) version.string else ""}));
         const geometry = field(config, "printer", "kinematics") orelse .null;
         self.geometry.set(if (geometry == .string) geometry.string else "none");
         self.heater_count = 0;
@@ -783,7 +783,7 @@ fn cleanFilename(a: Allocator, raw: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, name, "0:/")) name = name[3..];
     if (std.mem.startsWith(u8, name, "gcodes/")) name = name[7..] else if (std.mem.startsWith(u8, name, "/gcodes/")) name = name[8..];
     if (name.len == 0) return error.InvalidParams;
-    return if (name[0] == '/') name else try std.fmt.allocPrint(a, "/{s}", .{name});
+    return if (name[0] == '/') name else try a.print("/{s}", .{name});
 }
 
 fn validUtf8(bytes: []const u8, out: []u8) []const u8 {
@@ -798,10 +798,10 @@ fn validUtf8(bytes: []const u8, out: []u8) []const u8 {
             offset += 1;
             continue;
         }
-        _ = std.unicode.utf8Decode(bytes[offset..][0..count]) catch {
+        if (!std.unicode.utf8ValidateSlice(bytes[offset..][0..count])) {
             offset += 1;
             continue;
-        };
+        }
         @memcpy(out[length..][0..count], bytes[offset..][0..count]);
         length += count;
         offset += count;
@@ -876,17 +876,17 @@ fn ctime(a: Allocator, seconds: f64) ![]const u8 {
     var buffer: [64]u8 = undefined;
     const length = phobos_local_ctime(@intFromFloat(seconds), &buffer, buffer.len);
     if (length == 0) return error.InvalidTime;
-    return std.fmt.allocPrint(a, "T{s}", .{buffer[0..length]});
+    return a.print("T{s}", .{buffer[0..length]});
 }
 /// Split a PanelDue line into gcode parts.
 /// `out` receives the command and, for file commands, the trimmed rest of the
 /// script (spaces preserved, possibly empty). Returns the filled slice of `out`.
 pub fn parseLine(line: []const u8, enable_checksum: bool, out: [][]const u8) ParseError![]const []const u8 {
     const script = if (enable_checksum) blk: {
-        const cs_index = std.mem.lastIndexOfScalar(u8, line, '*') orelse return error.InvalidChecksum;
+        const cs_index = std.mem.findScalarLast(u8, line, '*') orelse return error.InvalidChecksum;
         // Moonraker keeps a line number only when `int(line[1:space])` works.
         // Otherwise the script is everything before '*', so `M98*cs` stays M98.
-        const start: usize = if (std.mem.indexOfScalar(u8, line, ' ')) |sp| inner: {
+        const start: usize = if (std.mem.findScalar(u8, line, ' ')) |sp| inner: {
             if (sp == 0 or sp > cs_index) break :inner 0;
             _ = std.fmt.parseInt(i64, line[1..sp], 10) catch break :inner 0;
             break :inner sp + 1;
@@ -921,7 +921,7 @@ pub fn parseLine(line: []const u8, enable_checksum: bool, out: [][]const u8) Par
 fn checksumLine(buf: []u8, body: []const u8) []const u8 {
     var sum: u8 = 0;
     for (body) |c| sum ^= c;
-    const n = std.fmt.bufPrint(buf, "{s}*{d}", .{ body, sum }) catch return body;
+    const n = std.mem.print(buf, "{s}*{d}", .{ body, sum }) catch return body;
     return n;
 }
 
@@ -977,7 +977,7 @@ test "fuzz processLine: arbitrary serial input preserves emergency detection" {
             due.enable_checksum = true;
             due.processLine(line) catch |err| try std.testing.expectEqual(error.InvalidChecksum, err);
             var stop_buf: [buf.len + 4]u8 = undefined;
-            const with_stop = try std.fmt.bufPrint(&stop_buf, "{s}m112", .{line});
+            const with_stop = try std.mem.print(&stop_buf, "{s}m112", .{line});
             try due.processLine(with_stop);
             try std.testing.expect(due.emergency_stop);
             try std.testing.expectEqual(@as(usize, 0), due.part_count);
@@ -1304,7 +1304,7 @@ test "PanelDue ready worker discovers heaters and preserves ordered gcode withou
             try testing.expectEqual(@as(i64, 1), get(status, "numTools").integer);
         }
         const id = try std.json.Stringify.valueAlloc(a, get(request, "id"), .{});
-        try h.klippy.dispatchFrame(io, try std.fmt.allocPrint(a, "{{\"id\":{s},\"result\":{s}}}", .{ id, reply }));
+        try h.klippy.dispatchFrame(io, try a.print("{{\"id\":{s},\"result\":{s}}}", .{ id, reply }));
     }
     const started = Io.Clock.Timestamp.now(io, .awake);
     h.due.deinit();

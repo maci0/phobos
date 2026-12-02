@@ -639,7 +639,7 @@ test "Sensor.setMeasurement: drops non-finite values and names past the cap" {
 
     var name_buf: [16]u8 = undefined;
     for (0..max_parameters + 10) |i| {
-        try s.setMeasurement(testing.allocator, try std.fmt.bufPrint(&name_buf, "p{d}", .{i}), 1);
+        try s.setMeasurement(testing.allocator, try std.mem.print(&name_buf, "p{d}", .{i}), 1);
         try s.sampleHistory(testing.allocator);
     }
     try testing.expectEqual(max_parameters, s.history.count());
@@ -1052,7 +1052,7 @@ test "fuzz sensor samples and disconnects preserve bounded history" {
             var bytes: [16]u8 = undefined;
             smith.bytesWithHash(&bytes, 0);
             for (bytes) |byte| {
-                const payload = try std.fmt.allocPrint(arena.allocator(), "{{\"value\":{d}}}", .{byte});
+                const payload = try arena.allocator().print("{{\"value\":{d}}}", .{byte});
                 ctx.ingestMqttMessage("t", payload, arena.allocator());
                 if (byte & 1 == 0) ctx.sampleSensors(arena.allocator());
                 if (byte & 2 == 0) ctx.onMqttConnection(false);

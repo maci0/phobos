@@ -60,7 +60,7 @@ pub const FeatherCtx = struct {
         if (raw.len == 0) return;
         var buffer: [max_progress_bytes]u8 = undefined;
         const message = progressText(&buffer, raw);
-        const restarting = std.mem.indexOf(u8, message, "Restarting service forge-x") != null or std.mem.indexOf(u8, message, "restarting service forge-x") != null;
+        const restarting = std.mem.find(u8, message, "Restarting service forge-x") != null or std.mem.find(u8, message, "restarting service forge-x") != null;
         sendProgress(self, alloc, try progressState(alloc, token.?, if (restarting) "restarting" else "progress", if (restarting) "RESTARTING PRINTER..." else message));
     }
 };
@@ -156,7 +156,7 @@ pub fn statusResponse(self: *FeatherCtx, alloc: std.mem.Allocator, token: i64) !
         return .{ .object = obj };
     };
     const info = sourceInfo(status, self.update_key) orelse {
-        const msg = try std.fmt.allocPrint(alloc, "Configured update source is unavailable: {s}", .{self.update_key});
+        const msg = try alloc.print("Configured update source is unavailable: {s}", .{self.update_key});
         try obj.put(alloc, "error", .{ .string = msg });
         return .{ .object = obj };
     };
@@ -330,11 +330,11 @@ fn failureState(alloc: std.mem.Allocator, token: i64, message: []const u8) !std.
     var lines = std.mem.splitScalar(u8, message[0..@min(message.len, max_failure_bytes)], '\n');
     while (lines.next()) |line| {
         const value = std.mem.trim(u8, line, " \t\r");
-        if (std.mem.indexOf(u8, value, "The following untracked working tree files would be overwritten by merge:") != null) {
+        if (std.mem.find(u8, value, "The following untracked working tree files would be overwritten by merge:") != null) {
             kind = "UNTRACKED";
             continue;
         }
-        if (std.mem.indexOf(u8, value, "Your local changes to the following files would be overwritten by merge:") != null) {
+        if (std.mem.find(u8, value, "Your local changes to the following files would be overwritten by merge:") != null) {
             kind = "MODIFIED";
             continue;
         }
@@ -346,7 +346,7 @@ fn failureState(alloc: std.mem.Allocator, token: i64, message: []const u8) !std.
         var length = @min(value.len, max_progress_bytes);
         while (length != 0 and !std.unicode.utf8ValidateSlice(value[0..length])) length -= 1;
         if (length == 0) continue;
-        const path = try std.fmt.allocPrint(a, "{s}: {s}", .{ label, value[0..length] });
+        const path = try a.print("{s}: {s}", .{ label, value[0..length] });
         const entry = try seen.getOrPut(a, path);
         if (!entry.found_existing and conflicts.items.len < max_conflict_paths) try conflicts.append(.{ .string = try alloc.dupe(u8, path) });
     }
@@ -417,7 +417,7 @@ test "fuzz Feather failure text remains bounded" {
             const value = try failureState(arena_state.allocator(), 1, &bytes);
             try std.testing.expect(value.object.get("message").?.string.len <= 160);
             try std.testing.expect(value.object.get("conflicting_files").?.array.items.len <= 64);
-            const input = try std.fmt.allocPrint(arena_state.allocator(), "Your local changes to the following files would be overwritten by merge:\n{s}\n", .{bytes});
+            const input = try arena_state.allocator().print("Your local changes to the following files would be overwritten by merge:\n{s}\n", .{bytes});
             const paths = try failureState(arena_state.allocator(), 2, input);
             for (paths.object.get("conflicting_files").?.array.items) |path|
                 try std.testing.expect(std.unicode.utf8ValidateSlice(path.string));

@@ -106,11 +106,11 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.FileInUse => .{ .forbidden, "File currently in use" },
         error.NotFound => .{ .not_found, "Not Found" },
         // file_manager.py get_file_metadata.
-        error.MetadataNotAvailable => .{ .not_found, try std.fmt.allocPrint(alloc, "Metadata not available for <{s}>", .{paramStr(params, "filename")}) },
+        error.MetadataNotAvailable => .{ .not_found, try alloc.print("Metadata not available for <{s}>", .{paramStr(params, "filename")}) },
         // analysis.py; the "exit" typo is Moonraker's.
-        error.GcodeNotFound => .{ .bad_request, try std.fmt.allocPrint(alloc, "GCode File '{s}' does not exit in gcodes path", .{std.mem.trim(u8, paramStr(params, "filename"), "/")}) },
-        error.UnknownDbNamespace => .{ .not_found, try std.fmt.allocPrint(alloc, "Namespace {s} not found", .{paramStr(params, "namespace")}) },
-        error.MissingDbKey => .{ .not_found, try std.fmt.allocPrint(alloc, "Key '{s}' in namespace '{s}' not found", .{ paramStr(params, "key"), paramStr(params, "namespace") }) },
+        error.GcodeNotFound => .{ .bad_request, try alloc.print("GCode File '{s}' does not exit in gcodes path", .{std.mem.trim(u8, paramStr(params, "filename"), "/")}) },
+        error.UnknownDbNamespace => .{ .not_found, try alloc.print("Namespace {s} not found", .{paramStr(params, "namespace")}) },
+        error.MissingDbKey => .{ .not_found, try alloc.print("Key '{s}' in namespace '{s}' not found", .{ paramStr(params, "key"), paramStr(params, "namespace") }) },
         // Moonraker ServerError("Klippy Host not connected", 503).
         error.KlippyDisconnected => .{ .service_unavailable, "Klippy Host not connected" },
         error.MqttNotConfigured => .{ .service_unavailable, "MQTT not configured" },
@@ -121,32 +121,32 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.UpdateRefusedPrinting => .{ .service_unavailable, "Update Refused: Klippy is printing" },
         error.UpdateBusy => .{ .service_unavailable, "Server is busy, cannot perform refresh" },
         // power.py process_request with locked_while_printing.
-        error.PrinterLocked => .{ .bad_request, try std.fmt.allocPrint(alloc, "Unable to change power for {s} while printing", .{paramStr(params, "device")}) },
+        error.PrinterLocked => .{ .bad_request, try alloc.print("Unable to change power for {s} while printing", .{paramStr(params, "device")}) },
         // power.py _send_power_request failure, or wled.py _send_wled_command.
         error.DeviceRequestFailed => .{ .bad_request, if (paramStr(params, "strip").len > 0)
             "WLED: Error"
         else
-            try std.fmt.allocPrint(alloc, "Error Setting Device Status: {s} to {s}", .{ paramStr(params, "device"), paramStr(params, "action") }) },
+            try alloc.print("Error Setting Device Status: {s} to {s}", .{ paramStr(params, "device"), paramStr(params, "action") }) },
         // machine.py _handle_service_request.
-        error.ServiceNotAllowed => .{ .bad_request, try std.fmt.allocPrint(alloc, "Service '{s}' not allowed", .{paramStr(params, "service")}) },
-        error.ServiceNotInstalled => .{ .bad_request, try std.fmt.allocPrint(alloc, "Service '{s}' not installed", .{paramStr(params, "service")}) },
+        error.ServiceNotAllowed => .{ .bad_request, try alloc.print("Service '{s}' not allowed", .{paramStr(params, "service")}) },
+        error.ServiceNotInstalled => .{ .bad_request, try alloc.print("Service '{s}' not installed", .{paramStr(params, "service")}) },
         // loghelper.py rollover.
-        error.UnknownApplication => .{ .bad_request, try std.fmt.allocPrint(alloc, "Unknown application {s}", .{paramStr(params, "application")}) },
+        error.UnknownApplication => .{ .bad_request, try alloc.print("Unknown application {s}", .{paramStr(params, "application")}) },
         // system_deploy.py without a package provider.
         error.NoPackageProvider => .{ .bad_request, "Cannot upgrade packages, no provider set" },
         // octoprint_compat.py _select_file.
-        error.UnsupportedCommand => .{ .bad_request, try std.fmt.allocPrint(alloc, "Unsupported Command: {s}", .{paramStr(params, "command")}) },
+        error.UnsupportedCommand => .{ .bad_request, try alloc.print("Unsupported Command: {s}", .{paramStr(params, "command")}) },
         error.SelectNotGcodes => .{ .bad_request, "File must be located in the 'gcodes' root" },
         error.FileDoesNotExist => .{ .bad_request, "File does not exist" },
         error.Conflict => .{ .conflict, "Conflict" },
-        error.AgentNotConnected => .{ .bad_request, try std.fmt.allocPrint(alloc, "Agent {s} not connected", .{paramStr(params, "agent")}) },
-        error.ReservedEvent => .{ .bad_request, try std.fmt.allocPrint(alloc, "Event '{s}' is reserved", .{paramStr(params, "event")}) },
+        error.AgentNotConnected => .{ .bad_request, try alloc.print("Agent {s} not connected", .{paramStr(params, "agent")}) },
+        error.ReservedEvent => .{ .bad_request, try alloc.print("Event '{s}' is reserved", .{paramStr(params, "event")}) },
         error.NoAgentConnection => .{ .bad_request, "No connection detected" },
         error.AgentEventsOnly => .{ .bad_request, "Only connections of the 'agent' type can send events" },
         error.AgentMethodsOnly => .{ .bad_request, "Only connections of the 'agent' type can register methods" },
         error.AgentArgumentsInvalid => .{ .bad_request, "The 'arguments' field must contain an object or a list" },
-        error.AgentDuplicate => .{ .bad_request, try std.fmt.allocPrint(alloc, "Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
-        error.AgentMethodDuplicate => .{ .bad_request, try std.fmt.allocPrint(alloc, "Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
+        error.AgentDuplicate => .{ .bad_request, try alloc.print("Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
+        error.AgentMethodDuplicate => .{ .bad_request, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
         error.AgentDisconnected => .{ .internal_server_error, "Client Socket Disconnected" },
         error.AgentRequestTimedOut => .{ .internal_server_error, "Agent request timed out" },
         error.AgentCapacity => .{ .service_unavailable, "Too many pending agent requests" },
@@ -334,8 +334,8 @@ pub const Dispatcher = struct {
         const method = method_field.string;
 
         const entry = self.methods.get(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
-        if (std.mem.indexOfScalar(TransportType, entry.transports, caller.transport) == null) {
-            const msg = try std.fmt.allocPrint(handler_alloc, "Method not found for transport {t}", .{caller.transport});
+        if (std.mem.findScalar(TransportType, entry.transports, caller.transport) == null) {
+            const msg = try handler_alloc.print("Method not found for transport {t}", .{caller.transport});
             return try jv.errorResponse(alloc, id, -32601, msg);
         }
         const src: ?std.json.ObjectMap = switch (obj.get("params") orelse std.json.Value{ .object = .empty }) {
@@ -730,7 +730,7 @@ test "unauthenticated callers cannot run auth_required methods" {
         \\{"jsonrpc":"2.0","method":"open","id":2}
     , .{});
     const ok = try d.handleParsedRoot(anon, root, a);
-    try std.testing.expect(std.mem.indexOf(u8, ok, "\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, ok, "\"result\"") != null);
 }
 
 test "client-supplied identity keys are replaced by the caller's" {

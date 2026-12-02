@@ -146,13 +146,13 @@ pub const Device = struct {
 
     fn dupe(self: Device, alloc: std.mem.Allocator) !Device {
         var owned = self;
-        inline for (comptime std.meta.fieldNames(Device)) |field| {
+        inline for (@typeInfo(Device).@"struct".field_names) |field| {
             const T = @TypeOf(@field(owned, field));
             if (T == []const u8) @field(owned, field) = "";
             if (T == ?[]const u8) @field(owned, field) = null;
         }
         errdefer owned.deinit(alloc);
-        inline for (comptime std.meta.fieldNames(Device)) |field| {
+        inline for (@typeInfo(Device).@"struct".field_names) |field| {
             const T = @TypeOf(@field(owned, field));
             if (T == []const u8) @field(owned, field) = try alloc.dupe(u8, @field(self, field));
             if (T == ?[]const u8) @field(owned, field) = if (@field(self, field)) |value| try alloc.dupe(u8, value) else null;
@@ -161,7 +161,7 @@ pub const Device = struct {
     }
 
     fn deinit(self: *Device, alloc: std.mem.Allocator) void {
-        inline for (comptime std.meta.fieldNames(Device)) |field| {
+        inline for (@typeInfo(Device).@"struct".field_names) |field| {
             const T = @TypeOf(@field(self, field));
             if (T == []const u8) alloc.free(@field(self, field));
             if (T == ?[]const u8) if (@field(self, field)) |value| alloc.free(value);
@@ -250,12 +250,12 @@ pub const PowerCtx = struct {
             const timer_value: ?f64 = if (cfg.get(section, "timer") != null) try configFloat(cfg, section, "timer", 0, 0.000001) else null;
             if (urls) |*u| if (cfg.get(section, "timer")) |delay| {
                 const escaped = std.fmt.alt(std.Uri.Component{ .raw = delay }, .formatEscaped);
-                if (std.mem.eql(u8, kind, "shelly")) u.off = try std.fmt.allocPrint(a, "{s}?turn=on&timer={f}", .{ u.status, escaped }) else if (std.mem.eql(u8, kind, "tasmota")) {
+                if (std.mem.eql(u8, kind, "shelly")) u.off = try a.print("{s}?turn=on&timer={f}", .{ u.status, escaped }) else if (std.mem.eql(u8, kind, "tasmota")) {
                     const address = cfg.get(section, "address").?;
                     const id = cfg.getInt(section, "output_id") catch 1;
-                    const command = try std.fmt.allocPrint(a, "Backlog Delay {s}0; Power{d} OFF", .{ delay, id });
-                    const auth = if (cfg.get(section, "password")) |password| try std.fmt.allocPrint(a, "&user=admin&password={f}", .{std.fmt.alt(std.Uri.Component{ .raw = password }, .formatEscaped)}) else "";
-                    u.off = try std.fmt.allocPrint(a, "http://{s}/cm?cmnd={f}{s}", .{ address, std.fmt.alt(std.Uri.Component{ .raw = command }, .formatEscaped), auth });
+                    const command = try a.print("Backlog Delay {s}0; Power{d} OFF", .{ delay, id });
+                    const auth = if (cfg.get(section, "password")) |password| try a.print("&user=admin&password={f}", .{std.fmt.alt(std.Uri.Component{ .raw = password }, .formatEscaped)}) else "";
+                    u.off = try a.print("http://{s}/cm?cmnd={f}{s}", .{ address, std.fmt.alt(std.Uri.Component{ .raw = command }, .formatEscaped), auth });
                 }
             };
             for ([_][]const u8{ "request_template", "response_template" }) |option| if (cfg.get(section, option)) |source| {
@@ -278,7 +278,7 @@ pub const PowerCtx = struct {
                 .off_when_shutdown = try configBool(cfg, section, "off_when_shutdown", false),
                 .off_when_shutdown_delay = shutdown_delay,
                 .on_when_job_queued = try configBool(cfg, section, if (cfg.get(section, "on_when_upload_queued") != null) "on_when_upload_queued" else "on_when_job_queued", false),
-                .bound_services = try std.fmt.allocPrint(a, "{s},{s}", .{ services, service }),
+                .bound_services = try a.print("{s},{s}", .{ services, service }),
                 .restart_klipper_when_powered = try configBool(cfg, section, "restart_klipper_when_powered", false),
                 .restart_delay = restart_delay,
                 .restrict_action_processing = try configBool(cfg, section, "restrict_action_processing", true),
@@ -681,7 +681,7 @@ const GenericRequest = struct {
 
     fn addHeader(self: *GenericRequest, name: []const u8, value: []const u8) templates.RenderError!void {
         if (name.len == 0) return error.EvalError;
-        for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return error.EvalError;
+        for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return error.EvalError;
         for (value) |byte| if ((byte < 32 and byte != '\t') or byte == 127) return error.EvalError;
         try self.headers.append(self.alloc, .{ .name = try self.alloc.dupe(u8, name), .value = try self.alloc.dupe(u8, value) });
     }
@@ -760,27 +760,27 @@ pub const ProtoUrls = struct { on: []const u8, off: []const u8, status: []const 
 pub fn tasmotaUrls(alloc: std.mem.Allocator, address: []const u8, output_id: i64, password: ?[]const u8) !ProtoUrls {
     const auth = if (password != null) "&user=admin&password=" else "";
     const escaped = std.fmt.alt(std.Uri.Component{ .raw = password orelse "" }, .formatEscaped);
-    const on = try std.fmt.allocPrint(alloc, "http://{s}/cm?cmnd=Power{d}%20ON{s}{f}", .{ address, output_id, auth, escaped });
+    const on = try alloc.print("http://{s}/cm?cmnd=Power{d}%20ON{s}{f}", .{ address, output_id, auth, escaped });
     errdefer alloc.free(on);
-    const off = try std.fmt.allocPrint(alloc, "http://{s}/cm?cmnd=Power{d}%20OFF{s}{f}", .{ address, output_id, auth, escaped });
+    const off = try alloc.print("http://{s}/cm?cmnd=Power{d}%20OFF{s}{f}", .{ address, output_id, auth, escaped });
     errdefer alloc.free(off);
     return .{
         .on = on,
         .off = off,
-        .status = try std.fmt.allocPrint(alloc, "http://{s}/cm?cmnd=Power{d}{s}{f}", .{ address, output_id, auth, escaped }),
+        .status = try alloc.print("http://{s}/cm?cmnd=Power{d}{s}{f}", .{ address, output_id, auth, escaped }),
     };
 }
 
 /// Shelly Gen1 relay URLs (Moonraker shelly.py): /relay/<id>?turn=<on|off>.
 pub fn shellyUrls(alloc: std.mem.Allocator, address: []const u8, output_id: i64) !ProtoUrls {
-    const on = try std.fmt.allocPrint(alloc, "http://{s}/relay/{d}?turn=on", .{ address, output_id });
+    const on = try alloc.print("http://{s}/relay/{d}?turn=on", .{ address, output_id });
     errdefer alloc.free(on);
-    const off = try std.fmt.allocPrint(alloc, "http://{s}/relay/{d}?turn=off", .{ address, output_id });
+    const off = try alloc.print("http://{s}/relay/{d}?turn=off", .{ address, output_id });
     errdefer alloc.free(off);
     return .{
         .on = on,
         .off = off,
-        .status = try std.fmt.allocPrint(alloc, "http://{s}/relay/{d}", .{ address, output_id }),
+        .status = try alloc.print("http://{s}/relay/{d}", .{ address, output_id }),
     };
 }
 
@@ -805,8 +805,8 @@ pub fn parseStatus(alloc: std.mem.Allocator, type_str: []const u8, body: []const
         }
         return null;
     }
-    const has_on = std.mem.indexOf(u8, body, "\"on\"") != null or std.mem.indexOf(u8, body, "ON") != null;
-    const has_off = std.mem.indexOf(u8, body, "\"off\"") != null or std.mem.indexOf(u8, body, "OFF") != null;
+    const has_on = std.mem.find(u8, body, "\"on\"") != null or std.mem.find(u8, body, "ON") != null;
+    const has_off = std.mem.find(u8, body, "\"off\"") != null or std.mem.find(u8, body, "OFF") != null;
     if (has_on == has_off) return null;
     return has_on;
 }
@@ -910,7 +910,7 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         if (err != error.DeviceRequestFailed) return err;
         const failed = ctx.findDevice(dev_name) orelse return error.NotFound;
         if (params.object.get(jsonrpc.method_key) == null) return err;
-        const message = try std.fmt.allocPrint(alloc, "Error Setting Device Status: {s} to {s}: {s}", .{ dev_name, failed.requested_state orelse action, failed.request_error orelse "DeviceRequestFailed" });
+        const message = try alloc.print("Error Setting Device Status: {s} to {s}: {s}", .{ dev_name, failed.requested_state orelse action, failed.request_error orelse "DeviceRequestFailed" });
         try jsonrpc.setErrorReply(alloc, params, .bad_request, message);
         return error.UpstreamRequestFailed;
     };
@@ -1106,7 +1106,7 @@ pub const DeviceDouble = struct {
     }
 
     pub fn url(self: *const DeviceDouble, buf: []u8, path: []const u8) ![]const u8 {
-        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}{s}", .{ self.server.socket.address.getPort(), path });
+        return std.mem.print(buf, "http://127.0.0.1:{d}{s}", .{ self.server.socket.address.getPort(), path });
     }
 
     pub fn serveOne(self: *DeviceDouble) void {
@@ -1552,7 +1552,7 @@ test "fuzz_single_device: arbitrary params never crash handleSingleDevice" {
             const name = name_buf[0..@min(8, buf[0] % 16 + 1)];
             const actions = [_][]const u8{ "on", "off", "toggle", "status", "banana", "" };
             const action = actions[buf[1] % actions.len];
-            const params_str = try std.fmt.allocPrint(a, "{{\"device\":\"{s}\",\"action\":\"{s}\"}}", .{ name, action });
+            const params_str = try a.print("{{\"device\":\"{s}\",\"action\":\"{s}\"}}", .{ name, action });
             const pv = try std.json.parseFromSlice(std.json.Value, a, params_str, .{});
             _ = handleSingleDevice(@ptrCast(&ctx), pv.value, a) catch {};
         }
@@ -1575,7 +1575,7 @@ test "fuzz_batch: arbitrary batch params never crash handleOn/Off/Status" {
             // Alternate between known and unknown device names.
             const names = [_][]const u8{ "psu", "fan", "unknown", "" };
             const nm = names[buf[0] % names.len];
-            const params_str = try std.fmt.allocPrint(a, "{{\"{s}\":null}}", .{nm});
+            const params_str = try a.print("{{\"{s}\":null}}", .{nm});
             const pv = std.json.parseFromSlice(std.json.Value, a, params_str, .{}) catch return;
             _ = handleOn(@ptrCast(&ctx), pv.value, a) catch {};
             _ = handleOff(@ptrCast(&ctx), pv.value, a) catch {};
@@ -1756,7 +1756,7 @@ test "fuzz processRequest: never panics, handles all action states" {
             var ctx = PowerCtx.init(a, null);
             defer ctx.deinit();
 
-            const name = try std.fmt.allocPrint(a, "d_{d}", .{buf[0] % 16});
+            const name = try a.print("d_{d}", .{buf[0] % 16});
             ctx.addDevice(.{ .name = name, .type_str = "gpio", .state = if (buf[1] % 2 == 0) "on" else "off", .locked_while_printing = false }) catch return;
 
             const dev = ctx.findDevice(name) orelse return;
@@ -2033,7 +2033,7 @@ test "remote power force bypasses the printing lock only on the internal method"
     try registerPower(&reg, &ctx);
     const request = try objParams(a, "{\"jsonrpc\":\"2.0\",\"method\":\"set_device_power\",\"params\":{\"device\":\"psu\",\"state\":false,\"force\":true},\"id\":1}");
     const response = try dispatcher.handleParsedRoot(.{ .transport = .WEBSOCKET }, request, a);
-    try testing.expect(std.mem.indexOf(u8, response, "Method not found for transport") != null);
+    try testing.expect(std.mem.find(u8, response, "Method not found for transport") != null);
     try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
 }
 
@@ -2111,7 +2111,7 @@ test "request template method calls cannot retain more than the request memory b
     defer arena.deinit();
     const a = arena.allocator();
     const target: [1024]u8 = @splat('x');
-    const source = try std.fmt.allocPrint(a, "{{% for i in range(1000) %}}{{% do http_request.set_url('{s}') %}}{{% endfor %}}", .{target});
+    const source = try a.print("{{% for i in range(1000) %}}{{% do http_request.set_url('{s}') %}}{{% endfor %}}", .{target});
     try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = "invalid", .request_template = source, .response_template = "on" });
     try testing.expectError(error.OutOfMemory, ctx.genericRequest(a, "plug", "on"));
 }
@@ -2130,8 +2130,8 @@ test "fuzz generic request wrapper rejects unsafe header bytes" {
             const method = methods[bytes[0] % methods.len];
             _ = GenericRequest.call(&request, method, &.{ .{ .string = bytes[0..32] }, .{ .string = bytes[32..] } }, .empty, arena.allocator()) catch {};
             request.addHeader(bytes[0..32], bytes[32..]) catch return;
-            try testing.expect(std.mem.indexOfAny(u8, request.headers.items[0].name, "\r\n") == null);
-            try testing.expect(std.mem.indexOfAny(u8, request.headers.items[0].value, "\r\n") == null);
+            try testing.expect(std.mem.findAny(u8, request.headers.items[0].name, "\r\n") == null);
+            try testing.expect(std.mem.findAny(u8, request.headers.items[0].value, "\r\n") == null);
         }
     }.run, .{});
 }
@@ -2195,7 +2195,7 @@ test "fuzz power config validates numeric and template fields without leaking" {
             defer arena.deinit();
             var cfg = Config.init(testing.allocator);
             defer cfg.deinit();
-            const source = try std.fmt.allocPrint(arena.allocator(), "[power test]\npin: gpio2\ntimer: {s}\nresponse_template: {s}\n", .{ bytes[0..16], bytes[16..] });
+            const source = try arena.allocator().print("[power test]\npin: gpio2\ntimer: {s}\nresponse_template: {s}\n", .{ bytes[0..16], bytes[16..] });
             cfg.parseString(source, "test") catch return;
             var ctx = PowerCtx.init(testing.allocator, null);
             defer ctx.deinit();

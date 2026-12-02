@@ -32,7 +32,7 @@ comptime {
 /// Caller closes the returned handle through std.Io. Unavailable interfaces
 /// return null, preserving the empty discovery result on hosts without CAN.
 pub fn open(io: Io, interface: []const u8) !?Io.File {
-    if (std.mem.indexOfScalar(u8, interface, 0) != null) return error.InvalidParams;
+    if (std.mem.findScalar(u8, interface, 0) != null) return error.InvalidParams;
     const name = Io.net.Interface.Name.fromSlice(interface) catch return null;
     const resolved = name.resolve(io) catch |err| switch (err) {
         error.Canceled => return err,

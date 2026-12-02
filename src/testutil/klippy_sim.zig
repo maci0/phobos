@@ -139,8 +139,8 @@ pub const KlippySim = struct {
 
     fn runTask(self: *Self) void {
         defer self.running.store(false, .release);
-        var task_gpa: std.heap.DebugAllocator(.{}) = .init;
-        defer if (task_gpa.deinit() == .leak) std.log.err("KlippySim: the task leaked memory", .{});
+        var task_gpa = std.heap.SafeAllocator.init(std.heap.smp_allocator, .{});
+        defer if (task_gpa.deinit() != 0) std.log.err("KlippySim: the task leaked memory", .{});
         const alloc = task_gpa.allocator();
 
         const io = self.io.?;
@@ -196,7 +196,7 @@ pub const KlippySim = struct {
                 const state_str: []const u8 = if (is_ready) "ready" else "startup";
                 const id_str: []const u8 = idStrVal(id);
                 var buf: [512]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"state\":\"{s}\",\"state_message\":\"Printer is ready\",\"software_version\":\"v0.12.0-sim\",\"hostname\":\"sim\"}}}}",
                     .{ id_str, state_str },
@@ -207,7 +207,7 @@ pub const KlippySim = struct {
             } else if (std.mem.eql(u8, method, "objects/subscribe")) {
                 const id_str: []const u8 = idStrVal(id);
                 var buf: [128]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"eventtime\":0.0,\"status\":{{}}}}}}",
                     .{id_str},
@@ -219,7 +219,7 @@ pub const KlippySim = struct {
                 // here: the client skips the second subscribe and stays ready.
                 const id_str: []const u8 = idStrVal(id);
                 var buf: [256]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"eventtime\":1.0,\"status\":{{\"heaters\":{{\"available_sensors\":[],\"available_monitors\":[]}}}}}}}}",
                     .{id_str},
@@ -228,7 +228,7 @@ pub const KlippySim = struct {
             } else if (std.mem.eql(u8, method, "gcode/subscribe_output")) {
                 const id_str: []const u8 = idStrVal(id);
                 var buf: [128]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{}}}}",
                     .{id_str},
@@ -276,15 +276,15 @@ pub const KlippySim = struct {
                 var buf: [256]u8 = undefined;
                 // Klipper answers an error object; Moonraker forwards its message.
                 // The print macro embeds the filename, so match it anywhere.
-                const busy = std.mem.indexOf(u8, script, "SD_BUSY") != null;
+                const busy = std.mem.find(u8, script, "SD_BUSY") != null;
                 const resp = if (busy)
-                    std.fmt.bufPrint(
+                    std.mem.print(
                         &buf,
                         "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"error\":{{\"code\":400,\"message\":\"SD busy\"}}}}",
                         .{id_str},
                     ) catch continue
                 else
-                    std.fmt.bufPrint(
+                    std.mem.print(
                         &buf,
                         "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":\"ok\"}}",
                         .{id_str},
@@ -294,7 +294,7 @@ pub const KlippySim = struct {
 
                 resp_id += 1;
                 var gr_buf: [256]u8 = undefined;
-                const gr = std.fmt.bufPrint(
+                const gr = std.mem.print(
                     &gr_buf,
                     "{{\"jsonrpc\":\"2.0\",\"method\":\"process_gcode_response\",\"id\":\"{d}\",\"params\":\"ok\"}}",
                     .{resp_id},
@@ -311,7 +311,7 @@ pub const KlippySim = struct {
             } else if (std.mem.eql(u8, method, "emergency_stop")) {
                 const id_str: []const u8 = idStrVal(id);
                 var buf: [256]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":\"ok\"}}",
                     .{id_str},
@@ -320,7 +320,7 @@ pub const KlippySim = struct {
             } else if (std.mem.startsWith(u8, method, "pause_resume/")) {
                 const id_str: []const u8 = idStrVal(id);
                 var buf: [256]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":\"ok\"}}",
                     .{id_str},
@@ -329,7 +329,7 @@ pub const KlippySim = struct {
             } else if (std.mem.eql(u8, method, "server.info")) {
                 const id_str: []const u8 = idStrVal(id);
                 var buf: [512]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"state\":\"ready\",\"state_message\":\"sim\",\"version\":\"v0.12.0-sim\",\"hostname\":\"sim\"}}}}",
                     .{id_str},
@@ -345,7 +345,7 @@ pub const KlippySim = struct {
                 else
                     "null";
                 var buf: [128]u8 = undefined;
-                const resp = std.fmt.bufPrint(
+                const resp = std.mem.print(
                     &buf,
                     "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{s}}}",
                     .{ id_str, result },
@@ -388,7 +388,7 @@ const testing = std.testing;
 
 /// `name` inside `tmp`, relative to the cwd (short enough for `sun_path`).
 fn tmpSocketPath(buf: []u8, tmp: *const testing.TmpDir, name: []const u8) ![]u8 {
-    return std.fmt.bufPrint(buf, "{s}/{s}/{s}", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path, name });
+    return std.mem.print(buf, "{s}/{s}/{s}", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path, name });
 }
 
 test "KlippySim: init/deinit" {

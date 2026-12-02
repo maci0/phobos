@@ -77,11 +77,11 @@ pub const Settings = struct {
 };
 
 fn validate(s: Settings) !void {
-    inline for (comptime std.meta.fieldNames(Settings)) |name| {
+    inline for (@typeInfo(Settings).@"struct".field_names) |name| {
         const T = @FieldType(Settings, name);
         const v = @field(s, name);
         if (T == []const u8) {
-            if (v.len > max_setting_bytes or !std.unicode.utf8ValidateSlice(v) or std.mem.indexOfScalar(u8, v, 0) != null) return error.InvalidParams;
+            if (v.len > max_setting_bytes or !std.unicode.utf8ValidateSlice(v) or std.mem.findScalar(u8, v, 0) != null) return error.InvalidParams;
         } else if (T == f64) {
             if (!std.math.isFinite(v)) return error.InvalidParams;
         }
@@ -95,7 +95,7 @@ fn validate(s: Settings) !void {
     const uri = std.Uri.parse(s.snapshoturl) catch return error.InvalidParams;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.InvalidParams;
     if (uri.host == null) return error.InvalidParams;
-    if (std.mem.indexOfAny(u8, s.time_format_code, "/\\\r\n") != null) return error.InvalidParams;
+    if (std.mem.findAny(u8, s.time_format_code, "/\\\r\n") != null) return error.InvalidParams;
 }
 
 fn safeWord(word: []const u8) bool {
@@ -134,7 +134,7 @@ pub const Timelapse = struct {
     lifecycle: Io.Mutex = .init,
     settings: Settings = .{},
     settings_arena: ?std.heap.ArenaAllocator = null,
-    blocked: [std.meta.fieldNames(Settings).len]bool = @splat(false),
+    blocked: [@typeInfo(Settings).@"struct".field_names.len]bool = @splat(false),
     frame_path: [:0]const u8 = "",
     output_path: [:0]const u8 = "",
     ffmpeg: []const u8 = "/usr/bin/ffmpeg",
@@ -176,19 +176,19 @@ pub const Timelapse = struct {
         var s: Settings = .{};
         if (self.store) |db| {
             const saved = (try db.getItem(a, "timelapse", "config")) orelse .null;
-            if (saved == .object) inline for (comptime std.meta.fieldNames(Settings)) |name| {
+            if (saved == .object) inline for (@typeInfo(Settings).@"struct".field_names) |name| {
                 if (try params.optional(@FieldType(Settings, name), saved, name)) |v| @field(s, name) = v;
             };
         }
-        inline for (comptime std.meta.fieldNames(Settings), 0..) |name, index| {
+        inline for (@typeInfo(Settings).@"struct".field_names, 0..) |name, index| {
             const T = @FieldType(Settings, name);
             if (cfg.get("timelapse", name)) |text| {
                 @field(s, name) = if (T == []const u8) try a.dupe(u8, text) else if (T == bool) try cfg.getBoolean("timelapse", name) else if (T == i64) try cfg.getInt("timelapse", name) else try cfg.getFloat("timelapse", name);
                 self.blocked[index] = true;
             }
         }
-        if (std.mem.indexOf(u8, s.snapshoturl, "://") == null)
-            s.snapshoturl = try std.fmt.allocPrint(a, "http://localhost{s}{s}", .{ if (std.mem.startsWith(u8, s.snapshoturl, "/")) "" else "/", s.snapshoturl });
+        if (std.mem.find(u8, s.snapshoturl, "://") == null)
+            s.snapshoturl = try a.print("http://localhost{s}{s}", .{ if (std.mem.startsWith(u8, s.snapshoturl, "/")) "" else "/", s.snapshoturl });
         try validate(s);
         self.ffmpeg = try self.gpa.dupe(u8, cfg.get("timelapse", "ffmpeg_binary_path") orelse self.ffmpeg);
         self.ffmpeg_owned = true;
@@ -250,13 +250,13 @@ pub const Timelapse = struct {
             }
         }
         const cam = chosen orelse return;
-        inline for (comptime std.meta.fieldNames(Settings), 0..) |name, index| {
+        inline for (@typeInfo(Settings).@"struct".field_names, 0..) |name, index| {
             if (!self.blocked[index]) {
                 if (comptime std.mem.eql(u8, name, "snapshoturl")) {
                     if (cam.snapshot_url.len != 0) s.snapshoturl = if (std.mem.startsWith(u8, cam.snapshot_url, "/"))
-                        try std.fmt.allocPrint(a, "http://localhost{s}", .{cam.snapshot_url})
-                    else if (std.mem.indexOf(u8, cam.snapshot_url, "://") == null)
-                        try std.fmt.allocPrint(a, "http://localhost/{s}", .{cam.snapshot_url})
+                        try a.print("http://localhost{s}", .{cam.snapshot_url})
+                    else if (std.mem.find(u8, cam.snapshot_url, "://") == null)
+                        try a.print("http://localhost/{s}", .{cam.snapshot_url})
                     else
                         try a.dupe(u8, cam.snapshot_url);
                 }
@@ -371,7 +371,7 @@ pub const Timelapse = struct {
 
     pub fn setup(self: *Timelapse, a: Allocator) !void {
         const s = try self.settingsCopy(a);
-        const script = try std.fmt.allocPrint(a, "_SET_TIMELAPSE_SETUP ENABLE={s} VERBOSE={s} PARK_ENABLE={s} PARK_POS={s} CUSTOM_POS_X={d} CUSTOM_POS_Y={d} CUSTOM_POS_DZ={d} TRAVEL_SPEED={d} RETRACT_SPEED={d} EXTRUDE_SPEED={d} RETRACT_DISTANCE={d} EXTRUDE_DISTANCE={d} PARK_TIME={d} FW_RETRACT={s}", .{
+        const script = try a.print("_SET_TIMELAPSE_SETUP ENABLE={s} VERBOSE={s} PARK_ENABLE={s} PARK_POS={s} CUSTOM_POS_X={d} CUSTOM_POS_Y={d} CUSTOM_POS_DZ={d} TRAVEL_SPEED={d} RETRACT_SPEED={d} EXTRUDE_SPEED={d} RETRACT_DISTANCE={d} EXTRUDE_DISTANCE={d} PARK_TIME={d} FW_RETRACT={s}", .{
             boolWord(s.enabled), boolWord(s.gcode_verbose), boolWord(s.parkhead), s.parkpos, s.park_custom_pos_x, s.park_custom_pos_y, s.park_custom_pos_dz, s.park_travel_speed, s.park_retract_speed, s.park_extrude_speed, s.park_retract_distance, s.park_extrude_distance, s.park_time, boolWord(s.fw_retract),
         });
         try self.gcode(a, script);
@@ -383,7 +383,7 @@ pub const Timelapse = struct {
     }
     fn hyperlapse(self: *Timelapse, a: Allocator, s: Settings) !void {
         if (s.enabled and std.mem.eql(u8, s.mode, "hyperlapse") and @as(f64, @floatFromInt(s.hyperlapse_cycle)) - s.park_time >= 1)
-            try self.gcode(a, try std.fmt.allocPrint(a, "HYPERLAPSE ACTION=START CYCLE={d}", .{s.hyperlapse_cycle}));
+            try self.gcode(a, try a.print("HYPERLAPSE ACTION=START CYCLE={d}", .{s.hyperlapse_cycle}));
     }
     pub fn beginPrint(self: *Timelapse, a: Allocator) !void {
         if (!self.lifecycle.tryLock()) return;
@@ -471,7 +471,7 @@ pub const Timelapse = struct {
         try atomic.link(self.io);
         self.framecount += 1;
         self.lastframe = next;
-        const value = try json(a, .{ .action = "newframe", .status = "success", .frame = try std.fmt.allocPrint(a, "{d}", .{self.framecount}), .framefile = name });
+        const value = try json(a, .{ .action = "newframe", .status = "success", .frame = try a.print("{d}", .{self.framecount}), .framefile = name });
         // Emit after releasing state; Core callbacks may inspect it.
         self.mutex.unlock(self.io);
         self.emit(a, value);
@@ -514,8 +514,8 @@ pub const Timelapse = struct {
         defer out.close(self.io);
         try self.checkSpace(out, dir, frames);
         const base = try self.outputName(a, out, status, s.time_format_code, ".mp4");
-        const video_name = try std.fmt.allocPrint(a, "{s}.mp4", .{base});
-        const preview_name = try std.fmt.allocPrint(a, "{s}.jpg", .{base});
+        const video_name = try a.print("{s}.mp4", .{base});
+        const preview_name = try a.print("{s}.jpg", .{base});
         var video = try out.createFileAtomic(self.io, video_name, .{ .replace = true });
         defer video.deinit(self.io);
         const video_path = try std.fs.path.join(a, &.{ self.output_path, &std.fmt.hex(video.file_basename_hex) });
@@ -541,13 +541,13 @@ pub const Timelapse = struct {
         const framecount = frames.len + duplicates.items.len;
         const fps = if (s.variable_fps) std.math.clamp(@divTrunc(@as(i64, @intCast(framecount)), s.targetlength), s.variable_fps_min, s.variable_fps_max) else s.output_framerate;
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-r", try std.fmt.allocPrint(a, "{d}", .{fps}), "-start_number", try std.fmt.allocPrint(a, "{d}", .{frameNumber(frames[0]).?}), "-i", try std.fs.path.join(a, &.{ self.frame_path, "frame%06d.jpg" }) });
+        try argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-r", try a.print("{d}", .{fps}), "-start_number", try a.print("{d}", .{frameNumber(frames[0]).?}), "-i", try std.fs.path.join(a, &.{ self.frame_path, "frame%06d.jpg" }) });
         const filter = try videoFilter(a, s);
         if (filter.len != 0) try argv.appendSlice(a, &.{ "-vf", filter });
-        try argv.appendSlice(a, &.{ "-threads", "1", "-preset", "ultrafast", "-g", "5", "-crf", try std.fmt.allocPrint(a, "{d}", .{s.constant_rate_factor}), "-vcodec", "libx264", "-pix_fmt", s.pixelformat, "-an" });
+        try argv.appendSlice(a, &.{ "-threads", "1", "-preset", "ultrafast", "-g", "5", "-crf", try a.print("{d}", .{s.constant_rate_factor}), "-vcodec", "libx264", "-pix_fmt", s.pixelformat, "-an" });
         try argv.appendSlice(a, try extraArguments(a, s.extraoutputparams));
         try argv.appendSlice(a, &.{ "-f", "mp4", video_path, "-y" });
-        const started = try json(a, .{ .action = "render", .status = "started", .framecount = try std.fmt.allocPrint(a, "{d}", .{framecount}), .settings = .{ .framerate = fps, .crf = s.constant_rate_factor, .pixelformat = s.pixelformat } });
+        const started = try json(a, .{ .action = "render", .status = "started", .framecount = try a.print("{d}", .{framecount}), .settings = .{ .framerate = fps, .crf = s.constant_rate_factor, .pixelformat = s.pixelformat } });
         self.emit(a, started);
         self.console(a, "// Timelapse: video generation started");
         const output = try self.runCancelable(a, argv.items);
@@ -596,7 +596,7 @@ pub const Timelapse = struct {
             defer self.mutex.unlock(self.io);
             break :blk try a.dupe(u8, if (self.finalizing and self.final_filename_len != 0) self.final_filename[0..self.final_filename_len] else string(field(field(status, "print_stats"), "filename")));
         };
-        const value = try json(a, .{ .action = "render", .status = "success", .filename = video_name, .printfile = printfile, .msg = try std.fmt.allocPrint(a, "Rendering Video successful: {s}", .{video_name}) });
+        const value = try json(a, .{ .action = "render", .status = "success", .filename = video_name, .printfile = printfile, .msg = try a.print("Rendering Video successful: {s}", .{video_name}) });
         self.emit(a, value);
         self.console(a, "// Timelapse: video generation finished");
         return value;
@@ -751,7 +751,7 @@ pub const Timelapse = struct {
         defer out.close(self.io);
         try self.checkSpace(out, dir, frames);
         const base = try self.outputName(a, out, status, s.time_format_code, "_frames.zip");
-        const name = try std.fmt.allocPrint(a, "{s}_frames.zip", .{base});
+        const name = try a.print("{s}_frames.zip", .{base});
         var atomic = try out.createFileAtomic(self.io, name, .{ .replace = true });
         defer atomic.deinit(self.io);
         var buffer: [32768]u8 = undefined;
@@ -819,14 +819,14 @@ pub const Timelapse = struct {
         var time: [128]u8 = undefined;
         const time_len = phobos_local_strftime(clock.wallSecondsInt(self.io), &time, time.len, try a.dupeSentinel(u8, format, 0));
         if (time_len == 0) return error.InvalidTimeFormat;
-        if (std.mem.indexOfAny(u8, time[0..time_len], "/\\\r\n\x00") != null) return error.InvalidTimeFormat;
-        const stem = try std.fmt.allocPrint(a, "timelapse_{s}_{s}", .{ safe[0..count], time[0..time_len] });
+        if (std.mem.findAny(u8, time[0..time_len], "/\\\r\n\x00") != null) return error.InvalidTimeFormat;
+        const stem = try a.print("timelapse_{s}_{s}", .{ safe[0..count], time[0..time_len] });
         for (0..max_collision_attempts) |index| {
-            const candidate = if (index == 0) stem else try std.fmt.allocPrint(a, "{s}_{d}", .{ stem, index + 1 });
-            const name = try std.fmt.allocPrint(a, "{s}{s}", .{ candidate, suffix });
+            const candidate = if (index == 0) stem else try a.print("{s}_{d}", .{ stem, index + 1 });
+            const name = try a.print("{s}{s}", .{ candidate, suffix });
             dir.access(self.io, name, .{}) catch |err| switch (err) {
                 error.FileNotFound => {
-                    const preview = try std.fmt.allocPrint(a, "{s}.jpg", .{candidate});
+                    const preview = try a.print("{s}.jpg", .{candidate});
                     dir.access(self.io, preview, .{}) catch |preview_err| switch (preview_err) {
                         error.FileNotFound => return candidate,
                         else => return preview_err,
@@ -845,7 +845,7 @@ fn boolWord(value: bool) []const u8 {
 }
 fn expandedPath(a: Allocator, path: []const u8, datadir: []const u8, home: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, path, "~/")) return std.fs.path.join(a, &.{ home, path[2..] });
-    return std.fs.path.resolve(a, &.{ datadir, path });
+    return std.fs.path.resolveAlloc(a, &.{ datadir, path });
 }
 fn frameNumber(name: []const u8) ?u32 {
     if (name.len != "frame000001.jpg".len or !std.mem.startsWith(u8, name, "frame") or !std.mem.endsWith(u8, name, ".jpg")) return null;
@@ -854,7 +854,7 @@ fn frameNumber(name: []const u8) ?u32 {
     return if (n == 0) null else n;
 }
 fn frameName(a: Allocator, number: u32) ![]const u8 {
-    return std.fmt.allocPrint(a, "frame{d:0>6}.jpg", .{number});
+    return a.print("frame{d:0>6}.jpg", .{number});
 }
 fn copyContents(io: Io, input: Io.File, output: Io.File) !void {
     var read_buffer: [32768]u8 = undefined;
@@ -870,7 +870,7 @@ fn videoFilter(a: Allocator, s: Settings) ![]const u8 {
         180 => "hflip,vflip",
         270 => if (s.flip_y) "transpose=0" else "transpose=2",
         0 => if (s.flip_x and s.flip_y) "hflip,vflip" else if (s.flip_x) "hflip" else if (s.flip_y) "vflip" else "",
-        else => try std.fmt.allocPrint(a, "rotate={d}", .{@as(f64, @floatFromInt(s.rotation)) * std.math.pi / 180}),
+        else => try a.print("rotate={d}", .{@as(f64, @floatFromInt(s.rotation)) * std.math.pi / 180}),
     };
 }
 fn safeOutput(a: Allocator, text: []const u8) ![]const u8 {
@@ -977,7 +977,7 @@ pub fn handleSettings(raw: *anyopaque, args: Value, a: Allocator) anyerror!Value
     defer owned.deinit();
     var s = try self.settingsCopy(owned.allocator());
     if (post) {
-        inline for (comptime std.meta.fieldNames(Settings), 0..) |name, index| {
+        inline for (@typeInfo(Settings).@"struct".field_names, 0..) |name, index| {
             const T = @FieldType(Settings, name);
             if (!std.mem.eql(u8, name, "snapshoturl") and !self.blocked[index]) {
                 if (try params.optional(T, args, name)) |v| @field(s, name) = if (T == []const u8) try owned.allocator().dupe(u8, v) else v;
@@ -995,7 +995,7 @@ pub fn handleSettings(raw: *anyopaque, args: Value, a: Allocator) anyerror!Value
     }
     var result = try json(a, s);
     var blocked: std.json.Array = .init(a);
-    inline for (comptime std.meta.fieldNames(Settings), 0..) |name, index| if (self.blocked[index]) try blocked.append(.{ .string = name });
+    inline for (@typeInfo(Settings).@"struct".field_names, 0..) |name, index| if (self.blocked[index]) try blocked.append(.{ .string = name });
     try result.object.put(a, "blockedsettings", .{ .array = blocked });
     return result;
 }
@@ -1024,7 +1024,7 @@ pub fn register(reg: *registry.Registry, self: *Timelapse) !void {
 }
 
 const Fixture = struct {
-    allocator: std.heap.DebugAllocator(.{}) = .init,
+    allocator: std.heap.SafeAllocator = .init(std.heap.smp_allocator, .{}),
     tmp: std.testing.TmpDir,
     ctx: Timelapse,
     rpc_calls: usize = 0,
@@ -1059,7 +1059,7 @@ const Fixture = struct {
     fn deinit(self: *Fixture) void {
         self.ctx.deinit();
         self.tmp.cleanup();
-        std.testing.expectEqual(.ok, self.allocator.deinit()) catch @panic("timelapse fixture leaked");
+        std.testing.expectEqual(@as(usize, 0), self.allocator.deinit()) catch @panic("timelapse fixture leaked");
         std.testing.allocator.destroy(self);
     }
     fn rpc(raw: *anyopaque, a: Allocator, method: []const u8, args: Value) !Value {
@@ -1073,8 +1073,8 @@ const Fixture = struct {
             .@"gcode_macro TIMELAPSE_PRINT" = .{ .enable = true },
         } });
         const script = string(field(args, "script"));
-        if (std.mem.indexOf(u8, script, "MACRO=TIMELAPSE_TAKE_FRAME") != null) self.parked_releases += 1;
-        if (std.mem.indexOf(u8, script, "MACRO=TIMELAPSE_RENDER") != null) self.render_releases += 1;
+        if (std.mem.find(u8, script, "MACRO=TIMELAPSE_TAKE_FRAME") != null) self.parked_releases += 1;
+        if (std.mem.find(u8, script, "MACRO=TIMELAPSE_RENDER") != null) self.render_releases += 1;
         if (std.mem.startsWith(u8, script, "HYPERLAPSE ACTION=START")) self.start_hyperlapse += 1;
         return .null;
     }
@@ -1292,7 +1292,7 @@ test "snapshot HTTP streams bounded bodies and preserves failed destinations" {
         defer task.cancel(aio);
         var output = try f.tmp.dir.createFileAtomic(aio, "snapshot.jpg", .{ .replace = true });
         defer output.deinit(aio);
-        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/snapshot", .{server.socket.address.getPort()});
+        const url = try a.print("http://127.0.0.1:{d}/snapshot", .{server.socket.address.getPort()});
         if (size > max_snapshot_bytes) {
             try std.testing.expectError(error.SnapshotTooLarge, downloadSnapshot(null, a, aio, url, output.file));
         } else {

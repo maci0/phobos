@@ -109,8 +109,8 @@ pub const StatusCtx = struct {
         const config: Config = .{
             .arena = undefined,
             .selectors = try jv.deepCopy(alloc, options.status_objects),
-            .topic = try std.fmt.allocPrint(alloc, "{s}/klipper/status", .{options.instance_name}),
-            .state_prefix = try std.fmt.allocPrint(alloc, "{s}/klipper/state", .{options.instance_name}),
+            .topic = try alloc.print("{s}/klipper/status", .{options.instance_name}),
+            .state_prefix = try alloc.print("{s}/klipper/state", .{options.instance_name}),
             .qos = options.default_qos,
             .interval = options.status_interval,
             .split = options.publish_split_status,
@@ -352,7 +352,7 @@ pub const StatusCtx = struct {
                 while (fields.next()) |field| {
                     _ = frame_arena.reset(.retain_capacity);
                     const frame_alloc = frame_arena.allocator();
-                    const topic = try std.fmt.allocPrint(frame_alloc, "{s}/{s}/{s}", .{ cfg.state_prefix, object.key_ptr.*, field.key_ptr.* });
+                    const topic = try frame_alloc.print("{s}/{s}/{s}", .{ cfg.state_prefix, object.key_ptr.*, field.key_ptr.* });
                     try mqtt_proto.validateTopicName(topic);
                     const payload = try std.json.Stringify.valueAlloc(frame_alloc, .{ .eventtime = eventtime, .value = field.value_ptr.* }, .{});
                     try publisher(context, topic, payload, cfg.qos, true);

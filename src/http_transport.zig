@@ -136,8 +136,8 @@ const callHandler = jsonrpc.callHandlerTramp;
 /// Strip an optional query string and fragment from an HTTP target, returning
 /// just the path component used for route matching.
 pub fn pathOf(target: []const u8) []const u8 {
-    const q = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-    const h = std.mem.indexOfScalar(u8, target, '#') orelse target.len;
+    const q = std.mem.findScalar(u8, target, '?') orelse target.len;
+    const h = std.mem.findScalar(u8, target, '#') orelse target.len;
     return target[0..@min(q, h)];
 }
 
@@ -146,17 +146,17 @@ pub fn pathOf(target: []const u8) []const u8 {
 /// use request-arena storage when decoding is needed, otherwise borrow `target`.
 /// Form query strings decode '+' as a space; URL paths keep literal '+'.
 pub fn queryParams(alloc: std.mem.Allocator, target: []const u8) !std.json.Value {
-    const q_idx = std.mem.indexOfScalar(u8, target, '?') orelse return .null;
+    const q_idx = std.mem.findScalar(u8, target, '?') orelse return .null;
     var query = target[q_idx + 1 ..];
     // Drop a trailing fragment if present.
-    if (std.mem.indexOfScalar(u8, query, '#')) |h| query = query[0..h];
+    if (std.mem.findScalar(u8, query, '#')) |h| query = query[0..h];
     if (query.len == 0) return .null;
 
     var obj: std.json.ObjectMap = .empty;
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |pair| {
         if (pair.len == 0) continue;
-        const eq = std.mem.indexOfScalar(u8, pair, '=');
+        const eq = std.mem.findScalar(u8, pair, '=');
         const key = if (eq) |e| pair[0..e] else pair;
         const value = if (eq) |e| pair[e + 1 ..] else "";
         if (key.len == 0) continue;
@@ -168,7 +168,7 @@ pub fn queryParams(alloc: std.mem.Allocator, target: []const u8) !std.json.Value
 
 /// Returned storage belongs to the request arena or borrows `encoded`.
 fn decodeUriPart(alloc: std.mem.Allocator, encoded: []const u8, form: bool) ![]const u8 {
-    const text = if (form and std.mem.indexOfScalar(u8, encoded, '+') != null) blk: {
+    const text = if (form and std.mem.findScalar(u8, encoded, '+') != null) blk: {
         const copy = try alloc.dupe(u8, encoded);
         std.mem.replaceScalar(u8, copy, '+', ' ');
         break :blk copy;
@@ -220,7 +220,7 @@ pub fn handleRedirect(target: []const u8, body: []const u8, alloc: std.mem.Alloc
         } else |_| {}
     }
 
-    if (url) |u| return errorResponse(alloc, .bad_request, try std.fmt.allocPrint(alloc, "Unauthorized URL redirect: {s}", .{u}));
+    if (url) |u| return errorResponse(alloc, .bad_request, try alloc.print("Unauthorized URL redirect: {s}", .{u}));
     return errorResponse(alloc, .bad_request, "No url argument provided");
 }
 
@@ -355,8 +355,8 @@ pub fn connHandler(ctx: *anyopaque, _: Io, stream: net.Stream) void {
 /// The client address of a socket peer, without the port.
 fn peerAddress(buf: []u8, address: net.IpAddress) ![]const u8 {
     return switch (address) {
-        .ip4 => |ip| std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ ip.bytes[0], ip.bytes[1], ip.bytes[2], ip.bytes[3] }),
-        .ip6 => |ip| std.fmt.bufPrint(buf, "{f}", .{net.Ip6Address.Unresolved{ .bytes = ip.bytes, .interface_name = null }}),
+        .ip4 => |ip| std.mem.print(buf, "{d}.{d}.{d}.{d}", .{ ip.bytes[0], ip.bytes[1], ip.bytes[2], ip.bytes[3] }),
+        .ip6 => |ip| std.mem.print(buf, "{f}", .{net.Ip6Address.Unresolved{ .bytes = ip.bytes, .interface_name = null }}),
     };
 }
 
@@ -607,8 +607,8 @@ test "fuzz WebSocket preparation respects capacity across removals" {
 /// otherwise CORS patterns or trusted Origin IPs must allow it.
 fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx) bool {
     const o = origin orelse return true;
-    const rest = if (std.mem.indexOf(u8, o, "://")) |i| o[i + 3 ..] else o;
-    const netloc = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+    const rest = if (std.mem.find(u8, o, "://")) |i| o[i + 3 ..] else o;
+    const netloc = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
     if (host) |h| if (std.ascii.eqlIgnoreCase(netloc, h)) return true;
     return corsOriginAllowed(cors_domains, o, auth);
 }
@@ -656,7 +656,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
 /// A nonempty list also enables the trusted-Origin-IP fallback.
 fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx) bool {
     if (origin.len == 0) return false;
-    const host = if (std.mem.indexOf(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    const host = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
     for (cors_domains) |d| {
         if (std.mem.eql(u8, d, "*")) return true;
         if (std.mem.eql(u8, d, origin)) return true;
@@ -792,7 +792,7 @@ pub fn isFileServePath(path: []const u8) bool {
     if (rest.len == 0) return false;
     // First segment is the root; if there's no '/', it's just "/server/files/x"
     // which must still not collide with a reserved single-segment name.
-    const first = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
+    const first = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
     for (reserved_file_subpaths) |r| {
         if (std.mem.eql(u8, r, first)) return false;
     }
@@ -851,7 +851,7 @@ fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8
     var consumed: usize = 0;
     while (true) {
         const win = r.peekGreedy(sep.len) catch return error.MalformedUpload;
-        if (std.mem.indexOf(u8, win, sep)) |idx| {
+        if (std.mem.find(u8, win, sep)) |idx| {
             // Cap is enforced on the part content (excludes the separator) so a
             // client can neither fill the disk with a huge file part nor balloon
             // the request arena with a huge form field (CWE-400).
@@ -914,7 +914,7 @@ fn handleUploadStreaming(
     const boundary_line = std.mem.trimEnd(u8, first, "\r\n");
     // An over-long boundary would make the separator outgrow the read buffer.
     if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len > max_boundary_line) return bad(req, alloc, headers, "Invalid upload form");
-    const part_sep = try std.fmt.allocPrint(alloc, "\r\n{s}", .{boundary_line});
+    const part_sep = try alloc.print("\r\n{s}", .{boundary_line});
 
     var root_field: ?[]const u8 = null;
     var path_field: ?[]const u8 = null;
@@ -945,9 +945,9 @@ fn handleUploadStreaming(
             // stream its content straight to disk.
             const root_name = root_field orelse "gcodes";
             const req_path = if (path_field) |p|
-                try std.fmt.allocPrint(alloc, "{s}/{s}/{s}", .{ root_name, std.mem.trim(u8, p, "/"), filename })
+                try alloc.print("{s}/{s}/{s}", .{ root_name, std.mem.trim(u8, p, "/"), filename })
             else
-                try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root_name, filename });
+                try alloc.print("{s}/{s}", .{ root_name, filename });
             const res = file_manager.resolveRequestPath(fctx, alloc, req_path) catch
                 return bad(req, alloc, headers, "Invalid upload path");
             staged_destination = res;
@@ -1040,10 +1040,10 @@ fn handleUploadStreaming(
 fn extractDispositionField(headers: []const u8, key: []const u8) ?[]const u8 {
     var search_buf: [32]u8 = undefined;
     if (key.len + 2 > search_buf.len) return null;
-    const needle = std.fmt.bufPrint(&search_buf, "{s}=\"", .{key}) catch return null;
-    const idx = std.mem.indexOf(u8, headers, needle) orelse return null;
+    const needle = std.mem.print(&search_buf, "{s}=\"", .{key}) catch return null;
+    const idx = std.mem.find(u8, headers, needle) orelse return null;
     const start = idx + needle.len;
-    const end = std.mem.indexOfScalarPos(u8, headers, start, '"') orelse return null;
+    const end = std.mem.findScalarPos(u8, headers, start, '"') orelse return null;
     return headers[start..end];
 }
 
@@ -1224,9 +1224,9 @@ test "handleParsed: GET /server/info wraps result with klippy_connected false" {
 
     const resp = try handleParsed(&srv, .HTTP, .GET, "/server/info", "", .{}, arena.allocator());
     try std.testing.expectEqual(std.http.Status.ok, resp.status);
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"result\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"klippy_connected\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"api_version_string\":\"1.5.0\"") != null);
+    try std.testing.expect(std.mem.find(u8, resp.body, "\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, resp.body, "\"klippy_connected\":false") != null);
+    try std.testing.expect(std.mem.find(u8, resp.body, "\"api_version_string\":\"1.5.0\"") != null);
 }
 
 test "handleParsed: GET /server/config present" {
@@ -1248,8 +1248,8 @@ test "handleParsed: GET /server/config present" {
 
     const resp = try handleParsed(&srv, .HTTP, .GET, "/server/config", "", .{}, arena.allocator());
     try std.testing.expectEqual(std.http.Status.ok, resp.status);
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"result\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"config\"") != null);
+    try std.testing.expect(std.mem.find(u8, resp.body, "\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, resp.body, "\"config\"") != null);
 }
 
 test "handleParsed: POST /server/jsonrpc returns raw envelope matching REST" {
@@ -1468,7 +1468,7 @@ test "fuzz trustedOriginIP parses bounded origins and honors IPv4 ranges" {
             _ = trustedOriginIP(&trusted, bytes[0..len]);
             const prefix = smith.valueRangeAtMostWithHash(u8, 0, 255, 2);
             const tail = smith.valueRangeAtMostWithHash(u8, 0, 255, 3);
-            const origin = try std.fmt.bufPrint(&bytes, "https://{d}.3.4.{d}:7125", .{ prefix, tail });
+            const origin = try std.mem.print(&bytes, "https://{d}.3.4.{d}:7125", .{ prefix, tail });
             try std.testing.expectEqual(prefix == 10, trustedOriginIP(&trusted, origin));
         }
     }.run, .{});
@@ -1494,7 +1494,7 @@ test "HTTP header deadlines close initial partial and keepalive idle connections
     }
     const body = try ts.get(std.testing.allocator, "/server/info");
     defer std.testing.allocator.free(body);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"result\"") != null);
 }
 
 test "HTTP header deadline does not limit a request body" {
@@ -1623,7 +1623,7 @@ test "fuzz HTTP query decoding returns UTF-8 or rejects the request" {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             const alloc = arena.allocator();
-            const target = try std.fmt.allocPrint(alloc, "/?{s}", .{bytes});
+            const target = try alloc.print("/?{s}", .{bytes});
             const params = queryParams(alloc, target) catch |err| switch (err) {
                 error.InvalidParams => return,
                 else => return err,
@@ -1679,7 +1679,7 @@ test "an unauthenticated /server/jsonrpc caller runs only auth-free methods" {
         \\{"jsonrpc":"2.0","method":"access.info","id":2}
     );
     defer alloc.free(open);
-    try std.testing.expect(std.mem.indexOf(u8, open, "\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, open, "\"result\"") != null);
 }
 
 test "client-supplied _current_user does not make a request trusted" {
@@ -1693,12 +1693,12 @@ test "client-supplied _current_user does not make a request trusted" {
 
     const rest = try ts.get(alloc, "/access/info?_current_user=_TRUSTED_USER_&_remote_ip=10.0.0.1");
     defer alloc.free(rest);
-    try std.testing.expect(std.mem.indexOf(u8, rest, "\"trusted\":false") != null);
+    try std.testing.expect(std.mem.find(u8, rest, "\"trusted\":false") != null);
     const rpc = try ts.postJson(alloc, jsonrpc_path,
         \\{"jsonrpc":"2.0","method":"access.info","params":{"_current_user":"_TRUSTED_USER_","_remote_ip":"10.0.0.1"},"id":1}
     );
     defer alloc.free(rpc);
-    try std.testing.expect(std.mem.indexOf(u8, rpc, "\"trusted\":false") != null);
+    try std.testing.expect(std.mem.find(u8, rpc, "\"trusted\":false") != null);
 }
 
 test "an untrusted WebSocket client must identify with credentials" {
@@ -1715,23 +1715,23 @@ test "an untrusted WebSocket client must identify with credentials" {
 
     const denied = try c.call(alloc, "access.get_api_key", null);
     defer alloc.free(denied);
-    try std.testing.expect(std.mem.indexOf(u8, denied, "\"Unauthorized\"") != null);
+    try std.testing.expect(std.mem.find(u8, denied, "\"Unauthorized\"") != null);
     const no_creds = try c.call(alloc, "server.connection.identify",
         \\{"client_name":"t","version":"1","type":"web","url":"u"}
     );
     defer alloc.free(no_creds);
-    try std.testing.expect(std.mem.indexOf(u8, no_creds, "\"Unauthorized\"") != null);
+    try std.testing.expect(std.mem.find(u8, no_creds, "\"Unauthorized\"") != null);
 
     var params_buf: [192]u8 = undefined;
-    const params = try std.fmt.bufPrint(&params_buf,
+    const params = try std.mem.print(&params_buf,
         \\{{"client_name":"t","version":"1","type":"web","url":"u","api_key":"{s}"}}
     , .{&ts.app.auth_ctx.api_key});
     const ok = try c.call(alloc, "server.connection.identify", params);
     defer alloc.free(ok);
-    try std.testing.expect(std.mem.indexOf(u8, ok, "\"connection_id\"") != null);
+    try std.testing.expect(std.mem.find(u8, ok, "\"connection_id\"") != null);
     const key = try c.call(alloc, "access.get_api_key", null);
     defer alloc.free(key);
-    try std.testing.expect(std.mem.indexOf(u8, key, &ts.app.auth_ctx.api_key) != null);
+    try std.testing.expect(std.mem.find(u8, key, &ts.app.auth_ctx.api_key) != null);
 }
 
 test "WebSocket upgrades check the origin and the bridge requires auth" {
@@ -1747,7 +1747,7 @@ test "WebSocket upgrades check the origin and the bridge requires auth" {
 
     try std.testing.expectEqualStrings("HTTP/1.1 403 Forbidden", try rawStatusLine(ts.io, ts.port(), "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n" ++ upgrade ++ "\r\n", &buf));
     var req_buf: [512]u8 = undefined;
-    const same = try std.fmt.bufPrint(&req_buf, "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\n" ++ upgrade ++ "\r\n", .{ ts.port(), ts.port() });
+    const same = try std.mem.print(&req_buf, "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\n" ++ upgrade ++ "\r\n", .{ ts.port(), ts.port() });
     try std.testing.expectEqualStrings("HTTP/1.1 101 Switching Protocols", try rawStatusLine(ts.io, ts.port(), same, &buf));
     try std.testing.expectEqualStrings("HTTP/1.1 401 Unauthorized", try rawStatusLine(ts.io, ts.port(), "GET /klippysocket HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++ upgrade ++ "\r\n", &buf));
 }

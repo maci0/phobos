@@ -30,7 +30,7 @@ pub fn parsePin(spec: []const u8) ?ParsedPin {
         s = s[1..];
     }
     // Drop a "gpiochipN/" chip prefix.
-    if (std.mem.indexOfScalar(u8, s, '/')) |slash| s = s[slash + 1 ..];
+    if (std.mem.findScalar(u8, s, '/')) |slash| s = s[slash + 1 ..];
     // Drop a leading "gpio" token.
     if (std.mem.startsWith(u8, s, "gpio")) s = s["gpio".len..];
     // Take the trailing run of digits.
@@ -50,7 +50,7 @@ pub const SysfsGpio = struct {
 
     fn writePath(self: SysfsGpio, comptime fmt: []const u8, args: anytype, data: []const u8) !void {
         var buf: [Dir.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, fmt, args);
+        const path = try std.mem.print(&buf, fmt, args);
         try Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = data });
     }
 
@@ -60,7 +60,7 @@ pub const SysfsGpio = struct {
     /// caller applies any active-low inversion.
     pub fn setValue(self: SysfsGpio, pin: u32, physical_high: bool) !void {
         var buf: [16]u8 = undefined;
-        const number = try std.fmt.bufPrint(&buf, "{d}", .{pin});
+        const number = try std.mem.print(&buf, "{d}", .{pin});
         self.writePath("{s}/export", .{self.root}, number) catch {};
         try self.writePath("{s}/gpio{d}/direction", .{ self.root, pin }, "out");
         try self.writePath("{s}/gpio{d}/value", .{ self.root, pin }, if (physical_high) "1" else "0");
@@ -169,7 +169,7 @@ test "fuzz SysfsGpio.setValue: arbitrary pins never crash" {
             var tmp = testing.tmpDir(.{});
             defer tmp.cleanup();
             var root_buf: [64]u8 = undefined;
-            const root = try std.fmt.bufPrint(&root_buf, "{s}/{s}/nonexistent", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
+            const root = try std.mem.print(&root_buf, "{s}/{s}/nonexistent", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
             const gpio = SysfsGpio{ .io = io, .root = root };
             // Nonexistent root → always errors, never crashes.
             try testing.expectError(error.FileNotFound, gpio.setValue(pin, buf[4] & 1 == 1));

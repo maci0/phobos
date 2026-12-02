@@ -43,7 +43,7 @@ pub const SqliteStore = struct {
     }
 
     pub fn open(io: std.Io, path: [:0]const u8) Error!SqliteStore {
-        if (std.mem.indexOfScalar(u8, path, 0) != null) return Error.BackendError;
+        if (std.mem.findScalar(u8, path, 0) != null) return Error.BackendError;
         if (std.fs.path.dirname(path)) |parent| {
             var parent_dir = std.Io.Dir.cwd().createDirPathOpen(io, parent, .{}) catch return Error.BackendError;
             parent_dir.close(io);
@@ -355,7 +355,7 @@ pub const SqliteStore = struct {
             const key = colTextRaw(kv, 0) orelse return null;
             const id = std.fmt.parseInt(u64, key, 16) catch return null;
             var canonical: [16]u8 = undefined;
-            const formatted = std.fmt.bufPrint(&canonical, "{X:0>6}", .{id}) catch unreachable;
+            const formatted = std.mem.print(&canonical, "{X:0>6}", .{id}) catch unreachable;
             if (!std.mem.eql(u8, key, formatted)) return null;
             const size: usize = @intCast(c.sqlite3_column_bytes(kv, 1));
             const ptr = c.sqlite3_column_blob(kv, 1) orelse return null;
@@ -612,7 +612,7 @@ fn mapJobRow(arena: std.mem.Allocator, stmt: *c.sqlite3_stmt) Error!?MappedJob {
     job.putAssumeCapacity("filament_used", .{ .float = c.sqlite3_column_double(stmt, 8) });
     job.putAssumeCapacity("metadata", try colJson(arena, stmt, 9, .{ .object = .empty }));
     job.putAssumeCapacity("auxiliary_data", try colJson(arena, stmt, 10, .{ .array = .init(arena) }));
-    const key = try std.fmt.allocPrint(arena, "{X:0>6}", .{jid});
+    const key = try arena.print("{X:0>6}", .{jid});
     job.putAssumeCapacity("job_id", .{ .string = key });
     return .{ .key = key, .value = .{ .object = job } };
 }
@@ -640,7 +640,7 @@ test "SqliteStore.open rejects embedded NUL before creating database parents" {
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(root);
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buf, "{s}/new-parent/db\x00ignored", .{root}, 0);
+    const path = try std.mem.printSentinel(&buf, "{s}/new-parent/db\x00ignored", .{root}, 0);
     if (SqliteStore.open(testing.io, path)) |opened| {
         var store = opened;
         store.deinit();
@@ -661,7 +661,7 @@ test "fuzz SqliteStore.open rejects every embedded NUL position" {
             for (&name) |*byte| byte.* = 'a' + byte.* % 26;
             name[smith.valueRangeAtMostWithHash(u8, 0, name.len - 1, 1)] = 0;
             var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const path = try std.fmt.bufPrintSentinel(&buf, "{s}/new-parent/{s}", .{ root, name }, 0);
+            const path = try std.mem.printSentinel(&buf, "{s}/new-parent/{s}", .{ root, name }, 0);
             try testing.expectError(Error.BackendError, SqliteStore.open(testing.io, path));
             try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "new-parent", .{}));
         }
@@ -677,7 +677,7 @@ test "SqliteStore.open creates missing database parents" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
     var path_buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/missing/database/moonraker-sql.db", .{root}, 0);
+    const path = try std.mem.printSentinel(&path_buf, "{s}/missing/database/moonraker-sql.db", .{root}, 0);
     var db = try SqliteStore.open(testing.io, path);
     defer db.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -705,7 +705,7 @@ test "fuzz SqliteStore.open creates bounded nested paths" {
             smith.bytesWithHash(&name, 0);
             for (&name) |*ch| ch.* = 'a' + ch.* % 26;
             var path_buf: [512]u8 = undefined;
-            const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}/database/db.sqlite", .{ root, name }, 0);
+            const path = try std.mem.printSentinel(&path_buf, "{s}/{s}/database/db.sqlite", .{ root, name }, 0);
             var db = try SqliteStore.open(testing.io, path);
             defer db.deinit();
             var file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -887,7 +887,7 @@ test "SqliteStore legacy history rows reserve their known fields" {
     try testing.expectEqual(@as(usize, 200), page.len);
     for (page, 0..) |job, index| {
         var key: [16]u8 = undefined;
-        try testing.expectEqualStrings(try std.fmt.bufPrint(&key, "{X:0>6}", .{200 - index}), job.key);
+        try testing.expectEqualStrings(try std.mem.print(&key, "{X:0>6}", .{200 - index}), job.key);
         try testing.expectEqual(@as(usize, 11), job.val.object.count());
         try testing.expectEqualStrings("fixture.gcode", job.val.object.get("filename").?.string);
         try testing.expectEqualStrings("kept", job.val.object.get("metadata").?.object.get("payload").?.string);
@@ -906,7 +906,7 @@ test "SqliteStore history page key indexes retain scalar IDs" {
     const a = seed.allocator();
     for (1..1025) |id| {
         var buf: [16]u8 = undefined;
-        try s.insertItem(a, "history", try std.fmt.bufPrint(&buf, "{X:0>6}", .{id}), .{ .object = .empty });
+        try s.insertItem(a, "history", try std.mem.print(&buf, "{X:0>6}", .{id}), .{ .object = .empty });
     }
     for ([_][]const u8{ "000000", "7FFFFFFFFFFFFFFF", "8000000000000000", "FFFFFFFFFFFFFFFF" }) |key|
         try s.insertItem(a, "history", key, .{ .object = .empty });
@@ -993,7 +993,7 @@ test "SqliteStore history preserves nullable end times" {
         .{ .sql = "0.0", .expected = .{ .float = 0 } },
         .{ .sql = "350.25", .expected = .{ .float = 350.25 } },
     }) |case| {
-        try s.execSql(try std.fmt.allocPrintSentinel(a, "UPDATE job_history SET end_time={s} WHERE job_id=2", .{case.sql}, 0));
+        try s.execSql(try a.printSentinel("UPDATE job_history SET end_time={s} WHERE job_id=2", .{case.sql}, 0));
         const direct = (try s.getItem(a, "history", "000002")).?.object.get("end_time").?;
         const namespace = (try s.getNamespace(a, "history")).object.get("000002").?.object.get("end_time").?;
         const page = (try s.getHistoryPage(a, .{ .limit = 1, .start = 0, .ascending = false })).?[0].val.object.get("end_time").?;
@@ -1309,7 +1309,7 @@ test "SqliteStore: insert/get/update/delete + persistence (in-file)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/moonraker-sql.db", .{root}, 0);
+    const path = try a.printSentinel("{s}/moonraker-sql.db", .{root}, 0);
     {
         var s = try SqliteStore.open(testing.io, path);
         defer s.deinit();
@@ -1427,7 +1427,7 @@ test "SqliteStore: reads Moonraker job_history/job_totals tables (drop-in compat
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/moonraker-sql.db", .{root}, 0);
+    const path = try a.printSentinel("{s}/moonraker-sql.db", .{root}, 0);
     var s = try SqliteStore.open(testing.io, path);
     defer s.deinit();
     // Recreate Moonraker's dedicated history tables + a couple of rows.

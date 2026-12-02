@@ -103,27 +103,27 @@ const UsbIds = struct { vid: u16, pid: u16, serial: []const u8 };
 fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: []const u8) ?UsbIds {
     var base_buf: [512]u8 = undefined;
     var path_buf: [560]u8 = undefined;
-    var base = std.fmt.bufPrint(&base_buf, "{s}/{s}/device", .{ tty_root, name }) catch return null;
+    var base = std.mem.print(&base_buf, "{s}/{s}/device", .{ tty_root, name }) catch return null;
     var level: usize = 0;
     while (level < 5) : (level += 1) {
         var vbuf: [16]u8 = undefined;
         var pbuf: [16]u8 = undefined;
-        const vpath = std.fmt.bufPrint(&path_buf, "{s}/idVendor", .{base}) catch return null;
+        const vpath = std.mem.print(&path_buf, "{s}/idVendor", .{base}) catch return null;
         if (readSysfsLine(io, vpath, &vbuf)) |vs| {
             // vs is copied into vbuf, so path_buf is free to reuse for ppath.
-            const ppath = std.fmt.bufPrint(&path_buf, "{s}/idProduct", .{base}) catch return null;
+            const ppath = std.mem.print(&path_buf, "{s}/idProduct", .{base}) catch return null;
             if (readSysfsLine(io, ppath, &pbuf)) |ps| {
                 const vid = parseUsbHex(vs) orelse return null;
                 const pid = parseUsbHex(ps) orelse return null;
                 var sbuf: [128]u8 = undefined;
-                const spath = std.fmt.bufPrint(&path_buf, "{s}/serial", .{base}) catch return null;
+                const spath = std.mem.print(&path_buf, "{s}/serial", .{base}) catch return null;
                 const ser = readSysfsLine(io, spath, &sbuf) orelse "";
                 return .{ .vid = vid, .pid = pid, .serial = alloc.dupe(u8, ser) catch return null };
             }
         }
         // Append "/.." for the next level up. Build into path_buf, then copy back
         // into base_buf (distinct buffers, so no aliasing).
-        const next = std.fmt.bufPrint(&path_buf, "{s}/..", .{base}) catch return null;
+        const next = std.mem.print(&path_buf, "{s}/..", .{base}) catch return null;
         if (next.len > base_buf.len) return null;
         @memcpy(base_buf[0..next.len], next);
         base = base_buf[0..next.len];
@@ -147,7 +147,7 @@ pub fn findTd1Devices(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8
             alloc.free(ids.serial);
             continue;
         }
-        const path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ dev_prefix, entry.name }) catch {
+        const path = alloc.print("{s}/{s}", .{ dev_prefix, entry.name }) catch {
             alloc.free(ids.serial);
             continue;
         };
@@ -197,14 +197,14 @@ pub fn scanTimestamp(io: std.Io, buf: []u8) []const u8 {
     const md = yd.calculateMonthDay();
     const ds = seconds.getDaySeconds();
     const micros: u32 = @intCast(@divFloor(@mod(ns, std.time.ns_per_s), std.time.ns_per_us));
-    const prefix = std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{
+    const prefix = std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{
         yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
         ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
     }) catch return "1970-01-01T00:00:00+00:00Z";
     const tail = if (micros == 0)
-        std.fmt.bufPrint(buf[prefix.len..], "+00:00Z", .{})
+        std.mem.print(buf[prefix.len..], "+00:00Z", .{})
     else
-        std.fmt.bufPrint(buf[prefix.len..], ".{d:0>6}+00:00Z", .{micros});
+        std.mem.print(buf[prefix.len..], ".{d:0>6}+00:00Z", .{micros});
     return buf[0 .. prefix.len + (tail catch return "1970-01-01T00:00:00+00:00Z").len];
 }
 
@@ -225,12 +225,12 @@ const Lines = struct {
             if (reader.stop.isSet()) return error.Canceled;
             if (abort_for_reboot and reader.reboot_requested.load(.acquire)) return error.RebootRequested;
             if (deadline.deadline.untilNow(reader.io).raw.nanoseconds >= 0) return error.Timeout;
-            if (std.mem.indexOfScalar(u8, self.bytes[self.start..self.end], '\n')) |at| {
+            if (std.mem.findScalar(u8, self.bytes[self.start..self.end], '\n')) |at| {
                 const line = self.bytes[self.start..][0 .. at + 1];
                 self.start += at + 1;
                 return line;
             }
-            std.mem.copyForwards(u8, &self.bytes, self.bytes[self.start..self.end]);
+            @memmove(self.bytes[0 .. self.end - self.start], self.bytes[self.start..self.end]);
             self.end -= self.start;
             self.start = 0;
             if (self.end == self.bytes.len) return error.LineTooLong;
@@ -684,10 +684,10 @@ const FakeTtys = struct {
     fn addTty(dir: Dir, t: [4][]const u8) !void {
         const io = testing.io;
         var buf: [96]u8 = undefined;
-        try dir.createDirPath(io, try std.fmt.bufPrint(&buf, "sys/{s}/device", .{t[0]}));
+        try dir.createDirPath(io, try std.mem.print(&buf, "sys/{s}/device", .{t[0]}));
         const attrs = [_][2][]const u8{ .{ "idVendor", t[1] }, .{ "idProduct", t[2] }, .{ "serial", t[3] } };
         for (attrs) |attr| {
-            try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "sys/{s}/device/{s}", .{ t[0], attr[0] }), .data = attr[1] });
+            try dir.writeFile(io, .{ .sub_path = try std.mem.print(&buf, "sys/{s}/device/{s}", .{ t[0], attr[0] }), .data = attr[1] });
         }
     }
 
@@ -1163,7 +1163,7 @@ test "fuzz_td1_reboot: handleReboot never panics on arbitrary serial values" {
                 n += 1;
             }
             const sn = sn_buf[0..@max(1, n % 16)];
-            const params_str = std.fmt.allocPrint(a, "{{\"serial\":\"{s}\"}}", .{sn}) catch return;
+            const params_str = a.print("{{\"serial\":\"{s}\"}}", .{sn}) catch return;
             const pv = std.json.parseFromSlice(std.json.Value, a, params_str, .{}) catch return;
             _ = handleReboot(@ptrCast(&ctx), pv.value, a) catch {};
         }
@@ -1318,7 +1318,7 @@ test "fuzz_addConnection_getData: never crashes on arbitrary connection fields" 
             var ctx = Td1Ctx.init(a, std.testing.io);
             defer ctx.deinit();
 
-            const sn = try std.fmt.allocPrint(a, "SN-{d}", .{buf[0]});
+            const sn = try a.print("SN-{d}", .{buf[0]});
             const td_val: ?f64 = if (buf[1] & 1 == 0) null else @as(f64, @floatFromInt(buf[2]));
             const color_val: ?[]const u8 = if (buf[3] & 1 == 0) null else "red";
             ctx.addConnection(.{

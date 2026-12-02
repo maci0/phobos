@@ -39,7 +39,7 @@ fn callEndpoint(
     method: []const u8,
     params_json: []const u8,
 ) ![]u8 {
-    const request_json = try std.fmt.allocPrint(alloc,
+    const request_json = try alloc.print(
         \\{{"jsonrpc":"2.0","id":1,"method":"{s}","params":{s}}}
     , .{ method, params_json });
     defer alloc.free(request_json);

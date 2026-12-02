@@ -222,7 +222,7 @@ pub const AnnouncementsCtx = struct {
     }
 
     fn nextKeyStr(self: *AnnouncementsCtx, buf: *[16]u8) []u8 {
-        const s = std.fmt.bufPrint(buf, "{X:0>6}", .{self.next_key}) catch unreachable; // u64 is at most 16 hex digits
+        const s = std.mem.print(buf, "{X:0>6}", .{self.next_key}) catch unreachable; // u64 is at most 16 hex digits
         self.next_key +|= 1;
         return s;
     }
@@ -281,7 +281,7 @@ pub const AnnouncementsCtx = struct {
         const urls = try arena.alloc([]const u8, names.len);
         for (downloads, urls, names) |*d, *url, name| {
             d.* = .{ .name = try arena.dupe(u8, name), .etag = try self.loadEtag(arena, name) };
-            url.* = try std.fmt.allocPrint(arena, MOONLIGHT_BASE_URL ++ "/assets/{s}.xml", .{name});
+            url.* = try arena.print(MOONLIGHT_BASE_URL ++ "/assets/{s}.xml", .{name});
         }
         {
             self.bus.core.unlock(io);
@@ -311,8 +311,8 @@ pub const AnnouncementsCtx = struct {
         var index: ?EntryIndex = null;
         var changed = false;
         for (names) |name| {
-            if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            const path = try std.fmt.allocPrint(arena, "{s}/{s}.xml", .{ folder, name });
+            if (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            const path = try arena.print("{s}/{s}.xml", .{ folder, name });
             var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue;
             defer file.close(io);
             const stat = file.stat(io) catch continue;
@@ -335,7 +335,7 @@ pub const AnnouncementsCtx = struct {
     }
 
     fn etagKey(arena: std.mem.Allocator, feed_name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(arena, "announcements.{s}.etag", .{feed_name});
+        return arena.print("announcements.{s}.etag", .{feed_name});
     }
 
     fn loadEtag(self: *AnnouncementsCtx, arena: std.mem.Allocator, feed_name: []const u8) !?[]const u8 {
@@ -365,8 +365,8 @@ pub const AnnouncementsCtx = struct {
         if (prefix.len == 0 and feed.items.len > 0) {
             const g = feed.items[0].guid;
             var end = g.len;
-            if (std.mem.indexOfScalar(u8, g, '/')) |first| {
-                end = std.mem.indexOfScalarPos(u8, g, first + 1, '/') orelse g.len;
+            if (std.mem.findScalar(u8, g, '/')) |first| {
+                end = std.mem.findScalarPos(u8, g, first + 1, '/') orelse g.len;
             }
             prefix = @constCast(g[0..end]);
         }
@@ -481,7 +481,7 @@ pub const AnnouncementsCtx = struct {
 
 /// entry_id → store key for every stored entry, read once per refresh.
 const EntryIndex = struct {
-    keys: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    keys: std.array_hash_map.String([]const u8) = .empty,
 
     fn load(ctx: *AnnouncementsCtx, arena: std.mem.Allocator) !EntryIndex {
         var index: EntryIndex = .{};
@@ -1982,7 +1982,7 @@ test "fuzz delayed announcement callbacks preserve payloads and drain in order" 
             for (bytes) |byte| {
                 var request = std.heap.ArenaAllocator.init(testing.allocator);
                 defer request.deinit();
-                const id = try std.fmt.allocPrint(request.allocator(), "e{d}", .{byte});
+                const id = try request.allocator().print("e{d}", .{byte});
                 emitAnnouncementDismissed(&env.ctx, request.allocator(), id);
             }
             try testing.expectEqual(bytes.len, env.ctx.pending.items.len);
@@ -1990,7 +1990,7 @@ test "fuzz delayed announcement callbacks preserve payloads and drain in order" 
             try testing.expectEqual(bytes.len, env.frames.items.len);
             try testing.expectEqual(@as(usize, 0), env.ctx.pending.items.len);
             for (bytes, env.frames.items) |byte, frame| {
-                const expected = try std.fmt.allocPrint(arena.allocator(), "e{d}", .{byte});
+                const expected = try arena.allocator().print("e{d}", .{byte});
                 const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), frame, .{});
                 try testing.expectEqualStrings(expected, parsed.object.get("params").?.array.items[0].object.get("entry_id").?.string);
             }
@@ -2157,7 +2157,7 @@ test "Download.fetch: a stalled server is cancelled after the timeout" {
     var ip = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try ip.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
-    const url = try std.fmt.allocPrint(arena.allocator(), "http://127.0.0.1:{d}/assets/f.xml", .{server.socket.address.getPort()});
+    const url = try arena.allocator().print("http://127.0.0.1:{d}/assets/f.xml", .{server.socket.address.getPort()});
 
     var d: Download = .{ .name = "f" };
     const start = std.Io.Clock.Timestamp.now(io, .awake);

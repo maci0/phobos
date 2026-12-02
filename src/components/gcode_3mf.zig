@@ -57,7 +57,7 @@ pub fn extract(io: Io, source: Io.File, output: Io.File, plate_index: ?[]const u
     }
     const entry = selected orelse return error.PlateNotFound;
     var sidecar_buffer: [64]u8 = undefined;
-    const sidecar = try std.fmt.bufPrint(&sidecar_buffer, "Metadata/plate_{d}.gcode.md5", .{plate});
+    const sidecar = try std.mem.print(&sidecar_buffer, "Metadata/plate_{d}.gcode.md5", .{plate});
     iterator = try std.zip.Iterator.init(&reader);
     var expected: ?[16]u8 = null;
     while (try iterator.next()) |candidate| {

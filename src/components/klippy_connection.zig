@@ -110,7 +110,7 @@ pub fn parseKlippyState(result: std.json.Value) ?State {
 /// A JSON-RPC request frame with the string id waiters are keyed by.
 /// `method` is a phobos constant; `params_json` is serialized JSON, "" for `{}`.
 fn formatRequest(alloc: std.mem.Allocator, method: []const u8, id: u64, params_json: []const u8) ![]u8 {
-    return std.fmt.allocPrint(alloc, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"id\":\"{d}\",\"params\":{s}}}", .{
+    return alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"id\":\"{d}\",\"params\":{s}}}", .{
         method,
         id,
         if (params_json.len == 0) "{}" else params_json,
@@ -1114,7 +1114,7 @@ const NullBus = struct {
 
 /// `name` inside `tmp`, relative to the cwd (short enough for `sun_path`).
 fn tmpSocketPath(buf: []u8, tmp: *const std.testing.TmpDir, name: []const u8) ![]u8 {
-    return std.fmt.bufPrint(buf, "{s}/{s}/{s}", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path, name });
+    return std.mem.print(buf, "{s}/{s}/{s}", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path, name });
 }
 
 /// Counts notification frames containing `needle` written to one connection.
@@ -1123,7 +1123,7 @@ const NotifyCounter = struct {
     count: std.atomic.Value(u32) = .init(0),
     fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *NotifyCounter = @ptrCast(@alignCast(ctx));
-        if (std.mem.indexOf(u8, bytes, self.needle) != null) _ = self.count.fetchAdd(1, .monotonic);
+        if (std.mem.find(u8, bytes, self.needle) != null) _ = self.count.fetchAdd(1, .monotonic);
     }
 };
 
@@ -1191,7 +1191,7 @@ test "addSubscriptionObject escapes client names and bounds the set" {
     var buf: [16]u8 = undefined;
     var i: usize = ctx.extra_sub_objects.count();
     while (i < max_sub_objects) : (i += 1) {
-        try ctx.addSubscriptionObject(try std.fmt.bufPrint(&buf, "obj{d}", .{i}));
+        try ctx.addSubscriptionObject(try std.mem.print(&buf, "obj{d}", .{i}));
     }
     try std.testing.expectError(error.TooManyObjects, ctx.addSubscriptionObject("one_more"));
     // Already-present names stay accepted when the set is full.
@@ -1294,10 +1294,10 @@ test "fuzz frameIdMatches reads only the root JSON string id" {
         fn run(_: void, smith: *std.testing.Smith) !void {
             const a = std.testing.allocator;
             const id = smith.valueRangeAtMostWithHash(u64, 0, std.math.maxInt(u64), 0);
-            const root = try std.fmt.allocPrint(a, "{{\"id\" : \"{d}\"}}", .{id});
+            const root = try a.print("{{\"id\" : \"{d}\"}}", .{id});
             defer a.free(root);
             try std.testing.expect(frameIdMatches(a, root, id));
-            const nested = try std.fmt.allocPrint(a, "{{\"params\":{{\"id\":\"{d}\"}}}}", .{id});
+            const nested = try a.print("{{\"params\":{{\"id\":\"{d}\"}}}}", .{id});
             defer a.free(nested);
             try std.testing.expect(!frameIdMatches(a, nested, id));
         }
@@ -1468,7 +1468,7 @@ test "stalled handshake reports startup until HTTP proxy requests are available"
                 else
                     "{}";
                 var response: [256]u8 = undefined;
-                try framing.write(&writer.interface, try std.fmt.bufPrint(&response, "{{\"id\":\"{s}\",\"result\":{s}}}", .{ id, result }));
+                try framing.write(&writer.interface, try std.mem.print(&response, "{{\"id\":\"{s}\",\"result\":{s}}}", .{ id, result }));
                 try writer.interface.flush();
             }
             return error.TooManyRequests;
@@ -1736,9 +1736,9 @@ test "process_gcode_response: forwards the response STRING as a [response] array
     try obj.put(a, "params", .{ .object = pobj });
     try ctx.dispatchRemoteMethod(io, "process_gcode_response", .{ .object = obj });
 
-    try std.testing.expect(std.mem.indexOf(u8, cap.slice(), "\"method\":\"notify_gcode_response\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap.slice(), "\"params\":[\"// ok\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap.slice(), "\"response\"") == null);
+    try std.testing.expect(std.mem.find(u8, cap.slice(), "\"method\":\"notify_gcode_response\"") != null);
+    try std.testing.expect(std.mem.find(u8, cap.slice(), "\"params\":[\"// ok\"]") != null);
+    try std.testing.expect(std.mem.find(u8, cap.slice(), "\"response\"") == null);
 
     // Missing params and a non-object frame emit nothing and do not crash.
     cap.len = 0;
@@ -1832,7 +1832,7 @@ test "fuzz frame routing preserves reply IDs and decoded result ownership" {
             const alloc = std.testing.allocator;
             const id = smith.value(u64);
             var id_buf: [20]u8 = undefined;
-            const id_text = try std.fmt.bufPrint(&id_buf, "{d}", .{id});
+            const id_text = try std.mem.print(&id_buf, "{d}", .{id});
             var bytes: [512]u8 = undefined;
             smith.bytesWithHash(&bytes, 1);
             const wire = try std.json.Stringify.valueAlloc(alloc, .{ .result = .{ .payload = &bytes }, .id = id_text }, .{});
@@ -2068,9 +2068,9 @@ test "agent methods register during handshake and on the active Klippy connectio
                 const id = request.get("id").?.string;
                 var frame: [256]u8 = undefined;
                 const response = if (std.mem.eql(u8, method, "info"))
-                    try std.fmt.bufPrint(&frame, "{{\"id\":\"{s}\",\"result\":{{\"state\":\"ready\"}}}}", .{id})
+                    try std.mem.print(&frame, "{{\"id\":\"{s}\",\"result\":{{\"state\":\"ready\"}}}}", .{id})
                 else
-                    try std.fmt.bufPrint(&frame, "{{\"id\":\"{s}\",\"result\":{{}}}}", .{id});
+                    try std.mem.print(&frame, "{{\"id\":\"{s}\",\"result\":{{}}}}", .{id});
                 if (std.mem.eql(u8, method, "register_remote_method")) {
                     const name = request.get("params").?.object.get("remote_method").?.string;
                     if (std.mem.eql(u8, name, "before")) seen |= 1;
@@ -2133,8 +2133,7 @@ test "subscribe returns requested fields and replaces the aggregate client set" 
                 try std.testing.expectEqual(iteration >= 1, objects.contains("gcode_move"));
                 try std.testing.expectEqual(iteration == 2, objects.contains("motion_report"));
                 try std.testing.expect(objects.contains("webhooks"));
-                const response = try std.fmt.allocPrint(
-                    a,
+                const response = try a.print(
                     "{{\"id\":\"{s}\",\"result\":{{\"eventtime\":1,\"status\":{{\"webhooks\":{{\"state\":\"ready\"}},\"toolhead\":{{\"position\":[1,2,3],\"velocity\":20}},\"extruder\":{{\"temperature\":21}},\"gcode_move\":{{\"speed_factor\":1}}}}}}}}",
                     .{request.object.get("id").?.string},
                 );
@@ -2238,11 +2237,11 @@ const FakeKlippy = struct {
             }
             var out: [256]u8 = undefined;
             const resp = if (std.mem.eql(u8, method, "info"))
-                try std.fmt.bufPrint(&out, "{{\"id\":\"{s}\",\"result\":{{\"state\":\"{s}\"}}}}", .{ id, self.state })
+                try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"state\":\"{s}\"}}}}", .{ id, self.state })
             else if (std.mem.eql(u8, method, "objects/subscribe"))
-                try std.fmt.bufPrint(&out, "{{\"id\":\"{s}\",\"result\":{{\"eventtime\":1,\"status\":{{}}}}}}", .{id})
+                try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"eventtime\":1,\"status\":{{}}}}}}", .{id})
             else
-                try std.fmt.bufPrint(&out, "{{\"id\":\"{s}\",\"result\":{{}}}}", .{id});
+                try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{}}}}", .{id});
             try framing.write(&writer.interface, resp);
             try writer.interface.flush();
             if (std.mem.eql(u8, method, "gcode/script")) return;

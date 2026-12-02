@@ -94,7 +94,7 @@ pub const ServerInfo = struct {
 /// Substitute literal newlines in `w` with "<br/>" into `alloc`-owned memory.
 /// Returned slice always borrows or allocates fresh; caller owns it.
 fn substituteNewlines(alloc: std.mem.Allocator, w: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, w, '\n') == null) return alloc.dupe(u8, w);
+    if (std.mem.findScalar(u8, w, '\n') == null) return alloc.dupe(u8, w);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     for (w) |c| {

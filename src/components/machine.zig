@@ -200,7 +200,7 @@ pub const MachineCtx = struct {
     /// Service state: name → { active_state, sub_state }, in discovery order.
     /// Holds discovered allowed services, or a fixed allowed name for providers
     /// without discovery. Requests cannot add arbitrary names. Keys own `gpa` storage.
-    services: std.StringArrayHashMapUnmanaged(ServiceEntry) = .empty,
+    services: std.array_hash_map.String(ServiceEntry) = .empty,
     /// Set once service discovery has run (it runs at most once, like Moonraker).
     services_discovered: bool = false,
     allowed_services: ?[][]const u8 = null,
@@ -264,7 +264,7 @@ pub const MachineCtx = struct {
     }
 
     pub fn setSupervisordConfigPath(self: *MachineCtx, path: []const u8) !void {
-        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidParams;
+        if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidParams;
         const copy = try self.gpa.dupe(u8, path);
         if (self.supervisord_config_path) |old| self.gpa.free(old);
         self.supervisord_config_path = copy;
@@ -717,7 +717,7 @@ pub fn parseCpuinfo(text: []const u8) CpuParse {
 fn matchKeyColon(text: []const u8, key: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const lhs = std.mem.trim(u8, line[0..colon], " \t\r");
         if (!std.mem.eql(u8, lhs, key)) continue;
         const rhs = std.mem.trim(u8, line[colon + 1 ..], " \t\r");
@@ -749,7 +749,7 @@ pub fn parseCpuCount(text: []const u8) i64 {
     var count: i64 = 0;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const lhs = std.mem.trim(u8, line[0..colon], " \t\r");
         if (std.mem.eql(u8, lhs, "processor")) count += 1;
     }
@@ -833,7 +833,7 @@ pub fn parseOsRelease(text: []const u8) DistroParse {
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
         const key = line[0..eq];
         var val = line[eq + 1 ..];
         // Strip surrounding quotes.
@@ -863,7 +863,7 @@ fn matchKeyEq(text: []const u8, key: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
         if (!std.mem.eql(u8, line[0..eq], key)) continue;
         var val = line[eq + 1 ..];
         if (val.len >= 2 and (val[0] == '"' or val[0] == '\'') and val[val.len - 1] == val[0]) {
@@ -911,9 +911,9 @@ pub fn parseSdInfo(alloc: std.mem.Allocator, cid_raw: []const u8, csd_raw: ?[]co
     try obj.put(alloc, "manufacturer", .{ .string = sd_manufacturers.get(mid) orelse "Unknown" });
     try obj.put(alloc, "oem_id", .{ .string = cid_text[2..6] });
     try obj.put(alloc, "product_name", .{ .string = try alloc.dupe(u8, name_buf[0..name_len]) });
-    try obj.put(alloc, "product_revision", .{ .string = try std.fmt.allocPrint(alloc, "{d}.{d}", .{ rev_major, rev_minor }) });
+    try obj.put(alloc, "product_revision", .{ .string = try alloc.print("{d}.{d}", .{ rev_major, rev_minor }) });
     try obj.put(alloc, "serial_number", .{ .string = cid_text[18..26] });
-    try obj.put(alloc, "manufacturer_date", .{ .string = try std.fmt.allocPrint(alloc, "{d}/{d}", .{ mfg_month, mfg_year + 2000 }) });
+    try obj.put(alloc, "manufacturer_date", .{ .string = try alloc.print("{d}/{d}", .{ mfg_month, mfg_year + 2000 }) });
 
     var capacity_str: []const u8 = "Unknown";
     var total_bytes: u64 = 0;
@@ -921,7 +921,7 @@ pub fn parseSdInfo(alloc: std.mem.Allocator, cid_raw: []const u8, csd_raw: ?[]co
         if (parseCsdCapacity(std.mem.trim(u8, raw, &std.ascii.whitespace))) |cap| {
             total_bytes = cap.total_bytes;
             const scaled = @as(f64, @floatFromInt(total_bytes)) / cap.divisor;
-            capacity_str = try std.fmt.allocPrint(alloc, "{d:.1} {s}", .{ scaled, cap.unit });
+            capacity_str = try alloc.print("{d:.1} {s}", .{ scaled, cap.unit });
         }
     }
     try obj.put(alloc, "capacity", .{ .string = capacity_str });
@@ -1027,7 +1027,7 @@ pub const VirtParse = struct {
 pub fn parseVirtualization(cgroup_text: []const u8) VirtParse {
     const types = [_][]const u8{ "docker", "lxc" };
     for (types) |t| {
-        if (std.mem.indexOf(u8, cgroup_text, t) != null) {
+        if (std.mem.find(u8, cgroup_text, t) != null) {
             return .{ .virt_type = "container", .virt_identifier = t };
         }
     }
@@ -1041,7 +1041,7 @@ pub fn parseVirtualization(cgroup_text: []const u8) VirtParse {
 /// Pure given its inputs.
 pub fn parseSchedContainer(sched_first_line: []const u8, has_dockerenv: bool) VirtParse {
     const trimmed = std.mem.trim(u8, sched_first_line, " \t\r\n");
-    const sp = std.mem.indexOfScalar(u8, trimmed, ' ') orelse trimmed.len;
+    const sp = std.mem.findScalar(u8, trimmed, ' ') orelse trimmed.len;
     const comm = trimmed[0..sp];
     if (comm.len == 0) return .{};
     const is_init = std.mem.eql(u8, comm, "systemd") or std.mem.eql(u8, comm, "init");
@@ -1183,7 +1183,7 @@ fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Val
         // cgroup inconclusive (e.g. cgroup v2): fall back to /proc/1/sched + /.dockerenv.
         if (std.mem.eql(u8, v.virt_type, "none")) {
             if (readFile(io, alloc, "/proc/1/sched")) |sched| {
-                const nl = std.mem.indexOfScalar(u8, sched, '\n') orelse sched.len;
+                const nl = std.mem.findScalar(u8, sched, '\n') orelse sched.len;
                 const has_dockerenv = blk: {
                     const f = Dir.cwd().openFile(io, "/.dockerenv", .{}) catch break :blk false;
                     f.close(io);
@@ -1530,7 +1530,7 @@ pub fn parseNetDev(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t\r");
         if (name.len == 0) continue;
         // Skip header rows ("Inter-|", "face |") which contain no colon+digits.
@@ -1685,7 +1685,7 @@ pub fn isServiceAllowed(name: []const u8) bool {
 
 fn validServiceName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_service_name_bytes or name[0] == '.' or name[0] == '-') return false;
-    for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "_-.@", c) == null) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "_-.@", c) == null) return false;
     return true;
 }
 
@@ -1956,7 +1956,7 @@ fn linuxUser(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
             if (userForUid(txt, uid)) |name| return name;
         }
     }
-    return std.fmt.allocPrint(alloc, "{d}", .{uid}) catch "";
+    return alloc.print("{d}", .{uid}) catch "";
 }
 
 /// Resolve a username for `uid` from /etc/passwd text. Pure & robust: scans
@@ -2104,7 +2104,7 @@ fn buildUsbDevice(io: std.Io, alloc: std.mem.Allocator, base: []const u8, ids_pa
     try dev.put(alloc, "bus_num", .{ .integer = busnum });
     try dev.put(alloc, "vendor_id", .{ .string = vid });
     try dev.put(alloc, "product_id", .{ .string = pid });
-    try dev.put(alloc, "usb_location", .{ .string = try std.fmt.allocPrint(alloc, "{d}:{d}", .{ busnum, devnum }) });
+    try dev.put(alloc, "usb_location", .{ .string = try alloc.print("{d}:{d}", .{ busnum, devnum }) });
     try dev.put(alloc, "manufacturer", attrOrDefault(io, alloc, base, "manufacturer", vendor_name));
     try dev.put(alloc, "product", attrOrDefault(io, alloc, base, "product", product_name));
     try dev.put(alloc, "serial", attrOrDefault(io, alloc, base, "serial", null));
@@ -2154,7 +2154,7 @@ fn findUsbLocation(io: std.Io, alloc: std.mem.Allocator, device_dir: []const u8)
         const busnum = sysAttr(io, alloc, std.fs.path.join(alloc, &.{ path, "busnum" }) catch return null) orelse continue;
         const d = std.fmt.parseInt(u32, devnum, 10) catch return null;
         const b = std.fmt.parseInt(u32, busnum, 10) catch return null;
-        return std.fmt.allocPrint(alloc, "{d}:{d}", .{ b, d }) catch null;
+        return alloc.print("{d}:{d}", .{ b, d }) catch null;
     }
     return null;
 }
@@ -2242,7 +2242,7 @@ fn buildSerialDevice(
 
     var dev: std.json.ObjectMap = .empty;
     try dev.put(alloc, "device_type", .{ .string = device_type });
-    try dev.put(alloc, "device_path", .{ .string = try std.fmt.allocPrint(alloc, "/dev/{s}", .{dev_name}) });
+    try dev.put(alloc, "device_path", .{ .string = try alloc.print("/dev/{s}", .{dev_name}) });
     try dev.put(alloc, "device_name", .{ .string = try alloc.dupe(u8, dev_name) });
     try dev.put(alloc, "driver_name", .{ .string = driver });
     try dev.put(alloc, "path_by_hardware", findDevLink(by_path, dev_name));
@@ -2321,7 +2321,7 @@ const V4l2Cap = struct {
 
 /// Trim a fixed-size C string field at its first NUL.
 fn cField(buf: []const u8) []const u8 {
-    const end = std.mem.indexOfScalar(u8, buf, 0) orelse buf.len;
+    const end = std.mem.findScalar(u8, buf, 0) orelse buf.len;
     return buf[0..end];
 }
 
@@ -2368,7 +2368,7 @@ fn decodeV4l2Caps(alloc: std.mem.Allocator, caps: u32) std.json.Array {
 
 /// Format a v4l2 KERNEL_VERSION u32 as "major.minor.patch".
 fn formatV4l2Version(alloc: std.mem.Allocator, v: u32) []const u8 {
-    return std.fmt.allocPrint(alloc, "{d}.{d}.{d}", .{ (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff }) catch "";
+    return alloc.print("{d}.{d}.{d}", .{ (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff }) catch "";
 }
 
 /// Issue VIDIOC_QUERYCAP on a /dev/videoN node. Read-only ioctl; returns null
@@ -2388,7 +2388,7 @@ fn enumVideo(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        const dev_path = try std.fmt.allocPrint(alloc, "/dev/{s}", .{entry.name});
+        const dev_path = try alloc.print("/dev/{s}", .{entry.name});
         const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
         if (cap.caps & V4L2_CAP_VIDEO_CAPTURE == 0) continue;
         const base = try std.fs.path.join(alloc, &.{ "/sys/class/video4linux", entry.name });
@@ -3234,7 +3234,7 @@ test "providerKind + supervisorState parsing" {
     try testing.expectEqualStrings("stopped", stop[1]);
     for ([_][]const u8{ "STARTING", "BACKOFF", "EXITED", "FATAL", "UNKNOWN" }, [_][]const u8{ "starting", "backoff", "exited", "fatal", "unknown" }) |input, sub| {
         var buf: [64]u8 = undefined;
-        const state = supervisorState(try std.fmt.bufPrint(&buf, "klipper {s}", .{input}));
+        const state = supervisorState(try std.mem.print(&buf, "klipper {s}", .{input}));
         try testing.expectEqualStrings("inactive", state[0]);
         try testing.expectEqualStrings(sub, state[1]);
     }

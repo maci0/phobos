@@ -25,7 +25,7 @@ const Native = struct {
 
     fn add(file: Io.File, dir: Dir) !i32 {
         var path_buffer: [64]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&path_buffer, "/proc/self/fd/{d}", .{dir.handle}, 0);
+        const path = try std.mem.printSentinel(&path_buffer, "/proc/self/fd/{d}", .{dir.handle}, 0);
         const rc = linux.inotify_add_watch(file.handle, path, watch_flags);
         if (linux.errno(rc) != .SUCCESS) return error.WatchFailed;
         return @intCast(rc);
@@ -76,8 +76,8 @@ const Event = struct {
         const rest = input.*[@sizeOf(linux.inotify_event)..];
         if (header.len > rest.len) return error.InvalidEvent;
         const padded = rest[0..header.len];
-        const name = if (padded.len == 0) "" else padded[0 .. std.mem.indexOfScalar(u8, padded, 0) orelse return error.InvalidEvent];
-        if (name.len > 255 or std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidEvent;
+        const name = if (padded.len == 0) "" else padded[0 .. std.mem.findScalar(u8, padded, 0) orelse return error.InvalidEvent];
+        if (name.len > 255 or std.mem.findScalar(u8, name, '/') != null) return error.InvalidEvent;
         input.* = rest[header.len..];
         return .{ .wd = header.wd, .mask = header.mask, .cookie = header.cookie, .name = name };
     }
@@ -211,7 +211,7 @@ pub const Observer = struct {
 
     fn removeTree(self: *Observer, root: usize, sub_path: []const u8) !void {
         var path_buffer: [Dir.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, "{s}", .{sub_path});
+        const path = try std.mem.print(&path_buffer, "{s}", .{sub_path});
         var index: usize = 0;
         while (index < self.watch_count) {
             const watch = self.watches[index];
@@ -459,7 +459,7 @@ fn inside(parent: []const u8, path: []const u8) bool {
 }
 
 fn joinPath(buffer: []u8, parent: []const u8, name: []const u8) ![]const u8 {
-    return if (parent.len == 0) std.fmt.bufPrint(buffer, "{s}", .{name}) else std.fmt.bufPrint(buffer, "{s}/{s}", .{ parent, name });
+    return if (parent.len == 0) std.mem.print(buffer, "{s}", .{name}) else std.mem.print(buffer, "{s}/{s}", .{ parent, name });
 }
 
 test "file observer: external writes renames and deletes reach the websocket" {
@@ -603,7 +603,7 @@ test "file observer: bounded state checked links and disabled startup" {
     observer.path_bytes = before;
     for (0..max_pending) |index| {
         var buffer: [32]u8 = undefined;
-        try observer.queue(.create_file, 0, try std.fmt.bufPrint(&buffer, "file-{d}", .{index}), false, null);
+        try observer.queue(.create_file, 0, try std.mem.print(&buffer, "file-{d}", .{index}), false, null);
     }
     try testing.expectError(error.ObserverPendingLimit, observer.queue(.create_file, 0, "overflow", false, null));
     try testing.expect(observer.timeout() == .none);
@@ -691,7 +691,7 @@ test "file observer: live registered roots update watches and notify clients" {
     try ts.app.file_ctx.startObserver();
     for ([_][]const u8{ "first", "replacement" }) |base| {
         var path_buffer: [Dir.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buffer, "{s}/klipper", .{base});
+        const path = try std.mem.print(&path_buffer, "{s}/klipper", .{base});
         const dir = try ts.tmp.dir.createDirPathOpen(ts.io, path, .{});
         defer dir.close(ts.io);
         try dir.createDirPath(ts.io, "config");
@@ -822,7 +822,7 @@ test "file observer: startup watch limit fails without retaining partial state" 
     defer tmp.cleanup();
     for (0..max_watches) |index| {
         var buffer: [32]u8 = undefined;
-        try tmp.dir.createDirPath(testing.io, try std.fmt.bufPrint(&buffer, "dir-{d}", .{index}));
+        try tmp.dir.createDirPath(testing.io, try std.mem.print(&buffer, "dir-{d}", .{index}));
     }
     const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(path);

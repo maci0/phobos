@@ -163,7 +163,7 @@ pub const AuxField = struct {
         if (self.collected) |values| {
             for (values[0..self.collected_count]) |old| if (old == value) return;
             if (self.collected_count == values.len) {
-                std.mem.copyForwards(f64, values[0 .. values.len - 1], values[1..]);
+                @memmove(values[0 .. values.len - 1], values[1..]);
                 self.collected_count -= 1;
             }
             values[self.collected_count] = value;
@@ -539,7 +539,7 @@ pub const HistoryCtx = struct {
         const job_id_u64 = try self.nextJobId(a);
 
         var id_buf: [16]u8 = undefined;
-        const job_id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id_u64});
+        const job_id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id_u64});
 
         try self.store.insertItem(a, ns_history, job_id_str, .{ .object = job_obj });
         // Only track the job once it is durably stored — otherwise a failed
@@ -568,7 +568,7 @@ pub const HistoryCtx = struct {
         const a = arena.allocator();
 
         var id_buf: [16]u8 = undefined;
-        const job_id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id_u64});
+        const job_id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id_u64});
 
         // A record that vanished or was overwritten with a non-object (the
         // history namespace is writable through /server/database/item) leaves
@@ -968,7 +968,7 @@ pub fn handleGetJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     // Normalize uid to 6-char uppercase hex
     const job_id_int = std.fmt.parseInt(u64, uid_raw, 16) catch return error.InvalidParams;
     var id_buf: [16]u8 = undefined;
-    const job_id_tmp = std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id_int}) catch return error.InvalidParams;
+    const job_id_tmp = std.mem.print(&id_buf, "{X:0>6}", .{job_id_int}) catch return error.InvalidParams;
     const job_id = try alloc.dupe(u8, job_id_tmp);
 
     const val = (try c.store.getItem(alloc, ns_history, job_id)) orelse return error.NotFound;
@@ -1018,7 +1018,7 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
         const uid_raw = ((try webreq.optional([]const u8, params, "uid"))) orelse return error.InvalidParams;
         const job_id_int = std.fmt.parseInt(u64, uid_raw, 16) catch return error.InvalidParams;
         var id_buf: [16]u8 = undefined;
-        const job_id_tmp = std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id_int}) catch return error.InvalidParams;
+        const job_id_tmp = std.mem.print(&id_buf, "{X:0>6}", .{job_id_int}) catch return error.InvalidParams;
         const job_id = try alloc.dupe(u8, job_id_tmp);
 
         // Capture the prepped job before deleting.
@@ -1465,7 +1465,7 @@ test "history pages retain only requested job metadata" {
     try job.put(a, "metadata", .{ .object = metadata });
     for (1..201) |id| {
         var key: [16]u8 = undefined;
-        try db.insertItem(a, ns_history, try std.fmt.bufPrint(&key, "{X:0>6}", .{id}), .{ .object = job });
+        try db.insertItem(a, ns_history, try std.mem.print(&key, "{X:0>6}", .{id}), .{ .object = job });
     }
     var bus: NotifyBus = undefined;
     var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
@@ -1791,7 +1791,7 @@ test "onJobStateChanged started: creates job, sets current_job_id, emits added" 
     try testing.expect(ctx.current_job_id != null);
     // The job should be stored in the history namespace.
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{ctx.current_job_id.?});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{ctx.current_job_id.?});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expect(stored != null);
 }
@@ -1827,7 +1827,7 @@ test "onJobStateChanged complete: finishes job, clears current_job_id" {
 
     // The stored job should have status "completed".
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expect(stored != null);
     try testing.expectEqualStrings("completed", stored.?.object.get("status").?.string);
@@ -1857,7 +1857,7 @@ test "onJobStateChanged started when previous in-progress: cancels previous, sta
 
     // First job should now be "cancelled".
     var id_buf1: [16]u8 = undefined;
-    const id_str1 = try std.fmt.bufPrint(&id_buf1, "{X:0>6}", .{first_id});
+    const id_str1 = try std.mem.print(&id_buf1, "{X:0>6}", .{first_id});
     const stored1 = try mem.dataStore().getItem(a, "history", id_str1);
     try testing.expect(stored1 != null);
     try testing.expectEqualStrings("cancelled", stored1.?.object.get("status").?.string);
@@ -1886,7 +1886,7 @@ test "onJobStateChanged error: finishes job with error status" {
 
     try testing.expect(ctx.current_job_id == null);
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expectEqualStrings("error", stored.?.object.get("status").?.string);
 }
@@ -1916,7 +1916,7 @@ test "onJobStateChanged paused/resumed: preserves the current job and toggles au
 
     // Job is still in_progress.
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expectEqualStrings("in_progress", stored.?.object.get("status").?.string);
 }
@@ -1945,7 +1945,7 @@ test "handleKlippyShutdown: finishes in-progress job as klippy_shutdown" {
 
     try testing.expectEqual(@as(?u64, null), ctx.current_job_id);
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expect(stored != null);
     try testing.expectEqualStrings("klippy_shutdown", stored.?.object.get("status").?.string);
@@ -1974,7 +1974,7 @@ test "handleKlippyDisconnect: finishes in-progress job as klippy_disconnect" {
 
     try testing.expectEqual(@as(?u64, null), ctx.current_job_id);
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expect(stored != null);
     try testing.expectEqualStrings("klippy_disconnect", stored.?.object.get("status").?.string);
@@ -2002,7 +2002,7 @@ test "handleServerExit: finishes in-progress job as server_exit" {
 
     try testing.expectEqual(@as(?u64, null), ctx.current_job_id);
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expect(stored != null);
     try testing.expectEqualStrings("server_exit", stored.?.object.get("status").?.string);
@@ -2096,7 +2096,7 @@ test "finishJob: a non-object history record clears the job instead of panicking
     try ps.put(a, "filename", .{ .string = "a.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{ctx.current_job_id.?});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{ctx.current_job_id.?});
     // POST /server/database/item may overwrite the running job's record.
     try mem.dataStore().insertItem(a, ns_history, id_str, .{ .integer = 1 });
     ctx.onJobStateChanged(JobEvent.complete, ps, ps);
@@ -2131,7 +2131,7 @@ test "fuzz history job id increment checks overflow" {
             var bus: NotifyBus = undefined;
             var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
             const id = smith.valueRangeAtMostWithHash(u64, 0, std.math.maxInt(u64), 0);
-            const key = try std.fmt.allocPrint(a, "{X:0>6}", .{id});
+            const key = try a.print("{X:0>6}", .{id});
             try insertJob(&mem, a, key, "{}");
             if (id == std.math.maxInt(u64)) {
                 try testing.expectError(error.JobIdExhausted, ctx.nextJobId(a));
@@ -2307,7 +2307,7 @@ test "finishJob stats guard: discards stats with wrong filename" {
     ctx.onJobStateChanged(JobEvent.complete, wrong_ps, wrong_ps);
 
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expect(stored != null);
     try testing.expectEqualStrings("original.gcode", stored.?.object.get("filename").?.string);
@@ -2333,7 +2333,7 @@ test "finishJob stats guard: discards stats when total_duration went backwards" 
 
     // Manually update the stored job to have a higher total_duration.
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.fmt.bufPrint(&id_buf, "{X:0>6}", .{job_id});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     var stored = try mem.dataStore().getItem(a, "history", id_str);
     try stored.?.object.put(a, "total_duration", .{ .float = 500.0 });
     try mem.dataStore().updateItem(a, "history", id_str, stored.?);

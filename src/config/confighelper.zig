@@ -216,7 +216,7 @@ pub const ConfigParser = struct {
 
             // Section header?
             if (stripped[0] == '[') {
-                const close = std.mem.indexOfScalar(u8, stripped, ']') orelse
+                const close = std.mem.findScalar(u8, stripped, ']') orelse
                     return ConfigError.ParseError;
                 const sec_name = std.mem.trim(u8, stripped[1..close], &std.ascii.whitespace);
 
@@ -328,7 +328,7 @@ pub const ConfigParser = struct {
         const base_path: []const u8 = if (glob_pat.len > 0 and glob_pat[0] == '/')
             glob_pat
         else
-            std.fmt.bufPrint(&base_path_buf, "{s}/{s}", .{ dir_path, glob_pat }) catch return ConfigError.ParseError;
+            std.mem.print(&base_path_buf, "{s}/{s}", .{ dir_path, glob_pat }) catch return ConfigError.ParseError;
 
         var paths = globExpandIo(self.alloc, io, base_path) catch |err| return switch (err) {
             error.OutOfMemory => ConfigError.OutOfMemory,
@@ -520,7 +520,7 @@ fn countLeadingSpaces(s: []const u8) usize {
 }
 
 fn findSeparator(s: []const u8) ?usize {
-    return std.mem.indexOfAny(u8, s, ":=");
+    return std.mem.findAny(u8, s, ":=");
 }
 
 /// Glob expander using std.Io.Dir.  Returns sorted owned paths.
@@ -537,7 +537,7 @@ fn globExpandIo(
 
     const dir_part = std.fs.path.dirname(pattern) orelse ".";
     const file_pat = std.fs.path.basename(pattern);
-    const has_wildcard = std.mem.indexOfAny(u8, file_pat, "*?") != null;
+    const has_wildcard = std.mem.findAny(u8, file_pat, "*?") != null;
 
     if (!has_wildcard) {
         // Single file: verify it exists.
@@ -554,7 +554,7 @@ fn globExpandIo(
     while (try it.next(io)) |entry| {
         if (!globMatch(file_pat, entry.name)) continue;
         try result.ensureUnusedCapacity(alloc, 1);
-        result.appendAssumeCapacity(try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir_part, entry.name }));
+        result.appendAssumeCapacity(try alloc.print("{s}/{s}", .{ dir_part, entry.name }));
     }
 
     std.mem.sort([]const u8, result.items, {}, struct {
@@ -739,7 +739,7 @@ test "getBoolean: true spellings" {
     for (&[_][]const u8{ "true", "True", "TRUE", "yes", "YES", "1", "on", "ON" }) |s| {
         var p = ConfigParser.init(std.testing.allocator);
         defer p.deinit();
-        const src = try std.fmt.allocPrint(std.testing.allocator, "[s]\nv: {s}\n", .{s});
+        const src = try std.testing.allocator.print("[s]\nv: {s}\n", .{s});
         defer std.testing.allocator.free(src);
         try p.parseString(src, "");
         try std.testing.expect(try p.getBoolean("s", "v") == true);
@@ -750,7 +750,7 @@ test "getBoolean: false spellings" {
     for (&[_][]const u8{ "false", "False", "FALSE", "no", "NO", "0", "off", "OFF" }) |s| {
         var p = ConfigParser.init(std.testing.allocator);
         defer p.deinit();
-        const src = try std.fmt.allocPrint(std.testing.allocator, "[s]\nv: {s}\n", .{s});
+        const src = try std.testing.allocator.print("[s]\nv: {s}\n", .{s});
         defer std.testing.allocator.free(src);
         try p.parseString(src, "");
         try std.testing.expect(try p.getBoolean("s", "v") == false);
@@ -823,16 +823,16 @@ test "fuzz optionNames keeps the first insertion when values are replaced" {
             const count = smith.valueRangeAtMostWithHash(u8, 1, 16, 0);
             for (0..count) |index| {
                 var buf: [80]u8 = undefined;
-                const text = try std.fmt.bufPrint(&buf, "[s]\np{d}: {d}\n", .{ index, index });
+                const text = try std.mem.print(&buf, "[s]\np{d}: {d}\n", .{ index, index });
                 try parser.parseString(text, "sensor.cfg");
             }
             const replace = smith.valueRangeAtMostWithHash(u8, 0, count - 1, 1);
             var buf: [80]u8 = undefined;
-            try parser.parseString(try std.fmt.bufPrint(&buf, "[s]\np{d}: changed\n", .{replace}), "override.cfg");
+            try parser.parseString(try std.mem.print(&buf, "[s]\np{d}: changed\n", .{replace}), "override.cfg");
             const names = try parser.optionNames("s", std.testing.allocator);
             defer std.testing.allocator.free(names);
             try std.testing.expectEqual(count, names.len);
-            for (names, 0..) |name, index| try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "p{d}", .{index}), name);
+            for (names, 0..) |name, index| try std.testing.expectEqualStrings(try std.mem.print(&buf, "p{d}", .{index}), name);
         }
     }.run, .{});
 }
@@ -1003,7 +1003,7 @@ test "get: long option names stay case-insensitive without allocating" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
     var source_buf: [288]u8 = undefined;
-    const source = try std.fmt.bufPrint(&source_buf, "[section]\n{s}: configured\n", .{upper});
+    const source = try std.mem.print(&source_buf, "[section]\n{s}: configured\n", .{upper});
     try p.parseString(source, "test");
     try std.testing.expectEqualStrings("configured", p.get("section", &upper).?);
     try std.testing.expectEqualStrings("configured", p.get("section", &lower).?);
@@ -1019,7 +1019,7 @@ test "fuzz get: case-insensitive lookup covers short and long names" {
             smith.bytesWithHash(key[0..len], 1);
             for (key[0..len]) |*byte| byte.* = 'A' + byte.* % 26;
             var source_buf: [288]u8 = undefined;
-            const source = try std.fmt.bufPrint(&source_buf, "[section]\n{s}: configured\n", .{key[0..len]});
+            const source = try std.mem.print(&source_buf, "[section]\n{s}: configured\n", .{key[0..len]});
             var p = ConfigParser.init(std.testing.allocator);
             defer p.deinit();
             try p.parseString(source, "test");
@@ -1167,7 +1167,7 @@ test "fuzz getters: typed errors only, no panics" {
                 val_clean[i] = if (c == 0 or c == '\n') ' ' else c;
             }
             const val = val_clean[0..len];
-            const src = try std.fmt.allocPrint(std.testing.allocator, "[s]\nv: {s}\n", .{val});
+            const src = try std.testing.allocator.print("[s]\nv: {s}\n", .{val});
             defer std.testing.allocator.free(src);
             var p = ConfigParser.init(std.testing.allocator);
             defer p.deinit();
@@ -1216,7 +1216,7 @@ test "float options reject non-finite values" {
         var parser = ConfigParser.init(std.testing.allocator);
         defer parser.deinit();
         var buf: [80]u8 = undefined;
-        try parser.parseString(try std.fmt.bufPrint(&buf, "[s]\nv: {s}\n", .{raw}), "test");
+        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}), "test");
         try std.testing.expectError(ConfigError.InvalidValue, parser.getFloat("s", "v"));
     }
 }
@@ -1242,7 +1242,7 @@ test "fuzz dupeLines: lines are trimmed, non-empty and newline-free" {
             defer freeLines(std.testing.allocator, lines);
             for (lines) |line| {
                 try std.testing.expect(line.len > 0);
-                try std.testing.expect(std.mem.indexOfScalar(u8, line, '\n') == null);
+                try std.testing.expect(std.mem.findScalar(u8, line, '\n') == null);
                 try std.testing.expectEqualStrings(std.mem.trim(u8, line, " \t\r"), line);
             }
         }

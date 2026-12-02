@@ -263,7 +263,7 @@ test "WS: accepts native messages through the ten MiB boundary" {
     }
     const again = try client.call(alloc, "server.info", null);
     defer alloc.free(again);
-    try std.testing.expect(std.mem.indexOf(u8, again, "\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, again, "\"result\"") != null);
 }
 
 test "WS: rejects an announced message above ten MiB without reading its payload" {
@@ -327,11 +327,11 @@ test "WS agents register, list, emit events, forward Klippy methods and clean up
     const identify = "{\"client_name\":\"worker\",\"version\":\"1\",\"type\":\"agent\",\"url\":\"local\"}";
     const identified = try agent.call(alloc, "server.connection.identify", identify);
     defer alloc.free(identified);
-    try std.testing.expect(std.mem.indexOf(u8, identified, "connection_id") != null);
+    try std.testing.expect(std.mem.find(u8, identified, "connection_id") != null);
     const connected = try nextDataFrame(observer);
     defer alloc.free(connected.data);
-    try std.testing.expect(std.mem.indexOf(u8, connected.data, "notify_agent_event") != null);
-    try std.testing.expect(std.mem.indexOf(u8, connected.data, "\"event\":\"connected\"") != null);
+    try std.testing.expect(std.mem.find(u8, connected.data, "notify_agent_event") != null);
+    try std.testing.expect(std.mem.find(u8, connected.data, "\"event\":\"connected\"") != null);
     const list = try ts.get(alloc, "/server/extensions/list");
     defer alloc.free(list);
     const parsed_list = try std.json.parseFromSlice(std.json.Value, alloc, list, .{});
@@ -343,13 +343,13 @@ test "WS agents register, list, emit events, forward Klippy methods and clean up
     defer duplicate.close();
     const duplicate_response = try duplicate.call(alloc, "server.connection.identify", identify);
     defer alloc.free(duplicate_response);
-    try std.testing.expect(std.mem.indexOf(u8, duplicate_response, "already registered and connected") != null);
+    try std.testing.expect(std.mem.find(u8, duplicate_response, "already registered and connected") != null);
     const forbidden = try observer.call(alloc, "connection.register_remote_method", "{\"method_name\":\"worker_method\"}");
     defer alloc.free(forbidden);
-    try std.testing.expect(std.mem.indexOf(u8, forbidden, "Only connections") != null);
+    try std.testing.expect(std.mem.find(u8, forbidden, "Only connections") != null);
     const registered = try agent.call(alloc, "connection.register_remote_method", "{\"method_name\":\"worker_method\"}");
     defer alloc.free(registered);
-    try std.testing.expect(std.mem.indexOf(u8, registered, "\"result\":\"ok\"") != null);
+    try std.testing.expect(std.mem.find(u8, registered, "\"result\":\"ok\"") != null);
     try ts.app.klippy_ctx.dispatchFrame(ts.io, "{\"method\":\"worker_method\",\"params\":{\"value\":7}}");
     const forwarded = try nextDataFrame(agent);
     defer alloc.free(forwarded.data);
@@ -358,11 +358,11 @@ test "WS agents register, list, emit events, forward Klippy methods and clean up
     defer alloc.free(sent);
     const event = try nextDataFrame(observer);
     defer alloc.free(event.data);
-    try std.testing.expect(std.mem.indexOf(u8, event.data, "\"event\":\"changed\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, event.data, "\"value\":9") != null);
+    try std.testing.expect(std.mem.find(u8, event.data, "\"event\":\"changed\"") != null);
+    try std.testing.expect(std.mem.find(u8, event.data, "\"value\":9") != null);
     const reserved = try agent.call(alloc, "connection.send_event", "{\"event\":\"connected\"}");
     defer alloc.free(reserved);
-    try std.testing.expect(std.mem.indexOf(u8, reserved, "Event 'connected' is reserved") != null);
+    try std.testing.expect(std.mem.find(u8, reserved, "Event 'connected' is reserved") != null);
     {
         ts.app.core.lock(ts.io);
         defer ts.app.core.unlock(ts.io);
@@ -379,10 +379,10 @@ test "WS agents register, list, emit events, forward Klippy methods and clean up
     agent_closed = true;
     const disconnected = try nextDataFrame(observer);
     defer alloc.free(disconnected.data);
-    try std.testing.expect(std.mem.indexOf(u8, disconnected.data, "\"event\":\"disconnected\"") != null);
+    try std.testing.expect(std.mem.find(u8, disconnected.data, "\"event\":\"disconnected\"") != null);
     const empty = try ts.get(alloc, "/server/extensions/list");
     defer alloc.free(empty);
-    try std.testing.expect(std.mem.indexOf(u8, empty, "\"agents\":[]") != null);
+    try std.testing.expect(std.mem.find(u8, empty, "\"agents\":[]") != null);
     ts.app.core.lock(ts.io);
     defer ts.app.core.unlock(ts.io);
     try std.testing.expectEqual(@as(usize, 0), ts.app.extensions_ctx.methods.count());
@@ -474,7 +474,7 @@ test "WS agents answer requests including self calls, propagate errors and bound
     ts.app.core.unlock(ts.io);
     const timeout = try caller.call(alloc, "server.extensions.request", "{\"agent\":\"worker\",\"method\":\"silent\"}");
     defer alloc.free(timeout);
-    try std.testing.expect(std.mem.indexOf(u8, timeout, "Agent request timed out") != null);
+    try std.testing.expect(std.mem.find(u8, timeout, "Agent request timed out") != null);
     ts.app.extensions_ctx.pending_mutex.lockUncancelable(ts.io);
     defer ts.app.extensions_ctx.pending_mutex.unlock(ts.io);
     try std.testing.expectEqual(@as(usize, 0), ts.app.extensions_ctx.pending.count());
@@ -505,7 +505,7 @@ test "WS agent disconnect wakes pending callers and cancels its own outstanding 
     for (0..3) |_| {
         const frame = try nextDataFrame(caller);
         defer alloc.free(frame.data);
-        if (std.mem.indexOf(u8, frame.data, "Client Socket Disconnected") != null) {
+        if (std.mem.find(u8, frame.data, "Client Socket Disconnected") != null) {
             found = true;
             break;
         }
@@ -513,7 +513,7 @@ test "WS agent disconnect wakes pending callers and cancels its own outstanding 
     try std.testing.expect(found);
     const list = try ts.get(alloc, "/server/extensions/list");
     defer alloc.free(list);
-    try std.testing.expect(std.mem.indexOf(u8, list, "\"agents\":[]") != null);
+    try std.testing.expect(std.mem.find(u8, list, "\"agents\":[]") != null);
     ts.app.extensions_ctx.pending_mutex.lockUncancelable(ts.io);
     defer ts.app.extensions_ctx.pending_mutex.unlock(ts.io);
     try std.testing.expectEqual(@as(usize, 0), ts.app.extensions_ctx.pending.count());
@@ -558,7 +558,7 @@ test "fuzz test clients clean up truncated HTTP responses" {
                 defer listener.deinit(server.io);
                 server.bound_port = listener.socket.address.getPort();
                 var response_buf: [256]u8 = undefined;
-                const response = try std.fmt.bufPrint(&response_buf, "HTTP/1.1 {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{
+                const response = try std.mem.print(&response_buf, "HTTP/1.1 {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{
                     if (websocket) @as([]const u8, "101 Switching Protocols") else "200 OK",
                     smith.valueRangeAtMostWithHash(u16, 0, 128, 1),
                     &payload,
@@ -1187,7 +1187,7 @@ test "WS deadline reads buffered frames and permits reuse after an idle timeout"
     client.read_timeout_secs = WsTestConn.default_read_timeout_secs;
     const response = try client.call(std.testing.allocator, "server.info", null);
     defer std.testing.allocator.free(response);
-    try std.testing.expect(std.mem.indexOf(u8, response, "phobos") != null);
+    try std.testing.expect(std.mem.find(u8, response, "phobos") != null);
 }
 
 test "WS deadlines cover a stalled payload after a buffered header" {
@@ -1216,7 +1216,7 @@ test "WS Fluidd startup subscribes 262 objects then loads and receives console o
     try objects.put(a, "toolhead", .null);
     try objects.put(a, "print_stats", .null);
     for (0..260) |index| {
-        try objects.put(a, try std.fmt.allocPrint(a, "gcode_macro FLUIDD_{d}", .{index}), .null);
+        try objects.put(a, try a.print("gcode_macro FLUIDD_{d}", .{index}), .null);
     }
     const request = try std.json.Stringify.valueAlloc(a, .{ .objects = std.json.Value{ .object = objects } }, .{});
     const reply = try client.call(a, "printer.objects.subscribe", request);

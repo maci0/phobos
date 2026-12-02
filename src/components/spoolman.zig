@@ -120,7 +120,7 @@ pub const SpoolmanCtx = struct {
     on_spool_deleted: ?*const fn (ctx: *anyopaque, spool_id: i64) void = null,
     on_spool_deleted_ctx: ?*anyopaque = null,
     /// Accounting and active selection are guarded by Core.
-    pending_reports: std.AutoArrayHashMapUnmanaged(i64, PendingReport) = .empty,
+    pending_reports: std.array_hash_map.Auto(i64, PendingReport) = .empty,
     active_spool: ?i64 = null,
     klippy_ready: bool = false,
     extrusion_initialized: bool = false,
@@ -171,7 +171,7 @@ pub const SpoolmanCtx = struct {
             url;
         const host = std.mem.trimEnd(u8, rest, "/");
         if (host.len == 0) return error.InvalidUrl;
-        const api_url = try std.fmt.allocPrint(self.gpa, "{s}://{s}/api", .{ if (https) "https" else "http", host });
+        const api_url = try self.gpa.print("{s}://{s}/api", .{ if (https) "https" else "http", host });
         errdefer self.gpa.free(api_url);
         try self.parseWsTarget(api_url);
         if (self.api_url) |old| self.gpa.free(old);
@@ -231,7 +231,7 @@ pub const SpoolmanCtx = struct {
         }
         const owned_host = try self.gpa.dupe(u8, host);
         errdefer self.gpa.free(owned_host);
-        const path = try std.fmt.allocPrint(self.gpa, "{s}/v1/spool", .{uri.path.percent_encoded});
+        const path = try self.gpa.print("{s}/v1/spool", .{uri.path.percent_encoded});
         if (self.ws_host) |old| self.gpa.free(old);
         if (self.ws_path) |old| self.gpa.free(old);
         self.ws_host = owned_host;
@@ -346,7 +346,7 @@ pub const SpoolmanCtx = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const alloc = scratch.allocator();
-        const url = std.fmt.allocPrint(alloc, "{s}/v1/spool/{d}", .{ base, id }) catch return;
+        const url = alloc.print("{s}/v1/spool/{d}", .{ base, id }) catch return;
         const response = proxyRequest(self.gpa, io, .GET, url, null, alloc, .fromSeconds(2)) catch |err| {
             self.logReportError(err);
             return;
@@ -416,7 +416,7 @@ pub const SpoolmanCtx = struct {
             var scratch = std.heap.ArenaAllocator.init(self.gpa);
             defer scratch.deinit();
             const alloc = scratch.allocator();
-            const url = std.fmt.allocPrint(alloc, "{s}/v1/spool/{d}/use", .{ base, claim.id }) catch |err| {
+            const url = alloc.print("{s}/v1/spool/{d}/use", .{ base, claim.id }) catch |err| {
                 self.logReportError(err);
                 continue;
             };
@@ -579,7 +579,7 @@ pub const SpoolmanCtx = struct {
         }
         self.last_epos = epos;
         if (!self.extrusion_initialized or changed or epos > self.highest_epos) self.highest_epos = epos;
-        if (changed) std.mem.copyForwards(u8, self.extruder_name[0..name.len], name);
+        if (changed) @memmove(self.extruder_name[0..name.len], name);
         self.extruder_name_len = name.len;
         self.extrusion_initialized = true;
     }
@@ -683,7 +683,7 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     if (!c.connected()) return errNotAvailable(alloc, use_v2);
     const api_url = c.api_url orelse return errNotAvailable(alloc, use_v2);
     const io = c.io orelse return errNotAvailable(alloc, use_v2);
-    const url = try std.fmt.allocPrint(alloc, "{s}{s}{s}{s}", .{ api_url, path, if (query != null) "?" else "", query orelse "" });
+    const url = try alloc.print("{s}{s}{s}{s}", .{ api_url, path, if (query != null) "?" else "", query orelse "" });
     const payload: ?[]const u8 = if (body) |b| try std.json.Stringify.valueAlloc(alloc, b, .{}) else null;
     const response = proxyRequest(c.gpa, io, method, url, payload, alloc, proxy_timeout) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1038,7 +1038,7 @@ test "fuzz Spoolman deletion pushes preserve integer equality" {
             const fractional = smith.valueWithHash(bool, 1);
             var frame: [128]u8 = undefined;
             ws_captured_id = -1;
-            ctx.handleWsMessage(try std.fmt.bufPrint(&frame, "{{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{{\"id\":{d}.{s}}}}}", .{ id, if (fractional) "5" else "0" }));
+            ctx.handleWsMessage(try std.mem.print(&frame, "{{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{{\"id\":{d}.{s}}}}}", .{ id, if (fractional) "5" else "0" }));
             try testing.expectEqual(if (fractional) @as(i64, -1) else @as(i64, id), ws_captured_id);
             var bytes: [64]u8 = undefined;
             smith.bytesWithHash(&bytes, 2);
@@ -1137,7 +1137,7 @@ test "spoolman WS supervisor: connects, receives a deletion push, shuts down cle
     var ctx = try SpoolmanCtx.init(alloc, mem.dataStore(), &bus);
     defer ctx.deinit();
     var url_buf: [64]u8 = undefined;
-    try ctx.setServerUrl(try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{port}));
+    try ctx.setServerUrl(try std.mem.print(&url_buf, "http://127.0.0.1:{d}", .{port}));
     ctx.io = io;
     var dummy: u8 = 0;
     ctx.on_spool_deleted = wsSupFlag;
@@ -1287,7 +1287,7 @@ test "handleSpoolId POST: invalid values preserve spool, absent field clears" {
     _ = try handleSpoolId(@ptrCast(&ctx), set_params, a);
 
     for ([_][]const u8{ "null", "\"bad\"", "{}" }) |value| {
-        const json = try std.fmt.allocPrint(a, "{{\"spool_id\":{s},\"_method\":\"POST\"}}", .{value});
+        const json = try a.print("{{\"spool_id\":{s},\"_method\":\"POST\"}}", .{value});
         try testing.expectError(error.InvalidParams, handleSpoolId(@ptrCast(&ctx), try mkParams(a, json), a));
         try testing.expectEqual(@as(?i64, 5), ctx.getSpoolId());
     }
@@ -1428,7 +1428,7 @@ test "Spoolman refuses a selection before overflowing pending accounting" {
     for (1..max_pending_spools + 1) |index| {
         try ctx.setSpoolId(@intCast(index));
         var bytes: [80]u8 = undefined;
-        const update = try std.fmt.bufPrint(&bytes, "{{\"toolhead\":{{\"position\":[0,0,0,{d}]}}}}", .{index});
+        const update = try std.mem.print(&bytes, "{{\"toolhead\":{{\"position\":[0,0,0,{d}]}}}}", .{index});
         try ctx.onKlippyStatusLocked(try mkParams(a, update), .null);
     }
     try testing.expectError(error.ServiceUnavailable, ctx.setSpoolId(max_pending_spools + 1));
@@ -1545,7 +1545,7 @@ test "fuzz Spoolman extrusion updates keep bounded finite reports" {
                 if (byte % 7 == 0) ctx.onKlippyStateLocked(true);
                 try ctx.setSpoolId(if (byte % 3 == 0) null else byte % 5);
                 var buffer: [128]u8 = undefined;
-                const update = try std.fmt.bufPrint(&buffer, "{{\"toolhead\":{{\"position\":[0,0,0,{d}],\"extruder\":\"extruder{d}\"}}}}", .{ @as(i32, byte) - @as(i32, @intCast(index)), byte % 2 });
+                const update = try std.mem.print(&buffer, "{{\"toolhead\":{{\"position\":[0,0,0,{d}],\"extruder\":\"extruder{d}\"}}}}", .{ @as(i32, byte) - @as(i32, @intCast(index)), byte % 2 });
                 try ctx.onKlippyStatusLocked(try mkParams(a, update), .null);
                 try testing.expect(ctx.pending_reports.count() <= max_pending_spools);
                 for (ctx.pending_reports.values()) |report| try testing.expect(std.math.isFinite(report.used) and report.used >= 0);
@@ -1580,8 +1580,8 @@ test "Spoolman startup notifications hold Core and unchanged spools do not notif
                 self.core.unlock(self.io);
                 self.unlocked = true;
             }
-            if (std.mem.indexOf(u8, bytes, notify.names.spoolman_status_changed) != null) self.status += 1;
-            if (std.mem.indexOf(u8, bytes, notify.names.active_spool_set) != null) self.active += 1;
+            if (std.mem.find(u8, bytes, notify.names.spoolman_status_changed) != null) self.status += 1;
+            if (std.mem.find(u8, bytes, notify.names.active_spool_set) != null) self.active += 1;
         }
     };
     var capture: Capture = .{ .core = &core, .io = io };
@@ -1682,7 +1682,7 @@ test "handleProxy: GET with body returns InvalidParams" {
     // Only GET/POST/PUT/PATCH/DELETE are forwarded.
     for ([_][]const u8{ "HEAD", "OPTIONS", "TRACE", "CONNECT", "get" }) |verb| {
         var buf: [96]u8 = undefined;
-        const json = try std.fmt.bufPrint(&buf, "{{\"request_method\": \"{s}\", \"path\": \"/v1/spool\"}}", .{verb});
+        const json = try std.mem.print(&buf, "{{\"request_method\": \"{s}\", \"path\": \"/v1/spool\"}}", .{verb});
         try testing.expectError(error.InvalidParams, handleProxy(@ptrCast(&ctx), try mkParams(a, json), a));
     }
 }
@@ -1755,7 +1755,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
             while (true) {
                 const line = r.interface.takeDelimiterInclusive('\n') catch return;
                 if (line.len <= 2) break;
-                const value = std.mem.trim(u8, line[(std.mem.indexOfScalar(u8, line, ':') orelse continue) + 1 ..], " \r\n");
+                const value = std.mem.trim(u8, line[(std.mem.findScalar(u8, line, ':') orelse continue) + 1 ..], " \r\n");
                 if (std.ascii.startsWithIgnoreCase(line, "content-type:")) {
                     @memcpy(self.content_type[0..value.len], value);
                     self.content_type_len = value.len;
@@ -1774,7 +1774,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
     var ctx = try makeCtx(std.heap.smp_allocator, &mem, &nb);
     defer ctx.deinit();
     var url: [64]u8 = undefined;
-    try ctx.setServerUrl(try std.fmt.bufPrint(&url, "127.0.0.1:{d}/", .{server.socket.address.getPort()}));
+    try ctx.setServerUrl(try std.mem.print(&url, "127.0.0.1:{d}/", .{server.socket.address.getPort()}));
     ctx.io = io;
     ctx.ws_connected.store(true, .release);
 
@@ -1840,7 +1840,7 @@ test "Spoolman proxy survives a reset during a fixed-length body" {
     var peer = try io.concurrent(Peer.run, .{ &server, io });
     defer peer.cancel(io) catch {};
     var url_buf: [80]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
     if (proxyRequest(std.heap.smp_allocator, io, .GET, url, null, arena.allocator(), .fromSeconds(1))) |_| {
         return error.ExpectedInterruptedBody;
     } else |err| try testing.expect(err == error.ReadFailed or err == error.HttpConnectionClosing);
@@ -1867,7 +1867,7 @@ test "Spoolman proxy cancels a stalled response at its deadline" {
     var peer = try io.concurrent(Peer.run, .{ &server, io, &closed });
     defer peer.cancel(io) catch {};
     var url_buf: [80]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
     const started = std.Io.Clock.Timestamp.now(io, .awake);
     try testing.expectError(error.Timeout, proxyRequest(std.heap.smp_allocator, io, .GET, url, null, arena.allocator(), .fromMilliseconds(50)));
     try testing.expect(started.untilNow(io).raw.toMilliseconds() < 1000);
@@ -1907,7 +1907,7 @@ test "Spoolman proxy converts excessive JSON nesting into a safe string" {
     var peer = try io.concurrent(Peer.run, .{ &server, io });
     defer peer.cancel(io) catch {};
     var url_buf: [80]u8 = undefined;
-    try ctx.setServerUrl(try std.fmt.bufPrint(&url_buf, "127.0.0.1:{d}", .{server.socket.address.getPort()}));
+    try ctx.setServerUrl(try std.mem.print(&url_buf, "127.0.0.1:{d}", .{server.socket.address.getPort()}));
     ctx.io = io;
     ctx.ws_connected.store(true, .release);
     const result = try handleProxy(@ptrCast(&ctx), try mkParams(a, "{\"request_method\":\"GET\",\"path\":\"/v1/spool\",\"use_v2_response\":true}"), a);
@@ -2087,7 +2087,7 @@ test "stopWs cancels a peer stalled before the upgrade response" {
     var ctx = try SpoolmanCtx.init(a, mem.dataStore(), &bus);
     defer ctx.deinit();
     var url: [80]u8 = undefined;
-    try ctx.setServerUrl(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}", .{server.socket.address.getPort()}));
+    try ctx.setServerUrl(try std.mem.print(&url, "http://127.0.0.1:{d}", .{server.socket.address.getPort()}));
     ctx.io = aio;
     ctx.startWs();
     try accepted.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
@@ -2299,7 +2299,7 @@ const ReportPeer = struct {
         }
         if (!std.mem.startsWith(u8, request.head.target, "/api/v1/spool/")) return error.InvalidTarget;
         const suffix = request.head.target["/api/v1/spool/".len..];
-        const id_text = suffix[0 .. std.mem.indexOfScalar(u8, suffix, '/') orelse suffix.len];
+        const id_text = suffix[0 .. std.mem.findScalar(u8, suffix, '/') orelse suffix.len];
         const id = try std.fmt.parseInt(i64, id_text, 10);
         if (request.head.method == .GET) {
             _ = self.validations.fetchAdd(1, .acq_rel);
@@ -2355,7 +2355,7 @@ test "Spoolman live reporter retries, obeys sync rate and validates on reconnect
     var ctx = try SpoolmanCtx.init(alloc, mem.dataStore(), &bus);
     defer ctx.deinit();
     var url: [64]u8 = undefined;
-    try ctx.setServerUrl(try std.fmt.bufPrint(&url, "127.0.0.1:{d}", .{server.socket.address.getPort()}));
+    try ctx.setServerUrl(try std.mem.print(&url, "127.0.0.1:{d}", .{server.socket.address.getPort()}));
     try ctx.setSyncRate(1);
     try ctx.setSpoolId(17);
     ctx.pending_reports.getPtr(17).?.used = 10;
@@ -2409,7 +2409,7 @@ test "Spoolman cancellation restores an in-flight report and permits Core update
     var ctx = try SpoolmanCtx.init(alloc, mem.dataStore(), &bus);
     defer ctx.deinit();
     var url: [64]u8 = undefined;
-    try ctx.setServerUrl(try std.fmt.bufPrint(&url, "127.0.0.1:{d}", .{server.socket.address.getPort()}));
+    try ctx.setServerUrl(try std.mem.print(&url, "127.0.0.1:{d}", .{server.socket.address.getPort()}));
     try ctx.setSpoolId(4);
     ctx.pending_reports.getPtr(4).?.used = 10;
     ctx.onKlippyStateLocked(true);
@@ -2485,7 +2485,7 @@ test "Klippy Unix snapshots and pushed extrusion reach the Spoolman reporter" {
                         (if (cycle == 0) "{\"status\":{\"toolhead\":{\"position\":[0,0,0,100],\"extruder\":\"extruder\"}},\"eventtime\":1}" else "{\"status\":{\"toolhead\":{\"position\":[0,0,0,0],\"extruder\":\"extruder\"}},\"eventtime\":2}")
                     else
                         "{}";
-                    try framing.write(&writer.interface, try std.fmt.bufPrint(&response, "{{\"id\":\"{s}\",\"result\":{s}}}", .{ id, result }));
+                    try framing.write(&writer.interface, try std.mem.print(&response, "{{\"id\":\"{s}\",\"result\":{s}}}", .{ id, result }));
                     try writer.interface.flush();
                     if (std.mem.eql(u8, method, "gcode/subscribe_output")) break;
                 }
@@ -2502,7 +2502,7 @@ test "Klippy Unix snapshots and pushed extrusion reach the Spoolman reporter" {
                 const updates: []const []const u8 = if (cycle == 0) &first else &second;
                 for (updates) |status| {
                     var frame: [512]u8 = undefined;
-                    try framing.write(&writer.interface, try std.fmt.bufPrint(&frame, "{{\"method\":\"process_status_update\",\"params\":{{\"status\":{s},\"eventtime\":3}}}}", .{status}));
+                    try framing.write(&writer.interface, try std.mem.print(&frame, "{{\"method\":\"process_status_update\",\"params\":{{\"status\":{s},\"eventtime\":3}}}}", .{status}));
                 }
                 try writer.interface.flush();
                 if (cycle == 0) try self.reconnect.wait(aio) else try self.finish.wait(aio);
@@ -2533,7 +2533,7 @@ test "Klippy Unix snapshots and pushed extrusion reach the Spoolman reporter" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}/spool-klippy.sock", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const path = try std.mem.print(&path_buf, "{s}/{s}/spool-klippy.sock", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
     var uds = try (try std.Io.net.UnixAddress.init(path)).listen(io, .{});
     defer uds.deinit(io);
     var klippy_peer: KlippyPeer = .{};
@@ -2553,7 +2553,7 @@ test "Klippy Unix snapshots and pushed extrusion reach the Spoolman reporter" {
     var spoolman = try SpoolmanCtx.init(alloc, mem.dataStore(), &bus);
     defer spoolman.deinit();
     var url: [64]u8 = undefined;
-    try spoolman.setServerUrl(try std.fmt.bufPrint(&url, "127.0.0.1:{d}", .{http.socket.address.getPort()}));
+    try spoolman.setServerUrl(try std.mem.print(&url, "127.0.0.1:{d}", .{http.socket.address.getPort()}));
     try spoolman.setSpoolId(29);
     spoolman.io = io;
     spoolman.ws_connected.store(true, .release);

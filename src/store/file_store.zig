@@ -42,8 +42,8 @@ pub const FileStore = struct {
     /// `<namespace>.json`, relative to the store directory. A namespace is
     /// request input, so a path separator or NUL is `InvalidKey`.
     fn fileName(arena: std.mem.Allocator, namespace: []const u8) Error![]const u8 {
-        if (std.mem.indexOfAny(u8, namespace, "/\x00") != null) return Error.InvalidKey;
-        return std.fmt.allocPrint(arena, "{s}.json", .{namespace});
+        if (std.mem.findAny(u8, namespace, "/\x00") != null) return Error.InvalidKey;
+        return arena.print("{s}.json", .{namespace});
     }
 
     /// Read + parse a namespace's JSON object into `arena`. Empty when absent.

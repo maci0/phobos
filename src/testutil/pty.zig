@@ -17,7 +17,7 @@ pub const Pty = struct {
         if ((try io.operate(.{ .device_io_control = .{ .file = master, .code = std.os.linux.T.IOCGPTN, .arg = &number } })).device_io_control != 0)
             return error.PtyNumber;
         var self: Pty = .{ .master = .{ .io = io, .file = master }, .path_buf = undefined, .path_len = 0 };
-        self.path_len = (try std.fmt.bufPrint(&self.path_buf, "/dev/pts/{d}", .{number})).len;
+        self.path_len = (try std.mem.print(&self.path_buf, "/dev/pts/{d}", .{number})).len;
         return self;
     }
 

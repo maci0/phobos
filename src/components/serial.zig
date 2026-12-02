@@ -146,7 +146,7 @@ test "Serial.open: nonexistent device errors (no crash)" {
     const io = threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(testing.allocator, "{s}/{s}/nope", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const path = try testing.allocator.print("{s}/{s}/nope", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
     defer testing.allocator.free(path);
     try testing.expectError(error.FileNotFound, Serial.open(io, path, 115200));
 }
@@ -276,7 +276,7 @@ test "Serial.open configures baud and raw 8N1 on a pseudo-terminal" {
         break :blk mask;
     };
     for ([_]u32{ 9600, 57600, 115200, 230400 }) |baud| {
-        var serial = try Serial.open(io, try std.fmt.bufPrint(&path, "/dev/pts/{d}", .{number}), baud);
+        var serial = try Serial.open(io, try std.mem.print(&path, "/dev/pts/{d}", .{number}), baud);
         defer serial.close();
         const attrs = try std.posix.tcgetattr(serial.file.handle);
         try testing.expectEqual(@as(u32, @backingInt(try Serial.baudToSpeed(baud))), @as(u32, @bitCast(attrs.cflag)) & baud_mask);

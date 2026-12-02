@@ -223,9 +223,9 @@ pub const MqttCtx = struct {
             .api_qos = api_qos,
             .enable_moonraker_api = opts.enable_moonraker_api,
             .enable_tls = opts.enable_tls,
-            .api_request_topic = try std.fmt.allocPrint(a, "{s}/moonraker/api/request", .{name}),
-            .api_response_topic = try std.fmt.allocPrint(a, "{s}/moonraker/api/response", .{name}),
-            .status_topic = try std.fmt.allocPrint(a, "{s}/moonraker/status", .{name}),
+            .api_request_topic = try a.print("{s}/moonraker/api/request", .{name}),
+            .api_response_topic = try a.print("{s}/moonraker/api/response", .{name}),
+            .status_topic = try a.print("{s}/moonraker/status", .{name}),
             .instance_name = name,
         };
         const connect_packet = try mqtt_proto.encodeConnect(self.gpa, self.connectOptions(&cfg));
@@ -676,7 +676,7 @@ fn timestampDigest(value: std.json.Value) [32]u8 {
         .integer => |n| {
             var buf: [21]u8 = undefined;
             hash.update("number");
-            hash.update(std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable);
+            hash.update(std.mem.print(&buf, "{d}", .{n}) catch unreachable);
         },
         .number_string => |s| {
             if (!std.json.isNumberFormattedLikeAnInteger(s)) return timestampDigest(.{ .float = std.fmt.parseFloat(f64, s) catch unreachable });
@@ -774,7 +774,7 @@ fn encodeFloat(w: *std.Io.Writer, value: f64) std.Io.Writer.Error!void {
     const absolute = @abs(value);
     if (absolute >= scientific_max or (absolute != 0 and absolute < scientific_min)) {
         const text = std.fmt.float.render(&buf, value, .{}) catch unreachable;
-        const e = std.mem.indexOfScalar(u8, text, 'e').?;
+        const e = std.mem.findScalar(u8, text, 'e').?;
         const exponent = std.fmt.parseInt(i16, text[e + 1 ..], 10) catch unreachable;
         try w.writeAll(text[0 .. e + 1]);
         try w.writeByte(if (exponent < 0) '-' else '+');
@@ -782,7 +782,7 @@ fn encodeFloat(w: *std.Io.Writer, value: f64) std.Io.Writer.Error!void {
     } else {
         const text = std.fmt.float.render(&buf, value, .{ .mode = .decimal }) catch unreachable;
         try w.writeAll(text);
-        if (std.mem.indexOfScalar(u8, text, '.') == null) try w.writeAll(".0");
+        if (std.mem.findScalar(u8, text, '.') == null) try w.writeAll(".0");
     }
 }
 
@@ -874,7 +874,7 @@ pub fn handlePublishPrefixed(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     const raw_topic = try webreq.required([]const u8, params, "topic");
     const cfg = &(ctx.config orelse return error.MqttNotConfigured);
     const topic = if (((try webreq.optional(bool, params, "use_prefix")) orelse false))
-        try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cfg.instance_name, std.mem.trimStart(u8, raw_topic, "/") })
+        try alloc.print("{s}/{s}", .{ cfg.instance_name, std.mem.trimStart(u8, raw_topic, "/") })
     else
         raw_topic;
     try publishParams(ctx, topic, params);
@@ -1214,7 +1214,7 @@ test "MQTT handlers reject invalid timeout before network I/O" {
     defer ctx.deinit();
     try ctx.setConfig(test_options);
     for ([_][]const u8{ "null", "\"nan\"", "\"inf\"", "\"bad\"", "1e400", "{}", "[]" }) |value| {
-        const json = try std.fmt.allocPrint(a, "{{\"topic\":\"t\",\"timeout\":{s}}}", .{value});
+        const json = try a.print("{{\"topic\":\"t\",\"timeout\":{s}}}", .{value});
         const params = try mkParams(a, json);
         try testing.expectError(error.InvalidParams, handlePublish(@ptrCast(&ctx), params, a));
         try testing.expectError(error.InvalidParams, handleSubscribe(@ptrCast(&ctx), params, a));
@@ -1318,7 +1318,7 @@ test "screenRequest keeps only the last 20 values" {
     defer arena.deinit();
     const a = arena.allocator();
     for (0..max_timestamp_history + 1) |i| {
-        var params = try mkParams(a, try std.fmt.allocPrint(a, "{{\"mqtt_timestamp\":{d}}}", .{i}));
+        var params = try mkParams(a, try a.print("{{\"mqtt_timestamp\":{d}}}", .{i}));
         try MqttCtx.screenRequest(&ctx, &params, a);
     }
     var old = try mkParams(a, "{\"mqtt_timestamp\":0}");
@@ -1398,7 +1398,7 @@ test "fuzz timestampDigest and screening retain no request-owned memory" {
                 var arena = std.heap.ArenaAllocator.init(testing.allocator);
                 defer arena.deinit();
                 const a = arena.allocator();
-                const text = try std.fmt.allocPrint(a, "{{\"mqtt_timestamp\":{d}}}", .{std.mem.readInt(i64, bytes[0..8], .little)});
+                const text = try a.print("{{\"mqtt_timestamp\":{d}}}", .{std.mem.readInt(i64, bytes[0..8], .little)});
                 value = try mkParams(a, text);
                 try MqttCtx.screenRequest(&ctx, &value, a);
                 try testing.expect(!value.object.contains("mqtt_timestamp"));
@@ -1410,7 +1410,7 @@ test "fuzz timestampDigest and screening retain no request-owned memory" {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            value = try mkParams(a, try std.fmt.allocPrint(a, "{{\"mqtt_timestamp\":{d}}}", .{std.mem.readInt(i64, bytes[0..8], .little)}));
+            value = try mkParams(a, try a.print("{{\"mqtt_timestamp\":{d}}}", .{std.mem.readInt(i64, bytes[0..8], .little)}));
             try testing.expectError(error.DuplicateMqttRequest, MqttCtx.screenRequest(&ctx, &value, a));
         }
     }.run, .{});
@@ -1454,7 +1454,7 @@ test "registerMqtt wires off-Core routes and the JSON-RPC method" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{ "server.mqtt.publish", "server.mqtt.subscribe", "server.mqtt.publish_mqtt_topic" }) |method| {
-        const request = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{{\"topic\":\"t\"}},\"id\":1}}", .{method});
+        const request = try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{{\"topic\":\"t\"}},\"id\":1}}", .{method});
         const response = try d.handleParsedRoot(.{ .transport = .MQTT }, try mkParams(a, request), a);
         const value = try mkParams(a, response);
         try testing.expectEqual(@as(i64, -32601), value.object.get("error").?.object.get("code").?.integer);
@@ -1750,7 +1750,7 @@ pub fn parseStatusObjects(alloc: std.mem.Allocator, text: []const u8) !std.json.
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
         if (trimmed.len == 0) continue;
-        const separator = std.mem.indexOfScalar(u8, trimmed, '=');
+        const separator = std.mem.findScalar(u8, trimmed, '=');
         const name = std.mem.trim(u8, trimmed[0 .. separator orelse trimmed.len], &std.ascii.whitespace);
         if (name.len == 0 or name.len > connections.max_subscription_name_len) return error.InvalidStatusObjects;
         if (!objects.contains(name) and objects.count() == connections.max_subscription_objects) return error.InvalidStatusObjects;
@@ -1999,7 +1999,7 @@ test "live MQTT reconnect drains subscription acknowledgements beyond the packet
     ctx.on_connection_ctx = &observed;
     for (0..filter_count) |index| {
         var name: [32]u8 = undefined;
-        ctx.subscribeTopicLive(try std.fmt.bufPrint(&name, "sensor/{d}", .{index}), null);
+        ctx.subscribeTopicLive(try std.mem.print(&name, "sensor/{d}", .{index}), null);
     }
     ctx.start();
     try testing.expect(waitFor(io, &observed.connected, 1));

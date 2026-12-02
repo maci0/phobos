@@ -142,12 +142,12 @@ pub const ConnectOptions = struct {
 
 /// MQTT UTF-8 strings exclude NUL and have a two-byte byte-length prefix.
 fn validateString(value: []const u8) error{InvalidTopic}!void {
-    if (value.len > std.math.maxInt(u16) or std.mem.indexOfScalar(u8, value, 0) != null or !std.unicode.utf8ValidateSlice(value)) return error.InvalidTopic;
+    if (value.len > std.math.maxInt(u16) or std.mem.findScalar(u8, value, 0) != null or !std.unicode.utf8ValidateSlice(value)) return error.InvalidTopic;
 }
 
 pub fn validateTopicName(topic: []const u8) error{InvalidTopic}!void {
     try validateString(topic);
-    if (topic.len == 0 or std.mem.indexOfAny(u8, topic, "#+") != null) return error.InvalidTopic;
+    if (topic.len == 0 or std.mem.findAny(u8, topic, "#+") != null) return error.InvalidTopic;
 }
 
 pub fn validateTopicFilter(topic: []const u8) error{InvalidTopic}!void {
@@ -155,8 +155,8 @@ pub fn validateTopicFilter(topic: []const u8) error{InvalidTopic}!void {
     if (topic.len == 0) return error.InvalidTopic;
     var levels = std.mem.splitScalar(u8, topic, '/');
     while (levels.next()) |level| {
-        if (std.mem.indexOfScalar(u8, level, '#') != null and (!std.mem.eql(u8, level, "#") or levels.peek() != null)) return error.InvalidTopic;
-        if (std.mem.indexOfScalar(u8, level, '+') != null and !std.mem.eql(u8, level, "+")) return error.InvalidTopic;
+        if (std.mem.findScalar(u8, level, '#') != null and (!std.mem.eql(u8, level, "#") or levels.peek() != null)) return error.InvalidTopic;
+        if (std.mem.findScalar(u8, level, '+') != null and !std.mem.eql(u8, level, "+")) return error.InvalidTopic;
     }
 }
 

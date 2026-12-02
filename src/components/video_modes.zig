@@ -46,7 +46,7 @@ pub fn enumerate(io: Io, file: Io.File, alloc: std.mem.Allocator) !std.json.Arra
             size.pixel_format = format.pixel_format;
             const size_result = try io.operate(.{ .device_io_control = .{ .file = file, .code = enum_sizes, .arg = &size } });
             if (size_result.device_io_control < 0 or size.type != discrete_type) break;
-            try resolutions.append(.{ .string = try std.fmt.allocPrint(alloc, "{d}x{d}", .{ size.size.discrete.width, size.size.discrete.height }) });
+            try resolutions.append(.{ .string = try alloc.print("{d}x{d}", .{ size.size.discrete.width, size.size.discrete.height }) });
         }
         if (resolutions.items.len == 0) continue;
         var fourcc: [4]u8 = undefined;

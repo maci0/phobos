@@ -330,8 +330,8 @@ test "emit broadcasts to all connections in FIFO order" {
     // Both clients received both notifications, in emit order.
     for ([_]*RecordWriter{ &r1, &r2 }) |r| {
         try std.testing.expectEqual(@as(usize, 2), r.frames.items.len);
-        try std.testing.expect(std.mem.indexOf(u8, r.frames.items[0], "first") != null);
-        try std.testing.expect(std.mem.indexOf(u8, r.frames.items[1], "second") != null);
+        try std.testing.expect(std.mem.find(u8, r.frames.items[0], "first") != null);
+        try std.testing.expect(std.mem.find(u8, r.frames.items[1], "second") != null);
     }
 }
 
@@ -414,7 +414,7 @@ fn emitWorker(ctx: *EmitCtx) void {
         var arena = std.heap.ArenaAllocator.init(ctx.alloc);
         defer arena.deinit();
         var buf: [32]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{d}:{d}", .{ ctx.producer, i }) catch return;
+        const s = std.mem.print(&buf, "{d}:{d}", .{ ctx.producer, i }) catch return;
         const p = paramsArray(arena.allocator(), s) catch return;
         ctx.bus.emit(ctx.io, names.gcode_response, p) catch return;
     }
@@ -467,10 +467,10 @@ test "fuzz_notify: concurrent emitters keep per-producer order, never lose a fra
             defer std.heap.smp_allocator.free(last);
             @memset(last, null);
             for (rec.frames.items) |f| {
-                const ps = std.mem.indexOf(u8, f, "[\"").? + 2;
-                const pe = std.mem.indexOfScalarPos(u8, f, ps, '"').?;
+                const ps = std.mem.find(u8, f, "[\"").? + 2;
+                const pe = std.mem.findScalarPos(u8, f, ps, '"').?;
                 const tok = f[ps..pe];
-                const colon = std.mem.indexOfScalar(u8, tok, ':').?;
+                const colon = std.mem.findScalar(u8, tok, ':').?;
                 const prod = try std.fmt.parseInt(u32, tok[0..colon], 10);
                 const seq = try std.fmt.parseInt(u32, tok[colon + 1 ..], 10);
                 if (last[prod]) |prev| try std.testing.expect(seq > prev);

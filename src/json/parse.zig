@@ -195,11 +195,11 @@ test "long strings preserve every byte, validation and trailing document checks"
     }
     const prefix: [1024]u8 = @splat('x');
     for ([_][]const u8{ "\\a\"}", "\\uD800\"}", "\\uDC00\"}", "\\uD800\\uDC00\"}", "\\u0000\"}", "\\n\"}garbage", "\\\"}", "\"\"}", "\x01\"}", "é水😀\"}", "\xff\"}", "\"}", "", "\\" }) |suffix| {
-        const wire = try std.fmt.allocPrint(a, "{{\"message\":\"{s}{s}", .{ prefix, suffix });
+        const wire = try a.print("{{\"message\":\"{s}{s}", .{ prefix, suffix });
         defer a.free(wire);
         try compare(a, wire);
     }
-    const key = try std.fmt.allocPrint(a, "{{\"{s}\\n\":1,\"tail\":false}}", .{prefix});
+    const key = try a.print("{{\"{s}\\n\":1,\"tail\":false}}", .{prefix});
     defer a.free(key);
     try compare(a, key);
 }

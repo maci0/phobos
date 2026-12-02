@@ -134,8 +134,8 @@ pub const WsClient = struct {
     }
 
     fn handshake(self: *WsClient, host: []const u8, port: u16, path: []const u8) !void {
-        if (std.mem.indexOfAny(u8, host, "\r\n") != null or
-            std.mem.indexOfAny(u8, path, "\r\n ") != null) return error.WsHandshakeFailed;
+        if (std.mem.findAny(u8, host, "\r\n") != null or
+            std.mem.findAny(u8, path, "\r\n ") != null) return error.WsHandshakeFailed;
         var nonce: [16]u8 = undefined;
         try self.io.randomSecure(&nonce);
         var key: [24]u8 = undefined;
@@ -143,7 +143,7 @@ pub const WsClient = struct {
         const w = self.output();
         try w.print(
             "GET {s} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
-            .{ path, if (std.mem.indexOfScalar(u8, host, ':') != null) "[" else "", host, if (std.mem.indexOfScalar(u8, host, ':') != null) "]" else "", port, key },
+            .{ path, if (std.mem.findScalar(u8, host, ':') != null) "[" else "", host, if (std.mem.findScalar(u8, host, ':') != null) "]" else "", port, key },
         );
         try self.flush();
         var http: std.http.Reader = .{ .in = self.input(), .interface = undefined, .state = .ready, .max_head_len = 8192, .side = .response };
@@ -524,8 +524,8 @@ test "WebSocket TLS verifies the server certificate and hostname" {
     var reserve = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(aio, .{});
     const port = reserve.socket.address.getPort();
     reserve.deinit(aio);
-    const listen = try std.fmt.allocPrint(alloc, "OPENSSL-LISTEN:{d},bind=127.0.0.1,cert={s},key={s},verify=0,reuseaddr,fork", .{ port, cert, key });
-    const forward = try std.fmt.allocPrint(alloc, "TCP:127.0.0.1:{d}", .{testServerPort(&server)});
+    const listen = try alloc.print("OPENSSL-LISTEN:{d},bind=127.0.0.1,cert={s},key={s},verify=0,reuseaddr,fork", .{ port, cert, key });
+    const forward = try alloc.print("TCP:127.0.0.1:{d}", .{testServerPort(&server)});
     var proxy = std.process.spawn(aio, .{ .argv = &.{ "socat", listen, forward }, .stdout = .ignore, .stderr = .ignore }) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,

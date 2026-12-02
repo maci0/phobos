@@ -103,7 +103,7 @@ const SerialLink = struct {
             };
             if (n == 0 and sleep.untilStopped(port.io, serial_idle_pause, &self.stop)) return;
             len += n;
-            while (std.mem.indexOfScalar(u8, reply[0..len], '\n')) |end| {
+            while (std.mem.findScalar(u8, reply[0..len], '\n')) |end| {
                 const line = std.mem.trim(u8, reply[0..end], " \r\t");
                 if (!dropping and self.waiting.load(.acquire)) {
                     var scratch: [4096]u8 = undefined;
@@ -111,7 +111,7 @@ const SerialLink = struct {
                     if (std.json.validate(fixed.allocator(), line) catch false) self.reply_ready.set(port.io);
                 }
                 dropping = false;
-                std.mem.copyForwards(u8, &reply, reply[end + 1 .. len]);
+                @memmove(reply[0 .. len - end - 1], reply[end + 1 .. len]);
                 len -= end + 1;
             }
             if (len == reply.len) {
@@ -442,7 +442,7 @@ pub const WledCtx = struct {
         if (fresh.error_state) |e| self.gpa.free(e);
         fresh.error_state = null;
         result catch |err| {
-            fresh.error_state = try std.fmt.allocPrint(self.gpa, "WLED: Error {s}", .{@errorName(err)});
+            fresh.error_state = try self.gpa.print("WLED: Error {s}", .{@errorName(err)});
             return error.DeviceRequestFailed;
         };
         return fresh;
@@ -467,7 +467,7 @@ pub const WledCtx = struct {
         strip.brightness = -1;
         strip.intensity = -1;
         strip.speed = -1;
-        _ = try self.command(alloc, name, try std.fmt.allocPrint(alloc, "{{\"on\":true,\"ps\":{d}}}", .{preset}));
+        _ = try self.command(alloc, name, try alloc.print("{{\"on\":true,\"ps\":{d}}}", .{preset}));
     }
 
     /// Moonraker wled_off().
@@ -852,7 +852,7 @@ const Capture = struct {
         self.offset += n;
         const data = buf[0..n];
         // Tests below inspect the last command; the PTY test counts every send.
-        const start = if (std.mem.lastIndexOf(u8, data, "}{")) |at| at + 1 else 0;
+        const start = if (std.mem.findLast(u8, data, "}{")) |at| at + 1 else 0;
         return data[start..];
     }
 
@@ -1037,7 +1037,7 @@ test "a failed send sets error and fails the request" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [96]u8 = undefined;
-    const missing = try std.fmt.bufPrint(&path_buf, "{s}/{s}/missing", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const missing = try std.mem.print(&path_buf, "{s}/{s}/missing", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
     var ctx = WledCtx.init(testing.allocator);
     defer ctx.deinit();
     ctx.setIo(testing.io);
@@ -1404,7 +1404,7 @@ test "fuzz WLED handlers: arbitrary actions and params never crash" {
             for (0..4) |round| {
                 const action = actions[smith.valueRangeLessThanWithHash(u8, 0, actions.len, 2)];
                 const ints = [_]i64{ -1, 0, 1, 128, 255, 256, std.math.minInt(i64) };
-                const json = try std.fmt.allocPrint(a, "{{\"strip\":\"s\",\"action\":\"{s}\",\"_method\":\"POST\",\"preset\":{d},\"brightness\":{d},\"intensity\":{d},\"speed\":{d},\"index\":{d},\"red\":{d},\"transmit\":{d}}}", .{
+                const json = try a.print("{{\"strip\":\"s\",\"action\":\"{s}\",\"_method\":\"POST\",\"preset\":{d},\"brightness\":{d},\"intensity\":{d},\"speed\":{d},\"index\":{d},\"red\":{d},\"transmit\":{d}}}", .{
                     action,
                     ints[smith.valueRangeLessThanWithHash(u8, 0, ints.len, 3)],
                     ints[smith.valueRangeLessThanWithHash(u8, 0, ints.len, 4)],

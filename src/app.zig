@@ -299,7 +299,7 @@ fn powerFirmwareRestart(ctx: *anyopaque, alloc: std.mem.Allocator) !void {
 fn buttonCallMethod(ctx: *anyopaque, method: []const u8, args: std.json.Value, alloc: std.mem.Allocator) !std.json.Value {
     const app: *App = @ptrCast(@alignCast(ctx));
     const entry = app.dispatcher.methods.get(method) orelse return error.NotFound;
-    if (std.mem.indexOfScalar(registry.TransportType, entry.transports, .INTERNAL) == null) return error.NotFound;
+    if (std.mem.findScalar(registry.TransportType, entry.transports, .INTERNAL) == null) return error.NotFound;
     if (args != .object or json_value.exceedsDepth(args, json_value.max_value_depth)) return error.InvalidParams;
     const copied = try json_value.deepCopy(alloc, args);
     const params = try jsonrpc.requestParams(alloc, copied.object, entry.verb, .{}, std.mem.startsWith(u8, method, "access."));
@@ -405,7 +405,7 @@ fn runRemoteCall(app: *App, _: std.Io, req: []u8) void {
         return;
     }
     const out = app.dispatcher.handleParsedRoot(.{ .transport = .INTERNAL }, root, a) catch return;
-    if (std.mem.indexOf(u8, out, "\"error\"") != null) std.debug.print("phobos: warning: Klipper remote method failed: {s}\n", .{out});
+    if (std.mem.find(u8, out, "\"error\"") != null) std.debug.print("phobos: warning: Klipper remote method failed: {s}\n", .{out});
 }
 
 const Registry = registry.Registry;
@@ -444,7 +444,7 @@ const ZeroconfCtx = zeroconf_component.ZeroconfCtx;
 
 /// Replace an owned path with its canonical target. Missing paths are unchanged.
 fn canonicalPath(alloc: std.mem.Allocator, aio: std.Io, path: []u8) ![]u8 {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const n = std.Io.Dir.cwd().realPathFile(aio, path, &buf) catch return path;
     if (std.mem.eql(u8, buf[0..n], path)) return path;
     const resolved = try alloc.dupe(u8, buf[0..n]);
@@ -623,7 +623,7 @@ pub const App = struct {
             data_dir.close(aio);
             break :dd try alloc.dupe(u8, dp);
         } else dd: {
-            const dd_tmp = try std.fmt.bufPrint(&dd_buf, "/tmp/phobos-data-{x}", .{@intFromPtr(core)});
+            const dd_tmp = try std.mem.print(&dd_buf, "/tmp/phobos-data-{x}", .{@intFromPtr(core)});
             try std.Io.Dir.cwd().createDirPath(aio, dd_tmp);
             break :dd try alloc.dupe(u8, dd_tmp);
         };
@@ -1321,7 +1321,7 @@ pub const App = struct {
                     };
                     const port: u16 = clampInt(u16, cfg.getInt(sect, "port") catch 80, 80);
                     const protocol = cfg.get(sect, "protocol") orelse "http";
-                    break :http .{ .http = std.fmt.bufPrint(&url_buf, "{s}://{s}:{d}/json", .{ protocol, address, port }) catch {
+                    break :http .{ .http = std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ protocol, address, port }) catch {
                         std.debug.print("phobos: warning: wled strip '{s}': address too long, strip not added\n", .{strip_name});
                         continue;
                     } };
@@ -1709,7 +1709,7 @@ pub const App = struct {
     pub fn registerKlipperRoots(self: *App, klipper_path: []const u8) void {
         if (klipper_path.len < 2 or klipper_path[0] != '/') return;
         if (std.mem.eql(u8, klipper_path, "/")) return;
-        if (std.mem.indexOf(u8, klipper_path, "..") != null) return;
+        if (std.mem.find(u8, klipper_path, "..") != null) return;
         const io = self.file_ctx.io orelse return;
         self.addReadRoot(io, "config_examples", klipper_path, "config");
         self.addReadRoot(io, "docs", klipper_path, "docs");
@@ -1807,7 +1807,7 @@ pub const App = struct {
         const client_id = if (protocol == .v31 and requested_id.len == 0) blk: {
             var random: [8]u8 = undefined;
             try aio.randomSecure(&random);
-            break :blk try std.fmt.bufPrint(&generated_id, "phobos{s}", .{std.fmt.bytesToHex(random, .lower)});
+            break :blk try std.mem.print(&generated_id, "phobos{s}", .{std.fmt.bytesToHex(random, .lower)});
         } else requested_id;
         var credentials = try mqtt_credentials.load(self.alloc, aio, self.datadir, self.mqtt_ctx.home_directory, cfg);
         defer credentials.deinit();
@@ -1852,9 +1852,9 @@ pub const App = struct {
             else => return err,
         };
         if (seconds <= 0) return error.InvalidValue;
-        const bin = try std.fmt.allocPrint(self.alloc, "{s}/tools/klipper_estimator/klipper_estimator_{s}", .{ self.datadir, plat });
+        const bin = try self.alloc.print("{s}/tools/klipper_estimator/klipper_estimator_{s}", .{ self.datadir, plat });
         errdefer self.alloc.free(bin);
-        var cfg_path = try std.fmt.allocPrint(self.alloc, "{s}/tools/klipper_estimator/default_estimator_cfg.json", .{self.datadir});
+        var cfg_path = try self.alloc.print("{s}/tools/klipper_estimator/default_estimator_cfg.json", .{self.datadir});
         errdefer self.alloc.free(cfg_path);
         if (cfg.get("analysis", "estimator_config")) |rel| {
             const trimmed = std.mem.trim(u8, rel, " \t/");
@@ -1862,7 +1862,7 @@ pub const App = struct {
             while (segments.next()) |segment| if (std.mem.eql(u8, segment, "..")) return error.InvalidValue;
             var local = std.heap.ArenaAllocator.init(self.alloc);
             defer local.deinit();
-            const path = try file_manager_component.resolveRequestPath(self.file_ctx, local.allocator(), try std.fmt.allocPrint(local.allocator(), "config/{s}", .{trimmed}));
+            const path = try file_manager_component.resolveRequestPath(self.file_ctx, local.allocator(), try local.allocator().print("config/{s}", .{trimmed}));
             const file = try path.openFile(self.analysis_ctx.io.?, local.allocator());
             file.close(self.analysis_ctx.io.?);
             const custom = try self.alloc.dupe(u8, path.abs);
@@ -2141,7 +2141,7 @@ test "setConfig [server] use_xheaders false is what httpServer serves" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[server]\nuse_xheaders: false\n" });
 
     var app = try testApp(alloc, io, &tmp);
@@ -2180,7 +2180,7 @@ test "setConfig loads trusted clients, update sources, and feather_updates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[server]
         \\klippy_uds_address: /no/such/klippy.sock
@@ -2288,7 +2288,7 @@ test "dispatchFrame: id-less reset uses the daemon runner and does not spawn git
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[feather_updates]
         \\update_key: forge-x
@@ -2371,7 +2371,7 @@ test "dispatchFrame: id-less reset uses the daemon runner and does not spawn git
     app.feather.klippy_send_ctx = &prog;
 
     const payload = "{\"method\":\"feather_reset_forge_x_update\",\"params\":{\"token\":8}}";
-    try std.testing.expect(std.mem.indexOf(u8, payload, "\"id\"") == null);
+    try std.testing.expect(std.mem.find(u8, payload, "\"id\"") == null);
     app.remote_calls = .init(&app.remote_call_buf);
     app.klippy_ctx.io = io;
     try app.klippy_ctx.dispatchFrame(io, payload);
@@ -2391,7 +2391,7 @@ test "setConfig loads announcement subscriptions and gcode store size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[announcements]
         \\dev_mode: True
@@ -2434,7 +2434,7 @@ test "setConfig [octoprint_compat] is what /api/settings returns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[octoprint_compat]
         \\enable_ufp: false
@@ -2468,7 +2468,7 @@ test "setConfig loads [webcam name] cameras into the list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[webcam cam]
         \\enabled: True
@@ -2486,7 +2486,7 @@ test "setConfig loads [webcam name] cameras into the list" {
 
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
-    const uuid_path = try std.fmt.allocPrint(alloc, "{s}/.moonraker.uuid", .{app.datadir});
+    const uuid_path = try alloc.print("{s}/.moonraker.uuid", .{app.datadir});
     defer alloc.free(uuid_path);
     {
         const uuid_file = try std.Io.Dir.cwd().createFile(io, uuid_path, .{});
@@ -2524,7 +2524,7 @@ test "setConfig [machine] provider simple restarts through script_path and does 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[machine]
         \\provider: simple
@@ -2586,7 +2586,7 @@ test "setConfig loads auto-refresh, excludes, and hidden objects" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[update_manager]
         \\enable_auto_refresh: False
@@ -2650,7 +2650,7 @@ test "setConfig [power] reads pin and protocol URLs without leaking" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[power psu]
         \\type: gpio
@@ -2692,7 +2692,7 @@ test "setConfig reads GPIO button sections without starting device readers" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[button estop]\npin: !gpiochip1/gpio3\non_press: {% do call_method('printer.emergency_stop') %}\n" });
     var path: [128]u8 = undefined;
-    const config_path = try std.fmt.bufPrint(&path, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const config_path = try std.mem.print(&path, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     var application = try testApp(alloc, io, &tmp);
     defer application.deinit(io);
     try application.setConfig(io, config_path);
@@ -2709,7 +2709,7 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const body =
         \\[wled desk]
         \\address: 10.0.0.5
@@ -2765,9 +2765,9 @@ test "setConfig validates TD1 baudrate and preserves rejected configuration unti
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var cfg_buf: [96]u8 = undefined;
-        const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+        const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
         var body: [64]u8 = undefined;
-        try std.Io.Dir.cwd().writeFile(aio, .{ .sub_path = cfg_path, .data = try std.fmt.bufPrint(&body, "[td1]\nbaudrate: {s}\n", .{baud}) });
+        try std.Io.Dir.cwd().writeFile(aio, .{ .sub_path = cfg_path, .data = try std.mem.print(&body, "[td1]\nbaudrate: {s}\n", .{baud}) });
         var app = try testApp(alloc, aio, &tmp);
         defer app.deinit(aio);
         if (std.mem.eql(u8, baud, "9600")) {
@@ -2790,7 +2790,7 @@ test "setConfig [paneldue] processPanelDueLine strips checksummed file commands"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nenable_checksum: true\n" });
 
     var app = try testApp(alloc, io, &tmp);
@@ -2801,9 +2801,9 @@ test "setConfig [paneldue] processPanelDueLine strips checksummed file commands"
     var sum: u8 = 0;
     for (body) |c| sum ^= c;
     var core: [64]u8 = undefined;
-    const checksummed = std.fmt.bufPrint(&core, "{s}*{d}", .{ body, sum }) catch unreachable;
+    const checksummed = std.mem.print(&core, "{s}*{d}", .{ body, sum }) catch unreachable;
     var wrapped: [80]u8 = undefined;
-    const line = std.fmt.bufPrint(&wrapped, "  {s}\r\n", .{checksummed}) catch unreachable;
+    const line = std.mem.print(&wrapped, "  {s}\r\n", .{checksummed}) catch unreachable;
 
     try app.paneldue.processLine(line);
     try std.testing.expectEqual(@as(usize, 2), app.paneldue.part_count);
@@ -2813,7 +2813,7 @@ test "setConfig [paneldue] processPanelDueLine strips checksummed file commands"
     const bare = "M98";
     sum = 0;
     for (bare) |c| sum ^= c;
-    const m98 = std.fmt.bufPrint(&core, "{s}*{d}", .{ bare, sum }) catch unreachable;
+    const m98 = std.mem.print(&core, "{s}*{d}", .{ bare, sum }) catch unreachable;
     try app.paneldue.processLine(m98);
     try std.testing.expectEqual(@as(usize, 2), app.paneldue.part_count);
     try std.testing.expectEqualStrings("M98", app.paneldue.parts[0]);
@@ -2828,7 +2828,7 @@ test "setConfig [paneldue] keeps checksums on for a malformed enable_checksum" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nenable_checksum: maybe\n" });
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
@@ -2842,7 +2842,7 @@ test "setConfig preserves a rejected PanelDue config until teardown" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nbaud: 123456\n" });
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
@@ -2861,7 +2861,7 @@ test "setConfig loads an analysis platform and a notifier record" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data =
         \\[analysis]
         \\platform: linux
@@ -2950,7 +2950,7 @@ test "fuzz analysis config accepts positive estimator timeouts without changing 
             var body: [128]u8 = undefined;
             var cfg = config_helper.ConfigParser.init(std.testing.allocator);
             defer cfg.deinit();
-            try cfg.parseString(try std.fmt.bufPrint(&body, "[analysis]\nestimator_timeout: {d}\nplatform: rpi\n", .{seconds}), "analysis.cfg");
+            try cfg.parseString(try std.mem.print(&body, "[analysis]\nestimator_timeout: {d}\nplatform: rpi\n", .{seconds}), "analysis.cfg");
             if (seconds <= 0) {
                 try std.testing.expectError(error.InvalidValue, app.applyAnalysisConfig(&cfg));
             } else {
@@ -2972,7 +2972,7 @@ test "setConfig reads Moonraker's [mqtt] address and defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data =
         \\[mqtt]
         \\address: broker.lan
@@ -3058,7 +3058,7 @@ test "setConfig parses [sensor <name>] and wires topic + state_response_template
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[sensor chamber]\n" ++
         "type: mqtt\n" ++
         "state_topic: test/chamber\n" ++
@@ -3912,7 +3912,7 @@ test "setConfig renders MQTT secrets and selects protocol and status configurati
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [96]u8 = undefined;
-    const cfg_path = try std.fmt.bufPrint(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.secrets", .data = "{\"mqtt\":{\"username\":\"user\",\"password\":\"pass\"}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "password", .data = "file value\n" });
     for ([_][]const u8{ "v3.1", "v3.1.1", "v5" }) |protocol| {
@@ -3954,7 +3954,7 @@ test "setConfig loads Spoolman sync rate and rejects missing or invalid options"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}/spoolman.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const path = try std.mem.print(&path_buf, "{s}/{s}/spoolman.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
     const cases = .{
         .{ "[spoolman]\nserver: 127.0.0.1:1234\nsync_rate: 9\n", @as(?anyerror, null), @as(u32, 9) },
         .{ "[spoolman]\nserver: 127.0.0.1:1234\n", @as(?anyerror, null), @as(u32, 5) },
@@ -4092,7 +4092,7 @@ test "queued files reach power and remote power preserves force through the disp
         \\{"jsonrpc":"2.0","method":"set_device_power","params":{"device":"psu","state":false,"force":true},"id":2}
     , .{});
     const blocked = try instance.dispatcher.handleParsedRoot(.{ .transport = .WEBSOCKET }, blocked_root, a);
-    try std.testing.expect(std.mem.indexOf(u8, blocked, "Method not found for transport") != null);
+    try std.testing.expect(std.mem.find(u8, blocked, "Method not found for transport") != null);
     try std.testing.expectEqualStrings("on", instance.power_ctx.findDevice("psu").?.state);
 }
 
@@ -4257,8 +4257,8 @@ test "App teardown cancels remote calls while PanelDue queues are still alive" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const aio = threaded.io();
-    var owned: std.heap.DebugAllocator(.{}) = .init;
-    defer std.debug.assert(owned.deinit() == .ok);
+    var owned = std.heap.SafeAllocator.init(std.heap.smp_allocator, .{});
+    defer std.debug.assert(owned.deinit() == 0);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var instance = try testApp(owned.allocator(), aio, &tmp);

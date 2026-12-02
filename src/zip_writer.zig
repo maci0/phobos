@@ -144,7 +144,7 @@ fn position(output: *const Io.File.Writer) !u32 {
 }
 
 fn validateName(name: []const u8) !void {
-    if (name.len == 0 or name.len > std.math.maxInt(u16) or !std.unicode.utf8ValidateSlice(name) or std.mem.indexOfAny(u8, name, "\\\x00:") != null) return error.InvalidParams;
+    if (name.len == 0 or name.len > std.math.maxInt(u16) or !std.unicode.utf8ValidateSlice(name) or std.mem.findAny(u8, name, "\\\x00:") != null) return error.InvalidParams;
     var parts = std.mem.splitScalar(u8, name, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidParams;

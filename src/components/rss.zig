@@ -30,7 +30,7 @@ pub const RssItem = struct {
     date: ?f64,
 
     pub fn deinit(self: RssItem, alloc: std.mem.Allocator) void {
-        inline for (comptime std.meta.fieldNames(RssItem)) |field| {
+        inline for (@typeInfo(RssItem).@"struct".field_names) |field| {
             if (@TypeOf(@field(self, field)) == []const u8) alloc.free(@field(self, field));
         }
     }
@@ -208,7 +208,7 @@ pub fn parse(alloc: std.mem.Allocator, xml: []const u8) !Feed {
 fn finalize(alloc: std.mem.Allocator, fields: *const std.EnumArray(Field, std.ArrayList(u8))) !RssItem {
     var item: RssItem = .{ .date = parseRfc2822(fields.get(.pubdate).items) };
     errdefer item.deinit(alloc);
-    inline for (comptime std.meta.fieldNames(RssItem)) |name| {
+    inline for (@typeInfo(RssItem).@"struct".field_names) |name| {
         if (@TypeOf(@field(item, name)) == []const u8)
             @field(item, name) = try alloc.dupe(u8, fields.get(@field(Field, name)).items);
     }
@@ -599,7 +599,7 @@ test "fuzz parse: random bytes never crash" {
                 const feed = try parse(testing.allocator, input);
                 defer feed.deinit(testing.allocator);
                 try testing.expect(std.unicode.utf8ValidateSlice(feed.title));
-                for (feed.items) |item| inline for (comptime std.meta.fieldNames(RssItem)) |field| {
+                for (feed.items) |item| inline for (@typeInfo(RssItem).@"struct".field_names) |field| {
                     if (@TypeOf(@field(item, field)) == []const u8)
                         try testing.expect(std.unicode.utf8ValidateSlice(@field(item, field)));
                 };

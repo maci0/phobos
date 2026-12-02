@@ -1115,7 +1115,7 @@ test "database item handlers preserve array key segments on both backends" {
             "[\"uiSettings\",\"tableHeaders\",\"gcodes\"]",
             "[\"uiSettings.v2\",\"theme.dark\",\"color\"]",
         }) |key| {
-            const body = try mkParams(a, try std.fmt.allocPrint(a, "{{\"namespace\":\"fluidd\",\"key\":{s},\"value\":42}}", .{key}));
+            const body = try mkParams(a, try a.print("{{\"namespace\":\"fluidd\",\"key\":{s},\"value\":42}}", .{key}));
             const posted = try handlePostItem(&ctx, body, a);
             try testing.expectEqualStrings(key, try std.json.Stringify.valueAlloc(a, posted.object.get("key").?, .{}));
             const got = try handleGetItem(&ctx, body, a);
@@ -1132,7 +1132,7 @@ test "database item handlers preserve array key segments on both backends" {
         var excessive: [ds.max_key_segments + 1][]const u8 = undefined;
         @memset(&excessive, "a");
         for ([_][]const u8{ "[]", "[\"\"]", "[\"settings\",1]", "{}", "true", try std.json.Stringify.valueAlloc(a, excessive, .{}) }) |key| {
-            const body = try mkParams(a, try std.fmt.allocPrint(a, "{{\"namespace\":\"fluidd\",\"key\":{s},\"value\":0}}", .{key}));
+            const body = try mkParams(a, try a.print("{{\"namespace\":\"fluidd\",\"key\":{s},\"value\":0}}", .{key}));
             try testing.expectError(error.InvalidParams, handlePostItem(&ctx, body, a));
             try testing.expectError(error.InvalidParams, handleGetItem(&ctx, body, a));
             try testing.expectError(error.InvalidParams, handleDeleteItem(&ctx, body, a));

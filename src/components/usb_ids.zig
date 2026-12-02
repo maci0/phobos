@@ -25,7 +25,7 @@ pub const Names = struct {
     version: ?[]const u8 = null,
 
     pub fn deinit(self: *Names, alloc: std.mem.Allocator) void {
-        inline for (comptime std.meta.fieldNames(Names)) |field| if (@field(self, field)) |text| alloc.free(text);
+        inline for (@typeInfo(Names).@"struct".field_names) |field| if (@field(self, field)) |text| alloc.free(text);
         self.* = .{};
     }
 };
@@ -126,7 +126,7 @@ fn scan(reader: *Io.Reader, alloc: std.mem.Allocator, query: ?Ids) !Scan {
         }
     }
     if (result.records == 0) return error.InvalidUsbIds;
-    inline for (comptime std.meta.fieldNames(Names)) |field| {
+    inline for (@typeInfo(Names).@"struct".field_names) |field| {
         const buffer = selected.getPtr(@field(NameField, field));
         if (buffer.items.len != 0) @field(result.names, field) = try buffer.toOwnedSlice(alloc);
     }
@@ -165,7 +165,7 @@ pub fn lookup(io: Io, alloc: std.mem.Allocator, path: ?[]const u8, ids: Ids) !Na
         if (builtin_name) |name| names.product = try alloc.dupe(u8, name);
     }
     if (names.manufacturer) |vendor| names.description = if (names.product) |product|
-        try std.fmt.allocPrint(alloc, "{s} {s}", .{ vendor, product })
+        try alloc.print("{s} {s}", .{ vendor, product })
     else
         try alloc.dupe(u8, vendor);
     if (ids.class == 0 or names.class_name == null) {
@@ -409,7 +409,7 @@ test "usb ids missing cache retains built-in names and unknown IDs remain null" 
     try std.testing.expectEqualStrings("Katapult Bootloader (CDC_ACM)", katapult.product.?);
     var unknown = try lookup(std.testing.io, alloc, null, .{ .vendor = 0xabcd, .product = 1, .class = 0, .subclass = 0, .protocol = 0 });
     defer unknown.deinit(alloc);
-    inline for (comptime std.meta.fieldNames(Names)) |field| try std.testing.expect(@field(unknown, field) == null);
+    inline for (@typeInfo(Names).@"struct".field_names) |field| try std.testing.expect(@field(unknown, field) == null);
 }
 
 test "usb ids parser converts Latin-1 and handles duplicates and unrelated sections" {
@@ -475,7 +475,7 @@ test "fuzz usb ids parser bounds malformed records and produces valid UTF-8" {
                 else => return err,
             };
             defer parsed.names.deinit(alloc);
-            inline for (comptime std.meta.fieldNames(Names)) |field| if (@field(parsed.names, field)) |text| try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+            inline for (@typeInfo(Names).@"struct".field_names) |field| if (@field(parsed.names, field)) |text| try std.testing.expect(std.unicode.utf8ValidateSlice(text));
         }
     }.run, .{});
 }
@@ -502,7 +502,7 @@ const LocalHttp = struct {
         self.server.deinit(self.io);
     }
     fn url(self: *LocalHttp, alloc: std.mem.Allocator) ![]u8 {
-        return std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/usb.ids", .{self.server.socket.address.getPort()});
+        return alloc.print("http://127.0.0.1:{d}/usb.ids", .{self.server.socket.address.getPort()});
     }
     fn serve(self: *LocalHttp) void {
         defer self.done.set(self.io);
@@ -767,7 +767,7 @@ test "fuzz usb ids selected records preserve Latin-1 names and identifier hierar
                 byte.* = 'a';
             };
             const product = smith.valueWithHash(u16, 1);
-            const body = try std.fmt.allocPrint(alloc, "1234  {s}\n\t{x:0>4}  Device\nC 03 HID\n\t01 Boot\n\t\t02 Mouse\nBIAS 1 Right Hand\n", .{ &input_name, product });
+            const body = try alloc.print("1234  {s}\n\t{x:0>4}  Device\nC 03 HID\n\t01 Boot\n\t\t02 Mouse\nBIAS 1 Right Hand\n", .{ &input_name, product });
             defer alloc.free(body);
             var reader: Io.Reader = .fixed(body);
             var parsed = try scan(&reader, alloc, .{ .vendor = 0x1234, .product = product, .class = 3, .subclass = 1, .protocol = 2 });

@@ -62,7 +62,7 @@ pub fn installed(alloc: Allocator, io: Io, dir: Dir, src: Source) !Installed {
 }
 
 pub fn validRelative(path: []const u8) bool {
-    if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.indexOfAny(u8, path, "\\\x00") != null) return false;
+    if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.findAny(u8, path, "\\\x00") != null) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".git")) return false;
     return true;
@@ -100,7 +100,7 @@ pub const Target = struct {
         errdefer parent.close(io);
         var target = try parent.openDir(io, name, .{ .follow_symlinks = false });
         target.close(io);
-        return .{ .parent = parent, .name = name, .backup = try std.fmt.allocPrint(alloc, ".{s}.phobos-rollback", .{name}) };
+        return .{ .parent = parent, .name = name, .backup = try alloc.print(".{s}.phobos-rollback", .{name}) };
     }
 
     pub fn close(self: Target, io: Io) void {
@@ -164,7 +164,7 @@ fn repoPartValid(part: []const u8) bool {
 
 pub fn refresh(alloc: Allocator, io: Io, src: Source, current: Installed, api_base: []const u8) !Release {
     if (!repoPartValid(src.owner) or !repoPartValid(src.repo_name)) return error.InvalidRelease;
-    const url = try std.fmt.allocPrint(alloc, "{s}/repos/{s}/{s}/releases{s}", .{ api_base, src.owner, src.repo_name, if (std.mem.eql(u8, src.channel, "dev")) "?per_page=1" else "/latest" });
+    const url = try alloc.print("{s}/repos/{s}/{s}/releases{s}", .{ api_base, src.owner, src.repo_name, if (std.mem.eql(u8, src.channel, "dev")) "?per_page=1" else "/latest" });
     const buffer = try alloc.alloc(u8, 256 * 1024);
     const body = try power.deviceRequest(alloc, io, .GET, url, null, .fromSeconds(30), buffer);
     return parseRelease(alloc, body, current.asset_name);
@@ -306,7 +306,7 @@ fn temporary(io: Io, parent: Dir, name_buffer: []u8) ![]const u8 {
     for (0..8) |_| {
         var random: [12]u8 = undefined;
         try io.randomSecure(&random);
-        const name = try std.fmt.bufPrint(name_buffer, ".phobos-update-{x}", .{random});
+        const name = try std.mem.print(name_buffer, ".phobos-update-{x}", .{random});
         parent.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return err,
@@ -487,7 +487,7 @@ const FixtureHttp = struct {
         return .{ .io = io, .server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{}) };
     }
     fn url(self: *FixtureHttp, buf: []u8) ![]const u8 {
-        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}", .{self.server.socket.address.getPort()});
+        return std.mem.print(buf, "http://127.0.0.1:{d}", .{self.server.socket.address.getPort()});
     }
     fn serve(self: *FixtureHttp) void {
         const stream = self.server.accept(self.io) catch return;
@@ -614,7 +614,7 @@ test "release API refresh uses loopback metadata and truncated downloads retain 
     defer server.server.deinit(io);
     var url_buffer: [96]u8 = undefined;
     const url = try server.url(&url_buffer);
-    server.body = try std.fmt.allocPrint(alloc, "{{\"name\":\"2.0\",\"assets\":[{{\"name\":\"client.zip\",\"browser_download_url\":\"{s}/client.zip\",\"size\":10}}]}}", .{url});
+    server.body = try alloc.print("{{\"name\":\"2.0\",\"assets\":[{{\"name\":\"client.zip\",\"browser_download_url\":\"{s}/client.zip\",\"size\":10}}]}}", .{url});
     var serving = try io.concurrent(FixtureHttp.serve, .{&server});
     defer serving.cancel(io);
     const release = try refresh(alloc, io, fixture_source, .{ .version = "1.0", .asset_name = "client.zip" }, url);
@@ -668,7 +668,7 @@ test "client handlers refresh cached releases install restart and roll back thro
     defer server.server.deinit(io);
     var url_buffer: [96]u8 = undefined;
     const url = try server.url(&url_buffer);
-    server.body = try std.fmt.allocPrint(alloc, "{{\"name\":\"2.0\",\"assets\":[{{\"name\":\"client.zip\",\"browser_download_url\":\"{s}/client.zip\",\"size\":{d}}}]}}", .{ url, (try archive.stat(io)).size });
+    server.body = try alloc.print("{{\"name\":\"2.0\",\"assets\":[{{\"name\":\"client.zip\",\"browser_download_url\":\"{s}/client.zip\",\"size\":{d}}}]}}", .{ url, (try archive.stat(io)).size });
     var ctx: manager.UpdateCtx = .{ .clock_io = io, .gpa = std.heap.smp_allocator, .io = io, .bus = null, .sources = &.{source}, .store = db.dataStore(), .github_api_base = url };
     defer ctx.deinit();
     var restart: Restart = .{ .ctx = &ctx };

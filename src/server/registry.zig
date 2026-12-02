@@ -120,7 +120,7 @@ pub fn deriveMethodName(
     }
 
     // Multi-verb: prefix the final segment with the verb prefix.
-    const last_slash = std.mem.lastIndexOfScalar(u8, trimmed, '/');
+    const last_slash = std.mem.findScalarLast(u8, trimmed, '/');
     var len: usize = 0;
     const prefix = verb.prefix();
 
@@ -269,7 +269,7 @@ pub const Registry = struct {
         const close_tag = ">.+)";
         for (self.routes.items) |*r| {
             if (r.method != method or !std.mem.endsWith(u8, r.path, close_tag)) continue;
-            const open = std.mem.indexOf(u8, r.path, open_tag) orelse continue;
+            const open = std.mem.find(u8, r.path, open_tag) orelse continue;
             const prefix = r.path[0..open];
             if (path.len <= prefix.len or !std.mem.startsWith(u8, path, prefix)) continue;
             return .{ .route = r, .name = r.path[open + open_tag.len .. r.path.len - close_tag.len], .value = path[prefix.len..] };

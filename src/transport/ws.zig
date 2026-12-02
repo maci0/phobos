@@ -390,7 +390,7 @@ test "a connection that failed upgrade auth runs only auth-free methods" {
     const ok = try dispatchMessage(&f.srv, conn,
         \\{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"x","version":"1","type":"web","url":"u"},"id":2}
     , a);
-    try std.testing.expect(std.mem.indexOf(u8, ok, "\"connection_id\"") != null);
+    try std.testing.expect(std.mem.find(u8, ok, "\"connection_id\"") != null);
 }
 
 test "WS refuses a request whose id nests past max_value_depth" {

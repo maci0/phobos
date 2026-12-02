@@ -70,7 +70,7 @@ pub const PrintConfig = struct {
     }
 
     fn gcodeFile(self: PrintConfig, rel: []const u8) !bool {
-        if (rel.len == 0 or std.mem.indexOf(u8, rel, "..") != null or std.mem.indexOfScalar(u8, rel, '/') != null) return false;
+        if (rel.len == 0 or std.mem.find(u8, rel, "..") != null or std.mem.findScalar(u8, rel, '/') != null) return false;
         const io = self.io orelse return false;
         var dir = std.Io.Dir.cwd().openDir(io, self.gcodes, .{}) catch return false;
         defer dir.close(io);
@@ -80,7 +80,7 @@ pub const PrintConfig = struct {
     }
 
     pub fn script(self: PrintConfig, alloc: std.mem.Allocator, filename: []const u8) ![]u8 {
-        if (std.mem.indexOfAny(u8, filename, "\r\n\x00") != null) return error.InvalidParams;
+        if (std.mem.findAny(u8, filename, "\r\n\x00") != null) return error.InvalidParams;
         const escaped = try sanitizePrintFilename(alloc, filename);
         defer alloc.free(escaped);
         var command: []const u8 = "SDCARD_PRINT_FILE";
@@ -95,7 +95,7 @@ pub const PrintConfig = struct {
             while (lines.next()) |line| {
                 const trimmed = std.mem.trim(u8, line, " \t\r");
                 if (std.mem.startsWith(u8, trimmed, "[include ")) {
-                    const end = std.mem.indexOfScalar(u8, trimmed, ']') orelse continue;
+                    const end = std.mem.findScalar(u8, trimmed, ']') orelse continue;
                     if (std.mem.endsWith(u8, trimmed[0 .. end + 1], "stock.cfg]")) stock = true;
                 }
             }
@@ -105,7 +105,7 @@ pub const PrintConfig = struct {
                 var variables = std.mem.splitScalar(u8, vars, '\n');
                 var leveling = false;
                 while (variables.next()) |line| {
-                    const at = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+                    const at = std.mem.findScalar(u8, line, '=') orelse continue;
                     if (std.mem.eql(u8, std.mem.trim(u8, line[0..at], " \t"), "print_leveling")) {
                         var values = std.mem.tokenizeAny(u8, line[at + 1 ..], " \t\r#;");
                         leveling = std.mem.eql(u8, values.next() orelse "", "1");
@@ -114,7 +114,7 @@ pub const PrintConfig = struct {
                 command = if (leveling) "LEVELING_PRINT_FILE" else "NOLEVELING_PRINT_FILE";
             }
         }
-        return std.fmt.allocPrint(alloc, "{s} FILENAME=\"{s}\"", .{ command, escaped });
+        return alloc.print("{s} FILENAME=\"{s}\"", .{ command, escaped });
     }
 };
 
@@ -171,7 +171,7 @@ test "fuzz print scripts retain filename escaping" {
             const value = (PrintConfig{}).script(std.testing.allocator, &bytes) catch return;
             defer std.testing.allocator.free(value);
             try std.testing.expect(std.mem.startsWith(u8, value, "SDCARD_PRINT_FILE FILENAME=\""));
-            try std.testing.expect(std.mem.indexOfAny(u8, value, "\r\n\x00") == null);
+            try std.testing.expect(std.mem.findAny(u8, value, "\r\n\x00") == null);
         }
     }.run, .{});
 }

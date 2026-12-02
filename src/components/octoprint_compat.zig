@@ -223,7 +223,7 @@ pub fn handlePrinter(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
                 const heater = entry.key_ptr.*;
                 const name = if (std.mem.eql(u8, heater, "heater_bed")) "bed" else if (std.mem.startsWith(u8, heater, "extruder")) blk: {
                     const tool = std.fmt.parseInt(u32, heater[8..], 10) catch 0;
-                    break :blk try std.fmt.allocPrint(alloc, "tool{d}", .{tool});
+                    break :blk try alloc.print("tool{d}", .{tool});
                 } else continue;
                 var data: std.json.ObjectMap = .empty;
                 try data.put(alloc, "actual", .{ .float = entry.value_ptr.temperature });
@@ -321,7 +321,7 @@ pub fn handleSelectFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const ctx: *const OctoPrintCtx = @ptrCast(@alignCast(ctx_ptr));
     const command = try webreq.required([]const u8, params, "command");
     const rel_path = std.mem.trim(u8, try webreq.required([]const u8, params, "relative_path"), "/");
-    const slash = std.mem.indexOfScalar(u8, rel_path, '/') orelse return error.InvalidParams;
+    const slash = std.mem.findScalar(u8, rel_path, '/') orelse return error.InvalidParams;
     const root = rel_path[0..slash];
     const filename = rel_path[slash + 1 ..];
     if (!std.mem.eql(u8, command, "select")) return error.UnsupportedCommand;

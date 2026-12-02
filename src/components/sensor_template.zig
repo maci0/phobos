@@ -125,15 +125,15 @@ fn tokenize(arena: std.mem.Allocator, src: []const u8) RenderError![]Token {
         if (i > text_start) try list.append(arena, .{ .text = src[text_start..i] });
         const c1: u8 = if (i + 1 < src.len) src[i + 1] else 0;
         if (c1 == '%') {
-            const end = std.mem.indexOfPos(u8, src, i + 2, "%}") orelse return error.ParseError;
+            const end = std.mem.findPos(u8, src, i + 2, "%}") orelse return error.ParseError;
             try list.append(arena, .{ .stmt = std.mem.trim(u8, src[i + 2 .. end], " \t\r\n") });
             i = end + 2;
         } else if (c1 == '#') {
-            const end = std.mem.indexOfPos(u8, src, i + 2, "#}") orelse return error.ParseError;
+            const end = std.mem.findPos(u8, src, i + 2, "#}") orelse return error.ParseError;
             i = end + 2; // comment: dropped
         } else {
             // Variable `{ ... }` (Moonraker single-brace), ends at first '}'.
-            const end = std.mem.indexOfScalarPos(u8, src, i + 1, '}') orelse return error.ParseError;
+            const end = std.mem.findScalarPos(u8, src, i + 1, '}') orelse return error.ParseError;
             try list.append(arena, .{ .output = std.mem.trim(u8, src[i + 1 .. end], " \t\r\n") });
             i = end + 1;
         }
@@ -186,7 +186,7 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
 
 fn parseSet(s: []const u8) RenderError!Node {
     const rest = std.mem.trim(u8, s[3..], " \t");
-    const eq = std.mem.indexOfScalar(u8, rest, '=') orelse return error.ParseError;
+    const eq = std.mem.findScalar(u8, rest, '=') orelse return error.ParseError;
     return .{ .set = .{
         .name = std.mem.trim(u8, rest[0..eq], " \t"),
         .expr = std.mem.trim(u8, rest[eq + 1 ..], " \t"),
@@ -221,7 +221,7 @@ fn parseIf(arena: std.mem.Allocator, tl: *TokList, first_stmt: []const u8) Rende
 fn parseFor(arena: std.mem.Allocator, tl: *TokList, stmt: []const u8) RenderError!Node {
     // for VAR [, VAR2] in EXPR
     const rest = std.mem.trim(u8, stmt[3..], " \t");
-    const in_idx = std.mem.indexOf(u8, rest, " in ") orelse return error.ParseError;
+    const in_idx = std.mem.find(u8, rest, " in ") orelse return error.ParseError;
     const vars_src = std.mem.trim(u8, rest[0..in_idx], " \t");
     const seq = std.mem.trim(u8, rest[in_idx + 4 ..], " \t");
     var vnames: [2][]const u8 = .{ "", "" };
@@ -254,7 +254,7 @@ fn currentStmt(tl: *TokList) ?[]const u8 {
 
 fn firstWord(s: []const u8) []const u8 {
     const t = std.mem.trimStart(u8, s, " \t");
-    const end = std.mem.indexOfAny(u8, t, " \t") orelse t.len;
+    const end = std.mem.findAny(u8, t, " \t") orelse t.len;
     return t[0..end];
 }
 
@@ -489,7 +489,7 @@ const Parser = struct {
             if (self.skip > 0) continue;
             const a = try toString(self.ctx.arena, v);
             const b = try toString(self.ctx.arena, r);
-            v = .{ .string = std.fmt.allocPrint(self.ctx.arena, "{s}{s}", .{ a, b }) catch return error.OutOfMemory };
+            v = .{ .string = self.ctx.arena.print("{s}{s}", .{ a, b }) catch return error.OutOfMemory };
         }
         return v;
     }
@@ -542,7 +542,7 @@ const Parser = struct {
                     const name = try self.parseIdent();
                     if (self.peek() == '(') {
                         const prefix = if (v == .object) v.object.get("__native") else null;
-                        const path = if (prefix) |p| if (p == .string) try std.fmt.allocPrint(self.ctx.arena, "{s}.{s}", .{ p.string, name }) else name else name;
+                        const path = if (prefix) |p| if (p == .string) try self.ctx.arena.print("{s}.{s}", .{ p.string, name }) else name else name;
                         if (prefix == null and v == .object and std.mem.eql(u8, name, "get")) {
                             self.pos += 1;
                             const key = try self.parseExpr();
@@ -912,7 +912,7 @@ fn contains(haystack: Value, needle: Value) RenderError!bool {
             else => false,
         },
         .string => |s| switch (needle) {
-            .string => |n| std.mem.indexOf(u8, s, n) != null,
+            .string => |n| std.mem.find(u8, s, n) != null,
             else => false,
         },
         else => error.EvalError,
@@ -1017,12 +1017,12 @@ fn toString(arena: std.mem.Allocator, v: Value) RenderError![]const u8 {
     return switch (v) {
         .string => |s| s,
         .number_string => |s| s,
-        .integer => |i| std.fmt.allocPrint(arena, "{d}", .{i}) catch error.OutOfMemory,
+        .integer => |i| arena.print("{d}", .{i}) catch error.OutOfMemory,
         .float => |f| blk: {
-            const s = std.fmt.allocPrint(arena, "{d}", .{f}) catch return error.OutOfMemory;
+            const s = arena.print("{d}", .{f}) catch return error.OutOfMemory;
             // Python's str() marks an integral float with ".0" (21.0, not 21).
-            if (std.mem.indexOfAny(u8, s, ".ein") != null) break :blk s;
-            break :blk std.fmt.allocPrint(arena, "{s}.0", .{s}) catch error.OutOfMemory;
+            if (std.mem.findAny(u8, s, ".ein") != null) break :blk s;
+            break :blk arena.print("{s}.0", .{s}) catch error.OutOfMemory;
         },
         .bool => |b| if (b) "True" else "False",
         .null => "",
@@ -1176,7 +1176,7 @@ test "fuzz Template render bounds expanding strings and owns successful results"
         fn run(_: void, smith: *testing.Smith) !void {
             const count = smith.valueRangeAtMostWithHash(u5, 0, 24, 0);
             var source: [160]u8 = undefined;
-            const src = try std.fmt.bufPrint(&source, "{{% set s = payload %}}{{% for i in range({d}) %}}{{% set s = s ~ s %}}{{% endfor %}}{{ set_result(\"length\", s|length) }}", .{count});
+            const src = try std.mem.print(&source, "{{% set s = payload %}}{{% for i in range({d}) %}}{{% set s = s ~ s %}}{{% endfor %}}{{ set_result(\"length\", s|length) }}", .{count});
             var template = try Template.init(testing.allocator, src);
             defer template.deinit();
             var arena = std.heap.ArenaAllocator.init(testing.allocator);

@@ -130,10 +130,10 @@ pub const default_sources = [_]Source{
 /// `github.com/<owner>/<repo>` from an origin URL. Slices borrow `origin`.
 fn githubOwnerRepo(origin: []const u8) struct { owner: []const u8, repo: []const u8 } {
     const marker = "github.com/";
-    const at = std.mem.indexOf(u8, origin, marker) orelse return .{ .owner = "?", .repo = "?" };
+    const at = std.mem.find(u8, origin, marker) orelse return .{ .owner = "?", .repo = "?" };
     var rest = origin[at + marker.len ..];
     if (std.mem.endsWith(u8, rest, ".git")) rest = rest[0 .. rest.len - 4];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return .{ .owner = "?", .repo = "?" };
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return .{ .owner = "?", .repo = "?" };
     if (slash + 1 >= rest.len) return .{ .owner = "?", .repo = "?" };
     return .{ .owner = rest[0..slash], .repo = rest[slash + 1 ..] };
 }
@@ -170,7 +170,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         const origin = cfg.get(sect, "origin") orelse "";
         var owner: []const u8 = "?";
         var repo_name: []const u8 = "?";
-        if (std.mem.indexOfScalar(u8, repo, '/')) |slash| {
+        if (std.mem.findScalar(u8, repo, '/')) |slash| {
             owner = repo[0..slash];
             repo_name = repo[slash + 1 ..];
         } else if (origin.len > 0) {
@@ -301,7 +301,7 @@ test "source persistent files retain relative names and reject reserved paths" {
     for ([_][]const u8{ ".version", "release_info.json", "../escape", ".git/config" }) |path| {
         cfg.deinit();
         cfg = config_helper.ConfigParser.init(testing.allocator);
-        const body = try std.fmt.allocPrint(arena.allocator(), "[update_manager client]\ntype: zip\npersistent_files: {s}\n", .{path});
+        const body = try arena.allocator().print("[update_manager client]\ntype: zip\npersistent_files: {s}\n", .{path});
         try cfg.parseString(body, "<test>");
         try testing.expectError(error.InvalidPersistentFile, sourcesFromConfig(arena.allocator(), &cfg));
     }
@@ -629,7 +629,7 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     const remote_url = if (src.origin.len > 0)
         src.origin
     else
-        try std.fmt.allocPrint(alloc, "https://github.com/{s}/{s}.git", .{ src.owner, src.repo_name });
+        try alloc.print("https://github.com/{s}/{s}.git", .{ src.owner, src.repo_name });
     try obj.put(alloc, "remote_url", .{ .string = remote_url });
     try obj.put(alloc, "recovery_url", .{ .string = remote_url });
     try obj.put(alloc, "owner", .{ .string = src.owner });
@@ -662,7 +662,7 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
             try obj.put(alloc, "full_version_string", .{ .string = try alloc.dupe(u8, version) });
 
             // remote_version: git describe --tags origin/<branch> --always
-            const remote_ref = try std.fmt.allocPrint(alloc, "origin/{s}", .{branch});
+            const remote_ref = try alloc.print("origin/{s}", .{branch});
             if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--tags", remote_ref, "--always" }, ctx)) |rv| {
                 remote_version = rv;
             }
@@ -693,8 +693,8 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
             // commits_behind: git log HEAD..origin/<branch> with Moonraker's
             // format (unit separator \x1D between fields, record separator
             // \x1E between commits). Max 100 entries to match Moonraker.
-            const behind_range = try std.fmt.allocPrint(alloc, "HEAD..{s}", .{remote_ref});
-            const log_fmt_arg = try std.fmt.allocPrint(alloc, "--format=sha:%H\x1Dauthor:%an\x1Ddate:%ct\x1Dsubject:%s\x1Dmessage:%b\x1E", .{});
+            const behind_range = try alloc.print("HEAD..{s}", .{remote_ref});
+            const log_fmt_arg = try alloc.print("--format=sha:%H\x1Dauthor:%an\x1Ddate:%ct\x1Dsubject:%s\x1Dmessage:%b\x1E", .{});
             if (gitOutput(live_io, alloc, src.repo_path, &.{ "log", behind_range, log_fmt_arg, "--max-count=100" }, ctx)) |behind| {
                 if (behind.len > 0) {
                     var records = std.mem.splitSequence(u8, behind, "\x1E");
@@ -704,7 +704,7 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
                         var fields = std.mem.splitSequence(u8, record, "\x1D");
                         while (fields.next()) |field| {
                             if (field.len == 0) continue;
-                            if (std.mem.indexOfScalar(u8, field, ':')) |colon| {
+                            if (std.mem.findScalar(u8, field, ':')) |colon| {
                                 const key = field[0..colon];
                                 const val = field[colon + 1 ..];
                                 if (std.mem.eql(u8, key, "date")) {
@@ -802,9 +802,9 @@ fn buildSourceStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*
 
 /// Cached git-describe versions retain the tag and commit count in API output.
 fn shortGitVersion(version: []const u8) []const u8 {
-    const hash_at = std.mem.lastIndexOf(u8, version, "-g") orelse return version;
+    const hash_at = std.mem.findLast(u8, version, "-g") orelse return version;
     const suffix = version[hash_at + 2 ..];
-    const hash = if (std.mem.indexOfScalar(u8, suffix, '-')) |end| suffix[0..end] else suffix;
+    const hash = if (std.mem.findScalar(u8, suffix, '-')) |end| suffix[0..end] else suffix;
     if (hash.len == 0) return "?";
     for (hash) |ch| if (!std.ascii.isHex(ch)) return "?";
     return version[0..hash_at];
@@ -1120,7 +1120,7 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
     defer scratch.deinit();
     const a = scratch.allocator();
     if (proc_id != 0) ctx.operation_proc_id = proc_id;
-    const msg = std.fmt.allocPrint(a, fmt, args) catch return;
+    const msg = a.print(fmt, args) catch return;
     emitResponse(ctx, a, buildResponseNotification(a, app, ctx.operation_proc_id, msg, complete) catch return);
 }
 
@@ -1169,7 +1169,7 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
                 defer if (dirty) |bytes| alloc.free(bytes);
                 notifyLine(ctx, alloc, src.name, 0, false, "Fetching {s}...", .{src.name});
                 try updateGit(ctx, alloc, src.repo_path, &.{ "fetch", "origin", "--prune" });
-                const ref = try std.fmt.allocPrint(alloc, "origin/{s}", .{src.branch});
+                const ref = try alloc.print("origin/{s}", .{src.branch});
                 defer alloc.free(ref);
                 try updateGit(ctx, alloc, src.repo_path, &.{ "reset", "--hard", ref });
                 const current = gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx) orelse return error.GitFailed;
@@ -1311,7 +1311,7 @@ pub fn upgradePackages(ctx: *UpdateCtx, alloc: std.mem.Allocator) !void {
 pub fn pipInstallRequirements(ctx: *UpdateCtx, alloc: std.mem.Allocator, requirements: []const u8) !void {
     const sh = ctx.shell orelse return error.NoPackageProvider;
     const shell_ctx = ctx.shell_ctx orelse return error.NoPackageProvider;
-    const cmd = try std.fmt.allocPrint(alloc, "pip install -r {s}", .{requirements});
+    const cmd = try alloc.print("pip install -r {s}", .{requirements});
     try sh(shell_ctx, alloc, cmd);
 }
 
@@ -1412,7 +1412,7 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
             if (!gitCheck(io, alloc, src.repo_path, &.{ "reset", "--hard", "HEAD" }, ctx)) return error.GitFailed;
             if (!gitCheck(io, alloc, src.repo_path, &.{ "clean", "-fd" }, ctx)) return error.GitFailed;
         } else {
-            const ref = try std.fmt.allocPrint(alloc, "origin/{s}", .{src.branch});
+            const ref = try alloc.print("origin/{s}", .{src.branch});
             defer alloc.free(ref);
             if (!gitCheck(io, alloc, src.repo_path, &.{ "checkout", src.branch }, ctx)) return error.GitFailed;
             if (!gitReset(io, alloc, src.repo_path, ref, ctx)) return error.GitFailed;
@@ -1604,7 +1604,7 @@ test "fuzz update cache keys roundtrip arbitrary bytes and validate stored field
             const name = bytes[0..smith.valueRangeAtMost(u8, 0, bytes.len)];
             const key = try netCacheKey(a, name);
             try testing.expectEqual(@as(usize, name.len * 2 + 1), key.len);
-            try testing.expect(std.mem.indexOfScalar(u8, key, '.') == null);
+            try testing.expect(std.mem.findScalar(u8, key, '.') == null);
             var decoded: [64]u8 = undefined;
             try testing.expectEqualSlices(u8, name, try std.fmt.hexToBytes(&decoded, key[1..]));
             var record: std.json.ObjectMap = .empty;
@@ -2643,7 +2643,7 @@ test "fuzz_handlers: arbitrary name params never crash update/recover/rollback" 
                 name_buf[n] = alphabet[b % alphabet.len];
                 n += 1;
             }
-            const params = try std.fmt.allocPrint(a, "{{\"name\":\"{s}\"}}", .{name_buf[0..n]});
+            const params = try a.print("{{\"name\":\"{s}\"}}", .{name_buf[0..n]});
             const pv = try objParams(a, params);
 
             // None of these may panic; they return either ok or a mapped error.
@@ -2870,7 +2870,7 @@ test "is_dirty: oversized status output still reads as dirty" {
     var name_buf: [64]u8 = undefined;
     var i: usize = 0;
     while (i * 40 <= git_output_limit) : (i += 1) {
-        const name = try std.fmt.bufPrint(&name_buf, "untracked-file-with-a-long-name-{d:0>6}", .{i});
+        const name = try std.mem.print(&name_buf, "untracked-file-with-a-long-name-{d:0>6}", .{i});
         try repo.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
     }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

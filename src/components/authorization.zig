@@ -88,7 +88,7 @@ pub fn isReservedUser(name: []const u8) bool {
 
 /// DataStore keys use dots for paths, so each username must be one record key.
 fn validateUsername(name: []const u8) error{InvalidParams}!void {
-    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '.') != null) return error.InvalidParams;
+    if (name.len == 0 or std.mem.findScalar(u8, name, '.') != null) return error.InvalidParams;
 }
 
 // ---------------------------------------------------------------------------
@@ -223,13 +223,13 @@ pub fn generateJwt(
     const enc_payload = try b64urlEncodeAlloc(alloc, payload_json);
 
     // Signed message = enc_header "." enc_payload
-    const msg = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ enc_header, enc_payload });
+    const msg = try alloc.print("{s}.{s}", .{ enc_header, enc_payload });
 
     const kp = try Ed25519.KeyPair.generateDeterministic(seed);
     const sig = try kp.sign(msg, null);
     const enc_sig = try b64urlEncodeAlloc(alloc, &sig.toBytes());
 
-    return std.fmt.allocPrint(alloc, "{s}.{s}", .{ msg, enc_sig });
+    return alloc.print("{s}.{s}", .{ msg, enc_sig });
 }
 
 fn b64urlEncodeAlloc(alloc: std.mem.Allocator, data: []const u8) ![]const u8 {
@@ -270,10 +270,10 @@ pub fn decodeJwt(
     check_exp: bool,
 ) JwtError!JwtClaims {
     // Split into header.payload.signature.
-    const last_dot = std.mem.lastIndexOfScalar(u8, token, '.') orelse return error.Malformed;
+    const last_dot = std.mem.findScalarLast(u8, token, '.') orelse return error.Malformed;
     const message = token[0..last_dot];
     const enc_sig = token[last_dot + 1 ..];
-    const first_dot = std.mem.indexOfScalar(u8, message, '.') orelse return error.Malformed;
+    const first_dot = std.mem.findScalar(u8, message, '.') orelse return error.Malformed;
     const enc_header = message[0..first_dot];
     const enc_payload = message[first_dot + 1 ..];
     if (enc_header.len == 0 or enc_payload.len == 0 or enc_sig.len == 0) return error.Malformed;
@@ -554,7 +554,7 @@ pub const TrustedEntry = union(enum) {
 /// A CIDR with a prefix longer than the address or with host bits set
 /// (`192.168.1.5/24`) is `error.InvalidEntry`, as Python `ip_network` rejects it.
 pub fn parseTrustedEntry(val: []const u8) !TrustedEntry {
-    if (std.mem.indexOfScalar(u8, val, '/')) |slash| {
+    if (std.mem.findScalar(u8, val, '/')) |slash| {
         const addr_s = val[0..slash];
         const prefix = std.fmt.parseInt(u8, val[slash + 1 ..], 10) catch return error.InvalidEntry;
         const addr = parseIp(addr_s) catch return error.InvalidEntry;
@@ -1214,7 +1214,7 @@ fn currentIp(params: std.json.Value) ?IpAddress {
 
 /// Extract the kid from a token's header without verifying the signature.
 fn jwtKid(alloc: std.mem.Allocator, token: []const u8) ?[]const u8 {
-    const first_dot = std.mem.indexOfScalar(u8, token, '.') orelse return null;
+    const first_dot = std.mem.findScalar(u8, token, '.') orelse return null;
     const enc_header = token[0..first_dot];
     const header_json = b64urlDecodeAlloc(alloc, enc_header) catch return null;
     const header = std.json.parseFromSlice(std.json.Value, alloc, header_json, .{}) catch return null;
@@ -1789,7 +1789,7 @@ test "fuzz auth creation rejects unrepresentable usernames before persistence" {
             var ctx = try mkCtx(testing.allocator, &mem);
             defer ctx.deinit();
             const suffix = std.fmt.bytesToHex(&bytes, .lower);
-            const name = if (bytes[0] & 1 == 0) "" else try std.fmt.allocPrint(a, "user.{s}", .{suffix});
+            const name = if (bytes[0] & 1 == 0) "" else try a.print("user.{s}", .{suffix});
             var params: std.json.ObjectMap = .empty;
             try params.put(a, "username", .{ .string = name });
             try params.put(a, "password", .{ .string = "secret" });
@@ -1948,7 +1948,7 @@ test "decodeJwt: tampered signature rejected" {
     // Flip a char near the start of the signature segment (length-preserving so
     // base64 decode succeeds but the Ed25519 verification fails).
     const mutable = try a.dupe(u8, token);
-    const last_dot = std.mem.lastIndexOfScalar(u8, mutable, '.').?;
+    const last_dot = std.mem.findScalarLast(u8, mutable, '.').?;
     const sidx = last_dot + 2;
     mutable[sidx] = if (mutable[sidx] == 'A') 'B' else 'A';
     try testing.expectError(error.BadSignature, decodeJwt(a, mutable, kp.public_key, .access, "iss", 1500, true));
@@ -1972,12 +1972,12 @@ test "JWT header/payload are compact JSON in fixed order (Moonraker parity)" {
     var seed: [32]u8 = undefined;
     try testing.io.randomSecure(&seed);
     const token = try generateJwt(a, "http://h:7125", "u", "kid", seed, .access, 100, 3600);
-    const first_dot = std.mem.indexOfScalar(u8, token, '.').?;
+    const first_dot = std.mem.findScalar(u8, token, '.').?;
     const enc_header = token[0..first_dot];
     const header = try b64urlDecodeAlloc(a, enc_header);
     try testing.expectEqualStrings("{\"kid\":\"kid\",\"alg\":\"EdDSA\",\"typ\":\"JWT\"}", header);
     const rest = token[first_dot + 1 ..];
-    const second_dot = std.mem.indexOfScalar(u8, rest, '.').?;
+    const second_dot = std.mem.findScalar(u8, rest, '.').?;
     const payload = try b64urlDecodeAlloc(a, rest[0..second_dot]);
     try testing.expectEqualStrings(
         "{\"iss\":\"http://h:7125\",\"aud\":\"Moonraker\",\"iat\":100,\"exp\":3700,\"username\":\"u\",\"token_type\":\"access\"}",
@@ -2263,7 +2263,7 @@ test "fuzz parseTrustedEntry: an accepted CIDR contains its own network address"
             smith.bytesWithHash(&bytes, 0);
             const prefix = smith.valueRangeAtMostWithHash(u8, 0, 40, 1);
             var buf: [32]u8 = undefined;
-            const text = try std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}/{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3], prefix });
+            const text = try std.mem.print(&buf, "{d}.{d}.{d}.{d}/{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3], prefix });
             const entry = parseTrustedEntry(text) catch return;
             try testing.expect(prefix <= 32);
             try testing.expect(cidrContains(entry.cidr, entry.cidr.addr));

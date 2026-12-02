@@ -83,7 +83,7 @@ pub const Root = struct {
 pub const valid_gcode_exts = [_][]const u8{ ".gcode", ".g", ".gco", ".ufp", ".nc" };
 
 fn isGcodeExt(name: []const u8) bool {
-    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    const dot = std.mem.findScalarLast(u8, name, '.') orelse return false;
     const ext = name[dot..];
     var buf: [16]u8 = undefined;
     if (ext.len > buf.len) return false;
@@ -328,7 +328,7 @@ pub const FileCtx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const req = std.fmt.allocPrint(a, "{s}/{s}", .{ root_name, rel }) catch return false;
+        const req = a.print("{s}/{s}", .{ root_name, rel }) catch return false;
         const resolved = resolveRequestPath(self, a, req) catch return false;
         const info = resolved.stat(io, a) catch return false;
         return info.kind == .file;
@@ -712,7 +712,7 @@ pub fn normalizeRel(alloc: std.mem.Allocator, rel: []const u8) ResolveError![]co
             continue;
         }
         // Reject embedded NUL and other path tricks.
-        if (std.mem.indexOfScalar(u8, seg, 0) != null) return error.Forbidden;
+        if (std.mem.findScalar(u8, seg, 0) != null) return error.Forbidden;
         try stack.append(alloc, seg);
     }
 
@@ -733,7 +733,7 @@ pub fn resolveRequestPath(
     if (trimmed.len == 0) return error.InvalidParams;
 
     // Split into root segment + remainder.
-    const slash = std.mem.indexOfScalar(u8, trimmed, '/');
+    const slash = std.mem.findScalar(u8, trimmed, '/');
     const root_name = if (slash) |s| trimmed[0..s] else trimmed;
     const remainder = if (slash) |s| trimmed[s + 1 ..] else "";
 
@@ -918,7 +918,7 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
-        const child_rel = if (resolved.rel.len == 0) entry.name else try std.fmt.allocPrint(alloc, "{s}/{s}", .{ resolved.rel, entry.name });
+        const child_rel = if (resolved.rel.len == 0) entry.name else try alloc.print("{s}/{s}", .{ resolved.rel, entry.name });
         if (FileCtx.pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
         const child: Resolved = .{ .root = resolved.root, .rel = child_rel, .abs = "" };
         const stat = try entryStat(io, alloc, dir, entry.name, kind, child) orelse continue;
@@ -1120,7 +1120,7 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
     var target_buf: [Dir.max_path_bytes]u8 = undefined;
     const source_real = source_buf[0..try source_dir.realPath(io, &source_buf)];
     const parent_real = target_buf[0..try target.dir.realPath(io, &target_buf)];
-    const target_real = try std.fs.path.resolve(alloc, &.{ parent_real, target.name });
+    const target_real = try std.fs.path.resolveAlloc(alloc, &.{ parent_real, target.name });
     defer alloc.free(target_real);
     if (std.mem.eql(u8, source_real, target_real) or
         (std.mem.startsWith(u8, target_real, source_real) and target_real.len > source_real.len and target_real[source_real.len] == '/')) return error.InvalidParams;
@@ -1195,7 +1195,7 @@ pub fn handleMetadata(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     // Moonraker keeps metadata only for gcode files under the gcodes root;
     // anything else is 404 "Metadata not available for <filename>".
     if (!isGcodeExt(filename)) return error.MetadataNotAvailable;
-    const req = try std.fmt.allocPrint(alloc, "gcodes/{s}", .{filename});
+    const req = try alloc.print("gcodes/{s}", .{filename});
     const resolved = try resolveRequestPath(ctx, alloc, req);
     const file = resolved.openFile(io, alloc) catch |err| return switch (accessError(err)) {
         error.NotFound => error.MetadataNotAvailable,
@@ -1267,7 +1267,7 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
         const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
         const image = try alloc.alloc(u8, size);
         std.base64.standard.Decoder.decode(image, t.data) catch continue;
-        const relative_path = try std.fmt.allocPrint(alloc, ".thumbs/{s}-{d}x{d}.png", .{ std.fs.path.stem(gcode.rel), t.width, t.height });
+        const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.png", .{ std.fs.path.stem(gcode.rel), t.width, t.height });
         const image_rel = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(gcode.rel) orelse "", relative_path });
         const target: Resolved = .{ .root = gcode.root, .rel = image_rel, .abs = "" };
         var parent = try target.parent(io, alloc, .{ .make_path = true });
@@ -1325,7 +1325,7 @@ fn stableUuid(alloc: std.mem.Allocator, seed: []const u8) ![]const u8 {
     var h2 = std.hash.Wyhash.init(0x12345678);
     h2.update(seed);
     const b = h2.final();
-    return std.fmt.allocPrint(alloc, "{x:0>8}-{x:0>4}-{x:0>4}-{x:0>4}-{x:0>12}", .{
+    return alloc.print("{x:0>8}-{x:0>4}-{x:0>4}-{x:0>4}-{x:0>12}", .{
         @as(u32, @truncate(a >> 32)),
         @as(u16, @truncate(a >> 16)),
         @as(u16, @truncate(a)),
@@ -1344,7 +1344,7 @@ pub fn handleMetascan(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
     const filename = try webreq.required([]const u8, params, "filename");
-    const req = try std.fmt.allocPrint(alloc, "gcodes/{s}", .{filename});
+    const req = try alloc.print("gcodes/{s}", .{filename});
     const resolved = try resolveRequestPath(ctx, alloc, req);
     const file = resolved.openFile(io, alloc) catch |err| return accessError(err);
     defer file.close(io);
@@ -1394,7 +1394,7 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const store_only = (try webreq.optional(bool, params, "store_only")) orelse false;
     var timestamp_buf: [32]u8 = undefined;
     const timestamp = @import("../util/clock.zig").iso8601(io, &timestamp_buf);
-    const default_dest = try std.fmt.allocPrint(alloc, "config/collection-{s}{s}{s}-{s}{s}{s}.zip", .{ timestamp[0..4], timestamp[5..7], timestamp[8..10], timestamp[11..13], timestamp[14..16], timestamp[17..19] });
+    const default_dest = try alloc.print("config/collection-{s}{s}{s}-{s}{s}{s}.zip", .{ timestamp[0..4], timestamp[5..7], timestamp[8..10], timestamp[11..13], timestamp[14..16], timestamp[17..19] });
     const dest = (try webreq.optional([]const u8, params, "dest")) orelse default_dest;
 
     // The App can add roots while Core is released. Keep a stable snapshot;
@@ -1733,7 +1733,7 @@ test "excludes omit a directory from the file list" {
     for (listed.array.items) |item| {
         const path = item.object.get("path").?.string;
         if (std.mem.eql(u8, path, "keep.gcode")) saw_keep = true;
-        if (std.mem.indexOf(u8, path, "secret.gcode") != null) saw_secret = true;
+        if (std.mem.find(u8, path, "secret.gcode") != null) saw_secret = true;
     }
     try testing.expect(saw_keep);
     try testing.expect(!saw_secret);
@@ -1836,7 +1836,7 @@ test "fuzz fileExists observes file creation and deletion" {
             defer tr.deinit();
             var ctx = tr.ctx();
             defer ctx.deinit();
-            const path = try std.fmt.allocPrint(arena.allocator(), "gcodes/{s}", .{name});
+            const path = try arena.allocator().print("gcodes/{s}", .{name});
             try testing.expect(!ctx.fileExists("gcodes", &name));
             try tr.writeFile(path, "data");
             try testing.expect(ctx.fileExists("gcodes", &name));
@@ -1893,7 +1893,7 @@ test "root handles retain in-root aliases and reject link loops and recursive co
     const real = try std.fs.path.join(alloc, &.{ tr.roots[0].path, "real" });
     try tr.tmp.dir.symLink(tr.io, real, "gcodes/absolute", .{});
     for ([_][]const u8{ "alias/file.gcode", "absolute/file.gcode" }) |name| {
-        const params = try std.fmt.allocPrint(alloc, "{{\"filename\":\"{s}\"}}", .{name});
+        const params = try alloc.print("{{\"filename\":\"{s}\"}}", .{name});
         const metadata = try handleMetadata(@ptrCast(&ctx), try objParams(alloc, params), alloc);
         try testing.expectEqual(@as(i64, 3), metadata.object.get("size").?.integer);
         try testing.expectEqualStrings(name, metadata.object.get("filename").?.string);
@@ -1910,7 +1910,7 @@ test "root handles retain in-root aliases and reject link loops and recursive co
     try tr.tmp.dir.symLink(tr.io, "loop_b.gcode", "gcodes/loop_a.gcode", .{});
     try tr.tmp.dir.symLink(tr.io, "loop_a.gcode", "gcodes/loop_b.gcode", .{});
     try testing.expectError(error.Forbidden, handleMetadata(@ptrCast(&ctx), try objParams(alloc, "{\"filename\":\"loop_a.gcode\"}"), alloc));
-    const prefix_escape = try std.fmt.allocPrint(alloc, "{s}-outside/file.gcode", .{tr.roots[0].path});
+    const prefix_escape = try alloc.print("{s}-outside/file.gcode", .{tr.roots[0].path});
     try tr.writeFile("gcodes-outside/file.gcode", "outside\n");
     try tr.tmp.dir.symLink(tr.io, prefix_escape, "gcodes/prefix_escape.gcode", .{});
     try testing.expectError(error.Forbidden, handleMetadata(@ptrCast(&ctx), try objParams(alloc, "{\"filename\":\"prefix_escape.gcode\"}"), alloc));
@@ -1984,10 +1984,10 @@ test "listings follow in-root links and skip escaping or dangling ones" {
         if (std.mem.eql(u8, f.object.get("filename").?.string, "link.gcode")) try testing.expectEqualStrings("r", f.object.get("permissions").?.string);
     }
     for ([_][]const u8{ "d:real ", "d:alias ", "f:link.gcode ", "f:Zeta.gcode " }) |want| {
-        try testing.expect(std.mem.indexOf(u8, names.items, want) != null);
+        try testing.expect(std.mem.find(u8, names.items, want) != null);
     }
     for ([_][]const u8{ "dangling", "escape", "outside", "too-long" }) |hidden| {
-        try testing.expect(std.mem.indexOf(u8, names.items, hidden) == null);
+        try testing.expect(std.mem.find(u8, names.items, hidden) == null);
     }
 
     // The first directory alias wins; returned paths sort case-insensitively.
@@ -2615,7 +2615,7 @@ test "extended directory metadata releases per-file parsing buffers" {
         defer ctx.deinit();
         var written: usize = 0;
         for ([_]usize{ 1, 8 }) |count| {
-            while (written < count) : (written += 1) try tr.writeFile(try std.fmt.allocPrint(a, "gcodes/m{d}.gcode", .{written}), body);
+            while (written < count) : (written += 1) try tr.writeFile(try a.print("gcodes/m{d}.gcode", .{written}), body);
             var response = std.heap.ArenaAllocator.init(memory.allocator());
             defer response.deinit();
             const output = try handleGetDirectory(@ptrCast(&ctx), try objParams(response.allocator(), "{\"path\":\"gcodes\",\"extended\":true}"), response.allocator());
@@ -2668,10 +2668,10 @@ test "fuzz metadata snapshots: parsed strings survive scratch teardown" {
             ctx.gpa = testing.allocator;
             defer ctx.deinit();
             var version_buf: [32]u8 = undefined;
-            const version = try std.fmt.bufPrint(&version_buf, "{d}.{d}.{d}", .{ smith.value(u8), smith.value(u8), smith.value(u8) });
+            const version = try std.mem.print(&version_buf, "{d}.{d}.{d}", .{ smith.value(u8), smith.value(u8), smith.value(u8) });
             var tail: [256]u8 = undefined;
             smith.bytesWithHash(&tail, 0);
-            const body = try std.fmt.allocPrint(a, "; generated by PrusaSlicer {s} on 2026-10-20\n; thumbnail begin 1x1 4\n; QUJD\n; thumbnail end\n{s}", .{ version, tail[0..smith.value(u8)] });
+            const body = try a.print("; generated by PrusaSlicer {s} on 2026-10-20\n; thumbnail begin 1x1 4\n; QUJD\n; thumbnail end\n{s}", .{ version, tail[0..smith.value(u8)] });
             try tr.writeFile("gcodes/m.gcode", body);
             const value = try handleMetascan(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"m.gcode\"}"), a);
             try testing.expectEqualStrings(version, value.object.get("slicer_version").?.string);
@@ -2691,11 +2691,11 @@ test "handleMetadata: thumbnail-heavy records keep the cache under its byte cap"
     const thumb_len = 200 * 1024;
     const body = try a.alloc(u8, thumb_len);
     @memset(body, 'A');
-    const gcode = try std.fmt.allocPrint(a, "; thumbnail begin 1x1 {d}\n; {s}\n; thumbnail end\n", .{ thumb_len, body });
+    const gcode = try a.print("; thumbnail begin 1x1 {d}\n; {s}\n; thumbnail end\n", .{ thumb_len, body });
     const names = [_][]const u8{ "t0.gcode", "t1.gcode", "t2.gcode", "t3.gcode" };
-    for (names) |name| try tr.writeFile(try std.fmt.allocPrint(a, "gcodes/{s}", .{name}), gcode);
+    for (names) |name| try tr.writeFile(try a.print("gcodes/{s}", .{name}), gcode);
     for (names) |name| {
-        const params = try objParams(a, try std.fmt.allocPrint(a, "{{\"filename\":\"{s}\"}}", .{name}));
+        const params = try objParams(a, try a.print("{{\"filename\":\"{s}\"}}", .{name}));
         for (0..2) |_| {
             const md = try handleMetadata(@ptrCast(&c), params, a);
             try testing.expectEqual(@as(i64, thumb_len / 4 * 3), md.object.get("thumbnails").?.array.items[0].object.get("size").?.integer);
@@ -3145,7 +3145,7 @@ test "fuzz upload replacement preserves active files and commits other files" {
             const ready = smith.value(bool);
             var info: ServerInfo = .{ .klippy_connected = ready, .klippy_state = if (ready) "ready" else "shutdown", .io = tr.io };
             c.server_info = &info;
-            state.initialize(try objParams(a, try std.fmt.allocPrint(a, "{{\"state\":\"{s}\",\"filename\":\"{s}\"}}", .{ if (active) "paused" else "standby", if (loaded) "target.gcode" else "another.gcode" })));
+            state.initialize(try objParams(a, try a.print("{{\"state\":\"{s}\",\"filename\":\"{s}\"}}", .{ if (active) "paused" else "standby", if (loaded) "target.gcode" else "another.gcode" })));
             const destination = try resolveRequestPath(&c, a, "gcodes/target.gcode");
             var parent = try destination.parent(tr.io, a, .{});
             defer parent.close(tr.io);

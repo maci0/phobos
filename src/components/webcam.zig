@@ -80,12 +80,12 @@ pub const Webcam = struct {
 
     fn dupe(self: Webcam, alloc: std.mem.Allocator) !Webcam {
         var owned = self;
-        inline for (comptime std.meta.fieldNames(Webcam)) |field| {
+        inline for (@typeInfo(Webcam).@"struct".field_names) |field| {
             if (@TypeOf(@field(owned, field)) == []const u8) @field(owned, field) = "";
         }
         owned.extra_data = .empty;
         errdefer freeWebcam(alloc, &owned);
-        inline for (comptime std.meta.fieldNames(Webcam)) |field| {
+        inline for (@typeInfo(Webcam).@"struct".field_names) |field| {
             if (@TypeOf(@field(owned, field)) == []const u8) @field(owned, field) = try alloc.dupe(u8, @field(self, field));
         }
         owned.extra_data = (try jv.deepCopy(alloc, .{ .object = self.extra_data })).object;
@@ -126,7 +126,7 @@ pub const Webcam = struct {
         }
         // aspect_ratio must be "N:M" format (webcam.py)
         const ratio = self.aspect_ratio;
-        const colon = std.mem.indexOfScalar(u8, ratio, ':') orelse return error.InvalidParams;
+        const colon = std.mem.findScalar(u8, ratio, ':') orelse return error.InvalidParams;
         if (colon == 0 or colon == ratio.len - 1) return error.InvalidParams;
         for (ratio[0..colon]) |c| if (!std.ascii.isDigit(c)) return error.InvalidParams;
         for (ratio[colon + 1 ..]) |c| if (!std.ascii.isDigit(c)) return error.InvalidParams;
@@ -210,7 +210,7 @@ pub fn canonicalInstanceHex(text: []const u8, out: *[32]u8) bool {
 
 fn formatUuid(bytes: *const [16]u8, buf: *[36]u8) []const u8 {
     const hex = std.fmt.bytesToHex(bytes.*, .lower);
-    return std.fmt.bufPrint(buf, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch unreachable;
+    return std.mem.print(buf, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch unreachable;
 }
 
 pub const WebcamCtx = struct {
@@ -538,7 +538,7 @@ fn intField(obj: std.json.ObjectMap, key: []const u8, default: i64) i64 {
 
 /// Free all owned strings in a Webcam.
 fn freeWebcam(alloc: std.mem.Allocator, cam: *Webcam) void {
-    inline for (comptime std.meta.fieldNames(Webcam)) |field| {
+    inline for (@typeInfo(Webcam).@"struct".field_names) |field| {
         if (@TypeOf(@field(cam, field)) == []const u8) alloc.free(@field(cam, field));
     }
     jv.free(alloc, .{ .object = cam.extra_data });
@@ -720,7 +720,7 @@ fn hasWildcardListener(tcp: []const u8, port: u16, ipv6: bool) bool {
         _ = fields.next() orelse continue;
         const state = fields.next() orelse continue;
         if (!std.mem.eql(u8, state, "0A")) continue;
-        const colon = std.mem.indexOfScalar(u8, local, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, local, ':') orelse continue;
         if (colon != (if (ipv6) @as(usize, 32) else 8)) continue;
         if (!std.mem.allEqual(u8, local[0..colon], '0')) continue;
         const parsed = std.fmt.parseInt(u16, local[colon + 1 ..], 16) catch continue;
@@ -755,7 +755,7 @@ fn resolveHost(aio: std.Io, host: []const u8, port: u16) ?std.Io.net.IpAddress {
 /// Returned URL owns alloc storage, except for the empty string.
 fn resolveUrl(alloc: std.mem.Allocator, url: []const u8, env: UrlEnvironment, convert_local: bool) ![]const u8 {
     if (url.len == 0) return "";
-    const absolute = if (std.mem.indexOf(u8, url, "://")) |sep| sep > 0 and
+    const absolute = if (std.mem.find(u8, url, "://")) |sep| sep > 0 and
         (for (url[0..sep]) |ch| {
             if (!std.ascii.isAlphanumeric(ch) and ch != '_') break false;
         } else true) and sep + 3 < url.len and url[sep + 3] != '/' else false;
@@ -763,7 +763,7 @@ fn resolveUrl(alloc: std.mem.Allocator, url: []const u8, env: UrlEnvironment, co
         const ip = if (env.public_ip) |text| std.Io.net.IpAddress.parse(text, 0) catch null else null;
         const host = env.public_ip orelse "127.0.0.1";
         const brackets = ip != null and ip.? == .ip6;
-        break :blk try std.fmt.allocPrint(alloc, "http://{s}{s}{s}/{s}", .{ if (brackets) "[" else "", host, if (brackets) "]" else "", std.mem.trimStart(u8, url, "/") });
+        break :blk try alloc.print("http://{s}{s}{s}/{s}", .{ if (brackets) "[" else "", host, if (brackets) "]" else "", std.mem.trimStart(u8, url, "/") });
     };
     errdefer alloc.free(resolved);
     if (!convert_local) return resolved;
@@ -779,7 +779,7 @@ fn resolveUrl(alloc: std.mem.Allocator, url: []const u8, env: UrlEnvironment, co
     const loopback = if (hasWildcardListener(env.tcp4, port, false)) "127.0.0.1" else if (hasWildcardListener(env.tcp6, port, true)) "[::1]" else return resolved;
     uri.host = .{ .raw = loopback };
     uri.port = port;
-    const result = try std.fmt.allocPrint(alloc, "{f}", .{uri});
+    const result = try alloc.print("{f}", .{uri});
     alloc.free(resolved);
     return result;
 }
@@ -836,8 +836,8 @@ pub fn handleWebcamTest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
         };
         if (publicAddress(aio, &candidates)) |ip| {
             var host_buf: [64]u8 = undefined;
-            const address = try std.fmt.bufPrint(&host_buf, "{f}", .{ip});
-            const host = address[0..std.mem.lastIndexOfScalar(u8, address, ':').?];
+            const address = try std.mem.print(&host_buf, "{f}", .{ip});
+            const host = address[0..std.mem.findScalarLast(u8, address, ':').?];
             env.public_ip = try alloc.dupe(u8, std.mem.trim(u8, host, "[]"));
         }
         env.tcp4 = readNetworkFile(aio, alloc, "/proc/net/tcp");
@@ -1255,7 +1255,7 @@ test "fuzz probeSnapshot: non-http schemes never crash and never reach the netwo
             smith.bytesWithHash(&tail, 0);
             // Force a non-http scheme so the guard returns before any fetch.
             var url: [40]u8 = undefined;
-            const wrote = std.fmt.bufPrint(&url, "zz://{s}", .{tail[0..@min(tail.len, 30)]}) catch return;
+            const wrote = std.mem.print(&url, "zz://{s}", .{tail[0..@min(tail.len, 30)]}) catch return;
             try testing.expect(!probeSnapshot(io, testing.allocator, wrote, .fromMilliseconds(100)));
         }
     }.run, .{});
@@ -1554,7 +1554,7 @@ test "webcam POST: new uids are UUID4 and updates apply every field" {
     try testing.expect(!cam.enabled);
     try testing.expectEqual(@as(i64, 20), cam.target_fps);
 
-    const update = try std.fmt.allocPrint(a, "{{\"uid\":\"{s}\",\"enabled\":\"TRUE\",\"rotation\":\"90\",\"extra_data\":{{\"k\":[1]}}}}", .{uid});
+    const update = try a.print("{{\"uid\":\"{s}\",\"enabled\":\"TRUE\",\"rotation\":\"90\",\"extra_data\":{{\"k\":[1]}}}}", .{uid});
     _ = try handleWebcamPost(@ptrCast(&ctx), try mkParams(a, update), a);
     try testing.expect(cam.enabled);
     try testing.expectEqual(@as(i64, 90), cam.rotation);
@@ -1562,7 +1562,7 @@ test "webcam POST: new uids are UUID4 and updates apply every field" {
 
     // Wrong types are a 400 and leave the record unchanged.
     for ([_][]const u8{ "\"enabled\":\"maybe\"", "\"target_fps\":\"fast\"", "\"extra_data\":5", "\"icon\":7" }) |field| {
-        const body = try std.fmt.allocPrint(a, "{{\"uid\":\"{s}\",{s}}}", .{ uid, field });
+        const body = try a.print("{{\"uid\":\"{s}\",{s}}}", .{ uid, field });
         try testing.expectError(error.InvalidParams, handleWebcamPost(@ptrCast(&ctx), try mkParams(a, body), a));
     }
     try testing.expect(cam.enabled);
@@ -1624,7 +1624,7 @@ test "fuzz resolveUrl: output is empty or carries a scheme and host" {
             const out = try resolveUrl(testing.allocator, buf[0..len], .{}, true);
             defer if (out.len > 0) testing.allocator.free(out);
             if (len == 0) return testing.expectEqual(@as(usize, 0), out.len);
-            try testing.expect(std.mem.indexOf(u8, out, "://") != null);
+            try testing.expect(std.mem.find(u8, out, "://") != null);
         }
     }.run, .{});
 }
@@ -1638,7 +1638,7 @@ test "probeSnapshot: a stalled server is cancelled after the timeout" {
     var server = try ip.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/snap", .{server.socket.address.getPort()});
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/snap", .{server.socket.address.getPort()});
     const start = std.Io.Clock.Timestamp.now(io, .awake);
     try testing.expect(!probeSnapshot(io, testing.allocator, url, .fromMilliseconds(200)));
     try testing.expect(start.untilNow(io).raw.toMilliseconds() < 5000);
@@ -1740,7 +1740,7 @@ test "fuzz webcam listener and local URL conversion parsers" {
             defer testing.allocator.free(contents);
             try testing.expectEqualStrings(text, contents);
             var invalid_name: [265]u8 = undefined;
-            const name = try std.fmt.bufPrint(&invalid_name, "invalid {s}", .{text});
+            const name = try std.mem.print(&invalid_name, "invalid {s}", .{text});
             try testing.expect(resolveHost(testing.io, name, 80) == null);
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
@@ -1752,7 +1752,7 @@ test "fuzz webcam listener and local URL conversion parsers" {
             _ = isLoopback(ip);
             const resolved = try resolveUrl(testing.allocator, text, .{ .public_ip = "2001:db8::10", .network = network, .tcp4 = text, .tcp6 = text }, true);
             defer if (resolved.len > 0) testing.allocator.free(resolved);
-            if (len > 0) try testing.expect(std.mem.indexOf(u8, resolved, "://") != null);
+            if (len > 0) try testing.expect(std.mem.find(u8, resolved, "://") != null);
         }
     }.run, .{});
 }

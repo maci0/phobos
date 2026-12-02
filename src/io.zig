@@ -303,7 +303,7 @@ test "fuzz_listener: random payload round-trips through serveWith" {
 fn expectChildEnvironment(marker: []const u8) !void {
     const alloc = std.heap.smp_allocator;
     var entry_buffer: [128]u8 = undefined;
-    const entry = try std.fmt.bufPrintSentinel(&entry_buffer, "PHOBOS_IO_TEST={s}", .{marker}, 0);
+    const entry = try std.mem.printSentinel(&entry_buffer, "PHOBOS_IO_TEST={s}", .{marker}, 0);
     const block = [_:null]?[*:0]const u8{ entry.ptr, "PATH=/usr/bin:/bin" };
     var threaded = initThreaded(alloc, .{ .block = .{ .slice = &block } });
     defer threaded.deinit();
@@ -317,7 +317,7 @@ fn expectChildEnvironment(marker: []const u8) !void {
     defer alloc.free(output.stdout);
     defer alloc.free(output.stderr);
     var expected_buffer: [128]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buffer, "{s}\n", .{marker});
+    const expected = try std.mem.print(&expected_buffer, "{s}\n", .{marker});
     try std.testing.expectEqualStrings(expected, output.stdout);
     try std.testing.expect(output.term == .exited and output.term.exited == 0);
 }
@@ -330,7 +330,7 @@ test "fuzz runtime I/O child environment retains variable values" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
             var marker_buffer: [32]u8 = undefined;
-            const marker = try std.fmt.bufPrint(&marker_buffer, "{d}", .{smith.value(u32)});
+            const marker = try std.mem.print(&marker_buffer, "{d}", .{smith.value(u32)});
             try expectChildEnvironment(marker);
         }
     }.run, .{});

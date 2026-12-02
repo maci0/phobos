@@ -30,7 +30,7 @@ pub const Metadata = struct {
                 try field.put(a, "field", .{ .string = try a.dupe(u8, option["history_field_".len..]) });
                 try field.put(a, "provider", .{ .string = provider });
                 try field.put(a, "parameter", parameter);
-                try field.put(a, "description", raw.get("desc") orelse .{ .string = try std.fmt.allocPrint(a, "{s} tracker", .{parameter.string}) });
+                try field.put(a, "description", raw.get("desc") orelse .{ .string = try a.print("{s} tracker", .{parameter.string}) });
                 const strategy = raw.get("strategy") orelse std.json.Value{ .string = "basic" };
                 const normalized = try std.ascii.allocLowerString(a, strategy.string);
                 const allowed = [_][]const u8{ "basic", "delta", "accumulate", "average", "maximum", "minimum", "collect" };
@@ -66,7 +66,7 @@ fn parseDictionary(a: std.mem.Allocator, text: []const u8) !std.json.ObjectMap {
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        const split = std.mem.indexOfScalar(u8, line, '=') orelse return error.InvalidConfig;
+        const split = std.mem.findScalar(u8, line, '=') orelse return error.InvalidConfig;
         const key = try a.dupe(u8, std.mem.trim(u8, line[0..split], " \t\r"));
         const value = try a.dupe(u8, std.mem.trim(u8, line[split + 1 ..], " \t\r"));
         try result.put(a, key, .{ .string = value });
@@ -93,7 +93,7 @@ test "sensor metadata rejects missing parameters and malformed dictionaries with
     for ([_][]const u8{ "desc = no parameter", "parameter", "parameter = t\n  strategy = wrong", "parameter = t\n  precision = x" }) |value| {
         var cfg = config.ConfigParser.init(std.testing.allocator);
         defer cfg.deinit();
-        const source = try std.fmt.allocPrint(std.testing.allocator, "[sensor env]\nhistory_field_test:\n  {s}\n", .{value});
+        const source = try std.testing.allocator.print("[sensor env]\nhistory_field_test:\n  {s}\n", .{value});
         defer std.testing.allocator.free(source);
         try cfg.parseString(source, "sensor.cfg");
         try std.testing.expectError(error.InvalidConfig, Metadata.create(std.testing.allocator, &cfg, "sensor env"));
@@ -111,7 +111,7 @@ test "fuzz sensor metadata dictionaries remain bounded and owned" {
             const strategies = [_][]const u8{ "basic", "delta", "accumulate", "average", "maximum", "minimum", "collect" };
             var cfg = config.ConfigParser.init(std.testing.allocator);
             defer cfg.deinit();
-            const source = try std.fmt.allocPrint(arena.allocator(), "[sensor fuzz]\nparameter_value:\n  units = C\nhistory_field_reading:\n  parameter = value\n  strategy = {s}\n  precision = {d}\n  init_tracker = {s}\n", .{ strategies[bytes[0] % strategies.len], @as(i64, bytes[1] % 9) - 4, if (bytes[2] & 1 == 0) "true" else "false" });
+            const source = try arena.allocator().print("[sensor fuzz]\nparameter_value:\n  units = C\nhistory_field_reading:\n  parameter = value\n  strategy = {s}\n  precision = {d}\n  init_tracker = {s}\n", .{ strategies[bytes[0] % strategies.len], @as(i64, bytes[1] % 9) - 4, if (bytes[2] & 1 == 0) "true" else "false" });
             try cfg.parseString(source, "sensor.cfg");
             const metadata = try Metadata.create(std.testing.allocator, &cfg, "sensor fuzz");
             defer metadata.destroy(std.testing.allocator);

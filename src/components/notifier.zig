@@ -45,7 +45,7 @@ pub const Notifier = struct {
 pub const NotifierCtx = struct {
     /// Configured records; every slice lives in `arena`.
     notifiers: []const Notifier = &.{},
-    arena: std.heap.ArenaAllocator.State = .{},
+    arena: std.heap.ArenaAllocator.State = .init,
 
     pub fn deinit(self: *NotifierCtx, alloc: std.mem.Allocator) void {
         self.arena.promote(alloc).deinit();
@@ -56,7 +56,7 @@ pub const NotifierCtx = struct {
     /// Moonraker's `getlist(separator=",")`: items are trimmed and empty ones
     /// dropped. On error the list is unchanged.
     pub fn addNotifier(self: *NotifierCtx, alloc: std.mem.Allocator, src: Config) !void {
-        const scheme_end = std.mem.indexOf(u8, src.url, "://") orelse return error.InvalidNotifierUrl;
+        const scheme_end = std.mem.find(u8, src.url, "://") orelse return error.InvalidNotifierUrl;
         if (scheme_end == 0) return error.InvalidNotifierUrl;
         for (src.url[0..scheme_end]) |char| {
             if (!std.ascii.isAlphanumeric(char) and char != '_') return error.InvalidNotifierUrl;
