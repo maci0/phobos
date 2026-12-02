@@ -146,7 +146,7 @@ pub const WsClient = struct {
             .{ path, if (std.mem.indexOfScalar(u8, host, ':') != null) "[" else "", host, if (std.mem.indexOfScalar(u8, host, ':') != null) "]" else "", port, key },
         );
         try self.flush();
-        var http: std.http.Reader = .{ .in = self.input(), .interface = undefined, .state = .ready, .max_head_len = 8192 };
+        var http: std.http.Reader = .{ .in = self.input(), .interface = undefined, .state = .ready, .max_head_len = 8192, .side = .response };
         try validateHandshake(try http.receiveHead(), &key);
     }
 

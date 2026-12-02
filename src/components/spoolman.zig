@@ -1893,7 +1893,7 @@ test "Spoolman proxy converts excessive JSON nesting into a safe string" {
             defer stream.close(aio);
             var rbuf: [2048]u8 = undefined;
             var reader = stream.reader(aio, &rbuf);
-            var head: std.http.Reader = .{ .in = &reader.interface, .interface = undefined, .state = .ready, .max_head_len = 2048 };
+            var head: std.http.Reader = .{ .in = &reader.interface, .interface = undefined, .state = .ready, .max_head_len = 2048, .side = .response };
             _ = try head.receiveHead();
             var wbuf: [2048]u8 = undefined;
             var writer = stream.writer(aio, &wbuf);

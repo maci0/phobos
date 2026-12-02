@@ -2790,3 +2790,36 @@ eight release asset names and the project-local pytest temporary directory.
 The Forge-X comparison describes its local checkout at the recorded comparison
 date. Historical captures, release notes and generated coverage tables were
 preserved. Checks were static; no device, build or benchmark was run.
+
+## 2026-12-02: build with Zig 0.17.1
+
+Requested: check the Zig 0.17.1 changes and keep phobos idiomatic. Zig
+published no 0.17.1 release notes (the download page links 0.17.0's), so the
+reference is a file diff of the installed 0.17.0 and 0.17.1 `lib/std`, plus
+`https://ziglang.org/download/index.json` for the archive checksums.
+
+`std.http.Reader` gained a required `side` field: a request without
+Content-Length or Transfer-Encoding now has no body (RFC 7230), and a
+response still reads to EOF. The three hand-built readers (`ws_client.zig`,
+`testutil/ws_client.zig`, `spoolman.zig` test peer) parse server responses and
+set `.side = .response`. `readBody` in `http_transport.zig` already returned an
+empty body without those headers, so request handling is unchanged.
+`Io.Event.waitTimeout` now returns `error.Timeout` only after the deadline; the
+usb.ids worker's spurious-wake retry loop is removed. `util/sleep.zig` keeps
+its loop because it caps each wait at one day for 32-bit timespecs.
+`minimum_zig_version`, `scripts/setup-ci-zig.sh` (archive and SHA-256 from the
+index; its 0.17.0 checksum matched the previous pin), README, DEVELOPMENT.md
+and the AGENTS.md timer rule now name 0.17.1.
+
+0.17.1's `checkAllAllocationFailures` also fails in-place resizes. That exposed
+`Connections.broadcastExcept` swallowing allocation failure (`catch {}` on the
+target reservation, `catch continue` on status filtering), which the extensions
+agent test reported as `SwallowedOutOfMemoryError`. Broadcast now returns
+`error.OutOfMemory` before writing any frame, releasing every pin; target
+appends use the reserved capacity. `NotifyBus.fanout` and the extensions event
+propagate it. A new connections test fails each allocation in turn and checks
+refs and written frames.
+
+Verified with Zig 0.17.1: `zig fmt --check src`, `zig build`, and
+`scripts/test.sh Debug` (1814 passed, 1 skipped, 0 failed). Not run: ReleaseSafe,
+ReleaseFast, cross-compiled release matrix, device.

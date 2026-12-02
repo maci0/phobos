@@ -211,7 +211,7 @@ pub const NotifyBus = struct {
         // stall connection add/remove), then drops the refs. A concurrent WS
         // teardown (`Connections.remove`) defers the free while a ref is held, so
         // there is no use-after-free against background-thread emits.
-        self.conns.broadcast(io, a, frame, null, if (status) .{ .method = method, .params = params } else null);
+        try self.conns.broadcast(io, a, frame, null, if (status) .{ .method = method, .params = params } else null);
     }
 };
 

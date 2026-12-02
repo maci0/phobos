@@ -88,7 +88,7 @@ TODO.md                   status and remaining work
 
 ## Quick start
 
-Requires Zig 0.17.0, plus `uv` for the Python tooling. The default build compiles
+Requires Zig 0.17.1, plus `uv` for the Python tooling. The default build compiles
 SQLite 3.54.1 from the verified amalgamation in `vendor/sqlite/`.
 
 ```sh
@@ -350,7 +350,7 @@ implemented and verified.
 The `ad5x-mipsel` profile targets little-endian MIPS32r5 with the o32 hard-float
 ABI, 64-bit FPU registers and NaN2008. These requirements match the ELF ABI
 attributes of Z-Mod 1.7.4's AD5X executables. Build from the current source with
-Zig 0.17.0:
+Zig 0.17.1:
 
 ```sh
 scripts/build-release.sh --output .scratch/ad5x-build ad5x-mipsel

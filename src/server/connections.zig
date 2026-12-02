@@ -161,11 +161,12 @@ pub const Connections = struct {
     /// `remove` defers the free). We release the mutex, write to each target,
     /// then re-take the mutex to drop the refs and perform any deferred free.
     /// `targets` is built in `alloc` (the caller's per-broadcast arena).
-    pub fn broadcast(self: *Connections, io: Io, alloc: std.mem.Allocator, frame: []const u8, topic: ?[]const u8, status: ?StatusMessage) void {
-        self.broadcastExcept(io, alloc, frame, topic, status, null);
+    /// Allocation failure returns `error.OutOfMemory` before any frame is written.
+    pub fn broadcast(self: *Connections, io: Io, alloc: std.mem.Allocator, frame: []const u8, topic: ?[]const u8, status: ?StatusMessage) error{OutOfMemory}!void {
+        return self.broadcastExcept(io, alloc, frame, topic, status, null);
     }
 
-    pub fn broadcastExcept(self: *Connections, io: Io, alloc: std.mem.Allocator, frame: []const u8, topic: ?[]const u8, status: ?StatusMessage, exclude: ?u64) void {
+    pub fn broadcastExcept(self: *Connections, io: Io, alloc: std.mem.Allocator, frame: []const u8, topic: ?[]const u8, status: ?StatusMessage, exclude: ?u64) error{OutOfMemory}!void {
         const Target = struct { conn: *Connection, frame: []const u8 };
         var targets: std.ArrayList(Target) = .empty;
         defer targets.deinit(alloc);
@@ -176,7 +177,11 @@ pub const Connections = struct {
             defer self.mutex.unlock(io);
             // Count is known under the lock — size the list once instead of
             // growing it by doubling on every broadcast.
-            targets.ensureTotalCapacity(alloc, self.list.items.len) catch {};
+            try targets.ensureTotalCapacity(alloc, self.list.items.len);
+            // `remove` cannot run while the mutex is held, so no free is pending.
+            errdefer for (targets.items) |target| {
+                target.conn.refs -= 1;
+            };
             for (self.list.items) |conn| {
                 if (exclude == conn.id) continue;
                 if (conn.need_auth.load(.acquire)) continue;
@@ -186,18 +191,16 @@ pub const Connections = struct {
                 }
                 if (status) |s| {
                     if (s.params != .array or s.params.array.items.len != 2) continue;
-                    const filtered = filterStatus(alloc, conn.subs, s.params.array.items[0], false) catch continue;
+                    const filtered = try filterStatus(alloc, conn.subs, s.params.array.items[0], false);
                     if (filtered.object.count() == 0) continue;
-                    message = std.json.Stringify.valueAlloc(alloc, .{
+                    message = try std.json.Stringify.valueAlloc(alloc, .{
                         .jsonrpc = "2.0",
                         .method = s.method,
                         .params = .{ jv.StringifyValue{ .value = filtered }, jv.StringifyValue{ .value = s.params.array.items[1] } },
-                    }, .{}) catch continue;
+                    }, .{});
                 }
                 conn.refs += 1;
-                targets.append(alloc, .{ .conn = conn, .frame = message }) catch {
-                    conn.refs -= 1; // OOM: drop this target, keep refs balanced.
-                };
+                targets.appendAssumeCapacity(.{ .conn = conn, .frame = message });
             }
         }
 
@@ -485,10 +488,10 @@ test "broadcast skips unauthenticated connections until identify authenticates" 
     defer conns.detachWriter(io, conn);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    conns.broadcast(io, arena.allocator(), "private output", null, null);
+    try conns.broadcast(io, arena.allocator(), "private output", null, null);
     try std.testing.expectEqual(@as(usize, 0), writer.frames.items.len);
     try conns.setUser(io, conn, "authenticated");
-    conns.broadcast(io, arena.allocator(), "private output", null, null);
+    try conns.broadcast(io, arena.allocator(), "private output", null, null);
     try std.testing.expectEqual(@as(usize, 1), writer.frames.items.len);
     try std.testing.expectEqualStrings("private output", writer.frames.items[0]);
 }
@@ -764,7 +767,7 @@ test "broadcast: connection removed during its own write is freed via deferred r
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    conns.broadcast(io, arena.allocator(), "frame", null, null);
+    try conns.broadcast(io, arena.allocator(), "frame", null, null);
 
     try std.testing.expect(rem.called);
     try std.testing.expectEqual(@as(usize, 0), conns.count(io));
@@ -789,6 +792,49 @@ test "detachWriter stops further delivery" {
     try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
 }
 
+test "broadcast reports allocation failure, writes nothing and releases every pin" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var core = Core.init();
+    var conns = Connections.init(alloc, &core);
+    defer conns.deinit(io);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var recs: [2]RecordWriter = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&recs) |*rec| rec.deinit();
+    var pinned: [2]*Connection = undefined;
+    for (&pinned, &recs) |*conn, *rec| {
+        conn.* = try conns.add(io, false);
+        conns.attachWriter(io, conn.*, rec, RecordWriter.write);
+        try conns.replaceSubscriptions(io, conn.*, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":null}", .{}));
+    }
+    const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"toolhead\":{\"position\":[1,2,3]}},10]", .{});
+    // Fail each allocation in turn (target list, then each target's filter and
+    // frame) until the broadcast completes.
+    const failures = for (0..64) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        conns.broadcast(io, failing.allocator(), "", null, .{ .method = "notify_status_update", .params = params }) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            for (pinned, recs) |conn, rec| {
+                try std.testing.expectEqual(@as(u32, 0), conn.refs);
+                try std.testing.expectEqual(@as(usize, 0), rec.frames.items.len);
+            }
+            continue;
+        };
+        break fail_index;
+    } else return error.BroadcastNeverSucceeded;
+    try std.testing.expect(failures >= 3);
+    for (pinned, recs) |conn, rec| {
+        try std.testing.expectEqual(@as(u32, 0), conn.refs);
+        try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
+    }
+    for (pinned) |conn| {
+        conns.detachWriter(io, conn);
+        conns.remove(io, conn);
+    }
+}
+
 test "subscription replacement filters fields and removes stale aggregate names" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -805,7 +851,7 @@ test "subscription replacement filters fields and removes stale aggregate names"
     const objects = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":[\"position\"]}", .{});
     try conns.replaceSubscriptions(io, conn, objects);
     const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"toolhead\":{\"position\":[1,2,3],\"velocity\":4},\"extruder\":{\"temperature\":21}},10]", .{});
-    conns.broadcast(io, a, "unfiltered", "toolhead", .{ .method = "notify_status_update", .params = params });
+    try conns.broadcast(io, a, "unfiltered", "toolhead", .{ .method = "notify_status_update", .params = params });
     try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
     const message = try std.json.parseFromSliceLeaky(std.json.Value, a, rec.frames.items[0], .{});
     const status = message.object.get("params").?.array.items[0].object;
@@ -814,7 +860,7 @@ test "subscription replacement filters fields and removes stale aggregate names"
     try std.testing.expectEqual(@as(usize, 1), toolhead.count());
     try std.testing.expect(toolhead.contains("position"));
     try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"extruder\":null}", .{}));
-    conns.broadcast(io, a, "unfiltered", "toolhead", .{ .method = "notify_status_update", .params = params });
+    try conns.broadcast(io, a, "unfiltered", "toolhead", .{ .method = "notify_status_update", .params = params });
     try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
     var aggregate: std.json.ObjectMap = .empty;
     try conns.appendSubscriptionObjects(io, a, &aggregate);
@@ -893,7 +939,7 @@ test "fuzz subscription replacement and status filtering keep only requested fie
             var params: std.json.Array = .init(a);
             try params.append(status);
             try params.append(.{ .integer = 42 });
-            conns.broadcast(io, a, "", null, .{ .method = "notify_status_update", .params = .{ .array = params } });
+            try conns.broadcast(io, a, "", null, .{ .method = "notify_status_update", .params = .{ .array = params } });
             const expected = try filterStatus(a, conn.subs, status, false);
             try std.testing.expectEqual(@as(usize, if (expected.object.count() == 0) 0 else 1), record.frames.items.len);
             if (record.frames.items.len != 0) {

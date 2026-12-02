@@ -23,7 +23,7 @@ Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep
 - **Builtins**: `@typeInfo`, `@TypeOf`, `@import("builtin")`, `@intCast`, `@fromBackingInt`, `@backingInt`, `@memcpy`, `@memset`, `@atomicLoad`, `@atomicStore`. Comptime tables/dispatch from tagged unions; `inline for` over spec arrays. `const builtin = @import("builtin");`
 - **No raw OS**: no syscalls, no fork/exec, no `std.os`/`std.posix`/raw libc unless no Zig API. Platform exceptions (behind local wrappers): termios (`serial.zig`), system identity (`machine.zig`), V4L2 (`video_modes.zig`), CAN (`canbus.zig`), GPIO (`gpio_input.zig`), `statvfs`/`localtime` C shims, `TCP_NODELAY` (`io.zig`). See `docs/STDLIB.md`.
 - **Paths/addresses**: socket addresses from `socket.address`; file roots via `file_manager.Resolved` (mutate via checked handles, atomic replace). Timestamps: `std.Io.Clock`; secrets: `io.randomSecure` (propagate errors). Pass startup `io` through constructors; `clock_io` for early clocks.
-- **Timers**: `std.Io.Event.waitTimeout` with absolute deadline (handles spurious wakes). Signal event before joining worker.
+- **Timers**: `std.Io.Event.waitTimeout` with absolute deadline; since 0.17.1 it returns `error.Timeout` only once the deadline passes, so no spurious-wake retry loop. Signal event before joining worker.
 - **Stdlib**: `std.mem` (slice/search/copy), `std.fmt.bufPrint`/`bufPrintSentinel` (fixed buffers), `std.testing` (tests), `std.heap` only when fixed buffers insufficient.
 
 ## Ownership & allocators

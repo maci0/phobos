@@ -239,17 +239,13 @@ pub const Ctx = struct {
         // The wait or await handles the result; deferred cancellation joins on interruption.
         defer download.cancel(self.io) catch {};
         const deadline = Io.Clock.Timestamp.now(self.io, .awake).addDuration(.{ .raw = self.timeout, .clock = .awake });
-        while (!self.done.isSet()) {
-            self.done.waitTimeout(self.io, .{ .deadline = deadline }) catch |err| switch (err) {
-                error.Canceled => return,
-                error.Timeout => {
-                    if (self.stopping.load(.acquire)) return;
-                    if (!deadline.compare(.lte, .now(self.io, .awake))) continue;
-                    std.log.warn("usb.ids update failed: Timeout", .{});
-                    return;
-                },
-            };
-        }
+        self.done.waitTimeout(self.io, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Canceled => return,
+            error.Timeout => {
+                if (!self.stopping.load(.acquire)) std.log.warn("usb.ids update failed: Timeout", .{});
+                return;
+            },
+        };
         if (self.stopping.load(.acquire)) return;
         download.await(self.io) catch |err| {
             if (err != error.Canceled) std.log.warn("usb.ids update failed: {s}", .{@errorName(err)});

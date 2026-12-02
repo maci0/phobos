@@ -227,7 +227,7 @@ pub fn connect(ts: *TestServer, alloc: std.mem.Allocator) !*WsTestConn {
     try self.writer.interface.writeAll(handshake);
     try self.writer.interface.flush();
 
-    var http: std.http.Reader = .{ .in = &self.reader.interface, .interface = undefined, .state = .ready, .max_head_len = self.rbuf.len };
+    var http: std.http.Reader = .{ .in = &self.reader.interface, .interface = undefined, .state = .ready, .max_head_len = self.rbuf.len, .side = .response };
     const response_head = http.receiveHead() catch |err| {
         if (self.reader.err) |read_err| {
             if (read_err == error.ConnectionTimedOut) return error.Timeout;

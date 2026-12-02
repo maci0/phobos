@@ -21,7 +21,7 @@ open work; this file covers how to work in the codebase.
 
 ## 1. Toolchain
 
-- **Zig 0.17.0** (pinned by `minimum_zig_version` in `build.zig.zon`; the code uses
+- **Zig 0.17.1** (pinned by `minimum_zig_version` in `build.zig.zon`; the code uses
   the `std.Io` API).
 - Python 3 + `uv` for the `api_scanner` tooling.
 - Vendored Moonraker source is gitignored. Restore it:
