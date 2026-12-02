@@ -2900,3 +2900,19 @@ flags; their descriptions say so.
 Verified: the new `main.zig` unit and fuzz tests, `zig fmt --check`, schema
 validation, the manual cases above, and `scripts/test.sh Debug` (1820 passed,
 1 skipped, 0 failed).
+
+## 2026-12-02: release v0.6.0
+
+Requested: a minor release of the merged `main`. No other local or remote
+branches or linked worktrees existed, so nothing was merged. `build.zig.zon`
+moves from 0.5.0 to 0.6.0; `docs/releases/v0.6.0.md` (read by
+`tools/release/prepare.py` for the GitHub release) summarizes the commits
+since v0.5.0, and the README links it as the latest release. The README
+install and deployment steps stay on v0.5.0, the release they were verified
+with on the printer.
+
+Verified: `scripts/test.sh Debug` with Zig 0.17.1 (1820 passed, 1 skipped,
+0 failed) and the CI Python suites (`uv run --locked python -m pytest
+tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests
+tools/release/tests`, 121 passed). Release assets are built and published by
+the CI `publish` job on the tag push. No printer deployment was made.
