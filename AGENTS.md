@@ -88,7 +88,7 @@ Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep
 - **DataStore**: `[database] backend` = `sqlite` (default, compiles `vendor/sqlite/`) | `file` (pure-Zig JSON via Zig I/O; binary still links SQLite).
 - **Test suite**: `scripts/test.sh Debug|ReleaseSafe|ReleaseFast` (installs `bin/phobos-tests` under `.scratch/tests-<mode>/`; no `--test-filter`).
 - **CI**: `.github/workflows/ci.yml` (`docs/CI.md`); Python via `uv sync --locked`.
-- **CLI**: `schema` (CLI Spec 0.3, no config/socket); `-o/--output` = `auto|text|json` (`auto`=text on pipe); `--dump-api`=API doc to stdout; `--version`=Moonraker compat string; `-o json --version`=package version.
+- **CLI**: `schema [command]` (CLI Spec 0.3, no config/socket); `-o/--output` = `auto|text|json` (`auto`=text on pipe), read wherever it appears; `--dump-api`=API doc to stdout; `--version`=`phobos <version>`, `-o json --version`=`{"version":...}`. Errors go to stderr as `phobos: error: ...` plus a hint line, or with `-o json` as one `{"error":{"kind","message","hint","details"}}` line; exit 2 = `usage`, 1 = `failure`. `-h` wins over argument errors. The listener sets SO_REUSEADDR only, so a port already in use fails at startup.
 - **Coverage gate** (100%):
   `mkdir -p .scratch && zig build && zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api > .scratch/api-dump.json && PYTHONPATH=tools uv run --with tree-sitter --with tree-sitter-python python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/api-dump.json`
 - **Release** (LTO, stripped): `-Doptimize=ReleaseFast`.

@@ -2867,3 +2867,36 @@ daemon exits 1 with the AddressInUse message; a restart while the port held
 three FIN-WAIT-2 sockets and one TIME-WAIT socket bound and answered
 `/server/info` with HTTP 200. The duplicate still opens the database and
 starts workers before its bind fails, as the listener binds last.
+
+## 2026-12-02: CLI errors, version and schema follow clig.dev and CLI Spec 0.3
+
+Requested: adherence to https://clig.dev/ and https://clispec.dev/ (v0.3,
+candidate). Before: text `--version` printed the `moonraker_version` build
+option (`phobos` by default, no version); a usage error dumped the whole help
+with the error at the top; the JSON envelope said only "invalid arguments" or
+"command failed" and was missing when `-o json` followed the bad argument;
+`schema nope` printed its error twice; a missing config file failed as a bare
+`error: ParseError` with a stack trace; `serve` and `dump-api` declared no
+arguments in the schema.
+
+`main.zig` now parses with `parseArgs` (every argument read first, so `-o` and
+`-h` apply anywhere; help wins over errors; `--config=`/`--data-path=` forms)
+and reports through `writeFailure`: `phobos: error: <message>: '<subject>'
+(<cause>)` and a hint line, or one `{"error":{"kind","message","hint",
+"details"}}` line with `-o json`, exit 2 for `usage` and 1 for `failure`.
+Config load and listener bind failures name the path or host and a fix.
+`--version` prints `phobos <version>`; nothing parsed the old text (CI uses
+`-o json --version`). Help gains a commands section, examples and the
+project link. The schema declares `--config`/`--data-path` on `serve` and
+`--data-path` on `dump-api`, and still validates against
+`https://clispec.dev/schema/v0.3.json` with 0 errors. `ConfigError` still
+reports a missing file as `ParseError` (tests in `main.zig` require it), so
+the message says "cannot read or parse".
+
+Not changed: CLI Spec command names `serve`, `version` and `dump-api` are
+reached through flags, not typed words, because launchers and CI use the
+flags; their descriptions say so.
+
+Verified: the new `main.zig` unit and fuzz tests, `zig fmt --check`, schema
+validation, the manual cases above, and `scripts/test.sh Debug` (1820 passed,
+1 skipped, 0 failed).

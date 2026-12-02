@@ -43,41 +43,183 @@ const usage_text =
     \\phobos: Moonraker-compatible print server
     \\
     \\Usage: phobos [options]
+    \\       phobos schema [command]
     \\
     \\Options:
     \\  -c, --config <path>      Moonraker-style config file to load
     \\  -d, --data-path <path>   Data directory. With no -c, loads <path>/config/moonraker.conf
     \\                           and opens <path>/database/moonraker-sql.db
-    \\      --dump-api           Print the API surface as JSON to stdout and exit
     \\      --compat PROFILE     moonraker (default) or forge-x
-    \\      schema [command]     Print the CLI Spec document and exit
-    \\      --version            Print version and exit
+    \\      --dump-api           Print the API surface as JSON to stdout and exit
     \\  -o, --output FMT         auto, text, or json. auto stays text on a pipe
+    \\      --version            Print the phobos version and exit
     \\  -h, --help               Show this help and exit
+    \\
+    \\Commands:
+    \\  schema [command]         Print the CLI Spec document, optionally for one command
+    \\
+    \\Examples:
+    \\  phobos -d ~/printer_data
+    \\  phobos --compat forge-x -d /root/printer_data
+    \\  phobos -o json --version
+    \\
+    \\Docs and issues: https://github.com/maci0/phobos
     \\
 ;
 
+const usage_hint = "run 'phobos --help' for usage";
+
 const OutputMode = enum { auto, text, json };
-var output_mode: OutputMode = .auto;
 
-fn wantsJson() bool {
-    return output_mode == .json;
+/// The CLI Spec error kinds `renderSchema` declares.
+const ErrorKind = enum {
+    usage,
+    failure,
+
+    fn exitCode(kind: ErrorKind) u8 {
+        return switch (kind) {
+            .usage => 2,
+            .failure => 1,
+        };
+    }
+};
+
+/// A reported error. `subject` is the argument or path it concerns.
+const Failure = struct {
+    kind: ErrorKind,
+    message: []const u8,
+    subject: ?[]const u8 = null,
+    cause: ?anyerror = null,
+    hint: []const u8 = usage_hint,
+};
+
+const max_schema_filter_len = 96;
+
+/// Parsed command line. Help, version, schema and dump-api exit before serving.
+const Cli = struct {
+    output: OutputMode = .auto,
+    help: bool = false,
+    version: bool = false,
+    schema: bool = false,
+    dump_api: bool = false,
+    config_path: ?[]const u8 = null,
+    data_path: ?[]const u8 = null,
+    compatibility: compat.Profile = .moonraker,
+    filter_buf: [max_schema_filter_len]u8 = undefined,
+    filter_len: usize = 0,
+
+    fn schemaFilter(self: *const Cli) []const u8 {
+        return self.filter_buf[0..self.filter_len];
+    }
+};
+
+const ParseResult = struct {
+    cli: Cli,
+    /// The first usage error. `-h`/`--help` anywhere clears it.
+    failure: ?Failure,
+};
+
+const ValueFlag = enum { output, compat, config, data_path };
+
+const value_flags = [_]struct { flag: ValueFlag, short: []const u8, long: []const u8, expects: []const u8 }{
+    .{ .flag = .output, .short = "-o", .long = "--output", .expects = "auto, text, or json" },
+    .{ .flag = .compat, .short = "", .long = "--compat", .expects = "moonraker or forge-x" },
+    .{ .flag = .config, .short = "-c", .long = "--config", .expects = "a <path>" },
+    .{ .flag = .data_path, .short = "-d", .long = "--data-path", .expects = "a <path>" },
+};
+
+/// Parse arguments after argv[0]. Every argument is read before an error is
+/// returned, so `-o json` and `-h` apply wherever they appear.
+fn parseArgs(args: []const []const u8) ParseResult {
+    var cli: Cli = .{};
+    var failure: ?Failure = null;
+    var i: usize = 0;
+    args: while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            cli.help = true;
+        } else if (std.mem.eql(u8, a, "--version")) {
+            cli.version = true;
+        } else if (std.mem.eql(u8, a, "--dump-api")) {
+            cli.dump_api = true;
+        } else if (std.mem.eql(u8, a, "schema")) {
+            cli.schema = true;
+        } else if (cli.schema and a.len > 0 and a[0] != '-') {
+            const separator: usize = @intFromBool(cli.filter_len != 0);
+            if (cli.filter_len + separator + a.len > max_schema_filter_len) {
+                failure = failure orelse .{ .kind = .usage, .message = "command path too long", .subject = a };
+                continue;
+            }
+            if (separator != 0) cli.filter_buf[cli.filter_len] = ' ';
+            @memcpy(cli.filter_buf[cli.filter_len + separator ..][0..a.len], a);
+            cli.filter_len += separator + a.len;
+        } else {
+            inline for (value_flags) |f| {
+                const inline_value = std.mem.startsWith(u8, a, f.long ++ "=");
+                if (inline_value or std.mem.eql(u8, a, f.long) or (f.short.len != 0 and std.mem.eql(u8, a, f.short))) {
+                    const value = if (inline_value) a[f.long.len + 1 ..] else if (i + 1 < args.len) next: {
+                        i += 1;
+                        break :next args[i];
+                    } else {
+                        failure = failure orelse .{ .kind = .usage, .message = f.long ++ " requires " ++ f.expects };
+                        continue :args;
+                    };
+                    const invalid: Failure = .{ .kind = .usage, .message = f.long ++ " requires " ++ f.expects, .subject = value };
+                    switch (f.flag) {
+                        .output => if (std.meta.stringToEnum(OutputMode, value)) |mode| {
+                            cli.output = mode;
+                        } else {
+                            failure = failure orelse invalid;
+                        },
+                        .compat => if (compat.Profile.parse(value)) |profile| {
+                            cli.compatibility = profile;
+                        } else |_| {
+                            failure = failure orelse invalid;
+                        },
+                        .config => cli.config_path = value,
+                        .data_path => cli.data_path = value,
+                    }
+                    continue :args;
+                }
+            }
+            // A silently dropped flag would look like it took effect.
+            failure = failure orelse .{ .kind = .usage, .message = "unknown argument", .subject = a };
+        }
+    }
+    return .{ .cli = cli, .failure = if (cli.help) null else failure };
 }
 
-fn badOutput() noreturn {
-    output_mode = .auto;
-    std.debug.print("phobos: error: --output requires auto, text, or json\n", .{});
-    std.process.exit(2);
+/// Render `f` for stderr: a message and hint line in text, or the CLI Spec
+/// error envelope as one JSON line.
+fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.Error!void {
+    switch (mode) {
+        .auto, .text => {
+            try w.print("phobos: error: {s}", .{f.message});
+            if (f.subject) |subject| try w.print(": '{s}'", .{subject});
+            if (f.cause) |cause| try w.print(" ({s})", .{@errorName(cause)});
+            try w.print("\n{s}\n", .{f.hint});
+        },
+        .json => {
+            const Details = struct { subject: ?[]const u8, cause: ?[]const u8 };
+            const details: ?Details = if (f.subject == null and f.cause == null) null else .{
+                .subject = f.subject,
+                .cause = if (f.cause) |cause| @errorName(cause) else null,
+            };
+            const envelope = .{ .@"error" = .{ .kind = @tagName(f.kind), .message = f.message, .hint = f.hint, .details = details } };
+            try w.print("{f}\n", .{std.json.fmt(envelope, .{ .emit_null_optional_fields = false })});
+        },
+    }
 }
 
-fn setOutputMode(value: []const u8) void {
-    if (std.mem.eql(u8, value, "auto")) {
-        output_mode = .auto;
-    } else if (std.mem.eql(u8, value, "text")) {
-        output_mode = .text;
-    } else if (std.mem.eql(u8, value, "json")) {
-        output_mode = .json;
-    } else badOutput();
+/// Report `f` on stderr and exit with its kind's code.
+fn fail(mode: OutputMode, f: Failure) noreturn {
+    var buf: [512]u8 = undefined;
+    const stderr = std.debug.lockStderr(&buf);
+    // The process exits next; a failed stderr write has nowhere to be reported.
+    writeFailure(&stderr.file_writer.interface, mode, f) catch {};
+    stderr.file_writer.interface.flush() catch {};
+    std.debug.unlockStderr();
+    std.process.exit(f.kind.exitCode());
 }
 
 fn schemaSelected(name: []const u8, filter: []const u8) bool {
@@ -93,6 +235,9 @@ const SpecCmd = struct {
     body: []const u8,
 };
 
+const config_arg = "{\"name\":\"--config\",\"short\":\"-c\",\"type\":\"path\",\"required\":false,\"description\":\"Moonraker-style config file to load.\"}";
+const data_path_arg = "{\"name\":\"--data-path\",\"short\":\"-d\",\"type\":\"path\",\"required\":false,\"description\":\"Data directory. With no --config, loads <path>/config/moonraker.conf.\"}";
+
 fn specCmds() [4]SpecCmd {
     return .{
         .{
@@ -104,20 +249,20 @@ fn specCmds() [4]SpecCmd {
         .{
             .name = "version",
             .effects = "read_only",
-            .description = "Print the phobos release. --version without JSON prints the Moonraker compatibility string.",
+            .description = "Print the phobos release: phobos <version> as text, or the version field as JSON. Typed as --version.",
             .body = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"}]",
         },
         .{
             .name = "dump-api",
             .effects = "read_only",
-            .description = "Print the API surface. Stdout stays that JSON document in every output mode. Does not bind a socket.",
-            .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\"",
+            .description = "Print the API surface. Stdout stays that JSON document in every output mode. Does not bind a socket. Typed as --dump-api.",
+            .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\",\"args\":[" ++ data_path_arg ++ "]",
         },
         .{
             .name = "serve",
             .effects = "non_idempotent",
             .description = "Listen for Moonraker clients. The word serve is not typed. A retry is not safe.",
-            .body = "\"output_kind\":\"opaque\",\"media_type\":\"text/plain\"",
+            .body = "\"output_kind\":\"opaque\",\"media_type\":\"text/plain\",\"args\":[" ++ config_arg ++ "," ++ data_path_arg ++ "]",
         },
     };
 }
@@ -161,118 +306,55 @@ fn writeOutput(file: std.Io.File, aio: std.Io, bytes: []const u8) !void {
     try sw.interface.flush();
 }
 
-/// Report a CLI usage error on stderr (with usage text) and exit with code 2,
-/// the conventional "command-line usage" status (distinct from 1 = runtime).
-fn usageError(arg: []const u8, detail: []const u8) noreturn {
-    std.debug.print("phobos: error: '{s}'{s}\n\n{s}", .{ arg, detail, usage_text });
-    if (output_mode == .json) {
-        std.debug.print("{s}", .{"{\"error\":{\"kind\":\"usage\",\"message\":\"invalid arguments\"}}\n"});
-    }
-    std.process.exit(2);
-}
-
 pub fn main(init: std.process.Init) !void {
-    run(init) catch |err| {
-        if (output_mode == .json) {
-            std.debug.print("{s}", .{"{\"error\":{\"kind\":\"failure\",\"message\":\"command failed\"}}\n"});
-            std.process.exit(1);
-        }
-        return err;
-    };
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const parsed = parseArgs(args[@min(args.len, 1)..]);
+    if (parsed.failure) |f| fail(parsed.cli.output, f);
+    run(init, &parsed.cli) catch |err| fail(parsed.cli.output, .{
+        .kind = .failure,
+        .message = "the server stopped",
+        .cause = err,
+        .hint = "see the messages above; report unexpected errors at https://github.com/maci0/phobos/issues",
+    });
 }
 
-fn run(init: std.process.Init) !void {
+fn run(init: std.process.Init, cli: *const Cli) !void {
     const alloc = init.gpa;
     var threaded = io.initThreaded(alloc, init.minimal.environ);
     defer threaded.deinit();
     const aio = threaded.io();
 
-    // Parse CLI args.
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    var config_path: ?[]const u8 = null;
-    var data_path: ?[]const u8 = null;
-    var dump_api = false;
-    var compatibility: compat.Profile = .moonraker;
-    var schema = false;
-    var filter_buf: [96]u8 = undefined;
-    var filter_len: usize = 0;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const a = args[i];
-        if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--output")) {
-            i += 1;
-            if (i >= args.len) badOutput();
-            setOutputMode(args[i]);
-        } else if (std.mem.startsWith(u8, a, "--output=")) {
-            setOutputMode(a["--output=".len..]);
-        } else if (std.mem.eql(u8, a, "schema")) {
-            schema = true;
-        } else if (schema and a.len > 0 and a[0] != '-') {
-            if (filter_len != 0 and filter_len < filter_buf.len) {
-                filter_buf[filter_len] = ' ';
-                filter_len += 1;
-            }
-            const n = @min(a.len, filter_buf.len - filter_len);
-            @memcpy(filter_buf[filter_len..][0..n], a[0..n]);
-            filter_len += n;
-        } else if (std.mem.eql(u8, a, "--dump-api")) {
-            dump_api = true;
-        } else if (std.mem.eql(u8, a, "--compat")) {
-            i += 1;
-            if (i >= args.len) return usageError(a, " requires a profile");
-            compatibility = compat.Profile.parse(args[i]) catch return usageError(a, " requires moonraker or forge-x");
-        } else if (std.mem.startsWith(u8, a, "--compat=")) {
-            compatibility = compat.Profile.parse(a["--compat=".len..]) catch return usageError(a, " requires moonraker or forge-x");
-        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-            try writeStdout(aio, usage_text);
-            return;
-        } else if (std.mem.eql(u8, a, "--version")) {
-            if (wantsJson()) {
-                try writeStdout(aio, "{\"version\":\"");
-                try writeStdout(aio, build_options.phobos_version);
-                try writeStdout(aio, "\"}\n");
-            } else {
-                try writeStdout(aio, build_options.moonraker_version);
-                try writeStdout(aio, "\n");
-            }
-            return;
-        } else if (std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "--config")) {
-            i += 1;
-            if (i >= args.len) return usageError(a, " requires a <path> value");
-            config_path = args[i];
-        } else if (std.mem.eql(u8, a, "-d") or std.mem.eql(u8, a, "--data-path")) {
-            // File roots and datastore defaults resolve beneath this datadir.
-            i += 1;
-            if (i >= args.len) return usageError(a, " requires a <path> value");
-            data_path = args[i];
-        } else {
-            // Unknown argument: fail loudly with usage instead of silently
-            // ignoring it (a silently-dropped flag looks like it took effect).
-            return usageError(a, ": unknown argument");
-        }
+    if (cli.help) return writeStdout(aio, usage_text);
+    if (cli.version) {
+        return switch (cli.output) {
+            .json => writeStdout(aio, "{\"version\":\"" ++ build_options.phobos_version ++ "\"}\n"),
+            .auto, .text => writeStdout(aio, "phobos " ++ build_options.phobos_version ++ "\n"),
+        };
     }
-
-    if (schema) {
-        const doc = renderSchema(alloc, filter_buf[0..filter_len]) catch |err| switch (err) {
-            error.UnknownPath => {
-                std.debug.print("unknown command path\n", .{});
-                usageError("schema", ": unknown command path");
-            },
+    if (cli.schema) {
+        const doc = renderSchema(alloc, cli.schemaFilter()) catch |err| switch (err) {
+            error.UnknownPath => fail(cli.output, .{ .kind = .usage, .message = "unknown command path", .subject = cli.schemaFilter(), .hint = "run 'phobos schema' to list commands" }),
             else => return err,
         };
         defer alloc.free(doc);
-        try writeStdout(aio, doc);
-        return;
+        return writeStdout(aio, doc);
     }
 
-    if (dump_api) return dumpApi(alloc, aio, data_path, compatibility);
+    const data_path = cli.data_path;
+    if (cli.dump_api) return dumpApi(alloc, aio, data_path, cli.compatibility);
 
-    var startup = try StartupConfig.load(alloc, aio, config_path, data_path);
+    var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| fail(cli.output, .{
+        .kind = .failure,
+        .message = "cannot read or parse the config file",
+        .subject = cli.config_path orelse data_path,
+        .cause = err,
+        .hint = "check the file, or pass -c/--config or -d/--data-path",
+    });
     defer startup.deinit();
     std.debug.print("phobos: bind host='{s}' port={d}\n", .{ startup.host, startup.port });
     std.debug.print("phobos: datastore backend = {s}{s}\n", .{ @tagName(startup.backend), startup.db_path orelse "" });
     if (data_path) |dp| std.debug.print("phobos: data path = {s}\n", .{dp});
-    var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), compatibility);
+    var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), cli.compatibility);
     defer server_app.deinit(aio);
     try server_app.update_ctx.setGitEnvironment(init.environ_map);
 
@@ -299,7 +381,13 @@ fn run(init: std.process.Init) !void {
     var startup_announcements = try aio.concurrent(refreshAnnouncements, .{ &server_app, aio });
     defer startup_announcements.cancel(aio);
 
-    var listener = try io.Listener.bind(aio, startup.host, startup.port);
+    var listener = io.Listener.bind(aio, startup.host, startup.port) catch |err| fail(cli.output, .{
+        .kind = .failure,
+        .message = "cannot listen on the [server] host and port shown above",
+        .subject = startup.host,
+        .cause = err,
+        .hint = "stop the other API daemon on this port, or change [server] port",
+    });
     defer listener.deinit(aio);
 
     std.debug.print("phobos listening on http://{s}:{d}\n", .{ startup.host, startup.port });
@@ -585,6 +673,86 @@ const EndpointEntry = struct {
 };
 
 // --- tests ---------------------------------------------------------------
+
+fn expectFailureText(mode: OutputMode, f: Failure, expected: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeFailure(&w, mode, f);
+    try std.testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "parseArgs reads flags in any order and both value forms" {
+    const p = parseArgs(&.{ "-d", "/data", "--compat=forge-x", "-o", "json", "--config", "/c.conf" });
+    try std.testing.expect(p.failure == null);
+    try std.testing.expectEqual(OutputMode.json, p.cli.output);
+    try std.testing.expectEqual(compat.Profile.forge_x, p.cli.compatibility);
+    try std.testing.expectEqualStrings("/data", p.cli.data_path.?);
+    try std.testing.expectEqualStrings("/c.conf", p.cli.config_path.?);
+    const s = parseArgs(&.{ "schema", "serve", "--output=text" });
+    try std.testing.expect(s.cli.schema);
+    try std.testing.expectEqualStrings("serve", s.cli.schemaFilter());
+    try std.testing.expectEqual(OutputMode.text, s.cli.output);
+}
+
+test "parseArgs reports the first usage error in the format chosen anywhere" {
+    const unknown = parseArgs(&.{ "--bogus", "--worse", "-o", "json" });
+    try std.testing.expectEqual(OutputMode.json, unknown.cli.output);
+    try std.testing.expectEqualStrings("unknown argument", unknown.failure.?.message);
+    try std.testing.expectEqualStrings("--bogus", unknown.failure.?.subject.?);
+    const bad_compat = parseArgs(&.{ "--compat", "nope" });
+    try std.testing.expectEqualStrings("--compat requires moonraker or forge-x", bad_compat.failure.?.message);
+    try std.testing.expectEqualStrings("nope", bad_compat.failure.?.subject.?);
+    const missing = parseArgs(&.{"-d"});
+    try std.testing.expectEqualStrings("--data-path requires a <path>", missing.failure.?.message);
+    try std.testing.expect(missing.failure.?.subject == null);
+    try std.testing.expectEqual(ErrorKind.usage, parseArgs(&.{ "-o", "yaml" }).failure.?.kind);
+    var long: [max_schema_filter_len + 1]u8 = @splat('a');
+    try std.testing.expectEqualStrings("command path too long", parseArgs(&.{ "schema", &long }).failure.?.message);
+}
+
+test "parseArgs lets help override every error" {
+    const p = parseArgs(&.{ "--bogus", "-o", "yaml", "-h", "-d" });
+    try std.testing.expect(p.cli.help);
+    try std.testing.expect(p.failure == null);
+}
+
+test "writeFailure renders text and the CLI Spec JSON envelope" {
+    const usage: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = "--bo\"gus\n" };
+    try expectFailureText(.auto, usage, "phobos: error: unknown argument: '--bo\"gus\n'\nrun 'phobos --help' for usage\n");
+    try expectFailureText(.json, usage, "{\"error\":{\"kind\":\"usage\",\"message\":\"unknown argument\",\"hint\":\"run 'phobos --help' for usage\",\"details\":{\"subject\":\"--bo\\\"gus\\n\"}}}\n");
+    const runtime: Failure = .{ .kind = .failure, .message = "cannot read", .subject = "/x", .cause = error.ParseError, .hint = "check it" };
+    try expectFailureText(.text, runtime, "phobos: error: cannot read: '/x' (ParseError)\ncheck it\n");
+    try expectFailureText(.json, runtime, "{\"error\":{\"kind\":\"failure\",\"message\":\"cannot read\",\"hint\":\"check it\",\"details\":{\"subject\":\"/x\",\"cause\":\"ParseError\"}}}\n");
+    try expectFailureText(.json, .{ .kind = .usage, .message = "m" }, "{\"error\":{\"kind\":\"usage\",\"message\":\"m\",\"hint\":\"run 'phobos --help' for usage\"}}\n");
+    try std.testing.expectEqual(@as(u8, 2), ErrorKind.usage.exitCode());
+    try std.testing.expectEqual(@as(u8, 1), ErrorKind.failure.exitCode());
+}
+
+test "fuzz parseArgs and writeFailure accept arbitrary arguments" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [64]u8 = undefined;
+            const len = smith.slice(&bytes);
+            var args: [8][]const u8 = undefined;
+            var count: usize = 0;
+            var it = std.mem.splitScalar(u8, bytes[0..len], 0);
+            while (it.next()) |arg| : (count += 1) {
+                if (count == args.len) break;
+                args[count] = arg;
+            }
+            const p = parseArgs(args[0..count]);
+            try std.testing.expect(p.cli.filter_len <= max_schema_filter_len);
+            if (p.failure) |f| {
+                var out: [1024]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&out);
+                try writeFailure(&w, .json, f);
+                const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+                defer parsed.deinit();
+                try std.testing.expect(parsed.value.object.get("error").?.object.get("kind") != null);
+            }
+        }
+    }.run, .{});
+}
 
 test "schemaSelected matches a command and rejects a prefix" {
     try std.testing.expect(schemaSelected("dump-api", ""));
