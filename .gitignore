@@ -12,6 +12,8 @@ __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .testenv/
 
 # Editor / OS junk + stray backups
