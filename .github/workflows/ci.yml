@@ -43,7 +43,7 @@ jobs:
       - run: uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest
       - run: uv run --locked ruff check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/tests tools/release
       - run: uv run --locked black --check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/tests tools/release
-      - run: uv run --locked mypy --explicit-package-bases --ignore-missing-imports tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/tests/test_plot_perf.py tools/release
+      - run: uv run --locked ty check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/tests/test_plot_perf.py tools/release
       - run: timeout 90 bash tools/perf_harness/tests/smoke.sh
       - name: API coverage and generated table
         env:
