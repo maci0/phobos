@@ -170,12 +170,19 @@ pub const StatusCtx = struct {
         else
             .{ .object = .empty };
         if (!initial) {
-            var index: usize = 0;
-            while (index < filtered.object.count()) {
-                if (filtered.object.values()[index].object.count() == 0) {
-                    _ = filtered.object.orderedRemove(filtered.object.keys()[index]);
-                } else index += 1;
+            // One pass: drop empty per-object entries (common when a client
+            // subscribes to fields absent from this push) instead of an
+            // orderedRemove per hit, which re-scans/shifts the map each time.
+            var w: usize = 0;
+            const keys = filtered.object.keys();
+            const values = filtered.object.values();
+            for (0..filtered.object.count()) |index| {
+                if (values[index] == .object and values[index].object.count() == 0) continue;
+                keys[w] = keys[index];
+                values[w] = values[index];
+                w += 1;
             }
+            filtered.object.shrinkRetainingCapacity(w);
         }
         if (filtered.object.count() == 0 and !started) {
             self.initial_pending = false;

@@ -755,25 +755,25 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
             return buildResponse(c, alloc);
         }
         {
+            // Hash the requested ids once: queue can hold 8192 jobs and a
+            // delete can name many, so the former jobs×ids scan plus an
+            // orderedRemove per hit was O(jobs×ids + jobs²) under the lock.
+            var wanted: std.StringHashMapUnmanaged(void) = .empty;
+            defer wanted.deinit(c.gpa);
+            try wanted.ensureTotalCapacity(c.gpa, @intCast(job_ids.len));
+            for (job_ids) |id| if (!wanted.contains(id)) wanted.putAssumeCapacityNoClobber(id, {});
             c.lockJobs();
             defer c.unlockJobs();
-            var i: usize = 0;
-            while (i < c.jobs.items.len) {
-                const j = &c.jobs.items[i];
-                var found = false;
-                for (job_ids) |id| {
-                    if (std.mem.eql(u8, j.job_id, id)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (found) {
-                    c.jobs.items[i].deinit(c.gpa);
-                    _ = c.jobs.orderedRemove(i);
+            var w: usize = 0;
+            for (c.jobs.items) |*job| {
+                if (wanted.contains(job.job_id)) {
+                    job.deinit(c.gpa);
                 } else {
-                    i += 1;
+                    c.jobs.items[w] = job.*;
+                    w += 1;
                 }
             }
+            c.jobs.shrinkRetainingCapacity(w);
         }
         c.saveToStore(alloc);
         emitQueueChanged(c, alloc, "jobs_removed", true);

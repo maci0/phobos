@@ -499,13 +499,21 @@ pub const AnnouncementsCtx = struct {
     /// Deliver due callbacks under Core. Tests supply the tick time explicitly.
     pub fn dispatchNotifications(self: *AnnouncementsCtx, now: i96) void {
         const io = self.io orelse return;
-        while (self.pending.items.len > 0 and self.pending.items[0].deadline <= now) {
-            const event = self.pending.orderedRemove(0);
+        // Deadlines are non-decreasing (appended at now+delay), so due
+        // events form a prefix. Drain that prefix in one pass instead of
+        // orderedRemove(0) per event (O(pending²) memmove storm).
+        var due: usize = 0;
+        while (due < self.pending.items.len and self.pending.items[due].deadline <= now) due += 1;
+        if (due == 0) return;
+        const drained = self.pending.items[0..due];
+        for (drained) |*event| {
             defer json_value.free(self.gpa, event.params);
             self.bus.emitLocked(io, event.method, event.params) catch |err| {
                 std.debug.print("phobos: warning: queued announcement notification '{s}' failed: {}\n", .{ event.method, err });
             };
         }
+        std.mem.copyForwards(PendingNotification, self.pending.items[0..], self.pending.items[due..]);
+        self.pending.shrinkRetainingCapacity(self.pending.items.len - due);
     }
 
     fn prepareNotificationWait(self: *AnnouncementsCtx) ?std.Io.Clock.Timestamp {
