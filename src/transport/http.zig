@@ -308,7 +308,7 @@ pub fn handleRedirect(target: []const u8, body: []const u8, alloc: std.mem.Alloc
 /// with auth optional; without a user, `auth_required` methods answer -32602
 /// "Unauthorized". An invalid JWT or API key is a 401 for the whole request.
 fn handleJsonRpc(srv: *Server, transport: TransportType, body: []const u8, creds: HttpCreds, alloc: std.mem.Allocator) !Response {
-    var caller: jsonrpc.Caller = .{ .transport = transport, .remote_ip = creds.remote_ip };
+    var caller: jsonrpc.Caller = .{ .transport = transport, .remote_ip = creds.remote_ip, .trusted = srv.auth == null };
     if (srv.auth != null and transport != .INTERNAL) switch (authenticate(srv, transport, creds, alloc, false)) {
         .user => |u| caller.user = u,
         .anonymous => caller.need_auth = true,

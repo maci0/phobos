@@ -54,6 +54,10 @@ pub const Caller = struct {
     /// Default derived from `transport` at the caller sites that omit it:
     /// MQTT carries no credentials, so its callers must not default to trusted.
     need_auth: bool = false,
+    /// Explicitly trusted in-process caller (bare test servers with no auth
+    /// component). Network transports never set this; without it, a caller
+    /// with no `user` is unauthenticated regardless of `need_auth`.
+    trusted: bool = false,
     connection_id: ?u64 = null,
     screen: ?Screen = null,
 };
@@ -358,7 +362,11 @@ pub const Dispatcher = struct {
             .object => |o| o,
             else => return try jv.errorResponse(alloc, id, -32602, "Invalid params:"),
         };
-        if (caller.need_auth and entry.auth_required) return try jv.errorResponse(alloc, id, -32602, "Unauthorized");
+        // Default-deny for network transports: a caller with no authenticated
+        // user is unauthenticated even if it forgot to set need_auth. Only
+        // INTERNAL (in-process) callers are trusted by default.
+        const need_auth = caller.need_auth or (!caller.trusted and caller.transport != .INTERNAL and caller.user == null);
+        if (need_auth and entry.auth_required) return try jv.errorResponse(alloc, id, -32602, "Unauthorized");
 
         var scoped_caller = caller;
         if (!std.mem.startsWith(u8, method, "connection.")) scoped_caller.connection_id = null;
@@ -503,7 +511,9 @@ test "every transport replaces a forged upstream error with its verb" {
     , .{});
     defer root.deinit();
     for (std.enums.values(TransportType)) |transport| {
-        const bytes = try d.handleParsedRoot(.{ .transport = transport }, root.value, a);
+        // Authenticated network callers (INTERNAL is trusted by default).
+        const caller: Caller = if (transport == .INTERNAL) .{ .transport = transport } else .{ .transport = transport, .user = "tester" };
+        const bytes = try d.handleParsedRoot(caller, root.value, a);
         defer a.free(bytes);
         const result = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
         defer result.deinit();
@@ -774,6 +784,35 @@ test "client-supplied identity keys are replaced by the caller's" {
     , .{});
     const other_resp = try std.json.parseFromSliceLeaky(std.json.Value, a, try d.handleParsedRoot(caller, other, a), .{});
     try std.testing.expect(other_resp.object.get("result").?.object.get(current_user_key) == null);
+}
+
+test "network caller omitting need_auth is still denied auth_required methods" {
+    const alloc = std.testing.allocator;
+    var d = try makeDispatcher(alloc);
+    defer d.deinit();
+    try d.registerEntry("open", .{ .ctx = @ptrCast(&_dummy_ctx), .handler = echoHandler, .auth_required = false });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]TransportType{ .HTTP, .WEBSOCKET, .MQTT }) |transport| {
+        const caller: Caller = .{ .transport = transport };
+        const denied = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"jsonrpc":"2.0","method":"echo","id":1}
+        , .{});
+        const denied_resp = try std.json.parseFromSliceLeaky(std.json.Value, a, try d.handleParsedRoot(caller, denied, a), .{});
+        try std.testing.expectEqual(@as(i64, -32602), denied_resp.object.get("error").?.object.get("code").?.integer);
+        const open = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"jsonrpc":"2.0","method":"open","id":2}
+        , .{});
+        const open_resp = try std.json.parseFromSliceLeaky(std.json.Value, a, try d.handleParsedRoot(caller, open, a), .{});
+        try std.testing.expect(open_resp.object.contains("result"));
+    }
+    const internal: Caller = .{ .transport = .INTERNAL };
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"jsonrpc":"2.0","method":"echo","id":3}
+    , .{});
+    const resp = try std.json.parseFromSliceLeaky(std.json.Value, a, try d.handleParsedRoot(internal, root, a), .{});
+    try std.testing.expect(resp.object.contains("result"));
 }
 
 test "MQTT caller without credentials is denied auth_required methods" {

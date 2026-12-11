@@ -94,6 +94,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
         srv.conns.mutex.lockUncancelable(srv.io);
         defer srv.conns.mutex.unlock(srv.io);
         var snapshot = callerOf(conn);
+        snapshot.trusted = srv.auth == null;
         if (snapshot.user) |user| snapshot.user = try alloc.dupe(u8, user);
         break :blk snapshot;
     };
