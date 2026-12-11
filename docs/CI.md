@@ -16,7 +16,10 @@ printer credentials and does not deploy to a printer.
   the scanner/conformance tree; scanner behavior is tested.
   The checks job installs the pinned Vegeta (`scripts/install-vegeta.sh`) so the
   loadtest body-draining test runs instead of skipping, and reports Python skip
-  reasons (`-rs`) and the slowest durations (`--durations=10`).
+  reasons (`-rs`), all per-test durations (`--durations=0`), and saves
+  the JUnit report (`.scratch/ci-pytest-junit.xml`, uploaded as the
+  `pytest-junit` artifact) so per-test times and skip reasons survive
+  the run instead of living only in the log.
 - Upstream and Forge-X API baselines have separate coverage gates. The generated
   upstream table identifies Forge-X extensions without changing the vendor pin.
 - The complete standalone daemon suite runs in Debug, ReleaseSafe and ReleaseFast
@@ -34,9 +37,11 @@ printer credentials and does not deploy to a printer.
   wrong-version assets fail preparation. Relative release-note links become
   versioned repository links.
 
-After checks pass, daemon tests and profile builds run independently. Packaging
-waits for every test, build and native smoke job; a failed suite blocks both the
-bundle and publication.
+Daemon tests start at checkout (they read no `checks` output); profile builds
+wait only for a seconds-long `profiles` job that lists `scripts/build-release.sh`'s
+static profile array. Packaging needs `[checks, tests, build, native-smoke]`,
+so a failed check still blocks the bundle and publication — it only stops
+delaying the test/build matrices behind the full `check.sh` run.
 
 The workflow actions are pinned to full commits. Ordinary jobs have read-only
 repository permissions; checkout does not persist credentials. Only the final

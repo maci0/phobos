@@ -66,9 +66,11 @@ Notes:
 - `zig build test -Dtest-filter=<text>` runs only tests whose name contains
   `<text>` (substring match, same semantics as `zig test --test-filter`).
   The standalone test binary rejects `--test-filter` at runtime; filter at
-  build time instead. `scripts/test.sh` warns (without failing) when
-  `openssl`/`socat`/`ffmpeg` are missing, since those tests skip locally
-  but run in CI.
+  build time instead. `scripts/test.sh` warns locally when
+  `openssl`/`socat`/`ffmpeg` are missing (those tests skip, runner still
+  exits 0), but fails naming the missing tool under CI
+  (`CI=true` or `PHOBOS_TEST_STRICT=1`), and in strict mode also fails
+  when the run's skip count exceeds the one documented real-Klippy gate.
 - `scripts/check.sh` reproduces CI's `checks` job locally (shellcheck,
   `zig fmt --check`, build-policy tests, SQLite hashes, Python
   tests/lint, perf smoke, both coverage gates). Run it before pushing;

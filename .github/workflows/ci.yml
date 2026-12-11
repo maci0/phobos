@@ -22,8 +22,6 @@ jobs:
   checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    outputs:
-      profiles: ${{ steps.profiles.outputs.profiles }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,6 +36,17 @@ jobs:
       # Single source of truth: scripts/check.sh mirrors this job locally.
       # It installs the pinned Vegeta into .scratch when missing.
       - run: bash scripts/check.sh
+      # Per-test times + skip reasons are saved, not just printed: the
+      # junit file carries each test's duration and skipped count, so a
+      # slow or silently-skipped test stays visible after the run.
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-junit
+          path: .scratch/ci-pytest-junit.xml
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Require matching annotated release tag
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -49,13 +58,13 @@ jobs:
           test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
           git merge-base --is-ancestor HEAD origin/main
           test -s "docs/releases/$TAG.md"
-      - id: profiles
-        run: |
-          set -o pipefail
-          printf 'profiles=%s\n' "$(scripts/build-release.sh --list | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
 
+  # `tests` does not need `checks`: it reads no output from it. Gating it
+  # behind the full check.sh run put it at the head of the critical chain
+  # (checks -> tests -> package) for no input. It now starts at checkout.
+  # `package` still needs [tests, build, native-smoke], so a failed check
+  # still blocks publication; it only stops delaying the test matrix.
   tests:
-    needs: checks
     strategy:
       fail-fast: false
       matrix:
@@ -95,14 +104,32 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # `build` needs only the static profile list, which is the PROFILES array
+  # in scripts/build-release.sh — not check.sh's verdict. Hardcoding the
+  # matrix here would drift from that array, so a tiny `profiles` job
+  # (seconds: checkout + --list) supplies it instead of the slowest job.
+  profiles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      profiles: ${{ steps.profiles.outputs.profiles }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: profiles
+        run: |
+          set -o pipefail
+          printf 'profiles=%s\n' "$(scripts/build-release.sh --list | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
+
   build:
-    needs: checks
+    needs: profiles
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        profile: ${{ fromJSON(needs.checks.outputs.profiles) }}
+        profile: ${{ fromJSON(needs.profiles.outputs.profiles) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,7 +191,9 @@ jobs:
           uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/native-api.json
 
   package:
-    needs: [tests, build, native-smoke]
+    # `checks` joins the needs here (not on tests/build) so publication
+    # still requires every gate, while tests/build no longer wait for it.
+    needs: [checks, tests, build, native-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

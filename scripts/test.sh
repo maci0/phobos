@@ -13,15 +13,53 @@ cd -- "$BUILD_ROOT"
 command -v "${ZIG:-zig}" >/dev/null 2>&1 || { echo 'test.sh: zig not found. Install Zig 0.17.1 (see DEVELOPMENT.md section 1).' >&2; exit 1; }
 zig_version=$("${ZIG:-zig}" version)
 [[ "$zig_version" == 0.17.1 ]] || { echo "test.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
-for tool in openssl socat; do
-    command -v "$tool" >/dev/null 2>&1 || echo "test.sh: warning: $tool not found; TLS client tests will skip locally (CI installs it)." >&2
+# External-tool tests skip (SkipZigTest) when their peer is absent, and the
+# Zig runner still exits 0 printing "...OK" (compiler-verified: mqtt TLS test
+# with no openssl on PATH reported OK). A green run must not hide that, so:
+# locally, warn loudly per missing tool; in CI (CI=true, always set on
+# GitHub-hosted runners) fail here, before the long build, naming the tool.
+# PHOBOS_TEST_STRICT=1 forces the same failure outside CI.
+strict=0
+[[ ${CI:-false} == true || ${PHOBOS_TEST_STRICT:-0} == 1 ]] && strict=1
+missing_tools=()
+for tool in openssl socat ffmpeg; do
+    command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
 done
-command -v ffmpeg >/dev/null 2>&1 || echo 'test.sh: warning: ffmpeg not found; timelapse encode/decode fixture will skip locally (CI installs it).' >&2
+# timelapse checks /usr/bin/ffmpeg by absolute path, not PATH lookup.
+[[ -x /usr/bin/ffmpeg ]] || { [[ " ${missing_tools[*]:-} " == *" ffmpeg "* ]] || missing_tools+=(ffmpeg); }
+if (( ${#missing_tools[@]} > 0 )); then
+    if (( strict )); then
+        echo "test.sh: error: missing test tool(s): ${missing_tools[*]}; their tests would skip silently (TLS mqtt/ws, timelapse ffmpeg). Install them (CI does) or unset CI/PHOBOS_TEST_STRICT for a local run." >&2
+        exit 1
+    fi
+    echo "test.sh: warning: missing test tool(s): ${missing_tools[*]}; TLS/timelapse tests will SKIP and the runner will still exit 0. Install them for a full local run." >&2
+fi
 mode=${1:-Debug}
 case "$mode" in Debug|ReleaseSafe|ReleaseFast) ;; *) echo 'expected Debug, ReleaseSafe or ReleaseFast' >&2; exit 1 ;; esac
 prefix=".scratch/tests-$mode"
 # No -j cap (see scripts/check.sh): zig defaults to all cores; -j2 was
 # measured slower cold with no recorded rationale.
 timeout 600 "${ZIG:-zig}" build test-artifact -Doptimize="$mode" --prefix "$prefix"
-echo "test run: $mode (SKIP lines in output name gated tests that did not run: missing openssl/socat/ffmpeg, or /tmp/klippy_uds for the real-Klippy test)"
-timeout 600 "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache
+# Tee to a log so skipped tests are counted, not just printed: the summary
+# line ("N passed; M skipped; 0 failed") is the runner's own count. In strict
+# mode (CI) any skip beyond the documented real-Klippy gate fails the run —
+# that gate is the one test allowed to skip in CI (no /tmp/klippy_uds there).
+log=".scratch/tests-$mode.log"
+start=$SECONDS
+set +e
+timeout 600 "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
+rc=${PIPESTATUS[0]}
+set -e
+elapsed=$((SECONDS - start))
+echo "test.sh: $mode run finished in ${elapsed}s (rc=$rc); log: $log"
+grep -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log" || true
+grep -E '^.*SKIP ' "$log" || true
+if (( strict )); then
+    skipped=$(grep -Eo '[0-9]+ skipped' "$log" | tail -1 | awk '{print $1}' || true)
+    klippy_skips=$(grep -c 'SKIP real Klippy test' "$log" || true)
+    if [[ -n $skipped ]] && (( skipped > klippy_skips )); then
+        echo "test.sh: error: $skipped test(s) skipped, only $klippy_skips allowed (real-Klippy gate). A skipped test is not a passed test; see SKIP lines above." >&2
+        rc=1
+    fi
+fi
+exit "$rc"

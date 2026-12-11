@@ -23,6 +23,30 @@ fail() {
     exit 1
 }
 
+# Per-step timing: the gate's own time must be visible, not guessed.
+# Each step_start records the previous step's wall seconds; a summary
+# prints at exit (success or failure) so the slowest step is named in
+# the log. SECONDS is a bash builtin (no fork per step).
+declare -a STEP_NAMES=() STEP_SECS=()
+STEP_START=$SECONDS
+STEP_LABEL="preflight"
+step_start() {
+    STEP_NAMES+=("$STEP_LABEL")
+    STEP_SECS+=("$((SECONDS - STEP_START))")
+    STEP_LABEL="$1"
+    STEP_START=$SECONDS
+    echo "==> $1"
+}
+print_step_times() {
+    local i
+    echo "check.sh: step times (s):"
+    for i in "${!STEP_NAMES[@]}"; do
+        printf 'check.sh:   %4ss  %s\n' "${STEP_SECS[$i]}" "${STEP_NAMES[$i]}"
+    done
+    printf 'check.sh:   %4ss  %s (in progress at exit)\n' "$((SECONDS - STEP_START))" "$STEP_LABEL"
+}
+trap print_step_times EXIT
+
 command -v zig >/dev/null 2>&1 || fail "zig not found. Install Zig 0.17.1 (see DEVELOPMENT.md §1)."
 command -v uv >/dev/null 2>&1 || fail "uv not found. Install uv (https://docs.astral.sh/uv/getting-started/installation/) then run: uv sync --locked"
 command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck) — CI installs it too."
@@ -38,14 +62,14 @@ zig_version="$(zig version)"
 uv_version="$(uv --version)"
 [[ "$uv_version" == "uv 0.13.14 "* ]] || fail "uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml)."
 
-echo "==> uv sync --locked"
+step_start "uv sync --locked"
 uv sync --locked
 
 # CI installs the pinned Vegeta (sudo scripts/install-vegeta.sh) so the
 # loadtest test runs instead of skipping. Locally, fetch the same pinned
 # binary into .scratch/ when missing — no sudo, no global state.
 if ! command -v vegeta >/dev/null 2>&1; then
-    echo "==> vegeta (pinned, local install)"
+    step_start "vegeta (pinned, local install)"
     VEGETA_INSTALL_DIR="$REPO_ROOT/.scratch/toolchains/vegeta" scripts/install-vegeta.sh
     export PATH="$REPO_ROOT/.scratch/toolchains/vegeta:$PATH"
 fi
@@ -56,7 +80,7 @@ command -v vegeta >/dev/null 2>&1 || fail "vegeta not found after install attemp
 vegeta_version="$(vegeta --version 2>&1)"
 [[ "$vegeta_version" == *"Version: v12.13.0"* ]] || fail "vegeta version is $vegeta_version, expected v12.13.0 (pinned in scripts/install-vegeta.sh)."
 
-echo "==> shellcheck"
+step_start "shellcheck"
 # Every shell script in the tree, not a hand-maintained glob subset:
 # build-release.sh / install-vegeta.sh / setup-ci-zig.sh / test.sh were
 # previously omitted while check.sh itself and the perf harness were linted.
@@ -65,7 +89,7 @@ echo "==> shellcheck"
 mapfile -t SHELL_SCRIPTS < <(rg --files scripts tools .github | rg '\.sh$' | LC_ALL=C sort)
 shellcheck -x "${SHELL_SCRIPTS[@]}"
 
-echo "==> timing scripts build the shipped mode"
+step_start "timing scripts build the shipped mode"
 # Benchmark/profile/memory scripts take speed-dependent figures; a
 # bare `zig build` there would silently measure Debug. Pin each one.
 for script in scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh; do
@@ -76,16 +100,16 @@ if rg -n -- 'zig.*build' scripts/measure-memory.sh tools/perf_harness/bench_loca
     exit 1
 fi
 
-echo "==> zig fmt --check"
+step_start "zig fmt --check"
 zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
 
-echo "==> zig test build.zig (build-policy tests)"
+step_start "zig test build.zig (build-policy tests)"
 zig test -target native-native-musl build.zig
 
-echo "==> SQLite amalgamation hashes"
+step_start "SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256sum --check SHA256SUMS)
 
-echo "==> Release SBOM sqlite entry matches vendored sources"
+step_start "Release SBOM sqlite entry matches vendored sources"
 uv run --locked python - <<'PY'
 import hashlib, json, sys
 from pathlib import Path
@@ -104,11 +128,11 @@ assert sbom["dependencies"][0]["dependsOn"] == [sqlite["bom-ref"]]
 print("sbom sqlite entry OK:", ver, chash)
 PY
 
-echo "==> Python tests"
+step_start "Python tests"
 # --durations=0 (all, not just 10): per-test times and every skip reason
 # reason land in the CI log, so a silently-gated test (e.g. vegeta missing,
 # test_metrics.py skipif) is visible instead of buried. Cost: log lines only.
-uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=0
+uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
 
 PYTHON_LINT_FILES=(
     tools/perf_harness/plot_perf.py
@@ -139,25 +163,25 @@ PYTHON_TY_FILES=(
     tools/client_api_scanner
 )
 
-echo "==> Ruff"
+step_start "Ruff"
 uv run --locked ruff check "${PYTHON_LINT_FILES[@]}"
 
-echo "==> Black"
+step_start "Black"
 uv run --locked black --check "${PYTHON_LINT_FILES[@]}"
 
-echo "==> ty"
+step_start "ty"
 uv run --locked ty check "${PYTHON_LINT_FILES[@]}" "${PYTHON_TY_FILES[@]}"
 
-echo "==> perf-harness smoke"
+step_start "perf-harness smoke"
 timeout 90 bash tools/perf_harness/tests/smoke.sh
 
-echo "==> API coverage (upstream + Forge-X) and generated table"
+step_start "API coverage (upstream + Forge-X) and generated table"
 export PYTHONPATH="$REPO_ROOT/tools"
 # No -j cap: zig defaults to all cores; the old -j2 measured 12-23% slower
 # cold on a 4-core runner with no recorded rationale (single-TU SQLite
 # still bounds the gain). Drop the cap; memory stays bounded by --maxrss if set.
 zig build -Doptimize=Debug
-echo "==> default install set is exactly the declared deliverable"
+step_start "default install set is exactly the declared deliverable"
 rm -rf -- .scratch/ci-install-check
 mkdir -p -- .scratch/ci-install-check
 zig build -Doptimize=Debug --prefix .scratch/ci-install-check >/dev/null
