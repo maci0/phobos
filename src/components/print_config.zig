@@ -13,12 +13,18 @@ const max_printer_config_bytes = 4 * 1024 * 1024;
 const max_variables_config_bytes = 1024 * 1024;
 
 /// Sanitize a print filename for embedding in a Klippy `SDCARD_PRINT_FILE
-/// FILENAME="..."` gcode command: strip a single leading '/', then escape any
-/// embedded double-quotes (`"` → `\"`), as Moonraker's `filename.replace`.
+/// FILENAME="..."` gcode command: strip a single leading '/', then escape
+/// backslashes and double-quotes (`\` → `\\`, `"` → `\"`).
+/// Order matters: escaping only quotes (as a bare `replace('"', '\\"')`)
+/// leaves a literal backslash in the name free for Klippy's quoted-string
+/// parser to consume (`a\"b.gcode` would end the string early), and a
+/// filename ending in `\` would escape the closing quote.
 /// Returns a slice owned by `alloc`.
 pub fn sanitizePrintFilename(alloc: std.mem.Allocator, filename: []const u8) ![]u8 {
     const stripped = if (std.mem.startsWith(u8, filename, "/")) filename[1..] else filename;
-    return std.mem.replaceOwned(u8, alloc, stripped, "\"", "\\\"");
+    const no_backslash = try std.mem.replaceOwned(u8, alloc, stripped, "\\", "\\\\");
+    defer alloc.free(no_backslash);
+    return std.mem.replaceOwned(u8, alloc, no_backslash, "\"", "\\\"");
 }
 
 pub const PrintConfig = struct {

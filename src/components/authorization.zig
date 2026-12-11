@@ -87,8 +87,15 @@ pub fn isReservedUser(name: []const u8) bool {
 }
 
 /// DataStore keys use dots for paths, so each username must be one record key.
+/// Also rejects what cannot round-trip as identity: NUL/control characters
+/// (truncated at C boundaries in the store/JWT layers), '/' and '\\' (path
+/// separators), and invalid UTF-8 (JSON/DataStore text is UTF-8; a raw 0xFF
+/// byte would be stored but never match a JSON-decoded login).
 fn validateUsername(name: []const u8) error{InvalidParams}!void {
     if (name.len == 0 or std.mem.findScalar(u8, name, '.') != null) return error.InvalidParams;
+    if (!std.unicode.utf8ValidateSlice(name)) return error.InvalidParams;
+    if (std.mem.findAny(u8, name, "/\\\x00") != null) return error.InvalidParams;
+    for (name) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidParams;
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,6 +1805,16 @@ test "fuzz auth creation rejects unrepresentable usernames before persistence" {
             try testing.expectEqual(@as(usize, 1), mem.writes);
         }
     }.run, .{});
+}
+
+test "validateUsername rejects separators, controls and invalid UTF-8, accepts non-ASCII" {
+    try validateUsername("caf\u{e9}");
+    try validateUsername("\u{1f600}user");
+    try testing.expectError(error.InvalidParams, validateUsername("a/b"));
+    try testing.expectError(error.InvalidParams, validateUsername("a\\b"));
+    try testing.expectError(error.InvalidParams, validateUsername("a\x00b"));
+    try testing.expectError(error.InvalidParams, validateUsername("a\tb"));
+    try testing.expectError(error.InvalidParams, validateUsername("a\xffb"));
 }
 
 test "fuzz auth startup rejects malformed user field types without rewriting the store" {

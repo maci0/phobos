@@ -639,6 +639,10 @@ test "sanitizePrintFilename: strips one leading slash and escapes quotes" {
     try testing.expectEqualStrings("", try sanitizePrintFilename(a, "/"));
     try testing.expectEqualStrings("a\\\"b", try sanitizePrintFilename(a, "a\"b"));
     try testing.expectEqualStrings("\\\"\\\"", try sanitizePrintFilename(a, "\"\""));
+    // Backslashes are escaped too: a literal \ must not combine with a
+    // following quote, and a trailing \ must not escape the closing quote.
+    try testing.expectEqualStrings("a\\\\b.gcode", try sanitizePrintFilename(a, "a\\b.gcode"));
+    try testing.expectEqualStrings("a\\\\\\\"b", try sanitizePrintFilename(a, "a\\\"b"));
 }
 
 test "fuzz sanitizePrintFilename: never crashes, every quote is escaped" {

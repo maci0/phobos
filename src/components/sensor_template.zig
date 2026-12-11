@@ -973,6 +973,20 @@ fn indexValue(v: Value, idx: Value) RenderError!Value {
             if (ix < 0 or ix >= a.items.len) return error.EvalError;
             return a.items[@intCast(ix)];
         },
+        // Python/Jinja string indexing counts code points, not UTF-8 bytes:
+        // "café"[3] is "é" (2 bytes), never a split sequence. Walk by code
+        // point so a non-ASCII index cannot land mid-sequence.
+        .string => |s| {
+            const i = toInt(idx) orelse return error.EvalError;
+            const count: i64 = @intCast(unicode_case.codepointCount(s));
+            const ix = if (i < 0) i + count else i;
+            if (ix < 0 or ix >= count) return error.EvalError;
+            var pos: usize = 0;
+            var n: i64 = 0;
+            while (n < ix) : (n += 1) pos += unicode_case.firstCodepointLen(s[pos..]);
+            const len = unicode_case.firstCodepointLen(s[pos..]);
+            return .{ .string = s[pos .. pos + len] };
+        },
         else => return error.EvalError,
     }
 }
@@ -1382,6 +1396,19 @@ test "filters: upper, lower, title, length, first and last handle non-ASCII" {
     try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|first }", &.{.{ "s", .{ .string = "\u{e9}lan" } }}));
     try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
     try testing.expectEqualStrings("\u{1f600}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "a\u{1f600}" } }}));
+}
+
+test "string indexing counts code points, not UTF-8 bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Python: "café"[3] == "é", "café"[-1] == "é", "a😀b"[1] is the 4-byte emoji.
+    try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s[3] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s[-1] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectEqualStrings("\u{1f600}", try renderTextForTest(a, "{ s[1] }", &.{.{ "s", .{ .string = "a\u{1f600}b" } }}));
+    try testing.expectEqualStrings("c", try renderTextForTest(a, "{ s[0] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{ s[4] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{ s[-5] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
 }
 
 test "malformed templates error, never crash" {

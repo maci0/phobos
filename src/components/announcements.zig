@@ -258,7 +258,9 @@ pub const AnnouncementsCtx = struct {
     /// Does not fetch the feed.
     pub fn addSubscription(self: *AnnouncementsCtx, name: []const u8) !void {
         if (name.len == 0) return;
-        const owned = try std.ascii.allocLowerString(self.gpa, name);
+        // Full Unicode lower (as in handlePostFeed): ASCII-only folding left
+        // "CAFÉ" configured but "café" stored, so hasFeed/dedup missed.
+        const owned = try unicode_case.lower(self.gpa, name);
         errdefer self.gpa.free(owned);
         if (contains(self.configured.items, owned)) {
             self.gpa.free(owned);
@@ -365,7 +367,7 @@ pub const AnnouncementsCtx = struct {
         const feed = try rss.parse(arena, body);
         // Prune prefix: the lowercased channel title, else the first two
         // `/`-separated segments of the first guid.
-        var prefix = try std.ascii.allocLowerString(arena, feed.title);
+        var prefix = try unicode_case.lower(arena, feed.title);
         if (prefix.len == 0 and feed.items.len > 0) {
             const g = feed.items[0].guid;
             var end = g.len;
@@ -817,7 +819,10 @@ fn pruneEntriesByFeed(c: *AnnouncementsCtx, alloc: std.mem.Allocator, feed_name:
     var it = ns_obj.object.iterator();
     while (it.next()) |kv| {
         const efeed = stringMember(kv.value_ptr.*, "feed") orelse continue;
-        if (!std.ascii.eqlIgnoreCase(efeed, feed_name)) continue;
+        // feed_name is already Unicode-lowered; compare after lowering the
+        // stored value the same way (ASCII eqlIgnoreCase misses "CAFÉ").
+        const lowered = unicode_case.lower(alloc, efeed) catch continue;
+        if (!std.mem.eql(u8, lowered, feed_name)) continue;
         _ = c.store.deleteItem(alloc, ns_entries, kv.key_ptr.*) catch |err| {
             std.debug.print("phobos: warning: failed to remove announcement '{s}': {}\n", .{ kv.key_ptr.*, err });
             continue;
