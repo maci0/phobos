@@ -34,6 +34,7 @@ pub const SqliteStore = struct {
     // Reuse under rmw_lock; results are read anew on every execution.
     namespace_list_stmt: ?*c.sqlite3_stmt = null,
     table_exists_stmt: ?*c.sqlite3_stmt = null,
+    record_get_stmt: ?*c.sqlite3_stmt = null,
 
     fn lockRmw(self: *SqliteStore) void {
         self.rmw_lock.lockUncancelable(self.io);
@@ -85,6 +86,7 @@ pub const SqliteStore = struct {
     pub fn deinit(self: *SqliteStore) void {
         if (self.namespace_list_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
         if (self.table_exists_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
+        if (self.record_get_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
         _ = c.sqlite3_close(self.db);
     }
 
@@ -179,19 +181,31 @@ pub const SqliteStore = struct {
     // --- raw record get/put over namespace_store --------------------------
 
     fn getStoredRecord(self: *SqliteStore, arena: std.mem.Allocator, namespace: []const u8, record_key: []const u8) Error!?json.Value {
-        const stmt = try self.prepare("SELECT value FROM namespace_store WHERE namespace=?1 AND key=?2");
-        defer _ = c.sqlite3_finalize(stmt);
+        if (self.record_get_stmt == null)
+            self.record_get_stmt = try self.prepare("SELECT value FROM namespace_store WHERE namespace=?1 AND key=?2");
+        const stmt = self.record_get_stmt.?;
+        errdefer {
+            _ = c.sqlite3_reset(stmt);
+            _ = c.sqlite3_clear_bindings(stmt);
+        }
         try bindText(stmt, 1, namespace);
         try bindText(stmt, 2, record_key);
         const rc = c.sqlite3_step(stmt);
-        if (rc == c.SQLITE_DONE) return null;
+        if (rc == c.SQLITE_DONE) {
+            if (c.sqlite3_reset(stmt) != c.SQLITE_OK or c.sqlite3_clear_bindings(stmt) != c.SQLITE_OK)
+                return Error.BackendError;
+            return null;
+        }
         if (rc != c.SQLITE_ROW) return Error.BackendError;
         const n: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
         if (n == 0) return Error.BackendError;
         const ptr = c.sqlite3_column_blob(stmt, 0) orelse return Error.BackendError;
         const src = @as([*]const u8, @ptrCast(ptr))[0..n];
-        // Value parsing owns its strings before finalize invalidates the column.
-        return try decodeRecord(arena, src);
+        // Decode before reset/finalize invalidates the column; strings are owned.
+        const value = try decodeRecord(arena, src);
+        if (c.sqlite3_reset(stmt) != c.SQLITE_OK or c.sqlite3_clear_bindings(stmt) != c.SQLITE_OK)
+            return Error.BackendError;
+        return value;
     }
 
     /// Load the same logical record for reads and mutations. A KV record
@@ -360,7 +374,9 @@ pub const SqliteStore = struct {
             const size: usize = @intCast(c.sqlite3_column_bytes(kv, 1));
             const ptr = c.sqlite3_column_blob(kv, 1) orelse return null;
             const bytes = @as([*]const u8, @ptrCast(ptr))[0..size];
-            if (size == 0 or bytes[0] != '{' or !try json.validate(arena, bytes)) return null;
+            // Decode-on-select below re-parses selected rows, so a discarded
+            // full validation pass per KV row was pure waste (O(total bytes)).
+            if (size == 0 or bytes[0] != '{') return null;
             try keys.append(arena, .{ .id = id, .from_kv = true });
         }
         if (rc != c.SQLITE_DONE) return Error.BackendError;
@@ -1365,6 +1381,38 @@ test "SqliteStore reuses read statements while observing namespace and schema ch
     try s.execSql("DROP TABLE probe");
     try testing.expect(!try s.hasTable("probe"));
     try testing.expectEqual(@as(usize, 2), (try s.listNamespaces(a)).len);
+}
+
+test "SqliteStore reuses record lookup statement across history pages" {
+    const Authorizer = struct {
+        extern "c" fn sqlite3_set_authorizer(db: ?*c.sqlite3, callback: ?*const fn (?*anyopaque, c_int, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8, ?[*:0]const u8) callconv(.c) c_int, context: ?*anyopaque) c_int;
+
+        fn count(context: ?*anyopaque, action: c_int, _: ?[*:0]const u8, _: ?[*:0]const u8, _: ?[*:0]const u8, _: ?[*:0]const u8) callconv(.c) c_int {
+            const prepares: *usize = @ptrCast(@alignCast(context.?));
+            if (action == 21) prepares.* += 1;
+            return c.SQLITE_OK;
+        }
+    };
+    var s = try SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (1..21) |id| {
+        var buf: [16]u8 = undefined;
+        try s.insertItem(a, "history", try std.mem.print(&buf, "{X:0>6}", .{id}), .{ .object = .empty });
+    }
+    var prepares: usize = 0;
+    try testing.expectEqual(c.SQLITE_OK, Authorizer.sqlite3_set_authorizer(s.db, Authorizer.count, &prepares));
+    defer _ = Authorizer.sqlite3_set_authorizer(s.db, null, null);
+    const page = (try s.getHistoryPage(a, .{ .limit = 20, .start = 0, .ascending = false })).?;
+    try testing.expectEqual(@as(usize, 20), page.len);
+    try testing.expect(prepares <= 4);
+    prepares = 0;
+    const again = (try s.getHistoryPage(a, .{ .limit = 20, .start = 0, .ascending = false })).?;
+    try testing.expectEqual(@as(usize, 20), again.len);
+    try testing.expect(prepares <= 3);
+    try testing.expectEqualStrings("000014", again[0].key);
 }
 
 test "fuzz SqliteStore reused table query observes alternating schema changes" {
