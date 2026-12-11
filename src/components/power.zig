@@ -162,6 +162,11 @@ pub const Device = struct {
     restrict_action_processing: bool = true,
     timer: ?f64 = null,
     request_template: ?[]const u8 = null,
+    /// Parsed `request_template`/`response_template`, built once in
+    /// `addDevice` (configure already validates them) instead of re-parsing
+    /// on every `genericRequest`. Owned by the device via `gpa`.
+    parsed_request_template: ?templates.Template = null,
+    parsed_response_template: ?templates.Template = null,
     response_template: ?[]const u8 = null,
     auto_off_at: ?f64 = null,
     shutdown_off_at: ?f64 = null,
@@ -188,6 +193,8 @@ pub const Device = struct {
     }
 
     fn deinit(self: *Device, alloc: std.mem.Allocator) void {
+        if (self.parsed_request_template) |*t| t.deinit();
+        if (self.parsed_response_template) |*t| t.deinit();
         inline for (@typeInfo(Device).@"struct".field_names) |field| {
             const T = @TypeOf(@field(self, field));
             if (T == []const u8) alloc.free(@field(self, field));
@@ -557,16 +564,14 @@ pub const PowerCtx = struct {
         try urls.put(alloc, "off", .{ .string = try alloc.dupe(u8, dev.off_url orelse "") });
         try urls.put(alloc, "status", .{ .string = try alloc.dupe(u8, dev.status_url orelse "") });
         try vars.put(alloc, "urls", .{ .object = urls });
-        const response_source = try alloc.dupe(u8, dev.response_template orelse return error.InvalidParams);
         if (dev.request_template) |source| {
-            var template = try templates.Template.init(alloc, source);
-            defer template.deinit();
+            _ = source;
+            const template = &(dev.parsed_request_template orelse return error.InvalidParams);
             _ = template.renderText(alloc, vars, .{ .ctx = &request, .call = GenericRequest.call }) catch |err| return request.failure orelse err;
             if (!request.sent) return error.NoHttpResponse;
         } else try request.send();
-        var template = try templates.Template.init(alloc, response_source);
-        defer template.deinit();
-        const response = try template.renderText(alloc, vars, .{ .ctx = &request, .call = GenericRequest.call });
+        const response_template = &(dev.parsed_response_template orelse return error.InvalidParams);
+        const response = try response_template.renderText(alloc, vars, .{ .ctx = &request, .call = GenericRequest.call });
         if (std.ascii.eqlIgnoreCase(response, "on")) return "on";
         if (std.ascii.eqlIgnoreCase(response, "off")) return "off";
         return error.InvalidTemplateResult;
@@ -600,6 +605,10 @@ pub const PowerCtx = struct {
         errdefer self.gpa.free(k);
         var dev = try opts.dupe(self.gpa);
         errdefer dev.deinit(self.gpa);
+        // Parse once at add time (configure already validated). Devices
+        // added directly in tests pass templates too.
+        if (dev.request_template) |source| dev.parsed_request_template = try templates.Template.init(self.gpa, source);
+        if (dev.response_template) |source| dev.parsed_response_template = try templates.Template.init(self.gpa, source);
         if (try self.devices.fetchPut(k, dev)) |prior| {
             self.gpa.free(k); // Replacements retain the map's existing key.
             var old = prior.value;
@@ -2133,6 +2142,18 @@ test "generic HTTP renders request and response templates against a local device
     defer arena.deinit();
     try testing.expectEqualStrings("on", try ctx.processDevice("plug", "on", false, arena.allocator()));
     try testing.expectEqualStrings("POST /switch HTTP/1.1\r\n", device.request_line[0..device.request_len]);
+}
+
+test "addDevice parses templates once and rejects malformed ones" {
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = "http://127.0.0.1/switch", .request_template = "{% do http_request.send() %}", .response_template = "on" });
+    const dev = ctx.findDevice("plug").?;
+    try testing.expect(dev.parsed_request_template != null);
+    try testing.expect(dev.parsed_response_template != null);
+    // Malformed template fails at add time, not on first request.
+    try testing.expectError(error.ParseError, ctx.addDevice(.{ .name = "bad", .type_str = "http", .state = "off", .on_url = "http://127.0.0.1/switch", .response_template = "{% if x %}no end" }));
+    try testing.expect(ctx.findDevice("bad") == null);
 }
 
 test "power config validates timers and reads action options" {

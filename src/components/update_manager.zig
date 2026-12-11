@@ -797,7 +797,12 @@ pub fn handleRefresh(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 fn skipAutomaticRefresh(ctx: *const UpdateCtx, alloc: std.mem.Allocator, name: []const u8) !bool {
     if (ctx.compatibility != .forge_x) return false;
     const store = ctx.store orelse return false;
-    const namespace = try store.getNamespace(alloc, "update_manager");
+    return skipAutomaticRefreshCached(ctx, name, try store.getNamespace(alloc, "update_manager"));
+}
+
+fn skipAutomaticRefreshCached(ctx: *const UpdateCtx, name: []const u8, namespace: std.json.Value) !bool {
+    if (ctx.compatibility != .forge_x) return false;
+    if (ctx.store == null) return false;
     if (namespace != .object) return false;
     const cached = namespace.object.get(name) orelse return false;
     if (cached != .object) return false;
@@ -878,13 +883,17 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
         if (ctx.findSource(n) == null) return error.InvalidParams;
     }
     if (ctx.busy.load(.acquire) or ctx.isPrinting()) return error.UpdateBusy;
+    // Automatic refresh reads the cache namespace once for the whole loop;
+    // skipAutomaticRefresh previously re-scanned it per source. The
+    // per-request arena owns the value (as everywhere else in this file).
+    const cached_own = if (automatic and ctx.store != null) try ctx.store.?.getNamespace(alloc, "update_manager") else .null;
     const payload = blk: {
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
         if (ctx.busy.load(.acquire) or ctx.isPrinting()) return error.UpdateBusy;
         for (ctx.sources) |src| {
             if (name) |n| if (!std.mem.eql(u8, src.name, n)) continue;
-            if (automatic and try skipAutomaticRefresh(ctx, alloc, src.name)) continue;
+            if (automatic and try skipAutomaticRefreshCached(ctx, src.name, cached_own)) continue;
             if (src.type == .git_repo) _ = gitFetch(ctx.io, alloc, src.repo_path, ctx);
             if (src.type == .web or src.type == .zip) try refreshNet(ctx, alloc, src);
         }

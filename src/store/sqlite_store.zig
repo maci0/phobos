@@ -35,6 +35,8 @@ pub const SqliteStore = struct {
     namespace_list_stmt: ?*c.sqlite3_stmt = null,
     table_exists_stmt: ?*c.sqlite3_stmt = null,
     record_get_stmt: ?*c.sqlite3_stmt = null,
+    record_put_stmt: ?*c.sqlite3_stmt = null,
+    record_del_stmt: ?*c.sqlite3_stmt = null,
 
     fn lockRmw(self: *SqliteStore) void {
         self.rmw_lock.lockUncancelable(self.io);
@@ -102,6 +104,8 @@ pub const SqliteStore = struct {
         if (self.namespace_list_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
         if (self.table_exists_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
         if (self.record_get_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
+        if (self.record_put_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
+        if (self.record_del_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
         _ = c.sqlite3_close(self.db);
     }
 
@@ -237,19 +241,33 @@ pub const SqliteStore = struct {
 
     fn putRecordRaw(self: *SqliteStore, namespace: []const u8, record_key: []const u8, value: ?[]const u8) Error!void {
         if (value) |v| {
-            const stmt = try self.prepare("INSERT OR REPLACE INTO namespace_store (namespace,key,value) VALUES (?1,?2,?3)");
-            defer _ = c.sqlite3_finalize(stmt);
+            if (self.record_put_stmt == null)
+                self.record_put_stmt = try self.prepare("INSERT OR REPLACE INTO namespace_store (namespace,key,value) VALUES (?1,?2,?3)");
+            const stmt = self.record_put_stmt.?;
+            errdefer {
+                _ = c.sqlite3_reset(stmt);
+                _ = c.sqlite3_clear_bindings(stmt);
+            }
             try bindText(stmt, 1, namespace);
             try bindText(stmt, 2, record_key);
             if (c.sqlite3_bind_blob(stmt, 3, v.ptr, @intCast(v.len), c.SQLITE_TRANSIENT) != c.SQLITE_OK)
                 return Error.BackendError;
             if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return Error.BackendError;
+            if (c.sqlite3_reset(stmt) != c.SQLITE_OK or c.sqlite3_clear_bindings(stmt) != c.SQLITE_OK)
+                return Error.BackendError;
         } else {
-            const stmt = try self.prepare("DELETE FROM namespace_store WHERE namespace=?1 AND key=?2");
-            defer _ = c.sqlite3_finalize(stmt);
+            if (self.record_del_stmt == null)
+                self.record_del_stmt = try self.prepare("DELETE FROM namespace_store WHERE namespace=?1 AND key=?2");
+            const stmt = self.record_del_stmt.?;
+            errdefer {
+                _ = c.sqlite3_reset(stmt);
+                _ = c.sqlite3_clear_bindings(stmt);
+            }
             try bindText(stmt, 1, namespace);
             try bindText(stmt, 2, record_key);
             if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return Error.BackendError;
+            if (c.sqlite3_reset(stmt) != c.SQLITE_OK or c.sqlite3_clear_bindings(stmt) != c.SQLITE_OK)
+                return Error.BackendError;
         }
     }
 
@@ -578,6 +596,14 @@ pub const SqliteStore = struct {
             _ = c.sqlite3_finalize(s);
             self.record_get_stmt = null;
         }
+        if (self.record_put_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.record_put_stmt = null;
+        }
+        if (self.record_del_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.record_del_stmt = null;
+        }
         const previous = self.fileSizeLocked() catch 0;
         try self.execSql("VACUUM;");
         const new_size = self.fileSizeLocked() catch previous;
@@ -695,6 +721,14 @@ pub const SqliteStore = struct {
         if (self.record_get_stmt) |s| {
             _ = c.sqlite3_finalize(s);
             self.record_get_stmt = null;
+        }
+        if (self.record_put_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.record_put_stmt = null;
+        }
+        if (self.record_del_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.record_del_stmt = null;
         }
         {
             const attach = try self.prepare("ATTACH DATABASE ?1 AS backup");
@@ -948,6 +982,28 @@ test "SqliteStore.open creates missing database parents" {
     var again = try SqliteStore.open(testing.io, path);
     defer again.deinit();
     try testing.expectEqual(@as(i64, 42), (try again.getItem(a, "test", "value")).?.integer);
+}
+
+test "SqliteStore reuses prepared put/delete statements across writes" {
+    var db = try SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Repeated writes/deletes exercise reset+rebind of the cached statements.
+    try db.insertItem(a, "test", "k1", .{ .integer = 1 });
+    try db.insertItem(a, "test", "k2", .{ .integer = 2 });
+    try db.insertItem(a, "test", "k1", .{ .integer = 3 });
+    try testing.expectEqual(@as(i64, 3), (try db.getItem(a, "test", "k1")).?.integer);
+    try testing.expectEqual(@as(i64, 2), (try db.getItem(a, "test", "k2")).?.integer);
+    _ = try db.deleteItem(a, "test", "k1");
+    try testing.expectError(error.KeyNotFound, db.deleteItem(a, "test", "missing"));
+    try testing.expect((try db.getItem(a, "test", "k1")) == null);
+    try testing.expectEqual(@as(i64, 2), (try db.getItem(a, "test", "k2")).?.integer);
+    // Compact finalizes the cached statements; writes still work after.
+    _ = try db.compactDatabase(a);
+    try db.insertItem(a, "test", "k3", .{ .integer = 4 });
+    try testing.expectEqual(@as(i64, 4), (try db.getItem(a, "test", "k3")).?.integer);
 }
 
 test "SqliteStore backup publishes a verified durable file atomically" {
