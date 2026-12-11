@@ -96,6 +96,8 @@ const Failure = struct {
     message: []const u8,
     subject: ?[]const u8 = null,
     cause: ?anyerror = null,
+    /// Nearest known flag or command name, when the subject is a near miss.
+    suggestion: ?[]const u8 = null,
     hint: []const u8 = usage_hint,
 };
 
@@ -134,15 +136,94 @@ const value_flags = [_]struct { flag: ValueFlag, short: []const u8, long: []cons
     .{ .flag = .data_path, .short = "-d", .long = "--data-path", .expects = "a <path>" },
 };
 
+const known_long_flags = [_][]const u8{ "--help", "--version", "--dump-api", "--output", "--compat", "--config", "--data-path" };
+const known_short_flags = [_][]const u8{ "-h", "-o", "-c", "-d" };
+const known_schema_commands = [_][]const u8{ "schema", "version", "dump-api", "serve" };
+
+/// The nearest known name to `input` (dashes and any `=value` stripped), for
+/// "did you mean" hints: a prefix match, or edit distance at most 2.
+fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
+    var name = input;
+    while (name.len > 0 and name[0] == '-') name = name[1..];
+    if (std.mem.indexOfScalar(u8, name, '=')) |eq| name = name[0..eq];
+    if (name.len == 0 or name.len > 32) return null;
+    // Exact match is not a near miss (e.g. `-- --help`): no suggestion.
+    for (candidates) |candidate| {
+        var cand0 = candidate;
+        while (cand0.len > 0 and cand0[0] == '-') cand0 = cand0[1..];
+        if (std.mem.eql(u8, name, cand0)) return null;
+    }
+    for (candidates) |candidate| {
+        var cand = candidate;
+        while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
+        if (name.len >= 3 and (std.mem.startsWith(u8, cand, name) or std.mem.startsWith(u8, name, cand))) return candidate;
+    }
+    var best: ?[]const u8 = null;
+    var best_dist: usize = 3;
+    for (candidates) |candidate| {
+        var cand = candidate;
+        while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
+        const dist = editDistance(name, cand);
+        if (dist < best_dist) {
+            best = candidate;
+            best_dist = dist;
+            if (dist == 0) break;
+        }
+    }
+    return if (best_dist <= 2) best else null;
+}
+
+fn isFlagWord(word: []const u8) bool {
+    return word.len > 1 and word[0] == '-';
+}
+
+fn editDistance(a: []const u8, b: []const u8) usize {
+    // Callers pass a <= 32 bytes and candidates are short literals.
+    var prev: [33]usize = undefined;
+    var curr: [33]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+    for (1..a.len + 1) |i| {
+        curr[0] = i;
+        for (1..b.len + 1) |j| {
+            const cost: usize = @intFromBool(a[i - 1] != b[j - 1]);
+            curr[j] = @min(prev[j] + 1, @min(curr[j - 1] + 1, prev[j - 1] + cost));
+        }
+        prev = curr;
+    }
+    return prev[b.len];
+}
+
 /// Parse arguments after argv[0]. Every argument is read before an error is
-/// returned, so `-o json` and `-h` apply wherever they appear.
+/// returned, so `-o json` and `-h` apply wherever they appear. `--` ends flag
+/// parsing: later words are positional (only `schema` takes one). A flag-like
+/// word after a value flag is not its value (use `--flag=value` for a path
+/// starting with `-`), so `-d --help` shows help instead of serving `--help`.
 fn parseArgs(args: []const []const u8) ParseResult {
     var cli: Cli = .{};
     var failure: ?Failure = null;
+    var positional_only = false;
     var i: usize = 0;
     args: while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+        if (positional_only) {
+            if (cli.schema and a.len > 0 and a[0] != '-') {
+                const separator: usize = @intFromBool(cli.filter_len != 0);
+                if (cli.filter_len + separator + a.len > max_schema_filter_len) {
+                    failure = failure orelse .{ .kind = .usage, .message = "command path too long", .subject = a };
+                    continue;
+                }
+                if (separator != 0) cli.filter_buf[cli.filter_len] = ' ';
+                @memcpy(cli.filter_buf[cli.filter_len + separator ..][0..a.len], a);
+                cli.filter_len += separator + a.len;
+            } else {
+                const candidates: []const []const u8 = if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) &known_short_flags else if (cli.schema and !(a.len > 0 and a[0] == '-')) &known_schema_commands else &known_long_flags;
+                failure = failure orelse .{ .kind = .usage, .message = "unknown argument", .subject = a, .suggestion = suggestName(a, candidates) };
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--")) {
+            positional_only = true;
+        } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
             cli.help = true;
         } else if (std.mem.eql(u8, a, "--version")) {
             cli.version = true;
@@ -163,10 +244,14 @@ fn parseArgs(args: []const []const u8) ParseResult {
             inline for (value_flags) |f| {
                 const inline_value = std.mem.startsWith(u8, a, f.long ++ "=");
                 if (inline_value or std.mem.eql(u8, a, f.long) or (f.short.len != 0 and std.mem.eql(u8, a, f.short))) {
-                    const value = if (inline_value) a[f.long.len + 1 ..] else if (i + 1 < args.len) next: {
+                    // A following flag word is not this flag's value: report
+                    // the missing value and let that word parse on its own,
+                    // so `-o --help` shows help instead of a value error.
+                    const separate_value = if (inline_value) a[f.long.len + 1 ..] else if (i + 1 < args.len and !isFlagWord(args[i + 1])) next: {
                         i += 1;
                         break :next args[i];
-                    } else {
+                    } else null;
+                    const value = separate_value orelse {
                         failure = failure orelse .{ .kind = .usage, .message = f.long ++ " requires " ++ f.expects };
                         continue :args;
                     };
@@ -182,17 +267,33 @@ fn parseArgs(args: []const []const u8) ParseResult {
                         } else |_| {
                             failure = failure orelse invalid;
                         },
-                        .config => cli.config_path = value,
-                        .data_path => cli.data_path = value,
+                        .config => if (value.len == 0) {
+                            failure = failure orelse invalid;
+                        } else {
+                            cli.config_path = value;
+                        },
+                        .data_path => if (value.len == 0) {
+                            failure = failure orelse invalid;
+                        } else {
+                            cli.data_path = value;
+                        },
                     }
                     continue :args;
                 }
             }
             // A silently dropped flag would look like it took effect.
-            failure = failure orelse .{ .kind = .usage, .message = "unknown argument", .subject = a };
+            const candidates: []const []const u8 = if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) &known_short_flags else if (cli.schema and !(a.len > 0 and a[0] == '-')) &known_schema_commands else &known_long_flags;
+            const suggestion = suggestName(a, candidates);
+            failure = failure orelse .{ .kind = .usage, .message = "unknown argument", .subject = a, .suggestion = suggestion };
         }
     }
-    return .{ .cli = cli, .failure = if (cli.help) null else failure };
+    // --dump-api ignores --config by construction; refuse it instead of
+    // silently running as if the config had been read.
+    if (failure == null and cli.dump_api and cli.config_path != null) {
+        failure = .{ .kind = .usage, .message = "--config is not supported with --dump-api", .subject = cli.config_path };
+    }
+    const result_failure = if (cli.help) null else failure;
+    return .{ .cli = cli, .failure = result_failure };
 }
 
 /// Render `f` for stderr: a message and hint line in text, or the CLI Spec
@@ -202,14 +303,16 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
         .auto, .text => {
             try w.print("phobos: error: {s}", .{f.message});
             if (f.subject) |subject| try w.print(": '{s}'", .{subject});
+            if (f.suggestion) |suggestion| try w.print("; did you mean '{s}'?", .{suggestion});
             if (f.cause) |cause| try w.print(" ({s})", .{@errorName(cause)});
             try w.print("\n{s}\n", .{f.hint});
         },
         .json => {
-            const Details = struct { subject: ?[]const u8, cause: ?[]const u8 };
-            const details: ?Details = if (f.subject == null and f.cause == null) null else .{
+            const Details = struct { subject: ?[]const u8, cause: ?[]const u8, suggestion: ?[]const u8 };
+            const details: ?Details = if (f.subject == null and f.cause == null and f.suggestion == null) null else .{
                 .subject = f.subject,
                 .cause = if (f.cause) |cause| @errorName(cause) else null,
+                .suggestion = f.suggestion,
             };
             const envelope = .{ .@"error" = .{ .kind = @tagName(f.kind), .message = f.message, .hint = f.hint, .details = details } };
             try w.print("{f}\n", .{std.json.fmt(envelope, .{ .emit_null_optional_fields = false })});
@@ -355,7 +458,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     }
     if (cli.schema) {
         const doc = renderSchema(alloc, cli.schemaFilter()) catch |err| switch (err) {
-            error.UnknownPath => fail(cli.output, .{ .kind = .usage, .message = "unknown command path", .subject = cli.schemaFilter(), .hint = "run 'phobos schema' to list commands" }),
+            error.UnknownPath => fail(cli.output, .{ .kind = .usage, .message = "unknown command path", .subject = cli.schemaFilter(), .suggestion = suggestName(cli.schemaFilter(), &known_schema_commands), .hint = "run 'phobos schema' to list commands" }),
             else => return err,
         };
         defer alloc.free(doc);
@@ -759,6 +862,65 @@ test "parseArgs lets help override every error" {
     try std.testing.expect(p.failure == null);
 }
 
+test "parseArgs rejects empty path values as usage errors" {
+    for ([2][]const []const u8{
+        &.{"--config="},
+        &.{"--data-path="},
+    }) |argv| {
+        const parsed = parseArgs(argv);
+        try std.testing.expect(parsed.failure != null);
+        try std.testing.expectEqual(ErrorKind.usage, parsed.failure.?.kind);
+        try std.testing.expectEqual(@as(u8, 2), parsed.failure.?.kind.exitCode());
+    }
+    const empty_data = parseArgs(&.{ "-d", "" });
+    try std.testing.expectEqualStrings("--data-path requires a <path>", empty_data.failure.?.message);
+    try std.testing.expectEqualStrings("", empty_data.failure.?.subject.?);
+    try std.testing.expectEqual(ErrorKind.usage, empty_data.failure.?.kind);
+}
+
+test "parseArgs stops flag parsing at --" {
+    const after = parseArgs(&.{ "--", "--help" });
+    try std.testing.expect(!after.cli.help);
+    try std.testing.expectEqualStrings("unknown argument", after.failure.?.message);
+    try std.testing.expectEqualStrings("--help", after.failure.?.subject.?);
+    try std.testing.expect(after.failure.?.suggestion == null);
+    const schema_after = parseArgs(&.{ "schema", "--", "serve" });
+    try std.testing.expect(schema_after.failure == null);
+    try std.testing.expectEqualStrings("serve", schema_after.cli.schemaFilter());
+    const bare = parseArgs(&.{"--"});
+    try std.testing.expect(bare.failure == null);
+}
+
+test "parseArgs does not swallow a following flag as a value" {
+    const output_help = parseArgs(&.{ "--output", "--help" });
+    try std.testing.expect(output_help.cli.help);
+    try std.testing.expect(output_help.failure == null);
+    const data_help = parseArgs(&.{ "-d", "--help" });
+    try std.testing.expect(data_help.cli.help);
+    try std.testing.expect(data_help.failure == null);
+    const inline_dash = parseArgs(&.{"--data-path=--help"});
+    try std.testing.expect(!inline_dash.cli.help);
+    try std.testing.expectEqualStrings("--help", inline_dash.cli.data_path.?);
+    const lone_dash = parseArgs(&.{ "-d", "-", "--version" });
+    try std.testing.expect(lone_dash.failure == null);
+    try std.testing.expectEqualStrings("-", lone_dash.cli.data_path.?);
+}
+
+test "parseArgs rejects --config with --dump-api" {
+    const parsed = parseArgs(&.{ "--dump-api", "--config", "/x.conf" });
+    try std.testing.expectEqualStrings("--config is not supported with --dump-api", parsed.failure.?.message);
+    try std.testing.expectEqualStrings("/x.conf", parsed.failure.?.subject.?);
+    const ok = parseArgs(&.{ "--dump-api", "-d", "/data" });
+    try std.testing.expect(ok.failure == null);
+}
+
+test "parseArgs suggests the nearest known flag or command" {
+    try std.testing.expectEqualStrings("--version", parseArgs(&.{"--versio"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("--output", parseArgs(&.{"--outpu"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("--help", parseArgs(&.{"--hel"}).failure.?.suggestion.?);
+    try std.testing.expect(parseArgs(&.{"--bogus"}).failure.?.suggestion == null);
+}
+
 test "writeFailure renders text and the CLI Spec JSON envelope" {
     const usage: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = "--bo\"gus\n" };
     try expectFailureText(.auto, usage, "phobos: error: unknown argument: '--bo\"gus\n'\nrun 'phobos --help' for usage\n");
@@ -767,6 +929,8 @@ test "writeFailure renders text and the CLI Spec JSON envelope" {
     try expectFailureText(.text, runtime, "phobos: error: cannot read: '/x' (ParseError)\ncheck it\n");
     try expectFailureText(.json, runtime, "{\"error\":{\"kind\":\"failure\",\"message\":\"cannot read\",\"hint\":\"check it\",\"details\":{\"subject\":\"/x\",\"cause\":\"ParseError\"}}}\n");
     try expectFailureText(.json, .{ .kind = .usage, .message = "m" }, "{\"error\":{\"kind\":\"usage\",\"message\":\"m\",\"hint\":\"run 'phobos --help' for usage\"}}\n");
+    try expectFailureText(.auto, .{ .kind = .usage, .message = "unknown argument", .subject = "--versio", .suggestion = "--version" }, "phobos: error: unknown argument: '--versio'; did you mean '--version'?\nrun 'phobos --help' for usage\n");
+    try expectFailureText(.json, .{ .kind = .usage, .message = "unknown argument", .subject = "--versio", .suggestion = "--version" }, "{\"error\":{\"kind\":\"usage\",\"message\":\"unknown argument\",\"hint\":\"run 'phobos --help' for usage\",\"details\":{\"subject\":\"--versio\",\"suggestion\":\"--version\"}}}\n");
     try std.testing.expectEqual(@as(u8, 2), ErrorKind.usage.exitCode());
     try std.testing.expectEqual(@as(u8, 1), ErrorKind.failure.exitCode());
 }
