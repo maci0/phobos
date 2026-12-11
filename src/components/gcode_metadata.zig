@@ -66,17 +66,23 @@ pub fn parse(alloc: std.mem.Allocator, text: []const u8) GcodeMetadata {
     return m;
 }
 
-/// `parseFloat` accepts `inf` and `nan`, which `std.json.Stringify` writes as
-/// bare tokens that no JSON parser accepts. Treat them as absent.
+/// `parseFloat` accepts `inf`/`nan` and slicer headers can carry negative
+/// quantities (e.g. `; estimated printing time = -5`, `;LAYER_COUNT:-3`).
+/// Non-finite values have no JSON form, and negative times/weights/counts
+/// are corrupt metadata a downstream consumer must not persist or display
+/// as real. Treat both as absent.
 fn dropNonFinite(m: *GcodeMetadata) void {
     const info = @typeInfo(GcodeMetadata).@"struct";
     inline for (info.field_names, info.field_types) |name, T| {
         if (T == ?f64) {
             if (@field(m, name)) |v| {
-                if (!std.math.isFinite(v)) @field(m, name) = null;
+                if (!std.math.isFinite(v) or v < 0) @field(m, name) = null;
             }
         }
     }
+    if (m.layer_count) |lc| if (lc < 0) {
+        m.layer_count = null;
+    };
 }
 
 /// Parse using both the file header AND footer. PrusaSlicer / OrcaSlicer /
@@ -1204,6 +1210,26 @@ test "parseFull: header values win; empty footer is a no-op" {
     // Empty footer ⇒ identical to header-only parse.
     const m2 = parseFull(a, header, "");
     try testing.expectEqual(@as(f64, 0.3), m2.layer_height.?);
+}
+
+test "parse: negative slicer quantities are dropped as corrupt metadata" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m = parse(a,
+        \\; estimated printing time = -5
+        \\; filament used [mm] = -10
+        \\; total filament weight [g] = -1.5
+        \\;LAYER_COUNT:-3
+        \\; layer_height = -0.2
+        \\; nozzle_diameter = 0.4
+    );
+    try testing.expectEqual(@as(?f64, null), m.estimated_time);
+    try testing.expectEqual(@as(?f64, null), m.filament_total);
+    try testing.expectEqual(@as(?f64, null), m.filament_weight_total);
+    try testing.expectEqual(@as(?i64, null), m.layer_count);
+    try testing.expectEqual(@as(?f64, null), m.layer_height);
+    try testing.expectEqual(@as(f64, 0.4), m.nozzle_diameter.?);
 }
 
 test "fuzz parseFull: arbitrary header/footer never crash" {

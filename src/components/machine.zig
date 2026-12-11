@@ -592,12 +592,19 @@ fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
 }
 
 /// Parse RSS (resident set size in kB) from /proc/self/statm field 1.
+/// Page count is in pages, not kB: multiply by the page size from the
+/// platform (4 KiB on the target ARM, 16 KiB on some modern kernels) and
+/// convert bytes -> kB. Saturate instead of overflowing on a forged huge
+/// page count; a negative count is malformed and reads 0.
 fn parseProcMem(text: []const u8) i64 {
     var fields = std.mem.tokenizeAny(u8, text, " \t\r\n");
     _ = fields.next(); // size
     const rss_str = fields.next() orelse return 0;
     const pages = std.fmt.parseInt(i64, rss_str, 10) catch return 0;
-    return pages * 4; // 4 kB pages → kB
+    if (pages <= 0) return 0;
+    const page_bytes: i64 = @intCast(std.heap.pageSize());
+    const kib_per_page: i64 = @divTrunc(page_bytes, 1024);
+    return std.math.mul(i64, pages, kib_per_page) catch std.math.maxInt(i64);
 }
 
 /// Process CPU usage since last call for this context. Returns 0 on first
@@ -1511,7 +1518,9 @@ fn applyBandwidth(prev: *[max_net_ifaces]NetSample, network: std.json.Value, now
         if (dev != .object) continue;
         const rx: i64 = if (dev.object.get("rx_bytes")) |v| (if (v == .integer) v.integer else 0) else 0;
         const tx: i64 = if (dev.object.get("tx_bytes")) |v| (if (v == .integer) v.integer else 0) else 0;
-        const cur_total: u64 = @intCast(@max(@as(i64, 0), rx) + @max(@as(i64, 0), tx));
+        // Saturating add in u64: rx+tx as i64 overflows (UB in ReleaseFast,
+        // panic in Debug) when each exceeds maxInt/2, e.g. both maxInt.
+        const cur_total: u64 = std.math.add(u64, @max(@as(i64, 0), rx), @max(@as(i64, 0), tx)) catch std.math.maxInt(u64);
 
         var slot: ?*NetSample = null;
         var free_slot: ?*NetSample = null;
@@ -3155,6 +3164,30 @@ test "applyBandwidth: zero on first sight, real delta on second tick" {
     const n2 = try parseNetDev(a, t2);
     applyBandwidth(&c.net_prev, n2, 12.0);
     try testing.expectEqual(@as(f64, 1500.0), n2.object.get("eth0").?.object.get("bandwidth").?.float);
+}
+
+test "parseProcMem: page-size math, negative and overflow saturate" {
+    const kib = @divTrunc(@as(i64, @intCast(std.heap.pageSize())), 1024);
+    try testing.expectEqual(4 * kib, parseProcMem("100 4 0"));
+    try testing.expectEqual(@as(i64, 0), parseProcMem("100 -4 0"));
+    try testing.expectEqual(@as(i64, 0), parseProcMem("bad"));
+    try testing.expectEqual(std.math.maxInt(i64), parseProcMem("0 9223372036854775807 0"));
+}
+
+test "applyBandwidth: rx+tx at i64 max saturates instead of overflowing" {
+    var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t =
+        \\eth0: 9223372036854775807 0 0 0 0 0 0 0 9223372036854775807 0 0 0 0 0 0 0
+    ;
+    const n = try parseNetDev(a, t);
+    applyBandwidth(&c.net_prev, n, 10.0);
+    applyBandwidth(&c.net_prev, n, 11.0);
+    const bw = n.object.get("eth0").?.object.get("bandwidth").?.float;
+    try testing.expect(bw >= 0 and std.math.isFinite(bw));
 }
 
 test "fuzz applyBandwidth: arbitrary net objects never crash" {

@@ -171,9 +171,12 @@ pub const JobQueueCtx = struct {
 
     /// Set the transition gcode and delay injected between queued print jobs.
     /// Called from app.zig during config parsing ([job_queue] section).
+    /// Non-finite, negative, or >1-day delays clamp to [0, s_per_day]: a config
+    /// value like 1e300 must not saturate the timer to ~292 years, and a
+    /// negative value must not become a negative duration.
     pub fn setTransitionConfig(self: *JobQueueCtx, gcode: ?[]const u8, delay: f64) void {
         self.transition_gcode = gcode;
-        self.transition_delay = delay;
+        self.transition_delay = if (!std.math.isFinite(delay) or delay < 0) 0 else @min(delay, std.time.s_per_day);
     }
 
     /// Set `[job_queue] automatic_transition` (auto-advance to the next job on
@@ -1959,6 +1962,26 @@ test "handleStart: loads the front job without waiting for the transition delay"
     }
     try testing.expectEqual(@as(usize, 1), cap.call_count); // print only, no transition gcode
     try testing.expectEqual(@as(usize, 0), ctx.jobs.items.len);
+}
+
+test "setTransitionConfig: clamps non-finite, negative, and huge delays" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(std.testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try JobQueueCtx.init(a, std.testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    ctx.setTransitionConfig(null, -5);
+    try testing.expectEqual(@as(f64, 0), ctx.transition_delay);
+    ctx.setTransitionConfig(null, std.math.nan(f64));
+    try testing.expectEqual(@as(f64, 0), ctx.transition_delay);
+    ctx.setTransitionConfig(null, 1e300);
+    try testing.expectEqual(@as(f64, std.time.s_per_day), ctx.transition_delay);
 }
 
 test "transition_delay: handlePause cancels running delay timer" {
