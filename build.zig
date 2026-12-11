@@ -41,9 +41,12 @@ pub fn build(b: *std.Build) void {
                 .strip = strip,
                 // Explicit hardening (musl defaults already enable these;
                 // pin them so a default change cannot silently drop
-                // PIE/stack-protector from shipped binaries).
+                // PIE/stack-protector from shipped binaries). Zig 0.17.1
+                // rejects stack_protector on x86_64 targets, so only pin
+                // it where supported (ARM); elsewhere leave the libc
+                // default. Ceiling: if Zig gains x86 support, gate widens.
                 .pic = true,
-                .stack_protector = true,
+                .stack_protector = hasStackProtector(t.result),
                 // Keep frame pointers when unstripped (profiling/tests) so perf's
                 // frame-pointer call-graph unwinds cleanly for flamegraphs.
                 .omit_frame_pointer = strip,
@@ -81,7 +84,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .strip = release,
         .pic = true,
-        .stack_protector = true,
+        .stack_protector = hasStackProtector(target.result),
     });
     float_probe_module.addCSourceFile(.{
         .file = b.path("tests/fixtures/float_abi_probe.c"),
@@ -93,7 +96,7 @@ pub fn build(b: *std.Build) void {
 
     // `zig build test --fuzz` runs the std.testing.fuzz harnesses in this
     // artifact with coverage-guided input.
-    const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true, .stack_protector = true });
+    const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true, .stack_protector = hasStackProtector(target.result) });
     timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", probe_prefix_map, probe_debug_prefix_map } });
     const timezone_probe = b.addExecutable(.{ .name = "local-time-probe", .root_module = timezone_probe_module });
     const test_opts = b.addOptions();
@@ -132,6 +135,16 @@ fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool) voi
         .files = &.{"sqlite3.c"},
         .flags = if (softfp) flags ++ &[_][]const u8{"-mfloat-abi=softfp"} else flags,
     });
+}
+
+/// Zig 0.17.1 stack-protector support: ARM targets accept it; x86_64
+/// targets fail module creation with "selected target does not support
+/// stack protection". Return null (libc default) elsewhere.
+fn hasStackProtector(target: std.Target) ?bool {
+    return switch (target.cpu.arch) {
+        .arm, .aarch64 => true,
+        else => null,
+    };
 }
 
 fn validateSoftfp(target: std.Target) error{ UnsupportedTarget, UnsupportedFloatFeatures }!void {
@@ -185,6 +198,34 @@ test "C softfp accepts VFPv3 soft ABI and rejects incompatible targets" {
     try std.testing.expectError(error.UnsupportedFloatFeatures, validateSoftfp(target));
     target.cpu.features = std.Target.arm.featureSet(&.{ .v7a, .soft_float });
     try std.testing.expectError(error.UnsupportedFloatFeatures, validateSoftfp(target));
+}
+
+test "hasStackProtector pins ARM only; x86_64 uses libc default" {
+    var target = @import("builtin").target;
+    target.cpu.arch = .arm;
+    try std.testing.expectEqual(@as(?bool, true), hasStackProtector(target));
+    target.cpu.arch = .aarch64;
+    try std.testing.expectEqual(@as(?bool, true), hasStackProtector(target));
+    target.cpu.arch = .x86_64;
+    try std.testing.expectEqual(@as(?bool, null), hasStackProtector(target));
+}
+
+test "fuzz hasStackProtector: only ARM arches pin true" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [1]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            var target = @import("builtin").target;
+            const arches = [_]std.Target.Cpu.Arch{ .arm, .aarch64, .x86_64, .x86, .riscv64 };
+            target.cpu.arch = arches[bytes[0] % arches.len];
+            const got = hasStackProtector(target);
+            if (target.cpu.arch == .arm or target.cpu.arch == .aarch64) {
+                try std.testing.expectEqual(@as(?bool, true), got);
+            } else {
+                try std.testing.expectEqual(@as(?bool, null), got);
+            }
+        }
+    }.run, .{});
 }
 
 test "fuzz C softfp validation accepts only the declared ARM ABI and FPU" {
