@@ -43,7 +43,7 @@ compare v0.2.3 with Moonraker in Forge-X printer probes and isolated KVM guests
 on 2026-10-23. They record metric directions, trial ranges and scheduling limits;
 they do not measure subsequent releases. Published-release captures remain archived.
 The latest release is
-[v0.6.2](docs/releases/v0.6.2.md).
+[v0.7.0](docs/releases/v0.7.0.md).
 
 ## Architecture
 
