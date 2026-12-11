@@ -383,7 +383,7 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     try obj.put(alloc, "debug_enabled", .{ .bool = false });
     try obj.put(alloc, "channel_invalid", .{ .bool = false });
     try obj.put(alloc, "is_valid", .{ .bool = true });
-    try obj.put(alloc, "configured_type", .{ .string = "git_repo" });
+    try obj.put(alloc, "configured_type", .{ .string = src.type.name() });
     try obj.put(alloc, "info_tags", .{ .array = .init(alloc) });
 
     // --- GitDeploy.get_repo_status keys ---
@@ -522,7 +522,7 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
 fn buildSystemStatus(alloc: std.mem.Allocator, src: Source) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "name", .{ .string = src.name });
-    try obj.put(alloc, "configured_type", .{ .string = "system" });
+    try obj.put(alloc, "configured_type", .{ .string = src.type.name() });
     try obj.put(alloc, "package_count", .{ .integer = 0 });
     try obj.put(alloc, "package_list", .{ .array = .init(alloc) });
     return .{ .object = obj };
@@ -538,7 +538,7 @@ fn buildWebStatus(alloc: std.mem.Allocator, src: Source) !std.json.Value {
     try obj.put(alloc, "debug_enabled", .{ .bool = false });
     try obj.put(alloc, "channel_invalid", .{ .bool = false });
     try obj.put(alloc, "is_valid", .{ .bool = true });
-    try obj.put(alloc, "configured_type", .{ .string = if (src.type == .zip) "zip" else "web" });
+    try obj.put(alloc, "configured_type", .{ .string = src.type.name() });
     try obj.put(alloc, "info_tags", .{ .array = .init(alloc) });
     // NetDeploy keys.
     try obj.put(alloc, "name", .{ .string = src.name });

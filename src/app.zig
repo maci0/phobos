@@ -284,7 +284,7 @@ fn onJobQueued(ctx: *anyopaque) void {
 
 fn powerServiceAction(ctx: *anyopaque, alloc: std.mem.Allocator, action: []const u8, name: []const u8) !void {
     const app: *App = @ptrCast(@alignCast(ctx));
-    const kind = std.meta.stringToEnum(machine_component.ServiceAction, action) orelse return error.InvalidParams;
+    const kind = machine_component.ServiceAction.parse(action) orelse return error.InvalidParams;
     try app.machine_ctx.serviceActionLocked(alloc, kind, name);
 }
 

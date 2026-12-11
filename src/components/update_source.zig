@@ -26,6 +26,18 @@ pub const SourceType = enum {
     system,
     web,
     zip,
+
+    /// Config string (`type:` in `[update_manager <name>]`) → kind, null if
+    /// unknown. `system` is a valid kind (the built-in source); client
+    /// sections naming it are kept as system-type sources, not dropped.
+    pub fn parse(s: []const u8) ?SourceType {
+        return std.meta.stringToEnum(SourceType, s);
+    }
+
+    /// Moonraker `configured_type` string for this kind.
+    pub fn name(self: SourceType) []const u8 {
+        return @tagName(self);
+    }
 };
 
 /// A configured update source. The `moonraker`, `klipper` and `system` sources
@@ -107,14 +119,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         if (name.len == 0) continue;
         if (std.mem.eql(u8, name, "moonraker") or std.mem.eql(u8, name, "klipper")) continue;
         const typ_raw = cfg.get(sect, "type") orelse "git_repo";
-        const stype: SourceType = if (std.mem.eql(u8, typ_raw, "web"))
-            .web
-        else if (std.mem.eql(u8, typ_raw, "zip"))
-            .zip
-        else if (std.mem.eql(u8, typ_raw, "git_repo"))
-            .git_repo
-        else
-            continue;
+        const stype: SourceType = SourceType.parse(typ_raw) orelse continue;
         const repo = cfg.get(sect, "repo") orelse "";
         const origin = cfg.get(sect, "origin") orelse "";
         var owner: []const u8 = "?";
@@ -259,6 +264,41 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
         try cfg.parseString(body, "<test>");
         try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg));
     }
+}
+
+test "SourceType parse/name round-trip covers every variant" {
+    inline for (std.meta.tags(SourceType)) |tag| {
+        try testing.expectEqual(tag, SourceType.parse(tag.name()).?);
+        try testing.expectEqualStrings(tag.name(), tag.name());
+    }
+    try testing.expectEqual(null, SourceType.parse("bogus"));
+    try testing.expectEqual(null, SourceType.parse(""));
+    try testing.expectEqual(SourceType.system, SourceType.parse("system").?);
+}
+
+test "sourcesFromConfig keeps type: system client sections" {
+    var cfg = config_helper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[update_manager pkg]\ntype: system\n", "<test>");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    var found: ?Source = null;
+    for (sources) |s| if (std.mem.eql(u8, s.name, "pkg")) {
+        found = s;
+    };
+    try testing.expect(found != null);
+    try testing.expectEqual(SourceType.system, found.?.type);
+}
+
+test "fuzz SourceType parse: round-trips tag names, rejects others" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            if (SourceType.parse(&buf)) |tag| try testing.expectEqualStrings(&buf, tag.name());
+        }
+    }.run, .{});
 }
 
 test "fuzz validRelative: accepted paths are normalized relative paths" {

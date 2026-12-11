@@ -1869,7 +1869,22 @@ fn emitServiceState(ctx: *MachineCtx, alloc: std.mem.Allocator, name: []const u8
     };
 }
 
-pub const ServiceAction = enum { start, stop, restart };
+pub const ServiceAction = enum {
+    start,
+    stop,
+    restart,
+
+    /// Inverse of `name`; null for any other action word. Co-locating the
+    /// parse with the enum keeps the valid action set in one place (power
+    /// templates dispatch through `parse`, not a bare `stringToEnum`).
+    pub fn parse(s: []const u8) ?ServiceAction {
+        return std.meta.stringToEnum(ServiceAction, s);
+    }
+
+    pub fn name(self: ServiceAction) []const u8 {
+        return @tagName(self);
+    }
+};
 
 /// POST /machine/services/start → "ok"
 pub fn handleServiceStart(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -3314,6 +3329,24 @@ test "providerKind + supervisorState parsing" {
     try testing.expectEqualStrings("stopping", stopping[1]);
     const unk = supervisorState("");
     try testing.expectEqualStrings("unknown", unk[0]);
+}
+
+test "ServiceAction parse/name round-trip covers every variant" {
+    inline for (std.meta.tags(ServiceAction)) |tag| {
+        try testing.expectEqual(tag, ServiceAction.parse(tag.name()).?);
+    }
+    try testing.expectEqual(null, ServiceAction.parse("reload"));
+    try testing.expectEqual(null, ServiceAction.parse(""));
+}
+
+test "fuzz ServiceAction parse: round-trips tag names, rejects others" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            if (ServiceAction.parse(&buf)) |tag| try testing.expectEqualStrings(&buf, tag.name());
+        }
+    }.run, .{});
 }
 
 test "fuzz supervisorState: arbitrary output never crashes" {

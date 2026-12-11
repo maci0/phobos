@@ -168,10 +168,12 @@ pub const TokenType = enum {
     refresh,
 
     pub fn str(self: TokenType) []const u8 {
-        return switch (self) {
-            .access => "access",
-            .refresh => "refresh",
-        };
+        return @tagName(self);
+    }
+
+    /// Inverse of `str`; null for any other `token_type` claim value.
+    pub fn parse(s: []const u8) ?TokenType {
+        return std.meta.stringToEnum(TokenType, s);
     }
 };
 
@@ -310,7 +312,7 @@ pub fn decodeJwt(
     const payload = std.json.parseFromSlice(std.json.Value, alloc, payload_json, .{}) catch
         return error.InvalidClaims;
     const ttype = jsonStr(payload.value, "token_type") orelse return error.InvalidClaims;
-    if (!std.mem.eql(u8, ttype, expected_type.str())) return error.TokenTypeMismatch;
+    if (TokenType.parse(ttype) != expected_type) return error.TokenTypeMismatch;
     const iss = jsonStr(payload.value, "iss") orelse return error.InvalidClaims;
     if (!std.mem.eql(u8, iss, issuer)) return error.InvalidIssuer;
     const aud = jsonStr(payload.value, "aud") orelse return error.InvalidClaims;
@@ -2101,6 +2103,24 @@ test "decodeJwt: wrong token_type rejected" {
     const kp = try Ed25519.KeyPair.generateDeterministic(seed);
     const token = try generateJwt(a, "iss", "bob", "k", seed, .access, 1000, 3600);
     try testing.expectError(error.TokenTypeMismatch, decodeJwt(a, token, kp.public_key, .refresh, "iss", 1500, true));
+}
+
+test "TokenType parse/str round-trip covers every variant" {
+    inline for (std.meta.tags(TokenType)) |tag| {
+        try testing.expectEqual(tag, TokenType.parse(tag.str()).?);
+    }
+    try testing.expectEqual(null, TokenType.parse("ACCESS"));
+    try testing.expectEqual(null, TokenType.parse(""));
+}
+
+test "fuzz TokenType parse: round-trips str values" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            if (TokenType.parse(&buf)) |tag| try testing.expectEqualStrings(&buf, tag.str());
+        }
+    }.run, .{});
 }
 
 test "decodeJwt: tampered signature rejected" {
