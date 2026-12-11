@@ -120,7 +120,7 @@ pub fn cachedRelease(cache: std.json.Value) ?Release {
     const version = text(cache, "remote_version") catch return null;
     if (std.mem.eql(u8, version, "?")) return null;
     const info = cache.object.get("dl_info") orelse return null;
-    if (info != .array or info.array.items.len != 3 or info.array.items[0] != .string or info.array.items[2] != .integer or info.array.items[2].integer < 0) return null;
+    if (info != .array or info.array.items.len != 3 or info.array.items[0] != .string or info.array.items[2] != .integer or info.array.items[2].integer <= 0 or info.array.items[2].integer > max_archive) return null;
     const url = info.array.items[0].string;
     if (!urlAllowed(url)) return null;
     return .{ .version = version, .url = url, .size = @intCast(info.array.items[2].integer) };

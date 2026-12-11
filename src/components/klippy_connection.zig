@@ -159,14 +159,17 @@ const FrameRoute = struct {
     id: std.json.Value = .null,
 };
 
-/// A JSON number (int or float) as f64; null for absent/non-numeric.
+/// A JSON number (int or float) as f64; null for absent/non-numeric or
+/// non-finite (a peer sending 1e400 parses as +inf, which must not reach
+/// temperature history, where it has no JSON form).
 fn numField(obj: std.json.ObjectMap, key: []const u8) ?f64 {
     const v = obj.get(key) orelse return null;
-    return switch (v) {
+    const n = switch (v) {
         .float => |f| f,
-        .integer => |i| @floatFromInt(i),
-        else => null,
+        .integer => |i| @as(f64, @floatFromInt(i)),
+        else => return null,
     };
+    return if (std.math.isFinite(n)) n else null;
 }
 
 /// Serialize client `params` to JSON in `alloc` ("" for null), rejecting

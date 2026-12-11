@@ -1496,7 +1496,7 @@ const NetSample = struct {
 /// Bytes/sec between two cumulative totals over `dt` seconds. Returns 0 for a
 /// non-positive interval or a counter reset/rollover (cur < prev).
 fn computeBandwidth(prev_total: u64, cur_total: u64, dt: f64) f64 {
-    if (dt <= 0) return 0;
+    if (!std.math.isFinite(dt) or dt <= 0) return 0;
     if (cur_total < prev_total) return 0;
     return @as(f64, @floatFromInt(cur_total - prev_total)) / dt;
 }

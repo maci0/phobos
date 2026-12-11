@@ -176,6 +176,9 @@ pub const JobQueueCtx = struct {
     /// negative value must not become a negative duration.
     pub fn setTransitionConfig(self: *JobQueueCtx, gcode: ?[]const u8, delay: f64) void {
         self.transition_gcode = gcode;
+        // Config floats can be inf/nan/negative (parseFloat accepts them);
+        // lossyCast would saturate inf to a ~292-year stall. Non-finite or
+        // negative delays mean no delay; huge finite delays clamp to one day.
         self.transition_delay = if (!std.math.isFinite(delay) or delay < 0) 0 else @min(delay, std.time.s_per_day);
     }
 

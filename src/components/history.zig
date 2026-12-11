@@ -202,11 +202,13 @@ pub const AuxField = struct {
             return;
         }
         switch (self.strategy) {
-            .maximum => if (v > self.total) {
+            .maximum => if (!self.has_totals_value or v > self.total) {
                 self.total = v;
+                self.has_totals_value = true;
             },
-            .minimum => if (!self.has_value) {} else if (self.total == 0 or v < self.total) {
+            .minimum => if (!self.has_value) {} else if (!self.has_totals_value or v < self.total) {
                 self.total = v;
+                self.has_totals_value = true;
             },
             else => self.total += v,
         }
@@ -622,20 +624,20 @@ pub const HistoryCtx = struct {
             .string => |s| s,
             else => "",
         } else "";
-        const stored_td: f64 = switch (stored.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
+        const stored_td: f64 = finiteOrZero(switch (stored.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
             .float => |f| f,
-            .integer => |i| @floatFromInt(i),
+            .integer => |i| @as(f64, @floatFromInt(i)),
             else => 0.0,
-        };
+        });
         const pstat_fn = if (pstats.get("filename")) |v| switch (v) {
             .string => |s| s,
             else => "",
         } else "";
-        const pstat_td: f64 = switch (pstats.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
+        const pstat_td: f64 = finiteOrZero(switch (pstats.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
             .float => |f| f,
-            .integer => |i| @floatFromInt(i),
+            .integer => |i| @as(f64, @floatFromInt(i)),
             else => 0.0,
-        };
+        });
         if (!std.mem.eql(u8, stored_fn, pstat_fn) or pstat_td < stored_td) {
             p = .empty;
         }
@@ -648,21 +650,21 @@ pub const HistoryCtx = struct {
         }
 
         const end_time = self.nowSecs();
-        const total_duration: f64 = switch (p.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
+        const total_duration: f64 = finiteOrZero(switch (p.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
             .float => |f| f,
-            .integer => |i| @floatFromInt(i),
+            .integer => |i| @as(f64, @floatFromInt(i)),
             else => 0.0,
-        };
-        const print_duration: f64 = switch (p.get("print_duration") orelse std.json.Value{ .float = 0.0 }) {
+        });
+        const print_duration: f64 = finiteOrZero(switch (p.get("print_duration") orelse std.json.Value{ .float = 0.0 }) {
             .float => |f| f,
-            .integer => |i| @floatFromInt(i),
+            .integer => |i| @as(f64, @floatFromInt(i)),
             else => 0.0,
-        };
-        const filament_used: f64 = switch (p.get("filament_used") orelse std.json.Value{ .float = 0.0 }) {
+        });
+        const filament_used: f64 = finiteOrZero(switch (p.get("filament_used") orelse std.json.Value{ .float = 0.0 }) {
             .float => |f| f,
-            .integer => |i| @floatFromInt(i),
+            .integer => |i| @as(f64, @floatFromInt(i)),
             else => 0.0,
-        };
+        });
         const filename = if (p.get("filename")) |v| switch (v) {
             .string => |s| s,
             else => "unknown",
@@ -747,11 +749,12 @@ pub const HistoryCtx = struct {
 
         const addTotal = struct {
             fn numeric(v: std.json.Value) f64 {
-                return switch (v) {
+                const n = switch (v) {
                     .float => |f| f,
-                    .integer => |i| @floatFromInt(i),
+                    .integer => |i| @as(f64, @floatFromInt(i)),
                     else => 0.0,
                 };
+                return finiteOrZero(n);
             }
             fn add(obj: *std.json.ObjectMap, a: std.mem.Allocator, key: []const u8, delta: f64) !void {
                 if (obj.get(key)) |v| try obj.put(a, key, .{ .float = numeric(v) + delta });
@@ -794,6 +797,12 @@ fn buildBaseTotals(alloc: std.mem.Allocator) !std.json.Value {
         try obj.put(alloc, k, .{ .float = v });
     }
     return .{ .object = obj };
+}
+
+/// Non-finite peer/store numbers (JSON `1e400` parses as +inf) have no JSON
+/// form and would poison persisted durations/totals if copied through.
+fn finiteOrZero(v: f64) f64 {
+    return if (std.math.isFinite(v)) v else 0.0;
 }
 
 /// Load totals from store, falling back to base totals on miss.
@@ -1351,6 +1360,23 @@ test "history aux fields: record → job auxiliary_data → totals" {
 
     ctx.resetAuxTotals();
     try testing.expectEqual(@as(f64, 0), (try ctx.buildAuxTotals(a)).items[0].object.get("total").?.float);
+}
+
+test "history aux cross-job min/max keep 0 and negative extremes" {
+    var f: AuxField = .{ .provider = "chamber", .name = "t", .field = "temperature", .units = "C", .strategy = .minimum };
+    for ([_]f64{ 5, 0, 3 }) |v| {
+        f.resetJob();
+        f.record(v);
+        f.accumulateTotal();
+    }
+    try testing.expectEqual(@as(f64, 0), f.total);
+    var m: AuxField = .{ .provider = "chamber", .name = "t", .field = "temperature", .units = "C", .strategy = .maximum };
+    for ([_]f64{ -10, -20 }) |v| {
+        m.resetJob();
+        m.record(v);
+        m.accumulateTotal();
+    }
+    try testing.expectEqual(@as(f64, -10), m.total);
 }
 
 test "history auxiliary allocation failures preserve complete totals" {

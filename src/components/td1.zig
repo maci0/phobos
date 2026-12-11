@@ -48,6 +48,7 @@ pub fn parseTd1Line(line: []const u8) ?ParsedTd1Line {
     }
     if (n < 6) return null;
     const td = std.fmt.parseFloat(f64, std.mem.trim(u8, fields[4], " \t\r\n")) catch return null;
+    if (!std.math.isFinite(td)) return null;
     return .{ .td = td, .color = std.mem.trim(u8, fields[5], " \t\r\n") };
 }
 
