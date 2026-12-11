@@ -2,6 +2,14 @@
 # Build static ReleaseFast artifacts and check their ELF architecture and float ABI.
 set -euo pipefail
 export LC_ALL=C
+export TZ=UTC
+# Honor SOURCE_DATE_EPOCH when set by the caller; otherwise derive a stable
+# epoch from HEAD so embedded timestamps do not depend on wall-clock time.
+if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
+    SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
+    export SOURCE_DATE_EPOCH
+fi
+PINNED_ZIG_VERSION=0.17.1
 
 BUILD_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
@@ -29,7 +37,7 @@ Build every profile in ReleaseFast by default, or select profiles from:
 
 Outputs must stay below the checkout's ignored .scratch directory.
 --verify-only checks existing artifacts without compiling or executing them.
-ZIG selects the compiler; BUILD_JOBS defaults to 2; BUILD_TIMEOUT_SECONDS to 600.
+ZIG selects the compiler (must report version 0.17.1); BUILD_JOBS defaults to 2; BUILD_TIMEOUT_SECONDS to 600.
 armv7-softfp-c uses VFPv3-D32 in C and software floating point in Zig.
 USAGE
 }
@@ -126,7 +134,12 @@ done < build.zig.zon
 ((${#SELECTED[@]})) || SELECTED=("${PROFILES[@]}")
 for selected in "${SELECTED[@]}"; do profile "$selected"; done
 for tool in readelf sha256sum realpath timeout; do command -v "$tool" >/dev/null || fail "required command missing: $tool"; done
-if ! $VERIFY_ONLY; then command -v "$ZIG" >/dev/null || fail "compiler not found: $ZIG"; fi
+ZIG_VERSION=
+if ! $VERIFY_ONLY; then
+    command -v "$ZIG" >/dev/null || fail "compiler not found: $ZIG"
+    ZIG_VERSION=$("$ZIG" version 2>/dev/null || true)
+    [[ $ZIG_VERSION == "$PINNED_ZIG_VERSION" ]] || fail "compiler must be Zig $PINNED_ZIG_VERSION (found '${ZIG_VERSION:-unknown}'); set ZIG to the pinned toolchain"
+fi
 OUTPUT=$(realpath -m -- "${OUTPUT:-$BUILD_ROOT/.scratch/release-v$VERSION}")
 case "$OUTPUT/" in "$BUILD_ROOT"/.scratch/*) ;; *) fail 'output must be below this checkout .scratch directory' ;; esac
 if $VERIFY_ONLY; then
@@ -136,8 +149,23 @@ else
 fi
 manifest=$(mktemp "$OUTPUT/.SHA256SUMS.XXXXXX")
 metadata=$(mktemp "$OUTPUT/.profiles.XXXXXX")
-trap 'rm -f -- "$manifest" "$metadata"' EXIT
+buildinfo=$(mktemp "$OUTPUT/.buildinfo.XXXXXX")
+trap 'rm -f -- "$manifest" "$metadata" "$buildinfo"' EXIT
 printf 'profile\ttarget\tcpu\tc_softfp\tasset\n' > "$metadata"
+# Buildinfo manifest: enough to attempt a faithful rebuild (toolchain,
+# inputs, epoch). Written only on a real build; verify-only leaves the
+# recorded bundle untouched.
+if ! $VERIFY_ONLY; then
+    {
+        printf 'zig_version=%s\n' "$ZIG_VERSION"
+        printf 'source_date_epoch=%s\n' "$SOURCE_DATE_EPOCH"
+        printf 'package_version=%s\n' "$VERSION"
+        printf 'git_commit=%s\n' "$(git rev-parse HEAD 2>/dev/null || printf 'unknown')"
+        printf 'lc_all=%s\n' "$LC_ALL"
+        printf 'tz=%s\n' "$TZ"
+        printf 'profiles=%s\n' "${SELECTED[*]}"
+    } > "$buildinfo"
+fi
 if ! $VERIFY_ONLY; then rm -f -- "$OUTPUT/SHA256SUMS"; fi
 for selected in "${SELECTED[@]}"; do
     profile "$selected"
@@ -169,6 +197,7 @@ done
 if ! $VERIFY_ONLY; then
     mv -- "$manifest" "$OUTPUT/SHA256SUMS"
     mv -- "$metadata" "$OUTPUT/profiles.tsv"
+    mv -- "$buildinfo" "$OUTPUT/buildinfo.txt"
 fi
 (cd -- "$OUTPUT" && sha256sum --check SHA256SUMS)
 printf 'artifacts: %s\n' "$OUTPUT"

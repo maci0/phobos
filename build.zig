@@ -39,12 +39,24 @@ pub fn build(b: *std.Build) void {
                 .optimize = o,
                 .link_libc = true,
                 .strip = strip,
+                // Explicit hardening (musl defaults already enable these;
+                // pin them so a default change cannot silently drop
+                // PIE/stack-protector from shipped binaries).
+                .pic = true,
+                .stack_protector = true,
                 // Keep frame pointers when unstripped (profiling/tests) so perf's
                 // frame-pointer call-graph unwinds cleanly for flamegraphs.
                 .omit_frame_pointer = strip,
             });
             addVendoredSqlite(bb, m, c_softfp);
-            const c_flags: []const []const u8 = if (c_softfp) &.{ "-std=c11", "-mfloat-abi=softfp" } else &.{"-std=c11"};
+            // Map the absolute checkout path out of C debug info (__FILE__,
+            // assert paths) so a build from another directory is
+            // byte-identical. Zig adds these itself only under --seed=0
+            // (reproducible-build mode); make every build explicit.
+            const build_root = bb.root.root_dir.path orelse ".";
+            const prefix_map = bb.allocator.print("-ffile-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
+            const debug_prefix_map = bb.allocator.print("-fdebug-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
+            const c_flags: []const []const u8 = if (c_softfp) &.{ "-std=c11", "-mfloat-abi=softfp", prefix_map, debug_prefix_map } else &.{ "-std=c11", prefix_map, debug_prefix_map };
             m.addCSourceFile(.{ .file = bb.path("src/disk_usage.c"), .flags = c_flags });
             m.addCSourceFile(.{ .file = bb.path("src/local_time.c"), .flags = c_flags });
             m.addOptions("build_options", opts);
@@ -59,16 +71,21 @@ pub fn build(b: *std.Build) void {
     exe.lto = releaseLtoMode(optimize, softfp);
     b.installArtifact(exe);
 
+    const build_root = b.root.root_dir.path orelse ".";
+    const probe_prefix_map = b.allocator.print("-ffile-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
+    const probe_debug_prefix_map = b.allocator.print("-fdebug-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
     const float_probe_module = b.createModule(.{
         .root_source_file = b.path("tests/fixtures/float_abi_probe.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .strip = release,
+        .pic = true,
+        .stack_protector = true,
     });
     float_probe_module.addCSourceFile(.{
         .file = b.path("tests/fixtures/float_abi_probe.c"),
-        .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp" } else &.{"-std=c11"},
+        .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", probe_prefix_map, probe_debug_prefix_map },
     });
     const float_probe = b.addExecutable(.{ .name = "float-abi-probe", .root_module = float_probe_module });
     float_probe.lto = releaseLtoMode(optimize, softfp);
@@ -76,8 +93,8 @@ pub fn build(b: *std.Build) void {
 
     // `zig build test --fuzz` runs the std.testing.fuzz harnesses in this
     // artifact with coverage-guided input.
-    const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-    timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp" } else &.{"-std=c11"} });
+    const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true, .stack_protector = true });
+    timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", probe_prefix_map, probe_debug_prefix_map } });
     const timezone_probe = b.addExecutable(.{ .name = "local-time-probe", .root_module = timezone_probe_module });
     const test_opts = b.addOptions();
     test_opts.addOption([]const u8, "moonraker_version", moonraker_version);
