@@ -1647,6 +1647,76 @@ test "database item handlers preserve array key segments on both backends" {
     }
 }
 
+test "fuzz backup/restore/compact/debug handlers: arbitrary filenames never escape the backup dir" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+            const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+            var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+            defer sqlite.deinit();
+            try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
+            var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir, .enable_database_debug = true };
+            _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"real\",\"_method\":\"POST\"}"), a);
+
+            var buf: [32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const alphabet = "abc019._-/TMPtmp\\\x00\xff";
+            var fbuf: [24]u8 = undefined;
+            for (buf[0..fbuf.len], 0..) |b, i| fbuf[i] = alphabet[b % alphabet.len];
+            const flen = buf[0] % (fbuf.len + 1);
+            const field = fbuf[0..flen];
+            const filename: []const u8 = if (buf[1] & 1 == 0) "real" else field;
+
+            var params: std.json.ObjectMap = .empty;
+            try params.put(a, "filename", .{ .string = filename });
+            try params.put(a, "_method", switch (buf[2] % 4) {
+                0 => .{ .string = "POST" },
+                1 => .{ .string = "DELETE" },
+                2 => .{ .string = field },
+                else => .{ .integer = @intCast(buf[3]) },
+            });
+            try params.put(a, "namespace", .{ .string = field });
+            try params.put(a, "key", .{ .string = field });
+            try params.put(a, "table", .{ .string = field });
+            var arr: std.json.Array = .init(a);
+            try arr.append(.{ .string = field });
+            try params.put(a, "keys", .{ .array = arr });
+            try params.put(a, "value", .{ .string = field });
+            const v: std.json.Value = .{ .object = params };
+
+            const handlers = [_]*const fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value{
+                handleBackup, handleRestore, handleCompact,
+                handleListDebug, handleGetItemDebug, handlePostItemDebug,
+                handleDeleteItemDebug, handleTableDebug,
+            };
+            for (handlers) |h| {
+                if (h(@ptrCast(&ctx), v, a)) |result| {
+                    const text = std.json.Stringify.valueAlloc(a, result, .{}) catch continue;
+                    _ = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return error.TestUnexpectedResult;
+                } else |_| {}
+            }
+
+            const listed = try handleList(@ptrCast(&ctx), .null, a);
+            for (listed.object.get("backups").?.array.items) |b| {
+                try testing.expect(backupFilenameValid(b.string));
+                try testing.expect(std.mem.indexOfScalar(u8, b.string, '/') == null);
+                const p = try std.fs.path.join(a, &.{ bdir, b.string });
+                const st = try std.Io.Dir.cwd().statFile(testing.io, p, .{});
+                try testing.expectEqual(.file, st.kind);
+            }
+            const rs = handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"real\"}"), a) catch null;
+            if (rs) |_| {
+                try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz requestKey: typed segments preserve names or fail before storage" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {

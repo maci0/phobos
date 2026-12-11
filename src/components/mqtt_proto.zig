@@ -939,6 +939,52 @@ test "fuzz encodePublish/ack: round-trip topic, payload and packet id" {
     }.run, .{});
 }
 
+test "fuzz topic validators: accepted names never contain wildcards or NUL and stay encodable" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var buf: [96]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const alphabet = "ab/+# \x00\xff\x01";
+            var tbuf: [48]u8 = undefined;
+            for (buf[0..tbuf.len], 0..) |b, i| tbuf[i] = alphabet[b % alphabet.len];
+            const n = @as(usize, buf[0]) % (tbuf.len + 1);
+            const topic = tbuf[0..n];
+
+            const name_ok = validateTopicName(topic) catch null;
+            const filter_ok = validateTopicFilter(topic) catch null;
+
+            if (name_ok != null) {
+                try testing.expect(topic.len > 0);
+                try testing.expect(std.mem.indexOfAny(u8, topic, "+#") == null);
+                try testing.expect(std.mem.indexOfScalar(u8, topic, 0) == null);
+                const pkt = try encodePublish(testing.allocator, .v311, topic, "", 0, false, 0);
+                defer testing.allocator.free(pkt);
+                var body: std.ArrayList(u8) = .empty;
+                defer body.deinit(testing.allocator);
+                const dec = try decodeAll(pkt, &body);
+                try testing.expectEqualSlices(u8, topic, (try readStr(dec.body, 2)).s);
+                try testing.expect(filter_ok != null);
+            }
+            if (filter_ok != null) {
+                try testing.expect(topic.len > 0);
+                try testing.expect(std.mem.indexOfScalar(u8, topic, 0) == null);
+                var it = std.mem.splitScalar(u8, topic, '/');
+                while (it.next()) |level| {
+                    if (std.mem.indexOfScalar(u8, level, '#') != null) {
+                        try testing.expectEqualStrings("#", level);
+                        try testing.expect(it.peek() == null);
+                    }
+                    if (std.mem.indexOfScalar(u8, level, '+') != null) {
+                        try testing.expectEqualStrings("+", level);
+                    }
+                }
+                const pkt = try encodeSubscribe(testing.allocator, .v311, 1, topic, 0);
+                defer testing.allocator.free(pkt);
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz encodeSubscribe: filter round-trips" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {

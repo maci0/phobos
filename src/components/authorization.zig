@@ -3053,6 +3053,82 @@ test "fuzz authenticateRequest: arbitrary creds never crash" {
     }.run, .{});
 }
 
+test "fuzz auth handlers: arbitrary params never crash and replies stay serializable" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var ctx = try mkCtx(testing.allocator, &mem);
+            defer ctx.deinit();
+
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+
+            const seeded = handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alice\",\"password\":\"secret\"}"), a) catch return;
+            const seeded_token = seeded.object.get("token").?.string;
+
+            const alphabet = "abcXYZ019._- /\x00\xff\u{85}\u{202e}";
+            var fbuf: [48]u8 = undefined;
+            for (buf[0..fbuf.len], 0..) |b, i| fbuf[i] = alphabet[b % alphabet.len];
+            const flen = buf[0] % (fbuf.len + 1);
+            const field = fbuf[0..flen];
+
+            var params: std.json.ObjectMap = .empty;
+            try params.put(a, "username", .{ .string = if (buf[1] & 1 == 0) "alice" else field });
+            try params.put(a, "password", .{ .string = if (buf[2] & 1 == 0) "secret" else field });
+            try params.put(a, "new_password", .{ .string = field });
+            try params.put(a, "refresh_token", .{ .string = seeded_token });
+            try params.put(a, "_current_user", switch (buf[3] % 4) {
+                0 => .{ .string = "alice" },
+                1 => .{ .string = field },
+                2 => .{ .integer = @intCast(buf[4]) },
+                else => .null,
+            });
+            try params.put(a, "_remote_ip", switch (buf[5] % 3) {
+                0 => .{ .string = "127.0.0.1" },
+                1 => .{ .string = field },
+                else => .{ .bool = true },
+            });
+            try params.put(a, "_method", switch (buf[6] % 3) {
+                0 => .{ .string = "POST" },
+                1 => .{ .string = field },
+                else => .{ .integer = @intCast(buf[7]) },
+            });
+            if (buf[8] & 1 == 0) _ = params.orderedRemove("username");
+            if (buf[9] & 1 == 0) _ = params.orderedRemove("password");
+
+            const v: std.json.Value = .{ .object = params };
+
+            const handlers = [_]*const fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value{
+                handleLogin,         handleLogout,      handleRefreshJwt,  handleInfo,
+                handleUserGet,       handleUserPost,    handleUserDelete,  handleUsersList,
+                handlePasswordReset, handleGetApiKey,   handlePostApiKey,  handleOneshot,
+                handleApiKeyDispatch,
+            };
+            for (handlers) |h| {
+                if (h(@ptrCast(&ctx), v, a)) |result| {
+                    const text = std.json.Stringify.valueAlloc(a, result, .{}) catch continue;
+                    const parsed = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return error.TestUnexpectedResult;
+                    _ = parsed;
+                } else |_| {}
+            }
+            for (handlers) |h| {
+                _ = h(@ptrCast(&ctx), .null, a) catch {};
+            }
+            if (ctx.users.getPtr("alice") != null) {
+                const login = handleLogin(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alice\",\"password\":\"secret\"}"), a) catch null;
+                if (login) |l| {
+                    const tok = l.object.get("token").?.string;
+                    try testing.expectEqualStrings("alice", validateJwt(&ctx, a, tok).?);
+                }
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz base32Encode: never overruns; only alphabet chars" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
