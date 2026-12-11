@@ -33,7 +33,7 @@ jobs:
       - name: Install shell-check dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y ripgrep shellcheck ffmpeg jq
+          sudo apt-get install --no-install-recommends -y ripgrep shellcheck jq
           sudo scripts/install-vegeta.sh
       # Single source of truth: scripts/check.sh mirrors this job locally.
       # It installs the pinned Vegeta into .scratch when missing.
