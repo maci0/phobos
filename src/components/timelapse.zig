@@ -137,7 +137,9 @@ pub const Timelapse = struct {
     blocked: [@typeInfo(Settings).@"struct".field_names.len]bool = @splat(false),
     frame_path: [:0]const u8 = "",
     output_path: [:0]const u8 = "",
-    ffmpeg: []const u8 = "/usr/bin/ffmpeg",
+    // Bare name resolves via PATH (default exec search); `configure`
+    // falls back to `/usr/bin/ffmpeg` when `ffmpeg` is off PATH.
+    ffmpeg: []const u8 = "ffmpeg",
     ffmpeg_owned: bool = false,
     render_timeout: f64 = 3600,
     operation: Operation = .idle,
@@ -190,7 +192,15 @@ pub const Timelapse = struct {
         if (std.mem.find(u8, s.snapshoturl, "://") == null)
             s.snapshoturl = try a.print("http://localhost{s}{s}", .{ if (std.mem.startsWith(u8, s.snapshoturl, "/")) "" else "/", s.snapshoturl });
         try validate(s);
-        self.ffmpeg = try self.gpa.dupe(u8, cfg.get("timelapse", "ffmpeg_binary_path") orelse self.ffmpeg);
+        self.ffmpeg = try self.gpa.dupe(u8, cfg.get("timelapse", "ffmpeg_binary_path") orelse blk: {
+            // No configured path: keep bare `ffmpeg` (PATH-resolved by
+            // `std.process.run`) unless it only exists at the absolute
+            // location (chroot case with a stripped PATH, as in
+            // machine.zig's ip fallback). `access` on the bare name
+            // checks the cwd, not PATH, so existence alone is not proof.
+            Io.Dir.cwd().access(self.io, "/usr/bin/ffmpeg", .{}) catch break :blk self.ffmpeg;
+            break :blk "/usr/bin/ffmpeg";
+        });
         self.ffmpeg_owned = true;
         if (cfg.get("timelapse", "render_timeout") != null) self.render_timeout = try cfg.getFloat("timelapse", "render_timeout");
         if (!std.math.isFinite(self.render_timeout) or self.render_timeout <= 0 or self.render_timeout > max_render_seconds) return error.InvalidConfig;

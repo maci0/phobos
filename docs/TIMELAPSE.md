@@ -9,11 +9,12 @@ encoding uses an installed FFmpeg executable with H.264 support.
 [timelapse]
 frame_path: /tmp/timelapse
 output_path: ~/timelapse
-ffmpeg_binary_path: /usr/bin/ffmpeg
+ffmpeg_binary_path: ffmpeg
 render_timeout: 3600
 ```
 
-These are the defaults. Relative paths resolve under the data directory; `~/`
+These are the defaults. Unset `ffmpeg_binary_path` resolves `ffmpeg` via
+`PATH`, falling back to `/usr/bin/ffmpeg` when that exists. Relative paths resolve under the data directory; `~/`
 uses the startup home directory. On a printer where `/tmp` is RAM-backed,
 choose a persistent frame directory if snapshots would consume too much RAM.
 The output and frame directories must differ. The file manager exposes

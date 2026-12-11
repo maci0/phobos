@@ -121,7 +121,9 @@ def component_from_path(path: str, source_root: str) -> str:
     ``server.py``                               -> ``server``
     """
     rel = os.path.relpath(path, source_root)
-    parts = rel.split(os.sep)
+    # Split on both separators: a path/root given with '/' on Windows
+    # (or '\\' fed to a POSIX host) must not collapse into one component.
+    parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
     if parts and parts[0] == "components":
         parts = parts[1:]
     if not parts:
@@ -411,6 +413,8 @@ class _Visitor:
 
     def _src(self, node: ts.Node) -> str:
         rel = os.path.relpath(self.path, self.source_root)
+        # Record sources with '/' so dumps are identical on every host.
+        rel = rel.replace(os.sep, "/")
         return f"{rel}:{node.start_point[0] + 1}"
 
     def _resolve_str(self, node: ts.Node | None) -> Any:

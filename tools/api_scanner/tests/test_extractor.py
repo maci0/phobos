@@ -46,6 +46,25 @@ def test_nested_component_name():
     assert v.endpoints[0].component == "file_manager"
 
 
+def test_component_from_path_separator_independent():
+    # '/' and '\\' spellings must derive the same component on any host.
+    from api_scanner.extractor import component_from_path
+
+    cases = [
+        "components/file_manager/file_manager.py",
+        "components\\file_manager\\file_manager.py",
+        "root/components/file_manager/file_manager.py",
+        "components/machine.py",
+        "components\\machine.py",
+        "server.py",
+    ]
+    got = [
+        component_from_path(p, "root" if p.startswith("root") else ".")
+        for p in cases
+    ]
+    assert got == ["file_manager"] * 3 + ["machine"] * 2 + ["server"]
+
+
 def test_multi_verb_endpoint_prefixes_methods():
     src = (
         "self.server.register_endpoint(\n"

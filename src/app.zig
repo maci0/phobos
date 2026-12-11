@@ -1895,8 +1895,13 @@ pub const App = struct {
         var credentials = try mqtt_credentials.load(self.alloc, aio, self.datadir, self.mqtt_ctx.home_directory, cfg);
         defer credentials.deinit();
         var host_buf: [64]u8 = undefined; // HOST_NAME_MAX
-        const instance_name = cfg.get("mqtt", "instance_name") orelse
-            std.mem.trim(u8, try std.Io.Dir.cwd().readFile(aio, "/proc/sys/kernel/hostname", &host_buf), &std.ascii.whitespace);
+        // `/proc` is absent in some chroots; a missing hostname file must
+        // not abort `[mqtt]` loading (other host probes here tolerate it).
+        const instance_name = cfg.get("mqtt", "instance_name") orelse blk: {
+            const host = std.Io.Dir.cwd().readFile(aio, "/proc/sys/kernel/hostname", &host_buf) catch "";
+            const trimmed = std.mem.trim(u8, host, &std.ascii.whitespace);
+            break :blk if (trimmed.len == 0) "phobos" else trimmed;
+        };
         try self.mqtt_ctx.setConfig(.{
             .address = address,
             .protocol = protocol,
