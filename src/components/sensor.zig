@@ -411,14 +411,24 @@ pub const SensorCtx = struct {
     pub fn addSensor(self: *SensorCtx, sensor_id: []const u8, cfg: SensorConfig) !*Sensor {
         var s = try Sensor.init(self.gpa, sensor_id, cfg);
         errdefer s.deinit(self.gpa);
-        const old_fields = if (self.history_ctx) |history| history.aux_fields.items.len else 0;
-        errdefer if (self.history_ctx) |history| history.truncateAuxFields(old_fields);
-        if (self.history_ctx) |history| if (s.metadata) |metadata| {
+        // Replacing a sensor supersedes its prior history fields: drop the
+        // replaced sensor's fields (same id) before registering the new
+        // set, so re-registration cannot collide (DuplicateField) and
+        // stale fields cannot accumulate. On registration failure the
+        // errdefer trims to the pre-call count; the prior sensor in the
+        // map is untouched (publish happens below).
+        const history = self.history_ctx;
+        const old_fields = if (history) |h| h.aux_fields.items.len else 0;
+        errdefer if (history) |h| h.truncateAuxFields(old_fields);
+        if (history) |h| if (self.sensors.getPtr(sensor_id)) |prior| if (prior.metadata) |pm| {
+            for (pm.fields.items) |value| h.removeAuxFieldsForProvider(value.object.get("provider").?.string);
+        };
+        if (history) |h| if (s.metadata) |metadata| {
             for (metadata.fields.items) |value| {
                 const field = value.object;
                 const units = field.get("units").?;
                 const precision = field.get("precision").?;
-                try history.registerAuxFieldOptions(
+                try h.registerAuxFieldOptions(
                     field.get("provider").?.string,
                     field.get("field").?.string,
                     field.get("parameter").?.string,
@@ -1337,6 +1347,36 @@ test "sensor metadata registration rolls back all history fields on allocation f
             try testing.expectEqual(@as(usize, 2), sensor.metadata.?.fields.items.len);
         }
     }.run, .{&cfg});
+}
+
+test "sensor replacement removes the prior sensor's history fields" {
+    var cfg = confighelper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\nhistory_field_values:\n  parameter = temp\n  strategy = collect\n", "sensor.cfg");
+    var cfg2 = confighelper.ConfigParser.init(testing.allocator);
+    defer cfg2.deinit();
+    try cfg2.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\n", "sensor2.cfg");
+    var history = @import("history.zig").HistoryCtx{
+        .clock_io = testing.io,
+        .store = undefined,
+        .bus = undefined,
+        .io = null,
+        .current_job_id = null,
+        .job_user = "",
+        .gpa = testing.allocator,
+    };
+    defer history.deinit();
+    var ctx = SensorCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.history_ctx = &history;
+    _ = try ctx.addSensor("env", .{ .type = "mqtt", .config = &cfg, .section = "sensor env" });
+    try testing.expectEqual(@as(usize, 2), history.aux_fields.items.len);
+    _ = try ctx.addSensor("env", .{ .type = "mqtt", .config = &cfg, .section = "sensor env" });
+    try testing.expectEqual(@as(usize, 2), history.aux_fields.items.len);
+    _ = try ctx.addSensor("env", .{ .type = "mqtt", .config = &cfg2, .section = "sensor env" });
+    try testing.expectEqual(@as(usize, 1), history.aux_fields.items.len);
+    try testing.expectEqualStrings("max", history.aux_fields.items[0].name);
+    try testing.expectEqual(@as(usize, 1), ctx.sensors.count());
 }
 
 test "extended sensor metadata preserves option order and groups history fields by parameter" {

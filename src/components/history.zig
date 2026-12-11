@@ -85,6 +85,10 @@ pub const AuxOptions = struct {
     sensor_config: bool = false,
 };
 const max_collected_values = 100;
+/// Hard cap on registered aux fields. Config can name many `[sensor]` /
+/// `[history_field]` sections; without a bound a typo'd config claims
+/// unbounded gpa memory (each `.collect` field also allocates a ring).
+pub const max_aux_fields: usize = 512;
 
 fn auxRounded(value: f64, precision: ?i64) f64 {
     const digits = precision orelse return value;
@@ -318,17 +322,38 @@ pub const HistoryCtx = struct {
         self.aux_fields.deinit(self.gpa);
     }
 
+    fn freeAuxField(self: *HistoryCtx, f: AuxField) void {
+        self.gpa.free(f.provider);
+        self.gpa.free(f.name);
+        self.gpa.free(f.field);
+        if (f.units) |u| self.gpa.free(u);
+        if (f.options.description) |description| self.gpa.free(description);
+        if (f.collected) |values| self.gpa.destroy(values);
+    }
+
     /// Roll back registrations after a sensor fails to configure.
+    /// `count` may exceed the current length when the caller already
+    /// removed prior fields before registering; clamp instead of slicing
+    /// past the end.
     pub fn truncateAuxFields(self: *HistoryCtx, count: usize) void {
-        for (self.aux_fields.items[count..]) |f| {
-            self.gpa.free(f.provider);
-            self.gpa.free(f.name);
-            self.gpa.free(f.field);
-            if (f.units) |u| self.gpa.free(u);
-            if (f.options.description) |description| self.gpa.free(description);
-            if (f.collected) |values| self.gpa.destroy(values);
+        const keep = @min(count, self.aux_fields.items.len);
+        for (self.aux_fields.items[keep..]) |f| self.freeAuxField(f);
+        self.aux_fields.shrinkRetainingCapacity(keep);
+    }
+
+    /// Remove every field registered by `provider`. A replaced sensor
+    /// re-registers under the same provider; leaving the prior fields
+    /// behind would grow the list without bound and collide on re-add.
+    pub fn removeAuxFieldsForProvider(self: *HistoryCtx, provider: []const u8) void {
+        self.lockAux();
+        defer self.unlockAux();
+        var i: usize = 0;
+        while (i < self.aux_fields.items.len) {
+            if (std.mem.eql(u8, self.aux_fields.items[i].provider, provider)) {
+                self.freeAuxField(self.aux_fields.items[i]);
+                _ = self.aux_fields.swapRemove(i);
+            } else i += 1;
         }
-        self.aux_fields.shrinkRetainingCapacity(count);
     }
 
     /// Register a sensor-provided auxiliary history field.
@@ -338,6 +363,7 @@ pub const HistoryCtx = struct {
 
     pub fn registerAuxFieldOptions(self: *HistoryCtx, provider: []const u8, name: []const u8, field: []const u8, units: ?[]const u8, strategy: AuxStrategy, options: AuxOptions) !void {
         for (self.aux_fields.items) |registered| if (std.mem.eql(u8, registered.provider, provider) and std.mem.eql(u8, registered.name, name)) return error.DuplicateField;
+        if (self.aux_fields.items.len >= max_aux_fields) return error.TooManyAuxFields;
         const owned_provider = try self.gpa.dupe(u8, provider);
         errdefer self.gpa.free(owned_provider);
         const owned_name = try self.gpa.dupe(u8, name);
