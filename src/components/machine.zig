@@ -2012,7 +2012,10 @@ const sudo_list_argv = [_][]const u8{ "sudo", "-S", "-l" };
 /// Run `argv` with `password` and a newline on stdin. Returns true when it
 /// exits 0 with output, false on a non-zero exit, and null when the command
 /// cannot run or the result is undetermined. Production passes
-/// `sudo_list_argv`; the password never reaches argv.
+/// `sudo_list_argv`; the password never reaches argv. Bounded by
+/// `cmd_timeout_s` (the sibling service-command bound, run under Core):
+/// a hung `sudo` must not wedge every handler behind it, so the stdout
+/// drain is raced against that deadline and the child is killed on expiry.
 fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) ?bool {
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -2023,33 +2026,82 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     defer child.kill(io);
 
     // Write the password + newline to stdin, then close it so the command reads EOF.
+    // A failed write/flush usually means the child already exited (e.g. it
+    // rejected the password without reading further); record it and let the
+    // exit status speak below instead of guessing from the write alone.
+    var input_delivered = true;
     if (child.stdin) |sin| {
         var wbuf: [128]u8 = undefined;
         var writer = sin.writer(io, &wbuf);
-        writer.interface.writeAll(password) catch {};
-        writer.interface.writeAll("\n") catch {};
-        writer.interface.flush() catch {};
+        writer.interface.writeAll(password) catch {
+            input_delivered = false;
+        };
+        writer.interface.writeAll("\n") catch {
+            input_delivered = false;
+        };
+        writer.interface.flush() catch {
+            input_delivered = false;
+        };
         sin.close(io);
         child.stdin = null;
     }
 
-    // Only whether stdout was non-empty matters.
-    var out_len: usize = 0;
+    // Drain stdout on a side task raced against the deadline. The child stays
+    // owned here: on expiry we kill it, which closes its stdout write end and
+    // ends the drain — cancelling a task blocked in the pipe read would not.
+    const Outcome = union(enum) {
+        drained: ?usize,
+        expired: std.Io.Cancelable!void,
+    };
+    var outcomes: [2]Outcome = undefined;
+    var select: std.Io.Select(Outcome) = .init(io, &outcomes);
+    defer select.cancelDiscard();
     if (child.stdout) |sout| {
-        var rbuf: [256]u8 = undefined;
-        var reader = sout.reader(io, &rbuf);
-        out_len = reader.interface.discardRemaining() catch 0;
+        select.concurrent(.drained, discardStdout, .{ io, sout }) catch return null;
+    } else {
+        select.concurrent(.drained, discardStdout, .{ io, null }) catch return null;
     }
-
+    select.concurrent(.expired, std.Io.sleep, .{ io, .fromSeconds(@intFromFloat(cmd_timeout_s)), .awake }) catch return null;
+    var out_len: usize = 0;
+    var output_unknown = false;
+    switch (select.await() catch return null) {
+        .drained => |len| {
+            if (len) |n| {
+                out_len = n;
+            } else {
+                output_unknown = true;
+            }
+        },
+        .expired => |result| {
+            // Deadline elapsed (or the sleep itself was cancelled): either
+            // way the check is undetermined, never a verdict. Kill from here
+            // so the drain task unblocks on EOF instead of outliving us.
+            if (result) {} else |_| {}
+            child.kill(io);
+            return null;
+        },
+    }
     const term = child.wait(io) catch return null;
 
-    if (term == .exited and term.exited == 0 and out_len > 0) {
-        return true;
-    }
+    // A non-zero exit is the child's own verdict (wrong password) and stands
+    // even when stdin closed early. Acceptance (exit 0) is only trusted when
+    // the password was actually delivered and the output actually read.
     if (term == .exited and term.exited != 0) {
         return false;
     }
+    if (term == .exited and term.exited == 0 and input_delivered and !output_unknown and out_len > 0) {
+        return true;
+    }
     return null;
+}
+
+/// Drain `file` to EOF; null when there is no file or the read fails, so an
+/// unreadable stdout is "unknown output", never "no output".
+fn discardStdout(io: std.Io, file: ?std.Io.File) ?usize {
+    const sout = file orelse return 0;
+    var rbuf: [256]u8 = undefined;
+    var reader = sout.reader(io, &rbuf);
+    return reader.interface.discardRemaining() catch null;
 }
 
 // ===========================================================================
@@ -4055,6 +4107,17 @@ test "runPasswordCheck: exit status and output decide the result" {
     try testing.expectEqual(@as(?bool, true), runPasswordCheck(io, &.{"cat"}, "pwd; rm -rf /"));
     try testing.expectEqual(@as(?bool, false), runPasswordCheck(io, &.{"false"}, "x"));
     try testing.expectEqual(@as(?bool, null), runPasswordCheck(io, &.{"/nonexistent/phobos-check"}, "x"));
+}
+
+test "runPasswordCheck: a child that never exits is bounded, not a verdict" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    // `sleep` ignores stdin and never closes stdout early; without the
+    // deadline this would block until it exits on its own.
+    try testing.expectEqual(@as(?bool, null), runPasswordCheck(io, &.{ "sleep", "30" }, "x"));
+    try testing.expect(start.untilNow(io).raw.toMilliseconds() < 20_000);
 }
 
 test "sudo handlers never spawn when a command runner is installed" {

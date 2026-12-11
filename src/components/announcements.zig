@@ -228,9 +228,11 @@ pub const AnnouncementsCtx = struct {
         return s;
     }
 
-    /// List all entries from store, sorted by date descending.
+    /// List all entries from store, sorted by date descending. A store
+    /// failure propagates: returning an empty list would report "no
+    /// announcements" for a database that could not be read at all.
     fn listEntries(self: *AnnouncementsCtx, arena: std.mem.Allocator, include_dismissed: bool) !std.json.Array {
-        const ns_obj = self.store.getNamespace(arena, ns_entries) catch return .init(arena);
+        const ns_obj = try self.store.getNamespace(arena, ns_entries);
         var arr: std.json.Array = .init(arena);
         switch (ns_obj) {
             .object => |obj| {
@@ -422,7 +424,10 @@ pub const AnnouncementsCtx = struct {
     /// Emit notify_announcement_update with current entries. Core must be held.
     fn notifyUpdate(self: *AnnouncementsCtx, arena: std.mem.Allocator, delayed: bool) void {
         const io = self.io orelse return;
-        const entries = self.listEntries(arena, true) catch return;
+        const entries = self.listEntries(arena, true) catch |err| {
+            std.debug.print("phobos: warning: announcement update not emitted, entries unreadable: {}\n", .{err});
+            return;
+        };
         var map: std.json.ObjectMap = .empty;
         map.put(arena, "entries", .{ .array = entries }) catch return;
         var params: std.json.Array = .init(arena);
@@ -581,9 +586,11 @@ fn earliestWake(entries: std.json.ObjectMap) u32 {
 /// Re-surface dismissed entries whose `dismiss_wake` time has passed, emitting
 /// notify_announcement_wake (Moonraker `_wake_dismissed`), and recompute
 /// `wake_at`. Runs under the Core lock.
-fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) void {
+fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
     const io = self.io orelse return;
-    const ns = self.store.getNamespace(arena, ns_entries) catch return;
+    // Propagate: silently skipping reads as "nothing due" while dismissed
+    // entries stay buried until some later cycle happens to succeed.
+    const ns = try self.store.getNamespace(arena, ns_entries);
     if (ns != .object) return;
 
     const now = clock.wallSeconds(self.clock_io);
@@ -612,8 +619,15 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) void {
 
 /// Refresh every subscription and notify on change. Runs under the Core lock.
 fn refreshAll(self: *AnnouncementsCtx, arena: std.mem.Allocator) void {
-    const names = self.feedNames(arena) catch return;
-    if (self.refreshFeeds(arena, names) catch false) self.notifyUpdate(arena, false);
+    const names = self.feedNames(arena) catch |err| {
+        std.debug.print("phobos: warning: announcement refresh skipped, feeds unreadable: {}\n", .{err});
+        return;
+    };
+    const changed = self.refreshFeeds(arena, names) catch |err| {
+        std.debug.print("phobos: warning: announcement refresh failed: {}\n", .{err});
+        return;
+    };
+    if (changed) self.notifyUpdate(arena, false);
 }
 
 fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
@@ -625,7 +639,8 @@ fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
         if (clock.wallSecondsInt(self.clock_io) >= self.wake_at.load(.monotonic)) {
             var wa = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer wa.deinit();
-            self.bus.core.run(io, checkWakes, .{ self, wa.allocator() });
+            self.bus.core.run(io, checkWakes, .{ self, wa.allocator() }) catch |err|
+                std.debug.print("phobos: warning: announcement wake check failed: {}\n", .{err});
         }
 
         elapsed += 1;
@@ -1104,6 +1119,50 @@ test "handleList: empty store returns empty entries and built-in feeds" {
     const result = try handleList(@ptrCast(&ctx), .null, a);
     try testing.expectEqual(@as(usize, 0), result.object.get("entries").?.array.items.len);
     try testing.expect(result.object.get("feeds").?.array.items.len >= 2);
+}
+
+test "handleList: unreadable store errors instead of reporting no entries" {
+    const FailStore = struct {
+        fn getItem(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds.Error!?std.json.Value {
+            return error.BackendError;
+        }
+        fn insertItem(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {
+            return error.BackendError;
+        }
+        fn deleteItem(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds.Error!std.json.Value {
+            return error.BackendError;
+        }
+        fn listNamespaces(_: *anyopaque, _: std.mem.Allocator) ds.Error![][]const u8 {
+            return error.BackendError;
+        }
+        fn getNamespace(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8) ds.Error!std.json.Value {
+            return error.BackendError;
+        }
+        const vtable: ds.VTable = .{
+            .getItem = getItem,
+            .insertItem = insertItem,
+            .updateItem = insertItem,
+            .deleteItem = deleteItem,
+            .listNamespaces = listNamespaces,
+            .getNamespace = getNamespace,
+        };
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var core = NullCore.init();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var dummy: u8 = 0;
+    var ctx = try AnnouncementsCtx.init(a, testing.io, .{ .ctx = @ptrCast(&dummy), .vtable = &FailStore.vtable }, &bus);
+    defer ctx.deinit();
+
+    try testing.expectError(error.BackendError, ctx.listEntries(a, true));
+    try testing.expectError(error.BackendError, handleList(@ptrCast(&ctx), .null, a));
+    ctx.io = testing.io;
+    try testing.expectError(error.BackendError, checkWakes(&ctx, a));
 }
 
 test "handleList: include_dismissed=false filters dismissed entries" {
@@ -2126,7 +2185,7 @@ test "checkWakes: wakes due entries, emits [{entry_id}], recomputes wake_at" {
     try env.ctx.scanEntries();
     try testing.expectEqual(@as(u32, 3), env.ctx.wake_at.load(.monotonic));
 
-    checkWakes(&env.ctx, a);
+    try checkWakes(&env.ctx, a);
     const params = try env.onlyParams(notify.names.announcement_wake);
     try testing.expectEqualStrings("due", params.items[0].object.get("entry_id").?.string);
     const woken = (try env.mem.dataStore().getItem(a, ns_entries, "000001")).?.object;
