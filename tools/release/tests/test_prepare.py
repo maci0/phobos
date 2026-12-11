@@ -44,6 +44,19 @@ def test_assemble_copies_every_asset_and_combines_manifests(tmp_path: Path) -> N
         f"https://github.com/maci0/phobos/blob/v{version}/"
         in (output / "release-notes.md").read_text()
     )
+    sbom = json.loads((output / "sbom.cdx.json").read_text())
+    assert sbom["bomFormat"] == "CycloneDX" and sbom["specVersion"] == "1.5"
+    names = {c["name"] for c in sbom["components"]}
+    assert "phobos" in names and "sqlite3" in names
+    sqlite = next(c for c in sbom["components"] if c["name"] == "sqlite3")
+    assert sqlite["version"] == prepare.sqlite_version_and_hash(root)[0]
+    hashes = {
+        line.split()[1]: line.split()[0]
+        for line in (output / "SHA256SUMS").read_text().splitlines()
+    }
+    for name, digest in hashes.items():
+        entry = next(c for c in sbom["components"] if c["name"] == name)
+        assert entry["hashes"][0]["content"] == digest
 
 
 def test_assemble_rejects_corrupt_or_missing_artifacts(tmp_path: Path) -> None:

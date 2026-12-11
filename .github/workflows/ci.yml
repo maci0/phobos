@@ -229,9 +229,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --verify-tag --draft --title "phobos $TAG" --notes-file .scratch/bundle/release-notes.md .scratch/bundle/phobos-* .scratch/bundle/SHA256SUMS .scratch/bundle/profiles.tsv
+          gh release create "$TAG" --verify-tag --draft --title "phobos $TAG" --notes-file .scratch/bundle/release-notes.md .scratch/bundle/phobos-* .scratch/bundle/SHA256SUMS .scratch/bundle/profiles.tsv .scratch/bundle/sbom.cdx.json
           gh release download "$TAG" --dir .scratch/published
           scripts/build-release.sh --verify-only --output .scratch/published
           cmp .scratch/bundle/SHA256SUMS .scratch/published/SHA256SUMS
           cmp .scratch/bundle/profiles.tsv .scratch/published/profiles.tsv
+          cmp .scratch/bundle/sbom.cdx.json .scratch/published/sbom.cdx.json
           gh release edit "$TAG" --draft=false --latest

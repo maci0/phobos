@@ -81,8 +81,8 @@ have matching workloads, rates, durations and repetitions. Sibling
 `cpu_percent_one_core`. It rejects missing or invalid measurements, draws trial
 min/max ranges, and records input SHA256s beside the four PNGs. It contains no
 historical measurements and does not write to `docs/` automatically. Run it
-with `uv run tools/perf_harness/plot_perf.py` so its inline matplotlib dependency
-is available.
+`uv run --locked tools/perf_harness/plot_perf.py` so the project-locked
+matplotlib is available.
 
 ## On-printer method
 

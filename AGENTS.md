@@ -90,7 +90,7 @@ Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep
 - **CI**: `.github/workflows/ci.yml` (`docs/CI.md`); Python via `uv sync --locked`.
 - **CLI**: `schema [command]` (CLI Spec 0.3, no config/socket); `-o/--output` = `auto|text|json` (`auto`=text on pipe), read wherever it appears; `--dump-api`=API doc to stdout; `--version`=`phobos <version> (<build mode>)`, `-o json --version`=`{"version":...}` (build mode also in the startup log). Errors go to stderr as `phobos: error: ...` plus a hint line, or with `-o json` as one `{"error":{"kind","message","hint","details"}}` line; exit 2 = `usage`, 1 = `failure`. `-h` wins over argument errors. The listener sets SO_REUSEADDR only, so a port already in use fails at startup.
 - **Coverage gate** (100%):
-  `mkdir -p .scratch && zig build && zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api > .scratch/api-dump.json && PYTHONPATH=tools uv run --with tree-sitter --with tree-sitter-python python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/api-dump.json`
+  `mkdir -p .scratch && zig build && zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api > .scratch/api-dump.json && PYTHONPATH=tools uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/api-dump.json`
 - **Release** (LTO, stripped): `-Doptimize=ReleaseFast`.
 - **Cross-compile**: `zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast`.
 - **Release matrix**: `scripts/build-release.sh` (isolated static Linux profiles, ELF/ABI/checksums); `--verify-only` validates without compile. `docs/BUILDS.md` for CPU/kernel reqs and C-only `-Dsoftfp`. Never execute foreign artifacts on build host.

@@ -92,6 +92,77 @@ def package_zip(
     return destination
 
 
+def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
+    header = (root / "vendor/sqlite/sqlite3.h").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    match = re.search(r'#define SQLITE_VERSION\s+"([^"]+)"', header)
+    if match is None:
+        raise ValueError("sqlite version not found in vendored header")
+    for line in (root / "vendor/sqlite/SHA256SUMS").read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "sqlite3.c":
+            return match.group(1), parts[0]
+    raise ValueError("sqlite3.c checksum not found in SHA256SUMS")
+
+
+def sbom_document(root: Path, version: str, asset_hashes: dict[str, str]) -> dict:
+    """Deterministic CycloneDX 1.5 SBOM for the shipped binary.
+
+    Components: the phobos binary itself and its only vendored
+    third-party code (SQLite amalgamation; public-domain dedication in
+    sqlite3.h). Zig stdlib/musl come from the pinned 0.17.1 toolchain
+    (scripts/setup-ci-zig.sh). One file entry per release asset lets
+    scanners match SBOM entries to release files by hash.
+    """
+    sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
+    app = {
+        "type": "application",
+        "bom-ref": "pkg:github/maci0/phobos@v" + version,
+        "name": "phobos",
+        "version": version,
+        "licenses": [{"license": {"id": "GPL-3.0-only"}}],
+    }
+    sqlite = {
+        "type": "library",
+        "bom-ref": f"pkg:generic/sqlite@{sqlite_ver}",
+        "name": "sqlite3",
+        "version": sqlite_ver,
+        "licenses": [{"expression": "LicenseRef-Public-Domain"}],
+        "hashes": [{"alg": "SHA-256", "content": sqlite_hash}],
+        "externalReferences": [
+            {"type": "distribution", "url": "https://www.sqlite.org/download.html"}
+        ],
+    }
+    files = [
+        {
+            "type": "file",
+            "bom-ref": f"file:{name}",
+            "name": name,
+            "hashes": [{"alg": "SHA-256", "content": asset_hashes[name]}],
+        }
+        for name in sorted(asset_hashes)
+    ]
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "timestamp": "1970-01-01T00:00:00Z",
+            "tools": [
+                {
+                    "vendor": "phobos",
+                    "name": "tools/release/prepare.py",
+                    "version": version,
+                }
+            ],
+            "component": app,
+        },
+        "components": [app, sqlite, *files],
+        "dependencies": [{"ref": app["bom-ref"], "dependsOn": [sqlite["bom-ref"]]}],
+    }
+
+
 def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
     if not output.resolve().is_relative_to((root / ".scratch").resolve()):
         raise ValueError("output must be inside project .scratch")
@@ -108,6 +179,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         raise ValueError("output must be empty")
     checksums = []
     metadata = []
+    asset_hashes: dict[str, str] = {}
     seen = set()
     for profile in profiles:
         directory = source / f"release-{profile}"
@@ -133,10 +205,12 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
             raise ValueError(f"asset checksum mismatch: {profile}")
         shutil.copyfile(directory / asset, output / asset)
         checksums.append(f"{actual}  {asset}\n")
+        asset_hashes[asset] = actual
         zipped = package_zip(root, output / asset, output, version, repository)
         with zipped.open("rb") as stream:
             zipped_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         checksums.append(f"{zipped_hash}  {zipped.name}\n")
+        asset_hashes[zipped.name] = zipped_hash
         metadata.append(entry)
     (output / "SHA256SUMS").write_text("".join(checksums))
     with (output / "profiles.tsv").open("w") as stream:
@@ -149,6 +223,10 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         writer.writeheader()
         writer.writerows(metadata)
     (output / "release-notes.md").write_text(notes)
+    sbom = sbom_document(root, version, asset_hashes)
+    (output / "sbom.cdx.json").write_text(
+        json.dumps(sbom, indent=2, sort_keys=True) + "\n"
+    )
 
 
 def main() -> None:
