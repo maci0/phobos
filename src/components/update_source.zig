@@ -245,4 +245,3 @@ test "source persistent files retain relative names and reject reserved paths" {
         try testing.expectError(error.InvalidPersistentFile, sourcesFromConfig(arena.allocator(), &cfg));
     }
 }
-

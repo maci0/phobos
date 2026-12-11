@@ -258,7 +258,6 @@ const proxy_specs = [_]ProxySpec{
 // Klippy socket via `KlippyCtx.request()`.
 // ---------------------------------------------------------------------------
 
-
 /// POST /printer/print/start → printer.print.start
 /// Moonraker: klippy_apis.start_print(filename) → gcode/script SDCARD_PRINT_FILE.
 pub fn handlePrintStart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {

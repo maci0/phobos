@@ -15,9 +15,19 @@ esac
 [[ $(uname -s) == Linux ]]
 archive="zig-$arch-linux-0.17.1.tar.xz"
 directory="$BUILD_ROOT/.scratch/toolchains"
+toolchain="$directory/zig-$arch-linux-0.17.1"
 mkdir -p "$directory"
-curl --fail --location --retry 3 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
-printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256sum --check
-tar -xJf "$directory/$archive" -C "$directory"
-[[ $("$directory/zig-$arch-linux-0.17.1/zig" version) == 0.17.1 ]]
-printf '%s\n' "$directory/zig-$arch-linux-0.17.1" >> "$GITHUB_PATH"
+# Reuse an already-extracted pinned toolchain (verified by version) so
+# repeated local runs — and any future cache restore — skip the download.
+if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]]; then
+    curl --fail --location --retry 3 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
+    printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256sum --check
+    tar -xJf "$directory/$archive" -C "$directory"
+    [[ $("$toolchain/zig" version) == 0.17.1 ]]
+fi
+# $GITHUB_PATH only exists on hosted runners; locally just report the path.
+if [[ -n ${GITHUB_PATH:-} ]]; then
+    printf '%s\n' "$toolchain" >> "$GITHUB_PATH"
+else
+    printf '%s\n' "$toolchain"
+fi

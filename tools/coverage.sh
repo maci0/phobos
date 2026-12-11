@@ -5,25 +5,31 @@
 #   tools/coverage.sh
 #
 # The script:
-#   1. Builds phobos (musl-static, same as the test suite).
+#   1. Builds phobos (Debug, same flags as CI's checks job).
 #   2. Runs phobos --dump-api and saves the output to .scratch/api-dump.json.
-#   3. Runs the api_scanner coverage subcommand against api/api_surface.json.
-#   4. Exits 0 if 100% covered, 1 if not.
+#   3. Runs the api_scanner coverage subcommand against both baselines:
+#      api/api_surface.json (upstream) and api/forge_x_surface.json (Forge-X).
+#   4. Exits 0 if 100% covered on both, 1 if not.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BASELINE="${REPO_ROOT}/api/api_surface.json"
 PHOBOS_BIN="${REPO_ROOT}/zig-out/bin/phobos"
 DUMP="${REPO_ROOT}/.scratch/api-dump.json"
+FORGE_DUMP="${REPO_ROOT}/.scratch/forge-x-dump.json"
 
 echo "==> Building phobos..."
-(cd "${REPO_ROOT}" && zig build)
+(cd "${REPO_ROOT}" && zig build -Doptimize=Debug -j2)
 
 echo "==> Running phobos --dump-api..."
 mkdir -p "${REPO_ROOT}/.scratch"
-"${PHOBOS_BIN}" --data-path "${REPO_ROOT}/.scratch/api-dump-data" --dump-api > "${DUMP}"
+"${PHOBOS_BIN}" -d "${REPO_ROOT}/.scratch/api-dump-data" --dump-api > "${DUMP}"
+"${PHOBOS_BIN}" --compat forge-x -d "${REPO_ROOT}/.scratch/forge-x-data" --dump-api > "${FORGE_DUMP}"
 
-echo "==> Computing API coverage..."
-PYTHONPATH="${REPO_ROOT}/tools" uv run --locked \
-    python -m api_scanner coverage --baseline "${BASELINE}" --phobos "${DUMP}"
+echo "==> Computing API coverage (upstream + Forge-X)..."
+PYTHONPATH="${REPO_ROOT}/tools" uv run --locked python -m api_scanner coverage \
+    --baseline "${REPO_ROOT}/api/api_surface.json" --phobos "${DUMP}"
+PYTHONPATH="${REPO_ROOT}/tools" uv run --locked python -m api_scanner coverage \
+    --baseline "${REPO_ROOT}/api/forge_x_surface.json" --phobos "${FORGE_DUMP}"
+PYTHONPATH="${REPO_ROOT}/tools" uv run --locked python -m api_scanner table \
+    --phobos "${DUMP}" --check

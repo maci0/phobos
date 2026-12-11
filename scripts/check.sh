@@ -4,9 +4,10 @@
 # Usage (from repo root):
 #   scripts/check.sh
 #
-# This mirrors .github/workflows/ci.yml's `checks` job: shellcheck, zig fmt,
-# build-policy tests, SQLite hashes, Python tests, Ruff/Black/ty,
-# perf-harness smoke, and both API-coverage gates. It does NOT run the full
+# This mirrors .github/workflows/ci.yml's `checks` job: shellcheck,
+# timing-script mode pin, zig fmt, build-policy tests, SQLite hashes,
+# Python tests, Ruff/Black/ty, perf-harness smoke, and both
+# API-coverage gates. It does NOT run the full
 # Zig test suite (scripts/test.sh) or the release builds
 # (scripts/build-release.sh); run those before pushing too.
 #
@@ -25,6 +26,8 @@ fail() {
 command -v zig >/dev/null 2>&1 || fail "zig not found. Install Zig 0.17.1 (see DEVELOPMENT.md §1)."
 command -v uv >/dev/null 2>&1 || fail "uv not found. Install uv (https://docs.astral.sh/uv/getting-started/installation/) then run: uv sync --locked"
 command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck) — CI installs it too."
+command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep) — CI installs it too."
+command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq) — the perf-harness smoke step needs it."
 
 zig_version="$(zig version)"
 [[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version)."
@@ -32,8 +35,28 @@ zig_version="$(zig version)"
 echo "==> uv sync --locked"
 uv sync --locked
 
+# CI installs the pinned Vegeta (sudo scripts/install-vegeta.sh) so the
+# loadtest test runs instead of skipping. Locally, fetch the same pinned
+# binary into .scratch/ when missing — no sudo, no global state.
+if ! command -v vegeta >/dev/null 2>&1; then
+    echo "==> vegeta (pinned, local install)"
+    VEGETA_INSTALL_DIR="$REPO_ROOT/.scratch/toolchains/vegeta" scripts/install-vegeta.sh
+    export PATH="$REPO_ROOT/.scratch/toolchains/vegeta:$PATH"
+fi
+
 echo "==> shellcheck"
 shellcheck -x scripts/*.sh tools/*.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
+
+echo "==> timing scripts build the shipped mode"
+# Benchmark/profile/memory scripts take speed-dependent figures; a
+# bare `zig build` there would silently measure Debug. Pin each one.
+for script in scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh; do
+    rg -q -- '-Doptimize=ReleaseFast' "$script" || { echo "$script does not build ReleaseFast" >&2; exit 1; }
+done
+if rg -n -- 'zig.*build' scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh | grep -v -- '-Doptimize=ReleaseFast'; then
+    echo 'timing script has a zig build without -Doptimize=ReleaseFast' >&2
+    exit 1
+fi
 
 echo "==> zig fmt --check"
 zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
@@ -45,7 +68,7 @@ echo "==> SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256sum --check SHA256SUMS)
 
 echo "==> Python tests"
-uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest
+uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=10
 
 PYTHON_LINT_FILES=(
     tools/perf_harness/plot_perf.py

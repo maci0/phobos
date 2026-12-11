@@ -18,7 +18,9 @@ System packages needed only by tests (CI installs the same set):
   Without them those tests skip; CI does not.
 - `ffmpeg` — exercised by the timelapse encode/decode fixture. Without it
   that fixture skips; CI does not.
-- `shellcheck` and `ripgrep` — only for `scripts/check.sh`.
+- `shellcheck`, `ripgrep` and `jq` — only for `scripts/check.sh`.
+- `vegeta` (pinned) — for the perf-harness loadtest test; `scripts/check.sh`
+  fetches it into `.scratch/toolchains/vegeta` when missing, as CI does.
 
 Do not run a plain glibc `zig build`: the build defaults to musl (see
 `DEVELOPMENT.md` §2). `scripts/test.sh` and `scripts/check.sh` fail early with

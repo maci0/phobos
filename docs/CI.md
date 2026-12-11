@@ -78,6 +78,9 @@ it and rerunning the job. Stable `major.minor.patch` versions are supported.
 Repository rules or branch protections are managed separately. A green workflow
 does not itself prevent a maintainer from pushing an unverified main commit.
 
+Uploaded artifacts (test logs, per-profile releases, the release bundle) are
+retained for 14 days; the published GitHub release assets are the durable copy.
+
 ## Local checks
 
 `scripts/check.sh` reproduces the `checks` job below in order (same tool
