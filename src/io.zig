@@ -133,12 +133,16 @@ pub const Listener = struct {
                     try io.sleep(accept_retry_delay, .awake);
                     continue;
                 },
-                error.NetworkDown, error.WouldBlock, error.Unexpected => return err,
+                error.NetworkDown, error.WouldBlock, error.Unexpected => {
+                    std.log.warn("listener accept loop ended ({s})", .{@errorName(err)});
+                    return err;
+                },
             };
             // Acquire a slot before spawning; blocks once `max_concurrent_conns`
             // handlers are in flight, so the worker pool can't grow past the cap.
             sem.wait(io) catch |err| {
                 stream.close(io);
+                std.log.warn("listener connection slot wait failed ({s})", .{@errorName(err)});
                 return err;
             };
             group.concurrent(io, connTaskCtxBounded, .{ ctx, io, stream, handler, &sem }) catch |err| {

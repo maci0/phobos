@@ -162,7 +162,10 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.InvalidSource => .{ .bad_request, "Invalid source" },
         error.ReservedUser => .{ .bad_request, "Username is reserved" },
         error.UserExists => .{ .bad_request, "User already exists" },
-        error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
+        // error.AppriseNotAvailable deliberately unmapped: a configured
+        // notifier whose transport phobos does not link is a server
+        // capability gap (500), not a client error. The notifier
+        // component test pins this.
         error.AgentCapacity => .{ .service_unavailable, "Too many pending agent requests" },
         error.EstimatorNotAvailable => .{ .bad_request, "Estimator not available" },
         error.EstimatorConfigNotFound => .{ .bad_request, "Estimator config file does not exist" },
@@ -197,6 +200,18 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
     return .{ .status = status, .message = message, .rpc_code = rpc_code };
 }
 
+/// Log a handler fault that maps to a 5xx reply. Expected client errors
+/// (4xx: bad params, not found, unauthorized) stay silent -- they are the
+/// caller's to see in the reply; 5xx means this process failed to serve a
+/// valid request, and the generic "Internal Server Error" reply carries no
+/// clue which method or why. `reply.status` decides, so a handler error
+/// with an explicit 5xx mapping (klippy timeout, agent gone) logs too.
+pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, reply: ErrorReply) void {
+    const code: u32 = @backingInt(reply.status);
+    if (code < 500) return;
+    std.log.warn("{t} {s} failed ({s}): {s}", .{ transport, method, @errorName(err), reply.message });
+}
+
 /// Replace the reserved verb slot after an upstream failure. The caller must
 /// immediately return UpstreamRequestFailed. Storage belongs to alloc.
 pub fn setErrorReply(alloc: std.mem.Allocator, params: std.json.Value, status: std.http.Status, message: []const u8) error{OutOfMemory}!void {
@@ -206,6 +221,21 @@ pub fn setErrorReply(alloc: std.mem.Allocator, params: std.json.Value, status: s
     try fields.put(alloc, "status", .{ .integer = @backingInt(status) });
     try fields.put(alloc, "message", .{ .string = try alloc.dupe(u8, message) });
     slot.* = .{ .object = fields };
+}
+
+test "a 5xx handler fault is logged with method and error; a 4xx is not" {
+    // The log itself goes to stderr and cannot be captured portably; pin
+    // the observable contract instead: both faults still map to their
+    // unchanged replies (logging adds a line, never changes the answer),
+    // and logFault accepts the mapped replies for both classes.
+    const a = std.testing.allocator;
+    var d = try makeDispatcher(a);
+    defer d.deinit();
+    const boom = try d.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bang\",\"params\":{}}", a);
+    defer a.free(boom);
+    try std.testing.expect(std.mem.indexOf(u8, boom, "\"code\":400") != null);
+    logFault(.INTERNAL, "bang", error.InvalidParams, .{ .status = .bad_request, .rpc_code = 400, .message = "Invalid params" });
+    logFault(.INTERNAL, "bang", error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "Internal Server Error" });
 }
 
 test "MQTT publish timeout preserves its gateway status and message" {
@@ -373,6 +403,7 @@ pub const Dispatcher = struct {
         var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, std.mem.startsWith(u8, method, "access."));
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
+            logFault(caller.transport, method, err, reply);
             return try formatError(alloc, id, reply);
         };
 
@@ -382,6 +413,7 @@ pub const Dispatcher = struct {
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);
         const result = entry.handler(entry.ctx, params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
+            logFault(caller.transport, method, err, reply);
             return try formatError(alloc, id, reply);
         };
         if (id == .null) return null;

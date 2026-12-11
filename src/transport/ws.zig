@@ -228,7 +228,7 @@ pub fn serveWebSocket(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Con
     defer srv.conns.detachWriter(srv.io, conn);
     defer if (srv.extensions) |extensions| {
         srv.conns.core.run(srv.io, ExtensionsCtx.removeAgent, .{ extensions, conn }) catch |err|
-            std.debug.print("phobos: agent disconnect notification failed: {}\n", .{err});
+            std.log.warn("agent disconnect notification failed: {s}", .{@errorName(err)});
     };
 
     serveLoop(srv, ws, conn);
@@ -279,6 +279,7 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
                     if (active_tasks.fetchAdd(1, .acq_rel) >= max_agent_request_tasks) {
                         _ = active_tasks.fetchSub(1, .acq_rel);
                         parsed.deinit();
+                        std.log.warn("agent request task limit reached for connection {d}; closing session", .{conn.id});
                         return;
                     }
                     tasks.concurrent(srv.io, runAgentRequest, .{ srv, conn, parsed, &active_tasks }) catch {
@@ -289,11 +290,17 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
                     continue;
                 }
                 defer parsed.deinit();
-                const resp = dispatchParsedRoot(srv, conn, parsed.value, arena.allocator()) catch return;
+                const resp = dispatchParsedRoot(srv, conn, parsed.value, arena.allocator()) catch |err| {
+                    std.log.warn("request dispatch failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
+                    return;
+                };
                 if (resp.len == 0) continue;
                 // Responses go through the per-connection write mutex so a
                 // concurrently emitted notification cannot interleave.
-                srv.conns.writeFrame(srv.io, conn, resp) catch return;
+                srv.conns.writeFrame(srv.io, conn, resp) catch |err| {
+                    std.log.debug("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+                    return;
+                };
             },
             // continuation/connection_close/pong are not surfaced as messages.
             else => return,
@@ -323,8 +330,14 @@ fn runAgentRequest(srv: *WsServer, conn: *Connection, request: std.json.Parsed(s
     defer _ = active.fetchSub(1, .acq_rel);
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
-    const response = dispatchParsedRoot(srv, conn, owned.value, arena.allocator()) catch return;
-    if (response.len != 0) srv.conns.writeFrame(srv.io, conn, response) catch return;
+    const response = dispatchParsedRoot(srv, conn, owned.value, arena.allocator()) catch |err| {
+        std.log.warn("agent request dispatch failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
+        return;
+    };
+    if (response.len != 0) srv.conns.writeFrame(srv.io, conn, response) catch |err| {
+        std.log.debug("agent response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+        return;
+    };
 }
 
 // --- tests ---------------------------------------------------------------

@@ -507,11 +507,11 @@ fn procStatTimerThread(self: *MachineCtx) void {
             if (sleep.untilStopped(io, .fromSeconds(1), &self.proc_stat_stop)) break;
         }
         first = false;
-        emitProcStatUpdate(self, io) catch |err| std.log.debug("proc_stat update failed: {s}", .{@errorName(err)});
+        emitProcStatUpdate(self, io) catch |err| std.log.warn("proc_stat update failed: {s}", .{@errorName(err)});
         if (self.service_poll_enabled.load(.acquire) and sequence % service_poll_ticks == 0) {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
-            self.pollServices(arena.allocator()) catch |err| std.log.debug("service poll failed: {}", .{err});
+            self.pollServices(arena.allocator()) catch |err| std.log.warn("service poll failed: {}", .{err});
         }
         sequence +%= 1;
     }

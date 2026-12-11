@@ -814,7 +814,7 @@ pub const KlippyCtx = struct {
             params_arr.appendAssumeCapacity(status_dict);
             params_arr.appendAssumeCapacity(eventtime);
             self.bus.emitStatusLocked(io, notify.names.status_update, .{ .array = params_arr }) catch |err|
-                std.log.debug("status_update notification failed: {s}", .{@errorName(err)});
+                std.log.warn("status_update notification failed: {s}", .{@errorName(err)});
         }
 
         if (status_dict.object.get("print_stats")) |ps| {

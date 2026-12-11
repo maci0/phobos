@@ -450,6 +450,7 @@ pub fn handleParsed(
     defer if (!route.off_core) srv.core.unlock(srv.io);
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {
         const reply = try jsonrpc.errorReply(err, params, alloc);
+        jsonrpc.logFault(transport, path, err, reply);
         if (reply.data) |data| return .{ .status = reply.status, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(reply.status), .message = reply.message, .data = data } }, .{}) };
         return errorResponse(alloc, reply.status, reply.message);
     };
@@ -588,8 +589,14 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             continue;
         }
 
-        const resp = handleParsed(srv, .HTTP, verb, target, body, creds, alloc) catch
-            Response{ .status = .internal_server_error, .body = "{\"error\":{\"code\":500,\"message\":\"Internal Server Error\"}}" };
+        const resp = handleParsed(srv, .HTTP, verb, target, body, creds, alloc) catch |err| blk: {
+            // Nothing above logged this: an allocation failure building the
+            // request (arena dupe of target/creds) escapes the handler-error
+            // logging inside handleParsed. Name the target so the 500 is
+            // attributable; the body itself stays generic.
+            std.log.warn("http {s} failed before dispatch ({s})", .{ pathOf(target), @errorName(err) });
+            break :blk Response{ .status = .internal_server_error, .body = "{\"error\":{\"code\":500,\"message\":\"Internal Server Error\"}}" };
+        };
 
         if (resp.file_request) |file_request| {
             // Stream the file from disk in 64 KB chunks — constant memory

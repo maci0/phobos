@@ -5,6 +5,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+/// Production log floor: `std.log.debug` is dev-only detail (the klippy
+/// frame pump, per-read traces); every operational failure path logs at
+/// warn or above. Pinning it here makes that contract explicit instead of
+/// depending on the stdlib default, and keeps debug noise out of the
+/// journal even if a future stdlib changes the default.
+pub const std_options: std.Options = .{ .log_level = .info };
+
 pub const clock = @import("util/clock.zig");
 pub const compat = @import("compat.zig");
 
