@@ -368,13 +368,51 @@ pub fn errorResponse(alloc: std.mem.Allocator, id: std.json.Value, code: i64, me
     }, .{});
 }
 
+/// Replace invalid UTF-8 sequences with U+FFFD so hand-built Value
+/// strings always serialize as JSON strings, never as std.json byte
+/// arrays. Valid text is returned unchanged (no allocation); invalid
+/// text returns an alloc-owned slice the caller must free with `alloc`.
+pub fn sanitizeString(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return text;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < text.len) {
+        const b = text[i];
+        if (b < 0x80) {
+            try out.append(alloc, b);
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+        const valid = seq_len != 0 and i + seq_len <= text.len and
+            (std.unicode.utf8Decode(text[i..][0..seq_len]) catch null) != null;
+        if (!valid) {
+            try out.appendSlice(alloc, "\xef\xbf\xbd");
+            i += 1;
+        } else {
+            try out.appendSlice(alloc, text[i..][0..seq_len]);
+            i += seq_len;
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn dupeSanitized(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return alloc.dupe(u8, text);
+    const sanitized = try sanitizeString(alloc, text);
+    // sanitizeString allocated because validation failed above.
+    return @constCast(sanitized);
+}
+
 /// Recursively copy a JSON Value into `alloc`, owning all strings/keys, so the
 /// copy is independent of the source's lifetime. Bounded inputs only (callers
 /// that accept untrusted JSON must `exceedsDepth`-guard first — this recurses per
-/// nesting level like the serializer).
+/// nesting level like the serializer). Strings/keys are sanitized to valid
+/// UTF-8 (U+FFFD for invalid sequences) so copies never serialize as byte arrays.
 pub fn deepCopy(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory}!std.json.Value {
     return switch (val) {
-        .string => .{ .string = try alloc.dupe(u8, val.string) },
+        .string => .{ .string = try dupeSanitized(alloc, val.string) },
         .integer, .float, .bool, .null => val,
         .number_string => .{ .number_string = try alloc.dupe(u8, val.number_string) },
         .object => |obj| {
@@ -384,7 +422,7 @@ pub fn deepCopy(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory
             try new_obj.ensureTotalCapacity(alloc, obj.count());
             var it = obj.iterator();
             while (it.next()) |kv| {
-                const key = try alloc.dupe(u8, kv.key_ptr.*);
+                const key = try dupeSanitized(alloc, kv.key_ptr.*);
                 errdefer alloc.free(key);
                 new_obj.putAssumeCapacity(key, try deepCopy(alloc, kv.value_ptr.*));
             }
@@ -523,6 +561,22 @@ test "JSON copy cleans up every partial allocation" {
     }.copy, .{parsed.value});
 }
 
+test "deepCopy sanitizes invalid UTF-8 instead of emitting byte arrays" {
+    const a = std.testing.allocator;
+    const copy = try deepCopy(a, .{ .string = "\xff\xfecaf\xe9.gcode" });
+    defer free(a, copy);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(copy.string));
+    const wire = try std.json.Stringify.valueAlloc(a, StringifyValue{ .value = copy }, .{});
+    defer a.free(wire);
+    try std.testing.expectEqualStrings("\"" ++ "\xef\xbf\xbd\xef\xbf\xbdcaf\xef\xbf\xbd.gcode" ++ "\"", wire);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .string);
+    const clean = try deepCopy(a, .{ .string = "caf\xc3\xa9 \xf0\x9f\x98\x80" });
+    defer free(a, clean);
+    try std.testing.expectEqualStrings("caf\xc3\xa9 \xf0\x9f\x98\x80", clean.string);
+}
+
 test "fuzz JSON copy owns and releases bounded trees" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
@@ -533,7 +587,7 @@ test "fuzz JSON copy owns and releases bounded trees" {
             for (&raw) |*b| try source.append(.{ .string = b[0..1] });
             const copy = try deepCopy(std.testing.allocator, .{ .array = source });
             defer free(std.testing.allocator, copy);
-            for (copy.array.items, &raw) |item, b| try std.testing.expectEqual(b, item.string[0]);
+            for (copy.array.items, &raw) |item, b| if (b < 0x80) try std.testing.expectEqual(b, item.string[0]) else try std.testing.expect(std.unicode.utf8ValidateSlice(item.string));
         }
     }.run, .{});
 }

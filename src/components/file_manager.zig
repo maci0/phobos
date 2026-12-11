@@ -681,6 +681,12 @@ const RootWalker = struct {
                 if (self.mode == .copy) self.alloc.free(frame.canonical);
                 continue;
             };
+            // Filesystem names are arbitrary bytes, but JSON listing
+            // consumers need valid UTF-8. A non-UTF-8 name would be
+            // stringified by std.json as a byte array, corrupting the
+            // filename/path type. Skip it in listings (list mode); copy
+            // mode still moves names byte-for-byte.
+            if (self.mode == .list and !std.unicode.utf8ValidateSlice(entry.name)) continue;
             const path = try std.fs.path.join(self.alloc, &.{ top.prefix, entry.name });
             errdefer self.alloc.free(path);
             const parent_dir = top.dir;
@@ -997,6 +1003,7 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
+        if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
         const child_rel = if (resolved.rel.len == 0) entry.name else try alloc.print("{s}/{s}", .{ resolved.rel, entry.name });
         if (FileCtx.pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
@@ -2344,6 +2351,26 @@ test "handleList: sorts by Unicode lower, not ASCII order" {
     try std.testing.expectEqualStrings("e.gcode", result.array.items[0].object.get("path").?.string);
     try std.testing.expectEqualStrings("Z.gcode", result.array.items[1].object.get("path").?.string);
     try std.testing.expectEqualStrings("\u{00c9}.gcode", result.array.items[2].object.get("path").?.string);
+}
+
+test "listings skip non-UTF8 filenames instead of emitting byte arrays" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/good.gcode", "G28\n");
+    const bad = try std.fs.path.join(a, &.{ tr.roots[0].path, "\xff\xfecaf\xe9.gcode" });
+    try Dir.cwd().writeFile(tr.io, .{ .sub_path = bad, .data = "G28\n" });
+    var c = tr.ctx();
+    defer c.deinit();
+    const list = try handleList(@ptrCast(&c), try objParams(a, "{\"root\":\"gcodes\"}"), a);
+    try std.testing.expectEqual(@as(usize, 1), list.array.items.len);
+    try std.testing.expectEqualStrings("good.gcode", list.array.items[0].object.get("path").?.string);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(list.array.items[0].object.get("path").?.string));
+    const dir = try handleGetDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes\"}"), a);
+    try std.testing.expectEqual(@as(usize, 1), dir.object.get("files").?.array.items.len);
+    try std.testing.expectEqualStrings("good.gcode", dir.object.get("files").?.array.items[0].object.get("filename").?.string);
 }
 
 test "handleGetDirectory: dirs/files/disk_usage/root_info shape" {

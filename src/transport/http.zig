@@ -1117,7 +1117,7 @@ fn handleUploadStreaming(
         }
         const cd = disp orelse return bad(req, alloc, headers, "Invalid upload form");
 
-        if (extractDispositionField(cd, "filename")) |filename| {
+        if (extractDispositionFieldStar(alloc, cd) orelse extractDispositionField(cd, "filename")) |filename| {
             if (file_name != null) return bad(req, alloc, headers, "Only one upload file is permitted");
             file_name = try alloc.dupe(u8, filename);
             // File part: resolve the destination from the fields seen so far and
@@ -1227,13 +1227,41 @@ fn handleUploadStreaming(
 
 /// Extract a `key="value"` parameter from a Content-Disposition header block.
 fn extractDispositionField(headers: []const u8, key: []const u8) ?[]const u8 {
-    var search_buf: [32]u8 = undefined;
+    var search_buf: [80]u8 = undefined;
     if (key.len + 2 > search_buf.len) return null;
     const needle = std.mem.print(&search_buf, "{s}=\"", .{key}) catch return null;
     const idx = std.mem.find(u8, headers, needle) orelse return null;
     const start = idx + needle.len;
     const end = std.mem.findScalarPos(u8, headers, start, '"') orelse return null;
     return headers[start..end];
+}
+
+
+/// RFC 5987 `filename*` value: `charset'lang'percent-encoded`.
+/// Only UTF-8 is accepted; other charsets and malformed values yield
+/// null so the caller falls back to plain `filename`.
+fn extractDispositionFieldStar(alloc: std.mem.Allocator, headers: []const u8) ?[]const u8 {
+    // filename* is normally an unquoted token; accept a quoted form too.
+    const raw = blk: {
+        if (extractDispositionField(headers, "filename*")) |quoted| break :blk quoted;
+        const idx = std.mem.findPos(u8, headers, 0, "filename*=") orelse return null;
+        const start = idx + "filename*=".len;
+        const end = std.mem.findAnyPos(u8, headers, start, "; \t\r\n\"") orelse headers.len;
+        break :blk headers[start..end];
+    };
+    const q1 = std.mem.findScalar(u8, raw, 0x27) orelse return null;
+    const rest = raw[q1 + 1 ..];
+    const q2 = std.mem.findScalar(u8, rest, 0x27) orelse return null;
+    const charset = raw[0..q1];
+    if (!std.ascii.eqlIgnoreCase(charset, "utf-8") and !std.ascii.eqlIgnoreCase(charset, "utf8")) return null;
+    const encoded = rest[q2 + 1 ..];
+    const decoded = (std.Uri.Component{ .percent_encoded = encoded }).toRawMaybeAlloc(alloc) catch return null;
+    if (!std.unicode.utf8ValidateSlice(decoded)) {
+        // toRawMaybeAlloc may have allocated; free only owned storage.
+        if (decoded.ptr != encoded.ptr) alloc.free(decoded);
+        return null;
+    }
+    return decoded;
 }
 
 // --- tests ---------------------------------------------------------------
@@ -1327,6 +1355,22 @@ test "fuzz streamUntilSeparator: arbitrary body + separator never crashes" {
             _ = streamUntilSeparator(&rdr, &out.writer, sep_buf[0..slen], max_field_bytes) catch {};
         }
     }.run, .{});
+}
+
+test "extractDispositionFieldStar: RFC5987 UTF-8 filename, fallback otherwise" {
+    const a = std.testing.allocator;
+    const cd = "Content-Disposition: form-data; name=\"file\"; filename*=UTF-8''caf%C3%A9-%F0%9F%98%80.gcode";
+    const decoded = extractDispositionFieldStar(a, cd).?;
+    defer if (decoded.ptr != cd.ptr) a.free(decoded);
+    try std.testing.expectEqualStrings("caf\xc3\xa9-\xf0\x9f\x98\x80.gcode", decoded);
+    // Non-UTF-8 charset rejected (caller falls back to plain filename).
+    try std.testing.expect(extractDispositionFieldStar(a, "filename*=ISO-8859-1''caf%E9.gcode") == null);
+    // Malformed (no quotes / bad percent) rejected.
+    try std.testing.expect(extractDispositionFieldStar(a, "filename*=UTF-8caf.gcode") == null);
+    try std.testing.expect(extractDispositionFieldStar(a, "filename*=UTF-8''caf%FF.gcode") == null);
+    // Language tag tolerated; plain filename still parses alongside.
+    try std.testing.expectEqualStrings("x.gcode", extractDispositionFieldStar(a, "filename*=utf-8'en'x.gcode").?);
+    try std.testing.expectEqualStrings("a b.gcode", extractDispositionField("filename=\"a b.gcode\"", "filename").?);
 }
 
 test "extractDispositionField: parses filename and name, handles missing/oversized" {
