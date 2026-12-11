@@ -292,7 +292,12 @@ pub const MqttCtx = struct {
 
     fn disconnect(self: *MqttCtx, client: *MqttClient, done: *Io.Event) void {
         defer done.set(self.io.?);
-        if (self.config) |cfg| client.publishAwait(cfg.status_topic, offline_payload, cfg.default_qos, true, shutdown_timeout) catch return;
+        if (self.config) |cfg| {
+            client.publishAwait(cfg.status_topic, offline_payload, cfg.default_qos, true, shutdown_timeout) catch |err| {
+                std.log.warn("mqtt offline status publish failed: {s}", .{@errorName(err)});
+                return;
+            };
+        }
         client.disconnect();
     }
 
@@ -323,7 +328,9 @@ pub const MqttCtx = struct {
                 backoff_ms = backoff_ms_initial;
                 self.keepAlive(io, client);
                 self.freeClient(io, client);
-            } else |_| {}
+            } else |err| {
+                if (!self.reader_stop.isSet()) std.log.warn("mqtt connect to {s}:{d} failed ({s}); retrying", .{ cfg.address, cfg.port, @errorName(err) });
+            }
             if (sleep.untilStopped(io, .fromMilliseconds(backoff_ms), &self.reader_stop)) break;
             backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
@@ -438,8 +445,12 @@ pub const MqttCtx = struct {
         if (cfg.enable_moonraker_api and std.mem.eql(u8, topic, cfg.api_request_topic)) {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
-            const response = (self.apiResponse(payload, arena.allocator()) catch return) orelse return;
-            self.publishRaw(cfg.api_response_topic, response, cfg.effectiveQos(cfg.api_qos), false) catch {};
+            const response = (self.apiResponse(payload, arena.allocator()) catch |err| {
+                std.log.warn("mqtt api request dispatch failed: {s}", .{@errorName(err)});
+                return;
+            }) orelse return;
+            self.publishRaw(cfg.api_response_topic, response, cfg.effectiveQos(cfg.api_qos), false) catch |err|
+                std.log.warn("mqtt api response publish to {s} failed: {s}", .{ cfg.api_response_topic, @errorName(err) });
             return;
         }
         self.wakeWaiters(topic, payload);

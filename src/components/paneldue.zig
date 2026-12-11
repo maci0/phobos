@@ -167,7 +167,7 @@ pub const PanelDue = struct {
         self.bound = true;
         self.output = .init(&self.output_buffer);
         self.gcodes = .init(&self.gcode_buffer);
-        if (!self.configured) self.addMacros("RESTART,FIRMWARE_RESTART", true) catch unreachable;
+        if (!self.configured) self.addMacros("RESTART,FIRMWARE_RESTART", true) catch |err| std.log.warn("paneldue built-in macros registration failed: {s}", .{@errorName(err)});
     }
 
     pub fn start(self: *PanelDue) !void {

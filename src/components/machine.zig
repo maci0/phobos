@@ -507,7 +507,7 @@ fn procStatTimerThread(self: *MachineCtx) void {
             if (sleep.untilStopped(io, .fromSeconds(1), &self.proc_stat_stop)) break;
         }
         first = false;
-        emitProcStatUpdate(self, io) catch {};
+        emitProcStatUpdate(self, io) catch |err| std.log.debug("proc_stat update failed: {s}", .{@errorName(err)});
         if (self.service_poll_enabled.load(.acquire) and sequence % service_poll_ticks == 0) {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
@@ -2208,7 +2208,7 @@ pub fn handleSerial(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloc
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
     var arr: std.json.Array = .init(alloc);
     if (ctx.io) |io| {
-        enumSerial(io, alloc, &arr) catch {};
+        enumSerial(io, alloc, &arr) catch |err| std.log.warn("serial device enumeration failed: {s}", .{@errorName(err)});
     }
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "serial_devices", .{ .array = arr });
@@ -2311,7 +2311,7 @@ pub fn handleVideo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloca
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
     var v4l2: std.json.Array = .init(alloc);
     if (ctx.io) |io| {
-        enumVideo(io, alloc, &v4l2) catch {};
+        enumVideo(io, alloc, &v4l2) catch |err| std.log.warn("video device enumeration failed: {s}", .{@errorName(err)});
     }
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "libcamera_devices", .{ .array = .init(alloc) });
@@ -2404,7 +2404,7 @@ fn decodeV4l2Caps(alloc: std.mem.Allocator, caps: u32) std.json.Array {
     };
     var arr: std.json.Array = .init(alloc);
     for (flags) |f| {
-        if (caps & f.bit != 0) arr.append(.{ .string = f.name }) catch {};
+        if (caps & f.bit != 0) arr.append(.{ .string = f.name }) catch |err| std.log.warn("v4l2 capability list append failed: {s}", .{@errorName(err)});
     }
     return arr;
 }

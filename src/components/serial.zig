@@ -39,7 +39,7 @@ pub const Serial = struct {
         t.cflag = @bitCast(@as(u32, @bitCast(t.cflag)) | @as(u32, @backingInt(spd)));
         t.cc[@backingInt(std.posix.V.MIN)] = 0;
         t.cc[@backingInt(std.posix.V.TIME)] = read_timeout_ds;
-        std.posix.tcsetattr(handle, .NOW, t) catch {};
+        std.posix.tcsetattr(handle, .NOW, t) catch |err| std.log.warn("serial termios raw-mode setup failed: {s}", .{@errorName(err)});
     }
 
     /// Map a numeric rate to its termios constant. `B0` (hang up) is excluded.

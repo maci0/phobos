@@ -208,11 +208,17 @@ pub const SpoolmanCtx = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var payload: std.json.ObjectMap = .empty;
-        payload.put(a, "spoolman_connected", .{ .bool = self.connected() }) catch return;
+        payload.put(a, "spoolman_connected", .{ .bool = self.connected() }) catch |err| {
+            std.log.warn("spoolman status payload build failed: {s}", .{@errorName(err)});
+            return;
+        };
         // Moonraker send_event("spoolman:spoolman_status_changed", {...}) → params
         // is the single-element data tuple [{...}]; emit requires a JSON array.
         var arr: std.json.Array = .init(a);
-        arr.append(.{ .object = payload }) catch return;
+        arr.append(.{ .object = payload }) catch |err| {
+            std.log.warn("spoolman status payload build failed: {s}", .{@errorName(err)});
+            return;
+        };
         if (locked)
             self.bus.emitLocked(io, notify.names.spoolman_status_changed, .{ .array = arr }) catch |err|
                 std.log.warn("spoolman status notification failed: {s}", .{@errorName(err)})
@@ -412,7 +418,9 @@ pub const SpoolmanCtx = struct {
     }
 
     fn restoreReportsLocked(self: *SpoolmanCtx, claims: []const ReportClaim) void {
-        for (claims) |claim| self.finishReportLocked(claim, .retry) catch unreachable;
+        // Retry settle only mutates in-memory counters; log instead of panic so a
+        // store failure cannot crash the reporting worker and lose all claims.
+        for (claims) |claim| self.finishReportLocked(claim, .retry) catch |err| self.logReportError(err);
     }
 
     /// Called only by the owned reporting worker, or synchronously by fixtures.
@@ -446,7 +454,7 @@ pub const SpoolmanCtx = struct {
                 // only a proven-unsent request (connect refused) is retried;
                 // anything else settles the claim as uncertain (dropped).
                 if (!reportRetryable(err)) {
-                    self.bus.core.run(io, finishReportLocked, .{ self, claim, .uncertain }) catch {};
+                    self.bus.core.run(io, finishReportLocked, .{ self, claim, .uncertain }) catch |settle_err| self.logReportError(settle_err);
                 }
                 continue;
             };

@@ -167,7 +167,7 @@ fn featherCmd(ctx: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u
 fn featherKlippySend(ctx: *anyopaque, alloc: std.mem.Allocator, method: []const u8, params: std.json.Value) anyerror!void {
     const app: *App = @ptrCast(@alignCast(ctx));
     if (!app.klippy_ctx.isConnected()) return;
-    app.klippy_ctx.postMethod(method, params, alloc) catch {};
+    app.klippy_ctx.postMethod(method, params, alloc) catch |err| std.log.warn("klippy {s} post failed: {s}", .{ method, @errorName(err) });
 }
 
 fn uploadPrompt(ctx: *anyopaque, alloc: std.mem.Allocator, stage: []const u8, filename: []const u8, detail: []const u8) !void {

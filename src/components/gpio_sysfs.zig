@@ -61,7 +61,7 @@ pub const SysfsGpio = struct {
     pub fn setValue(self: SysfsGpio, pin: u32, physical_high: bool) !void {
         var buf: [16]u8 = undefined;
         const number = try std.mem.print(&buf, "{d}", .{pin});
-        self.writePath("{s}/export", .{self.root}, number) catch {};
+        self.writePath("{s}/export", .{self.root}, number) catch |err| std.log.debug("gpio{s} export skipped ({s}); continuing", .{ number, @errorName(err) });
         try self.writePath("{s}/gpio{d}/direction", .{ self.root, pin }, "out");
         try self.writePath("{s}/gpio{d}/value", .{ self.root, pin }, if (physical_high) "1" else "0");
     }

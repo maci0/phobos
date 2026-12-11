@@ -182,7 +182,7 @@ fn failState(alloc: std.mem.Allocator, token: i64, message: []const u8) !std.jso
 fn sendProgress(self: *FeatherCtx, alloc: std.mem.Allocator, payload: std.json.Value) void {
     const send = self.klippy_send orelse return;
     const ctx = self.klippy_send_ctx orelse return;
-    send(ctx, alloc, "feather/update_progress", payload) catch {};
+    send(ctx, alloc, "feather/update_progress", payload) catch |err| std.log.warn("feather update_progress post failed: {s}", .{@errorName(err)});
 }
 
 fn runCmd(self: *FeatherCtx, alloc: std.mem.Allocator, argv: []const []const u8) !void {
