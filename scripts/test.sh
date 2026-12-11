@@ -37,8 +37,27 @@ if (( ${#missing_tools[@]} > 0 )); then
     fi
     echo "test.sh: warning: missing test tool(s): ${missing_tools[*]}; TLS/timelapse tests will SKIP and the runner will still exit 0. Install them for a full local run." >&2
 fi
+usage() {
+    cat <<'USAGE'
+Usage: scripts/test.sh [Debug|ReleaseSafe|ReleaseFast]
+Build the standalone test artifact in the named mode (default Debug)
+and run it. Preflight names a missing or wrong-version zig and, in
+strict mode (CI or PHOBOS_TEST_STRICT=1), a missing openssl/socat/ffmpeg.
+Single test while editing: zig build test -Dtest-filter="<text>"
+USAGE
+}
+if (($#)); then
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        Debug|ReleaseSafe|ReleaseFast) ;;
+        *) echo "test.sh: unknown argument: $1 (expected Debug, ReleaseSafe or ReleaseFast; try --help)" >&2; exit 1 ;;
+    esac
+    if (($# > 1)); then
+        echo "test.sh: expected at most one argument (Debug, ReleaseSafe or ReleaseFast; try --help)" >&2
+        exit 1
+    fi
+fi
 mode=${1:-Debug}
-case "$mode" in Debug|ReleaseSafe|ReleaseFast) ;; *) echo 'expected Debug, ReleaseSafe or ReleaseFast' >&2; exit 1 ;; esac
 prefix=".scratch/tests-$mode"
 # No -j cap (see scripts/check.sh): zig defaults to all cores; -j2 was
 # measured slower cold with no recorded rationale.

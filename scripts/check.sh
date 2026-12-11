@@ -15,6 +15,25 @@
 # "command not found" halfway through the run.
 set -euo pipefail
 
+usage() {
+    cat <<'USAGE'
+Usage: scripts/check.sh
+Reproduce CI's checks job locally in order: shellcheck, timing-script
+mode pin, zig fmt, build-policy tests, SQLite hashes, Python tests and
+Ruff/Black/ty, perf-harness smoke, backup-restore verification, and
+both API-coverage gates plus the generated-table check. Takes no
+arguments; missing tools are named with an install hint. It does not
+run the full Zig suite (scripts/test.sh) or the release builds
+(scripts/build-release.sh).
+USAGE
+}
+if (($#)); then
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        *) echo "check.sh: unknown argument: $1 (try --help)" >&2; exit 1 ;;
+    esac
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -48,7 +67,7 @@ print_step_times() {
 trap print_step_times EXIT
 
 ZIG=${ZIG:-zig}
-command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Zig 0.17.1 (see DEVELOPMENT.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$PWD/\$(scripts/setup-ci-zig.sh):\$PATH\""
+command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$PWD/\$(scripts/setup-ci-zig.sh):\$PATH\""
 # Export so `zig` calls below and child scripts resolve the same compiler.
 zig_bin_dir="$(dirname "$(command -v "${ZIG}")")"
 export PATH="${zig_bin_dir}:$PATH"

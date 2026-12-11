@@ -13,6 +13,22 @@
 
 set -euo pipefail
 
+usage() {
+    cat <<'USAGE'
+Usage: tools/coverage.sh
+Build phobos in Debug, dump both API profiles, and check endpoint,
+method, and notification coverage plus the generated table (exit 0
+only at 100%). Takes no arguments; ZIG selects the compiler (must
+report version 0.17.1). For everything CI runs, see scripts/check.sh.
+USAGE
+}
+if (($#)); then
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        *) echo "coverage.sh: unknown argument: $1 (try --help)" >&2; exit 1 ;;
+    esac
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Own prefix under .scratch, never zig-out: a bare `zig build` here
 # overwrote whatever (possibly ReleaseFast) binary the developer launches

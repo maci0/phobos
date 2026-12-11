@@ -134,6 +134,15 @@ pub fn build(b: *std.Build) void {
         b.step("test", "Run unit tests").dependOn(&run_unit.step);
     }
     b.step("test-artifact", "Install test binary without running it").dependOn(&b.addInstallBinFile(unit.getEmittedBin(), "phobos-tests").step);
+    // `zig build --help` is the discoverable entry point; surface the
+    // checks contributors are told to run there instead of leaving them
+    // to grep scripts. `fmt` is check-only (CI rejects unformatted code,
+    // formatting stays an explicit edit); `check` shells out to the
+    // same script CI runs rather than duplicating its steps here.
+    const fmt_step = b.addSystemCommand(&.{ "zig", "fmt", "--check", "build.zig", "build.zig.zon", "src", "tests/fixtures/float_abi_probe.zig" });
+    b.step("fmt", "Check formatting (same file set as scripts/check.sh)").dependOn(&fmt_step.step);
+    const check_step = b.addSystemCommand(&.{ "sh", "scripts/check.sh" });
+    b.step("check", "Run the full local CI gate (scripts/check.sh)").dependOn(&check_step.step);
 }
 
 /// Compile the vendored SQLite amalgamation into `module`. Built with
