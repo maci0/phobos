@@ -188,6 +188,20 @@ fn errorResponse(alloc: std.mem.Allocator, status: std.http.Status, message: []c
     return .{ .status = status, .body = try errorBody(alloc, @backingInt(status), message) };
 }
 
+/// True if `path` matches any route (exact or pattern) on an HTTP transport.
+/// Used to answer 405 (not 404) when the path exists but not for this verb.
+fn hasRouteForPath(srv: *Server, path: []const u8) bool {
+    inline for (.{ RequestType.GET, RequestType.POST, RequestType.DELETE }) |v| {
+        if (srv.reg.lookup(v, path)) |r| {
+            if (routeHasTransport(r, .HTTP)) return true;
+        }
+        if (srv.reg.lookupPattern(v, path)) |m| {
+            if (routeHasTransport(m.route, .HTTP)) return true;
+        }
+    }
+    return false;
+}
+
 /// Wrap a handler result as `{"result": <r>}`.
 fn wrapResult(alloc: std.mem.Allocator, result: std.json.Value) ![]const u8 {
     return std.json.Stringify.valueAlloc(alloc, .{ .result = jv.StringifyValue{ .value = result } }, .{});
@@ -279,19 +293,23 @@ pub fn handleParsed(
         }
     }
 
-    // Unsupported HTTP verb -> 404 (no route can match).
-    const verb = method orelse return errorResponse(alloc, .not_found, "Not Found");
+    // Unsupported HTTP verb (PUT/PATCH/HEAD/...): 405 when the path is a known
+    // HTTP route, else 404. HEAD must not alias to GET — std.http.Server
+    // would strip the body, silently answering a different contract.
+    const verb = method orelse {
+        if (hasRouteForPath(srv, path)) return errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
+        // File-serve paths accept GET/DELETE only.
+        if (isFileServePath(path) and srv.file_ctx != null) return errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
+        return errorResponse(alloc, .not_found, "Not Found");
+    };
 
     // A regex route such as `/api/files/moonraker/(?P<relative_path>.+)`
     // passes its captured tail as a param.
     const pattern = if (srv.reg.lookup(verb, path) == null) srv.reg.lookupPattern(verb, path) else null;
     const route = srv.reg.lookup(verb, path) orelse if (pattern) |m| m.route else {
-        // Distinguish wrong-verb (405) from genuinely-unknown path (404).
-        inline for (.{ RequestType.GET, RequestType.POST, RequestType.DELETE }) |other_verb| {
-            if (srv.reg.lookup(other_verb, path)) |other_route| {
-                if (routeHasTransport(other_route, .HTTP)) return errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
-            }
-        }
+        // Distinguish wrong-verb (405, exact or pattern route) from a
+        // genuinely-unknown path (404).
+        if (hasRouteForPath(srv, path)) return errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
         return errorResponse(alloc, .not_found, "Not Found");
     };
 
@@ -308,12 +326,47 @@ pub fn handleParsed(
     }
 
     // Params come from a JSON object body (POST) or the query string, with
-    // string values like Moonraker's `WebRequest` arg coercion.
+    // string values like Moonraker's `WebRequest` arg coercion. A non-empty
+    // body that is not a JSON object is a client error (400), never silently
+    // discarded in favor of the query string: that hid typos in field names
+    // and let a query param override a malformed body. Form-encoded bodies
+    // (application/x-www-form-urlencoded) are still accepted, matching
+    // Tornado's argument parsing; they carry no Content-Type here because
+    // handleParsed does not receive headers, so any non-JSON body that
+    // parses as form pairs is treated as form data.
     var src: ?std.json.ObjectMap = null;
     if (body.len > 0) {
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{}) catch std.json.Value.null;
-        if (jv.exceedsDepth(parsed, jv.max_value_depth)) return errorResponse(alloc, .bad_request, "Request body nested too deeply");
-        if (parsed == .object) src = parsed.object;
+        if (std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{})) |parsed| {
+            if (jv.exceedsDepth(parsed, jv.max_value_depth)) return errorResponse(alloc, .bad_request, "Request body nested too deeply");
+            if (parsed == .object) {
+                src = parsed.object;
+            } else if (parsed != .null) {
+                // Valid JSON but not an object (array/scalar): params are an
+                // object by contract; reject rather than fall through to query.
+                return errorResponse(alloc, .bad_request, "Invalid params");
+            }
+        } else |_| {
+            // Not JSON: only a form body with at least one explicit
+            // `key=value` pair counts. A bare token (no '=') is garbage a
+            // client almost certainly meant as JSON — 400 it.
+            const has_pair = blk: {
+                var it = std.mem.splitScalar(u8, body, '&');
+                while (it.next()) |pair| {
+                    if (pair.len == 0) continue;
+                    if (std.mem.findScalar(u8, pair, '=')) |e| {
+                        if (e > 0) break :blk true;
+                    }
+                }
+                break :blk false;
+            };
+            const form_target = try alloc.print("?{s}", .{body});
+            const form = if (has_pair) queryParams(alloc, form_target) catch std.json.Value.null else std.json.Value.null;
+            if (form == .object) {
+                src = form.object;
+            } else {
+                return errorResponse(alloc, .bad_request, "Invalid params");
+            }
+        }
     }
     if (src == null) {
         const qp = queryParams(alloc, target) catch |err| return fileErrResponse(alloc, err);
@@ -694,7 +747,9 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
         if (corsOriginAllowed(cors_domains, o, auth)) {
             list.append(alloc, .{ .name = "Access-Control-Allow-Origin", .value = o }) catch {};
             list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch {};
-            list.append(alloc, .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, PUT, DELETE, OPTIONS" }) catch {};
+            // Only verbs this server routes (RequestType) plus OPTIONS preflight;
+            // advertising PUT promised a verb that always answered 405/404.
+            list.append(alloc, .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, DELETE, OPTIONS" }) catch {};
             list.append(alloc, .{ .name = "Access-Control-Allow-Headers", .value = "Origin, Accept, Content-Type, X-Requested-With, X-CRSF-Token, Authorization, X-Access-Token, X-Api-Key" }) catch {};
         }
     }
@@ -1334,6 +1389,77 @@ test "handleParsed: websocket-only route is 404 over HTTP" {
         const wrong_verb = try handleParsed(&srv, .HTTP, verb, "/server/connection/identify", "", .{}, arena.allocator());
         try std.testing.expectEqual(std.http.Status.not_found, wrong_verb.status);
     }
+}
+
+test "handleParsed: wrong verb on known path is 405 (exact, pattern, and unsupported verb)" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var core = Core.init();
+    var d: jsonrpc.Dispatcher = undefined;
+    var reg: Registry = undefined;
+    var info: methods.ServerInfo = undefined;
+    var srv = try buildTestServer(alloc, io, &core, &d, &reg, &info);
+    defer d.deinit();
+    defer reg.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wrong = try handleParsed(&srv, .HTTP, .POST, "/server/info", "", .{}, a);
+    try std.testing.expectEqual(std.http.Status.method_not_allowed, wrong.status);
+    const wrong_parsed = try std.json.parseFromSlice(std.json.Value, a, wrong.body, .{});
+    try std.testing.expectEqual(@as(i64, 405), wrong_parsed.value.object.get("error").?.object.get("code").?.integer);
+    const put_known = try handleParsed(&srv, .HTTP, null, "/server/info", "", .{}, a);
+    try std.testing.expectEqual(std.http.Status.method_not_allowed, put_known.status);
+    const put_unknown = try handleParsed(&srv, .HTTP, null, "/does/not/exist", "", .{}, a);
+    try std.testing.expectEqual(std.http.Status.not_found, put_unknown.status);
+    // Pattern route with a supported-but-wrong verb: register a DELETE-only
+    // pattern, then GET it — must be 405 via the pattern lookup, not 404.
+    const pat = struct {
+        fn f(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return .null;
+        }
+    }.f;
+    try srv.reg.registerEndpoint(
+        .{ .path = "/server/files/(?P<root>.+)", .methods = &.{.DELETE} },
+        @ptrCast(&info),
+        pat,
+    );
+    const wrong_pattern = try handleParsed(&srv, .HTTP, .GET, "/server/files/gcodes", "", .{}, a);
+    try std.testing.expectEqual(std.http.Status.method_not_allowed, wrong_pattern.status);
+    const put_pattern = try handleParsed(&srv, .HTTP, null, "/server/files/gcodes", "", .{}, a);
+    try std.testing.expectEqual(std.http.Status.method_not_allowed, put_pattern.status);
+}
+
+test "handleParsed: malformed JSON body is 400, not silently discarded" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var core = Core.init();
+    var d: jsonrpc.Dispatcher = undefined;
+    var reg: Registry = undefined;
+    var info: methods.ServerInfo = undefined;
+    var srv = try buildTestServer(alloc, io, &core, &d, &reg, &info);
+    defer d.deinit();
+    defer reg.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const post_h = struct {
+        fn f(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return .null;
+        }
+    }.f;
+    try srv.reg.registerEndpoint(.{ .path = "/server/echo", .methods = &.{.POST} }, @ptrCast(&info), post_h);
+    const garbage = try handleParsed(&srv, .HTTP, .POST, "/server/echo", "%zz", .{}, a);
+    try std.testing.expectEqual(std.http.Status.bad_request, garbage.status);
+    try std.testing.expect(std.mem.indexOf(u8, garbage.body, "Invalid params") != null);
+    const array_body = try handleParsed(&srv, .HTTP, .POST, "/server/echo", "[1,2]", .{}, a);
+    try std.testing.expectEqual(std.http.Status.bad_request, array_body.status);
+    const form_body = try handleParsed(&srv, .HTTP, .POST, "/server/echo?x=1", "foo=bar&baz=2", .{}, a);
+    try std.testing.expectEqual(std.http.Status.ok, form_body.status);
 }
 
 test "handleParsed: unknown route is 404 with Moonraker error shape" {
