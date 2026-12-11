@@ -793,9 +793,15 @@ pub fn buildDeviceInfo(alloc: std.mem.Allocator, dev: *const Device) !std.json.V
 fn emitPowerChanged(ctx: *PowerCtx, alloc: std.mem.Allocator, dev: *const Device) void {
     const bus = ctx.bus orelse return;
     const io = ctx.io orelse return;
-    const info = buildDeviceInfo(alloc, dev) catch return;
+    const info = buildDeviceInfo(alloc, dev) catch |err| {
+        std.log.warn("power change notification for device '{s}' aborted, info build failed: {s}", .{ dev.name, @errorName(err) });
+        return;
+    };
     var arr: std.json.Array = .init(alloc);
-    arr.append(info) catch return;
+    arr.append(info) catch |err| {
+        std.log.warn("power change notification for device '{s}' aborted, payload assembly failed: {s}", .{ dev.name, @errorName(err) });
+        return;
+    };
     bus.emitLocked(io, notify.names.power_changed, .{ .array = arr }) catch |err|
         std.log.warn("power change notification failed for device '{s}': {s}", .{ dev.name, @errorName(err) });
 }

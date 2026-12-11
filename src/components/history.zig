@@ -281,10 +281,14 @@ pub const HistoryCtx = struct {
         }
     }
 
-    /// Record the current job's filename (owned copy). No-op on allocation
-    /// failure — the replay guard then simply never matches.
+    /// Record the current job's filename (owned copy). On allocation
+    /// failure the previous filename is kept and the failure logged — the
+    /// replay guard may then miss a match, but never silently.
     fn setCurrentFilename(self: *HistoryCtx, filename: []const u8) void {
-        const owned = self.gpa.dupe(u8, filename) catch return;
+        const owned = self.gpa.dupe(u8, filename) catch |err| {
+            std.log.warn("history current-job filename recording failed for '{s}': {s}", .{ filename, @errorName(err) });
+            return;
+        };
         if (self.io) |io| self.cur_job_mutex.lockUncancelable(io);
         defer if (self.io) |io| self.cur_job_mutex.unlock(io);
         if (self.current_filename) |old| self.gpa.free(old);
@@ -1083,9 +1087,18 @@ fn emitHistoryChanged(ctx: *HistoryCtx, alloc: std.mem.Allocator, action: []cons
     const io = ctx.io orelse return;
     var arr: std.json.Array = .init(alloc);
     var item: std.json.ObjectMap = .empty;
-    item.put(alloc, "action", .{ .string = action }) catch return;
-    item.put(alloc, "job", job) catch return;
-    arr.append(.{ .object = item }) catch return;
+    item.put(alloc, "action", .{ .string = action }) catch |err| {
+        std.log.warn("history_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+        return;
+    };
+    item.put(alloc, "job", job) catch |err| {
+        std.log.warn("history_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+        return;
+    };
+    arr.append(.{ .object = item }) catch |err| {
+        std.log.warn("history_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+        return;
+    };
     bus.emitLocked(io, notify.names.history_changed, .{ .array = arr }) catch |err|
         std.log.warn("history_changed notification failed ({s}): {s}", .{ action, @errorName(err) });
 }

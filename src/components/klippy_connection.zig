@@ -633,7 +633,8 @@ pub const KlippyCtx = struct {
             const payload = try self.readFrame();
             if (frameIdMatches(self.gpa, payload, id)) return payload;
             defer self.gpa.free(payload);
-            self.dispatchFrame(io, payload) catch {};
+            self.dispatchFrame(io, payload) catch |err|
+                std.log.debug("klippy handshake dispatch skipped frame during '{s}': {s}", .{ method, @errorName(err) });
         }
         return error.KlippyRequestFailed;
     }
@@ -648,7 +649,10 @@ pub const KlippyCtx = struct {
 
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        const result = parseKlippyResult(arena.allocator(), qresp) catch return;
+        const result = parseKlippyResult(arena.allocator(), qresp) catch |err| {
+            std.log.warn("klippy temperature subscription skipped, heaters query unparsable: {s}", .{@errorName(err)});
+            return;
+        };
 
         var sensors: std.ArrayList([]const u8) = .empty;
         defer sensors.deinit(self.gpa);
@@ -662,7 +666,7 @@ pub const KlippyCtx = struct {
             for (names) |name| self.addSubscriptionObject(name) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 // A full set or an oversized name skips that sensor.
-                else => {},
+                else => std.log.warn("skipping temperature sensor '{s}' registration: {s}", .{ name, @errorName(err) }),
             };
         }
         const params = try self.buildSubscribeParams(io, self.gpa);

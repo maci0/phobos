@@ -1612,7 +1612,8 @@ pub const App = struct {
         self.alloc.destroy(self.mqtt_ctx);
         self.alloc.destroy(self.spoolman_ctx);
         // Best-effort: shutdown continues if the temp tree cannot be removed.
-        if (self.temp_datadir) std.Io.Dir.cwd().deleteTree(io, self.datadir) catch {};
+        if (self.temp_datadir) std.Io.Dir.cwd().deleteTree(io, self.datadir) catch |err|
+            std.log.warn("temp data directory {s} cleanup failed: {s}", .{ self.datadir, @errorName(err) });
         self.alloc.free(self.datadir);
         for (self.cors_domains) |d| self.alloc.free(d);
         if (self.cors_domains.len > 0) self.alloc.free(self.cors_domains);

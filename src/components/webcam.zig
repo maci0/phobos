@@ -270,11 +270,20 @@ pub const WebcamCtx = struct {
     /// Payload: [{"webcams": [...]}] — matches Moonraker's _notify_webcams.
     fn emitWebcamsChanged(self: *WebcamCtx, arena: std.mem.Allocator) void {
         const io = self.io orelse return;
-        const list = self.listJson(arena) catch return;
+        const list = self.listJson(arena) catch |err| {
+            std.log.warn("webcams_changed notification aborted, list unreadable: {s}", .{@errorName(err)});
+            return;
+        };
         var wrapper: std.json.ObjectMap = .empty;
-        wrapper.put(arena, "webcams", list) catch return;
+        wrapper.put(arena, "webcams", list) catch |err| {
+            std.log.warn("webcams_changed payload assembly failed: {s}", .{@errorName(err)});
+            return;
+        };
         var arr: std.json.Array = .init(arena);
-        arr.append(.{ .object = wrapper }) catch return;
+        arr.append(.{ .object = wrapper }) catch |err| {
+            std.log.warn("webcams_changed payload assembly failed: {s}", .{@errorName(err)});
+            return;
+        };
         self.bus.emitLocked(io, notify.names.webcams_changed, .{ .array = arr }) catch |err|
             std.log.warn("webcams_changed notification failed: {s}", .{@errorName(err)});
     }
@@ -318,7 +327,13 @@ pub const WebcamCtx = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const ns_data = self.store.getNamespace(a, ns) catch return;
+        const ns_data = self.store.getNamespace(a, ns) catch |err| switch (err) {
+            error.NamespaceNotFound => return,
+            else => {
+                std.log.warn("persisted webcam load failed, namespace '{s}' unreadable: {s}", .{ ns, @errorName(err) });
+                return err;
+            },
+        };
         if (ns_data != .object) return;
 
         var it = ns_data.object.iterator();
@@ -328,7 +343,10 @@ pub const WebcamCtx = struct {
             const cam_data = e.value_ptr.*;
             if (cam_data != .object) continue;
 
-            var cam = fromDbValue(self.gpa, uid, cam_data.object) catch continue;
+            var cam = fromDbValue(self.gpa, uid, cam_data.object) catch |err| {
+                std.log.warn("skipping persisted webcam '{s}' with unreadable record: {s}", .{ uid, @errorName(err) });
+                continue;
+            };
             errdefer freeWebcam(self.gpa, &cam);
             // Reconstitution must not surface state creation/update would
             // reject; skip (and free) the invalid record like a bad parse.

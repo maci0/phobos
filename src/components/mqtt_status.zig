@@ -228,7 +228,10 @@ pub const StatusCtx = struct {
         self.wake.set(self.io);
         self.mutex.unlock(self.io);
         if (self.worker) |*worker| {
-            self.done.waitTimeout(self.io, .{ .duration = .{ .raw = shutdown_timeout, .clock = .awake } }) catch {};
+            self.done.waitTimeout(self.io, .{ .duration = .{ .raw = shutdown_timeout, .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => std.log.warn("MQTT status worker did not stop within {d}s; cancelling", .{@divTrunc(shutdown_timeout.nanoseconds, std.time.ns_per_s)}),
+                error.Canceled => {},
+            };
             worker.cancel(self.io);
             self.worker = null;
         }

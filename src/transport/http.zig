@@ -824,15 +824,22 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
 /// headers (echoing `origin`) when it is permitted. Arena-allocated.
 fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) []const std.http.Header {
     var list: std.ArrayList(std.http.Header) = .empty;
-    list.append(alloc, .{ .name = "content-type", .value = "application/json" }) catch return &.{};
+    list.append(alloc, .{ .name = "content-type", .value = "application/json" }) catch |err| {
+        std.log.warn("response header assembly failed (content-type): {s}", .{@errorName(err)});
+        return &.{};
+    };
     // Low-cost hardening on every response: stop MIME sniffing turning a
     // JSON/error body (or an uploaded file served below) into active
     // content, and refuse framing by other origins. No CSP/HSTS: this is a
     // JSON API over often-plain-HTTP LAN sockets, and a CSP would only
     // affect the web UI served by the browser app, not these endpoints.
-    list.append(alloc, .{ .name = "X-Content-Type-Options", .value = "nosniff" }) catch {};
-    list.append(alloc, .{ .name = "X-Frame-Options", .value = "DENY" }) catch {};
-    list.append(alloc, .{ .name = "Referrer-Policy", .value = "no-referrer" }) catch {};
+    // A failed append drops only that header; log so OOM is visible.
+    list.append(alloc, .{ .name = "X-Content-Type-Options", .value = "nosniff" }) catch |err|
+        std.log.warn("response header assembly failed (X-Content-Type-Options): {s}", .{@errorName(err)});
+    list.append(alloc, .{ .name = "X-Frame-Options", .value = "DENY" }) catch |err|
+        std.log.warn("response header assembly failed (X-Frame-Options): {s}", .{@errorName(err)});
+    list.append(alloc, .{ .name = "Referrer-Policy", .value = "no-referrer" }) catch |err|
+        std.log.warn("response header assembly failed (Referrer-Policy): {s}", .{@errorName(err)});
     if (origin) |o| {
         // Never reflect an Origin carrying CR/LF (or other controls) into a
         // response header value: that is response splitting. std.http would
@@ -850,12 +857,16 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
             const wildcard = for (cors_domains) |d| {
                 if (std.mem.eql(u8, d, "*")) break true;
             } else false;
-            list.append(alloc, .{ .name = "Access-Control-Allow-Origin", .value = o }) catch {};
-            if (!wildcard) list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch {};
+            list.append(alloc, .{ .name = "Access-Control-Allow-Origin", .value = o }) catch |err|
+                std.log.warn("response header assembly failed (Access-Control-Allow-Origin): {s}", .{@errorName(err)});
+            if (!wildcard) list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch |err|
+                std.log.warn("response header assembly failed (Access-Control-Allow-Credentials): {s}", .{@errorName(err)});
             // Only verbs this server routes (RequestType) plus OPTIONS preflight;
             // advertising PUT promised a verb that always answered 405/404.
-            list.append(alloc, .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, DELETE, OPTIONS" }) catch {};
-            list.append(alloc, .{ .name = "Access-Control-Allow-Headers", .value = "Origin, Accept, Content-Type, X-Requested-With, X-CRSF-Token, Authorization, X-Access-Token, X-Api-Key" }) catch {};
+            list.append(alloc, .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, DELETE, OPTIONS" }) catch |err|
+                std.log.warn("response header assembly failed (Access-Control-Allow-Methods): {s}", .{@errorName(err)});
+            list.append(alloc, .{ .name = "Access-Control-Allow-Headers", .value = "Origin, Accept, Content-Type, X-Requested-With, X-CRSF-Token, Authorization, X-Access-Token, X-Api-Key" }) catch |err|
+                std.log.warn("response header assembly failed (Access-Control-Allow-Headers): {s}", .{@errorName(err)});
         }
     }
     return list.items;

@@ -319,7 +319,8 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
     var name_buffer: [96]u8 = undefined;
     const stage_name = try temporary(io, target.parent, &name_buffer);
     var cleanup = true;
-    defer if (cleanup) target.parent.deleteTree(io, stage_name) catch {};
+    defer if (cleanup) target.parent.deleteTree(io, stage_name) catch |err|
+        std.log.warn("update staging cleanup failed for {s}: {s}", .{ stage_name, @errorName(err) });
     const stage = try target.parent.openDir(io, stage_name, .{ .follow_symlinks = false });
     defer stage.close(io);
     const archive = try stage.createFile(io, "release.zip", .{ .read = true, .exclusive = true });
@@ -416,7 +417,8 @@ pub fn rollback(alloc: Allocator, io: Io, target: Target, src: Source) !void {
     var name_buffer: [96]u8 = undefined;
     const stage_name = try temporary(io, target.parent, &name_buffer);
     var cleanup = true;
-    defer if (cleanup) target.parent.deleteTree(io, stage_name) catch {};
+    defer if (cleanup) target.parent.deleteTree(io, stage_name) catch |err|
+        std.log.warn("rollback staging cleanup failed for {s}: {s}", .{ stage_name, @errorName(err) });
     const stage = try target.parent.openDir(io, stage_name, .{});
     defer stage.close(io);
     try target.parent.renamePreserve(target.name, stage, "current", io);

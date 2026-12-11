@@ -1043,9 +1043,15 @@ fn netCacheEntry(alloc: std.mem.Allocator, name: []const u8, own: std.json.Value
 fn refreshNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     const io = ctx.io orelse return;
     if (src.repo_path.len == 0) return;
-    const target = net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment()) catch return;
+    const target = net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment()) catch |err| {
+        std.log.warn("update refresh for '{s}' failed opening target {s}: {s}", .{ src.name, src.repo_path, @errorName(err) });
+        return;
+    };
     defer target.close(io);
-    const current = target.read(alloc, io, src) catch return;
+    const current = target.read(alloc, io, src) catch |err| {
+        std.log.warn("update refresh for '{s}' failed reading current release: {s}", .{ src.name, @errorName(err) });
+        return;
+    };
     const release = try net_update.refresh(alloc, io, src, current, ctx.github_api_base);
     try saveNetCache(ctx, alloc, src, release, current.version);
 }

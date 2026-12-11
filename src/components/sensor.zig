@@ -514,7 +514,10 @@ pub const SensorCtx = struct {
         defer ids.deinit(a);
         {
             var it = self.sensors.keyIterator();
-            while (it.next()) |k| ids.append(a, k.*) catch return;
+            while (it.next()) |k| ids.append(a, k.*) catch |err| {
+                std.log.warn("sensor_update id collection failed: {s}", .{@errorName(err)});
+                return;
+            };
         }
         std.mem.sort([]const u8, ids.items, {}, struct {
             fn lessThan(_: void, x: []const u8, y: []const u8) bool {
@@ -545,7 +548,10 @@ pub const SensorCtx = struct {
             // outlives this call (the timer passes a temporary arena freed on
             // return). Keys must be gpa-owned to match
             // last_measurements + Sensor.deinit, else UAF / cross-allocator free.
-            s.snapshotValues(self.gpa) catch continue;
+            s.snapshotValues(self.gpa) catch |err| {
+                std.log.warn("sensor '{s}' snapshot failed, update not emitted: {s}", .{ id, @errorName(err) });
+                continue;
+            };
             changed = true;
         }
         if (!changed) return;
@@ -554,7 +560,10 @@ pub const SensorCtx = struct {
         // Moonraker send_event(SENSOR_EVENT_NAME, changed_data) → params is the
         // single-element data tuple [changed_data]; emit requires a JSON array.
         var arr: std.json.Array = .init(a);
-        arr.append(.{ .object = payload }) catch return;
+        arr.append(.{ .object = payload }) catch |err| {
+            std.log.warn("sensor_update payload assembly failed: {s}", .{@errorName(err)});
+            return;
+        };
         bus.emitLocked(io, notify.names.sensor_update, .{ .array = arr }) catch |err|
             std.log.warn("sensor_update notification failed: {s}", .{@errorName(err)});
     }

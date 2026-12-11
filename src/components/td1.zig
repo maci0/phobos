@@ -348,23 +348,38 @@ const DeviceReader = struct {
 
     fn run(self: *DeviceReader) void {
         defer self.finished.set(self.io);
-        var port = serial_mod.Serial.open(self.io, self.path, self.baud) catch return;
+        var port = serial_mod.Serial.open(self.io, self.path, self.baud) catch |err| {
+            std.log.warn("TD1 serial open failed for {s}: {s}", .{ self.path, @errorName(err) });
+            return;
+        };
         defer port.close();
         var lines: Lines = .{};
         self.checkErrorFile(&port, &lines) catch |err| {
-            if (err != error.RebootRequested) return;
+            if (err != error.RebootRequested) {
+                std.log.warn("TD1 error-file check failed for {s}: {s}", .{ self.path, @errorName(err) });
+                return;
+            }
         };
         while (!self.stop.isSet()) {
             if (self.reboot_requested.load(.acquire)) {
-                self.reboot(&port, &lines) catch return;
+                self.reboot(&port, &lines) catch |err| {
+                    std.log.warn("TD1 reboot handshake failed for {s}: {s}", .{ self.path, @errorName(err) });
+                    return;
+                };
                 return;
             }
             const raw = lines.next(self, &port, self.deadline(), true) catch |err| switch (err) {
                 error.Timeout, error.RebootRequested => continue,
-                else => return,
+                else => {
+                    std.log.warn("TD1 serial read failed for {s}: {s}", .{ self.path, @errorName(err) });
+                    return;
+                },
             };
             const reading = parseTd1Line(raw) orelse continue;
-            self.core.run(self.io, Td1Ctx.recordReading, .{ self.ctx, self.serial, reading }) catch continue;
+            self.core.run(self.io, Td1Ctx.recordReading, .{ self.ctx, self.serial, reading }) catch |err| {
+                std.log.warn("TD1 reading record failed for {s}: {s}", .{ self.path, @errorName(err) });
+                continue;
+            };
         }
     }
 };

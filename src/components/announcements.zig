@@ -459,9 +459,15 @@ pub const AnnouncementsCtx = struct {
             return;
         };
         var map: std.json.ObjectMap = .empty;
-        map.put(arena, "entries", .{ .array = entries }) catch return;
+        map.put(arena, "entries", .{ .array = entries }) catch |err| {
+            std.debug.print("phobos: warning: announcement update not emitted, payload assembly failed: {}\n", .{err});
+            return;
+        };
         var params: std.json.Array = .init(arena);
-        params.append(.{ .object = map }) catch return;
+        params.append(.{ .object = map }) catch |err| {
+            std.debug.print("phobos: warning: announcement update not emitted, payload assembly failed: {}\n", .{err});
+            return;
+        };
         if (delayed) self.queueNotification(notify.names.announcement_update, .{ .array = params }) else self.bus.emitLocked(io, notify.names.announcement_update, .{ .array = params }) catch |err| {
             std.debug.print("phobos: warning: announcement update notification failed: {}\n", .{err});
         };
@@ -474,13 +480,17 @@ pub const AnnouncementsCtx = struct {
             return;
         }
         if (json_value.exceedsDepth(params, json_value.max_value_depth)) return;
-        const owned = json_value.deepCopy(self.gpa, params) catch return;
+        const owned = json_value.deepCopy(self.gpa, params) catch |err| {
+            std.debug.print("phobos: warning: announcement notification '{s}' not queued, copy failed: {}\n", .{ method, err });
+            return;
+        };
         self.pending.append(self.gpa, .{
             .deadline = std.Io.Clock.awake.now(self.clock_io).nanoseconds +| notification_delay_ns,
             .method = method,
             .params = owned,
-        }) catch {
+        }) catch |err| {
             json_value.free(self.gpa, owned);
+            std.debug.print("phobos: warning: announcement notification '{s}' not queued: {}\n", .{ method, err });
             return;
         };
         self.notification_wake.set(io);

@@ -702,7 +702,8 @@ pub const PanelDue = struct {
     fn serialLoop(self: *PanelDue) void {
         const io = self.io.?;
         while (true) {
-            var serial = Serial.open(io, self.serial_path.?, self.baud) catch {
+            var serial = Serial.open(io, self.serial_path.?, self.baud) catch |err| {
+                std.debug.print("phobos: PanelDue serial open failed for {s}: {}\n", .{ self.serial_path.?, err });
                 io.sleep(reconnect_delay, .awake) catch return;
                 continue;
             };

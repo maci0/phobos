@@ -884,7 +884,10 @@ fn emitFilelistChanged(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, noti
     if (ctx.observer) |observer| if (observer.active.load(.acquire)) return;
     const bus = ctx.bus orelse return;
     var arr: std.json.Array = .init(alloc);
-    arr.append(notify_info) catch return;
+    arr.append(notify_info) catch |err| {
+        std.log.warn("filelist_changed payload assembly failed: {s}", .{@errorName(err)});
+        return;
+    };
     bus.emitLocked(io, notify.names.filelist_changed, .{ .array = arr }) catch |err|
         std.log.warn("filelist_changed notification failed: {s}", .{@errorName(err)});
 }

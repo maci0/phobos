@@ -1277,7 +1277,10 @@ fn discoverServices(ctx: *MachineCtx, alloc: std.mem.Allocator) !void {
         .supervisord => &.{ "supervisorctl", "status" },
         .simple, .none => return,
     };
-    const result = ctx.runServiceCmd(alloc, argv, cmd_timeout_s) catch return;
+    const result = ctx.runServiceCmd(alloc, argv, cmd_timeout_s) catch |err| {
+        std.log.warn("service discovery via '{s}' failed; no services discovered: {s}", .{ argv[0], @errorName(err) });
+        return;
+    };
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     var lines = std.mem.splitScalar(u8, result.stdout, '\n');
@@ -1305,7 +1308,10 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
         &.{ "supervisorctl", "status" };
     const argv = try std.mem.concat(alloc, []const u8, &.{ prefix, ctx.services.keys() });
     defer alloc.free(argv);
-    const result = ctx.runServiceCmd(alloc, argv, cmd_timeout_s) catch return;
+    const result = ctx.runServiceCmd(alloc, argv, cmd_timeout_s) catch |err| {
+        std.log.warn("service state refresh via '{s}' failed; keeping stored state: {s}", .{ argv[0], @errorName(err) });
+        return;
+    };
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
 
@@ -2360,7 +2366,10 @@ fn buildSerialDevice(
 fn enumSerial(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
     const by_id = collectDevLinks(io, alloc, "/dev/serial/by-id");
     const by_path = collectDevLinks(io, alloc, "/dev/serial/by-path");
-    var dir = Dir.cwd().openDir(io, "/sys/class/tty", .{ .iterate = true }) catch return;
+    var dir = Dir.cwd().openDir(io, "/sys/class/tty", .{ .iterate = true }) catch |err| {
+        std.log.warn("serial device enumeration failed opening /sys/class/tty: {s}", .{@errorName(err)});
+        return err;
+    };
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
@@ -2490,7 +2499,10 @@ fn enumVideo(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
     const by_path = collectDevLinks(io, alloc, "/dev/v4l/by-path");
     const by_id = collectDevLinks(io, alloc, "/dev/v4l/by-id");
     var found: std.ArrayList(VideoEntry) = .empty;
-    var dir = Dir.cwd().openDir(io, "/sys/class/video4linux", .{ .iterate = true }) catch return;
+    var dir = Dir.cwd().openDir(io, "/sys/class/video4linux", .{ .iterate = true }) catch |err| {
+        std.log.warn("video device enumeration failed opening /sys/class/video4linux: {s}", .{@errorName(err)});
+        return err;
+    };
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {

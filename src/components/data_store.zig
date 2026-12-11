@@ -249,9 +249,13 @@ pub const DataStoreCtx = struct {
         defer self.temp_mutex.unlock(io);
         if (self.monitors.contains(name)) return;
         if (self.monitors.count() >= max_tracked_sensors) return;
-        const key = self.gpa.dupe(u8, name) catch return;
-        self.monitors.put(self.gpa, key, {}) catch {
+        const key = self.gpa.dupe(u8, name) catch |err| {
+            std.log.warn("temperature monitor '{s}' recording failed: {s}", .{ name, @errorName(err) });
+            return;
+        };
+        self.monitors.put(self.gpa, key, {}) catch |err| {
             self.gpa.free(key);
+            std.log.warn("temperature monitor '{s}' recording failed: {s}", .{ name, @errorName(err) });
         };
     }
 
@@ -261,17 +265,24 @@ pub const DataStoreCtx = struct {
         defer self.temp_mutex.unlock(io);
         if (temperature == null and !self.sensors.contains(name)) return;
         if (!self.sensors.contains(name) and self.sensors.count() >= max_tracked_sensors) return;
-        const gop = self.sensors.getOrPut(self.gpa, name) catch return;
+        const gop = self.sensors.getOrPut(self.gpa, name) catch |err| {
+            std.log.warn("temperature sample for '{s}' could not be tracked: {s}", .{ name, @errorName(err) });
+            return;
+        };
         if (!gop.found_existing) {
-            const key = self.gpa.dupe(u8, name) catch {
+            const key = self.gpa.dupe(u8, name) catch |err| {
                 _ = self.sensors.remove(name);
+                std.log.warn("temperature sample for '{s}' could not be tracked: {s}", .{ name, @errorName(err) });
                 return;
             };
             gop.key_ptr.* = key;
             gop.value_ptr.* = .{};
         }
         const s = gop.value_ptr;
-        self.ensureSensor(s, target, power, speed) catch return;
+        self.ensureSensor(s, target, power, speed) catch |err| {
+            std.log.warn("temperature sample for '{s}' failed to initialise sensor state: {s}", .{ name, @errorName(err) });
+            return;
+        };
         if (temperature) |t| s.temperature = @round(t * 100) / 100;
         if (s.temperatures.values.len == 0) s.temperatures.push(s.temperature);
         if (target) |t| {

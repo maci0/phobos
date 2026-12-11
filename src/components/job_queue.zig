@@ -542,7 +542,10 @@ fn buildResponse(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Value {
 /// Emit notify_job_queue_changed with the given action.
 fn emitQueueChanged(c: *JobQueueCtx, alloc: std.mem.Allocator, action: []const u8, include_queue: bool) void {
     var inner: std.json.ObjectMap = .empty;
-    inner.put(alloc, "action", .{ .string = action }) catch return;
+    inner.put(alloc, "action", .{ .string = action }) catch |err| {
+        std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+        return;
+    };
 
     // Snapshot jobs + state under the lock (the dispatch worker mutates them
     // concurrently). emitLocked below uses conns, not the mutex, so it's fine to
@@ -553,16 +556,34 @@ fn emitQueueChanged(c: *JobQueueCtx, alloc: std.mem.Allocator, action: []const u
     if (include_queue) {
         const cur_time = nowSecs(c.clock_io);
         var arr: std.json.Array = .init(alloc);
-        for (c.jobs.items) |*j| arr.append(j.asJson(alloc, cur_time) catch return) catch return;
-        inner.put(alloc, "updated_queue", .{ .array = arr }) catch return;
+        for (c.jobs.items) |*j| arr.append(j.asJson(alloc, cur_time) catch |err| {
+            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+            return;
+        }) catch |err| {
+            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+            return;
+        };
+        inner.put(alloc, "updated_queue", .{ .array = arr }) catch |err| {
+            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+            return;
+        };
     } else {
-        inner.put(alloc, "updated_queue", .null) catch return;
+        inner.put(alloc, "updated_queue", .null) catch |err| {
+            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+            return;
+        };
     }
-    inner.put(alloc, "queue_state", .{ .string = c.queue_state }) catch return;
+    inner.put(alloc, "queue_state", .{ .string = c.queue_state }) catch |err| {
+        std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+        return;
+    };
 
     // Build params array (Moonraker wraps event data in a 1-element array).
     var params: std.json.Array = .init(alloc);
-    params.append(.{ .object = inner }) catch return;
+    params.append(.{ .object = inner }) catch |err| {
+        std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
+        return;
+    };
 
     // Emit via emitLocked (which does NOT acquire Core): handlers and job-state
     // events already hold Core, so plain emit would deadlock; the dispatch

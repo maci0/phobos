@@ -145,15 +145,27 @@ pub const JobStateCtx = struct {
         const arena = &self.stats_arenas[next_arena];
         _ = arena.reset(.retain_capacity);
         const alloc = arena.allocator();
-        var new_ps = (jv.deepCopy(alloc, .{ .object = prev_ps }) catch return).object;
+        var new_ps = (jv.deepCopy(alloc, .{ .object = prev_ps }) catch |err| {
+            std.log.warn("print_stats update dropped, previous-state copy failed: {s}", .{@errorName(err)});
+            return;
+        }).object;
         var it = ps.iterator();
         while (it.next()) |kv| {
-            const value = jv.deepCopy(alloc, kv.value_ptr.*) catch return;
+            const value = jv.deepCopy(alloc, kv.value_ptr.*) catch |err| {
+                std.log.warn("print_stats update dropped, field '{s}' copy failed: {s}", .{ kv.key_ptr.*, @errorName(err) });
+                return;
+            };
             if (new_ps.getPtr(kv.key_ptr.*)) |existing| {
                 existing.* = value;
             } else {
-                const key = alloc.dupe(u8, kv.key_ptr.*) catch return;
-                new_ps.put(alloc, key, value) catch return;
+                const key = alloc.dupe(u8, kv.key_ptr.*) catch |err| {
+                    std.log.warn("print_stats update dropped, field '{s}' key copy failed: {s}", .{ kv.key_ptr.*, @errorName(err) });
+                    return;
+                };
+                new_ps.put(alloc, key, value) catch |err| {
+                    std.log.warn("print_stats update dropped, field '{s}' store failed: {s}", .{ kv.key_ptr.*, @errorName(err) });
+                    return;
+                };
             }
         }
         self.lock();

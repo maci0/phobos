@@ -858,7 +858,8 @@ pub const SqliteStore = struct {
             const rc = c.sqlite3_step(attach);
             if (rc != c.SQLITE_DONE) return Error.BackendError;
         }
-        defer self.execSql("DETACH DATABASE backup;") catch {};
+        defer self.execSql("DETACH DATABASE backup;") catch |err|
+            std.log.warn("database restore: DETACH DATABASE backup failed: {s}", .{@errorName(err)});
         // Refuse a corrupt backup before mutating anything; the backup
         // path is operator/API input that may name any file in the
         // backup directory (see docs/BACKUP_RESTORE.md).
@@ -900,9 +901,11 @@ pub const SqliteStore = struct {
             }
             if (rc != c.SQLITE_DONE) return Error.BackendError;
         }
-        errdefer self.execSql("ROLLBACK;") catch {};
+        errdefer self.execSql("ROLLBACK;") catch |err|
+            std.log.warn("database restore: pre-transaction ROLLBACK failed: {s}", .{@errorName(err)});
         try self.execSql("BEGIN IMMEDIATE;");
-        errdefer self.execSql("ROLLBACK;") catch {};
+        errdefer self.execSql("ROLLBACK;") catch |err|
+            std.log.warn("database restore: ROLLBACK failed after error: {s}", .{@errorName(err)});
         try self.execSql("DELETE FROM namespace_store;");
         try self.execSql("INSERT INTO namespace_store(namespace,key,value) SELECT namespace,key,value FROM backup.namespace_store;");
         // Whole-database restore must also revert Moonraker's migrated

@@ -365,7 +365,10 @@ pub const SpoolmanCtx = struct {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         const alloc = scratch.allocator();
-        const url = alloc.print("{s}/v1/spool/{d}", .{ base, id }) catch return;
+        const url = alloc.print("{s}/v1/spool/{d}", .{ base, id }) catch |err| {
+            std.log.warn("spoolman active-spool check URL assembly failed: {s}", .{@errorName(err)});
+            return;
+        };
         const response = proxyRequest(self.gpa, io, .GET, url, null, alloc, .fromSeconds(2)) catch |err| {
             self.logReportError(err);
             return;
