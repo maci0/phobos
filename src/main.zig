@@ -330,11 +330,18 @@ fn parseArgs(args: []const []const u8) ParseResult {
         } else {
             inline for (value_flags) |f| {
                 const inline_value = std.mem.startsWith(u8, a, f.long ++ "=");
-                if (inline_value or std.mem.eql(u8, a, f.long) or (f.short.len != 0 and std.mem.eql(u8, a, f.short))) {
+                // Attached short values (`-ojson`, `-d/path`, `-o=json`) are
+                // the POSIX spelling scripts reach for; accept them like
+                // `--flag=value` instead of rejecting with a suggestion.
+                const attached_short = f.short.len != 0 and a.len > f.short.len and std.mem.startsWith(u8, a, f.short);
+                if (inline_value or attached_short or std.mem.eql(u8, a, f.long) or (f.short.len != 0 and std.mem.eql(u8, a, f.short))) {
                     // A following flag word is not this flag's value: report
                     // the missing value and let that word parse on its own,
                     // so `-o --help` shows help instead of a value error.
-                    const separate_value = if (inline_value) a[f.long.len + 1 ..] else if (i + 1 < args.len and !isFlagWord(args[i + 1])) next: {
+                    const separate_value = if (inline_value) a[f.long.len + 1 ..] else if (attached_short) blk: {
+                        const rest = a[f.short.len..];
+                        break :blk if (rest.len > 0 and rest[0] == '=') rest[1..] else rest;
+                    } else if (i + 1 < args.len and !isFlagWord(args[i + 1])) next: {
                         i += 1;
                         break :next args[i];
                     } else null;
@@ -489,6 +496,10 @@ const SpecCmd = struct {
 
 const config_arg = "{\"name\":\"--config\",\"short\":\"-c\",\"type\":\"path\",\"required\":false,\"description\":\"Moonraker-style config file to load.\"}";
 const data_path_arg = "{\"name\":\"--data-path\",\"short\":\"-d\",\"type\":\"path\",\"required\":false,\"description\":\"Data directory. With no --config, loads <path>/config/moonraker.conf.\"}";
+const help_arg = "{\"name\":\"--help\",\"short\":\"-h\",\"type\":\"boolean\",\"required\":false,\"description\":\"Show help and exit. Wins over every argument error.\"}";
+const version_arg = "{\"name\":\"--version\",\"type\":\"boolean\",\"required\":false,\"description\":\"Print the phobos version and exit.\"}";
+const dump_api_arg = "{\"name\":\"--dump-api\",\"type\":\"boolean\",\"required\":false,\"description\":\"Print the API surface as JSON to stdout and exit.\"}";
+const schema_filter_arg = "{\"name\":\"command\",\"type\":\"string\",\"required\":false,\"description\":\"Command path to filter the document to (schema, version, dump-api, or serve).\"}";
 
 fn specCmds() [4]SpecCmd {
     return .{
@@ -496,25 +507,25 @@ fn specCmds() [4]SpecCmd {
             .name = "schema",
             .effects = "read_only",
             .description = "Print this CLI Spec document. schema <command> returns the same document filtered to that command.",
-            .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\"",
+            .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\",\"args\":[" ++ schema_filter_arg ++ "]",
         },
         .{
             .name = "version",
             .effects = "read_only",
             .description = "Print the phobos release: phobos <version> (<build mode>) as text, or the version field as JSON. Typed as --version.",
-            .body = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"}]",
+            .body = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"}],\"args\":[" ++ version_arg ++ "," ++ help_arg ++ "]",
         },
         .{
             .name = "dump-api",
             .effects = "read_only",
-            .description = "Print the API surface. Stdout stays that JSON document in every output mode. Does not bind a socket. Typed as --dump-api.",
-            .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\",\"args\":[" ++ data_path_arg ++ "]",
+            .description = "Print the API surface as a bounded JSON document (the registered endpoint and method lists). Stdout stays that JSON document in every output mode. Does not bind a socket. Typed as --dump-api.",
+            .body = "\"cardinality\":\"bounded\",\"pagination\":{\"style\":\"none\"},\"args\":[" ++ dump_api_arg ++ "," ++ data_path_arg ++ "," ++ help_arg ++ "]",
         },
         .{
             .name = "serve",
             .effects = "non_idempotent",
             .description = "Listen for Moonraker clients. The word serve is not typed. A retry is not safe.",
-            .body = "\"output_kind\":\"opaque\",\"media_type\":\"text/plain\",\"args\":[" ++ config_arg ++ "," ++ data_path_arg ++ "]",
+            .body = "\"output_kind\":\"opaque\",\"media_type\":\"text/plain\",\"args\":[" ++ config_arg ++ "," ++ data_path_arg ++ "," ++ help_arg ++ "]",
         },
     };
 }
@@ -1029,6 +1040,27 @@ test "parseArgs reads flags in any order and both value forms" {
     try std.testing.expectEqual(OutputMode.text, s.cli.output);
 }
 
+test "parseArgs reads attached short values" {
+    // `-ojson`, `-d/path` and `-o=json` are the POSIX spellings; accept
+    // them like `--flag=value` instead of rejecting with a suggestion.
+    const p = parseArgs(&.{ "-ojson", "-d/data", "-c/x.conf" });
+    try std.testing.expect(p.failure == null);
+    try std.testing.expectEqual(OutputMode.json, p.cli.output);
+    try std.testing.expectEqualStrings("/data", p.cli.data_path.?);
+    try std.testing.expectEqualStrings("/x.conf", p.cli.config_path.?);
+    const eq = parseArgs(&.{"-o=text"});
+    try std.testing.expect(eq.failure == null);
+    try std.testing.expectEqual(OutputMode.text, eq.cli.output);
+    // An attached invalid value is a usage error naming the value.
+    const bad = parseArgs(&.{"-obogus"});
+    try std.testing.expectEqualStrings("--output requires auto, text, or json", bad.failure.?.message);
+    try std.testing.expectEqualStrings("bogus", bad.failure.?.subject.?);
+    try std.testing.expectEqual(@as(u8, 2), bad.failure.?.kind.exitCode());
+    // A bare short flag with no attached text still takes the next word.
+    const bare = parseArgs(&.{ "-o", "json" });
+    try std.testing.expectEqual(OutputMode.json, bare.cli.output);
+}
+
 test "parseArgs reports the first usage error in the format chosen anywhere" {
     const unknown = parseArgs(&.{ "--bogus", "--worse", "-o", "json" });
     try std.testing.expectEqual(OutputMode.json, unknown.cli.output);
@@ -1133,7 +1165,6 @@ test "broken pipe on one-shot output exits 0, serve does not" {
 test "suggestName does not guess between single-letter short flags" {
     try std.testing.expect(parseArgs(&.{"-x"}).failure.?.suggestion == null);
     try std.testing.expect(parseArgs(&.{"-V"}).failure.?.suggestion == null);
-    try std.testing.expectEqualStrings("-o", parseArgs(&.{"-ojson"}).failure.?.suggestion.?);
 }
 
 test "parseArgs rejects --config with --dump-api" {
@@ -1255,6 +1286,16 @@ test "renderSchema is clispec 0.3 and filters" {
     defer std.testing.allocator.free(one);
     try std.testing.expect(std.mem.find(u8, one, "\"name\":\"serve\"") != null);
     try std.testing.expect(std.mem.find(u8, one, "\"name\":\"dump-api\"") == null);
+    // Every invocable mode declares the flags it actually accepts, so a
+    // consumer never has to guess: version/dump-api/serve take their
+    // boolean mode flag plus --help, schema takes its command filter,
+    // and dump-api is a bounded data document, not opaque bytes.
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--help\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--version\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--dump-api\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"command\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"cardinality\":\"bounded\"") != null);
+    try std.testing.expect(std.mem.find(u8, doc, "\"pagination\":{\"style\":\"none\"}") != null);
 }
 
 test "dumpApi: output contains server.info and server.config" {

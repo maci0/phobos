@@ -29,20 +29,25 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 # ---------------------------------------------------------------------------
-# Dependencies (checked lazily)
+# Dependencies (checked lazily, after argument parsing)
 # ---------------------------------------------------------------------------
-try:
-    import httpx
-except ImportError:
-    print("httpx required: uv run --locked ... (project dev dependencies)", file=sys.stderr)
-    sys.exit(1)
+# httpx/websockets are imported inside the request paths below, not at
+# module top: `--help` and usage errors must work with a bare interpreter
+# that has no project dependencies installed (argparse exits 0/2 before
+# any network dependency is touched).
+_MISSING_DEPS = ("httpx required: uv run --locked python conformance/replay.py ... "
+                 "(project dev dependencies)")
 
-try:
-    import websockets
-    from websockets.asyncio.client import connect as ws_connect
-except ImportError:
-    print("websockets required: uv run --locked ... (project dev dependencies)", file=sys.stderr)
-    sys.exit(1)
+
+def _require_deps() -> tuple:
+    """Import httpx and the websockets client, or exit 1 with how to get them."""
+    try:
+        import httpx
+        from websockets.asyncio.client import connect as ws_connect
+    except ImportError:
+        print(_MISSING_DEPS, file=sys.stderr)
+        sys.exit(1)
+    return httpx, ws_connect
 
 
 # ===========================================================================
@@ -528,6 +533,7 @@ class ReplayEngine:
 
             if kind == "http_get":
                 path = req["path"]
+                httpx, _ws = _require_deps()
                 try:
                     async with httpx.AsyncClient() as cli:
                         resp = await cli.get(
@@ -552,6 +558,7 @@ class ReplayEngine:
                     print(f"  ✓ [{idx}] http_get {path}")
 
             elif kind == "http_jsonrpc":
+                httpx, _ws = _require_deps()
                 try:
                     async with httpx.AsyncClient() as cli:
                         resp = await cli.post(
@@ -578,6 +585,7 @@ class ReplayEngine:
 
             elif kind == "ws_jsonrpc":
                 if ws_conn is None:
+                    _http, ws_connect = _require_deps()
                     ws_conn = await ws_connect(f"ws://127.0.0.1:{self.port}/websocket")
                     # Give the proc_stat timer thread time to emit its first
                     # notification (fires every 1s; first is immediate after
