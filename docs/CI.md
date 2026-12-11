@@ -7,8 +7,9 @@ printer credentials and does not deploy to a printer.
 
 ## Checks and build artifacts
 
-- Zig 0.17.0 is downloaded from the official archive and checked against the
-  pinned SHA-256 for the runner architecture. Python 3.12 tooling uses `uv.lock`.
+- Zig 0.17.1 is downloaded from the official archive (`scripts/setup-ci-zig.sh`)
+  and checked against the pinned SHA-256 for the runner architecture. Python
+  3.12 tooling uses `uv.lock`.
 - Formatting, build-policy tests, SQLite source hashes, Python tests and API
   registration/table checks must pass. Python lint/format/type checks cover the
   maintained performance and release helpers; scanner behavior is tested.
@@ -38,9 +39,22 @@ repository permissions; checkout does not persist credentials. Only the final
 tag publication job receives `contents: write`. New main/PR runs cancel older
 runs for the same ref; tag runs are not canceled by this policy.
 
+## Versioning
+
+`build.zig.zon` `.version` is the single source of truth: `phobos --version`,
+the CLI schema, release asset names, ZIP metadata and the `v<VERSION>` tag all
+derive from it, and the tag check below refuses a mismatch. Pre-1.0, minor
+bumps may carry breaking changes (v0.6.0 changed `--version` text, CLI error
+shape and raised the minimum Zig to 0.17.1); patch releases are bugfixes only.
+Breaking changes must be named in the release notes. Support policy: only the
+latest release is supported; security fixes land in a new patch release, not
+by amending a published one.
+
 ## Publish a release
 
 1. Update `.version` in `build.zig.zon` and add `docs/releases/v<VERSION>.md`.
+   Also update the latest-release link and the versioned install examples in
+   `README.md` (the download URL, asset names and on-printer paths).
 2. Commit verified changes to main and wait for CI to pass.
 3. Create an annotated `v<VERSION>` tag and push it normally. Never move a
    published tag or overwrite its assets.

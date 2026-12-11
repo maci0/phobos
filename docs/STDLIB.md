@@ -1,6 +1,6 @@
 # Standard library choices
 
-Use the installed Zig 0.17.0 sources when choosing an API. Prefer `std.Io` for
+Use the installed Zig 0.17.1 sources when choosing an API. Prefer `std.Io` for
 I/O, standard containers and codecs for primitives, and builtins for typed
 conversions and memory operations. Keep Moonraker protocol rules at their callers.
 These choices apply to first-party Zig modules, build code and `disk_usage.c`;
@@ -84,7 +84,7 @@ API becomes available and passes both host and ARM checks.
 | Network address enumeration | `std.Io.net.Interface` maps names and indices but does not enumerate addresses. The `ip -json` fallback remains. |
 | WebSocket client frames | The standard server codec requires masked input and writes unmasked output. Client masking and bounded frame validation remain local. |
 
-Zig 0.17.0 has `std.Build.addTranslateC`; it does not have `@cImport`. Translation
+Zig 0.17.1 has `std.Build.addTranslateC`; it does not have `@cImport`. Translation
 does not remove the ARM header and sentinel limitations above.
 
 The file observer starts only in the daemon. `[file_manager] file_system_observer`
