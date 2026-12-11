@@ -1487,7 +1487,7 @@ pub fn authenticateRequest(
     if (creds.jwt) |raw| {
         const token = stripBearer(raw);
         if (token.len > 0) {
-            const user = jwtUser(c, alloc, token, now, auth_required) orelse return .{ .unauthorized = {} };
+            const user = jwtUser(c, alloc, token, now, true) orelse return .{ .unauthorized = {} };
             return .{ .user = user };
         }
     }
@@ -2194,6 +2194,29 @@ test "create user → login → JWT validates → refresh → access" {
     const new_access = refreshed.object.get("token").?.string;
     const creds2 = RequestCreds{ .jwt = new_access, .remote_ip = "127.0.0.1" };
     try testing.expect(authenticateRequest(&ctx, a, .HTTP, creds2, true) == .user);
+}
+
+test "authenticateRequest: expired JWT rejected even when auth not required" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alice\",\"password\":\"hunter2\"}"), a);
+    const u = ctx.users.getPtr("alice").?;
+    var seed: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&seed, u.jwt_secret);
+    // Issued at t=1000 with a 100s life: long expired at wall-clock now.
+    const expired = try generateJwt(a, ctx.issuer, "alice", u.jwk_id, seed, .access, 1000, 100);
+
+    const open = authenticateRequest(&ctx, a, .HTTP, .{ .jwt = expired, .remote_ip = "8.8.8.8" }, false);
+    try testing.expect(open == .unauthorized);
+    const closed = authenticateRequest(&ctx, a, .HTTP, .{ .jwt = expired, .remote_ip = "8.8.8.8" }, true);
+    try testing.expect(closed == .unauthorized);
+    try testing.expect(validateJwt(&ctx, a, expired) == null);
 }
 
 test "login: wrong password rejected" {

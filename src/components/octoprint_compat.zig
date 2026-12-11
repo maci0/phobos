@@ -260,6 +260,29 @@ pub fn handlePrinter(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     return .{ .object = o };
 }
 
+/// Escape C0/DEL control bytes as `\xNN` so untrusted gcode cannot inject
+/// forged lines into the stderr log. Caller owns the result.
+fn escapeForLog(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var has_ctl = false;
+    for (s) |b| if (b < 0x20 or b == 0x7f) {
+        has_ctl = true;
+        break;
+    };
+    if (!has_ctl) return alloc.dupe(u8, s);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (s) |b| {
+        if (b < 0x20 or b == 0x7f) {
+            try out.appendSlice(alloc, "\\x");
+            try out.append(alloc, "0123456789abcdef"[b >> 4]);
+            try out.append(alloc, "0123456789abcdef"[b & 0xf]);
+        } else {
+            try out.append(alloc, b);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// POST /api/printer/command → run each string in `commands` through Klippy's
 /// gcode/script, in order. Like `_post_command`, a failing or unsendable
 /// command does not stop the rest and the result is always {}.
@@ -274,7 +297,7 @@ pub fn handleCommand(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
         // octoprint_compat.py logs the per-command ServerError and continues.
         _ = run(ctx.run_gcode_ctx orelse continue, command.string, alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => std.debug.print("phobos: warning: octoprint gcode '{s}' failed: {}\n", .{ command.string, err }),
+            else => std.debug.print("phobos: warning: octoprint gcode '{s}' failed: {}\n", .{ escapeForLog(alloc, command.string) catch "<unprintable>", err }),
         };
     }
     return .{ .object = .empty };
@@ -570,6 +593,30 @@ test "handlePrinterProfiles returns _default profile with axes" {
     try testing.expectEqual(@as(f64, 6000.0), axes.get("x").?.object.get("speed").?.float);
     try testing.expectEqual(@as(f64, 6000.0), axes.get("z").?.object.get("speed").?.float);
     try testing.expectEqual(@as(f64, 300.0), axes.get("e").?.object.get("speed").?.float);
+}
+
+test "escapeForLog escapes control bytes, passes clean text through" {
+    const a = testing.allocator;
+    const clean = try escapeForLog(a, "M104 S200");
+    defer a.free(clean);
+    try testing.expectEqualStrings("M104 S200", clean);
+    const dirty = try escapeForLog(a, "M104\nFAKE LOG\r\x00\x7f");
+    defer a.free(dirty);
+    try testing.expectEqualStrings("M104\\x0aFAKE LOG\\x0d\\x00\\x7f", dirty);
+}
+
+test "fuzz escapeForLog: output never contains a control byte" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const n = smith.valueRangeAtMostWithHash(u8, 0, 64, 0);
+            const out = try escapeForLog(arena.allocator(), buf[0..n]);
+            for (out) |b| try testing.expect(b >= 0x20 and b != 0x7f);
+        }
+    }.run, .{});
 }
 
 test "handleCommand without Klippy returns an empty object" {
