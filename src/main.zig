@@ -211,6 +211,11 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
         while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
         if (name.len >= 3 and (std.mem.startsWith(u8, cand, name) or std.mem.startsWith(u8, name, cand))) return candidate;
     }
+    // Single-character short flags (`-x`) are one edit from every known short
+    // flag, so suggesting `-h` for `-x`/`-V` is noise. Only suggest for them
+    // on a prefix match (handled above, e.g. `-ojson` -> `-o`).
+    const single_short = name.len == 1 and candidates.len > 0 and candidates[0].len == 2 and candidates[0][0] == '-';
+    if (single_short) return null;
     var best: ?[]const u8 = null;
     var best_dist: usize = 3;
     var tied = false;
@@ -350,6 +355,25 @@ fn parseArgs(args: []const []const u8) ParseResult {
     // silently running as if the config had been read.
     if (failure == null and cli.dump_api and cli.config_path != null) {
         failure = .{ .kind = .usage, .message = "--config is not supported with --dump-api", .subject = cli.config_path };
+    }
+    // One output mode per invocation: combining two would silently drop one
+    // (e.g. `--version --dump-api` printed only the version). --help is the
+    // documented exception and wins over every error, conflicts included.
+    if (failure == null and !cli.help) {
+        const modes = [_]struct { set: bool, name: []const u8 }{
+            .{ .set = cli.version, .name = "--version" },
+            .{ .set = cli.schema, .name = "schema" },
+            .{ .set = cli.dump_api, .name = "--dump-api" },
+        };
+        var first: ?[]const u8 = null;
+        for (modes) |m| {
+            if (!m.set) continue;
+            if (first) |f| {
+                failure = .{ .kind = .usage, .message = "conflicting arguments", .subject = f, .suggestion = m.name, .hint = "pass only one of --help, --version, schema, or --dump-api" };
+                break;
+            }
+            first = m.name;
+        }
     }
     const result_failure = if (cli.help) null else failure;
     return .{ .cli = cli, .failure = result_failure };
@@ -494,12 +518,53 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const parsed = parseArgs(args[@min(args.len, 1)..]);
     if (parsed.failure) |f| fail(parsed.cli.output, f);
-    run(init, &parsed.cli) catch |err| fail(parsed.cli.output, .{
-        .kind = .failure,
-        .message = "the server stopped",
-        .cause = err,
-        .hint = "see the messages above; report unexpected errors at https://github.com/maci0/phobos/issues",
-    });
+    run(init, &parsed.cli) catch |err| {
+        // Writing requested output (`--help`/`--version`/`schema`/`--dump-api`)
+        // to a pipe whose reader has gone away is not a server failure: exit 0
+        // silently, as Unix filters do, instead of reporting "the server
+        // stopped" on stderr and exiting 1.
+        if (isBrokenPipeExit(cliMode(parsed.cli), stdoutIsPipe(), err)) std.process.exit(0);
+        fail(parsed.cli.output, .{
+            .kind = .failure,
+            .message = "the server stopped",
+            .cause = err,
+            .hint = "see the messages above; report unexpected errors at https://github.com/maci0/phobos/issues",
+        });
+    };
+}
+
+/// Which one-shot output `run` was producing when it failed, if any.
+const CliMode = enum { help, version, schema, dump_api, serve };
+fn cliMode(cli: Cli) CliMode {
+    if (cli.help) return .help;
+    if (cli.version) return .version;
+    if (cli.schema) return .schema;
+    if (cli.dump_api) return .dump_api;
+    return .serve;
+}
+
+/// True only for a one-shot stdout write that failed because the reader went
+/// away (EPIPE), in either output mode. `std.Io`'s streaming writer folds
+/// EPIPE into `error.WriteFailed`, so the caller also passes whether stdout
+/// is a pipe; a non-pipe WriteFailed (closed/full) and every serve failure
+/// keep their existing exit-1 reporting.
+fn isBrokenPipeExit(mode: CliMode, stdout_is_pipe: bool, err: anyerror) bool {
+    if (mode == .serve) return false;
+    if (err == error.BrokenPipe) return true;
+    return err == error.WriteFailed and stdout_is_pipe;
+}
+
+/// Whether stdout is a FIFO. `fstat(2)` on the fd directly: the threaded
+/// backend's `File.stat` panics on EBADF in Debug (it treats a closed fd as
+/// a programmer bug), and a closed stdout is exactly the WriteFailed case
+/// that must stay exit 1. Any failure conservatively answers false.
+/// `std.c` is the same typed-libc surface `io.zig` already uses for
+/// socket options std.Io cannot express.
+fn stdoutIsPipe() bool {
+    if (builtin.os.tag != .linux) return false;
+    var st = std.mem.zeroes(std.os.linux.Statx);
+    if (std.c.statx(1, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st) != 0) return false;
+    return st.mode & std.c.S.IFMT == std.c.S.IFIFO;
 }
 
 fn run(init: std.process.Init, cli: *const Cli) !void {
@@ -961,6 +1026,46 @@ test "parseArgs does not swallow a following flag as a value" {
     const lone_dash = parseArgs(&.{ "-d", "-", "--version" });
     try std.testing.expect(lone_dash.failure == null);
     try std.testing.expectEqualStrings("-", lone_dash.cli.data_path.?);
+}
+
+test "parseArgs rejects conflicting output modes" {
+    for ([_]struct { argv: []const []const u8, subject: []const u8, suggestion: []const u8 }{
+        .{ .argv = &.{ "--version", "--dump-api" }, .subject = "--version", .suggestion = "--dump-api" },
+        .{ .argv = &.{ "--dump-api", "--version" }, .subject = "--version", .suggestion = "--dump-api" },
+        .{ .argv = &.{ "schema", "--version" }, .subject = "--version", .suggestion = "schema" },
+        .{ .argv = &.{ "--version", "schema" }, .subject = "--version", .suggestion = "schema" },
+        .{ .argv = &.{ "schema", "--dump-api" }, .subject = "schema", .suggestion = "--dump-api" },
+        .{ .argv = &.{ "--dump-api", "schema" }, .subject = "schema", .suggestion = "--dump-api" },
+    }) |case| {
+        const parsed = parseArgs(case.argv);
+        try std.testing.expect(parsed.failure != null);
+        try std.testing.expectEqualStrings("conflicting arguments", parsed.failure.?.message);
+        try std.testing.expectEqualStrings(case.subject, parsed.failure.?.subject.?);
+        try std.testing.expectEqualStrings(case.suggestion, parsed.failure.?.suggestion.?);
+        try std.testing.expectEqual(@as(u8, 2), parsed.failure.?.kind.exitCode());
+    }
+    // --help still wins over conflicts, and repeats of one mode are fine.
+    try std.testing.expect(parseArgs(&.{ "--version", "--dump-api", "--help" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "--version", "--version" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "schema", "schema" }).failure == null);
+}
+
+test "broken pipe on one-shot output exits 0, serve does not" {
+    try std.testing.expect(isBrokenPipeExit(.help, true, error.WriteFailed));
+    try std.testing.expect(isBrokenPipeExit(.version, true, error.WriteFailed));
+    try std.testing.expect(isBrokenPipeExit(.schema, true, error.WriteFailed));
+    try std.testing.expect(isBrokenPipeExit(.dump_api, true, error.WriteFailed));
+    try std.testing.expect(isBrokenPipeExit(.help, false, error.BrokenPipe));
+    try std.testing.expect(!isBrokenPipeExit(.help, false, error.WriteFailed));
+    try std.testing.expect(!isBrokenPipeExit(.serve, true, error.WriteFailed));
+    try std.testing.expect(!isBrokenPipeExit(.serve, true, error.BrokenPipe));
+    try std.testing.expect(!isBrokenPipeExit(.dump_api, true, error.InvalidDataPath));
+}
+
+test "suggestName does not guess between single-letter short flags" {
+    try std.testing.expect(parseArgs(&.{"-x"}).failure.?.suggestion == null);
+    try std.testing.expect(parseArgs(&.{"-V"}).failure.?.suggestion == null);
+    try std.testing.expectEqualStrings("-o", parseArgs(&.{"-ojson"}).failure.?.suggestion.?);
 }
 
 test "parseArgs rejects --config with --dump-api" {
