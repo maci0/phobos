@@ -940,10 +940,7 @@ pub fn registerMqtt(reg: *Registry, ctx: *MqttCtx) !void {
 
 const testing = std.testing;
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 const test_options: Options = .{ .address = "127.0.0.1", .instance_name = "phobos" };
 

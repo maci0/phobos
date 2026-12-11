@@ -32,6 +32,7 @@ const std = @import("std");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const webreq = @import("../json/params.zig");
+const jv = @import("../json/value.zig");
 const sensor_template = @import("sensor_template.zig");
 const sleep = @import("../util/sleep.zig");
 const sensor_config = @import("sensor_config.zig");
@@ -671,10 +672,7 @@ pub fn registerSensor(reg: *Registry, ctx: *SensorCtx) !void {
 
 const testing = std.testing;
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 fn testCtx(alloc: std.mem.Allocator) SensorCtx {
     return SensorCtx.init(alloc, null);

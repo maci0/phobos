@@ -347,7 +347,13 @@ test "fuzz StringifyValue matches std.json for bounded byte strings" {
     }.run, .{});
 }
 
-/// Checked truncation for numeric fields accepted as either JSON integers or floats.
+/// Parse `text` as a JSON params value. Leaked: caller owns the tree via `alloc`.
+pub fn parseParams(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    return parsed.value;
+}
+
+/// Checked truncation for JSON integers/floats.
 pub fn floatToInt(value: f64) ?i64 {
     if (!std.math.isFinite(value) or value < -0x1p63 or value >= 0x1p63) return null;
     return @intFromFloat(value);

@@ -1004,10 +1004,7 @@ pub fn registerWebcam(reg: *Registry, ctx: *WebcamCtx) !void {
 const testing = std.testing;
 const ds_mod = @import("../store/datastore.zig");
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 // Minimal bus for tests that don't need notifications. Initialise in place:
 // the bus points at the core and connection list beside it.

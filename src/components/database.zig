@@ -928,15 +928,11 @@ const MemStore = struct {
     }
 };
 
-fn makeCtx(alloc: std.mem.Allocator, mem: *MemStore) DbCtx {
-    _ = alloc;
+fn makeCtx(mem: *MemStore) DbCtx {
     return .{ .store = mem.dataStore() };
 }
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 // ---- Unit tests ----
 
@@ -951,7 +947,7 @@ test "handleList: filters forbidden namespaces" {
     _ = try mem.getOrCreateNs("database"); // forbidden
     _ = try mem.getOrCreateNs("moonraker"); // protected but visible
 
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
     const result = try handleList(@ptrCast(&ctx), .null, a);
     const ns_arr = result.object.get("namespaces").?.array;
 
@@ -972,7 +968,7 @@ test "database policies hide auth records and honor persisted namespace access" 
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
     ctx.registered_namespaces = &.{"announcements"};
     try ctx.store.insertItem(a, "authorized_users", "user", .{ .string = "private" });
     try ctx.store.insertItem(a, "secret", "key", .null);
@@ -1011,7 +1007,7 @@ test "handleListDebug: includes forbidden namespaces" {
     defer mem.deinit();
     _ = try mem.getOrCreateNs("database");
 
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
     try testing.expectError(error.Forbidden, handleListDebug(@ptrCast(&ctx), .null, a));
     ctx.enable_database_debug = true;
     const result = try handleListDebug(@ptrCast(&ctx), .null, a);
@@ -1031,7 +1027,7 @@ test "handlePostItem + handleGetItem: value round-trips" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const post_params = try mkParams(a, "{\"namespace\":\"testns\",\"key\":\"mykey\",\"value\":42}");
     const post_result = try handlePostItem(@ptrCast(&ctx), post_params, a);
@@ -1053,7 +1049,7 @@ test "handlePostItem: rejects a pathologically deep value (guards the serializer
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     // value = 400-deep nested array — past max_value_depth (100). Storing it would
     // let a later GET serialize it through Stringify's fixed 256-level stack → crash.
@@ -1108,7 +1104,7 @@ test "handleDeleteItem: removes key and returns removed value" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const ns = try mem.getOrCreateNs("delns");
     try ns.data.put("k", .{ .string = "removed_val" });
@@ -1129,7 +1125,7 @@ test "handleGetItem: missing key has its own error" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
     _ = try mem.getOrCreateNs("empty");
 
     const params = try mkParams(a, "{\"namespace\":\"empty\",\"key\":\"nope\"}");
@@ -1143,7 +1139,7 @@ test "handleGetItem: missing namespace has its own error" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const params = try mkParams(a, "{\"namespace\":\"parity_no_such\"}");
     try testing.expectError(error.UnknownDbNamespace, handleGetItem(@ptrCast(&ctx), params, a));
@@ -1156,7 +1152,7 @@ test "handleGetItem: empty existing namespace is returned" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
     _ = try mem.getOrCreateNs("empty_ns");
 
     const params = try mkParams(a, "{\"namespace\":\"empty_ns\"}");
@@ -1171,7 +1167,7 @@ test "handleGetItem: forbidden namespace → Forbidden" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const params = try mkParams(a, "{\"namespace\":\"database\",\"key\":\"k\"}");
     try testing.expectError(error.Forbidden, handleGetItem(@ptrCast(&ctx), params, a));
@@ -1184,7 +1180,7 @@ test "handlePostItem: forbidden namespace → Forbidden" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const params = try mkParams(a, "{\"namespace\":\"database\",\"key\":\"k\",\"value\":1}");
     try testing.expectError(error.Forbidden, handlePostItem(@ptrCast(&ctx), params, a));
@@ -1197,7 +1193,7 @@ test "handlePostItem: protected namespace → Forbidden" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const params = try mkParams(a, "{\"namespace\":\"moonraker\",\"key\":\"k\",\"value\":1}");
     try testing.expectError(error.Forbidden, handlePostItem(@ptrCast(&ctx), params, a));
@@ -1210,7 +1206,7 @@ test "handleDeleteItem: protected namespace → Forbidden" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const params = try mkParams(a, "{\"namespace\":\"moonraker\",\"key\":\"k\"}");
     try testing.expectError(error.Forbidden, handleDeleteItem(@ptrCast(&ctx), params, a));
@@ -1223,7 +1219,7 @@ test "handlePostItemDebug: protected namespace allowed" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const params = try mkParams(a, "{\"namespace\":\"moonraker\",\"key\":\"testkey\",\"value\":\"v\"}");
     try testing.expectError(error.Forbidden, handlePostItemDebug(@ptrCast(&ctx), params, a));
@@ -1239,7 +1235,7 @@ test "handleGetItem: no key → whole namespace returned" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const ns = try mem.getOrCreateNs("wholens");
     try ns.data.put("a", .{ .integer = 1 });
@@ -1433,7 +1429,7 @@ test "handleTableDebug: stub returns table_name + empty rows" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var ctx = makeCtx(a, &mem);
+    var ctx = makeCtx(&mem);
 
     const params = try mkParams(a, "{\"table\":\"mytable\"}");
     try testing.expectError(error.Forbidden, handleTableDebug(@ptrCast(&ctx), params, a));
@@ -1507,7 +1503,7 @@ test "fuzz handleList: never panics" {
             var mem = MemStore.init(a);
             defer mem.deinit();
             _ = mem.getOrCreateNs("n1") catch {};
-            var ctx = makeCtx(a, &mem);
+            var ctx = makeCtx(&mem);
             var buf: [4]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
             ctx.registered_namespaces = &.{"announcements"};
@@ -1528,7 +1524,7 @@ test "fuzz handleGetItem: never panics on arbitrary params" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var ctx = makeCtx(a, &mem);
+            var ctx = makeCtx(&mem);
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
             const strs = [_][]const u8{
@@ -1559,7 +1555,7 @@ test "fuzz handlePostItem: never panics" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var ctx = makeCtx(a, &mem);
+            var ctx = makeCtx(&mem);
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
             const strs = [_][]const u8{
@@ -1588,7 +1584,7 @@ test "fuzz handleDeleteItem: never panics" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var ctx = makeCtx(a, &mem);
+            var ctx = makeCtx(&mem);
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
             const strs = [_][]const u8{

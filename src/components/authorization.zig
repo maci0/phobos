@@ -1040,7 +1040,6 @@ fn loginOrCreate(
     try validateUsername(username);
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const source_in = (try webreq.optional([]const u8, params, "source")) orelse c.default_source;
-    // Lowercase the source.
     var src_buf: [32]u8 = undefined;
     const source = std.ascii.lowerString(src_buf[0..@min(source_in.len, src_buf.len)], source_in[0..@min(source_in.len, src_buf.len)]);
     if (!std.mem.eql(u8, source, "moonraker")) return error.InvalidSource;
@@ -1796,10 +1795,7 @@ fn mkCtx(alloc: std.mem.Allocator, mem: *MemStore) !AuthCtx {
     return AuthCtx.init(alloc, testing.io, mem.dataStore(), "http://test:7125");
 }
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 test "auth startup propagates store failures without replacing persisted credentials" {
     var mem = MemStore.init(testing.allocator);

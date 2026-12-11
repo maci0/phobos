@@ -35,6 +35,7 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
@@ -1097,10 +1098,7 @@ fn mkCtx(alloc: std.mem.Allocator, mem: *MemStore) !JobQueueCtx {
     return JobQueueCtx.init(alloc, std.testing.io, mem.dataStore(), &bus);
 }
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 test "handleStatus: empty queue returns paused state" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

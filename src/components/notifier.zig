@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");
+const jv = @import("../json/value.zig");
 
 const Registry = registry.Registry;
 
@@ -124,10 +125,8 @@ pub fn handleNotifierList(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem
 /// POST /debug/notifiers/test. Moonraker sends a test notification through
 /// apprise; phobos returns `AppriseNotAvailable` for a configured name and
 /// `NotFound` (404) otherwise.
-pub fn handleNotifierTest(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    _ = alloc;
+pub fn handleNotifierTest(ctx_ptr: *anyopaque, params: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *NotifierCtx = @ptrCast(@alignCast(ctx_ptr));
-    // Require "name" param (mirrors notifier.py validation)
     const name: []const u8 = switch (params) {
         .object => |obj| blk: {
             const v = obj.get("name") orelse return error.InvalidParams;
@@ -173,10 +172,7 @@ pub fn registerNotifier(reg: *Registry, ctx: *NotifierCtx) !void {
 
 const testing = std.testing;
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 test "handleNotifierList: records keep strings, null unset options and the events list" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

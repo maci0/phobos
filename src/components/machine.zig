@@ -565,10 +565,8 @@ fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
     // Process CPU usage since last tick (thread-local tracking).
     const cpu_usage = procCpuUsage(self, io);
 
-    // Push the new sample into the ring buffer.
     pushMoonrakerSample(self, io, .{ .time = clock.wallSeconds(io), .cpu_usage = cpu_usage, .memory = mem });
 
-    // Build the samples array from the ring buffer.
     const samples = buildMoonrakerStats(self, alloc, io);
 
     // Event payload: mirrors Moonraker's proc_stats:proc_stat_update shape.

@@ -394,15 +394,18 @@ fn findNozzleDiameter(text: []const u8) ?f64 {
     return null;
 }
 
-/// Helper: find a comma-separated list of floats after prefix and return their sum.
+/// Sum of the comma-separated floats on the line following `prefix`.
 fn findSumFloatsAfterPrefix(text: []const u8, prefix: []const u8) ?f64 {
     const idx = std.mem.find(u8, text, prefix) orelse return null;
     const start = idx + prefix.len;
     const line_end = scanLineEnd(text, start);
-    const num_str = std.mem.trim(u8, text[start..line_end], " \t\r");
+    return sumFloatList(std.mem.trim(u8, text[start..line_end], " \t\r"));
+}
+
+fn sumFloatList(list: []const u8) ?f64 {
     var sum: f64 = 0;
     var count: usize = 0;
-    var tok_it = std.mem.tokenizeScalar(u8, num_str, ',');
+    var tok_it = std.mem.tokenizeScalar(u8, list, ',');
     while (tok_it.next()) |tok| {
         const trimmed = std.mem.trim(u8, tok, " \t");
         if (std.fmt.parseFloat(f64, trimmed)) |f| {
@@ -413,27 +416,16 @@ fn findSumFloatsAfterPrefix(text: []const u8, prefix: []const u8) ?f64 {
     return if (count > 0) sum else null;
 }
 
-/// Helper: find floats inside brackets "[...]" after prefix and return their sum.
+/// Sum of the floats inside `[...]` following `prefix`.
 fn findBracketedSumFloats(text: []const u8, prefix: []const u8) ?f64 {
     const idx = std.mem.find(u8, text, prefix) orelse return null;
     var start = std.mem.findNonePos(u8, text, idx + prefix.len, " \t") orelse text.len;
     if (start >= text.len or text[start] != '[') return null;
-    start += 1; // skip '['
+    start += 1;
     const line_end = scanLineEnd(text, start);
     var end = line_end;
     if (end > start and text[end - 1] == ']') end -= 1;
-    const inside = text[start..end];
-    var sum: f64 = 0;
-    var count: usize = 0;
-    var tok_it = std.mem.tokenizeScalar(u8, inside, ',');
-    while (tok_it.next()) |tok| {
-        const trimmed = std.mem.trim(u8, tok, " \t");
-        if (std.fmt.parseFloat(f64, trimmed)) |f| {
-            sum += f;
-            count += 1;
-        } else |_| {}
-    }
-    return if (count > 0) sum else null;
+    return sumFloatList(text[start..end]);
 }
 
 /// First layer extruder temperature.

@@ -941,8 +941,7 @@ pub fn registerSpoolman(reg: *Registry, ctx: *SpoolmanCtx) !void {
 
 /// Klipper remote method `spoolman_set_active_spool` → setSpoolId. Params carry
 /// `spool_id` (int or null). Returns null (remote methods produce no response).
-pub fn handleSetActiveSpool(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    _ = alloc;
+pub fn handleSetActiveSpool(ctx_ptr: *anyopaque, params: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
     const c: *SpoolmanCtx = @ptrCast(@alignCast(ctx_ptr));
     const value = if (params == .object) (try webreq.optional(std.json.Value, params, "spool_id")) orelse .null else params;
     const sid: ?i64 = switch (value) {
@@ -963,10 +962,7 @@ const ds_mod = @import("../store/datastore.zig");
 const Core = @import("../server/core.zig").Core;
 const connections_mod = @import("../server/connections.zig");
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 // Minimal null bus for tests.
 const NullBus = struct {

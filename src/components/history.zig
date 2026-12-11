@@ -1660,10 +1660,7 @@ const cloneValue = jv.deepCopy;
 const NullCore = @import("../server/core.zig").Core;
 const NullConns = @import("../server/connections.zig").Connections;
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 fn insertJob(mem: *MemStore, alloc: std.mem.Allocator, key: []const u8, job_json: []const u8) !void {
     const v = try std.json.parseFromSlice(std.json.Value, alloc, job_json, .{});

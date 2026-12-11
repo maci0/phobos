@@ -29,11 +29,8 @@ pub fn parsePin(spec: []const u8) ?ParsedPin {
         if (s[0] == '!') inverted = true;
         s = s[1..];
     }
-    // Drop a "gpiochipN/" chip prefix.
     if (std.mem.findScalar(u8, s, '/')) |slash| s = s[slash + 1 ..];
-    // Drop a leading "gpio" token.
     if (std.mem.startsWith(u8, s, "gpio")) s = s["gpio".len..];
-    // Take the trailing run of digits.
     var i: usize = s.len;
     while (i > 0 and std.ascii.isDigit(s[i - 1])) i -= 1;
     const digits = s[i..];

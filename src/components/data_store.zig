@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
 const registry = @import("../server/registry.zig");
 
@@ -639,10 +640,7 @@ test "GcodeRingBuffer: copyLast count > actual returns all" {
 
 // --- Handler tests ---
 
-fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
-    return p.value;
-}
+const mkParams = jv.parseParams;
 
 test "handleGcodeStore: empty store returns empty array" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
