@@ -55,6 +55,27 @@ const generic_request_attempts = 3;
 const generic_retry_pause: std.Io.Duration = .fromSeconds(1);
 const max_request_template_bytes = 64 * 1024;
 
+/// Whether re-sending after `err` cannot deliver the request twice.
+/// A timeout, a closed connection or a truncated body is ambiguous: the
+/// device may already have acted on a request whose reply was lost, so only
+/// idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE) may be retried.
+/// `error.HttpStatus` proves the device answered with a non-success status
+/// (no success effect was delivered) and connect refusals never reached it,
+/// so those are retryable for every method.
+fn genericRequestRetryable(method: std.http.Method, err: anyerror) bool {
+    if (err == error.Canceled) return false;
+    const idempotent = switch (method) {
+        .GET, .HEAD, .PUT, .DELETE, .OPTIONS, .TRACE => true,
+        else => false,
+    };
+    return switch (err) {
+        // Proven no-success-effect outcomes: the device answered with a
+        // non-success status, or the request never reached it.
+        error.HttpStatus, error.ConnectionRefused => true,
+        else => idempotent,
+    };
+}
+
 /// Send one HTTP request to a power or WLED device and return the 2xx response
 /// body, a slice of `body`. A longer body, a non-2xx status or an expired
 /// `timeout` is an error. The request runs as a concurrent task cancelled at
@@ -607,7 +628,11 @@ const GenericRequest = struct {
         defer if (self.ctx.core) |core| core.lock(io);
         for (0..generic_request_attempts) |attempt| {
             self.response = deviceRequestHeaders(self.ctx.gpa, io, self.method, self.url, self.payload, self.headers.items, http_timeout, &self.body, &self.status) catch |err| {
-                if (err == error.Canceled or attempt + 1 == generic_request_attempts) return err;
+                // Stop on the last attempt, on cancellation, and whenever a
+                // retry could deliver the request twice (see
+                // genericRequestRetryable): a non-idempotent request whose
+                // reply was lost must not be re-sent.
+                if (err == error.Canceled or attempt + 1 == generic_request_attempts or !genericRequestRetryable(self.method, err)) return err;
                 try io.sleep(generic_retry_pause, .awake);
                 continue;
             };
@@ -2058,6 +2083,43 @@ test "remote power force bypasses the printing lock only on the internal method"
     const response = try dispatcher.handleParsedRoot(.{ .transport = .WEBSOCKET }, request, a);
     try testing.expect(std.mem.find(u8, response, "Method not found for transport") != null);
     try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
+}
+
+test "generic non-idempotent request is not retried after an ambiguous timeout" {
+    const io = testing.io;
+    var device = try DeviceDouble.bind(io, null);
+    defer device.server.deinit(io);
+    const Counting = struct {
+        device: *DeviceDouble,
+        count: usize = 0,
+        fn run(self: *@This()) void {
+            while (true) {
+                const stream = self.device.server.accept(self.device.io) catch return;
+                self.count += 1;
+                var rbuf: [1024]u8 = undefined;
+                var r = stream.reader(self.device.io, &rbuf);
+                while (r.interface.takeDelimiterInclusive('\n')) |line| {
+                    if (line.len <= 2) break;
+                } else |_| {}
+                _ = r.interface.takeDelimiterInclusive('\n') catch {};
+                stream.close(self.device.io);
+            }
+        }
+    };
+    var counting: Counting = .{ .device = &device };
+    var serving = try io.concurrent(Counting.run, .{&counting});
+    defer serving.cancel(io);
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var url: [96]u8 = undefined;
+    try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = try device.url(&url, "/switch"), .request_template = "{% do http_request.set_method('POST') %}{% do http_request.set_body('on') %}{% do http_request.send() %}", .response_template = "on" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.DeviceRequestFailed, ctx.processDevice("plug", "on", false, arena.allocator()));
+    // The server read the request but never replied; the client timed out.
+    // A POST has no idempotency key, so exactly one attempt may be made.
+    try testing.expectEqual(@as(usize, 1), counting.count);
 }
 
 test "generic HTTP renders request and response templates against a local device" {

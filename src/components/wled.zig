@@ -276,8 +276,18 @@ fn transmit(gpa: std.mem.Allocator, io: std.Io, transport: Transport, link: ?*Se
             for (0..http_attempts) |attempt| {
                 if (attempt != 0) try std.Io.sleep(io, http_retry_pause, .awake);
                 const result = power.deviceRequest(gpa, io, .POST, url, body, timeout, &reply) catch |err| {
+                    // POST bodies here are absolute-state JSON, so re-sending
+                    // after a proven non-success outcome (HttpStatus, or a
+                    // connect refusal that never reached the device) converges.
+                    // A timeout or lost connection is ambiguous: the strip may
+                    // already have applied the command, so do not re-send.
                     if (err == error.Canceled) return err;
                     last_error = err;
+                    const retryable = switch (err) {
+                        error.HttpStatus, error.ConnectionRefused => true,
+                        else => false,
+                    };
+                    if (!retryable) return err;
                     continue;
                 };
                 if (query and !try std.json.validate(gpa, result)) return error.InvalidJson;

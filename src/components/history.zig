@@ -1978,6 +1978,35 @@ test "handleServerExit: finishes in-progress job as server_exit" {
     try testing.expectEqualStrings("server_exit", stored.?.object.get("status").?.string);
 }
 
+test "finishJob is idempotent: a second finish does not double-count totals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    defer ctx.deinit();
+    try ctx.registerAuxField("chamber", "energy", "power", "W", .accumulate);
+    var ps_start: std.json.ObjectMap = .empty;
+    try ps_start.put(a, "filename", .{ .string = "twice.gcode" });
+    ctx.onJobStateChanged(JobEvent.started, .empty, ps_start);
+    ctx.recordAuxValue("chamber", "power", 10);
+    var ps_done: std.json.ObjectMap = .empty;
+    try ps_done.put(a, "filename", .{ .string = "twice.gcode" });
+    try ps_done.put(a, "total_duration", .{ .float = 100.0 });
+    try ps_done.put(a, "print_duration", .{ .float = 90.0 });
+    try ps_done.put(a, "filament_used", .{ .float = 5.0 });
+    ctx.onJobStateChanged(JobEvent.complete, ps_start, ps_done);
+    ctx.onJobStateChanged(JobEvent.complete, ps_start, ps_done);
+    ctx.handleKlippyShutdown(ps_done);
+    const totals = try loadTotals(&ctx, a);
+    try testing.expectEqual(@as(f64, 100), totals.object.get("total_time").?.float);
+    try testing.expectEqual(@as(f64, 90), totals.object.get("total_print_time").?.float);
+    try testing.expectEqual(@as(f64, 5), totals.object.get("total_filament_used").?.float);
+    try testing.expectEqual(@as(f64, 10), ctx.aux_fields.items[0].total);
+}
+
 test "handleKlippyShutdown with no in-progress job is no-op" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

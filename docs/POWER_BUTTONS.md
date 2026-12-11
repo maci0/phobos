@@ -23,8 +23,14 @@ with the bounded template engine. Context variables are `command`, `urls`, and
 `set_url`, `set_body`, `add_header`, `set_headers`, and `reset`. `send` accepts
 `method`, `url`, and `body` keyword overrides. Responses expose `json()`, `text`,
 `content`, `status_code`, and `url`. `async_sleep(seconds)` is available. HTTP
-requests have three attempts, a one-second retry pause, a 20-second deadline per
+requests have up to three attempts, a one-second retry pause, a 20-second deadline per
 attempt, a 4096-byte response limit, and 64 KiB for template request settings.
+Retries never re-send a non-idempotent method (such as POST/PATCH) when the
+outcome is ambiguous — a timeout, a lost connection, or a truncated body may
+already have reached the device — so a template request is delivered at most
+once. Idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE) retry, and any
+method retries after a proven non-success answer (`HttpStatus`) or a connect
+refusal that never reached the device.
 The response template must render exactly `on` or `off`, ignoring case.
 
 `[button <name>]` requires `pin` and at least one of `on_press` or `on_release`.
