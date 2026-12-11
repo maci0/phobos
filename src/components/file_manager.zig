@@ -184,7 +184,17 @@ pub const FileCtx = struct {
         const alloc = arena.allocator();
         const abs = try std.fs.path.join(alloc, &.{ root.path, rel });
         const resolved: Resolved = .{ .root = root, .rel = rel, .abs = abs };
-        if (!std.mem.startsWith(u8, action, "delete_")) _ = resolved.stat(io, alloc) catch return;
+        // A file that vanished between the inotify event and this check
+        // (rapid create+delete, or a rename race) never becomes a client
+        // item. That is the expected skip; anything else (permission,
+        // symlink race) must be visible, not a silent drop.
+        if (!std.mem.startsWith(u8, action, "delete_")) _ = resolved.stat(io, alloc) catch |err| switch (err) {
+            error.NotFound, error.FileNotFound => return,
+            else => {
+                std.log.warn("filelist_changed observation skipped for {s}:{s} ({s}): {s}", .{ root.name, rel, action, @errorName(err) });
+                return;
+            },
+        };
         self.lockMeta();
         self.evictMetadata();
         self.unlockMeta();

@@ -1001,7 +1001,12 @@ fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8,
         } else {
             gop.value_ptr.* = .empty;
         }
-        gop.value_ptr.append(c.gpa, now) catch return;
+        // OOM is best-effort by design (see doc comment): log and stop
+        // instead of silently losing the throttle record.
+        gop.value_ptr.append(c.gpa, now) catch |err| {
+            std.log.warn("login failure recording failed ({c}): {s}", .{ tag, @errorName(err) });
+            return;
+        };
         c.login_failure_count += 1;
     }
 }

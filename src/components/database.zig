@@ -352,8 +352,13 @@ fn backupDir(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
 }
 
 fn ensureBackupDir(io: std.Io, dir: []const u8) !void {
-    var d = std.Io.Dir.cwd().createDirPathOpen(io, dir, .{}) catch return error.BackendError;
-    d.close(io);
+    // Keep the OS error: callers and logs need the real cause (permission,
+    // read-only fs, path too long), not a generic BackendError that erases it.
+    var d = std.Io.Dir.cwd().createDirPathOpen(io, dir, .{}) catch |err| {
+        std.log.warn("database backup directory {s} open failed: {s}", .{ dir, @errorName(err) });
+        return err;
+    };
+    defer d.close(io);
 }
 
 /// How many backups to retain per directory; older files are deleted after
@@ -502,14 +507,20 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     };
     defer dir.close(io);
     var entries: std.ArrayList(struct { name: []const u8, mtime: i96 }) = .empty;
-    defer entries.deinit(alloc);
+    defer {
+        for (entries.items) |e| alloc.free(e.name);
+        entries.deinit(alloc);
+    }
     var it = dir.iterate();
     // Reclaim crash-interrupted staging files: a `<name>.tmp` left by a
     // power loss mid-publish is never listed as a backup and would
     // otherwise accumulate on the (typically small) printer storage
     // forever, since nothing else ever removes it.
     var reclaimed_staging = false;
-    while (it.next(io) catch return) |entry| {
+    while (it.next(io) catch |err| {
+        std.log.warn("database backup prune iteration failed: {s}; skipping prune of {s}", .{ @errorName(err), dir_path });
+        return;
+    }) |entry| {
         if (std.mem.endsWith(u8, entry.name, ".tmp")) {
             // Never reclaim another name's staging file while it may be
             // in flight (concurrent backup): only the just-published
@@ -528,9 +539,22 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             reclaimed_staging = true;
             continue;
         }
-        const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| {
+            // File vanished mid-prune or is unreadable: skip it, but the
+            // prune still handles the remaining entries.
+            std.log.warn("database backup prune stat failed for {s}/{s}: {s}", .{ dir_path, entry.name, @errorName(err) });
+            continue;
+        };
         if (st.kind != .file) continue;
-        entries.append(alloc, .{ .name = alloc.dupe(u8, entry.name) catch return, .mtime = st.mtime.nanoseconds }) catch return;
+        const name = alloc.dupe(u8, entry.name) catch |err| {
+            std.log.warn("database backup prune skipped, name allocation failed: {s}", .{@errorName(err)});
+            return;
+        };
+        entries.append(alloc, .{ .name = name, .mtime = st.mtime.nanoseconds }) catch |err| {
+            alloc.free(name);
+            std.log.warn("database backup prune skipped, entry allocation failed: {s}", .{@errorName(err)});
+            return;
+        };
     }
     if (entries.items.len <= max_backups) {
         if (reclaimed_staging) {

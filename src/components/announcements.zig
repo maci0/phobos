@@ -361,19 +361,31 @@ pub const AnnouncementsCtx = struct {
     }
 
     fn loadEtag(self: *AnnouncementsCtx, arena: std.mem.Allocator, feed_name: []const u8) !?[]const u8 {
-        const v = self.store.getItem(arena, ns_moonraker, try etagKey(arena, feed_name)) catch return null;
+        const v = self.store.getItem(arena, ns_moonraker, try etagKey(arena, feed_name)) catch |err| switch (err) {
+            error.NamespaceNotFound, error.KeyNotFound => return null,
+            else => return err,
+        };
         return if (v) |s| if (s == .string) s.string else null else null;
     }
 
     /// Persist the response ETag, or delete the stored one when absent
     /// (announcements.py `_fetch_moonlight`).
     fn storeEtag(self: *AnnouncementsCtx, arena: std.mem.Allocator, feed_name: []const u8, etag: ?[]const u8) void {
-        const key = etagKey(arena, feed_name) catch return;
+        const key = etagKey(arena, feed_name) catch |err| {
+            std.debug.print("phobos: warning: failed to persist ETag for feed '{s}': {}\n", .{ feed_name, err });
+            return;
+        };
         if (etag) |e| {
             self.store.insertItem(arena, ns_moonraker, key, .{ .string = e }) catch |err|
                 std.debug.print("phobos: warning: failed to persist ETag for feed '{s}': {}\n", .{ feed_name, err });
         } else {
-            _ = self.store.deleteItem(arena, ns_moonraker, key) catch {}; // absent key: nothing stored
+            _ = self.store.deleteItem(arena, ns_moonraker, key) catch |err| switch (err) {
+                // Absent entry/namespace is the expected no-op; anything
+                // else leaves a stale ETag that must not be mistaken for
+                // "nothing to delete" in logs or debugging.
+                error.NamespaceNotFound, error.KeyNotFound => {},
+                else => std.debug.print("phobos: warning: failed to delete ETag for feed '{s}': {}\n", .{ feed_name, err }),
+            };
         }
     }
 

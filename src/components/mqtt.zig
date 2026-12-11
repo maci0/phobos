@@ -119,8 +119,10 @@ const Waiter = struct {
     topic: []const u8,
     qos: u2,
     done: Io.Event = .unset,
-    /// gpa-owned copy of the first message; null when woken by shutdown or OOM.
+    /// gpa-owned copy of the first message; null when woken by shutdown.
     payload: ?[]u8 = null,
+    /// Failed to copy the message for this waiter (OOM); finish with OutOfMemory.
+    payload_failed: bool = false,
 };
 
 pub const MqttCtx = struct {
@@ -574,7 +576,10 @@ pub const MqttCtx = struct {
             self.permanent_topic_bytes += owned.len;
         }
         self.waiters_mutex.unlock(io);
-        self.changeSubscription(io, topic, true) catch {}; // Reconnect retries registered filters.
+        // The topic stays registered either way; the supervisor resubscribes
+        // permanent topics after every reconnect (see resubscribeAll).
+        self.changeSubscription(io, topic, true) catch |err|
+            std.log.warn("mqtt permanent subscription to '{s}' failed: {s}", .{ topic, @errorName(err) });
     }
 
     fn subscriptionQosLocked(self: *MqttCtx, topic: []const u8) ?u2 {
@@ -638,7 +643,10 @@ pub const MqttCtx = struct {
         self.waiters.append(&waiter.node);
         self.waiter_count += 1;
         self.waiters_mutex.unlock(io);
-        self.changeSubscription(io, waiter.topic, true) catch {}; // Reconnect retries linked waiters.
+        // The waiter is linked; a failed subscribe surfaces as no message
+        // (subscribe timeout) unless we log it here.
+        self.changeSubscription(io, waiter.topic, true) catch |err|
+            std.log.warn("mqtt subscription to '{s}' failed: {s}", .{ waiter.topic, @errorName(err) });
     }
 
     /// Remove a one-shot subscription only after its last waiter exits.
@@ -647,7 +655,8 @@ pub const MqttCtx = struct {
         self.waiters.remove(&waiter.node);
         const last = self.subscriptionQosLocked(waiter.topic) == null;
         self.waiters_mutex.unlock(io);
-        if (last) self.changeSubscription(io, waiter.topic, false) catch {}; // Disconnect removes this clean-session subscription.
+        if (last) self.changeSubscription(io, waiter.topic, false) catch |err|
+            std.log.warn("mqtt unsubscribe from '{s}' failed: {s}", .{ waiter.topic, @errorName(err) });
         self.waiters_mutex.lockUncancelable(io);
         defer self.waiters_mutex.unlock(io);
         self.waiter_count -= 1;
@@ -664,7 +673,15 @@ pub const MqttCtx = struct {
         while (it) |node| : (it = node.next) {
             const waiter: *Waiter = @fieldParentPtr("node", node);
             if (waiter.done.isSet() or !std.mem.eql(u8, waiter.topic, topic)) continue;
-            waiter.payload = self.gpa.dupe(u8, payload) catch null;
+            // Wake with the failure flagged: a delivered-but-empty message
+            // would make handleSubscribe report a spurious "service
+            // unavailable" indistinguishable from shutdown. Surface
+            // OutOfMemory so callers can retry the request.
+            const copy: ?[]u8 = self.gpa.dupe(u8, payload) catch blk: {
+                waiter.payload_failed = true;
+                break :blk null;
+            };
+            waiter.payload = copy;
             waiter.done.set(io);
         }
     }
@@ -866,6 +883,7 @@ pub fn handleSubscribe(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.m
     };
     const message = ctx.removeWaiter(io, &waiter);
     defer if (message) |m| ctx.gpa.free(m);
+    if (waiter.payload_failed) return error.OutOfMemory;
     const bytes = message orelse return if (woken) error.ServiceUnavailable else error.MqttTimeout;
 
     const payload = try decodePayload(alloc, bytes);
@@ -2079,4 +2097,24 @@ test "live MQTT cancelled subscribe removes its filter or closes the clean sessi
     }
     try testing.expect(cleaned);
     try testing.expectEqual(@as(usize, 0), ctx.waiter_count);
+}
+
+test "wakeWaiters: allocation failure copies nothing and flags the waiter" {
+    // A FailingAllocator whose first allocation (the payload dupe in
+    // wakeWaiters) fails: the waiter wakes flagged instead of carrying a
+    // null payload that handleSubscribe would misreport as shutdown.
+    var ctx = MqttCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.setConfig(test_options);
+    ctx.io = testing.io;
+    // Fail allocation #0 of the wake path only: setConfig already ran on the
+    // stable allocator, so swap in the failing allocator now.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    ctx.gpa = failing.allocator();
+    var waiter: Waiter = .{ .topic = "t", .qos = 0 };
+    ctx.waiters.append(&waiter.node);
+    ctx.wakeWaiters("t", "msg");
+    try testing.expect(waiter.done.isSet());
+    try testing.expect(waiter.payload == null);
+    try testing.expect(waiter.payload_failed);
 }
