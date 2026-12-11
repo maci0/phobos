@@ -245,3 +245,91 @@ test "source persistent files retain relative names and reject reserved paths" {
         try testing.expectError(error.InvalidPersistentFile, sourcesFromConfig(arena.allocator(), &cfg));
     }
 }
+
+test "fuzz validRelative: accepted paths are normalized relative paths" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const alphabet = "abcXYZ09._-/\\\x00";
+            var buf: [128]u8 = undefined;
+            const len = smith.valueRangeAtMostWithHash(u8, 0, @intCast(buf.len), 0);
+            for (buf[0..len], 0..) |*byte, i| {
+                byte.* = alphabet[smith.valueRangeAtMostWithHash(u8, 0, @intCast(alphabet.len - 1), @intCast(i + 1))];
+            }
+            const path = buf[0..len];
+            if (!validRelative(path)) return;
+            try testing.expect(path.len > 0);
+            try testing.expect(!std.fs.path.isAbsolute(path));
+            try testing.expect(std.mem.indexOfScalar(u8, path, 0) == null);
+            try testing.expect(std.mem.indexOfScalar(u8, path, '\\') == null);
+            var parts = std.mem.splitScalar(u8, path, '/');
+            while (parts.next()) |part| {
+                try testing.expect(part.len > 0);
+                try testing.expect(!std.mem.eql(u8, part, "."));
+                try testing.expect(!std.mem.eql(u8, part, ".."));
+                try testing.expect(!std.mem.eql(u8, part, ".git"));
+            }
+            try testing.expect(validRelative(path));
+        }
+    }.run, .{});
+}
+
+test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const alloc = testing.allocator;
+            const fragments = [_][]const u8{
+                "git_repo",                          "web",                 "zip",                          "system",            "moonraker",      "klipper",
+                "../escape",                         ".git/config",         ".version",                     "release_info.json", "settings/theme", "local.json",
+                "a/b",                               "a//b",                "./x",                          "/abs",              "a\\b",           "owner/repo",
+                "https://github.com/Owner/Repo.git", "https://github.com/", "https://github.com/OnlyOwner", "dev",               "stable",         "master",
+                "",                                  " ",                   ",",                            "x y",               "x\x00y",
+            };
+            var storage: [1024]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&storage);
+            try writer.print("[update_manager fuzzclient]\ntype: {s}\nrepo: {s}\norigin: {s}\npersistent_files: {s}\nmanaged_services: {s}\nchannel: {s}\nprimary_branch: {s}\n", .{
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 0)],
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 1)],
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 2)],
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 3)],
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 4)],
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 5)],
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 6)],
+            });
+            const body: []const u8 = if (smith.value(bool)) blk: {
+                smith.bytesWithHash(&storage, 7);
+                const len = smith.valueRangeAtMostWithHash(u16, 0, @intCast(storage.len), 8);
+                break :blk storage[0..len];
+            } else writer.buffered();
+            var cfg = config_helper.ConfigParser.init(alloc);
+            defer cfg.deinit();
+            cfg.parseString(body, "<fuzz>") catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return,
+            };
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const sources = sourcesFromConfig(arena.allocator(), &cfg) catch |err| switch (err) {
+                error.InvalidPersistentFile, error.InvalidManagedService => return,
+                error.OutOfMemory => return err,
+            };
+            try testing.expect(sources.len >= 2);
+            for (sources) |source| {
+                for (source.persistent_files) |file| {
+                    try testing.expect(validRelative(file));
+                    try testing.expect(!std.mem.eql(u8, file, ".version"));
+                    try testing.expect(!std.mem.eql(u8, file, "release_info.json"));
+                }
+                for (source.managed_services) |service| {
+                    try testing.expect(std.mem.eql(u8, service, source.name) or std.mem.eql(u8, service, "klipper") or std.mem.eql(u8, service, "moonraker"));
+                }
+            }
+            cfg.deinit();
+            cfg = config_helper.ConfigParser.init(alloc);
+            for (sources) |source| {
+                try testing.expect(source.name.len > 0);
+                _ = std.mem.find(u8, source.owner, "\x00");
+                _ = std.mem.find(u8, source.repo_name, "\x00");
+            }
+        }
+    }.run, .{});
+}
