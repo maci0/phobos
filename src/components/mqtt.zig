@@ -441,7 +441,10 @@ pub const MqttCtx = struct {
     }
 
     /// Dispatch parsed MQTT requests. The dispatcher screens each validated
-    /// request, including batch entries. Returns response bytes in `alloc`.
+    /// request, including batch entries. MQTT carries no credentials, so
+    /// callers dispatch with `need_auth`: only `auth_required=false` methods
+    /// run; every privileged method answers "Unauthorized". Returns response
+    /// bytes in `alloc`.
     fn apiResponse(self: *MqttCtx, payload: []const u8, alloc: std.mem.Allocator) !?[]const u8 {
         const dispatch = self.api_dispatch orelse return null;
         const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, payload, .{}) catch
@@ -1271,7 +1274,7 @@ const TestDispatch = struct {
     calls: usize = 0,
     fn cb(ctx: *anyopaque, request: std.json.Value, alloc: std.mem.Allocator) anyerror![]u8 {
         const self: *TestDispatch = @ptrCast(@alignCast(ctx));
-        return self.dispatcher.handleParsedRoot(.{ .transport = .MQTT, .screen = .{ .ctx = self.mqtt, .run = MqttCtx.screenRequest } }, request, alloc);
+        return self.dispatcher.handleParsedRoot(.{ .transport = .MQTT, .need_auth = true, .screen = .{ .ctx = self.mqtt, .run = MqttCtx.screenRequest } }, request, alloc);
     }
     fn handler(ctx: *anyopaque, params: std.json.Value, _: std.mem.Allocator) !std.json.Value {
         const self: *TestDispatch = @ptrCast(@alignCast(ctx));
@@ -1290,8 +1293,9 @@ test "apiResponse strips mqtt_timestamp, rejects duplicates with -10000 and skip
     ctx.io = testing.io;
     var dispatch: TestDispatch = .{ .mqtt = &ctx, .dispatcher = .init(testing.allocator) };
     defer dispatch.dispatcher.deinit();
-    try dispatch.dispatcher.register("server.info", &dispatch, TestDispatch.handler);
-    try dispatch.dispatcher.register("m", &dispatch, TestDispatch.handler);
+    try dispatch.dispatcher.registerEntry("server.info", .{ .ctx = &dispatch, .handler = TestDispatch.handler, .auth_required = false });
+    try dispatch.dispatcher.registerEntry("m", .{ .ctx = &dispatch, .handler = TestDispatch.handler, .auth_required = false });
+    try dispatch.dispatcher.register("secret.method", &dispatch, TestDispatch.handler);
     ctx.api_dispatch = TestDispatch.cb;
     ctx.api_dispatch_ctx = &dispatch;
 
@@ -1309,6 +1313,14 @@ test "apiResponse strips mqtt_timestamp, rejects duplicates with -10000 and skip
         "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"Parse error\"},\"id\":null}",
         (try ctx.apiResponse("{", a)).?,
     );
+    // An auth_required (privileged) method over credential-less MQTT is
+    // denied before the handler runs, even with a spoofed `_current_user`.
+    const secret_calls = dispatch.calls;
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Unauthorized\"},\"id\":3}",
+        (try ctx.apiResponse("{\"jsonrpc\":\"2.0\",\"method\":\"secret.method\",\"params\":{\"_current_user\":\"alice\"},\"id\":3}", a)).?,
+    );
+    try testing.expectEqual(secret_calls, dispatch.calls);
 }
 
 test "screenRequest keeps only the last 20 values" {
@@ -1337,7 +1349,7 @@ test "apiResponse screens string timestamps in batches after method lookup" {
     ctx.io = testing.io;
     var dispatch: TestDispatch = .{ .mqtt = &ctx, .dispatcher = .init(testing.allocator) };
     defer dispatch.dispatcher.deinit();
-    try dispatch.dispatcher.register("known", &dispatch, TestDispatch.handler);
+    try dispatch.dispatcher.registerEntry("known", .{ .ctx = &dispatch, .handler = TestDispatch.handler, .auth_required = false });
     ctx.api_dispatch = TestDispatch.cb;
     ctx.api_dispatch_ctx = &dispatch;
     const response = (try ctx.apiResponse(

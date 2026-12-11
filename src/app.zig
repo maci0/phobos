@@ -2023,9 +2023,13 @@ fn wsStubHandler(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerro
 /// method, so wrapping this in core.run would deadlock.
 fn mqttApiDispatch(ctx: *anyopaque, request: std.json.Value, alloc: std.mem.Allocator) anyerror![]u8 {
     const app: *App = @ptrCast(@alignCast(ctx));
-    // MQTT requests are not authenticated (Moonraker MQTTClient.screen_rpc_request).
+    // MQTT requests carry no credentials: `need_auth` makes every
+    // `auth_required` method answer "Unauthorized" (denied) instead of
+    // executing as a trusted caller. The broker session is the trust
+    // boundary the operator configures; in-band identity is not accepted.
     return app.dispatcher.handleParsedRoot(.{
         .transport = .MQTT,
+        .need_auth = true,
         .screen = .{ .ctx = app.mqtt_ctx, .run = MqttCtx.screenRequest },
     }, request, alloc);
 }

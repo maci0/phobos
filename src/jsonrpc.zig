@@ -51,6 +51,8 @@ pub const Caller = struct {
     /// Client address, injected as `_remote_ip` for access.* methods.
     remote_ip: ?[]const u8 = null,
     /// No authenticated user: `auth_required` methods answer "Unauthorized".
+    /// Default derived from `transport` at the caller sites that omit it:
+    /// MQTT carries no credentials, so its callers must not default to trusted.
     need_auth: bool = false,
     connection_id: ?u64 = null,
     screen: ?Screen = null,
@@ -758,6 +760,34 @@ test "client-supplied identity keys are replaced by the caller's" {
     , .{});
     const other_resp = try std.json.parseFromSliceLeaky(std.json.Value, a, try d.handleParsedRoot(caller, other, a), .{});
     try std.testing.expect(other_resp.object.get("result").?.object.get(current_user_key) == null);
+}
+
+test "MQTT caller without credentials is denied auth_required methods" {
+    const alloc = std.testing.allocator;
+    var d = try makeDispatcher(alloc);
+    defer d.deinit();
+    try d.registerEntry("open", .{ .ctx = @ptrCast(&_dummy_ctx), .handler = echoHandler, .auth_required = false });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mqtt: Caller = .{ .transport = .MQTT, .need_auth = true };
+
+    // Privileged/ordinary auth_required method: denied before the handler.
+    const denied = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"jsonrpc":"2.0","method":"echo","params":{"_current_user":"alice"},"id":1}
+    , .{});
+    const denied_resp = try std.json.parseFromSliceLeaky(std.json.Value, a, try d.handleParsedRoot(mqtt, denied, a), .{});
+    const derr = denied_resp.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, -32602), derr.get("code").?.integer);
+    try std.testing.expectEqualStrings("Unauthorized", derr.get("message").?.string);
+
+    // Open (auth_required=false) method still runs, without injected identity.
+    const open = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"jsonrpc":"2.0","method":"open","params":{"_current_user":"alice"},"id":2}
+    , .{});
+    const open_resp = try std.json.parseFromSliceLeaky(std.json.Value, a, try d.handleParsedRoot(mqtt, open, a), .{});
+    try std.testing.expect(open_resp.object.contains("result"));
+    try std.testing.expect(open_resp.object.get("result").?.object.get(current_user_key) == null);
 }
 
 test "requests follow Moonraker's JsonRPC.process_object order" {
