@@ -3,6 +3,7 @@
 //! package root) gives access to the whole tree via the `pub const` aliases
 //! below; `src/app.zig` is the runtime assembly point those modules wire into.
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 pub const clock = @import("util/clock.zig");
 pub const compat = @import("compat.zig");
@@ -254,7 +255,7 @@ fn specCmds() [4]SpecCmd {
         .{
             .name = "version",
             .effects = "read_only",
-            .description = "Print the phobos release: phobos <version> as text, or the version field as JSON. Typed as --version.",
+            .description = "Print the phobos release: phobos <version> (<build mode>) as text, or the version field as JSON. Typed as --version.",
             .body = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"}]",
         },
         .{
@@ -304,6 +305,22 @@ fn writeStdout(aio: std.Io, bytes: []const u8) !void {
     try writeOutput(std.Io.File.stdout(), aio, bytes);
 }
 
+/// Optimization mode of this binary, spelled as the `-Doptimize=` flag that
+/// builds it. Printed wherever a person reads figures (version line, startup
+/// log), so a Debug build cannot pass for the shipped ReleaseFast one.
+inline fn optimizeModeName(optimize: std.builtin.Optimize) []const u8 {
+    return switch (optimize) {
+        .debug => "Debug",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+        .small => "ReleaseSmall",
+    };
+}
+
+inline fn currentOptimizeModeName() []const u8 {
+    return optimizeModeName(builtin.optimize);
+}
+
 fn writeOutput(file: std.Io.File, aio: std.Io, bytes: []const u8) !void {
     var wbuf: [512]u8 = undefined;
     var sw = file.writerStreaming(aio, &wbuf);
@@ -333,7 +350,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     if (cli.version) {
         return switch (cli.output) {
             .json => writeStdout(aio, "{\"version\":\"" ++ build_options.phobos_version ++ "\"}\n"),
-            .auto, .text => writeStdout(aio, "phobos " ++ build_options.phobos_version ++ "\n"),
+            .auto, .text => writeStdout(aio, comptime "phobos " ++ build_options.phobos_version ++ " (" ++ currentOptimizeModeName() ++ ")\n"),
         };
     }
     if (cli.schema) {
@@ -358,6 +375,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     defer startup.deinit();
     std.debug.print("phobos: bind host='{s}' port={d}\n", .{ startup.host, startup.port });
     std.debug.print("phobos: datastore backend = {s}{s}\n", .{ @tagName(startup.backend), startup.db_path orelse "" });
+    std.debug.print("phobos: build mode = {s}\n", .{currentOptimizeModeName()});
     if (data_path) |dp| std.debug.print("phobos: data path = {s}\n", .{dp});
     var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), cli.compatibility);
     defer server_app.deinit(aio);
@@ -516,6 +534,26 @@ test "CLI output chunks append to redirected regular files" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings(build_options.phobos_version, parsed.value.object.get("version").?.string);
     try std.testing.expectEqual(@as(u8, '\n'), text[text.len - 1]);
+}
+
+test "optimize mode names match the -Doptimize flag spellings" {
+    try std.testing.expectEqualStrings("Debug", optimizeModeName(.debug));
+    try std.testing.expectEqualStrings("ReleaseSafe", optimizeModeName(.safe));
+    try std.testing.expectEqualStrings("ReleaseFast", optimizeModeName(.fast));
+    try std.testing.expectEqualStrings("ReleaseSmall", optimizeModeName(.small));
+    try std.testing.expectEqualStrings(optimizeModeName(builtin.optimize), currentOptimizeModeName());
+}
+
+test "fuzz optimize mode name is nonempty for any encoded mode" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [1]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const modes = std.enums.values(std.builtin.Optimize);
+            const mode = modes[bytes[0] % modes.len];
+            try std.testing.expect(optimizeModeName(mode).len != 0);
+        }
+    }.run, .{});
 }
 
 test "fuzz CLI output chunks preserve their full regular file bytes" {

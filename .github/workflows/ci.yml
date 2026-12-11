@@ -37,6 +37,17 @@ jobs:
           sudo apt-get install --no-install-recommends -y ripgrep shellcheck ffmpeg
           sudo scripts/install-vegeta.sh
       - run: shellcheck -x scripts/*.sh tools/*.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
+      - name: Timing scripts build the shipped mode
+        run: |
+          # Benchmark/profile/memory scripts take speed-dependent figures; a
+          # bare `zig build` there would silently measure Debug. Pin each one.
+          for script in scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh; do
+            rg -q -- '-Doptimize=ReleaseFast' "$script" || { echo "$script does not build ReleaseFast" >&2; exit 1; }
+          done
+          if rg -n -- 'zig.*build' scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh | grep -v -- '-Doptimize=ReleaseFast'; then
+            echo 'timing script has a zig build without -Doptimize=ReleaseFast' >&2
+            exit 1
+          fi
       - run: zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
       - run: zig test -target native-native-musl build.zig
       - run: sha256sum --check SHA256SUMS
