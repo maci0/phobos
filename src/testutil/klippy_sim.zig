@@ -17,7 +17,7 @@ const std = @import("std");
 const net = std.Io.net;
 const Io = std.Io;
 
-const framing = @import("../util/klippy_frame.zig");
+const framing = @import("../components/klippy_frame.zig");
 
 pub const KlippySim = struct {
     const Self = @This();

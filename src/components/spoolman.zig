@@ -2585,7 +2585,7 @@ test "Spoolman cancellation settles an in-flight report as uncertain and permits
 
 test "Klippy Unix snapshots and pushed extrusion reach the Spoolman reporter" {
     const klippy_mod = @import("klippy_connection.zig");
-    const framing = @import("../util/klippy_frame.zig");
+    const framing = @import("klippy_frame.zig");
     const KlippyPeer = struct {
         reconnect: std.Io.Event = .unset,
         finish: std.Io.Event = .unset,

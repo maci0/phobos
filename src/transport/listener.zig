@@ -1,4 +1,4 @@
-//! Io bootstrap: a thin listener over `std.Io.net` running on the
+//! TCP listener bootstrap: a thin listener over `std.Io.net` running on the
 //! `std.Io.Threaded` backend. Owns the accept loop and per-connection task
 //! spawning. Socket I/O uses `std.Io`; TCP_NODELAY and SO_REUSEADDR use typed libc because
 //! `std.Io.net` has no socket-option setter for them, and its `reuse_address`
@@ -377,7 +377,7 @@ fn expectChildEnvironment(marker: []const u8) !void {
     var threaded = initThreaded(alloc, .{ .block = .{ .slice = &block } });
     defer threaded.deinit();
     const aio = threaded.io();
-    const output = try @import("util/process.zig").run(alloc, aio, .{
+    const output = try @import("../util/process.zig").run(alloc, aio, .{
         .argv = &.{ "printenv", "PHOBOS_IO_TEST" },
         .stdout_limit = .limited(1024),
         .stderr_limit = .limited(1024),

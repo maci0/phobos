@@ -12,7 +12,7 @@
 const std = @import("std");
 const Io = std.Io;
 
-const ioz = @import("../io.zig");
+const listener_mod = @import("../transport/listener.zig");
 const app_mod = @import("../app.zig");
 const http_transport = @import("../transport/http.zig");
 const methods = @import("../server/methods.zig");
@@ -114,7 +114,7 @@ fn mockRunCmd(ctx: *anyopaque, gpa: std.mem.Allocator, argv: []const []const u8)
 pub const TestServer = struct {
     threaded: *std.Io.Threaded,
     io: Io,
-    listener: ioz.Listener,
+    listener: listener_mod.Listener,
     bound_port: u16,
     /// Maximum duration of one HTTP request or WebSocket upgrade.
     request_timeout: Io.Duration = default_request_timeout,
@@ -139,7 +139,7 @@ pub const TestServer = struct {
 
     alloc: std.mem.Allocator,
 
-    fn serveLoop(listener: *ioz.Listener, pio: Io, ctx: *anyopaque) void {
+    fn serveLoop(listener: *listener_mod.Listener, pio: Io, ctx: *anyopaque) void {
         listener.serveWith(pio, ctx, http_transport.connHandler) catch {};
     }
 
@@ -165,7 +165,7 @@ pub const TestServer = struct {
         // Handlers run on the deployed handler stack size, so a stack
         // regression fails here instead of only on the printer.
         // Force async work inline so fixtures must request concurrent progress.
-        self.threaded.* = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = ioz.Listener.handler_stack_size, .async_limit = .nothing });
+        self.threaded.* = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener_mod.Listener.handler_stack_size, .async_limit = .nothing });
         errdefer self.threaded.deinit();
         self.io = self.threaded.io();
 
@@ -200,7 +200,7 @@ pub const TestServer = struct {
         // Convenience pointer for tests that inspect connection state.
         self.conns = self.app.conns;
 
-        self.listener = try ioz.Listener.bind(self.io, "127.0.0.1", 0);
+        self.listener = try listener_mod.Listener.bind(self.io, "127.0.0.1", 0);
         errdefer self.listener.deinit(self.io);
         self.bound_port = self.listener.port();
 
@@ -426,11 +426,11 @@ test "HTTP test requests time out on silent headers and incomplete bodies" {
     defer ts.stop();
     ts.request_timeout = .fromMilliseconds(20);
     for ([_][]const u8{ "", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx" }) |prefix| {
-        var listener = try ioz.Listener.bind(ts.io, "127.0.0.1", 0);
+        var listener = try listener_mod.Listener.bind(ts.io, "127.0.0.1", 0);
         defer listener.deinit(ts.io);
         ts.bound_port = listener.port();
         var peer = try ts.io.concurrent(struct {
-            fn serve(io: Io, server: *ioz.Listener, response: []const u8) !void {
+            fn serve(io: Io, server: *listener_mod.Listener, response: []const u8) !void {
                 const stream = try server.server.accept(io);
                 defer stream.close(io);
                 var buf: [256]u8 = undefined;

@@ -928,7 +928,7 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
 /// request arena (uploads stream to disk instead). Moonraker applies
 /// `max_upload_size` (1 GiB) to every body; phobos bounds buffered JSON to
 /// 1 MiB because a body costs several times its size once parsed and up to
-/// `io.Listener.max_concurrent_conns` requests run at once.
+/// `listener.Listener.max_concurrent_conns` requests run at once.
 const max_request_body = 1024 * 1024;
 
 /// Hard upper bound on a single streamed file-upload part. Real gcode is far

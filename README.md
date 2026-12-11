@@ -63,10 +63,10 @@ build.zig                 build graph (musl by default, cross-target options)
 src/
   main.zig                entry point, --dump-api, schema
   app.zig                 App: wires components; registerAll() registers methods
-  io.zig                  std.Io.Threaded listener and accept loop
   jsonrpc.zig             JSON-RPC 2.0 dispatcher and error codes
   transport/http.zig      HTTP/REST and /server/jsonrpc over std.http
   transport/ws.zig        WebSocket transport over std.http
+  transport/listener.zig  std.Io.Threaded listener and accept loop
   server/                 serialized core, connections, notify bus, registry,
                           core methods (server.info, server.config)
   config/                 confighelper-compatible parser

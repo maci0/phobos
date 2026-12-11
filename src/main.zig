@@ -64,7 +64,7 @@ pub const sqlite_c = @import("store/sqlite_c.zig");
 pub const sqlite_store = @import("store/sqlite_store.zig");
 pub const config_backend = @import("config/backend.zig");
 pub const config = @import("config/confighelper.zig");
-pub const io = @import("io.zig");
+pub const listener = @import("transport/listener.zig");
 pub const core = @import("server/core.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const json_value = @import("json/value.zig");
@@ -80,7 +80,7 @@ pub const process = @import("util/process.zig");
 pub const deadline_writer = @import("util/deadline_writer.zig");
 pub const socket_deadline = @import("util/socket_deadline.zig");
 pub const ws_message = @import("util/ws_message.zig");
-pub const klippy_frame = @import("util/klippy_frame.zig");
+pub const klippy_frame = @import("components/klippy_frame.zig");
 pub const dir_sync = @import("util/dir_sync.zig");
 pub const unicode_case = @import("util/unicode_case.zig");
 pub const file_roots = @import("components/file_roots.zig");
@@ -685,7 +685,7 @@ fn isBrokenPipeExit(mode: CliMode, stdout_is_pipe: bool, err: anyerror) bool {
 /// backend's `File.stat` panics on EBADF in Debug (it treats a closed fd as
 /// a programmer bug), and a closed stdout is exactly the WriteFailed case
 /// that must stay exit 1. Any failure conservatively answers false.
-/// `std.c` is the same typed-libc surface `io.zig` already uses for
+/// `std.c` is the same typed-libc surface `transport/listener.zig` already uses for
 /// socket options std.Io cannot express.
 fn stdoutIsPipe() bool {
     if (builtin.os.tag != .linux) return false;
@@ -696,7 +696,7 @@ fn stdoutIsPipe() bool {
 
 fn run(init: std.process.Init, cli: *const Cli) !void {
     const alloc = init.gpa;
-    var threaded = io.initThreaded(alloc, init.minimal.environ);
+    var threaded = listener.initThreaded(alloc, init.minimal.environ);
     defer threaded.deinit();
     const aio = threaded.io();
 
@@ -752,17 +752,17 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     var startup_announcements = try aio.concurrent(refreshAnnouncements, .{ &server_app, aio });
     defer startup_announcements.cancel(aio);
 
-    var listener = io.Listener.bind(aio, startup.host, startup.port) catch |err| fail(cli.output, .{
+    var tcp_listener = listener.Listener.bind(aio, startup.host, startup.port) catch |err| fail(cli.output, .{
         .kind = .failure,
         .message = "cannot listen on the [server] host and port shown above",
         .subject = startup.host,
         .cause = err,
         .hint = "stop the other API daemon on this port, or change [server] port",
     });
-    defer listener.deinit(aio);
+    defer tcp_listener.deinit(aio);
 
     std.debug.print("phobos listening on http://{s}:{d}\n", .{ startup.host, startup.port });
-    try listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler);
+    try tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler);
 }
 
 /// Fetch every announcement feed once, under Core like the refresh worker.
@@ -1343,7 +1343,7 @@ test "renderSchema is clispec 0.3 and filters" {
 
 test "dumpApi: output contains server.info and server.config" {
     const alloc = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = io.Listener.handler_stack_size });
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
     defer threaded.deinit();
     const aio = threaded.io();
 
@@ -1360,7 +1360,7 @@ test "dumpApi: output contains server.info and server.config" {
 
 test "dumpApi: output contains WS-only methods" {
     const alloc = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = io.Listener.handler_stack_size });
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
     defer threaded.deinit();
     const aio = threaded.io();
 
@@ -1377,7 +1377,7 @@ test "dumpApi: output contains WS-only methods" {
 
 test "dumpApi: output contains upstream and timelapse notifications" {
     const alloc = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = io.Listener.handler_stack_size });
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
     defer threaded.deinit();
     const aio = threaded.io();
 
@@ -1397,7 +1397,7 @@ test "dumpApi: output contains upstream and timelapse notifications" {
 
 test "dumpApi: output contains all four router routes" {
     const alloc = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = io.Listener.handler_stack_size });
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
     defer threaded.deinit();
     const aio = threaded.io();
 
@@ -1421,7 +1421,7 @@ test "dumpApi: output contains all four router routes" {
 
 test "dumpApi: output is valid JSON with all required top-level keys" {
     const alloc = std.testing.allocator;
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = io.Listener.handler_stack_size });
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
     defer threaded.deinit();
     const aio = threaded.io();
 
@@ -1450,7 +1450,7 @@ test "fuzz_dumpApi: output is always valid JSON" {
             const _unused = b[0];
             _ = _unused;
 
-            var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = io.Listener.handler_stack_size });
+            var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
             defer threaded.deinit();
             const io2 = threaded.io();
 
