@@ -48,6 +48,7 @@ const std = @import("std");
 const webreq = @import("../json/params.zig");
 const sleep = @import("../util/sleep.zig");
 const clock = @import("../util/clock.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const config_helper = @import("../config/confighelper.zig");
@@ -1268,7 +1269,9 @@ fn updateGit(ctx: *UpdateCtx, alloc: std.mem.Allocator, path: []const u8, argv: 
     defer alloc.free(result.stderr);
     if (result.term == .exited and result.term.exited == 0) return;
     const detail = if (result.stderr.len != 0) result.stderr else result.stdout;
-    const copy = try ctx.gpa.dupe(u8, detail[0..@min(detail.len, 32768)]);
+    // Cut on a code-point boundary: a byte cap inside a multi-byte sequence
+    // would store invalid UTF-8 that later JSON encoding rejects/mangles.
+    const copy = try ctx.gpa.dupe(u8, unicode_case.truncateUtf8(detail, 32768));
     ctx.failure_mutex.lockUncancelable(ctx.clock_io);
     defer ctx.failure_mutex.unlock(ctx.clock_io);
     if (ctx.git_failure) |old| ctx.gpa.free(old);
@@ -2190,6 +2193,24 @@ test "gitOutput rejects invalid UTF8 version names before JSON serialization" {
     const output = gitOutput(testing.io, testing.allocator, repo.path, &.{ "describe", "--tags", "--always" }, null);
     defer if (output) |bytes| testing.allocator.free(bytes);
     try testing.expectEqual(null, output);
+}
+
+test "updateGit stores failure detail cut on a UTF-8 boundary" {
+    // A repo whose identity is unset makes `git commit` fail; the failure
+    // detail is stored (32768-byte cap) and later JSON-encoded, so the cut
+    // must not split a multi-byte sequence.
+    var repo = try TestRepo.init();
+    defer repo.deinit();
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &.{}, .bus = null };
+    // Remove the fixture identity so `commit` fails with error output.
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.name" }, null));
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.email" }, null));
+    try testing.expectError(error.GitFailed, updateGit(&ctx, testing.allocator, repo.path, &.{ "commit", "--allow-empty", "-m", "x" }));
+    defer ctx.deinit();
+    const stored = (try ctx.copyGitFailure(testing.allocator)).?;
+    defer testing.allocator.free(stored);
+    try testing.expect(stored.len > 0);
+    try testing.expect(std.unicode.utf8ValidateSlice(stored));
 }
 
 test "fuzz Git version output is valid UTF8 or unavailable" {

@@ -41,6 +41,7 @@ const std = @import("std");
 const registry = @import("../server/registry.zig");
 const clock = @import("../util/clock.zig");
 const sleep = @import("../util/sleep.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const ds = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");
 const webreq = @import("../json/params.zig");
@@ -745,8 +746,9 @@ pub fn handleListFeeds(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Alloca
 /// POST /server/announcements/feed — add a new feed
 pub fn handlePostFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *AnnouncementsCtx = @ptrCast(@alignCast(ctx));
-    // Normalize to lowercase (matches announcements.py `name.lower()`)
-    const name = try std.ascii.allocLowerString(alloc, try webreq.required([]const u8, params, "name"));
+    // Normalize to lowercase (matches announcements.py `name.lower()`);
+    // full Unicode mapping so non-ASCII names fold like Python's.
+    const name = try unicode_case.lower(alloc, try webreq.required([]const u8, params, "name"));
 
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "feed", .{ .string = name });
@@ -764,7 +766,7 @@ pub fn handlePostFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
 /// DELETE /server/announcements/feed — remove a stored feed
 pub fn handleDeleteFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *AnnouncementsCtx = @ptrCast(@alignCast(ctx));
-    const name = try std.ascii.allocLowerString(alloc, try webreq.required([]const u8, params, "name"));
+    const name = try unicode_case.lower(alloc, try webreq.required([]const u8, params, "name"));
 
     // Moonraker: "Feed '<name>' not stored" and "exists in the configuration,
     // cannot remove" are plain ServerErrors (400).
@@ -1204,6 +1206,38 @@ test "handleDeleteFeed: removes stored feed" {
     const result = try handleDeleteFeed(@ptrCast(&ctx), p2, a);
     try testing.expectEqualStrings("removed", result.object.get("action").?.string);
     try testing.expect(!ctx.hasFeed("myclient"));
+}
+
+test "handlePostFeed/DeleteFeed: non-ASCII feed names fold like Python lower()" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try AnnouncementsCtx.init(a, std.testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+
+    // Python "CAF\u{c9}".lower() == "caf\u{e9}"; ASCII-only folding left the
+    // accented letter unfolded, so the same feed under two spellings diverged.
+    const p1 = try mkParams(a, "{\"name\":\"CAF\u{c9}\"}");
+    const added = try handlePostFeed(@ptrCast(&ctx), p1, a);
+    try testing.expectEqualStrings("caf\u{e9}", added.object.get("feed").?.string);
+    try testing.expectEqualStrings("added", added.object.get("action").?.string);
+    const p2 = try mkParams(a, "{\"name\":\"caf\u{e9}\"}");
+    const skipped = try handlePostFeed(@ptrCast(&ctx), p2, a);
+    try testing.expectEqualStrings("skipped", skipped.object.get("action").?.string);
+    const p3 = try mkParams(a, "{\"name\":\"CAF\u{c9}\"}");
+    const removed = try handleDeleteFeed(@ptrCast(&ctx), p3, a);
+    try testing.expectEqualStrings("removed", removed.object.get("action").?.string);
+    try testing.expect(!ctx.hasFeed("caf\u{e9}"));
 }
 
 test "handleDeleteFeed: builtin feed → InvalidParams (not a stored feed)" {

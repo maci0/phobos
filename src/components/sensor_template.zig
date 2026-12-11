@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const jv = @import("../json/value.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const Value = std.json.Value;
 
 pub const RenderError = error{ ParseError, EvalError, OutOfMemory };
@@ -800,9 +801,9 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
     } else if (std.mem.eql(u8, name, "string")) {
         return .{ .string = try toString(arena, v) };
     } else if (std.mem.eql(u8, name, "upper")) {
-        return .{ .string = try std.ascii.allocUpperString(arena, try toString(arena, v)) };
+        return .{ .string = try unicode_case.upper(arena, try toString(arena, v)) };
     } else if (std.mem.eql(u8, name, "lower")) {
-        return .{ .string = try std.ascii.allocLowerString(arena, try toString(arena, v)) };
+        return .{ .string = try unicode_case.lower(arena, try toString(arena, v)) };
     } else if (std.mem.eql(u8, name, "trim")) {
         return .{ .string = std.mem.trim(u8, try toString(arena, v), " \t\r\n") };
     } else if (std.mem.eql(u8, name, "capitalize")) {
@@ -822,22 +823,25 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         const out = std.mem.replaceOwned(u8, arena, s, from, to) catch return error.OutOfMemory;
         return .{ .string = out };
     } else if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "count")) {
-        return .{ .integer = switch (v) {
-            .array => |a| @intCast(a.items.len),
-            .object => |o| @intCast(o.count()),
-            .string => |s| @intCast(s.len),
-            else => return error.EvalError,
-        } };
+        return .{
+            .integer = switch (v) {
+                .array => |a| @intCast(a.items.len),
+                .object => |o| @intCast(o.count()),
+                // Jinja/Python len() counts code points, not UTF-8 bytes.
+                .string => |s| @intCast(unicode_case.codepointCount(s)),
+                else => return error.EvalError,
+            },
+        };
     } else if (std.mem.eql(u8, name, "first")) {
         return switch (v) {
             .array => |a| if (a.items.len > 0) a.items[0] else .null,
-            .string => |s| if (s.len > 0) .{ .string = s[0..1] } else .null,
+            .string => |s| if (s.len > 0) .{ .string = s[0..unicode_case.firstCodepointLen(s)] } else .null,
             else => error.EvalError,
         };
     } else if (std.mem.eql(u8, name, "last")) {
         return switch (v) {
             .array => |a| if (a.items.len > 0) a.items[a.items.len - 1] else .null,
-            .string => |s| if (s.len > 0) .{ .string = s[s.len - 1 ..] } else .null,
+            .string => |s| if (s.len > 0) .{ .string = s[s.len - unicode_case.lastCodepointLen(s) ..] } else .null,
             else => error.EvalError,
         };
     } else if (std.mem.eql(u8, name, "join")) {
@@ -1031,19 +1035,11 @@ fn toString(arena: std.mem.Allocator, v: Value) RenderError![]const u8 {
 }
 
 fn capitalize(arena: std.mem.Allocator, s: []const u8) RenderError![]u8 {
-    const out = try std.ascii.allocLowerString(arena, s);
-    if (out.len > 0) out[0] = std.ascii.toUpper(out[0]);
-    return out;
+    return unicode_case.capitalize(arena, s) catch error.OutOfMemory;
 }
 
 fn titleCase(arena: std.mem.Allocator, s: []const u8) RenderError![]u8 {
-    const out = arena.alloc(u8, s.len) catch return error.OutOfMemory;
-    var at_start = true;
-    for (s, 0..) |c, i| {
-        out[i] = if (at_start) std.ascii.toUpper(c) else std.ascii.toLower(c);
-        at_start = !std.ascii.isAlphanumeric(c);
-    }
-    return out;
+    return unicode_case.title(arena, s) catch error.OutOfMemory;
 }
 
 fn joinArray(arena: std.mem.Allocator, v: Value, sep: []const u8) RenderError![]const u8 {
@@ -1370,6 +1366,22 @@ test "filters: replace, length, join, round, default, capitalize, comment" {
     try testing.expectEqualStrings("fallback", try renderTextForTest(a, "{ missing|default(\"fallback\") }", &.{}));
     try testing.expectEqualStrings("Hello", try renderTextForTest(a, "{ s|capitalize }", &.{.{ "s", .{ .string = "hello" } }}));
     try testing.expectEqualStrings("ab", try renderTextForTest(a, "a{# this is a comment #}b", &.{}));
+}
+
+test "filters: upper, lower, title, length, first and last handle non-ASCII" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Python/Jinja semantics: code points, full Unicode case mapping.
+    try testing.expectEqualStrings("CAF\u{c9}", try renderTextForTest(a, "{ s|upper }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectEqualStrings("\u{e9}lan", try renderTextForTest(a, "{ s|lower }", &.{.{ "s", .{ .string = "\u{c9}LAN" } }}));
+    try testing.expectEqualStrings("STRASSE", try renderTextForTest(a, "{ s|upper }", &.{.{ "s", .{ .string = "stra\u{df}e" } }}));
+    try testing.expectEqualStrings("Hello-World \u{c9}lan", try renderTextForTest(a, "{ s|title }", &.{.{ "s", .{ .string = "hello-world \u{e9}lan" } }}));
+    try testing.expectEqualStrings("\u{c9}lan", try renderTextForTest(a, "{ s|capitalize }", &.{.{ "s", .{ .string = "\u{e9}LAN" } }}));
+    try testing.expectEqualStrings("4", try renderTextForTest(a, "{ s|length }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|first }", &.{.{ "s", .{ .string = "\u{e9}lan" } }}));
+    try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectEqualStrings("\u{1f600}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "a\u{1f600}" } }}));
 }
 
 test "malformed templates error, never crash" {
