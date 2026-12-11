@@ -616,7 +616,46 @@ test "fuzz path ops: random JSON + key segments never crash or leak" {
             switch (op) {
                 0 => _ = insertPath(a, parsed.value, segs[0..nseg], vparsed.value) catch {},
                 1 => _ = updatePath(a, parsed.value, segs[0..nseg], vparsed.value) catch {},
-                else => _ = deletePath(parsed.value, segs[0..nseg]) catch {},
+                2 => _ = deletePath(parsed.value, segs[0..nseg]) catch {},
+                else => unreachable,
+            }
+        }
+    }.run, .{});
+}
+
+test "fuzz getPath: result matches a manual walk over arbitrary records" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const texts = [_][]const u8{
+                "null",      "5",                 "\"s\"",                     "true",                  "[]",                        "[1,2]", "{}",
+                "{\"a\":1}", "{\"a\":{\"b\":2}}", "{\"a\":{\"b\":{\"c\":3}}}", "{\"a\":[1,{\"b\":4}]}", "{\"b\":1,\"a\":{\"b\":5}}",
+            };
+            const parsed = try std.json.parseFromSliceLeaky(json.Value, a, texts[buf[0] % texts.len], .{});
+            const names = [_][]const u8{ "a", "b", "c", "d", "" };
+            var segs: [4][]const u8 = undefined;
+            for (0..4) |i| segs[i] = names[buf[1 + i] % names.len];
+            const nseg = buf[5] % 5;
+            const path = segs[0..nseg];
+            // Independent oracle: walk objects only, KeyNotFound otherwise.
+            var cur: json.Value = parsed;
+            var found = true;
+            for (path) |seg| {
+                if (cur != .object or cur.object.get(seg) == null) {
+                    found = false;
+                    break;
+                }
+                cur = cur.object.get(seg).?;
+            }
+            if (found) {
+                const got = try getPath(parsed, path);
+                try testing.expectEqual(cur, got);
+            } else {
+                try testing.expectError(Error.KeyNotFound, getPath(parsed, path));
             }
         }
     }.run, .{});

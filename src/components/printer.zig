@@ -668,6 +668,81 @@ test "fuzz sanitizePrintFilename: never crashes, every quote is escaped" {
     }.run, .{});
 }
 
+test "fuzz hidden filters: hidden names never survive, other fields stay" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var buf: [32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const names = [_][]const u8{ "heater_bed", "output_pin level_h1", "toolhead", "", "x" };
+            var hidden_buf: [2][]const u8 = undefined;
+            for (&hidden_buf, 0..) |*h, i| h.* = names[buf[i] % names.len];
+            const hidden = hidden_buf[0 .. buf[2] % 3];
+            const texts = [_][]const u8{
+                "null",                                               "5",                            "\"s\"",         "[]",                                                                                            "{}",
+                "{\"objects\":[\"heater_bed\",\"toolhead\",1,null]}", "{\"objects\":\"heater_bed\"}", "{\"other\":1}", "{\"status\":{\"heater_bed\":{},\"toolhead\":{},\"output_pin level_h1\":{}},\"eventtime\":1.5}", "{\"status\":[1,2]}",
+                "{\"heater_bed\":{},\"x\":2}",
+            };
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, texts[buf[3] % texts.len], .{});
+            const is_hidden = struct {
+                fn f(list: []const []const u8, s: []const u8) bool {
+                    for (list) |h| if (std.mem.eql(u8, h, s)) return true;
+                    return false;
+                }
+            }.f;
+            const filtered_list = try filterObjectList(a, parsed, hidden);
+            if (parsed == .object) {
+                if (parsed.object.get("objects")) |objects| {
+                    if (objects == .array) {
+                        const kept = filtered_list.object.get("objects").?.array.items;
+                        for (kept) |item| {
+                            try testing.expect(item != .string or !is_hidden(hidden, item.string));
+                        }
+                        var want: usize = 0;
+                        for (objects.array.items) |item| {
+                            if (item != .string or !is_hidden(hidden, item.string)) want += 1;
+                        }
+                        try testing.expectEqual(want, kept.len);
+                    } else {
+                        try testing.expectEqual(parsed, filtered_list);
+                    }
+                }
+            }
+            if (parsed == .object) {
+                var oit = parsed.object.iterator();
+                while (oit.next()) |e| {
+                    if (!std.mem.eql(u8, e.key_ptr.*, "objects")) {
+                        try testing.expect(filtered_list.object.contains(e.key_ptr.*));
+                    }
+                }
+            }
+            const filtered_query = try filterHiddenQuery(a, parsed, hidden);
+            var target: std.json.Value = parsed;
+            var nested = false;
+            if (parsed == .object and parsed.object.get("status") != null) {
+                target = parsed.object.get("status").?;
+                nested = true;
+            }
+            if (target == .object) {
+                const got = if (nested) filtered_query.object.get("status").? else filtered_query;
+                try testing.expect(got == .object);
+                var git = got.object.iterator();
+                while (git.next()) |e| try testing.expect(!is_hidden(hidden, e.key_ptr.*));
+                var tit = target.object.iterator();
+                while (tit.next()) |e| {
+                    if (!is_hidden(hidden, e.key_ptr.*)) {
+                        try testing.expect(got.object.contains(e.key_ptr.*));
+                    }
+                }
+            } else {
+                try testing.expectEqual(parsed, filtered_query);
+            }
+        }
+    }.run, .{});
+}
+
 test "hidden objects preserve ownership on allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn check(alloc: std.mem.Allocator) !void {
