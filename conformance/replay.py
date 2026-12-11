@@ -9,7 +9,7 @@ against the golden stream per the §8a normalization manifest.
 This file holds the only implementation of the normalization rules.
 
 Usage:
-  zig build
+  zig build -Doptimize=Debug
   python3 conformance/replay.py --phobos ./zig-out/bin/phobos --golden conformance/golden/capture.json
 """
 

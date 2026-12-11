@@ -105,7 +105,25 @@ pub fn build(b: *std.Build) void {
     test_opts.addOptionPath("local_time_probe", timezone_probe.getEmittedBin());
     const unit = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = if (test_filter) |filter| &.{filter} else &.{} });
     const run_unit = b.addRunArtifact(unit);
-    b.step("test", "Run unit tests").dependOn(&run_unit.step);
+    if (test_filter != null) {
+        // `zig build test` exits 0 having run nothing when the filter
+        // matches no test, so a typoed single-test loop reads as a pass.
+        // The filter is baked into the test binary at compile time, so run
+        // the emitted binary once under a shell guard that fails unless
+        // the runner reports at least one test ("<n>/<total> ..." line).
+        const guard = b.addSystemCommand(&.{
+            "sh", "-c",
+            "out=$(mktemp) || exit 1; trap 'rm -f \"$out\"' EXIT; " ++
+                "\"$@\" --cache-dir=.zig-cache >\"$out\" 2>&1; rc=$?; cat \"$out\"; " ++
+                "test $rc -eq 0 && grep -Eq '^[1-9][0-9]*/[0-9]+ ' \"$out\" && " ++
+                "test $(grep -c 'main\\.test_0\\.\\.\\.' \"$out\") -lt $(grep -Ec '^[0-9]+/[0-9]+ ' \"$out\")",
+            "sh",
+        });
+        guard.addArtifactArg(unit);
+        b.step("test", "Run unit tests").dependOn(&guard.step);
+    } else {
+        b.step("test", "Run unit tests").dependOn(&run_unit.step);
+    }
     b.step("test-artifact", "Install test binary without running it").dependOn(&b.addInstallBinFile(unit.getEmittedBin(), "phobos-tests").step);
 }
 

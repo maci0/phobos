@@ -34,6 +34,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y ripgrep shellcheck ffmpeg jq
+          sudo scripts/install-vegeta.sh
       # Single source of truth: scripts/check.sh mirrors this job locally.
       # It installs the pinned Vegeta into .scratch when missing.
       - run: bash scripts/check.sh

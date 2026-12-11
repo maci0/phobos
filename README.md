@@ -96,7 +96,7 @@ SQLite 3.54.1 from the verified amalgamation in `vendor/sqlite/`.
 scripts/test.sh Debug
 
 # Print the API surface phobos registers
-zig build && zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api | less
+zig build -Doptimize=Debug && zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api | less
 zig-out/bin/phobos schema
 
 # API coverage against the Moonraker baseline (exit 0 means 100%)

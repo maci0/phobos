@@ -110,7 +110,7 @@ Defaults: `--source vendor/moonraker/moonraker`, `--baseline api/api_surface.jso
 tools/coverage.sh
 ```
 
-The script builds phobos with `zig build`, writes `phobos --dump-api` to
+The script builds phobos with `zig build -Doptimize=Debug`, writes `phobos --dump-api` to
 `.scratch/api-dump.json`, and runs `api_scanner coverage` against
 `api/api_surface.json` through `uv run`.
 It prints a summary line plus the MISSING list and exits 1 below 100%. Output at

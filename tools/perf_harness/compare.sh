@@ -14,6 +14,10 @@ DIR="$(dirname "$0")"
 
 run() {
   target="$1"; label="$2"
+  case "$label" in
+    *ReleaseFast*) ;;
+    *) echo "compare: warning: label '$label' does not name ReleaseFast; confirm $target is the shipped ReleaseFast build before recording figures (this script builds nothing)" >&2 ;;
+  esac
   echo "================ $label  ($target, $RATE req/s, $DUR) ================"
   sed "s#TARGET#${target}#g" "$DIR/targets.txt" \
     | vegeta attack -rate="$RATE" -duration="$DUR" -max-body=0 -timeout=10s -keepalive=true 2>/dev/null \

@@ -113,6 +113,17 @@ timeout 90 bash tools/perf_harness/tests/smoke.sh
 echo "==> API coverage (upstream + Forge-X) and generated table"
 export PYTHONPATH="$REPO_ROOT/tools"
 zig build -Doptimize=Debug -j2
+echo "==> default install set is exactly the declared deliverable"
+rm -rf -- .scratch/ci-install-check
+mkdir -p -- .scratch/ci-install-check
+zig build -Doptimize=Debug -j2 --prefix .scratch/ci-install-check >/dev/null
+installed=$(cd .scratch/ci-install-check && find . -type f | LC_ALL=C sort)
+expected='./bin/phobos'
+if [[ "$installed" != "$expected" ]]; then
+    echo "default install set drifted: expected only $expected, got:" >&2
+    echo "$installed" >&2
+    exit 1
+fi
 zig-out/bin/phobos -d "$PWD/.scratch/ci-api-data" --dump-api > .scratch/ci-api.json
 uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/ci-api.json
 zig-out/bin/phobos --compat forge-x -d "$PWD/.scratch/ci-forge-x-data" --dump-api > .scratch/ci-forge-x.json

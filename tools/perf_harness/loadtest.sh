@@ -9,6 +9,13 @@ LABEL=${2:?provide a label}
 RATE=${3:-200}
 DURATION=${4:-15s}
 [[ "$TARGET" =~ ^[a-zA-Z0-9.:-]+$ ]] || { echo 'invalid host:port' >&2; exit 1; }
+# This script times whatever already serves $TARGET; it builds nothing.
+# Warn when the label does not name the shipped mode, so a Debug binary
+# cannot stand in for ReleaseFast figures without a visible sign.
+case "$LABEL" in
+    *ReleaseFast*) ;;
+    *) echo "loadtest: warning: label '$LABEL' does not name ReleaseFast; confirm $TARGET is the shipped ReleaseFast build before recording figures (this script builds nothing)" >&2 ;;
+esac
 new_run load
 sed "s#TARGET#$TARGET#g" tools/perf_harness/targets.txt |
     vegeta attack -rate="$RATE" -duration="$DURATION" -max-body=0 -timeout=10s -keepalive=true |
