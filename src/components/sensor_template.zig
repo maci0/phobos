@@ -364,14 +364,15 @@ fn evalExprSrc(ctx: *Ctx, src: []const u8) RenderError!Value {
 // ===========================================================================
 // Expression parser/evaluator (precedence climbing)
 //
-//   expr    := or
+//   expr    := or ('if' or ('else' expr)?)?   (Jinja inline conditional)
 //   or      := and ('or' and)*
 //   and     := not_ ('and' not_)*
 //   not_    := 'not' not_ | cmp
 //   cmp     := concat (('=='|'!='|'<'|'<='|'>'|'>='|'in'|'not' 'in') concat | 'is' test)?
 //   concat  := add ('~' add)*
 //   add     := mul (('+'|'-') mul)*
-//   mul     := unary (('*'|'/'|'//'|'%') unary)*
+//   mul     := pow (('*'|'/'|'//'|'%') pow)*
+//   pow     := unary ('**' unary)*   (left-associative, Jinja)
 //   unary   := '-' unary_nofilter filters | postfix
 //   postfix := primary ('.' ident | '[' expr ']' | '|' filter)*
 //   primary := number | string | '[' list ']' | ident | ident '(' args ')' | '(' expr ')'
@@ -434,7 +435,54 @@ const Parser = struct {
         self.rdepth += 1;
         defer self.rdepth -= 1;
         if (self.rdepth > max_expr_depth) return error.ParseError;
-        return self.parseOr();
+        return self.parseConditional();
+    }
+
+    /// Jinja inline conditional: `A if cond else B`, or `A if cond`
+    /// (undefined when cond is false). The true branch must not be
+    /// evaluated until the condition is known, so: skip-parse A in
+    /// skip mode to find `if`, evaluate cond, then rewind and parse
+    /// only the chosen branch for real. The unchosen branch is still
+    /// syntax-checked in skip mode. Steps spent in the throwaway
+    /// pass are refunded by re-parsing; the bound still applies to
+    /// the real pass, and skip passes are themselves step-bounded
+    /// via ctx.step() in postfixOps.
+    fn parseConditional(self: *Parser) RenderError!Value {
+        const start = self.pos;
+        const outer_skip = self.skip;
+        // Probe pass: was there an `if` after the true-branch expression?
+        self.skip += 1;
+        _ = self.parseOr() catch |err| {
+            self.skip = outer_skip;
+            return err;
+        };
+        const has_if = self.match("if");
+        self.skip = outer_skip;
+        if (!has_if) {
+            // No conditional: parse for real from the start.
+            self.pos = start;
+            return self.parseOr();
+        }
+        if (outer_skip > 0) {
+            // Already skipping: whole conditional is skipped; parse
+            // cond and else-branch in skip mode and discard.
+            _ = self.parseOr() catch |err| return err;
+            if (self.match("else")) _ = try self.parseExpr();
+            return .null;
+        }
+        const cond = try self.parseOr();
+        if (truthy(cond)) {
+            self.pos = start;
+            const v = try self.parseOr();
+            // consume `if cond` (cond re-parsed in skip mode)
+            if (!self.match("if")) return error.ParseError;
+            try self.skipOperand(parseOr);
+            if (self.match("else")) try self.skipOperand(parseExpr);
+            return v;
+        }
+        // cond false: discard true branch (already skip-parsed), take else.
+        if (self.match("else")) return self.parseExpr();
+        return .null;
     }
 
     fn parseOr(self: *Parser) RenderError!Value {
@@ -475,14 +523,50 @@ const Parser = struct {
             return .{ .bool = self.skip == 0 and !try contains(r, l) };
         }
         const ops = [_][]const u8{ "==", "!=", "<=", ">=", "<", ">", "in" };
-        inline for (ops) |op| {
-            if (self.match(op)) {
-                const r = try self.parseConcat();
-                return .{ .bool = self.skip == 0 and try compare(op, l, r) };
+        // Chained comparisons (Python/Jinja): `a < b < c` is
+        // `(a < b) and (b < c)` with b evaluated once; a false link
+        // short-circuits the rest (parsed in skip mode).
+        var left = l;
+        var result: ?bool = null;
+        while (true) {
+            var matched: ?[]const u8 = null;
+            inline for (ops) |op| {
+                if (matched == null and self.match(op)) matched = op;
+            }
+            const op = matched orelse break;
+            const r = try self.parseConcat();
+            if (self.skip == 0) {
+                const link = try compare(op, left, r);
+                result = (result orelse true) and link;
+                if (!link) try self.skipChainedRest(&ops);
+            }
+            left = r;
+            if (result != null and result.? == false) break;
+            if (self.skip > 0) {
+                // In skip mode keep consuming chained links so the
+                // caller sees the full expression consumed.
+                continue;
             }
         }
+        if (result) |b| return .{ .bool = self.skip == 0 and b };
         return l;
     }
+
+    /// Consume remaining chained-comparison links in skip mode after a
+    /// false link short-circuited the chain.
+    fn skipChainedRest(self: *Parser, comptime ops: []const []const u8) RenderError!void {
+        self.skip += 1;
+        defer self.skip -= 1;
+        while (true) {
+            var matched = false;
+            inline for (ops) |op| {
+                if (self.match(op)) matched = true;
+            }
+            if (!matched) break;
+            _ = try self.parseConcat();
+        }
+    }
+
     fn parseConcat(self: *Parser) RenderError!Value {
         var v = try self.parseAdd();
         while (self.match("~")) {
@@ -506,17 +590,27 @@ const Parser = struct {
         return v;
     }
     fn parseMul(self: *Parser) RenderError!Value {
-        var v = try self.parseUnary(true);
+        var v = try self.parsePow();
         while (true) {
             if (self.match("//")) {
-                v = try self.binop('F', v, try self.parseUnary(true)); // floor div
+                v = try self.binop('F', v, try self.parsePow()); // floor div
             } else if (self.match("*")) {
-                v = try self.binop('*', v, try self.parseUnary(true));
+                v = try self.binop('*', v, try self.parsePow());
             } else if (self.match("/")) {
-                v = try self.binop('/', v, try self.parseUnary(true));
+                v = try self.binop('/', v, try self.parsePow());
             } else if (self.match("%")) {
-                v = try self.binop('%', v, try self.parseUnary(true));
+                v = try self.binop('%', v, try self.parsePow());
             } else break;
+        }
+        return v;
+    }
+    /// Jinja `**`: left-associative (unlike Python: `2 ** 3 ** 2` is 64),
+    /// looser than filters/unary minus on the left (`-2 ** 2` is 4);
+    /// each exponent may itself be unary (`2 ** -2`).
+    fn parsePow(self: *Parser) RenderError!Value {
+        var v = try self.parseUnary(true);
+        while (self.match("**")) {
+            v = try self.binop('P', v, try self.parseUnary(true));
         }
         return v;
     }
@@ -857,7 +951,48 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
 // Operators
 // ---------------------------------------------------------------------------
 
+/// Jinja/Python `**`. Exact i64 for non-negative integer exponents that
+/// fit; float otherwise (negative exponent, float operands). A negative
+/// base with a fractional exponent (complex in Python) and 0 to a negative
+/// power are EvalErrors, as is float overflow.
+fn powValue(l: Value, r: Value) RenderError!Value {
+    if (l == .integer and r == .integer and r.integer >= 0) {
+        // Exponentiate in i128 with checked multiplies; a result that
+        // leaves i64 range falls back to float pow (Python bignum parity
+        // is out of scope for this bounded engine).
+        var result: i128 = 1;
+        var base: i128 = l.integer;
+        var exp: u64 = @intCast(r.integer);
+        while (exp != 0) : (exp >>= 1) {
+            if (exp & 1 != 0) {
+                const m1 = @mulWithOverflow(result, base);
+                if (m1[1] != 0) return powFloat(l, r);
+                result = m1[0];
+                if (result > std.math.maxInt(i64) or result < std.math.minInt(i64)) return powFloat(l, r);
+            }
+            if (exp >> 1 != 0) {
+                const m2 = @mulWithOverflow(base, base);
+                if (m2[1] != 0) return powFloat(l, r);
+                base = m2[0];
+            }
+        }
+        return .{ .integer = @intCast(result) };
+    }
+    return powFloat(l, r);
+}
+
+fn powFloat(l: Value, r: Value) RenderError!Value {
+    const a = toFloat(l) orelse return error.EvalError;
+    const b = toFloat(r) orelse return error.EvalError;
+    if (a == 0 and b < 0) return error.EvalError;
+    if (a < 0 and b != @trunc(b)) return error.EvalError;
+    const result = std.math.pow(f64, a, b);
+    if (!std.math.isFinite(result)) return error.EvalError;
+    return .{ .float = result };
+}
+
 fn arith(op: u8, l: Value, r: Value) RenderError!Value {
+    if (op == 'P') return powValue(l, r);
     // Integer arithmetic when both are integers (except true division).
     if (l == .integer and r == .integer and op != '/') {
         const a = l.integer;
@@ -1240,6 +1375,54 @@ fn renderTextForTest(arena: std.mem.Allocator, tmpl: []const u8, vars: []const s
     var aw = std.Io.Writer.Allocating.init(arena);
     try exec(&ctx, nodes, &aw.writer);
     return aw.written();
+}
+
+test "sensor template: pow operator matches Jinja" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("8", try renderTextForTest(a, "{ 2 ** 3 }", &.{}));
+    try testing.expectEqualStrings("18", try renderTextForTest(a, "{ 2 * 3 ** 2 }", &.{}));
+    try testing.expectEqualStrings("0.25", try renderTextForTest(a, "{ 2.0 ** -2 }", &.{}));
+    try testing.expectEqualStrings("4", try renderTextForTest(a, "{ -2 ** 2 }", &.{}));
+    try testing.expectEqualStrings("64", try renderTextForTest(a, "{ 2 ** 3 ** 2 }", &.{})); // Jinja: left-associative
+    try testing.expectEqualStrings("1", try renderTextForTest(a, "{ 0 ** 0 }", &.{}));
+    try testing.expectEqualStrings("0", try renderTextForTest(a, "{ 0 ** 5 }", &.{}));
+    try testing.expectEqualStrings("4611686018427387904", try renderTextForTest(a, "{ 2 ** 62 }", &.{}));
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{ 0 ** -1 }", &.{}));
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{ (-8) ** 0.5 }", &.{}));
+}
+
+test "sensor template: inline conditional matches Jinja" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("1", try renderTextForTest(a, "{ 1 if true else 2 }", &.{}));
+    try testing.expectEqualStrings("2", try renderTextForTest(a, "{ 1 if false else 2 }", &.{}));
+    try testing.expectEqualStrings("x", try renderTextForTest(a, "{ \"x\" if 1 > 0 else \"y\" }", &.{}));
+    // No else: undefined (renders empty) when the condition is false.
+    try testing.expectEqualStrings("", try renderTextForTest(a, "{ 1 if false }", &.{}));
+    // Laziness: only the chosen branch is evaluated.
+    try testing.expectEqualStrings("1", try renderTextForTest(a, "{ 1 if true else missing.attr }", &.{}));
+    try testing.expectEqualStrings("2", try renderTextForTest(a, "{ missing.attr if false else 2 }", &.{}));
+    // Syntax errors in the unchosen branch still fail, nested conditionals work.
+    try testing.expectError(error.ParseError, renderTextForTest(a, "{ 1 if true else (2 }", &.{}));
+    try testing.expectEqualStrings("b", try renderTextForTest(a, "{ \"a\" if false else \"b\" if true else \"c\" }", &.{}));
+}
+
+test "sensor template: chained comparisons match Jinja" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 1 < 2 < 3 }", &.{}));
+    try testing.expectEqualStrings("False", try renderTextForTest(a, "{ 1 < 2 < 2 }", &.{}));
+    try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 3 > 2 > 1 }", &.{}));
+    try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 1 < 2 > 0 }", &.{}));
+    // Short-circuit: a false first link must not evaluate the rest.
+    try testing.expectEqualStrings("False", try renderTextForTest(a, "{ 3 < 2 < missing.attr }", &.{}));
+    // Single comparisons unchanged.
+    try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 1 < 2 }", &.{}));
+    try testing.expectEqualStrings("True", try renderTextForTest(a, "{ 1 == 1 }", &.{}));
 }
 
 test "sensor: fromjson + member + float, single-brace and statements" {
