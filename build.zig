@@ -14,6 +14,7 @@ pub fn build(b: *std.Build) void {
         error.UnsupportedFloatFeatures => "requires VFPv3 with 32 registers and no soft_float CPU feature",
     }});
     const moonraker_version = b.option([]const u8, "moonraker_version", "Reported server software version") orelse "phobos";
+    const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this text (substring match, same as `zig test --test-filter`)");
 
     const build_opts = b.addOptions();
     build_opts.addOption([]const u8, "moonraker_version", moonraker_version);
@@ -82,8 +83,9 @@ pub fn build(b: *std.Build) void {
     test_opts.addOption([]const u8, "moonraker_version", moonraker_version);
     test_opts.addOption([]const u8, "phobos_version", @import("build.zig.zon").version);
     test_opts.addOptionPath("local_time_probe", timezone_probe.getEmittedBin());
-    const unit = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp) });
-    b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(unit).step);
+    const unit = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+    const run_unit = b.addRunArtifact(unit);
+    b.step("test", "Run unit tests").dependOn(&run_unit.step);
     b.step("test-artifact", "Install test binary without running it").dependOn(&b.addInstallBinFile(unit.getEmittedBin(), "phobos-tests").step);
 }
 

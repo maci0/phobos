@@ -1,0 +1,102 @@
+# Contributing to phobos
+
+phobos is a Zig 0.17 reimplementation of Moonraker. This page is the runnable
+route from a fresh clone to a green CI run. [`DEVELOPMENT.md`](DEVELOPMENT.md)
+has the architecture rules; this file only collects the commands in order.
+
+## 1. Toolchain
+
+| Tool | Version | Where it's pinned |
+| --- | --- | --- |
+| Zig | 0.17.1 | `build.zig.zon` (`minimum_zig_version`); CI downloads the exact archive in `scripts/setup-ci-zig.sh` |
+| Python | 3.12 | `.python-version`, `pyproject.toml` (`requires-python`) |
+| uv | any recent | `uv.lock` pins the Python dependencies |
+
+System packages needed only by tests (CI installs the same set):
+
+- `openssl` and `socat` — TLS test peers for the MQTT/WebSocket client tests.
+  Without them those tests skip; CI does not.
+- `ffmpeg` — exercised by the timelapse encode/decode fixture. Without it
+  that fixture skips; CI does not.
+- `shellcheck` and `ripgrep` — only for `scripts/check.sh`.
+
+Do not run a plain glibc `zig build`: the build defaults to musl (see
+`DEVELOPMENT.md` §2). `scripts/test.sh` and `scripts/check.sh` fail early with
+a named message if the Zig version is wrong.
+
+## 2. Bootstrap (one-time)
+
+```sh
+uv sync --locked
+```
+
+That creates `.venv/` with every Python tool the scanners and lint checks
+need. No global installs, no system config changes.
+
+The Moonraker reference checkout (`vendor/moonraker/`, gitignored) is needed
+only for the drift/coverage tooling, not for building or testing phobos:
+
+```sh
+git clone https://github.com/Arksine/moonraker vendor/moonraker
+git -C vendor/moonraker checkout 900848584374
+```
+
+## 3. Build and test
+
+```sh
+# Full suite (Debug; use ReleaseSafe/ReleaseFast to mirror other CI modes)
+scripts/test.sh Debug
+
+# Fast loop while editing: run only matching tests
+zig build test -Dtest-filter="parseBool: true spellings"
+zig build test -Dtest-filter="parseBool"
+
+# Single file with no ../ imports (no SQLite link, seconds not minutes)
+zig test -target x86_64-linux-musl src/config/backend.zig
+zig test -target x86_64-linux-musl --test-filter "parseBool: true" src/config/backend.zig
+
+# API coverage gate (must stay at 100%)
+tools/coverage.sh
+```
+
+Files under `src/components/`, `src/testutil/` and `src/transport/` use `../`
+imports and only build via `zig build test` (module root `src/main.zig`); use
+`-Dtest-filter` for those instead of a single-file run. The standalone test
+binary does not accept `--test-filter` — filter at build time with
+`-Dtest-filter`.
+
+## 4. Before pushing: everything CI will check
+
+```sh
+scripts/check.sh
+scripts/test.sh Debug
+```
+
+`scripts/check.sh` reproduces CI's `checks` job locally in order: shellcheck,
+`zig fmt --check`, build-policy tests, SQLite hashes, Python tests,
+Ruff/Black/ty, perf-harness smoke, and both API-coverage gates (upstream and
+Forge-X) plus the generated-table check. CI additionally runs the Zig suite
+in ReleaseSafe/ReleaseFast and builds all eight release profiles; run
+`scripts/test.sh ReleaseSafe` and `scripts/build-release.sh` when your change
+touches build options or release profiles.
+
+## 5. Adding a component or changing behavior
+
+Follow `DEVELOPMENT.md` §5 (read the Moonraker source, create the component,
+wire it in `src/app.zig`, add tests) and §7 (definition of done). In short:
+
+- Every function gets a unit test and a fuzz test in the same file.
+- Emitting handlers get a socket-level notification test.
+- New endpoint/method/notification names must keep `tools/coverage.sh` at
+  100%; regenerate the baseline only after implementing the delta
+  (`DEVELOPMENT.md` §6).
+- Append the change, source evidence and verification to
+  `docs/PROVENANCE.md`; note stubs in code and `TODO.md`.
+
+## 6. Commits and pull requests
+
+- Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `ci:`, `chore:`).
+- No AI attribution in commits, code, docs or PR descriptions.
+- Keep the diff runnable: `scripts/check.sh` and `scripts/test.sh Debug`
+  green before opening the PR; CI failure output is archived as the
+  `tests-<runner>-<mode>` artifact.

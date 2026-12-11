@@ -102,6 +102,9 @@ zig-out/bin/phobos schema
 # API coverage against the Moonraker baseline (exit 0 means 100%)
 tools/coverage.sh
 
+# Everything CI's checks job runs, locally (see CONTRIBUTING.md)
+scripts/check.sh
+
 # Static binary for the Cortex-A7 target
 zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast
 

@@ -45,8 +45,12 @@ scripts/test.sh Debug
 scripts/test.sh ReleaseSafe
 scripts/test.sh ReleaseFast
 
+# Run only the tests whose name contains this text (any file, incl. src/components/):
+zig build test -Dtest-filter="parseBool: true spellings"
+
 # A single file with no ../ imports (e.g. config, jsonrpc, store):
 zig test -target x86_64-linux-musl src/config/confighelper.zig
+zig test -target x86_64-linux-musl --test-filter "parseBool: true" src/config/backend.zig
 
 # Cross-compile the deploy binary:
 zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast
@@ -58,6 +62,17 @@ scripts/build-release.sh --verify-only
 ```
 
 Notes:
+- `zig build test -Dtest-filter=<text>` runs only tests whose name contains
+  `<text>` (substring match, same semantics as `zig test --test-filter`).
+  The standalone test binary rejects `--test-filter` at runtime; filter at
+  build time instead. `scripts/test.sh` warns (without failing) when
+  `openssl`/`socat`/`ffmpeg` are missing, since those tests skip locally
+  but run in CI.
+- `scripts/check.sh` reproduces CI's `checks` job locally (shellcheck,
+  `zig fmt --check`, build-policy tests, SQLite hashes, Python
+  tests/lint, perf smoke, both coverage gates). Run it before pushing;
+  `docs/CI.md` lists what it does not cover (full Zig suite modes, release
+  builds).
 - `scripts/test.sh` installs and runs the exact standalone artifact under
   `.scratch/tests-<mode>/bin/phobos-tests`, with bounded build/run timeouts.
   Manual `zig build test-artifact` installs `bin/phobos-tests` under its prefix.

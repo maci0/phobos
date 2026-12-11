@@ -80,6 +80,9 @@ does not itself prevent a maintainer from pushing an unverified main commit.
 
 ## Local checks
 
+`scripts/check.sh` reproduces the `checks` job below in order (same tool
+versions via `uv.lock` and the pinned Zig). The remaining jobs need:
+
 ```sh
 uv sync --locked --python 3.12
 scripts/test.sh Debug
