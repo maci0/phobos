@@ -41,8 +41,13 @@ pub const jsonrpc_path = "/server/jsonrpc";
 /// Moonraker `[server] max_websocket_connections` default.
 pub const default_max_websocket_connections = 50;
 
-/// Tornado HTTP1Connection's default idle/header receive timeout.
-pub const default_http_header_timeout: Io.Duration = .fromSeconds(3600);
+/// Default absolute deadline for receiving one HTTP head (request line +
+/// headers). Tornado's idle default is 3600 s, but that lets a slow-loris
+/// client pin one of the bounded connection slots for an hour per byte-trickle;
+/// 60 s is the conventional head deadline (nginx `client_header_timeout`
+/// default) and far above any real client's head time. Operators may raise it
+/// via `[server] http_header_timeout` (seconds, clamped to 1..3600).
+pub const default_http_header_timeout: Io.Duration = .fromSeconds(60);
 
 fn routeHasTransport(route: *const Route, kind: TransportType) bool {
     for (route.transports) |t| if (t == kind) return true;

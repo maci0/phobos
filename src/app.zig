@@ -552,6 +552,9 @@ pub const App = struct {
     use_xheaders: bool = true,
     /// `[server] max_websocket_connections`, Moonraker default 50.
     max_websocket_connections: usize = http_transport.default_max_websocket_connections,
+    /// `[server] http_header_timeout` (seconds): absolute deadline for one
+    /// HTTP head. Default 60 s (see `default_http_header_timeout`).
+    http_header_timeout: std.Io.Duration = http_transport.default_http_header_timeout,
     /// Optional PanelDue serial device and protocol state.
     paneldue: paneldue_component.PanelDue = .{},
     /// Forge-X Feather update adapter. Enabled when `[feather_updates]` exists.
@@ -1035,6 +1038,14 @@ pub const App = struct {
             if (n <= 0) return error.InvalidValue;
             self.max_websocket_connections = clampInt(usize, n, http_transport.default_max_websocket_connections);
         } else |err| if (err != error.NoOption) return err;
+        if (cfg.getInt("server", "http_header_timeout")) |n| {
+            // Seconds, bounded: below 1 s would race real clients, above the
+            // old 3600 s Tornado default reopens the slow-loris pin.
+            self.http_header_timeout = if (n >= 1 and n <= 3600)
+                .fromSeconds(@intCast(n))
+            else
+                http_transport.default_http_header_timeout;
+        } else |err| if (err != error.NoOption) return err;
 
         if (cfg.get("server", "klippy_uds_address")) |uds| {
             if (uds.len > 0) {
@@ -1166,6 +1177,10 @@ pub const App = struct {
         if (cfg.hasSection("data_store")) {
             // 0 is Moonraker's "keep default" sentinel (conformance configs
             // use it); a negative present value is a startup error.
+            // The size setters lock with the wired io; setConfig may run
+            // before the late startIo wiring, so wire it here first or the
+            // operator's sizes are silently dropped with IoNotSet.
+            self.data_store_ctx.setIo(aio);
             if (cfg.getInt("data_store", "gcode_store_size")) |n| {
                 if (n < 0) return error.InvalidValue;
                 if (n > 0) self.data_store_ctx.setGcodeStoreSize(clampInt(usize, n, 0)) catch |err| {
@@ -2129,6 +2144,7 @@ pub const App = struct {
             .cors_domains = self.cors_domains,
             .use_xheaders = self.use_xheaders,
             .max_websocket_connections = self.max_websocket_connections,
+            .http_header_timeout = self.http_header_timeout,
         };
     }
 };
@@ -2335,6 +2351,7 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[update_manager]\nrefresh_window: 0-24\n",
         "[update_manager]\nrefresh_window: 1-2-3\n",
         "[update_manager]\nrefresh_window: 5\n",
+        "[server]\nhttp_header_timeout: soon\n",
     };
     for (bad_configs) |data| {
         var tmp = std.testing.tmpDir(.{});
@@ -2352,7 +2369,7 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     }
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(aio, .{ .sub_path = "good.cfg", .data = "[authorization]\nforce_logins: true\nlogin_timeout: 30\n[server]\nuse_xheaders: false\n" });
+    try tmp.dir.writeFile(aio, .{ .sub_path = "good.cfg", .data = "[authorization]\nforce_logins: true\nlogin_timeout: 30\n[server]\nuse_xheaders: false\nhttp_header_timeout: 120\n" });
     const path = try tmp.dir.realPathFileAlloc(aio, "good.cfg", alloc);
     defer alloc.free(path);
     var app = try testApp(alloc, aio, &tmp);
@@ -2361,6 +2378,24 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     try std.testing.expect(app.auth_ctx.force_logins);
     try std.testing.expectEqual(@as(i64, 30), app.auth_ctx.login_timeout_days);
     try std.testing.expect(!app.use_xheaders);
+    try std.testing.expectEqual(@as(i64, 120), app.http_header_timeout.toSeconds());
+    try std.testing.expectEqual(@as(i64, 120), app.httpServer(aio).http_header_timeout.toSeconds());
+}
+
+test "http_header_timeout out of range falls back to the bounded default" {
+    const aio = std.testing.io;
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "[server]\nhttp_header_timeout: 0\n", "[server]\nhttp_header_timeout: 99999\n", "[server]\nhttp_header_timeout: -3\n" }) |data| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(aio, .{ .sub_path = "edge.cfg", .data = data });
+        const path = try tmp.dir.realPathFileAlloc(aio, "edge.cfg", alloc);
+        defer alloc.free(path);
+        var app = try testApp(alloc, aio, &tmp);
+        defer app.deinit(aio);
+        try app.setConfig(aio, path);
+        try std.testing.expectEqual(http_transport.default_http_header_timeout.toSeconds(), app.http_header_timeout.toSeconds());
+    }
 }
 
 test "fuzz setConfig security values never panic and reject invalid spellings" {

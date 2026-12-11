@@ -26,6 +26,9 @@ use_xheaders: true
 # WebSocket connection limit (default 50). Must be positive; 0 or negative
 # fails startup.
 max_websocket_connections: 50
+# Seconds allowed to receive one HTTP request head (default 60, max 3600).
+# Lower values blunt slow-loris clients pinning connection slots.
+http_header_timeout: 60
 
 [authorization]
 # Authenticate trusted IPs without login. Keep narrow (loopback/LAN CIDR
