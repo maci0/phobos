@@ -968,7 +968,10 @@ test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
     const key = try std.fs.path.join(alloc, &.{ dir, "key.pem" });
 
     const gen = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost" } }) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
+        error.FileNotFound => {
+            std.debug.print("SKIP mqtt TLS test: openssl not found\n", .{});
+            return error.SkipZigTest;
+        },
         else => return err,
     };
     try testing.expect(gen.term == .exited and gen.term.exited == 0);
@@ -981,7 +984,10 @@ test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
     const listen = try alloc.print("OPENSSL-LISTEN:{d},bind=127.0.0.1,cert={s},key={s},verify=0,reuseaddr,fork", .{ tport, cert, key });
     const fwd = try alloc.print("TCP:127.0.0.1:{d}", .{broker.port()});
     var socat = std.process.spawn(io, .{ .argv = &.{ "socat", listen, fwd }, .stdout = .ignore, .stderr = .ignore }) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
+        error.FileNotFound => {
+            std.debug.print("SKIP mqtt TLS test: socat not found\n", .{});
+            return error.SkipZigTest;
+        },
         else => return err,
     };
     defer socat.kill(io); // kill() reaps; wait() would assert id != null

@@ -2463,7 +2463,10 @@ test "printer: real Klippy proxies info/objects.list/objects.query" {
     defer ts.stop();
 
     // Gate: only run when a real Klippy API socket is present.
-    std.Io.Dir.cwd().access(ts.io, "/tmp/klippy_uds", .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(ts.io, "/tmp/klippy_uds", .{}) catch {
+        std.debug.print("SKIP real Klippy test: /tmp/klippy_uds not found (see .testenv/run-klippy.sh)\n", .{});
+        return error.SkipZigTest;
+    };
 
     try ts.connectRealKlippy("/tmp/klippy_uds");
     try std.testing.expect(waitKlippyConnected(ts));

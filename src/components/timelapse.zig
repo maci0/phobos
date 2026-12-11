@@ -1338,7 +1338,10 @@ test "fuzz timelapse settings, archive names and argument parsing remain bounded
 }
 
 test "native FFmpeg renders a decodable video and transformed preview" {
-    Io.Dir.cwd().access(std.testing.io, "/usr/bin/ffmpeg", .{}) catch return error.SkipZigTest;
+    Io.Dir.cwd().access(std.testing.io, "/usr/bin/ffmpeg", .{}) catch {
+        std.debug.print("SKIP native FFmpeg test: /usr/bin/ffmpeg not found\n", .{});
+        return error.SkipZigTest;
+    };
     const f = try Fixture.init();
     defer f.deinit();
     var arena_state = std.heap.ArenaAllocator.init(f.allocator.allocator());

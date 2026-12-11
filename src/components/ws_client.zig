@@ -515,7 +515,10 @@ test "WebSocket TLS verifies the server certificate and hostname" {
     const cert = try std.fs.path.join(alloc, &.{ dir, "cert.pem" });
     const key = try std.fs.path.join(alloc, &.{ dir, "key.pem" });
     const gen = std.process.run(alloc, aio, .{ .argv = &.{ "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost" } }) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
+        error.FileNotFound => {
+            std.debug.print("SKIP ws TLS test: openssl not found\n", .{});
+            return error.SkipZigTest;
+        },
         else => return err,
     };
     try testing.expect(gen.term == .exited and gen.term.exited == 0);
@@ -527,7 +530,10 @@ test "WebSocket TLS verifies the server certificate and hostname" {
     const listen = try alloc.print("OPENSSL-LISTEN:{d},bind=127.0.0.1,cert={s},key={s},verify=0,reuseaddr,fork", .{ port, cert, key });
     const forward = try alloc.print("TCP:127.0.0.1:{d}", .{testServerPort(&server)});
     var proxy = std.process.spawn(aio, .{ .argv = &.{ "socat", listen, forward }, .stdout = .ignore, .stderr = .ignore }) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
+        error.FileNotFound => {
+            std.debug.print("SKIP ws TLS test: socat not found\n", .{});
+            return error.SkipZigTest;
+        },
         else => return err,
     };
     defer proxy.kill(aio);

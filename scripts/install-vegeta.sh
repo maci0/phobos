@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Install the pinned Vegeta release used by the perf harness and its tests.
+# Version 12.13.0 matches the captured benchmark inputs under docs/perf/.
+# The archive is verified against its pinned SHA-256 before extraction.
+set -euo pipefail
+
+case "$(uname -m)" in
+    x86_64) arch=amd64; checksum=e8759ce45c14e18374bdccd3ba6068197bc3a9f9b7e484db3837f701b9d12e61 ;;
+    aarch64) arch=arm64; checksum=950381173a5575e25e8e086f36fc03bf65d61a2433329b48e41e1cb5e4133bba ;;
+    *) echo 'vegeta install requires Linux x86-64 or AArch64' >&2; exit 1 ;;
+esac
+[[ $(uname -s) == Linux ]]
+
+version=12.13.0
+archive="vegeta_${version}_linux_${arch}.tar.gz"
+url="https://github.com/tsenart/vegeta/releases/download/v${version}/${archive}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+curl --fail --location --retry 3 --output "$tmp/$archive" "$url"
+printf '%s  %s\n' "$checksum" "$tmp/$archive" | sha256sum --check
+tar -xzf "$tmp/$archive" -C "$tmp"
+mkdir -p "${VEGETA_INSTALL_DIR:-/usr/local/bin}"
+install -m 0755 "$tmp/vegeta" "${VEGETA_INSTALL_DIR:-/usr/local/bin}/vegeta"
+case "$("${VEGETA_INSTALL_DIR:-/usr/local/bin}/vegeta" --version 2>&1)" in
+    *"Version: v${version}"*) ;;
+    *) echo "unexpected vegeta version" >&2; exit 1 ;;
+esac

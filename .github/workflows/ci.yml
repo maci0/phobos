@@ -35,12 +35,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y ripgrep shellcheck ffmpeg
+          sudo scripts/install-vegeta.sh
       - run: shellcheck -x scripts/*.sh tools/*.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
       - run: zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
       - run: zig test -target native-native-musl build.zig
       - run: sha256sum --check SHA256SUMS
         working-directory: vendor/sqlite
-      - run: uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest
+      - run: uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=10
       - run: uv run --locked ruff check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/klippy_stub.py tools/perf_harness/tests tools/release scripts/python-memory.py
       - run: uv run --locked black --check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/klippy_stub.py tools/perf_harness/tests tools/release scripts/python-memory.py
       - run: uv run --locked ty check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/klippy_stub.py tools/perf_harness/tests tools/release scripts/python-memory.py

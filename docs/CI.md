@@ -13,6 +13,9 @@ printer credentials and does not deploy to a printer.
 - Formatting, build-policy tests, SQLite source hashes, Python tests and API
   registration/table checks must pass. Python lint/format/type checks cover the
   maintained performance and release helpers; scanner behavior is tested.
+  The checks job installs the pinned Vegeta (`scripts/install-vegeta.sh`) so the
+  loadtest body-draining test runs instead of skipping, and reports Python skip
+  reasons (`-rs`) and the slowest durations (`--durations=10`).
 - Upstream and Forge-X API baselines have separate coverage gates. The generated
   upstream table identifies Forge-X extensions without changing the vendor pin.
 - The complete standalone daemon suite runs in Debug, ReleaseSafe and ReleaseFast
