@@ -739,12 +739,28 @@ test "handleTempStore: include_monitors param accepted without error" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    var ctx = try DataStoreCtx.init(a);
+    var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
+    ctx.setIo(std.testing.io);
+    ctx.markTempMonitor(std.testing.io, "temperature_fan exhaust");
+    ctx.pushTemp(std.testing.io, "temperature_fan exhaust", 40.0, null, null, null);
+    ctx.pushTemp(std.testing.io, "heater_bed", 60.0, 60.0, 0.5, null);
 
+    // Default and explicit false hide monitors but keep plain sensors;
+    // only include_monitors=true reveals them. Asserting just ".object"
+    // would pass if the flag were ignored (and monitors leaked by default).
+    const hidden = try handleTempStore(@ptrCast(&ctx), .null, a);
+    try testing.expect(hidden.object.get("temperature_fan exhaust") == null);
+    try testing.expect(hidden.object.get("heater_bed") != null);
+    const off = try handleTempStore(@ptrCast(&ctx), try mkParams(a, "{\"include_monitors\":false}"), a);
+    try testing.expect(off.object.get("temperature_fan exhaust") == null);
     const params = try mkParams(a, "{\"include_monitors\":true}");
     const result = try handleTempStore(@ptrCast(&ctx), params, a);
-    try testing.expect(result == .object);
+    const shown = result.object.get("temperature_fan exhaust").?.object;
+    try testing.expectEqual(@as(f64, 40.0), shown.get("temperatures").?.array.items[0].float);
+    try testing.expect(result.object.contains("heater_bed"));
+    // Wrong-typed flag is a type error, not silently coerced.
+    try testing.expectError(error.InvalidParams, handleTempStore(@ptrCast(&ctx), try mkParams(a, "{\"include_monitors\":\"yes\"}"), a));
 }
 
 test "pushGcodeCommand: empty/whitespace-only message is not stored" {

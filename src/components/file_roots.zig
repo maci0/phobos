@@ -41,6 +41,15 @@ test "pathExcluded: exact and nested excludes" {
     try std.testing.expect(pathExcluded(&.{"gcodes/sub"}, "gcodes", "sub/f.gcode"));
     try std.testing.expect(!pathExcluded(&.{"gcodes/sub"}, "gcodes", "sub.gcode"));
     try std.testing.expect(!pathExcluded(&.{}, "gcodes", "a.gcode"));
+    // Boundary: exclude equal to the root excludes everything under it;
+    // a merely prefix-sharing root ("gcodes2") must not match.
+    try std.testing.expect(pathExcluded(&.{"gcodes"}, "gcodes", "anything/deep.gcode"));
+    try std.testing.expect(pathExcluded(&.{"gcodes"}, "gcodes", ""));
+    try std.testing.expect(!pathExcluded(&.{"gcodes2/sub"}, "gcodes", "sub/f.gcode"));
+    try std.testing.expect(!pathExcluded(&.{"other/sub"}, "gcodes", "sub/f.gcode"));
+    try std.testing.expect(pathExcluded(&.{ "other/x", "gcodes/sub" }, "gcodes", "sub"));
+    try std.testing.expectEqualStrings("rw", (Root{ .name = "gcodes", .path = "/x", .full_access = true }).permissions());
+    try std.testing.expectEqualStrings("r", (Root{ .name = "gcodes", .path = "/x", .full_access = false }).permissions());
 }
 
 test "fuzz pathExcluded: never crashes" {

@@ -1668,9 +1668,20 @@ test "handleResetTotals: resets and returns last_totals" {
     var bus = NotifyBus.init(&core, &conns);
 
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    // Seed non-zero totals: reset must snapshot them as last_totals and
+    // leave base (zero) totals behind, not merely return the keys.
+    var seeded: std.json.ObjectMap = .empty;
+    try seeded.put(a, "total_jobs", .{ .float = 7 });
+    try seeded.put(a, "total_time", .{ .float = 123.5 });
+    try mem.dataStore().insertItem(a, ns_totals, totals_key, .{ .object = seeded });
     const result = try handleResetTotals(@ptrCast(&ctx), .null, a);
-    try testing.expect(result.object.get("last_totals") != null);
-    try testing.expect(result.object.get("last_auxiliary_totals") != null);
+    const last = result.object.get("last_totals").?.object;
+    try testing.expectEqual(@as(f64, 7), last.get("total_jobs").?.float);
+    try testing.expectEqual(@as(f64, 123.5), last.get("total_time").?.float);
+    try testing.expectEqual(@as(usize, 0), result.object.get("last_auxiliary_totals").?.array.items.len);
+    const after = try handleTotals(@ptrCast(&ctx), .null, a);
+    const jt = after.object.get("job_totals").?.object;
+    for (base_totals_keys) |k| try testing.expectEqual(@as(f64, 0), jt.get(k).?.float);
 }
 
 test "handleResetTotals: refuses to reset while a job is in progress" {

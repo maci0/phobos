@@ -133,8 +133,9 @@ test "handleLogsRollover: application=moonraker → only moonraker in failed" {
     const result = try handleLogsRollover(@ptrCast(&ctx), params, a);
     const failed = result.object.get("failed").?.object;
 
-    try testing.expect(failed.get("moonraker") != null);
+    try testing.expectEqualStrings(moonraker_rollover_error, failed.get("moonraker").?.string);
     try testing.expect(failed.get("klipper") == null);
+    try testing.expectEqual(@as(usize, 0), result.object.get("rolled_over").?.array.items.len);
 }
 
 test "handleLogsRollover: application=klipper → only klipper in failed" {
@@ -147,8 +148,9 @@ test "handleLogsRollover: application=klipper → only klipper in failed" {
     const result = try handleLogsRollover(@ptrCast(&ctx), params, a);
     const failed = result.object.get("failed").?.object;
 
-    try testing.expect(failed.get("klipper") != null);
+    try testing.expectEqualStrings(klipper_rollover_error, failed.get("klipper").?.string);
     try testing.expect(failed.get("moonraker") == null);
+    try testing.expectEqual(@as(usize, 0), result.object.get("rolled_over").?.array.items.len);
 }
 
 test "handleLogsRollover: unknown application is refused" {
@@ -170,8 +172,11 @@ test "handleLogsRollover: response has both rolled_over and failed keys" {
     var ctx = ServerMiscCtx{};
 
     const result = try handleLogsRollover(@ptrCast(&ctx), .null, a);
-    try testing.expect(result.object.get("rolled_over") != null);
-    try testing.expect(result.object.get("failed") != null);
+    // Values, not just keys: swapped/missing error text must fail here.
+    try testing.expectEqual(@as(usize, 0), result.object.get("rolled_over").?.array.items.len);
+    const failed = result.object.get("failed").?.object;
+    try testing.expectEqualStrings(moonraker_rollover_error, failed.get("moonraker").?.string);
+    try testing.expectEqualStrings(klipper_rollover_error, failed.get("klipper").?.string);
 }
 
 test "registerServerMisc: wires routes and JSON-RPC methods" {

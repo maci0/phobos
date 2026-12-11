@@ -40,3 +40,23 @@ pub const TransportType = enum {
     MQTT,
     INTERNAL,
 };
+
+const testing = std.testing;
+
+// Declaration order is load-bearing (registry derives multi-verb method
+// names in it), and fromHttp/prefix drive all HTTP routing: PUT/HEAD must
+// stay unrouted (null), not alias to GET/POST.
+test "RequestType: prefix, fromHttp, and declaration order" {
+    try testing.expectEqualStrings("get_", RequestType.GET.prefix());
+    try testing.expectEqualStrings("post_", RequestType.POST.prefix());
+    try testing.expectEqualStrings("delete_", RequestType.DELETE.prefix());
+    try testing.expectEqual(RequestType.GET, RequestType.fromHttp(.GET).?);
+    try testing.expectEqual(RequestType.POST, RequestType.fromHttp(.POST).?);
+    try testing.expectEqual(RequestType.DELETE, RequestType.fromHttp(.DELETE).?);
+    inline for (.{ std.http.Method.PUT, std.http.Method.HEAD, std.http.Method.OPTIONS, std.http.Method.PATCH }) |m| {
+        try testing.expectEqual(@as(?RequestType, null), RequestType.fromHttp(m));
+    }
+    try testing.expectEqual(@as(usize, 0), @intFromEnum(RequestType.GET));
+    try testing.expectEqual(@as(usize, 1), @intFromEnum(RequestType.POST));
+    try testing.expectEqual(@as(usize, 2), @intFromEnum(RequestType.DELETE));
+}

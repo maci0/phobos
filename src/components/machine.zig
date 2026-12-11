@@ -2623,11 +2623,19 @@ test "buildDistribution includes version_parts" {
     var c = testCtx(testing.allocator);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const v = try buildDistribution(&c, arena.allocator());
+    const a = arena.allocator();
+    const v = try buildDistribution(&c, a);
     const parts = v.object.get("version_parts").?.object;
-    try testing.expect(parts.get("major") != null);
-    try testing.expect(parts.get("minor") != null);
-    try testing.expect(parts.get("build_number") != null);
+    // Existence alone passes even if version_parts copies the wrong fields
+    // (e.g. codename into major). Pin them to parseVersionParts(version) and
+    // to the documented Moonraker key set.
+    const expected = parseVersionParts(v.object.get("version").?.string);
+    try testing.expectEqualStrings(expected.major, parts.get("major").?.string);
+    try testing.expectEqualStrings(expected.minor, parts.get("minor").?.string);
+    try testing.expectEqualStrings(expected.build_number, parts.get("build_number").?.string);
+    for ([_][]const u8{ "name", "id", "version", "codename", "release_info", "like", "kernel_version" }) |k|
+        try testing.expect(v.object.get(k) != null);
+    try testing.expectEqual(@as(usize, 0), v.object.get("release_info").?.object.count());
 }
 
 test "simple provider virtualization is unknown outside a container" {
