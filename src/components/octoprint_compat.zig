@@ -357,7 +357,7 @@ pub fn handleSelectFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const files = ctx.files orelse return error.FileDoesNotExist;
     if (!files.fileExists("gcodes", filename)) return error.FileDoesNotExist;
     const available = ctx.connectionState() == .ready and ctx.print_state != .printing and ctx.print_state != .paused;
-    const result = try files.startOrQueue(filename, available, alloc);
+    const result = try files.startOrQueue(filename, available, alloc, false);
     if (!result.started and !result.queued) return error.Conflict;
     return .null;
 }

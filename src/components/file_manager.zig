@@ -439,7 +439,7 @@ pub const FileCtx = struct {
 
     /// Upload and OctoPrint select share Moonraker's start-or-queue behavior.
     /// Call under Core; Klippy request releases Core while awaiting its reply.
-    pub fn startOrQueue(self: *const FileCtx, filename: []const u8, can_start: bool, alloc: std.mem.Allocator) !PrintResult {
+    pub fn startOrQueue(self: *const FileCtx, filename: []const u8, can_start: bool, alloc: std.mem.Allocator, dedupe_upload: bool) !PrintResult {
         var ready = false;
         if (self.server_info) |info| {
             const io = self.io orelse info.io;
@@ -457,10 +457,28 @@ pub const FileCtx = struct {
             }
         };
         if (self.queue_gcode_uploads) if (self.job_queue) |queue| {
+            // Uploads only: a retry of the same upload (lost response) must
+            // not queue a second copy that prints again after the first.
+            // Pass a stable job_id so handlePostJob's applied-key ledger
+            // drops the replay (bounded FIFO, persisted). A retry arriving
+            // after the first attempt already started this file is likewise
+            // already done. OctoPrint select-to-print is explicit user
+            // intent and keeps Moonraker's queue-each-time behavior.
+            if (dedupe_upload and active) if (self.job_state) |state| {
+                const loaded = state.getLastStats().get("filename") orelse .null;
+                if (loaded == .string and std.mem.eql(u8, std.mem.trimStart(u8, loaded.string, "/"), filename)) {
+                    return .{ .queued = true };
+                }
+            };
             var filenames: std.json.Array = .init(alloc);
             try filenames.append(.{ .string = filename });
             var params: std.json.ObjectMap = .empty;
             try params.put(alloc, "filenames", .{ .array = filenames });
+            if (dedupe_upload) {
+                var job_ids: std.json.Array = .init(alloc);
+                try job_ids.append(.{ .string = try alloc.print("upload:{s}", .{filename}) });
+                try params.put(alloc, "job_ids", .{ .array = job_ids });
+            }
             _ = try job_queue_component.handlePostJob(@ptrCast(queue), .{ .object = params }, alloc);
             return .{ .queued = true };
         };
@@ -1670,7 +1688,7 @@ pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Reso
     const io = try ctx.requireIo();
     const info = try buildNotifyInfo(io, alloc, "create_file", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
-    const printing = if (start_print and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) try ctx.startOrQueue(resolved.rel, true, alloc) else FileCtx.PrintResult{};
+    const printing = if (start_print and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
 
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "item", info.object.get("item").?);
@@ -2484,6 +2502,49 @@ test "handlePostDirectory: mkdir then notify info shape" {
     try testing.expectError(error.InvalidParams, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/newdir\"}"), a));
     try testing.expectError(error.InvalidParams, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/missing/child\"}"), a));
     try testing.expectEqual(StatKind.missing, tr.exists("gcodes/missing"));
+}
+
+test "startOrQueue: retried upload queues the file only once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var c = tr.ctx();
+    defer c.deinit();
+
+    var sqlite = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    var core = @import("../server/core.zig").Core.init();
+    var conns = @import("../server/connections.zig").Connections.init(a, &core);
+    defer conns.deinit(testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var queue = try job_queue_component.JobQueueCtx.init(a, testing.io, sqlite.dataStore(), &bus);
+    defer queue.deinit();
+    c.job_queue = &queue;
+    c.queue_gcode_uploads = true;
+
+    // Printer busy: first upload queues. A retry (lost response) must not
+    // enqueue a second copy that would print again after the first.
+    const first = try c.startOrQueue("a.gcode", false, a, true);
+    try testing.expect(first.queued);
+    const second = try c.startOrQueue("a.gcode", false, a, true);
+    try testing.expect(second.queued);
+    try testing.expectEqual(@as(usize, 1), queue.jobs.items.len);
+
+    // Retry arriving after the first attempt already started this file:
+    // already printing is the goal state, so nothing new is queued.
+    var js = job_state_component.JobStateCtx.init(a);
+    defer js.deinit();
+    js.initialize(try objParams(a, "{\"state\":\"printing\",\"filename\":\"a.gcode\"}"));
+    c.job_state = &js;
+    const third = try c.startOrQueue("a.gcode", false, a, true);
+    try testing.expect(third.queued);
+    try testing.expectEqual(@as(usize, 1), queue.jobs.items.len);
+    // A different file still queues behind the active print.
+    const other = try c.startOrQueue("b.gcode", false, a, true);
+    try testing.expect(other.queued);
+    try testing.expectEqual(@as(usize, 2), queue.jobs.items.len);
 }
 
 test "handlePostDirectory: read-only root → Forbidden" {
