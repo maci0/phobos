@@ -11,6 +11,7 @@ const notify = @import("../server/notify.zig");
 const registry = @import("../server/registry.zig");
 const process = @import("../util/process.zig");
 const clock = @import("../util/clock.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const http_get = @import("http_get.zig");
 const files = @import("file_manager.zig");
 const sqlite_store = @import("../store/sqlite_store.zig");
@@ -342,7 +343,9 @@ pub const Timelapse = struct {
         const state = string(field(stats, "state"));
         self.mutex.lockUncancelable(self.io);
         if (name.len != 0 and !self.finalizing) {
-            self.filename_len = @min(name.len, self.filename.len);
+            // Byte cap, but never split a UTF-8 sequence: a dangling lead
+            // byte would make the stored filename invalid UTF-8 downstream.
+            self.filename_len = unicode_case.truncateUtf8(name, self.filename.len).len;
             @memcpy(self.filename[0..self.filename_len], name[0..self.filename_len]);
         }
         const begin = std.mem.eql(u8, state, "printing") or std.mem.eql(u8, state, "paused") or truth(field(field(status, "gcode_macro _START_PRINT"), "print_active"));
@@ -742,7 +745,7 @@ pub const Timelapse = struct {
                 const filename = string(field(field(status, "print_stats"), "filename"));
                 self.mutex.lockUncancelable(self.io);
                 if (!self.finalizing and filename.len != 0) {
-                    self.filename_len = @min(filename.len, self.filename.len);
+                    self.filename_len = unicode_case.truncateUtf8(filename, self.filename.len).len;
                     @memcpy(self.filename[0..self.filename_len], filename[0..self.filename_len]);
                 }
                 self.mutex.unlock(self.io);
@@ -1239,6 +1242,25 @@ test "timelapse session selection preserves frames until printing and finalizati
     f.ctx.gcodeResponse("Done printing file");
     try f.ctx.finishPrint(a);
     try std.testing.expectEqual(@as(u32, 1), f.ctx.framecount);
+}
+
+test "statusUpdate truncates an over-long filename on a UTF-8 boundary" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(f.allocator.allocator());
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // 1023 x 'a' + U+00E9 (2 bytes) = 1025 bytes: a raw 1024-byte cut would
+    // keep the dangling 0xC3 lead byte and store invalid UTF-8.
+    const long_name = try a.alloc(u8, 1025);
+    @memset(long_name[0..1023], 'a');
+    long_name[1023] = 0xC3;
+    long_name[1024] = 0xA9;
+    const status = try json(a, .{ .print_stats = .{ .state = "printing", .filename = long_name } });
+    f.ctx.statusUpdate(status);
+    const stored = f.ctx.filename[0..f.ctx.filename_len];
+    try std.testing.expectEqual(@as(usize, 1023), stored.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(stored));
 }
 
 test "timelapse configuration frees every partial allocation" {

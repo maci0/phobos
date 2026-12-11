@@ -251,6 +251,35 @@ pub fn lastCodepointLen(text: []const u8) usize {
     return text.len - prev.start;
 }
 
+/// True for code points Python `str.strip()`/`str.split()` (and `float()` /
+/// `int()` parsing) treat as whitespace: the Unicode White_Space property
+/// plus U+FEFF (which Python's `str.isspace` also accepts).
+pub fn isWhitespace(cp: u21) bool {
+    return switch (cp) {
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        else => false,
+    };
+}
+
+/// Trim Unicode whitespace (Python `str.strip()` units), so a NO-BREAK SPACE
+/// or IDEOGRAPHIC SPACE around a value is not kept as part of it. Invalid
+/// bytes are not whitespace and delimit the trim.
+pub fn trim(text: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < text.len) {
+        const decoded = decodeAt(text, start) orelse break;
+        if (!isWhitespace(decoded.cp)) break;
+        start += decoded.len;
+    }
+    var end = text.len;
+    while (end > start) {
+        const prev = prevCodepoint(text, end) orelse break;
+        if (!isWhitespace(prev.cp)) break;
+        end = prev.start;
+    }
+    return text[start..end];
+}
+
 /// Longest prefix of `text` fitting in `max_bytes` without splitting a
 /// multi-byte UTF-8 sequence (cut back to the sequence start).
 pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
@@ -307,6 +336,19 @@ test "codepoint helpers count and slice by code points" {
     try std.testing.expectEqualStrings("aaa\u{20ac}", truncateUtf8("aaa\u{20ac}b", 6));
     try std.testing.expectEqualStrings("aaa\u{20ac}bbb", truncateUtf8("aaa\u{20ac}bbb", 99));
     try std.testing.expectEqualStrings("", truncateUtf8("\u{20ac}", 2));
+}
+
+test "trim strips Unicode whitespace, not only ASCII" {
+    try std.testing.expectEqualStrings("x", trim("\u{a0}x\u{a0}"));
+    try std.testing.expectEqualStrings("x", trim("\u{2003}x\u{3000}"));
+    try std.testing.expectEqualStrings("x", trim("\u{2028}x\u{2029}"));
+    try std.testing.expectEqualStrings("x", trim("\u{feff}x"));
+    try std.testing.expectEqualStrings("a b", trim("  a b\t"));
+    try std.testing.expectEqualStrings("", trim("\u{85}\u{a0}"));
+    try std.testing.expectEqualStrings("x\u{a0}y", trim("x\u{a0}y"));
+    try std.testing.expectEqualStrings("\xffx", trim("\xffx"));
+    try std.testing.expect(isWhitespace(0x0B));
+    try std.testing.expect(!isWhitespace(0x200B)); // zero-width space is not Python whitespace
 }
 
 test "fuzz unicode case mapping never crashes on arbitrary bytes" {

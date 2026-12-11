@@ -141,6 +141,12 @@ pub const ConfigParser = struct {
     ) ConfigError!void {
         _ = _file_label;
         if (!std.unicode.utf8ValidateSlice(source)) return ConfigError.ParseError;
+        // A UTF-8 BOM at the very start (utf-8-sig files from Windows
+        // editors) is an encoding signature, not content: without stripping
+        // it the first line fails the `[section]` check and the whole file
+        // is a ParseError. Only the leading BOM is dropped; a BOM elsewhere
+        // remains data.
+        const text: []const u8 = if (std.mem.startsWith(u8, source, "\xef\xbb\xbf")) source[3..] else source;
 
         var current_section: ?[]const u8 = null;
         var current_key: ?[]const u8 = null;
@@ -168,7 +174,7 @@ pub const ConfigParser = struct {
             section_options.deinit(self.alloc);
         }
 
-        var lines = std.mem.splitScalar(u8, source, '\n');
+        var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |raw_line| {
             // Expand tabs (4-space stops — Moonraker uses expandtabs(4)).
             // Stack buffer for normal lines; heap for over-long lines so a long
@@ -464,18 +470,42 @@ fn freeKeys(alloc: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) vo
 fn expandTabs(src: []const u8, buf: []u8, tab_size: usize) []const u8 {
     var out_len: usize = 0;
     var col: usize = 0;
-    for (src) |c| {
+    // Python `str.expandtabs` counts characters (code points) per column,
+    // not bytes: "é\t" expands to "é" + 3 spaces at tab size 4, whereas a
+    // byte counter would emit only 2. Continuation bytes are copied through
+    // without advancing the column; invalid bytes count once each (matching
+    // the code-point helpers elsewhere), and `\r`/`\n` reset the column as
+    // in Python.
+    var i: usize = 0;
+    while (i < src.len) {
+        const c = src[i];
         if (c == '\t') {
             const spaces = tab_size - (col % tab_size);
             const to_write = @min(spaces, buf.len - out_len);
             @memset(buf[out_len .. out_len + to_write], ' ');
             out_len += to_write;
             col += to_write;
-        } else {
+            i += 1;
+        } else if (c == '\r' or c == '\n') {
+            if (out_len >= buf.len) break;
+            buf[out_len] = c;
+            out_len += 1;
+            col = 0;
+            i += 1;
+        } else if (c < 0x80) {
             if (out_len >= buf.len) break;
             buf[out_len] = c;
             out_len += 1;
             col += 1;
+            i += 1;
+        } else {
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            const take = @min(seq_len, src.len - i);
+            if (out_len + take > buf.len) break;
+            @memcpy(buf[out_len .. out_len + take], src[i .. i + take]);
+            out_len += take;
+            col += 1;
+            i += take;
         }
     }
     return buf[0..out_len];
@@ -1146,6 +1176,22 @@ test "expandTabs: tab → 4 spaces" {
 test "expandTabs: no tabs unchanged" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("hello", expandTabs("hello", &buf, 4));
+}
+
+test "expandTabs: column counts code points, not bytes" {
+    var buf: [64]u8 = undefined;
+    // Python: "\u{e9}\tfoo".expandtabs(4) == "\u{e9}   foo" (one column for é).
+    try std.testing.expectEqualStrings("\u{e9}   foo", expandTabs("\u{e9}\tfoo", &buf, 4));
+    try std.testing.expectEqualStrings("\u{1f600}   foo", expandTabs("\u{1f600}\tfoo", &buf, 4));
+    try std.testing.expectEqualStrings("a\n    foo", expandTabs("a\n\tfoo", &buf, 4));
+}
+
+test "parseString: leading UTF-8 BOM is stripped" {
+    const a = std.testing.allocator;
+    var cfg = ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("\xef\xbb\xbf[server]\nhost: example.local\n", "bom-fixture");
+    try std.testing.expectEqualStrings("example.local", cfg.get("server", "host").?);
 }
 
 test "stripInlineComment: strips space-hash" {

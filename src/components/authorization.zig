@@ -92,13 +92,58 @@ pub fn isReservedUser(name: []const u8) bool {
 /// DataStore keys use dots for paths, so each username must be one record key.
 /// Also rejects what cannot round-trip as identity: NUL/control characters
 /// (truncated at C boundaries in the store/JWT layers), '/' and '\\' (path
-/// separators), and invalid UTF-8 (JSON/DataStore text is UTF-8; a raw 0xFF
-/// byte would be stored but never match a JSON-decoded login).
-fn validateUsername(name: []const u8) error{InvalidParams}!void {
+/// separators), invalid UTF-8 (JSON/DataStore text is UTF-8; a raw 0xFF byte
+/// would be stored but never match a JSON-decoded login), and non-ASCII
+/// controls/format characters (C1 controls incl. NEL U+0085, bidi overrides
+/// and isolates, zero-width joiner/space, BOM, word joiner): a byte check
+/// (`< 0x20`) misses every multi-byte control, and such characters in an
+/// identity string change how the name renders without changing its bytes,
+/// so two visually identical/different-looking names can collide or spoof.
+/// Load-time form (existing Moonraker-created rows): only the structural
+/// checks whose violation means the stored key can never round-trip.
+/// Format/control characters already present in a stored name are loaded
+/// as-is — rejecting them here would brick that account at startup; the
+/// strict form below governs newly created/updated names instead.
+fn validateStoredUsername(name: []const u8) error{InvalidParams}!void {
     if (name.len == 0 or std.mem.findScalar(u8, name, '.') != null) return error.InvalidParams;
     if (!std.unicode.utf8ValidateSlice(name)) return error.InvalidParams;
     if (std.mem.findAny(u8, name, "/\\\x00") != null) return error.InvalidParams;
     for (name) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidParams;
+}
+
+fn validateUsername(name: []const u8) error{InvalidParams}!void {
+    try validateStoredUsername(name);
+    var idx: usize = 0;
+    while (idx < name.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(name[idx]) catch return error.InvalidParams;
+        const c = std.unicode.utf8Decode(name[idx..][0..seq_len]) catch return error.InvalidParams;
+        idx += seq_len;
+        if (c >= 0x7f and c <= 0x9f) return error.InvalidParams;
+        if (switch (c) {
+            0x00AD, // soft hyphen (format)
+            0x0600...0x0605,
+            0x061C,
+            0x06DD,
+            0x070F,
+            0x0890...0x0891,
+            0x08E2,
+            0x180E,
+            0x200B...0x200F,
+            0x202A...0x202E,
+            0x2060...0x206F,
+            0xFEFF,
+            0xFFF9...0xFFFB,
+            0x110BD,
+            0x110CD,
+            0x13430...0x13438,
+            0x1BCA0...0x1BCA3,
+            0x1D173...0x1D182,
+            0xE0001,
+            0xE0020...0xE007F,
+            => true,
+            else => false,
+        }) return error.InvalidParams;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -720,7 +765,7 @@ pub const AuthCtx = struct {
         var it = ns_data.object.iterator();
         while (it.next()) |e| {
             const username = e.key_ptr.*;
-            validateUsername(username) catch return error.BackendError;
+            validateStoredUsername(username) catch return error.BackendError;
             if (e.value_ptr.* != .object) return error.BackendError;
             const key_owned = try self.gpa.dupe(u8, username);
             errdefer self.gpa.free(key_owned);
@@ -1966,6 +2011,18 @@ test "validateUsername rejects separators, controls and invalid UTF-8, accepts n
     try testing.expectError(error.InvalidParams, validateUsername("a\x00b"));
     try testing.expectError(error.InvalidParams, validateUsername("a\tb"));
     try testing.expectError(error.InvalidParams, validateUsername("a\xffb"));
+    // Multi-byte controls/formats a byte-wise `< 0x20` check used to miss.
+    try testing.expectError(error.InvalidParams, validateUsername("a\u{85}b")); // C1 NEL
+    try testing.expectError(error.InvalidParams, validateUsername("a\u{9f}b")); // C1 control
+    try testing.expectError(error.InvalidParams, validateUsername("a\u{202e}b")); // bidi override
+    try testing.expectError(error.InvalidParams, validateUsername("a\u{2066}b")); // bidi isolate
+    try testing.expectError(error.InvalidParams, validateUsername("a\u{200d}b")); // ZWJ
+    try testing.expectError(error.InvalidParams, validateUsername("a\u{feff}b")); // BOM / ZWNBSP
+    try validateUsername("caf\u{e9}\u{301}"); // combining mark stays allowed
+    // Stored (Moonraker-created) names keep loading; strictness applies to
+    // new names via validateUsername above.
+    try validateStoredUsername("a\u{200d}b");
+    try testing.expectError(error.InvalidParams, validateStoredUsername("a\xffb"));
 }
 
 test "fuzz auth startup rejects malformed user field types without rewriting the store" {

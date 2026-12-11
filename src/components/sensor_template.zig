@@ -805,7 +805,7 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
     } else if (std.mem.eql(u8, name, "lower")) {
         return .{ .string = try unicode_case.lower(arena, try toString(arena, v)) };
     } else if (std.mem.eql(u8, name, "trim")) {
-        return .{ .string = std.mem.trim(u8, try toString(arena, v), " \t\r\n") };
+        return .{ .string = unicode_case.trim(try toString(arena, v)) };
     } else if (std.mem.eql(u8, name, "capitalize")) {
         return .{ .string = try capitalize(arena, try toString(arena, v)) };
     } else if (std.mem.eql(u8, name, "title")) {
@@ -1003,7 +1003,7 @@ fn toFloat(v: Value) ?f64 {
     return switch (v) {
         .float => |f| f,
         .integer => |i| @floatFromInt(i),
-        .number_string, .string => |s| std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t\r\n")) catch null,
+        .number_string, .string => |s| std.fmt.parseFloat(f64, unicode_case.trim(s)) catch null,
         .bool => |b| if (b) 1.0 else 0.0,
         else => null,
     };
@@ -1013,8 +1013,8 @@ fn toInt(v: Value) ?i64 {
     return switch (v) {
         .integer => |i| i,
         .float => |f| jv.floatToInt(f),
-        .number_string, .string => |s| std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch blk: {
-            const f = std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t\r\n")) catch break :blk null;
+        .number_string, .string => |s| std.fmt.parseInt(i64, unicode_case.trim(s), 10) catch blk: {
+            const f = std.fmt.parseFloat(f64, unicode_case.trim(s)) catch break :blk null;
             break :blk jv.floatToInt(f);
         },
         .bool => |b| if (b) 1 else 0,
@@ -1396,6 +1396,11 @@ test "filters: upper, lower, title, length, first and last handle non-ASCII" {
     try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|first }", &.{.{ "s", .{ .string = "\u{e9}lan" } }}));
     try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
     try testing.expectEqualStrings("\u{1f600}", try renderTextForTest(a, "{ s|last }", &.{.{ "s", .{ .string = "a\u{1f600}" } }}));
+    // Python `str.strip()` / `float()` treat U+00A0 as whitespace; an
+    // ASCII-only trim kept it attached and numeric conversion then failed.
+    try testing.expectEqualStrings("x", try renderTextForTest(a, "{ s|trim }", &.{.{ "s", .{ .string = "\u{a0}x\u{a0}" } }}));
+    try testing.expectEqualStrings("5.0", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{a0}5\u{a0}" } }}));
+    try testing.expectEqualStrings("5", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{2003}5\u{3000}" } }}));
 }
 
 test "string indexing counts code points, not UTF-8 bytes" {
