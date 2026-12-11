@@ -52,6 +52,17 @@ const Section = struct {
 // ConfigParser
 // ---------------------------------------------------------------------------
 
+/// Python permits underscores only between decimal digits (int()/float());
+/// std.fmt.parseInt otherwise accepts runs like "1__0".
+pub fn validSeparators(text: []const u8) bool {
+    var offset: usize = 0;
+    while (std.mem.findScalarPos(u8, text, offset, '_')) |at| {
+        if (at == 0 or at + 1 == text.len or !std.ascii.isDigit(text[at - 1]) or !std.ascii.isDigit(text[at + 1])) return false;
+        offset = at + 1;
+    }
+    return true;
+}
+
 pub const ConfigParser = struct {
     alloc: std.mem.Allocator,
     section_order: std.ArrayList([]const u8),
@@ -404,12 +415,18 @@ pub const ConfigParser = struct {
 
     pub fn getInt(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!i64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        return std.fmt.parseInt(i64, std.mem.trim(u8, raw, &std.ascii.whitespace), 10) catch ConfigError.InvalidValue;
+        const t = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (!validSeparators(t)) return ConfigError.InvalidValue;
+        return std.fmt.parseInt(i64, t, 10) catch ConfigError.InvalidValue;
     }
 
     pub fn getFloat(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!f64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        const value = std.fmt.parseFloat(f64, std.mem.trim(u8, raw, &std.ascii.whitespace)) catch return ConfigError.InvalidValue;
+        const t = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (!validSeparators(t)) return ConfigError.InvalidValue;
+        // std.fmt.parseFloat also reads hexadecimal floats; Python float() does not.
+        if (std.mem.findAny(u8, t, "xX") != null) return ConfigError.InvalidValue;
+        const value = std.fmt.parseFloat(f64, t) catch return ConfigError.InvalidValue;
         if (!std.math.isFinite(value)) return ConfigError.InvalidValue;
         return value;
     }
@@ -1299,6 +1316,32 @@ test "parse: value longer than the line stack buffer is not truncated" {
     const src = "[s]\nkey: " ++ big ++ "\n";
     try p.parseString(src, "");
     try std.testing.expectEqualStrings(&big, p.get("s", "key").?);
+}
+
+test "getInt/getFloat: Python-invalid underscore and hex forms rejected" {
+    // Python int()/float() permit an underscore only between digits and
+    // reject hex strings; std.fmt.parseInt accepts "1__0" and
+    // parseFloat accepts "0x1p3". configparser goes through int()/float().
+    for ([_][]const u8{ "1__0", "_1", "1_", "1__000" }) |raw| {
+        var parser = ConfigParser.init(std.testing.allocator);
+        defer parser.deinit();
+        var buf: [80]u8 = undefined;
+        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}), "test");
+        try std.testing.expectError(ConfigError.InvalidValue, parser.getInt("s", "v"));
+    }
+    for ([_][]const u8{ "1__0.5", "_1.5", "1_.5", "1._5", "1e_5", "0x1p3", "0x10" }) |raw| {
+        var parser = ConfigParser.init(std.testing.allocator);
+        defer parser.deinit();
+        var buf: [80]u8 = undefined;
+        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}), "test");
+        try std.testing.expectError(ConfigError.InvalidValue, parser.getFloat("s", "v"));
+    }
+    // Underscores between digits stay valid, as in Python.
+    var parser = ConfigParser.init(std.testing.allocator);
+    defer parser.deinit();
+    try parser.parseString("[s]\na: 1_0\nb: 1_0.5\n", "test");
+    try std.testing.expectEqual(@as(i64, 10), try parser.getInt("s", "a"));
+    try std.testing.expectEqual(@as(f64, 10.5), try parser.getFloat("s", "b"));
 }
 
 test "float options reject non-finite values" {

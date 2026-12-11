@@ -1221,6 +1221,7 @@ pub const App = struct {
                         // than the operator wrote.
                         return error.InvalidValue;
                     }
+                    if (!config_helper.validSeparators(tok)) return error.InvalidValue;
                     nums[n] = std.fmt.parseInt(i64, tok, 10) catch return error.InvalidValue;
                     n += 1;
                 }
@@ -2365,6 +2366,8 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[update_manager]\nrefresh_window: 1-2-3\n",
         "[update_manager]\nrefresh_window: 5\n",
         "[server]\nhttp_header_timeout: soon\n",
+        "[update_manager]\nrefresh_window: 1__0-5\n",
+        "[update_manager]\nrefresh_window: 0-5_\n",
     };
     for (bad_configs) |data| {
         var tmp = std.testing.tmpDir(.{});

@@ -369,11 +369,11 @@ fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
 fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std.json.Value) !std.json.Value {
     return switch (default_val) {
         .bool => .{ .bool = std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1") },
-        .integer => .{ .integer = std.fmt.parseInt(i64, s, 10) catch |e| {
+        .integer => .{ .integer = if (!config_mod.validSeparators(s)) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseInt(i64, s, 10) catch |e| {
             std.debug.print("phobos: warning: cannot coerce '{s}' to integer: {} — keeping string\n", .{ s, e });
             return .{ .string = try alloc.dupe(u8, s) };
         } },
-        .float => .{ .float = std.fmt.parseFloat(f64, s) catch |e| {
+        .float => .{ .float = if (!config_mod.validSeparators(s) or std.mem.findAny(u8, s, "xX") != null) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseFloat(f64, s) catch |e| {
             std.debug.print("phobos: warning: cannot coerce '{s}' to float: {} — keeping string\n", .{ s, e });
             return .{ .string = try alloc.dupe(u8, s) };
         } },
@@ -538,6 +538,26 @@ test "server info raw parameter accepts booleans and strings" {
     try std.testing.expect(!((try webreq.optional(bool, .{ .object = o3 }, "raw")) orelse false));
 
     try std.testing.expect(!((try webreq.optional(bool, .null, "raw")) orelse false));
+}
+
+test "buildServerConfig: Python-invalid numeric forms stay strings" {
+    // configparser/Moonraker go through int()/float(): "1__0" and hex
+    // floats are not numbers there, so the parsed-config coercion must
+    // keep the raw string (its parse-failure fallback), not a number.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[server]\nport: 1__0\n[job_queue]\njob_transition_delay: 0x1p3\n", "test");
+    const v = try buildServerConfig(a, &cfg, null);
+    const config_obj = v.object.get("config").?.object;
+    const port = config_obj.get("server").?.object.get("port").?;
+    try std.testing.expect(port == .string);
+    try std.testing.expectEqualStrings("1__0", port.string);
+    const delay = config_obj.get("job_queue").?.object.get("job_transition_delay").?;
+    try std.testing.expect(delay == .string);
+    try std.testing.expectEqualStrings("0x1p3", delay.string);
 }
 
 test "buildServerConfig: shape" {
