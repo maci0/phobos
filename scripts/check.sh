@@ -91,6 +91,11 @@ step_start "shellcheck"
 # -x follows sourced helpers (common.sh); rg --files keeps this in step
 # with new scripts instead of a glob that silently misses subdirectories.
 mapfile -t SHELL_SCRIPTS < <(rg --files scripts tools .github | rg '\.sh$' | LC_ALL=C sort)
+# Fail closed on an empty list: `shellcheck -x` with no files exits 3
+# (usage), but a future refactor to a guarded call could turn an empty
+# collection (rg missing a tree) into a silent pass over zero scripts.
+(( ${#SHELL_SCRIPTS[@]} > 0 )) || fail "shellcheck: no shell scripts found via rg (scripts/ tools/ .github/); refusing to pass over an empty list."
+printf 'check.sh: shellcheck on %s scripts\n' "${#SHELL_SCRIPTS[@]}"
 shellcheck -x "${SHELL_SCRIPTS[@]}"
 
 step_start "timing scripts build the shipped mode"
@@ -206,6 +211,37 @@ step_start "Python tests"
 # reason land in the CI log, so a silently-gated test (e.g. vegeta missing,
 # test_metrics.py skipif) is visible instead of buried. Cost: log lines only.
 uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
+# Never skip silently: -rs prints skips but pytest still exits 0, so a
+# missing vegeta/matplotlib would pass while running nothing. Fail
+# closed if the junit proves tests were skipped or cannot be read
+# (missing file, malformed XML, absent counts). Mirrors test.sh's
+# strict Zig-skip count; no test in these dirs may skip.
+uv run --locked python - <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+path = ".scratch/ci-pytest-junit.xml"
+try:
+    tree = ET.parse(path)
+except Exception as exc:
+    print(f"check.sh: error: cannot read pytest junit {path}: {exc}. Failing closed.", file=sys.stderr)
+    sys.exit(1)
+skipped = 0
+names = []
+for suite in tree.getroot().iter("testsuite"):
+    try:
+        skipped += int(suite.get("skipped") or 0)
+    except ValueError:
+        print(f"check.sh: error: unparseable skipped count in {path}. Failing closed.", file=sys.stderr)
+        sys.exit(1)
+for case in tree.getroot().iter("testcase"):
+    skipped_el = case.find("skipped")
+    if skipped_el is not None:
+        names.append(f"{case.get('classname')}::{case.get('name')} ({skipped_el.get('message') or 'no reason'})")
+if skipped or names:
+    print(f"check.sh: error: {skipped} pytest test(s) skipped; a skipped test is not a passed test. Skipped: {names}. Install the missing tool (vegeta / locked deps) and rerun.", file=sys.stderr)
+    sys.exit(1)
+print("check.sh: pytest junit OK: 0 skipped")
+PY
 
 PYTHON_LINT_FILES=(
     tools/perf_harness/plot_perf.py
@@ -313,7 +349,7 @@ if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backu
     exit 1
 fi
 
-step_start "API coverage (upstream + Forge-X) and generated table"
+step_start "API coverage prelude"
 export PYTHONPATH="$REPO_ROOT/tools"
 # No -j cap: zig defaults to all cores; the old -j2 measured 12-23% slower
 # cold on a 4-core runner with no recorded rationale (single-TU SQLite
@@ -342,6 +378,7 @@ if [[ "$installed" != "$expected" ]]; then
     echo "$installed" >&2
     exit 1
 fi
+step_start "API coverage (upstream + Forge-X) and generated table"
 "$PWD/.scratch/ci-coverage-build/bin/phobos" -d "$PWD/.scratch/ci-api-data" --dump-api > .scratch/ci-api.json
 uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/ci-api.json
 "$PWD/.scratch/ci-coverage-build/bin/phobos" --compat forge-x -d "$PWD/.scratch/ci-forge-x-data" --dump-api > .scratch/ci-forge-x.json
