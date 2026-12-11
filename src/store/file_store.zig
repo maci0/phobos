@@ -201,7 +201,9 @@ pub const FileStore = struct {
             try names.append(arena, try arena.dupe(u8, entry.name[0 .. entry.name.len - ".json".len]));
         }
         std.sort.pdq([]const u8, names.items, {}, struct {
-            fn lt(_: void, a: []const u8, b: []const u8) bool { return std.mem.order(u8, a, b) == .lt; }
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
         }.lt);
         var cwd = std.Io.Dir.cwd();
         var out = cwd.createFileAtomic(self.io, dest_path, .{ .replace = true }) catch return Error.BackendError;
@@ -267,7 +269,10 @@ pub const FileStore = struct {
         }
         for (existing.items) |ns| {
             var present = false;
-            for (recs.items) |r| if (std.mem.eql(u8, r.ns, ns)) { present = true; break; };
+            for (recs.items) |r| if (std.mem.eql(u8, r.ns, ns)) {
+                present = true;
+                break;
+            };
             if (!present) {
                 const fname = try fileName(arena, ns);
                 self.dir.deleteFile(self.io, fname) catch return Error.BackendError;

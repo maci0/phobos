@@ -551,9 +551,18 @@ pub const SqliteStore = struct {
         _ = arena;
         self.lockRmw();
         defer self.unlockRmw();
-        if (self.namespace_list_stmt) |s| { _ = c.sqlite3_finalize(s); self.namespace_list_stmt = null; }
-        if (self.table_exists_stmt) |s| { _ = c.sqlite3_finalize(s); self.table_exists_stmt = null; }
-        if (self.record_get_stmt) |s| { _ = c.sqlite3_finalize(s); self.record_get_stmt = null; }
+        if (self.namespace_list_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.namespace_list_stmt = null;
+        }
+        if (self.table_exists_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.table_exists_stmt = null;
+        }
+        if (self.record_get_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.record_get_stmt = null;
+        }
         const previous = self.fileSizeLocked() catch 0;
         try self.execSql("VACUUM;");
         const new_size = self.fileSizeLocked() catch previous;
@@ -651,9 +660,18 @@ pub const SqliteStore = struct {
     pub fn restoreDatabase(self: *SqliteStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
         self.lockRmw();
         defer self.unlockRmw();
-        if (self.namespace_list_stmt) |s| { _ = c.sqlite3_finalize(s); self.namespace_list_stmt = null; }
-        if (self.table_exists_stmt) |s| { _ = c.sqlite3_finalize(s); self.table_exists_stmt = null; }
-        if (self.record_get_stmt) |s| { _ = c.sqlite3_finalize(s); self.record_get_stmt = null; }
+        if (self.namespace_list_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.namespace_list_stmt = null;
+        }
+        if (self.table_exists_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.table_exists_stmt = null;
+        }
+        if (self.record_get_stmt) |s| {
+            _ = c.sqlite3_finalize(s);
+            self.record_get_stmt = null;
+        }
         {
             const attach = try self.prepare("ATTACH DATABASE ?1 AS backup");
             defer _ = c.sqlite3_finalize(attach);
@@ -707,7 +725,10 @@ pub const SqliteStore = struct {
         while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
             const n = colTextRaw(stmt, 0) orelse continue;
             for (cols) |col| {
-                if (std.mem.eql(u8, n, col)) { present += 1; break; }
+                if (std.mem.eql(u8, n, col)) {
+                    present += 1;
+                    break;
+                }
             }
         }
         if (rc != c.SQLITE_DONE) return Error.BackendError;

@@ -67,6 +67,25 @@ zig test -target native-native-musl build.zig
 echo "==> SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256sum --check SHA256SUMS)
 
+echo "==> Release SBOM sqlite entry matches vendored sources"
+uv run --locked python - <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+sys.path.insert(0, "tools")
+from release.prepare import sbom_document, sqlite_version_and_hash
+root = Path(".")
+version = "0.0.0"
+# asset hashes are inputs; use real vendored file hashes as probe values
+probe = {n: hashlib.sha256((root / "vendor/sqlite" / n).read_bytes()).hexdigest() for n in ("sqlite3.c",)}
+sbom = sbom_document(root, version, probe)
+sqlite = next(c for c in sbom["components"] if c["name"] == "sqlite3")
+ver, chash = sqlite_version_and_hash(root)
+assert sqlite["version"] == ver, sqlite
+assert sqlite["hashes"][0]["content"] == chash == probe["sqlite3.c"], sqlite
+assert sbom["dependencies"][0]["dependsOn"] == [sqlite["bom-ref"]]
+print("sbom sqlite entry OK:", ver, chash)
+PY
+
 echo "==> Python tests"
 uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=10
 

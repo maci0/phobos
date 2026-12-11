@@ -380,7 +380,9 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
         try out.append(alloc, try alloc.dupe(u8, entry.name));
     }
     std.sort.pdq([]const u8, out.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool { return std.mem.order(u8, a, b) == .lt; }
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
     }.lt);
     return out.toOwnedSlice(alloc);
 }
@@ -1162,7 +1164,9 @@ test "handleCompact/backup/restore: refused while printing" {
     var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
     defer sqlite.deinit();
     const always = struct {
-        fn yes(_: *anyopaque) bool { return true; }
+        fn yes(_: *anyopaque) bool {
+            return true;
+        }
     }.yes;
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = "/nonexistent-backup-dir/phobos-test", .printing_check = always };
     ctx.printing_ctx = @ptrCast(&ctx);

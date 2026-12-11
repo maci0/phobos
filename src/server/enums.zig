@@ -56,7 +56,7 @@ test "RequestType: prefix, fromHttp, and declaration order" {
     inline for (.{ std.http.Method.PUT, std.http.Method.HEAD, std.http.Method.OPTIONS, std.http.Method.PATCH }) |m| {
         try testing.expectEqual(@as(?RequestType, null), RequestType.fromHttp(m));
     }
-    try testing.expectEqual(@as(usize, 0), @intFromEnum(RequestType.GET));
-    try testing.expectEqual(@as(usize, 1), @intFromEnum(RequestType.POST));
-    try testing.expectEqual(@as(usize, 2), @intFromEnum(RequestType.DELETE));
+    try testing.expectEqual(@as(usize, 0), @backingInt(RequestType.GET));
+    try testing.expectEqual(@as(usize, 1), @backingInt(RequestType.POST));
+    try testing.expectEqual(@as(usize, 2), @backingInt(RequestType.DELETE));
 }

@@ -160,5 +160,13 @@ def test_zip_package_is_deterministic_executable_and_moonraker_compatible(
             "asset_name": "phobos-arm-linux-musleabihf.zip",
         }
         assert archive.read(".version") == f"v{version}\n".encode()
+        license_bytes = archive.read("LICENSE")
+        assert license_bytes.startswith(
+            (root / "LICENSE").read_bytes() + b"\n\nThird-party notices"
+        )
+        assert b"Third-party notices" in license_bytes
+        assert b"SQLite amalgamation" in license_bytes
+        assert b"May you do good and not evil" in license_bytes
+        assert prepare.sqlite_version_and_hash(root)[1].encode() in license_bytes
     with pytest.raises(FileExistsError):
         prepare.package_zip(root, binary, first, version, "maci0/phobos")

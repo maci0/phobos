@@ -78,7 +78,7 @@ def package_zip(
         "phobos": (binary.read_bytes(), 0o755),
         "release_info.json": ((json.dumps(metadata, indent=2) + "\n").encode(), 0o644),
         ".version": (("v" + version + "\n").encode(), 0o644),
-        "LICENSE": ((root / "LICENSE").read_bytes(), 0o644),
+        "LICENSE": (sqlite_notice(root), 0o644),
     }
     with zipfile.ZipFile(
         destination, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9
@@ -90,6 +90,35 @@ def package_zip(
             entry.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(entry, content)
     return destination
+
+
+def sqlite_notice(root: Path) -> bytes:
+    """LICENSE + third-party notices for the release ZIP.
+
+    The ZIP must carry the GPL text and the SQLite public-domain
+    blessing so consumers can trace the vendored grant without a
+    checkout (the stripped binary alone carries neither).
+    """
+    sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
+    notice = (
+        b"Third-party notices\n"
+        b"===================\n"
+        b"\n"
+        b"SQLite amalgamation " + sqlite_ver.encode() + b" (vendor/sqlite/)\n"
+        b"SHA-256 (sqlite3.c): " + sqlite_hash.encode() + b"\n"
+        b"License: public domain (SQLite authors' dedication; see sqlite3.h)\n"
+        b"\n"
+        b"The author disclaims copyright to this source code. In place of\n"
+        b"a legal notice, here is a blessing:\n"
+        b"\n"
+        b"May you do good and not evil. May you find forgiveness for\n"
+        b"yourself and forgive others. May you share freely, never taking\n"
+        b"more than you give.\n"
+        b"\n"
+        b"This project is GPL-3.0-only; see LICENSE. SQLite's dedication is\n"
+        b"compatible with distribution under those terms.\n"
+    )
+    return (root / "LICENSE").read_bytes() + b"\n\n" + notice
 
 
 def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
