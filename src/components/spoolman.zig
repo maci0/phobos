@@ -706,8 +706,16 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     if (body) |b| if (jv.exceedsDepth(b, jv.max_value_depth)) return error.InvalidParams;
 
     if (!c.connected()) return errNotAvailable(alloc, use_v2);
-    const api_url = c.api_url orelse return errNotAvailable(alloc, use_v2);
+    // Off-Core handler: snapshot the URL under Core so a concurrent
+    // setServerUrl/deinit cannot free it mid-request.
     const io = c.io orelse return errNotAvailable(alloc, use_v2);
+    const api_url = (c.bus.core.run(io, struct {
+        fn snap(self: *SpoolmanCtx, a: std.mem.Allocator) ?[]u8 {
+            const u = self.api_url orelse return null;
+            return a.dupe(u8, u) catch null;
+        }
+    }.snap, .{ c, c.gpa }) orelse return errNotAvailable(alloc, use_v2));
+    defer c.gpa.free(api_url);
     const url = try alloc.print("{s}{s}{s}{s}", .{ api_url, path, if (query != null) "?" else "", query orelse "" });
     const payload: ?[]const u8 = if (body) |b| try std.json.Stringify.valueAlloc(alloc, b, .{}) else null;
     const response = proxyRequest(c.gpa, io, method, url, payload, alloc, proxy_timeout) catch |err| switch (err) {

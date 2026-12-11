@@ -48,12 +48,20 @@ pub const JobEvent = enum(u3) {
 pub const JobStateCtx = struct {
     gpa: std.mem.Allocator,
 
-    /// Owned snapshot, valid until the next update or deinit.
+    /// Owned snapshot. Readers copy under `mutex` (see getLastStats); raw
+    /// borrows are only safe for callers holding Core, which serializes
+    /// statusUpdate with them. The leaf mutex also covers the off-Core
+    /// analysis checkWritable read and the teardown handleServerExit read.
     last_print_stats: std.json.ObjectMap,
     stats_arenas: [2]std.heap.ArenaAllocator,
     active_arena: u1 = 0,
     active: std.atomic.Value(bool) = .init(false),
     last_event: JobEvent,
+    /// Leaf lock for `last_print_stats`/`last_event` snapshots. Never held
+    /// across history/job-queue callbacks or any other lock.
+    mutex: std.Io.Mutex = .init,
+    /// Threaded io for `mutex`; null in single-threaded tests (no locking).
+    io: ?std.Io = null,
 
     /// Cross-component pointers — set by App after init.
     history: ?*@import("history.zig").HistoryCtx = null,
@@ -89,7 +97,16 @@ pub const JobStateCtx = struct {
     /// forced error. Does NOT fire a JobEvent — the caller (klippy_connection
     /// or history) is responsible for calling the appropriate history handler
     /// (handleKlippyDisconnect / handleKlippyShutdown).
+    fn lock(self: *JobStateCtx) void {
+        if (self.io) |io| self.mutex.lockUncancelable(io);
+    }
+    fn unlock(self: *JobStateCtx) void {
+        if (self.io) |io| self.mutex.unlock(io);
+    }
+
     pub fn handleDisconnect(self: *JobStateCtx) void {
+        self.lock();
+        defer self.unlock();
         const state_val = self.last_print_stats.get("state") orelse return;
         if (state_val != .string) return;
         const state = state_val.string;
@@ -139,9 +156,11 @@ pub const JobStateCtx = struct {
                 new_ps.put(alloc, key, value) catch return;
             }
         }
+        self.lock();
         self.last_print_stats = new_ps;
         self.active_arena = next_arena;
         self.active.store(std.mem.eql(u8, new_state_str, "printing") or std.mem.eql(u8, new_state_str, "paused"), .release);
+        self.unlock();
 
         // Mirrors job_state.py _status_update, including standby events.
         if (emit_events and !std.mem.eql(u8, new_state_str, old_state_str)) {
@@ -158,7 +177,9 @@ pub const JobStateCtx = struct {
     }
 
     fn sendJobEvent(self: *JobStateCtx, event: JobEvent, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
+        self.lock();
         self.last_event = event;
+        self.unlock();
 
         // Notify History for live job tracking.
         if (self.history) |h| {
@@ -171,12 +192,39 @@ pub const JobStateCtx = struct {
         }
     }
 
+    /// Borrowed snapshot of the current stats. Only valid until the NEXT
+    /// updateStats (which recycles the inactive arena) — callers that need
+    /// the values beyond that must use `getLastStatsCopy` or dup under Core.
+    /// Mutations (statusUpdate/handleDisconnect) run under Core, so a Core
+    /// holder is safe; off-Core callers must not borrow (see analysis).
     pub fn getLastStats(self: *JobStateCtx) std.json.ObjectMap {
         return self.last_print_stats;
     }
 
+    /// Owned copy of the current stats, safe to use after further updates.
+    /// `alloc` owns the copy; free with `jv.free`.
+    pub fn getLastStatsCopy(self: *JobStateCtx, alloc: std.mem.Allocator) !std.json.ObjectMap {
+        self.lock();
+        defer self.unlock();
+        return (try jv.deepCopy(alloc, .{ .object = self.last_print_stats })).object;
+    }
+
     pub fn getLastEvent(self: *JobStateCtx) JobEvent {
+        self.lock();
+        defer self.unlock();
         return self.last_event;
+    }
+
+    /// Owned copy of the loaded filename, read atomically with the active
+    /// flag so a concurrent update cannot split the check from the read.
+    /// Returns null when not printing/paused or unnamed.
+    pub fn getLoadedFilename(self: *JobStateCtx, alloc: std.mem.Allocator) ?[]u8 {
+        self.lock();
+        defer self.unlock();
+        if (!self.active.load(.acquire)) return null;
+        const v = self.last_print_stats.get("filename") orelse return null;
+        if (v != .string or v.string.len == 0) return null;
+        return alloc.dupe(u8, v.string) catch null;
     }
 };
 

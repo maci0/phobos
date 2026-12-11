@@ -223,7 +223,7 @@ fn onKlippyState(ctx: *anyopaque, aio: std.Io, state: klippy_connection_componen
     app.mqtt_ctx.klippyState(state != .disconnected) catch |err|
         std.debug.print("phobos: warning: MQTT Klippy state: {}\n", .{err});
     app.spoolman_ctx.onKlippyStateLocked(state == .ready and app.spoolman_ctx.api_url != null);
-    app.analysis_ctx.klippy_ready = state == .ready;
+    app.analysis_ctx.klippy_ready.store(state == .ready, .release);
     app.paneldue.onState(state);
     app.power_ctx.onKlippyState(@tagName(state), clock.monotonicSeconds(aio));
     switch (state) {
@@ -2051,6 +2051,7 @@ pub const App = struct {
         // (read-only `off_core` methods skip it). Without this every JSON-RPC
         // method would run unlocked.
         self.dispatcher.setRuntime(self.core, io);
+        self.job_state_ctx.io = io;
         self.data_store_ctx.setIo(io);
         // Wire the live io into the spoolman component so it can emit
         // notify_active_spool_set to connected WebSocket clients.
@@ -4330,7 +4331,7 @@ test "Klippy frame entry point fans out owned component state and repeated extru
     try instance.klippy_ctx.dispatchFrame(aio,
         \\{"method":"process_status_update","params":{"eventtime":1,"status":{"webhooks":{"state":"ready"},"toolhead":{"position":[0,0,0,0]},"extruder":{"temperature":22},"print_stats":{"filename":"sample.gcode"}}}}
     );
-    try std.testing.expect(instance.analysis_ctx.klippy_ready);
+    try std.testing.expect(instance.analysis_ctx.klippy_ready.load(.acquire));
     try std.testing.expect(instance.mqtt_ctx.klippy_connected);
     try std.testing.expectEqual(@as(usize, 2), instance.mqtt_ctx.status.?.pending.len);
     try std.testing.expect(instance.spoolman_ctx.extrusion_initialized);
@@ -4350,7 +4351,7 @@ test "Klippy frame entry point fans out owned component state and repeated extru
     try instance.klippy_ctx.dispatchFrame(aio,
         \\{"method":"process_status_update","params":{"status":{"webhooks":{"state":"shutdown"}}}}
     );
-    try std.testing.expect(!instance.analysis_ctx.klippy_ready);
+    try std.testing.expect(!instance.analysis_ctx.klippy_ready.load(.acquire));
     try std.testing.expect(!instance.spoolman_ctx.klippy_ready);
     try std.testing.expect(instance.power_ctx.klippy_shutdown);
     try std.testing.expect(instance.mqtt_ctx.klippy_connected);
@@ -4603,7 +4604,7 @@ test "fuzz daemon Klippy fanout and internal method validation remain bounded" {
                 error.NotFound => {},
                 else => return err,
             };
-            try std.testing.expectEqual(state == .ready, instance.analysis_ctx.klippy_ready);
+            try std.testing.expectEqual(state == .ready, instance.analysis_ctx.klippy_ready.load(.acquire));
             try std.testing.expectEqual(data[2] & 1 != 0, instance.power_ctx.findDevice("psu").?.queued_on);
         }
     }.run, .{});

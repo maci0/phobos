@@ -52,7 +52,9 @@ pub const AnalysisCtx = struct {
     files: ?*const file_manager.FileCtx = null,
     /// Runtime handlers enter with Core held. Direct pre-runtime calls leave it null.
     core: ?*Core = null,
-    klippy_ready: bool = false,
+    /// Set under Core by onKlippyState; read under Core by handleDumpConfig.
+    /// Atomic so lock-free readers never tear it.
+    klippy_ready: std.atomic.Value(bool) = .init(false),
     runner: ?Runner = null,
     timeout: Io.Duration = default_estimator_timeout,
     command_mutex: Io.Mutex = .init,
@@ -314,10 +316,11 @@ fn checkWritable(ctx: *const AnalysisCtx, io: Io, path: file_manager.Resolved, s
     if (!path.root.full_access) return error.Forbidden;
     try files.checkInUse(path, false);
     const jobs = files.job_state orelse return;
-    if (!jobs.isActive()) return;
-    const loaded = jobs.getLastStats().get("filename") orelse return;
-    if (loaded != .string or loaded.string.len == 0) return;
-    const active_path = try rootPath(ctx, alloc, "gcodes", loaded.string);
+    // Off-Core read: take an owned copy so a concurrent status update cannot
+    // recycle the arenas backing the borrowed filename mid-check.
+    const loaded = jobs.getLoadedFilename(alloc) orelse return;
+    defer alloc.free(loaded);
+    const active_path = try rootPath(ctx, alloc, "gcodes", loaded);
     const active = active_path.openFile(io, alloc) catch return error.FileInUse;
     defer active.close(io);
     if ((try active.stat(io)).inode == (try source.stat(io)).inode) return error.FileInUse;
@@ -457,7 +460,7 @@ pub fn handleDumpConfig(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     defer ctx.end(io);
     if (!try ensureReady(ctx, io, alloc)) return error.EstimatorNotAvailable;
     if (ctx.core) |core| core.lock(io);
-    const ready = ctx.klippy_ready;
+    const ready = ctx.klippy_ready.load(.acquire);
     if (ctx.core) |core| core.unlock(io);
     if (!ready) return error.EstimatorKlippyNotReady;
     const path = if (dest) |name| try rootPath(ctx, alloc, "config", name) else try toolPath(ctx, alloc, default_config_name);
@@ -476,7 +479,7 @@ pub fn handleDumpConfig(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     try file.file.sync(io);
     if (ctx.core) |core| core.lock(io);
     defer if (ctx.core) |core| core.unlock(io);
-    if (!ctx.klippy_ready) return error.EstimatorKlippyNotReady;
+    if (!ctx.klippy_ready.load(.acquire)) return error.EstimatorKlippyNotReady;
     var current_parent = try path.parent(io, alloc, .{});
     defer current_parent.close(io);
     if ((try current_parent.dir.stat(io)).inode != (try parent.dir.stat(io)).inode) return error.Conflict;
@@ -686,7 +689,7 @@ test "analysis endpoints run native injected commands over private snapshots" {
     const unavailable = try mkParams(a, try ts.postJson(a, "/server/analysis/dump_config", "{}"));
     try testing.expectEqual(504, unavailable.object.get("error").?.object.get("code").?.integer);
     ts.app.core.lock(ts.io);
-    ts.app.analysis_ctx.klippy_ready = true;
+    ts.app.analysis_ctx.klippy_ready.store(true, .release);
     ts.app.core.unlock(ts.io);
     const dump = try mkParams(a, try ts.postJson(a, "/server/analysis/dump_config", "{\"dest_config\":\"/sub/printer.json/\"}"));
     const result = dump.object.get("result").?;
@@ -797,7 +800,7 @@ test "analysis validates runner JSON before returning or replacing a config" {
     };
     var backend: Backend = .{ .output = "[]" };
     ts.app.setAnalysisRunner(.{ .context = &backend, .run = Backend.run });
-    ts.app.analysis_ctx.klippy_ready = true;
+    ts.app.analysis_ctx.klippy_ready.store(true, .release);
     try ts.tmp.dir.writeFile(ts.io, .{ .sub_path = "config/retained.json", .data = "{\"old\":true}" });
     for ([_][]const u8{ "[]", "{", "\xff", "{\"sequences\":[]}", "{\"sequences\":[5]}" }) |output| {
         backend.output = output;
