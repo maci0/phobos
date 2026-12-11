@@ -109,6 +109,11 @@ pub const AuxField = struct {
     collected_count: usize = 0,
     total_maximum: f64 = 0,
     has_totals_value: bool = false,
+    /// Whether `total` was seeded by a finished job (min/max strategies).
+    /// `0` is a legitimate value, never a sentinel: seeding must not
+    /// depend on it, or a first job at 0 is overwritten by any later job
+    /// and negative-only maxima report 0.
+    total_seeded: bool = false,
     // Per-job accumulators (reset at job start):
     has_value: bool = false,
     count: u64 = 0,
@@ -202,13 +207,13 @@ pub const AuxField = struct {
             return;
         }
         switch (self.strategy) {
-            .maximum => if (!self.has_totals_value or v > self.total) {
+            .maximum => if (!self.has_value) {} else if (!self.total_seeded or v > self.total) {
                 self.total = v;
-                self.has_totals_value = true;
+                self.total_seeded = true;
             },
-            .minimum => if (!self.has_value) {} else if (!self.has_totals_value or v < self.total) {
+            .minimum => if (!self.has_value) {} else if (!self.total_seeded or v < self.total) {
                 self.total = v;
-                self.has_totals_value = true;
+                self.total_seeded = true;
             },
             else => self.total += v,
         }
@@ -456,6 +461,7 @@ pub const HistoryCtx = struct {
             f.total = 0;
             f.total_maximum = 0;
             f.has_totals_value = true;
+            f.total_seeded = false;
         }
     }
 
@@ -1285,6 +1291,71 @@ test "sensor history maximum starts from the first completed value even when neg
     field.record(-20);
     field.accumulateTotal();
     try testing.expectEqual(@as(f64, -10), field.total_maximum);
+    // After reset_totals the flag is cleared like a fresh field, so a
+    // negative first value seeds total_maximum instead of reporting 0.
+    field.has_totals_value = false;
+    field.total_maximum = 0;
+    field.resetJob();
+    field.record(-33);
+    field.accumulateTotal();
+    try testing.expectEqual(@as(f64, -33), field.total_maximum);
+}
+
+test "AuxField: minimum/maximum totals do not treat 0 as a sentinel" {
+    var mn: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .minimum };
+    mn.record(0);
+    mn.accumulateTotal();
+    mn.resetJob();
+    mn.record(5);
+    mn.accumulateTotal();
+    try testing.expectEqual(@as(f64, 0), mn.total);
+    mn.resetJob();
+    mn.record(-3);
+    mn.accumulateTotal();
+    try testing.expectEqual(@as(f64, -3), mn.total);
+
+    var mx: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .maximum };
+    mx.record(-10);
+    mx.accumulateTotal();
+    mx.resetJob();
+    mx.record(-20);
+    mx.accumulateTotal();
+    try testing.expectEqual(@as(f64, -10), mx.total);
+    mx.resetJob();
+    mx.record(-5);
+    mx.accumulateTotal();
+    try testing.expectEqual(@as(f64, -5), mx.total);
+
+    var empty: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .maximum };
+    empty.accumulateTotal();
+    try testing.expect(!empty.total_seeded);
+    empty.record(-7);
+    empty.accumulateTotal();
+    try testing.expectEqual(@as(f64, -7), empty.total);
+}
+
+test "fuzz AuxField minimum/maximum totals track true cross-job extremes" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [24]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            inline for (.{ AuxStrategy.minimum, AuxStrategy.maximum }) |strategy| {
+                var f: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = strategy };
+                var expected: ?f64 = null;
+                for (bytes) |b| {
+                    if (b & 1 == 0) {
+                        f.resetJob();
+                        continue;
+                    }
+                    const value: f64 = @as(f64, @floatFromInt(@as(i32, b) - 128));
+                    f.record(value);
+                    f.accumulateTotal();
+                    expected = if (expected) |e| if (strategy == .minimum) @min(e, value) else @max(e, value) else value;
+                    try testing.expectEqual(expected.?, f.total);
+                }
+            }
+        }
+    }.run, .{});
 }
 
 test "fuzz configured sensor trackers produce bounded history values and totals" {

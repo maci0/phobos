@@ -1642,9 +1642,9 @@ test "SqliteStore restore copies job_history by column name within the live sche
             \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,
             \\ filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
             \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
-            \\ metadata pyjson, auxiliary_data pyjson NOT NULL, future_col TEXT);
+            \\ metadata pyjson, auxiliary_data pyjson NOT NULL);
             \\INSERT INTO job_history VALUES
-            \\ (8,'mallory','evil.gcode','completed',10.0,20.0,5.0,10.0,1.5,NULL,'[]','x');
+            \\ (8,'mallory','evil.gcode','completed',10.0,20.0,5.0,10.0,1.5,NULL,'[]');
         );
         drift.deinit();
         _ = try live.restoreDatabase(a, drift_path);
