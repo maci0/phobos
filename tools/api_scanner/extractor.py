@@ -40,7 +40,9 @@ class Endpoint:
     transports: list[str]
     wrap_result: bool | None
     content_type: str | None
-    auth_required: bool | None
+    # bool, None (via _bool_kw), or the DYNAMIC sentinel when an `auth=`
+    # kwarg is present but not a literal bool (see _handle_endpoint).
+    auth_required: bool | None | str
     is_remote: bool
     debug_only: bool
     component: str

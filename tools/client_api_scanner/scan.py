@@ -32,9 +32,15 @@ from pathlib import Path
 import tree_sitter as ts
 
 
-def _lang(modname, attr="language"):
+def _lang(modname: str, attr: str = "language") -> ts.Language:
     mod = __import__(modname)
-    return ts.Language(getattr(mod, attr)())
+    # tree_sitter.Language(...) takes the PyCapsule from the language
+    # module's language*() factory; ty cannot see through getattr, so cast
+    # the capsule explicitly instead of letting it fall back to the
+    # deprecated int overload.
+    from typing import cast
+
+    return ts.Language(cast("object", getattr(mod, attr)()))
 
 
 # Per-language parsing spec. `callees` maps a send-method name to the positional

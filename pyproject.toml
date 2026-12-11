@@ -26,6 +26,10 @@ line-length = 88
 target-version = "py312"
 
 [tool.ruff.lint]
+# Every category below was verified clean on the PYTHON_LINT_FILES set in
+# scripts/check.sh (ruff check on that set passes with this select).
+# Categories not listed (S, D, EM, TRY003, PL*, PT, SLF, ...) still fire on
+# that set and need per-file fixes in their owning reviews before enabling.
 select = [
     "E",
     "W",
@@ -40,6 +44,20 @@ select = [
     "ASYNC",
     "C4",
     "RUF",
+    # bug-prone / correctness beyond defaults, proven clean on the linted set:
+    "BLE", # blind except
+    "C90", # complexity (mccabe)
+    "FA", # future annotations
+    "FBT", # boolean trap in function defs
+    "N", # naming
+    "PERF", # performance
+    "PGH", # pygrep-hooks (bare type: ignore)
+    "PLE", # pylint errors
+    "PLW", # pylint warnings
+    "PYI", # stub files
+    "TC", # flake8-type-checking
+    "TRY004", # prefer TypeError over ValueError for wrong type
+    "TRY201", # use raise without from inside except
 ]
 
 [tool.ty.analysis]

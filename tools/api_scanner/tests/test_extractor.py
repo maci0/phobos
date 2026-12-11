@@ -260,6 +260,7 @@ def test_flag_names_dynamic_operand():
             .named_children[0]      # expression_statement
             .named_children[0]      # assignment
             .child_by_field_name("right"))
+    assert node is not None
     assert ex._flag_names(node) == ["GET", DYNAMIC]
 
 

@@ -51,7 +51,13 @@ if ! command -v vegeta >/dev/null 2>&1; then
 fi
 
 echo "==> shellcheck"
-shellcheck -x scripts/*.sh tools/*.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
+# Every shell script in the tree, not a hand-maintained glob subset:
+# build-release.sh / install-vegeta.sh / setup-ci-zig.sh / test.sh were
+# previously omitted while check.sh itself and the perf harness were linted.
+# -x follows sourced helpers (common.sh); rg --files keeps this in step
+# with new scripts instead of a glob that silently misses subdirectories.
+mapfile -t SHELL_SCRIPTS < <(rg --files scripts tools .github | rg '\.sh$' | LC_ALL=C sort)
+shellcheck -x "${SHELL_SCRIPTS[@]}"
 
 echo "==> timing scripts build the shipped mode"
 # Benchmark/profile/memory scripts take speed-dependent figures; a
@@ -104,6 +110,16 @@ PYTHON_LINT_FILES=(
     scripts/python-memory.py
 )
 
+# Type-checked (ty) but not yet ruff/black-gated: api_scanner /
+# client_api_scanner carry 300+ pre-existing ruff violations (UP006, E501,
+# ...) owned by code-review. Their ty diagnostics are fixed, so gating ty
+# here ratchets type coverage without mass-reformatting. Promote a tree
+# into PYTHON_LINT_FILES once its ruff/black findings are cleared.
+PYTHON_TY_FILES=(
+    tools/api_scanner
+    tools/client_api_scanner
+)
+
 echo "==> Ruff"
 uv run --locked ruff check "${PYTHON_LINT_FILES[@]}"
 
@@ -111,7 +127,7 @@ echo "==> Black"
 uv run --locked black --check "${PYTHON_LINT_FILES[@]}"
 
 echo "==> ty"
-uv run --locked ty check "${PYTHON_LINT_FILES[@]}"
+uv run --locked ty check "${PYTHON_LINT_FILES[@]}" "${PYTHON_TY_FILES[@]}"
 
 echo "==> perf-harness smoke"
 timeout 90 bash tools/perf_harness/tests/smoke.sh

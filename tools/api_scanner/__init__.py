@@ -5,9 +5,18 @@ into a deterministic, diffable JSON artifact so phobos can track API drift when
 the vendored Moonraker is bumped.
 """
 
-from .scanner import scan  # noqa: F401
-from .differ import diff, has_drift, render  # noqa: F401
-from .coverage import compute_coverage, format_summary, format_missing  # noqa: F401
+# Re-exported via __all__ below, so no F401 noqa is needed (RUF100: the
+# previous bare suppressions were stale once __all__ listed these names).
+from .coverage import compute_coverage, format_missing, format_summary
+from .differ import diff, has_drift, render
+from .scanner import scan
 
-__all__ = ["scan", "diff", "has_drift", "render",
-           "compute_coverage", "format_summary", "format_missing"]
+__all__ = [
+    "compute_coverage",
+    "diff",
+    "format_missing",
+    "format_summary",
+    "has_drift",
+    "render",
+    "scan",
+]
