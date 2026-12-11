@@ -246,7 +246,8 @@ pub const MachineCtx = struct {
     };
 
     /// Map a systemctl state string to an interned (static) slice. Returns
-    /// "unknown" for states not in the known set.
+    /// "unknown" for states not in the known set. Callers strip a trailing
+    /// CR (CRLF output) via trimCr before lookup.
     fn internState(state: []const u8) []const u8 {
         return state_intern_map.get(state) orelse "unknown";
     }
@@ -1315,7 +1316,7 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
 
     // One "ActiveState\nSubState" block per service, separated by a blank
     // line. Moonraker splits on "\n\n".
-    var svc_blocks = std.mem.splitSequence(u8, std.mem.trim(u8, result.stdout, "\r\n"), if (provider == .systemd) "\n\n" else "\n");
+    var svc_blocks = std.mem.splitSequence(u8, std.mem.trim(u8, result.stdout, "\r\n"), svcSeparator(provider, result.stdout));
     for (ctx.services.keys(), ctx.services.values()) |name, *entry| {
         const block = svc_blocks.next() orelse break;
         const active, const sub = if (provider == .supervisord) supervisorState(block) else state: {
@@ -1323,7 +1324,7 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
             const active_line = lines.next() orelse continue;
             const sub_line = lines.next() orelse continue;
             if (active_line.len == 0) continue;
-            break :state .{ MachineCtx.internState(active_line), MachineCtx.internState(sub_line) };
+            break :state .{ MachineCtx.internState(trimCr(active_line)), MachineCtx.internState(trimCr(sub_line)) };
         };
         if (std.mem.eql(u8, entry.active_state, active) and std.mem.eql(u8, entry.sub_state, sub)) continue;
         entry.* = .active(active, sub);
@@ -1791,6 +1792,20 @@ fn optimisticState(action: ServiceAction) struct { []const u8, []const u8 } {
     };
 }
 
+/// Strip trailing CR left by CRLF line splitting; state must still intern.
+fn trimCr(line: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, line, "\r");
+}
+
+/// Block separator for `systemctl show --value` multi-service output:
+/// blank-line separated records; accept CRLF ("\r\n\r\n") if present.
+fn svcSeparator(provider: Provider, stdout: []const u8) []const u8 {
+    if (provider != .systemd) return "\n";
+    if (std.mem.indexOf(u8, stdout, "\n\n") != null) return "\n\n";
+    if (std.mem.indexOf(u8, stdout, "\r\n\r\n") != null) return "\r\n\r\n";
+    return "\n\n";
+}
+
 /// Parse `supervisorctl status <name>` output → (active_state, sub_state). The
 /// state is the second whitespace-separated token (RUNNING/STOPPED/STARTING/…).
 fn supervisorState(out: []const u8) struct { []const u8, []const u8 } {
@@ -1853,8 +1868,8 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
                 var lines = std.mem.splitScalar(u8, show.stdout, '\n');
                 const active_line = lines.next() orelse "";
                 const sub_line = lines.next() orelse "";
-                new_active = if (active_line.len > 0) MachineCtx.internState(active_line) else "unknown";
-                new_sub = if (sub_line.len > 0) MachineCtx.internState(sub_line) else "unknown";
+                new_active = if (active_line.len > 0) MachineCtx.internState(trimCr(active_line)) else "unknown";
+                new_sub = if (sub_line.len > 0) MachineCtx.internState(trimCr(sub_line)) else "unknown";
             } else |_| {}
         },
         .supervisord => {
@@ -3471,6 +3486,11 @@ test "providerKind + supervisorState parsing" {
     try testing.expectEqual(Provider.supervisord, providerKind("supervisord_cli"));
     try testing.expectEqual(Provider.simple, providerKind("simple"));
     try testing.expectEqual(Provider.none, providerKind("none"));
+    // CRLF line endings must not poison systemctl state lookup: "active\r"
+    // is not a known state and would silently degrade to "unknown".
+    try testing.expectEqualStrings("active", MachineCtx.internState(trimCr("active\r")));
+    try testing.expectEqualStrings("running", MachineCtx.internState(trimCr("running\r")));
+    try testing.expectEqualStrings("unknown", MachineCtx.internState("bogus"));
     const run = supervisorState("klipper                          RUNNING   pid 1, uptime 0:00:05");
     try testing.expectEqualStrings("active", run[0]);
     try testing.expectEqualStrings("running", run[1]);

@@ -403,7 +403,12 @@ step_start "Ruff (F,E9 floor on the uncovered-named tree)"
 uv run --locked ruff check --select F,E9 tools conformance scripts/python-memory.py
 
 step_start "perf-harness smoke"
-timeout 90 bash tools/perf_harness/tests/smoke.sh
+# GNU timeout is absent on some BSD/macOS hosts; probe, else run direct.
+if command -v timeout >/dev/null 2>&1; then
+    timeout 90 bash tools/perf_harness/tests/smoke.sh
+else
+    bash tools/perf_harness/tests/smoke.sh
+fi
 
 step_start "backup sample-restore verification (both backends)"
 # A backup never restored is a hypothesis (docs/BACKUP_RESTORE.md).

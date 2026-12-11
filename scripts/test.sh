@@ -61,7 +61,13 @@ mode=${1:-Debug}
 prefix=".scratch/tests-$mode"
 # No -j cap (see scripts/check.sh): zig defaults to all cores; -j2 was
 # measured slower cold with no recorded rationale.
-timeout 600 "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
+# GNU timeout (Linux/coreutils); BSD/macOS may lack it — feature-probe,
+# else run unbounded (the build itself is the bound that matters here).
+if command -v timeout >/dev/null 2>&1; then
+    timeout 600 "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
+else
+    "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
+fi
 # Tee to a log so skipped tests are counted, not just printed: the summary
 # line ("N passed; M skipped; 0 failed") is the runner's own count. In strict
 # mode (CI) any skip beyond the documented real-Klippy gate fails the run —
@@ -70,7 +76,11 @@ timeout 600 "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --pref
 log=".scratch/tests-$mode.log"
 start=$SECONDS
 set +e
-timeout 600 "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
+if command -v timeout >/dev/null 2>&1; then
+    timeout 600 "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
+else
+    "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
+fi
 rc=${PIPESTATUS[0]}
 set -e
 elapsed=$((SECONDS - start))

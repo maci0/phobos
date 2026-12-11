@@ -931,6 +931,13 @@ test "analysis version tokens and footer choose the last identifier in the last6
     const version = (try processedVersion(testing.io, file, testing.allocator)).?;
     defer testing.allocator.free(version);
     try testing.expectEqualStrings("v2.4", version);
+    // CRLF G-code (sliced/edited on Windows): token must stay clean.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crlf.gcode", .data = "; Processed by klipper_estimator v2.4\r\n" });
+    const crlf_file = try tmp.dir.openFile(testing.io, "crlf.gcode", .{});
+    defer crlf_file.close(testing.io);
+    const crlf_version = (try processedVersion(testing.io, crlf_file, testing.allocator)).?;
+    defer testing.allocator.free(crlf_version);
+    try testing.expectEqualStrings("v2.4", crlf_version);
     var padding: [footer_bytes + 128]u8 = @splat('x');
     const marker = "; Processed by klipper_estimator v3.0\n";
     @memcpy(padding[0..marker.len], marker);
