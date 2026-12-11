@@ -71,7 +71,18 @@ const PendingReport = struct {
 };
 
 const ReportClaim = struct { id: i64, used: f64, token: u64 };
-const ReportResult = enum { sent, retry, missing };
+/// `uncertain` = the request may have been applied but its reply was lost
+/// (timeout/cancel/connection drop mid-response). PUT /v1/spool/{id}/use is a
+/// delta increment with no server dedup key, so re-sending would double-count;
+/// the claim is dropped (at-most-once) instead of re-queued.
+const ReportResult = enum { sent, retry, missing, uncertain };
+
+/// Whether a transport error from the usage report proves Spoolman did not
+/// apply the delta, so the claim may be re-queued. Only a connect refusal
+/// (request never sent) qualifies; every other outcome is ambiguous.
+fn reportRetryable(err: anyerror) bool {
+    return err == error.ConnectionRefused;
+}
 
 /// Methods the proxy forwards (spoolman.py `_proxy_spoolman_request`).
 const proxy_methods = std.StaticStringMap(std.http.Method).initComptime(.{
@@ -394,7 +405,7 @@ pub const SpoolmanCtx = struct {
         switch (result) {
             .missing => return self.forgetMissingSpoolLocked(claim.id),
             .retry => report.used += claim.used,
-            .sent => {},
+            .sent, .uncertain => {},
         }
         report.in_flight = null;
         self.removeEmptyReport(claim.id);
@@ -430,6 +441,13 @@ pub const SpoolmanCtx = struct {
             };
             const response = proxyRequest(self.gpa, io, .PUT, url, payload.buffered(), alloc, proxy_timeout) catch |err| {
                 self.logReportError(err);
+                // Ambiguous outcome: Spoolman may already have applied this
+                // delta. Re-queueing would double-count on the next cycle, so
+                // only a proven-unsent request (connect refused) is retried;
+                // anything else settles the claim as uncertain (dropped).
+                if (!reportRetryable(err)) {
+                    self.bus.core.run(io, finishReportLocked, .{ self, claim, .uncertain }) catch {};
+                }
                 continue;
             };
             const result: ReportResult = if (response.status == 404) .missing else if (response.status < 200 or response.status >= 300) .retry else .sent;
@@ -2230,7 +2248,7 @@ test "fuzz Spoolman report transitions retain finite bounded usage" {
                 ctx.pending_reports.getPtr(id).?.used += @floatFromInt(smith.valueRangeAtMostWithHash(u16, 0, 1000, step * 3 + 1));
                 const count = ctx.claimReportsLocked(&batch);
                 for (batch[0..count]) |claim| {
-                    const result: ReportResult = @fromBackingInt(@intCast(smith.valueRangeAtMostWithHash(u8, 0, 2, step * 3 + 2)));
+                    const result: ReportResult = @fromBackingInt(@intCast(smith.valueRangeAtMostWithHash(u8, 0, 3, step * 3 + 2)));
                     try ctx.finishReportLocked(claim, result);
                 }
                 ctx.restoreReportsLocked(batch[0..count]);
@@ -2247,7 +2265,49 @@ test "fuzz Spoolman report transitions retain finite bounded usage" {
     }.run, .{});
 }
 
-/// Local HTTP/WebSocket fixture; all workers use the runtime allocator.
+test "reportRetryable: only a proven-unsent request may be re-queued" {
+    // PUT /v1/spool/{id}/use is a delta increment with no dedup key: an
+    // ambiguous outcome (timeout/cancel/lost reply) may already have been
+    // applied server-side, so re-sending would double-count the delta.
+    try testing.expect(reportRetryable(error.ConnectionRefused));
+    for ([_]anyerror{
+        error.Timeout,
+        error.Canceled,
+        error.ConnectionTimedOut,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.HttpConnectionClosing,
+        error.EndOfStream,
+        error.OutOfMemory,
+    }) |err| try testing.expect(!reportRetryable(err));
+}
+
+test "finishReportLocked uncertain: settled once, never re-queued or finishable twice" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var nb = NullBus.init(testing.allocator);
+    var ctx = try makeCtx(testing.allocator, &mem, &nb);
+    defer ctx.deinit();
+    try ctx.setSpoolId(9);
+    ctx.pending_reports.getPtr(9).?.used = 12;
+    var batch: [max_pending_spools]ReportClaim = undefined;
+    const count = ctx.claimReportsLocked(&batch);
+    try testing.expectEqual(@as(usize, 1), count);
+    try testing.expectEqual(@as(f64, 0), ctx.pending_reports.get(9).?.used);
+    // Claim already in flight: a second claim must not take it again.
+    try testing.expectEqual(@as(usize, 0), ctx.claimReportsLocked(&batch));
+    // Ambiguous outcome settles the claim; the delta is not re-queued.
+    try ctx.finishReportLocked(batch[0], .uncertain);
+    try testing.expectEqual(@as(f64, 0), ctx.pending_reports.get(9).?.used);
+    try testing.expect(ctx.pending_reports.get(9).?.in_flight == null);
+    // Re-running the deferred restore (the normal reportExtrusion exit path)
+    // must not resurrect the settled claim.
+    ctx.restoreReportsLocked(batch[0..count]);
+    try testing.expectEqual(@as(f64, 0), ctx.pending_reports.get(9).?.used);
+    try testing.expect(ctx.pending_reports.get(9).?.in_flight == null);
+}
+
+/// Local HTTP/WebSocket fixture (all workers use the runtime allocator).
 const ReportPeer = struct {
     mutex: std.Io.Mutex = .init,
     uses: [16]f64 = @splat(0),
@@ -2393,7 +2453,7 @@ test "Spoolman live reporter retries, obeys sync rate and validates on reconnect
     try testing.expect(!peer.failed.load(.acquire));
 }
 
-test "Spoolman cancellation restores an in-flight report and permits Core updates" {
+test "Spoolman cancellation settles an in-flight report as uncertain and permits Core updates" {
     const alloc = std.heap.smp_allocator;
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
@@ -2430,7 +2490,10 @@ test "Spoolman cancellation restores an in-flight report and permits Core update
     const start = std.Io.Clock.Timestamp.now(io, .awake);
     ctx.stopWs();
     try testing.expect(start.untilNow(io).raw.toMilliseconds() < 1000);
-    try testing.expectEqual(@as(f64, 12), ctx.pending_reports.get(4).?.used);
+    // The stalled PUT may already have been applied server-side, so its
+    // delta settles as uncertain instead of being re-queued; only extrusion
+    // recorded after the claim survives locally.
+    try testing.expectEqual(@as(f64, 2), ctx.pending_reports.get(4).?.used);
     try testing.expect(ctx.pending_reports.get(4).?.in_flight == null);
     // A 404 from a usage update also drops the queue and persisted selection.
     peer.missing.store(true, .release);
