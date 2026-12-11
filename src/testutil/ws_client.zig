@@ -1087,7 +1087,9 @@ test "WS: webcam POST item emits notify_webcams_changed" {
     try std.testing.expectEqual(@as(usize, 1), params.items.len);
     // Payload is {"webcams": [...]}
     const webcams = params.items[0].object.get("webcams").?.array;
-    try std.testing.expect(webcams.items.len >= 1);
+    // Exact: one test_cam was created; >=1 passed even if a duplicate
+    // webcam entry leaked into the notification.
+    try std.testing.expectEqual(@as(usize, 1), webcams.items.len);
     try std.testing.expectEqualStrings("test_cam", webcams.items[0].object.get("name").?.string);
 }
 

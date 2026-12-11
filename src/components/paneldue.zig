@@ -877,8 +877,10 @@ test "secondsLeft: non-finite reads 0, huge estimates saturate" {
     try testing.expectEqual(@as(i64, 0), secondsLeft(-std.math.inf(f64)));
     try testing.expectEqual(@as(i64, 90), secondsLeft(90.9));
     try testing.expectEqual(@as(i64, -90), secondsLeft(-90.9));
-    try testing.expect(secondsLeft(1e30) > 0);
-    try testing.expect(secondsLeft(-1e30) < 0);
+    // Exact clamp bounds: a loose >0/<0 would pass 1 (no saturation) or
+    // maxInt (overflow past the documented 9.22e18 clamp).
+    try testing.expectEqual(@as(i64, 9_220_000_000_000_000_000), secondsLeft(1e30));
+    try testing.expectEqual(@as(i64, -9_220_000_000_000_000_000), secondsLeft(-1e30));
 }
 extern "c" fn phobos_local_ctime(seconds: i64, buffer: [*]u8, capacity: usize) usize;
 

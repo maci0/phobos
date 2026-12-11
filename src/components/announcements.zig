@@ -1121,7 +1121,9 @@ test "handleListFeeds: returns built-in feeds" {
 
     const result = try handleListFeeds(@ptrCast(&ctx), .null, a);
     const feeds = result.object.get("feeds").?.array;
-    try testing.expect(feeds.items.len >= 2);
+    // Exact: empty store lists only the two built-ins. >=2 passed even if a
+    // duplicate "moonraker" entry crept in (found_mr/found_kl below still pass).
+    try testing.expectEqual(@as(usize, 2), feeds.items.len);
     var found_mr = false;
     var found_kl = false;
     for (feeds.items) |f| {
@@ -1179,7 +1181,8 @@ test "handleList: empty store returns empty entries and built-in feeds" {
 
     const result = try handleList(@ptrCast(&ctx), .null, a);
     try testing.expectEqual(@as(usize, 0), result.object.get("entries").?.array.items.len);
-    try testing.expect(result.object.get("feeds").?.array.items.len >= 2);
+    // Exact built-in count, as in handleListFeeds test above.
+    try testing.expectEqual(@as(usize, 2), result.object.get("feeds").?.array.items.len);
 }
 
 test "handleList: unreadable store errors instead of reporting no entries" {

@@ -2084,7 +2084,11 @@ test "SqliteStore: insert/get/update/delete + persistence (in-file)" {
         defer s.deinit();
         try testing.expectEqual(@as(i64, 4), (try s.getItem(a, "moonraker", "file_manager.metadata_version")).?.integer);
         const names = try s.listNamespaces(a);
-        try testing.expect(names.len >= 1);
+        // Exact: only "moonraker" was inserted. len>=1 passed even if
+        // listNamespaces returned a wrong/garbage namespace (e.g. a
+        // column-offset bug), which backup/restore would then act on.
+        try testing.expectEqual(@as(usize, 1), names.len);
+        try testing.expectEqualStrings("moonraker", names[0]);
         const removed = try s.deleteItem(a, "moonraker", "instance_id");
         try testing.expectEqualStrings("abc", removed.string);
         try testing.expect((try s.getItem(a, "moonraker", "instance_id")) == null);

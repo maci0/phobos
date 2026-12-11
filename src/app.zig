@@ -2524,7 +2524,16 @@ test "setConfig loads trusted clients, update sources, and feather_updates" {
 
     const status = try feather_updates_component.statusResponse(&app.feather, arena.allocator(), 3);
     try std.testing.expectEqual(@as(i64, 3), status.object.get("token").?.integer);
-    try std.testing.expect(status.object.get("error").?.string.len > 0 or status.object.get("installed_version") != null);
+    // Config points forge-x at /no/such/forge-x, so buildGitStatus leaves
+    // version/remote_version at "?"; forgeXUpdateSnapshot rejects "?" via
+    // versionOf, so statusResponse must take its error branch with that
+    // exact message and no snapshot keys. The old `error.len>0 or
+    // installed_version!=null` passed on either branch, hiding a regression
+    // that returned an empty error with no snapshot (updateResponse would
+    // then misread it as a valid, empty offer).
+    try std.testing.expectEqualStrings("InvalidStatus", status.object.get("error").?.string);
+    try std.testing.expect(status.object.get("installed_version") == null);
+    try std.testing.expect(status.object.get("available") == null);
 
     const Rec = struct {
         method: []const u8 = "",
