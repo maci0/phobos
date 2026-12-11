@@ -223,6 +223,10 @@ pub const HistoryCtx = struct {
     /// read by Core-locked handlers (e.g. reset_totals); guard with
     /// cur_job_mutex to avoid a torn read.
     current_job_id: ?u64,
+    /// Filename of the current job, owned by `gpa`; null with no job. Lets a
+    /// replayed `started` for the same job be recognized (see onJobStateChanged).
+    /// Guarded by `cur_job_mutex` together with `current_job_id`.
+    current_filename: ?[]u8 = null,
     /// Guards `current_job_id`. No-op when io is unset — see getCurrentJobId.
     cur_job_mutex: std.Io.Mutex = .init,
     /// Guards the *values* of `aux_fields` (the list itself is registered once at
@@ -264,6 +268,28 @@ pub const HistoryCtx = struct {
         if (self.io) |io| self.cur_job_mutex.lockUncancelable(io);
         defer if (self.io) |io| self.cur_job_mutex.unlock(io);
         self.current_job_id = v;
+        if (v == null) {
+            if (self.current_filename) |f| self.gpa.free(f);
+            self.current_filename = null;
+        }
+    }
+
+    /// Record the current job's filename (owned copy). No-op on allocation
+    /// failure — the replay guard then simply never matches.
+    fn setCurrentFilename(self: *HistoryCtx, filename: []const u8) void {
+        const owned = self.gpa.dupe(u8, filename) catch return;
+        if (self.io) |io| self.cur_job_mutex.lockUncancelable(io);
+        defer if (self.io) |io| self.cur_job_mutex.unlock(io);
+        if (self.current_filename) |old| self.gpa.free(old);
+        self.current_filename = owned;
+    }
+
+    fn isCurrentJob(self: *HistoryCtx, filename: []const u8) bool {
+        if (self.io) |io| self.cur_job_mutex.lockUncancelable(io);
+        defer if (self.io) |io| self.cur_job_mutex.unlock(io);
+        if (self.current_job_id == null) return false;
+        const cur = self.current_filename orelse return false;
+        return std.mem.eql(u8, cur, filename);
     }
 
     /// Serialize access to the aux-field value accumulators (no-op when io unset).
@@ -275,6 +301,8 @@ pub const HistoryCtx = struct {
     }
 
     pub fn deinit(self: *HistoryCtx) void {
+        if (self.current_filename) |f| self.gpa.free(f);
+        self.current_filename = null;
         self.truncateAuxFields(0);
         self.aux_fields.deinit(self.gpa);
     }
@@ -439,6 +467,15 @@ pub const HistoryCtx = struct {
                 self.aux_paused = event == .paused;
             },
             .started => {
+                // A replayed `started` for the job already in progress (duplicate
+                // status delivery) must not cancel it, recount total_jobs or
+                // reset aux accumulators: recognize it by filename and keep
+                // the existing record. A different filename is a new job.
+                const new_fn: []const u8 = if (new_ps.get("filename")) |v| switch (v) {
+                    .string => |s| s,
+                    else => "unknown",
+                } else "unknown";
+                if (self.isCurrentJob(new_fn)) return;
                 // Finish any previous in-progress job.
                 if (self.getCurrentJobId() != null) self.finishOrWarn("cancelled", prev_ps);
                 self.addJob(new_ps) catch |err|
@@ -542,6 +579,7 @@ pub const HistoryCtx = struct {
         // insert would leave current_job_id pointing at a record finishJob can
         // never load, silently dropping the subsequent finish.
         self.setCurrentJobId(job_id_u64);
+        self.setCurrentFilename(filename);
 
         // Update totals.
         self.incrementTotalJobs(a) catch |err|
@@ -2093,6 +2131,40 @@ test "finishJob is idempotent: a second finish does not double-count totals" {
     try testing.expectEqual(@as(f64, 90), totals.object.get("total_print_time").?.float);
     try testing.expectEqual(@as(f64, 5), totals.object.get("total_filament_used").?.float);
     try testing.expectEqual(@as(f64, 10), ctx.aux_fields.items[0].total);
+}
+
+test "started replay: duplicate started for same job does not cancel, recount or reset aux" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    defer ctx.deinit();
+    try ctx.registerAuxField("chamber", "energy", "power", "W", .accumulate);
+    var ps: std.json.ObjectMap = .empty;
+    try ps.put(a, "filename", .{ .string = "twice.gcode" });
+    try ps.put(a, "state", .{ .string = "printing" });
+    try ps.put(a, "total_duration", .{ .float = 5.0 });
+    ctx.onJobStateChanged(JobEvent.started, .empty, ps);
+    const first_id = ctx.current_job_id.?;
+    ctx.recordAuxValue("chamber", "power", 10);
+    // Exact replay of the same started event (redelivery / duplicate status).
+    ctx.onJobStateChanged(JobEvent.started, ps, ps);
+    try testing.expectEqual(first_id, ctx.current_job_id.?);
+    const totals0 = try loadTotals(&ctx, a);
+    try testing.expectEqual(@as(f64, 1), totals0.object.get("total_jobs").?.float);
+    const mid = try ctx.store.getItem(a, "history", "000001");
+    try testing.expectEqualStrings("in_progress", mid.?.object.get("status").?.string);
+    // Finish once; aux recorded before the replay must survive.
+    ctx.recordAuxValue("chamber", "power", 5);
+    var ps_done: std.json.ObjectMap = .empty;
+    try ps_done.put(a, "filename", .{ .string = "twice.gcode" });
+    try ps_done.put(a, "total_duration", .{ .float = 100.0 });
+    ctx.onJobStateChanged(JobEvent.complete, ps, ps_done);
+    try testing.expectEqual(@as(f64, 15), ctx.aux_fields.items[0].total);
+    try testing.expectEqual(@as(f64, 1), (try loadTotals(&ctx, a)).object.get("total_jobs").?.float);
 }
 
 test "handleKlippyShutdown with no in-progress job is no-op" {
