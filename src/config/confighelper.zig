@@ -324,11 +324,9 @@ pub const ConfigParser = struct {
     ) ConfigError!void {
         const dir_path = std.fs.path.dirname(base_file) orelse ".";
 
-        var base_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const base_path: []const u8 = if (std.fs.path.isAbsolute(glob_pat))
-            glob_pat
-        else
-            std.mem.print(&base_path_buf, "{s}/{s}", .{ dir_path, glob_pat }) catch return ConfigError.ParseError;
+        const base_path_owned: ?[]u8 = if (std.fs.path.isAbsolute(glob_pat)) null else std.fs.path.join(self.alloc, &.{ dir_path, glob_pat }) catch return ConfigError.OutOfMemory;
+        defer if (base_path_owned) |p| self.alloc.free(p);
+        const base_path: []const u8 = base_path_owned orelse glob_pat;
 
         var paths = globExpandIo(self.alloc, io, base_path) catch |err| return switch (err) {
             error.OutOfMemory => ConfigError.OutOfMemory,

@@ -1855,9 +1855,11 @@ pub const App = struct {
             else => return err,
         };
         if (seconds <= 0) return error.InvalidValue;
-        const bin = try self.alloc.print("{s}/tools/klipper_estimator/klipper_estimator_{s}", .{ self.datadir, plat });
+        const bin_name = try std.fmt.allocPrint(self.alloc, "klipper_estimator_{s}", .{plat});
+        defer self.alloc.free(bin_name);
+        const bin = try std.fs.path.join(self.alloc, &.{ self.datadir, "tools", "klipper_estimator", bin_name });
         errdefer self.alloc.free(bin);
-        var cfg_path = try self.alloc.print("{s}/tools/klipper_estimator/default_estimator_cfg.json", .{self.datadir});
+        var cfg_path = try std.fs.path.join(self.alloc, &.{ self.datadir, "tools", "klipper_estimator", "default_estimator_cfg.json" });
         errdefer self.alloc.free(cfg_path);
         if (cfg.get("analysis", "estimator_config")) |rel| {
             const trimmed = std.mem.trim(u8, rel, " \t/");

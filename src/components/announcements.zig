@@ -313,7 +313,8 @@ pub const AnnouncementsCtx = struct {
         var changed = false;
         for (names) |name| {
             if (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            const path = try arena.print("{s}/{s}.xml", .{ folder, name });
+            const filename = try arena.print("{s}.xml", .{name});
+            const path = try std.fs.path.join(arena, &.{ folder, filename });
             var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue;
             defer file.close(io);
             const stat = file.stat(io) catch continue;
