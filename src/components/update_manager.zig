@@ -2047,11 +2047,14 @@ test "updateGit stores failure detail cut on a UTF-8 boundary" {
     // must not split a multi-byte sequence.
     var repo = try TestRepo.init();
     defer repo.deinit();
-    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &.{}, .bus = null };
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &.{}, .bus = null, .io = testing.io };
     // Remove the fixture identity so `commit` fails with error output.
-    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.name" }, null));
-    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.email" }, null));
-    try testing.expectError(error.GitFailed, updateGit(&ctx, testing.allocator, repo.path, &.{ "commit", "--allow-empty", "-m", "x" }));
+    // `--unset` exits 5 when the key is absent (identity was passed via -c,
+    // not stored), and a global identity on the host would still satisfy
+    // `commit`; pin empty values so the command fails deterministically.
+    _ = gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.name" }, null);
+    _ = gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "--unset", "user.email" }, null);
+    try testing.expectError(error.GitFailed, updateGit(&ctx, testing.allocator, repo.path, &.{ "-c", "user.name=", "-c", "user.email=", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "x" }));
     defer ctx.deinit();
     const stored = (try ctx.copyGitFailure(testing.allocator)).?;
     defer testing.allocator.free(stored);

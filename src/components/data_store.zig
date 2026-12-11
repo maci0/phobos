@@ -180,9 +180,11 @@ pub const DataStoreCtx = struct {
 
     /// `[data_store] gcode_store_size`. Keeps the newest entries that fit.
     pub fn setGcodeStoreSize(self: *DataStoreCtx, capacity: usize) !void {
-        const io = self.io orelse return error.IoNotSet;
-        self.gcode_mutex.lockUncancelable(io);
-        defer self.gcode_mutex.unlock(io);
+        // Config is applied before setIo (App.setConfig runs at startup,
+        // setIo in httpServer wiring). Without io no other thread can be
+        // running, so the leaf lock is skipped like in pushGcode*.
+        if (self.io) |io| self.gcode_mutex.lockUncancelable(io);
+        defer if (self.io) |io| self.gcode_mutex.unlock(io);
         if (capacity == 0 or capacity == self.gcode_ring.entries.buffer.len) return;
         var next = try GcodeRingBuffer.init(self.gpa, capacity);
         errdefer next.deinit();
@@ -197,9 +199,9 @@ pub const DataStoreCtx = struct {
     /// `[data_store] temperature_store_size`. Drops samples already stored.
     pub fn setTemperatureStoreSize(self: *DataStoreCtx, capacity: usize) !void {
         if (capacity == 0 or capacity > max_store_capacity) return error.InvalidCapacity;
-        const io = self.io orelse return error.IoNotSet;
-        self.temp_mutex.lockUncancelable(io);
-        defer self.temp_mutex.unlock(io);
+        // See setGcodeStoreSize: config applies before setIo.
+        if (self.io) |io| self.temp_mutex.lockUncancelable(io);
+        defer if (self.io) |io| self.temp_mutex.unlock(io);
         if (capacity == self.temp_capacity) return;
         var it = self.sensors.valueIterator();
         while (it.next()) |sensor| {
@@ -1059,7 +1061,12 @@ test "fuzz temperature sampling: bounded rings retain cached fields" {
             try testing.expectEqual(s.temperatures.values.len, s.powers.values.len);
             try testing.expectEqual(@as(usize, 0), s.speeds.values.buffer.len);
             try testing.expect(ctx.sampler_thread == null);
-            try testing.expectError(error.IoNotSet, ctx.startSampler());
+            // io is set (synchronous sampling path above), so startSampler
+            // is allowed to spawn; stop it again so deinit stays clean.
+            try ctx.startSampler();
+            try testing.expect(ctx.sampler_thread != null);
+            ctx.stopSampler();
+            try testing.expect(ctx.sampler_thread == null);
         }
     }.run, .{});
 }
