@@ -2231,13 +2231,33 @@ const DevLink = struct { link: []const u8, target_base: []const u8 };
 /// Returns an empty slice when the directory is absent.
 fn collectDevLinks(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) []const DevLink {
     var list: std.ArrayList(DevLink) = .empty;
-    var dir = Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return &.{};
+    var dir = Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => {
+            std.log.warn("device link directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
+            return &.{};
+        },
+    };
     defer dir.close(io);
     var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        const link = std.fs.path.join(alloc, &.{ dir_path, entry.name }) catch continue;
-        const target_base = readLinkBasename(io, alloc, link) orelse continue;
-        list.append(alloc, .{ .link = link, .target_base = target_base }) catch continue;
+    while (it.next(io) catch |err| blk: {
+        std.log.warn("device link directory {s} iteration failed: {s}; returning partial list", .{ dir_path, @errorName(err) });
+        break :blk null;
+    }) |entry| {
+        const link = std.fs.path.join(alloc, &.{ dir_path, entry.name }) catch |err| {
+            std.log.warn("device link path for {s} allocation failed: {s}", .{ entry.name, @errorName(err) });
+            continue;
+        };
+        const target_base = readLinkBasename(io, alloc, link) orelse {
+            alloc.free(link);
+            continue;
+        };
+        list.append(alloc, .{ .link = link, .target_base = target_base }) catch |err| {
+            std.log.warn("device link entry {s} allocation failed: {s}", .{ link, @errorName(err) });
+            alloc.free(link);
+            alloc.free(target_base);
+            continue;
+        };
     }
     return list.items;
 }

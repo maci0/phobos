@@ -708,8 +708,14 @@ pub const SqliteStore = struct {
         const dest_slice: []const u8 = std.mem.sliceTo(dest_path, 0);
         const tmp_path = try arena.print("{s}.tmp", .{dest_slice});
         const tmp_z = try arena.dupeSentinel(u8, tmp_path, 0);
-        std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
-        errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+        std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.warn("sqlite backup staging {s} removal failed: {s}", .{ tmp_path, @errorName(err) }),
+        };
+        errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.warn("sqlite backup staging {s} cleanup failed: {s}", .{ tmp_path, @errorName(err) }),
+        };
         {
             var dest_db: ?*c.sqlite3 = null;
             const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;

@@ -366,12 +366,25 @@ pub const max_backups: usize = 10;
 /// file-backend archives there). Missing dir → empty list.
 fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
     const io = c.io orelse return &.{};
-    const dir_path = backupDir(c, alloc) catch return &.{};
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return &.{};
+    const dir_path = backupDir(c, alloc) catch |err| {
+        std.log.warn("database backup directory path allocation failed: {s}", .{@errorName(err)});
+        return &.{};
+    };
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => {
+            std.log.warn("database backup directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
+            return &.{};
+        }
+    };
     defer dir.close(io);
     var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
     var it = dir.iterate();
-    while (it.next(io) catch return out.toOwnedSlice(alloc)) |entry| {
+    while (it.next(io) catch |err| {
+        std.log.warn("database backup directory {s} iteration failed: {s}; returning partial list", .{ dir_path, @errorName(err) });
+        return out.toOwnedSlice(alloc);
+    }) |entry| {
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
         if (kind != .file) continue;
         // Staging files from an interrupted backup publish are not backups.
@@ -469,8 +482,17 @@ fn pruneBackups(c: *DbCtx, alloc: std.mem.Allocator) void {
 /// files created moments earlier — mtime alone cannot guarantee that.
 fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) void {
     const io = c.io orelse return;
-    const dir_path = backupDir(c, alloc) catch return;
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    const dir_path = backupDir(c, alloc) catch |err| {
+        std.log.warn("database backup prune skipped, directory path allocation failed: {s}", .{@errorName(err)});
+        return;
+    };
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            std.log.warn("database backup prune skipped, directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
+            return;
+        },
+    };
     defer dir.close(io);
     var entries: std.ArrayList(struct { name: []const u8, mtime: i96 }) = .empty;
     defer entries.deinit(alloc);
@@ -496,7 +518,10 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) 
         if (retain) |keep| {
             if (std.mem.eql(u8, e.name, keep)) continue;
         }
-        dir.deleteFile(io, e.name) catch continue;
+        dir.deleteFile(io, e.name) catch |err| {
+            std.log.warn("database backup prune failed to delete {s}: {s}", .{ e.name, @errorName(err) });
+            continue;
+        };
         deleted += 1;
     }
     if (deleted > 0) {

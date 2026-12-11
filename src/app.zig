@@ -1018,6 +1018,7 @@ pub const App = struct {
         self.config_path_owned = owned_path;
         self.info.cfg = cfg;
         self.info.config_file_path = owned_path;
+        self.data_store_ctx.setIo(aio);
         self.ensureInstanceUuid(aio);
 
         // [server] use_xheaders defaults true. False keeps the socket peer
@@ -1736,34 +1737,59 @@ pub const App = struct {
             self.webcam_ctx.instance_uuid = self.instance_uuid;
             return;
         }
-        const path = std.fs.path.join(self.alloc, &.{ self.datadir, ".moonraker.uuid" }) catch return;
+        const path = std.fs.path.join(self.alloc, &.{ self.datadir, ".moonraker.uuid" }) catch |err| {
+            std.log.warn("instance uuid path allocation failed: {s}", .{@errorName(err)});
+            return;
+        };
         defer self.alloc.free(path);
         if (std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .limited(80))) |raw| {
             defer self.alloc.free(raw);
             var canon: [32]u8 = undefined;
             if (webcam_component.canonicalInstanceHex(raw, &canon)) {
-                const owned = self.alloc.dupe(u8, &canon) catch return;
+                const owned = self.alloc.dupe(u8, &canon) catch |err| {
+                    std.log.warn("instance uuid allocation failed: {s}", .{@errorName(err)});
+                    return;
+                };
                 self.instance_uuid = owned;
                 self.instance_uuid_owned = true;
                 self.webcam_ctx.instance_uuid = owned;
                 return;
             }
-        } else |_| {}
+            std.log.warn("instance uuid file {s} has invalid content; generating a new one", .{path});
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.warn("instance uuid file {s} read failed: {s}; generating a new one", .{ path, @errorName(err) }),
+        }
         var bytes: [16]u8 = undefined;
-        io.randomSecure(&bytes) catch return;
+        io.randomSecure(&bytes) catch |err| {
+            std.log.warn("instance uuid generation failed: {s}", .{@errorName(err)});
+            return;
+        };
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         const hex = std.fmt.bytesToHex(bytes, .lower);
-        const owned = self.alloc.dupe(u8, &hex) catch return;
+        const owned = self.alloc.dupe(u8, &hex) catch |err| {
+            std.log.warn("instance uuid allocation failed: {s}", .{@errorName(err)});
+            return;
+        };
         self.instance_uuid = owned;
         self.instance_uuid_owned = true;
         self.webcam_ctx.instance_uuid = owned;
-        const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch return;
+        const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
+            std.log.warn("instance uuid file {s} create failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
+            return;
+        };
         defer file.close(io);
         var wbuf: [64]u8 = undefined;
         var w = file.writer(io, &wbuf);
-        w.interface.writeAll(&hex) catch return;
-        w.interface.flush() catch return;
+        w.interface.writeAll(&hex) catch |err| {
+            std.log.warn("instance uuid file {s} write failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
+            return;
+        };
+        w.interface.flush() catch |err| {
+            std.log.warn("instance uuid file {s} flush failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
+            return;
+        };
     }
 
     /// Bind App pointers only after init returned it to its final address.
