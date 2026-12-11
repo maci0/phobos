@@ -223,7 +223,7 @@ test "Serial deadlines cancel silent reads and writes to a stalled pseudo-termin
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } };
     var byte: [1]u8 = undefined;
     try testing.expectError(error.Timeout, serial.readSomeTimeout(&byte, timeout));
-    try pty.master.writeTimeout("a", timeout);
+    try pty.writeTimeout("a", timeout);
     try testing.expectEqual(@as(usize, 1), try serial.readSomeTimeout(&byte, timeout));
     try testing.expectEqualStrings("a", &byte);
     const payload: [64 * 1024]u8 = @splat('x');
@@ -244,7 +244,7 @@ test "fuzz Serial deadlines preserve bounded pseudo-terminal bytes" {
             var expected: [16]u8 = undefined;
             smith.bytesWithHash(&expected, 0);
             const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
-            try pty.master.writeTimeout(&expected, timeout);
+            try pty.writeTimeout(&expected, timeout);
             var actual: [16]u8 = undefined;
             var n: usize = 0;
             while (n < actual.len) n += try serial.readSomeTimeout(actual[n..], timeout);

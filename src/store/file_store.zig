@@ -13,7 +13,7 @@
 const std = @import("std");
 const json = std.json;
 const ds = @import("datastore.zig");
-const sqlite_store = @import("sqlite_store.zig");
+const dir_sync = @import("../util/dir_sync.zig");
 const Error = ds.Error;
 
 pub const FileStore = struct {
@@ -90,7 +90,7 @@ pub const FileStore = struct {
         pending.replace(self.io) catch return Error.BackendError;
         // fsync the directory so the rename itself survives power loss;
         // without it the new namespace file can vanish on reboot.
-        if (self.path.len > 0) sqlite_store.SqliteStore.syncDir(self.path, self.io) catch return Error.BackendError;
+        if (self.path.len > 0) dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
     }
 
     // --- DataStore API (shared dotted-key path helpers) -------------------
@@ -294,7 +294,7 @@ pub const FileStore = struct {
         // fsync the destination directory so the published backup name
         // survives power loss (mirrors the SQLite backend).
         if (std.fs.path.dirname(dest_path)) |parent| {
-            sqlite_store.SqliteStore.syncDir(parent, self.io) catch return Error.BackendError;
+            dir_sync.syncDir(parent, self.io) catch return Error.BackendError;
         }
     }
 
@@ -363,7 +363,7 @@ pub const FileStore = struct {
             }
         }
         // Deletions above must survive power loss too.
-        if (self.path.len > 0) sqlite_store.SqliteStore.syncDir(self.path, self.io) catch return Error.BackendError;
+        if (self.path.len > 0) dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
         return .{ .restored_tables = try restored_names.toOwnedSlice(arena) };
     }
 

@@ -1137,21 +1137,21 @@ test "serial initialization queries state and retains the same connection for la
         initial_received: std.Io.Event = .unset,
 
         fn run(self: *@This()) !void {
-            defer self.done.set(self.pty.master.io);
+            defer self.done.set(self.pty.io);
             const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
             for (&self.commands, &self.lengths, 0..) |*buf, *len, index| {
-                const deadline = timeout.toDeadline(self.pty.master.io);
+                const deadline = timeout.toDeadline(self.pty.io);
                 while (len.* < buf.len) {
-                    len.* += try self.pty.master.readSomeTimeout(buf[len.*..], deadline);
+                    len.* += try self.pty.readSomeTimeout(buf[len.*..], deadline);
                     if (try std.json.validate(std.heap.smp_allocator, buf[0..len.*])) break;
                 }
-                if (index == 0) try self.pty.master.writeTimeout("booting\n{\"on\":false}\n", deadline);
+                if (index == 0) try self.pty.writeTimeout("booting\n{\"on\":false}\n", deadline);
                 if (index == 1) {
                     const ack = "{\"success\":true}\n";
                     var replies: [ack.len * 2048]u8 = undefined;
                     for (0..2048) |i| @memcpy(replies[i * ack.len ..][0..ack.len], ack);
-                    try self.pty.master.writeTimeout(&replies, deadline);
-                    self.initial_received.set(self.pty.master.io);
+                    try self.pty.writeTimeout(&replies, deadline);
+                    self.initial_received.set(self.pty.io);
                 }
             }
         }
@@ -1333,9 +1333,9 @@ test "fuzz serial query discards arbitrary startup lines before a JSON reply" {
                 fn run(self: *@This()) !void {
                     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
                     var query: [32]u8 = undefined;
-                    _ = try self.pty.master.readSomeTimeout(&query, timeout);
-                    try self.pty.master.writeTimeout(self.bytes, timeout);
-                    try self.pty.master.writeTimeout("\n{}\n", timeout);
+                    _ = try self.pty.readSomeTimeout(&query, timeout);
+                    try self.pty.writeTimeout(self.bytes, timeout);
+                    try self.pty.writeTimeout("\n{}\n", timeout);
                 }
             };
             var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});

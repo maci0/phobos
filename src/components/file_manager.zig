@@ -505,7 +505,7 @@ pub const Resolved = struct {
             // through /proc/self/fd, the same approach as SqliteStore.syncDir.
             var path_buf: [Dir.max_path_bytes]u8 = undefined;
             const real = try self.dir.realPath(io, &path_buf);
-            try @import("../store/sqlite_store.zig").SqliteStore.syncDir(path_buf[0..real], io);
+            try @import("../util/dir_sync.zig").syncDir(path_buf[0..real], io);
         }
     };
 

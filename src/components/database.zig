@@ -43,6 +43,7 @@ const Registry = registry.Registry;
 const DataStore = ds.DataStore;
 const jsonrpc = @import("../jsonrpc.zig");
 const clock_util = @import("../util/clock.zig");
+const dir_sync = @import("../util/dir_sync.zig");
 
 // ---------------------------------------------------------------------------
 // Namespace access policy (mirrors database.py defaults)
@@ -603,7 +604,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     }
     if (deleted > 0) {
         // Make the pruned entries durable; best-effort like the prune.
-        @import("../store/sqlite_store.zig").SqliteStore.syncDir(dir_path, io) catch |err|
+        dir_sync.syncDir(dir_path, io) catch |err|
             std.debug.print("phobos: warning: backup directory sync after prune failed: {}\n", .{err});
     }
 }
@@ -638,7 +639,7 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
         else => return error.BackendError,
     };
     // Make the deletion durable so a power loss cannot resurrect the file.
-    @import("../store/sqlite_store.zig").SqliteStore.syncDir(dir_path, io) catch |err|
+    dir_sync.syncDir(dir_path, io) catch |err|
         std.debug.print("phobos: warning: backup directory sync after delete failed: {}\n", .{err});
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });

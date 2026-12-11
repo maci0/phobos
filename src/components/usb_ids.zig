@@ -5,7 +5,7 @@ const std = @import("std");
 const DataStore = @import("../store/datastore.zig").DataStore;
 const http_get = @import("http_get.zig");
 const Io = std.Io;
-const sqlite_store = @import("../store/sqlite_store.zig");
+const dir_sync = @import("../util/dir_sync.zig");
 const Dir = Io.Dir;
 const max_file_bytes = 8 * 1024 * 1024;
 const max_line_bytes = 8192;
@@ -345,7 +345,7 @@ pub const Ctx = struct {
         try pending.file.sync(self.io);
         try pending.replace(self.io);
         // fsync the destination directory so the rename survives power loss.
-        sqlite_store.SqliteStore.syncDirHandle(directory, self.io) catch |err|
+        dir_sync.syncHandle(directory, self.io) catch |err|
             std.debug.print("phobos: warning: usb.ids directory sync failed: {} — download may vanish on power loss\n", .{err});
         try self.store.insertItem(alloc, "moonraker", "usb_id_req_info", .{ .object = new_metadata });
     }

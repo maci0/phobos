@@ -771,7 +771,7 @@ test "persistent TD1 reader initializes nullable data, records CSV and completes
         allow_reading: std.Io.Event = .unset,
         done: std.Io.Event = .unset,
 
-        fn expectBytes(master: *serial_mod.Serial, expected: []const u8) !void {
+        fn expectBytes(master: *Pty, expected: []const u8) !void {
             const timeout = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }).toDeadline(master.io);
             var bytes: [64]u8 = undefined;
             var used: usize = 0;
@@ -780,16 +780,16 @@ test "persistent TD1 reader initializes nullable data, records CSV and completes
         }
 
         fn run(self: *@This()) !void {
-            defer self.done.set(self.pty.master.io);
+            defer self.done.set(self.pty.io);
             const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
-            try expectBytes(&self.pty.master, "retrieve file\nerrors.txt\n");
-            try self.pty.master.writeTimeout("No file named errors.txt\n", timeout);
-            try self.allow_reading.waitTimeout(self.pty.master.io, timeout);
-            try self.pty.master.writeTimeout("ts,sn,fw,batt,1.72,Green\n", timeout);
-            try expectBytes(&self.pty.master, "change settings\n");
-            try self.pty.master.writeTimeout("ts,sn,fw,batt,2.0,stale\nready\n", timeout);
-            try expectBytes(&self.pty.master, "RGB_Enabled = True\ndone\n");
-            try self.pty.master.writeTimeout("restarting\n", timeout);
+            try expectBytes(self.pty, "retrieve file\nerrors.txt\n");
+            try self.pty.writeTimeout("No file named errors.txt\n", timeout);
+            try self.allow_reading.waitTimeout(self.pty.io, timeout);
+            try self.pty.writeTimeout("ts,sn,fw,batt,1.72,Green\n", timeout);
+            try expectBytes(self.pty, "change settings\n");
+            try self.pty.writeTimeout("ts,sn,fw,batt,2.0,stale\nready\n", timeout);
+            try expectBytes(self.pty, "RGB_Enabled = True\ndone\n");
+            try self.pty.writeTimeout("restarting\n", timeout);
         }
     };
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
@@ -874,24 +874,24 @@ test "TD1 errors.txt blocks are acknowledged and exposed before any reading" {
         oversized: bool = false,
 
         fn readExpected(self: *@This(), expected: []const u8) !void {
-            const until = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }).toDeadline(self.pty.master.io);
+            const until = (std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }).toDeadline(self.pty.io);
             var buf: [64]u8 = undefined;
             var n: usize = 0;
-            while (n < expected.len) n += try self.pty.master.readSomeTimeout(buf[n..expected.len], until);
+            while (n < expected.len) n += try self.pty.readSomeTimeout(buf[n..expected.len], until);
             try testing.expectEqualStrings(expected, buf[0..n]);
         }
 
         fn run(self: *@This()) !void {
-            defer self.done.set(self.pty.master.io);
+            defer self.done.set(self.pty.io);
             const until: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
             try self.readExpected("retrieve file\nerrors.txt\n");
             if (self.oversized) {
-                try self.pty.master.writeTimeout("ready\n4097\n", until);
+                try self.pty.writeTimeout("ready\n4097\n", until);
                 return;
             }
-            try self.pty.master.writeTimeout("ready\n7\n2\n4\nbad\n", until);
+            try self.pty.writeTimeout("ready\n7\n2\n4\nbad\n", until);
             try self.readExpected("ready\n");
-            try self.pty.master.writeTimeout("3\nio\n", until);
+            try self.pty.writeTimeout("3\nio\n", until);
             try self.readExpected("ready\n");
         }
     };

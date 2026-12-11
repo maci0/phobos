@@ -38,6 +38,7 @@ pub const deadline_writer = @import("util/deadline_writer.zig");
 pub const socket_deadline = @import("util/socket_deadline.zig");
 pub const ws_message = @import("util/ws_message.zig");
 pub const klippy_frame = @import("util/klippy_frame.zig");
+pub const dir_sync = @import("util/dir_sync.zig");
 pub const unicode_case = @import("util/unicode_case.zig");
 pub const file_roots = @import("components/file_roots.zig");
 pub const print_config = @import("components/print_config.zig");

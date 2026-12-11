@@ -22,6 +22,7 @@ const json = std.json;
 const json_parse = @import("../json/parse.zig");
 const c = @import("sqlite_c.zig");
 const ds = @import("datastore.zig");
+const dir_sync = @import("../util/dir_sync.zig");
 const Error = ds.Error;
 
 pub const SqliteStore = struct {
@@ -778,7 +779,7 @@ pub const SqliteStore = struct {
         var parent_dir = std.Io.Dir.cwd().openDir(self.io, parent_path, .{}) catch return Error.BackendError;
         defer parent_dir.close(self.io);
         parent_dir.rename(std.fs.path.basename(tmp_path), parent_dir, std.fs.path.basename(dest_slice), self.io) catch return Error.BackendError;
-        try syncDir(parent_path, self.io);
+        dir_sync.syncDir(parent_path, self.io) catch return Error.BackendError;
     }
 
     fn destOk(db: *c.sqlite3, sql: [:0]const u8) Error!void {
@@ -812,22 +813,16 @@ pub const SqliteStore = struct {
         if (c.sqlite3_step(st) == c.SQLITE_ROW) return Error.BackendError;
     }
 
-    /// fsync a directory by path (std.Io.Dir has no sync verb, and Dir
-    /// handles may be O_PATH which fsync rejects; a plain open gives a
-    /// syncable fd). Shared with the file backend so both publish durable
-    /// renames (see docs/BACKUP_RESTORE.md).
+    /// fsync a directory by path; see `util/dir_sync.zig` (shared with the
+    /// file backend so both publish durable renames).
     pub fn syncDir(path: []const u8, io: std.Io) Error!void {
-        var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return Error.BackendError;
-        defer file.close(io);
-        file.sync(io) catch return Error.BackendError;
+        dir_sync.syncDir(path, io) catch return Error.BackendError;
     }
 
     /// fsync an already-open (checked) directory handle, so a rename,
     /// link, or delete inside it survives power loss.
     pub fn syncDirHandle(dir: std.Io.Dir, io: std.Io) Error!void {
-        var file = dir.openFile(io, ".", .{}) catch return Error.BackendError;
-        defer file.close(io);
-        file.sync(io) catch return Error.BackendError;
+        dir_sync.syncHandle(dir, io) catch return Error.BackendError;
     }
 
     /// Restore `src_path` over this database (Moonraker `restore_database`):
