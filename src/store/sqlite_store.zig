@@ -104,6 +104,12 @@ pub const SqliteStore = struct {
         // and any concurrent reader holding the DB momentarily.
         self.execSql("PRAGMA busy_timeout=5000;") catch |err|
             std.debug.print("phobos: warning: sqlite PRAGMA busy_timeout failed: {} — writes may fail under contention\n", .{err});
+        // Bound WAL growth on a long-lived database: the default 1000-page
+        // autocheckpoint bounds it only when WAL mode was actually granted.
+        if (wal_ok) {
+            self.execSql("PRAGMA wal_autocheckpoint=1000;") catch |err|
+                std.debug.print("phobos: warning: sqlite PRAGMA wal_autocheckpoint failed: {}\n", .{err});
+        }
         try self.execSql(
             \\CREATE TABLE IF NOT EXISTS namespace_store (
             \\    namespace TEXT NOT NULL,
@@ -859,17 +865,19 @@ pub const SqliteStore = struct {
         try self.verifyIntegrityIn("backup");
         if (!try self.hasTableIn("backup", "namespace_store")) return Error.BackendError;
         if (!try self.tableHasColumns("backup", "namespace_store", &.{ "namespace", "key", "value" })) return Error.BackendError;
-        // INSERT ... SELECT * copies positionally, so it is only safe when
-        // the backup's column sequence exactly matches the live table's.
-        // A same-count but reordered/drifted backup would silently land
-        // values in the wrong columns; refuse it before the transaction,
-        // like namespace_store above. Tables absent from the live DB are
-        // not restored at all, so their backup shape is irrelevant.
+        // job_history/job_totals restore by column name (copyTableByName),
+        // so a schema-version drift (gained/dropped/reordered columns) is
+        // safe — newer live columns take their defaults. Refuse only a
+        // backup missing a column the live read path names: copying without
+        // it would silently default every row for a column the app reads,
+        // and a NOT NULL column without a default would fail mid-transaction
+        // instead of here. Tables absent from the live DB are not restored,
+        // so their backup shape is irrelevant.
         if (try self.hasTable("job_history") and try self.hasTableIn("backup", "job_history") and
-            !try self.tableColumnsMatch(arena, "job_history"))
+            !try self.tableHasColumns("backup", "job_history", &.{ "job_id", "user", "filename", "status", "start_time", "end_time", "print_duration", "total_duration", "filament_used", "metadata", "auxiliary_data" }))
             return Error.BackendError;
         if (try self.hasTable("job_totals") and try self.hasTableIn("backup", "job_totals") and
-            !try self.tableColumnsMatch(arena, "job_totals"))
+            !try self.tableHasColumns("backup", "job_totals", &.{ "provider", "field", "maximum", "total" }))
             return Error.BackendError;
         var restored: std.ArrayList([]const u8) = .empty;
         defer restored.deinit(arena);
@@ -1114,40 +1122,6 @@ pub const SqliteStore = struct {
             }
         }
         return false;
-    }
-
-    /// True when `backup.<table>` has exactly the live table's columns in
-    /// exactly the live table's order — the precondition for a positional
-    /// INSERT ... SELECT * restore copy. Names duped into `arena`.
-    ///
-    /// Columns come from `SELECT * ... LIMIT 0` column names, not
-    /// pragma_table_info: the schema-qualified table-valued pragma reads
-    /// `main` regardless of its qualifier (verified against SQLite), so it
-    /// would validate the live table against itself.
-    fn tableColumnsMatch(self: *SqliteStore, arena: std.mem.Allocator, table: []const u8) Error!bool {
-        const collect = struct {
-            fn run(s: *SqliteStore, alloc: std.mem.Allocator, schema: []const u8, tbl: []const u8) Error![][]const u8 {
-                var buf: [256]u8 = undefined;
-                // `schema`/`tbl` are internal literals, never user input.
-                const sql = std.mem.print(&buf, "SELECT * FROM {s}.{s} LIMIT 0", .{ schema, tbl }) catch return Error.BackendError;
-                const stmt = try s.prepare(sql);
-                defer _ = c.sqlite3_finalize(stmt);
-                const n: usize = @intCast(@max(0, c.sqlite3_column_count(stmt)));
-                var out: std.ArrayList([]const u8) = .empty;
-                for (0..n) |i| {
-                    const name = c.sqlite3_column_name(stmt, @intCast(i)) orelse return Error.BackendError;
-                    try out.append(alloc, try alloc.dupe(u8, std.mem.span(name)));
-                }
-                return out.toOwnedSlice(alloc);
-            }
-        }.run;
-        const live = try collect(self, arena, "main", table);
-        const bak = try collect(self, arena, "backup", table);
-        if (live.len != bak.len) return false;
-        for (live, bak) |l, b| {
-            if (!std.mem.eql(u8, l, b)) return false;
-        }
-        return true;
     }
 
     // --- DataStore vtable adapter -----------------------------------------
@@ -2370,7 +2344,7 @@ test "SqliteStore: reads Moonraker job_history/job_totals tables (drop-in compat
     try testing.expectEqual(@as(f64, 150.0), totals.get("longest_job").?.float); // uses maximum col
 }
 
-test "SqliteStore restore refuses a backup whose job_history columns are reordered" {
+test "SqliteStore restore copies reordered job_history columns by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2384,7 +2358,8 @@ test "SqliteStore restore refuses a backup whose job_history columns are reorder
     defer live.deinit();
     try createJobHistory(&live);
     // Same column names/count as live, but filename/user swapped: a
-    // positional SELECT * restore would land each value in the wrong column.
+    // positional SELECT * restore would land each value in the wrong column,
+    // so restore copies by name and the values stay in their own columns.
     {
         var bad = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
         try bad.execSql(
@@ -2396,8 +2371,40 @@ test "SqliteStore restore refuses a backup whose job_history columns are reorder
         );
         bad.deinit();
     }
+    _ = try live.restoreDatabase(a, try a.dupeSentinel(u8, src_path, 0));
+    const j1 = (try live.getItem(a, "history", "000001")).?.object;
+    try testing.expectEqualStrings("evil.gcode", j1.get("filename").?.string);
+    try testing.expectEqualStrings("mallory", j1.get("user").?.string);
+}
+
+test "SqliteStore restore refuses backups missing read columns before mutation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const live_path = try std.fs.path.join(a, &.{ root, "live.db" });
+    const src_path = try std.fs.path.join(a, &.{ root, "src.db" });
+    var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
+    defer live.deinit();
+    try createJobHistory(&live);
+    // Backup job_history missing the app-read `metadata` column: a by-name
+    // copy would default it on every row, so restore refuses up front and
+    // leaves the live rows untouched.
+    {
+        var bad = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
+        try bad.execSql(
+            \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,
+            \\ filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
+            \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
+            \\ auxiliary_data pyjson NOT NULL, instance_id TEXT NOT NULL);
+            \\INSERT INTO job_history VALUES (1,'me','evil.gcode','completed',1.0,2.0,1.0,1.0,0.0,'[]','default');
+        );
+        bad.deinit();
+    }
     try testing.expectError(Error.BackendError, live.restoreDatabase(a, try a.dupeSentinel(u8, src_path, 0)));
-    // Refused before mutation: live rows untouched.
     const j1 = (try live.getItem(a, "history", "000001")).?.object;
     try testing.expectEqualStrings("a.gcode", j1.get("filename").?.string);
     try testing.expectEqualStrings("me", j1.get("user").?.string);
