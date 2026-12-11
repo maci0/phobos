@@ -958,6 +958,46 @@ test "processLine: bad checksum is rejected and M112 is emergency stop" {
     }
 }
 
+test "fuzz parseLine checksum framing: round-trip, tamper and token bounds" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var body_buf: [160]u8 = undefined;
+            smith.bytesWithHash(&body_buf, 0);
+            const alphabet = "MN0123456789 \tPSEZ.*+\n";
+            for (&body_buf) |*b| b.* = alphabet[b.* % alphabet.len];
+            const body_len = smith.valueRangeAtMostWithHash(u8, 0, body_buf.len, 1);
+            const body = body_buf[0..body_len];
+            var wire_buf: [176]u8 = undefined;
+            const wire = checksumLine(&wire_buf, body);
+            var out: [8][]const u8 = undefined;
+            const parts = try parseLine(wire, true, &out);
+            try testing.expect(parts.len <= out.len);
+            for (parts) |p| {
+                try testing.expect(std.mem.indexOf(u8, body, p) != null or std.mem.indexOf(u8, " \t\r\n", p) != null or p.len == 0);
+            }
+            if (parts.len > 0 and !isFileCmd(parts[0])) {
+                for (parts[1..]) |p| try testing.expect(std.mem.indexOfScalar(u8, p, ' ') == null);
+            }
+            if (wire.len >= 2) {
+                const star = std.mem.findScalarLast(u8, wire, '*').?;
+                var tampered: [176]u8 = undefined;
+                @memcpy(tampered[0..wire.len], wire);
+                const pos = smith.valueRangeAtMostWithHash(u32, 0, @intCast(wire.len - 1), 2);
+                tampered[pos] ^= 0x01;
+                if (parseLine(tampered[0..wire.len], true, &out)) |_| {
+                    try testing.expect(pos >= star or std.mem.findScalar(u8, tampered[star..pos], '*') != null or pos >= body.len);
+                } else |err| try testing.expectEqual(error.InvalidChecksum, err);
+            }
+            const naked = try parseLine(body, false, &out);
+            try testing.expect(naked.len <= out.len);
+            for (naked) |p| try testing.expect(std.mem.indexOf(u8, body, p) != null or p.len == 0);
+            var none: [0][]const u8 = .{};
+            const empty_res = try parseLine(wire, true, &none);
+            try testing.expectEqual(@as(usize, 0), empty_res.len);
+        }
+    }.run, .{});
+}
+
 test "fuzz processLine: arbitrary serial input preserves emergency detection" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {

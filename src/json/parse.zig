@@ -308,7 +308,35 @@ test "fuzz long string tokens match standard JSON values and errors" {
             defer a.free(wire);
             try compare(a, wire);
             const index = smith.valueRangeAtMostWithHash(u32, 0, @intCast(wire.len - 1), 2);
-            wire[index] = smith.value(u8);
+            wire[index] = smith.value(u8); // one-byte mutation of a valid wire
+            try compare(a, wire);
+        }
+    }.run, .{});
+}
+
+test "fuzz raw document bytes match standard JSON values and errors" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var text: [2048]u8 = undefined;
+            smith.bytesWithHash(&text, 0);
+            const alphabet = "{}[]\",:0123456789.truefalsn\\/ \n\x00\xff";
+            for (&text) |*byte| byte.* = alphabet[byte.* % alphabet.len];
+            const mode = smith.valueRangeAtMostWithHash(u8, 0, 2, 3);
+            const escaped = smith.value(bool);
+            const len = smith.valueRangeAtMostWithHash(u16, 0, text.len, 1);
+            const a = std.testing.allocator;
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            var wire: []const u8 = text[0..len];
+            if (mode == 2) {
+                const n = smith.valueRangeAtMostWithHash(u16, 0, 1200, 4);
+                const owned = try alloc.alloc(u8, n);
+                for (owned, 0..) |*b, i| b.* = if (escaped and i % 2 == 1) 'n' else if (escaped) '\\' else 'a';
+                wire = try std.fmt.allocPrint(alloc, "{{\"k\":\"{s}\"{s}", .{ owned, text[0..len] });
+            } else if (mode == 1) {
+                wire = try std.fmt.allocPrint(alloc, "\"{s}", .{text[0..len]});
+            }
             try compare(a, wire);
         }
     }.run, .{});
