@@ -124,12 +124,22 @@ pub const Webcam = struct {
         {
             return error.InvalidParams;
         }
-        // aspect_ratio must be "N:M" format (webcam.py)
+        // aspect_ratio must be "N:M" format (webcam.py): exactly one colon,
+        // digits on both sides, and neither side zero ("0:3"/"3:0" is not a
+        // ratio a renderer can use). Single-colon is checked without parsing:
+        // a second colon fails the digit scan of the right side.
         const ratio = self.aspect_ratio;
         const colon = std.mem.findScalar(u8, ratio, ':') orelse return error.InvalidParams;
         if (colon == 0 or colon == ratio.len - 1) return error.InvalidParams;
-        for (ratio[0..colon]) |c| if (!std.ascii.isDigit(c)) return error.InvalidParams;
-        for (ratio[colon + 1 ..]) |c| if (!std.ascii.isDigit(c)) return error.InvalidParams;
+        inline for (.{ 0, 1 }) |side| {
+            const part = if (side == 0) ratio[0..colon] else ratio[colon + 1 ..];
+            var nonzero = false;
+            for (part) |c| {
+                if (!std.ascii.isDigit(c)) return error.InvalidParams;
+                if (c != '0') nonzero = true;
+            }
+            if (!nonzero) return error.InvalidParams;
+        }
     }
 };
 
@@ -1655,6 +1665,37 @@ test "loadFromStore: skips persisted webcams creation would reject" {
     try testing.expectEqual(@as(i64, 90), cam.rotation);
     try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badrot"));
     try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badratio"));
+}
+
+test "validate: rejects zero-sided aspect_ratio that creation would reject via load" {
+    const base = Webcam{
+        .name = "c",
+        .enabled = true,
+        .icon = "i",
+        .aspect_ratio = "4:3",
+        .target_fps = 15,
+        .target_fps_idle = 5,
+        .location = "printer",
+        .service = "mjpegstreamer",
+        .stream_url = "/s",
+        .snapshot_url = "",
+        .flip_horizontal = false,
+        .flip_vertical = false,
+        .rotation = 0,
+        .source = "database",
+        .extra_data = .empty,
+        .uid = "uid",
+    };
+    for ([_][]const u8{ "0:3", "3:0", "00:3", "3:000", "0:0" }) |bad| {
+        var cam = base;
+        cam.aspect_ratio = bad;
+        try testing.expectError(error.InvalidParams, cam.validate());
+    }
+    for ([_][]const u8{ "4:3", "16:9", "1:1", "01:03", "100:200" }) |good| {
+        var cam = base;
+        cam.aspect_ratio = good;
+        try cam.validate();
+    }
 }
 
 test "resolveUrl: paths use the default host like Moonraker _get_url" {

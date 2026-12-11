@@ -82,6 +82,11 @@ pub const Sensor = struct {
     metadata: ?*sensor_config.Metadata = null,
 
     pub fn init(alloc: std.mem.Allocator, sensor_id: []const u8, cfg: SensorConfig) !Sensor {
+        // store_size bounds each history ring; zero would silently drop every
+        // sample (sampleHistory skips empty buffers) while measurements pile
+        // up unbounded in the other maps. Config entry rejects negatives the
+        // same way; direct callers get the same rule here.
+        if (cfg.store_size == 0) return error.InvalidConfig;
         const metadata = if (cfg.config) |parser| try sensor_config.Metadata.create(alloc, parser, cfg.section orelse return error.InvalidConfig) else null;
         errdefer if (metadata) |m| m.destroy(alloc);
         var tmpl: ?sensor_template.Template = if (cfg.state_response_template) |src| try .init(alloc, src) else null;
@@ -610,6 +615,17 @@ test "addSensor: stores sensor with friendly name, topic and store size" {
     try testing.expectEqual(@as(f64, 4), arr[1].float);
 }
 
+test "Sensor.init/addSensor: zero store_size rejected, prior sensor unchanged" {
+    try testing.expectError(error.InvalidConfig, Sensor.init(testing.allocator, "s", .{ .type = "t", .store_size = 0 }));
+    var ctx = testCtx(testing.allocator);
+    defer ctx.deinit();
+    _ = try ctx.addSensor("s1", .{ .type = "test", .store_size = 2 });
+    try testing.expectError(error.InvalidConfig, ctx.addSensor("s1", .{ .type = "test", .store_size = 0 }));
+    try testing.expectEqual(@as(usize, 2), ctx.findSensor("s1").?.store_size);
+    try testing.expectError(error.InvalidConfig, ctx.addSensor("new", .{ .type = "test", .store_size = 0 }));
+    try testing.expectEqual(@as(?*Sensor, null), ctx.findSensor("new"));
+}
+
 test "addSensor: a malformed template fails and adds nothing" {
     var ctx = testCtx(testing.allocator);
     defer ctx.deinit();
@@ -654,7 +670,7 @@ test "Sensor.setMeasurement: drops non-finite values and names past the cap" {
 test "fuzz setMeasurement: arbitrary names, values and store sizes stay bounded" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            const store_size = smith.valueRangeAtMostWithHash(u8, 0, 8, 0);
+            const store_size = smith.valueRangeAtMostWithHash(u8, 1, 8, 0);
             var s = try Sensor.init(testing.allocator, "s", .{ .type = "t", .store_size = store_size });
             defer s.deinit(testing.allocator);
             const n = smith.valueRangeAtMostWithHash(u8, 0, 200, 1);

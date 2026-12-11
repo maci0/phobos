@@ -600,10 +600,15 @@ pub const PowerCtx = struct {
     }
 
     /// Add or replace a device, copying all configuration strings.
-    /// `opts.state` must satisfy the same rule as `setState`; a rejected
-    /// replacement leaves the existing device untouched.
+    /// `opts.state` must satisfy the same rule as `setState`, and
+    /// `opts.initial_state` must be on/off when set (the only values
+    /// `applyInitialStates` acts on); a rejected replacement leaves the
+    /// existing device untouched.
     pub fn addDevice(self: *PowerCtx, opts: Device) !void {
         if (!validState(opts.state)) return error.InvalidParams;
+        if (opts.initial_state) |initial| {
+            if (!std.mem.eql(u8, initial, "on") and !std.mem.eql(u8, initial, "off")) return error.InvalidParams;
+        }
         const k = try self.gpa.dupe(u8, opts.name);
         errdefer self.gpa.free(k);
         var dev = try opts.dupe(self.gpa);
@@ -1911,6 +1916,26 @@ test "addDevice: rejects state outside on|off|init|error, leaves prior device un
         try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = good });
         try testing.expectEqualStrings(good, ctx.findDevice("d").?.state);
     }
+}
+
+test "addDevice: rejects initial_state outside on|off, leaves prior device unchanged" {
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .initial_state = "on" });
+    for ([_][]const u8{ "changed", "", "ON", "on ", "init", "error" }) |bad| {
+        try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .initial_state = bad, .locked_while_printing = true }));
+        const dev = ctx.findDevice("d").?;
+        try testing.expectEqualStrings("on", dev.initial_state.?);
+        try testing.expect(!dev.locked_while_printing);
+        try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "new", .type_str = "gpio", .state = "off", .initial_state = bad }));
+        try testing.expectEqual(@as(?*Device, null), ctx.findDevice("new"));
+    }
+    for ([_][]const u8{ "on", "off" }) |good| {
+        try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .initial_state = good });
+        try testing.expectEqualStrings(good, ctx.findDevice("d").?.initial_state.?);
+    }
+    try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off" });
+    try testing.expectEqual(@as(?[]const u8, null), ctx.findDevice("d").?.initial_state);
 }
 
 test "fuzz setState: never panics, updates correctly" {

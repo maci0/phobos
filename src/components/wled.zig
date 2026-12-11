@@ -210,7 +210,12 @@ pub const Strip = struct {
     /// is null, else the 1-based pixel `index` (ignored when out of range).
     pub fn updateColorData(self: *Strip, color: [4]f64, index: ?usize) void {
         var led_data: [color_size]u8 = undefined;
-        for (color, &led_data) |c, *byte| byte.* = @intFromFloat(@min(@max(c * 255.0 + 0.5, 0), 255));
+        // Non-finite channels saturate like out-of-range ones: NaN fails both
+        // comparisons below, so the else arm must pin it to 0 explicitly.
+        for (color, &led_data) |c, *byte| {
+            const scaled = c * 255.0 + 0.5;
+            byte.* = if (!std.math.isFinite(scaled)) 0 else @intFromFloat(std.math.clamp(scaled, 0, 255));
+        }
         if (index) |idx| {
             if (idx >= 1 and idx <= self.chain_count) @memcpy(self.chain_data[(idx - 1) * color_size ..][0..color_size], &led_data);
         } else {
@@ -342,9 +347,12 @@ pub const WledCtx = struct {
 
     /// Add or replace a strip, copying all configuration strings.
     /// `chain_count` must be positive (config entry enforces the same rule);
-    /// a zero-length chain has no pixel 1 for whole-chain sends.
+    /// a zero-length chain has no pixel 1 for whole-chain sends. `timeout`
+    /// must be positive too: a zero deadline would expire before the first
+    /// device I/O completes.
     pub fn addStrip(self: *WledCtx, config: Config) !void {
         if (config.chain_count == 0) return error.InvalidParams;
+        if (config.timeout.nanoseconds <= 0) return error.InvalidParams;
         if (config.transport == .serial) _ = try serial_mod.Serial.baudToSpeed(config.transport.serial.baud);
         const k = try self.gpa.dupe(u8, config.name);
         errdefer self.gpa.free(k);
@@ -1382,6 +1390,17 @@ test "WLED addStrip: rejects zero chain_count, leaves prior strip unchanged" {
     try testing.expectEqual(@as(?*Strip, null), ctx.findStrip("new"));
 }
 
+test "addStrip: rejects non-positive timeout, leaves prior strip unchanged" {
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.addStrip(.{ .name = "s", .chain_count = 2 });
+    const before = ctx.findStrip("s").?.timeout;
+    try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "s", .chain_count = 2, .timeout = .{ .nanoseconds = 0 } }));
+    try testing.expectEqual(before, ctx.findStrip("s").?.timeout);
+    try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "new", .chain_count = 2, .timeout = .{ .nanoseconds = -1 } }));
+    try testing.expectEqual(@as(?*Strip, null), ctx.findStrip("new"));
+}
+
 test "updateColorData: whole chain, one pixel, out-of-range index ignored" {
     var ctx = WledCtx.init(testing.allocator);
     defer ctx.deinit();
@@ -1393,6 +1412,9 @@ test "updateColorData: whole chain, one pixel, out-of-range index ignored" {
     try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 0, 0, 255, 0 }, strip.chain_data);
     strip.updateColorData(.{ 0, 1, 0, 0 }, 3);
     try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 0, 0, 255, 0 }, strip.chain_data);
+    // Non-finite channels saturate to 0 instead of converting UB/garbage.
+    strip.updateColorData(.{ std.math.inf(f64), std.math.nan(f64), -std.math.inf(f64), 0.5 }, 1);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 128, 0, 0, 255, 0 }, strip.chain_data);
 }
 
 test "request floats accept numbers, numeric strings and booleans" {

@@ -56,6 +56,7 @@ pub const NotifierCtx = struct {
     /// Moonraker's `getlist(separator=",")`: items are trimmed and empty ones
     /// dropped. On error the list is unchanged.
     pub fn addNotifier(self: *NotifierCtx, alloc: std.mem.Allocator, src: Config) !void {
+        if (src.name.len == 0) return error.InvalidNotifierUrl;
         const scheme_end = std.mem.find(u8, src.url, "://") orelse return error.InvalidNotifierUrl;
         if (scheme_end == 0) return error.InvalidNotifierUrl;
         for (src.url[0..scheme_end]) |char| {
@@ -296,6 +297,15 @@ test "notifier config rejects malformed service URLs and unknown body formats" {
     try testing.expectEqual(@as(usize, 0), ctx.notifiers.len);
     try ctx.addNotifier(testing.allocator, .{ .name = "good", .url = "json://host", .events = "*", .body_format = "MaRkDoWn" });
     try testing.expectEqual(@as(usize, 1), ctx.notifiers.len);
+}
+
+test "addNotifier: empty name rejected, leaves list unchanged" {
+    var ctx = NotifierCtx{};
+    defer ctx.deinit(testing.allocator);
+    try ctx.addNotifier(testing.allocator, .{ .name = "good", .url = "json://host", .events = "*" });
+    try testing.expectError(error.InvalidNotifierUrl, ctx.addNotifier(testing.allocator, .{ .name = "", .url = "json://host", .events = "*" }));
+    try testing.expectEqual(@as(usize, 1), ctx.notifiers.len);
+    try testing.expectEqualStrings("good", ctx.notifiers[0].name);
 }
 
 test "notifier remote action resolves configured names and reports unavailable transport" {

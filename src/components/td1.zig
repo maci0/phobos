@@ -491,6 +491,9 @@ pub const Td1Ctx = struct {
     }
 
     pub fn addConnection(self: *Td1Ctx, conn: Td1Connection) !void {
+        // The serial is the map key and every lookup's identity; an empty
+        // one would collide all such records under one unfindable entry.
+        if (conn.serial_number.len == 0) return error.InvalidParams;
         const k = try self.gpa.dupe(u8, conn.serial_number);
         errdefer self.gpa.free(k);
         // serial_number must be a SEPARATE allocation from the map key — deinit
@@ -1016,6 +1019,16 @@ test "fuzz TD1 timestamps format bounded UTC dates" {
             try testing.expect(std.mem.endsWith(u8, text, "+00:00Z"));
         }
     }.run, .{});
+}
+
+test "addConnection: empty serial_number rejected, leaves registry unchanged" {
+    var ctx = Td1Ctx.init(testing.allocator, testing.io);
+    defer ctx.deinit();
+    try ctx.addConnection(.{ .serial_number = "SN1", .scan_time = "now" });
+    try testing.expectError(error.InvalidParams, ctx.addConnection(.{ .serial_number = "", .scan_time = "now" }));
+    try testing.expectEqual(@as(usize, 1), ctx.conns.count());
+    try testing.expect(ctx.conns.contains("SN1"));
+    try testing.expect(!ctx.conns.contains(""));
 }
 
 test "scanOnce leaves tracked devices unchanged after polling stops" {
