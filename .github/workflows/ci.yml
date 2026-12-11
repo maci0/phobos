@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y ripgrep shellcheck ffmpeg
-      - run: shellcheck -x scripts/build-release.sh scripts/setup-ci-zig.sh scripts/test.sh scripts/measure-memory.sh tools/coverage.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
+      - run: shellcheck -x scripts/*.sh tools/*.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
       - run: zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
       - run: zig test -target native-native-musl build.zig
       - run: sha256sum --check SHA256SUMS

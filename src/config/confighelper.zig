@@ -325,7 +325,7 @@ pub const ConfigParser = struct {
         const dir_path = std.fs.path.dirname(base_file) orelse ".";
 
         var base_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const base_path: []const u8 = if (glob_pat.len > 0 and glob_pat[0] == '/')
+        const base_path: []const u8 = if (std.fs.path.isAbsolute(glob_pat))
             glob_pat
         else
             std.mem.print(&base_path_buf, "{s}/{s}", .{ dir_path, glob_pat }) catch return ConfigError.ParseError;
@@ -554,7 +554,7 @@ fn globExpandIo(
     while (try it.next(io)) |entry| {
         if (!globMatch(file_pat, entry.name)) continue;
         try result.ensureUnusedCapacity(alloc, 1);
-        result.appendAssumeCapacity(try alloc.print("{s}/{s}", .{ dir_part, entry.name }));
+        result.appendAssumeCapacity(try std.fs.path.join(alloc, &.{ dir_part, entry.name }));
     }
 
     std.mem.sort([]const u8, result.items, {}, struct {
@@ -600,6 +600,14 @@ test "parse: basic key:value and key=value" {
     try std.testing.expect(p.hasSection("mysec"));
     try std.testing.expectEqualStrings("hello", p.get("mysec", "key1").?);
     try std.testing.expectEqualStrings("world", p.get("mysec", "key2").?);
+}
+
+test "parse: CRLF line endings from Windows-edited configs" {
+    var p = ConfigParser.init(std.testing.allocator);
+    defer p.deinit();
+    try p.parseString("[sec]\r\nkey: value\r\nlist:\r\n    one\r\n    two\r\n", "");
+    try std.testing.expectEqualStrings("value", p.get("sec", "key").?);
+    try std.testing.expectEqualStrings("\none\ntwo", p.get("sec", "list").?);
 }
 
 test "parse: section names with spaces" {

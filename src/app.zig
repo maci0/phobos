@@ -1841,9 +1841,12 @@ pub const App = struct {
     fn applyAnalysisConfig(self: *App, cfg: *const config_helper.ConfigParser) !void {
         const configured = cfg.get("analysis", "platform") orelse "auto";
         if (!std.mem.eql(u8, configured, "auto") and !std.mem.eql(u8, configured, "linux") and !std.mem.eql(u8, configured, "rpi") and !std.mem.eql(u8, configured, "osx")) return error.InvalidValue;
+        const builtin = @import("builtin");
         const plat: []const u8 = if (std.mem.eql(u8, configured, "linux") or std.mem.eql(u8, configured, "rpi") or std.mem.eql(u8, configured, "osx"))
             configured
-        else if (@import("builtin").cpu.arch == .arm or @import("builtin").cpu.arch == .aarch64)
+        else if (builtin.os.tag == .macos)
+            "osx"
+        else if (builtin.cpu.arch == .arm or builtin.cpu.arch == .aarch64)
             "rpi"
         else
             "linux";

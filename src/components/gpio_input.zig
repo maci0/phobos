@@ -103,7 +103,8 @@ pub const Input = struct {
 
 fn decode(bytes: []const u8) !bool {
     if (bytes.len != @sizeOf(EventData)) return error.InvalidGpioEvent;
-    return switch (std.mem.readInt(u32, bytes[8..12], @import("builtin").cpu.arch.endian())) {
+    // GPIO char-device records are native-endian kernel ABI.
+    return switch (std.mem.readInt(u32, bytes[8..12], .native)) {
         1 => true,
         2 => false,
         else => error.InvalidGpioEvent,

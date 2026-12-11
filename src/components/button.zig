@@ -342,7 +342,7 @@ test "button reader consumes a fake GPIO edge and joins before closing its input
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var bytes: [16]u8 = @splat(0);
-    std.mem.writeInt(u32, bytes[8..12], 1, @import("builtin").cpu.arch.endian());
+    std.mem.writeInt(u32, bytes[8..12], 1, .native);
     try tmp.dir.writeFile(io, .{ .sub_path = "events", .data = &bytes });
     const button = ctx.buttons.get("test").?;
     ctx.io = io;

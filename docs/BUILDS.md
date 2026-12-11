@@ -1,6 +1,6 @@
 # Linux build profiles
 
-The current build helper produces static musl binaries with Zig 0.17.0 and
+The current build helper produces static musl binaries with Zig 0.17.1 and
 `ReleaseFast`. Published v0.2.2 assets used `ReleaseSmall`. `ReleaseSmall` remains
 available through direct Zig builds when executable size matters more than speed.
 The executable includes SQLite and libc. It needs no host glibc, musl shared
@@ -93,7 +93,7 @@ Use `armv7-soft` for the profile that does not require an FPU, or
 
 ## Build and validate artifacts
 
-Run from a checkout with Zig 0.17.0, Bash, GNU `readelf`, `sha256sum`, `realpath`
+Run from a checkout with Zig 0.17.1, Bash, GNU `readelf`, `sha256sum`, `realpath`
 and `timeout` available. The helper finds the checkout from `build.zig.zon` and
 derives asset versions from that manifest.
 
