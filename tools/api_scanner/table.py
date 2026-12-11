@@ -7,7 +7,7 @@ Driven by:
   * phobos --dump-api output: registered names,
   * the curated DELTAS below: known behavioural differences.
 
-Regenerate with:  PYTHONPATH=tools uv run python -m api_scanner table \\
+Regenerate with:  PYTHONPATH=tools uv run --locked python -m api_scanner table \\
                     --phobos <dump.json> > docs/api/API_COVERAGE.md
 """
 
@@ -259,7 +259,7 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
     lines.append(
         "Per-call implementation status of every Moonraker API surface element, "
         "with any behavioural difference. **Auto-generated** "
-        "(`PYTHONPATH=tools uv run python -m api_scanner table`) from the Moonraker baseline "
+        "(`PYTHONPATH=tools uv run --locked python -m api_scanner table`) from the Moonraker baseline "
         "(`api/api_surface.json`) × phobos `--dump-api` × curated deltas. "
         "Do not hand-edit; update the deltas in `tools/api_scanner/table.py`."
     )
