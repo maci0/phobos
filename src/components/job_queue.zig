@@ -52,6 +52,10 @@ const NotifyBus = notify.NotifyBus;
 /// Function signature for dispatching a gcode request to Klippy.
 /// Set by app.zig after both JobQueueCtx and KlippyCtx are created.
 pub const DispatchFn = *const fn (ctx: *anyopaque, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value;
+/// Bounded dedup ledger for client-supplied `post_job` idempotency keys.
+/// Keys older than the newest 128 logical operations may be forgotten;
+/// a replay after that window re-enqueues (documented retention ceiling).
+const max_post_keys = 128;
 const DispatchReason = enum { immediate, transition, startup };
 const startup_delay: std.Io.Duration = .fromSeconds(1);
 /// Hard bound on queued jobs (in memory and persisted). Authenticated
@@ -105,6 +109,8 @@ pub const JobQueueCtx = struct {
     /// Monotonic suffix for job ids — guarantees uniqueness even when two jobs
     /// are enqueued within the same clock nanosecond (a tight `post_job` loop).
     job_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Client idempotency keys already applied by `handlePostJob` (FIFO, bounded).
+    post_keys: std.ArrayList([]const u8) = .empty,
     /// Optional file-existence check (file_manager.gcodeExistsErased). When wired,
     /// post_job rejects filenames that don't exist (Moonraker check_file_exists).
     file_check: ?*const fn (*anyopaque, []const u8) bool = null,
@@ -212,6 +218,9 @@ pub const JobQueueCtx = struct {
         self.io = null;
         for (self.jobs.items) |*j| j.deinit(self.gpa);
         self.jobs.deinit(self.gpa);
+        for (self.post_keys.items) |k| self.gpa.free(k);
+        self.post_keys.deinit(self.gpa);
+        self.post_keys = .empty;
         self.jobs = .empty;
     }
 
@@ -409,6 +418,21 @@ pub const JobQueueCtx = struct {
             errdefer self.gpa.free(owned_filename);
             const owned_id = try self.gpa.dupe(u8, job_id.string);
             errdefer self.gpa.free(owned_id);
+            // Seed the dedup ledger so a client retry after a restart does
+            // not re-enqueue a job restored from the persisted queue.
+            // Server-generated ids are harmless ledger entries (bounded).
+            // Runs before jobs.append (still the last fallible op in this
+            // iteration) in its own block: after the append, a failure here
+            // would fire the errdefers above on strings the job already owns.
+            {
+                const owned_key = try self.gpa.dupe(u8, job_id.string);
+                errdefer self.gpa.free(owned_key);
+                try self.post_keys.append(self.gpa, owned_key);
+                while (self.post_keys.items.len > max_post_keys) {
+                    const old_key = self.post_keys.orderedRemove(0);
+                    self.gpa.free(old_key);
+                }
+            }
             try self.jobs.append(self.gpa, .{
                 .filename = owned_filename,
                 .job_id = owned_id,
@@ -559,6 +583,16 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // this an empty POST silently enqueues nothing and returns 200.
     const files = (try webreq.optionalList(alloc, params, "filenames")) orelse return error.InvalidParams;
     const reset = ((try webreq.optional(bool, params, "reset")) orelse false);
+    // Optional client idempotency keys, one per filename. A retry after a
+    // lost response re-sends the same keys; without this it enqueues (and
+    // eventually prints) a second copy. Absent keys keep Moonraker behavior.
+    const client_ids = try webreq.optionalList(alloc, params, "job_ids");
+    if (client_ids) |ids| {
+        if (ids.len != files.len) return error.InvalidParams;
+        for (ids) |id| {
+            if (id.len == 0) return error.InvalidParams;
+        }
+    }
 
     // Validate every file before touching the queue (job_queue.py queue_job):
     // a rejected request leaves the queue unchanged. Reject files that don't
@@ -582,8 +616,8 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         pending.deinit(c.gpa);
     }
     try pending.ensureTotalCapacity(c.gpa, files.len);
-    for (files) |file| {
-        const job_id = try genJobId(c.clock_io, c.gpa, c.job_seq.fetchAdd(1, .monotonic));
+    for (files, 0..) |file, i| {
+        const job_id = if (client_ids) |ids| try c.gpa.dupe(u8, ids[i]) else try genJobId(c.clock_io, c.gpa, c.job_seq.fetchAdd(1, .monotonic));
         errdefer c.gpa.free(job_id);
         const filename = try c.gpa.dupe(u8, file);
         errdefer c.gpa.free(filename);
@@ -595,6 +629,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     }
 
     var set_ready = false;
+    var queued_count: usize = 0;
     {
         c.lockJobs();
         defer c.unlockJobs();
@@ -608,18 +643,61 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         if (reset) {
             for (c.jobs.items) |*j| j.deinit(c.gpa);
             c.jobs.clearRetainingCapacity();
+            // A reset replaces the queue; keys from before it must not
+            // suppress the replacement operation.
+            for (c.post_keys.items) |k| c.gpa.free(k);
+            c.post_keys.clearRetainingCapacity();
         }
 
+        if (client_ids) |ids| {
+            // Drop already-applied keys (whole replay or partial overlap) and
+            // within-request duplicates, under the jobs lock, so concurrent
+            // duplicates cannot both proceed. Record survivors FIFO-bounded.
+            var w: usize = 0;
+            for (pending.items, ids) |*job, id| {
+                var seen = false;
+                for (c.post_keys.items) |k| {
+                    if (std.mem.eql(u8, k, id)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    for (pending.items[0..w]) |kept| {
+                        if (std.mem.eql(u8, kept.job_id, id)) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                }
+                if (seen) {
+                    job.deinit(c.gpa);
+                } else {
+                    try c.post_keys.append(c.gpa, try c.gpa.dupe(u8, id));
+                    while (c.post_keys.items.len > max_post_keys) {
+                        const old = c.post_keys.orderedRemove(0);
+                        c.gpa.free(old);
+                    }
+                    pending.items[w] = job.*;
+                    w += 1;
+                }
+            }
+            pending.shrinkRetainingCapacity(w);
+        }
+        queued_count = pending.items.len;
         c.jobs.appendSliceAssumeCapacity(pending.items);
         pending.clearRetainingCapacity();
         // Jobs queued during a print continue automatically after it.
         set_ready = c.automatic and !c.pause_requested and c.isPrinting();
     }
 
-    // Persist
+    // Persist (replay with every key seen enqueues nothing; still persist
+    // and answer with the current queue so a retry observes success).
     c.saveToStore(alloc);
-    emitQueueChanged(c, alloc, "jobs_added", true);
-    if (files.len != 0) if (c.on_queued) |callback| callback(c.on_queued_ctx.?);
+    if (queued_count != 0) {
+        emitQueueChanged(c, alloc, "jobs_added", true);
+        if (c.on_queued) |callback| callback(c.on_queued_ctx.?);
+    }
     if (set_ready) c.setQueueState("ready");
     return buildResponse(c, alloc);
 }
@@ -1063,6 +1141,36 @@ test "post_job: rejects queue beyond bound without mutating it" {
     try testing.expectEqual(max_queued_jobs, ctx.jobs.items.len);
     _ = try handlePostJob(&ctx, try mkParams(a, "{\"filenames\":[\"b.gcode\"],\"reset\":true}"), a);
     try testing.expectEqual(@as(usize, 1), ctx.jobs.items.len);
+}
+
+test "handlePostJob: replay with same client job_ids does not re-enqueue" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(std.testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try JobQueueCtx.init(a, std.testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+
+    // First delivery (client-supplied idempotency keys) then exact replay:
+    // a lost response retried with the same keys must not print twice.
+    const p = try mkParams(a, "{\"filenames\":[\"a.gcode\",\"b.gcode\"],\"job_ids\":[\"op-1\",\"op-2\"]}");
+    _ = try handlePostJob(@ptrCast(&ctx), p, a);
+    try testing.expectEqual(@as(usize, 2), ctx.jobs.items.len);
+    const retry = try handlePostJob(@ptrCast(&ctx), p, a);
+    try testing.expectEqual(@as(usize, 2), ctx.jobs.items.len);
+    try testing.expectEqual(@as(usize, 2), retry.object.get("queued_jobs").?.array.items.len);
+    // A new logical operation reusing a filename still enqueues.
+    const p2 = try mkParams(a, "{\"filenames\":[\"a.gcode\"],\"job_ids\":[\"op-3\"]}");
+    _ = try handlePostJob(@ptrCast(&ctx), p2, a);
+    try testing.expectEqual(@as(usize, 3), ctx.jobs.items.len);
+    // Mismatched job_ids length is rejected, queue unchanged.
+    try testing.expectError(error.InvalidParams, handlePostJob(@ptrCast(&ctx), try mkParams(a, "{\"filenames\":[\"a.gcode\"],\"job_ids\":[\"x\",\"y\"]}"), a));
+    try testing.expectEqual(@as(usize, 3), ctx.jobs.items.len);
 }
 
 test "enqueue hook sees committed jobs without holding the jobs mutex" {
