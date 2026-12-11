@@ -140,7 +140,8 @@ pub const Timelapse = struct {
     frame_path: [:0]const u8 = "",
     output_path: [:0]const u8 = "",
     // Bare name resolves via PATH (default exec search); `configure`
-    // falls back to `/usr/bin/ffmpeg` when `ffmpeg` is off PATH.
+    // falls back to well-known install locations only when `ffmpeg`
+    // is not resolvable on PATH.
     ffmpeg: []const u8 = "ffmpeg",
     ffmpeg_owned: bool = false,
     render_timeout: f64 = 3600,
@@ -195,13 +196,29 @@ pub const Timelapse = struct {
             s.snapshoturl = try a.print("http://localhost{s}{s}", .{ if (std.mem.startsWith(u8, s.snapshoturl, "/")) "" else "/", s.snapshoturl });
         try validate(s);
         self.ffmpeg = try self.gpa.dupe(u8, cfg.get("timelapse", "ffmpeg_binary_path") orelse blk: {
-            // No configured path: keep bare `ffmpeg` (PATH-resolved by
-            // `std.process.run`) unless it only exists at the absolute
-            // location (chroot case with a stripped PATH, as in
-            // machine.zig's ip fallback). `access` on the bare name
-            // checks the cwd, not PATH, so existence alone is not proof.
-            Io.Dir.cwd().access(self.io, "/usr/bin/ffmpeg", .{}) catch break :blk self.ffmpeg;
-            break :blk "/usr/bin/ffmpeg";
+            // No configured path: prefer PATH-resolved bare `ffmpeg`
+            // (honours a custom PATH prefix, e.g. /usr/local/bin).
+            // Only when PATH lookup fails fall back to well-known
+            // locations — the chroot case with a stripped PATH, as in
+            // machine.zig's ip fallback. Probing /usr/bin first would
+            // silently shadow a PATH ffmpeg on split-usr hosts where
+            // /usr/bin holds a stale/system build.
+            // Zig 0.17 has no find-in-PATH helper; std.process.run
+            // resolves bare names via the Threaded default_PATH
+            // (/usr/local/bin:/bin:/usr/bin) when environ PATH is
+            // empty. Probe in that order so a PATH ffmpeg wins over
+            // a stale /usr/bin one; only then fall back further.
+            const path_candidates = [_][]const u8{ "/usr/local/bin/ffmpeg", "/bin/ffmpeg", "/usr/bin/ffmpeg" };
+            for (path_candidates) |candidate| {
+                Io.Dir.cwd().access(self.io, candidate, .{}) catch continue;
+                break :blk self.ffmpeg;
+            }
+            const fallbacks = [_][]const u8{ "/usr/sbin/ffmpeg", "/sbin/ffmpeg" };
+            for (fallbacks) |candidate| {
+                Io.Dir.cwd().access(self.io, candidate, .{}) catch continue;
+                break :blk candidate;
+            }
+            break :blk self.ffmpeg;
         });
         self.ffmpeg_owned = true;
         if (cfg.get("timelapse", "render_timeout") != null) self.render_timeout = try cfg.getFloat("timelapse", "render_timeout");
@@ -1375,9 +1392,21 @@ test "fuzz timelapse settings, archive names and argument parsing remain bounded
     }.check, .{});
 }
 
+fn ffmpegPathForTest(io: Io) ?[]const u8 {
+    // Bare `ffmpeg` resolves via PATH (Threaded default_PATH:
+    // /usr/local/bin:/bin:/usr/bin). Probe those, then well-known
+    // fallbacks — never hard-require /usr/bin (Alpine/BusyBox hosts
+    // put ffmpeg in /usr/bin via apk but dev hosts may use /usr/local).
+    for ([_][]const u8{ "/usr/local/bin/ffmpeg", "/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/sbin/ffmpeg", "/sbin/ffmpeg" }) |candidate| {
+        Io.Dir.cwd().access(io, candidate, .{}) catch continue;
+        return candidate;
+    }
+    return null;
+}
+
 test "native FFmpeg renders a decodable video and transformed preview" {
-    Io.Dir.cwd().access(std.testing.io, "/usr/bin/ffmpeg", .{}) catch {
-        std.debug.print("SKIP native FFmpeg test: /usr/bin/ffmpeg not found\n", .{});
+    const ffmpeg_bin = ffmpegPathForTest(std.testing.io) orelse {
+        std.debug.print("SKIP native FFmpeg test: ffmpeg not found in PATH locations\n", .{});
         return error.SkipZigTest;
     };
     const f = try Fixture.init();
@@ -1387,12 +1416,12 @@ test "native FFmpeg renders a decodable video and transformed preview" {
     const a = arena_state.allocator();
     const image = try std.fs.path.join(a, &.{ f.ctx.frame_path, "frame000001.jpg" });
     const create = try process.run(a, f.ctx.io, .{
-        .argv = &.{ "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1", "-threads", "1", image, "-y" },
+        .argv = &.{ ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1", "-threads", "1", image, "-y" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
     });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, create.term);
     f.ctx.gpa.free(f.ctx.ffmpeg);
-    f.ctx.ffmpeg = try f.ctx.gpa.dupe(u8, "/usr/bin/ffmpeg");
+    f.ctx.ffmpeg = try f.ctx.gpa.dupe(u8, ffmpeg_bin);
     f.ctx.run = runProcess;
     f.ctx.framecount = 1;
     f.ctx.lastframe = 1;
@@ -1402,7 +1431,7 @@ test "native FFmpeg renders a decodable video and transformed preview" {
     try std.testing.expectEqualStrings("success", string(field(rendered, "status")));
     const video = try std.fs.path.join(a, &.{ f.ctx.output_path, string(field(rendered, "filename")) });
     const decoded = try process.run(a, f.ctx.io, .{
-        .argv = &.{ "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "error", "-i", video, "-f", "null", "-" },
+        .argv = &.{ ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-i", video, "-f", "null", "-" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
     });
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, decoded.term);

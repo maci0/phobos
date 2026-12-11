@@ -14,7 +14,9 @@ render_timeout: 3600
 ```
 
 These are the defaults. Unset `ffmpeg_binary_path` resolves `ffmpeg` via
-`PATH`, falling back to `/usr/bin/ffmpeg` when that exists. Relative paths resolve under the data directory; `~/`
+`PATH` (the runtime's default search path `/usr/local/bin:/bin:/usr/bin`
+when `PATH` is empty), falling back to well-known locations when it is
+not resolvable there. Relative paths resolve under the data directory; `~/`
 uses the startup home directory. On a printer where `/tmp` is RAM-backed,
 choose a persistent frame directory if snapshots would consume too much RAM.
 The output and frame directories must differ. The file manager exposes
@@ -90,6 +92,7 @@ subprocess cancellation kills and reaps the child.
 
 Tests use temporary directories, an HTTP peer and injected Klippy/encoder
 runners. A native FFmpeg test encodes and decodes an MP4 and checks a rotated
-JPEG preview; it skips when `/usr/bin/ffmpeg` is absent. CI installs FFmpeg.
+JPEG preview; it skips when no `ffmpeg` is found in the PATH locations
+`/usr/local/bin`, `/bin`, `/usr/bin` (or `/usr/sbin`, `/sbin`). CI installs FFmpeg.
 Camera optics, parked motion, real macro/UI behavior and on-printer encoding
 still require hardware verification. No production deployment is implied.

@@ -29,6 +29,13 @@ pub const FileStore = struct {
 
     /// Per-namespace file size cap — bounds memory on a hostile/corrupt file.
     const max_file: usize = 64 * 1024 * 1024;
+    /// Whole-backup cap: 64 records x max_file. On 32-bit targets
+    /// `max_file * 64` overflows usize (2^32) at comptime, so express
+    /// the product in u64 and clamp to the addressable maximum. The
+    /// backup format bounds record count by EOF checks below, so a
+    /// clamped cap on 32-bit still rejects oversized hostile files
+    /// (they cannot address a >4 GiB buffer anyway).
+    const max_backup: usize = @intCast(@min(@as(u64, max_file) * 64, @as(u64, std.math.maxInt(usize))));
 
     /// Open (creating if absent) the database directory.
     pub fn open(io: std.Io, dir_path: []const u8) !FileStore {
@@ -295,7 +302,7 @@ pub const FileStore = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var cwd = std.Io.Dir.cwd();
-        const data = cwd.readFileAlloc(self.io, src_path, arena, .limited(max_file * 64)) catch return Error.BackendError;
+        const data = cwd.readFileAlloc(self.io, src_path, arena, .limited(max_backup)) catch return Error.BackendError;
         if (!std.mem.startsWith(u8, data, backup_magic)) return Error.BackendError;
         var rest = data[backup_magic.len..];
         const Rec = struct { ns: []const u8, bytes: []const u8 };

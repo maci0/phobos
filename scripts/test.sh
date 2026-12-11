@@ -25,8 +25,11 @@ missing_tools=()
 for tool in openssl socat ffmpeg; do
     command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
 done
-# timelapse checks /usr/bin/ffmpeg by absolute path, not PATH lookup.
-[[ -x /usr/bin/ffmpeg ]] || { [[ " ${missing_tools[*]:-} " == *" ffmpeg "* ]] || missing_tools+=(ffmpeg); }
+# timelapse probes PATH locations (/usr/local/bin, /bin, /usr/bin, …),
+# not just this shell's PATH — but `command -v` above already covers
+# the PATH case; also accept a well-known absolute location so a
+# stripped-PATH CI host with /usr/bin/ffmpeg still counts as present.
+{ command -v ffmpeg >/dev/null 2>&1 || [[ -x /usr/bin/ffmpeg || -x /usr/local/bin/ffmpeg || -x /bin/ffmpeg ]]; } || { [[ " ${missing_tools[*]:-} " == *" ffmpeg "* ]] || missing_tools+=(ffmpeg); }
 if (( ${#missing_tools[@]} > 0 )); then
     if (( strict )); then
         echo "test.sh: error: missing test tool(s): ${missing_tools[*]}; their tests would skip silently (TLS mqtt/ws, timelapse ffmpeg). Install them (CI does) or unset CI/PHOBOS_TEST_STRICT for a local run." >&2
