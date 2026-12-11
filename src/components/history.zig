@@ -762,22 +762,24 @@ const JobEntry = ds.HistoryJob;
 fn loadAllJobs(c: *HistoryCtx, alloc: std.mem.Allocator) ![]JobEntry {
     switch (try c.store.getNamespace(alloc, ns_history)) {
         .object => |obj| {
-            var entries: std.ArrayList(JobEntry) = .empty;
+            // Parse each hex key once here; the comparator below is O(n log n)
+            // and must not re-parse both keys on every comparison.
+            const Entry = struct { key: []const u8, id: u64, val: std.json.Value };
+            var entries: std.ArrayList(Entry) = .empty;
             var it = obj.iterator();
             while (it.next()) |kv| {
                 // only include numeric-hex keys (job records, not meta-keys)
-                _ = std.fmt.parseInt(u64, kv.key_ptr.*, 16) catch continue;
-                try entries.append(alloc, .{ .key = kv.key_ptr.*, .val = kv.value_ptr.* });
+                const id = std.fmt.parseInt(u64, kv.key_ptr.*, 16) catch continue;
+                try entries.append(alloc, .{ .key = kv.key_ptr.*, .id = id, .val = kv.value_ptr.* });
             }
-            // sort ascending by integer key
-            std.sort.pdq(JobEntry, entries.items, {}, struct {
-                fn lt(_: void, a: JobEntry, b: JobEntry) bool {
-                    const ia = std.fmt.parseInt(u64, a.key, 16) catch 0;
-                    const ib = std.fmt.parseInt(u64, b.key, 16) catch 0;
-                    return ia < ib;
+            std.sort.pdq(Entry, entries.items, {}, struct {
+                fn lt(_: void, a: Entry, b: Entry) bool {
+                    return a.id < b.id;
                 }
             }.lt);
-            return entries.toOwnedSlice(alloc);
+            const out = try alloc.alloc(JobEntry, entries.items.len);
+            for (out, entries.items) |*job, entry| job.* = .{ .key = entry.key, .val = entry.val };
+            return out;
         },
         else => return &.{},
     }

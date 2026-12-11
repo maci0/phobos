@@ -34,6 +34,10 @@ const backend = @import("backend.zig");
 pub const ConfigError = backend.Error;
 const parseBool = backend.parseBool;
 
+/// Cap on any single config file (main file or one include). Matches the
+/// largest existing config cap in the tree (printer.cfg, 4 MiB).
+pub const max_config_file_bytes: usize = 4 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Internal data model
 // ---------------------------------------------------------------------------
@@ -356,9 +360,11 @@ pub const ConfigParser = struct {
     }
 
     /// Whole config file, owned by the caller. A missing or unreadable file
-    /// is a ParseError; allocation failure stays OutOfMemory.
+    /// is a ParseError; allocation failure stays OutOfMemory. Bounded like
+    /// every other config read in the tree (printer.cfg caps at 4 MiB): an
+    /// unbounded read turns a corrupt/huge config into an unbounded alloc.
     fn readFile(self: *ConfigParser, io: std.Io, path: []const u8) ConfigError![]u8 {
-        return std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .unlimited) catch |err| switch (err) {
+        return std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .limited(max_config_file_bytes)) catch |err| switch (err) {
             error.OutOfMemory => ConfigError.OutOfMemory,
             else => ConfigError.ParseError,
         };
@@ -1089,6 +1095,23 @@ test "parseFile: include glob frees every path on allocation failure" {
             try p.parseFile(std.testing.io, path);
         }
     }.parse, .{main_path});
+}
+
+test "parseFile: oversized config file is a parse error, not an unbounded alloc" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // One byte over the cap: a valid-looking section padded past the limit.
+    const big = try std.testing.allocator.alloc(u8, max_config_file_bytes + 1);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'x');
+    @memcpy(big[0..9], "[s]\nk: v\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.conf", .data = big });
+    const path = try tmp.dir.realPathFileAlloc(io, "big.conf", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var p = ConfigParser.init(std.testing.allocator);
+    defer p.deinit();
+    try std.testing.expectError(ConfigError.ParseError, p.parseFile(io, path));
 }
 
 test "globMatch: patterns" {

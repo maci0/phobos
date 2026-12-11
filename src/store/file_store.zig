@@ -150,6 +150,39 @@ pub const FileStore = struct {
         return .{ .object = obj };
     }
 
+    /// History page over the `history` namespace file. The file still loads
+    /// whole (one namespace file — no per-row store exists here), but callers
+    /// get page semantics instead of a full namespace copy on each list
+    /// request: keys are parsed once, sorted numerically, and only the
+    /// selected page's values are returned (they borrow the loaded object in
+    /// `arena`). Mirrors SqliteStore.getHistoryPage limits: start applies
+    /// only with a positive limit; keys are hex ids.
+    pub fn getHistoryPage(self: *FileStore, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const obj = try self.load(arena, "history");
+        const Entry = struct { key: []const u8, id: u64, val: json.Value };
+        var entries: std.ArrayList(Entry) = .empty;
+        var it = obj.iterator();
+        while (it.next()) |kv| {
+            const id = std.fmt.parseInt(u64, kv.key_ptr.*, 16) catch continue;
+            try entries.append(arena, .{ .key = kv.key_ptr.*, .id = id, .val = kv.value_ptr.* });
+        }
+        std.sort.pdq(Entry, entries.items, page.ascending, struct {
+            fn lt(ascending: bool, a: Entry, b: Entry) bool {
+                return if (ascending) a.id < b.id else a.id > b.id;
+            }
+        }.lt);
+        var selected = entries.items;
+        if (page.limit > 0) {
+            selected = selected[@min(std.math.lossyCast(usize, page.start), selected.len)..];
+            selected = selected[0..@min(std.math.lossyCast(usize, page.limit), selected.len)];
+        }
+        const out = try arena.alloc(ds.HistoryJob, selected.len);
+        for (out, selected) |*job, entry| job.* = .{ .key = entry.key, .val = entry.val };
+        return out;
+    }
+
     pub fn listNamespaces(self: *FileStore, arena: std.mem.Allocator) Error![][]const u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -323,6 +356,7 @@ pub const FileStore = struct {
         .deleteItem = vtDeleteItem,
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
+        .getHistoryPage = vtGetHistoryPage,
         .compactDatabase = vtCompactDatabase,
         .backupDatabase = vtBackupDatabase,
         .restoreDatabase = vtRestoreDatabase,
@@ -345,6 +379,9 @@ pub const FileStore = struct {
     }
     fn vtGetNamespace(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value {
         return getNamespace(@ptrCast(@alignCast(ctx)), arena, namespace);
+    }
+    fn vtGetHistoryPage(ctx: *anyopaque, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
+        return getHistoryPage(@ptrCast(@alignCast(ctx)), arena, page);
     }
     fn vtCompactDatabase(ctx: *anyopaque, arena: std.mem.Allocator) Error!ds.Compaction {
         return compactDatabase(@ptrCast(@alignCast(ctx)), arena);
@@ -479,6 +516,44 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dup_path, .data = dup.items });
     try testing.expectError(Error.BackendError, fs.restoreDatabase(a, try a.dupeSentinel(u8, dup_path, 0)));
     try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
+}
+
+test "FileStore: getHistoryPage pages hex keys in numeric order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var fs = try FileStore.open(io, dir);
+    defer fs.deinit();
+
+    // Non-hex meta key must be skipped; hex keys sort numerically, not lexically.
+    try fs.insertItem(a, "history", "000002", .{ .integer = 2 });
+    try fs.insertItem(a, "history", "00000A", .{ .integer = 10 });
+    try fs.insertItem(a, "history", "000001", .{ .integer = 1 });
+    try fs.insertItem(a, "history", "meta", .{ .integer = 99 });
+
+    const desc = (try fs.getHistoryPage(a, .{ .limit = 2, .start = 0, .ascending = false })).?;
+    try testing.expectEqual(@as(usize, 2), desc.len);
+    try testing.expectEqualStrings("00000A", desc[0].key);
+    try testing.expectEqualStrings("000002", desc[1].key);
+
+    const asc_page = (try fs.getHistoryPage(a, .{ .limit = 1, .start = 1, .ascending = true })).?;
+    try testing.expectEqual(@as(usize, 1), asc_page.len);
+    try testing.expectEqualStrings("000002", asc_page[0].key);
+
+    // limit<=0 returns all (start ignored), matching SqliteStore semantics.
+    const all = (try fs.getHistoryPage(a, .{ .limit = 0, .start = 1, .ascending = true })).?;
+    try testing.expectEqual(@as(usize, 3), all.len);
+    try testing.expectEqualStrings("000001", all[0].key);
+
+    // Interface dispatch reaches the same page.
+    const via_vt = (try fs.dataStore().getHistoryPage(a, .{ .limit = 1, .start = 0, .ascending = true })).?;
+    try testing.expectEqualStrings("000001", via_vt[0].key);
 }
 
 test "fuzz FileStore: arbitrary namespace/key stays inside the directory" {
