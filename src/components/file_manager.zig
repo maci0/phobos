@@ -58,6 +58,7 @@ const zip_writer = @import("../util/zip_writer.zig");
 const file_observer = @import("file_observer.zig");
 const job_queue_component = @import("job_queue.zig");
 const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
+const sqlite_store = @import("../store/sqlite_store.zig");
 
 const Registry = registry.Registry;
 const Dir = std.Io.Dir;

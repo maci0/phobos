@@ -461,7 +461,7 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    pruneBackupsRetain(c, alloc, filename);
+    pruneBackupsRetain(c, alloc, filename, null);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
@@ -474,13 +474,16 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
 /// the default timestamped filenames; explicitly named backups sort by
 /// name, which still bounds total count.
 fn pruneBackups(c: *DbCtx, alloc: std.mem.Allocator) void {
-    pruneBackupsRetain(c, alloc, null);
+    pruneBackupsRetain(c, alloc, null, null);
 }
 
-/// `retain` names the just-written backup: it is never pruned, even when
-/// its mtime ties with (or the filesystem reports it older than) seeded
-/// files created moments earlier — mtime alone cannot guarantee that.
-fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) void {
+/// `retain` names the just-written backup and `protect` names the backup a
+/// pending restore is about to read: neither is ever pruned, even when its
+/// mtime ties with (or the filesystem reports it older than) seeded files
+/// created moments earlier — mtime alone cannot guarantee that. Without
+/// `protect`, pruning the pre-restore snapshot could delete the oldest
+/// backup — often the very one being restored.
+fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, protect: ?[]const u8) void {
     const io = c.io orelse return;
     const dir_path = backupDir(c, alloc) catch |err| {
         std.log.warn("database backup prune skipped, directory path allocation failed: {s}", .{@errorName(err)});
@@ -518,6 +521,9 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) 
         if (retain) |keep| {
             if (std.mem.eql(u8, e.name, keep)) continue;
         }
+        if (protect) |keep| {
+            if (std.mem.eql(u8, e.name, keep)) continue;
+        }
         dir.deleteFile(io, e.name) catch |err| {
             std.log.warn("database backup prune failed to delete {s}: {s}", .{ e.name, @errorName(err) });
             continue;
@@ -535,7 +541,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) 
 /// bad restore target (wrong backup, corrupted store) can be undone.
 /// Returns the snapshot filename, or null when the backend has no backup
 /// operation. Restore refuses to proceed when this fails.
-fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
+fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u8) ![]const u8 {
     const dir_path = try backupDir(c, alloc);
     try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
     // Nanosecond suffix: second-resolution names would collide when a
@@ -546,7 +552,7 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    pruneBackupsRetain(c, alloc, filename);
+    pruneBackupsRetain(c, alloc, filename, protect);
     return filename;
 }
 
@@ -582,8 +588,10 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const src = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
     // Undoable restore: snapshot current state first and refuse to
-    // overwrite it if the snapshot cannot be taken.
-    const snapshot = try snapshotBeforeRestore(c, alloc);
+    // overwrite it if the snapshot cannot be taken. The snapshot's
+    // retention prune must never delete `filename` (often the oldest
+    // backup) before it is read.
+    const snapshot = try snapshotBeforeRestore(c, alloc, filename);
     const info = (try c.store.restoreDatabase(alloc, src_z)) orelse return error.BackendError;
     var arr: std.json.Array = .init(alloc);
     for (info.restored_tables) |name| try arr.append(.{ .string = name });
@@ -1206,6 +1214,42 @@ test "handleBackup: retention keeps newest backups and hides staging files" {
         has_fresh = true;
     };
     try testing.expect(has_fresh);
+}
+
+test "handleRestore: pre-restore prune never deletes the backup being restored" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 7 });
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
+    // The oldest backup is the only copy of k1=7; fill to the cap so the
+    // pre-restore snapshot would prune it if the restore target were not
+    // protected.
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"oldest\",\"_method\":\"POST\"}"), a);
+    try ensureBackupDir(testing.io, bdir);
+    var bdir_handle = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
+    defer bdir_handle.close(testing.io);
+    for (0..max_backups) |i| {
+        const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+        var f = try bdir_handle.createFile(testing.io, name, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, "x");
+    }
+    _ = try sqlite.deleteItem(a, "moonraker", "k1");
+    _ = try handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"oldest\"}"), a);
+    try testing.expectEqual(@as(i64, 7), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
+    const listed = try handleList(@ptrCast(&ctx), .null, a);
+    var has_oldest = false;
+    for (listed.object.get("backups").?.array.items) |b| {
+        if (std.mem.eql(u8, b.string, "oldest")) has_oldest = true;
+    }
+    try testing.expect(has_oldest);
 }
 
 test "handleCompact/backup/restore: refused while printing" {

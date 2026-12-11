@@ -11,9 +11,12 @@ Everything phobos writes lives under one data directory (`-d`, default
 
 | State | Location | Durability |
 | --- | --- | --- |
-| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. |
+| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
 | Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
 | G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files. Uploads publish atomically (file fsync + rename + directory fsync) via the file API; moves, copies, creates and deletes fsync the affected directories, so a published entry survives power loss. Files written by other tools on the host get only their own durability. **Not** covered by database backup. |
+| Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced, so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Neither is covered by database backup. |
+| USB device IDs cache | `misc/usb.ids` under the data directory | Downloaded snapshot published by atomic rename + file/directory fsync; re-downloadable from linux-usb.org, so loss is recoverable. **Not** covered by database backup. |
+| Job queue | persisted in the DataStore (`job_queue` namespace) | Covered by database backup; a restored queue resumes from the backed-up state, never from blank. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
 
 ## Objectives
@@ -32,14 +35,25 @@ Everything phobos writes lives under one data directory (`-d`, default
   time budget beyond backup size / local disk speed.
 - **Retention:** the 10 newest backups in `backup/database/` are kept;
   older ones are deleted automatically after each successful backup
-  (including the automatic pre-restore snapshot). Retention is by
+  (including the automatic pre-restore snapshot, whose prune never
+  deletes the backup being restored). Retention is by
   backup count on this disk only — copy backups off the printer to
   keep them longer, to survive disk loss, or to keep a point-in-time
-  copy an attacker with API access cannot delete.
+  copy an attacker with API access cannot delete. ⚠️ **Retention
+  counts every file in `backup/database/`, including copies you place
+  there yourself**: a manually copied backup left in that directory
+  will be pruned once 10 newer backups exist. Keep long-lived copies
+  outside `backup/database/` (or accept they are on the same 10-file
+  rotation as API backups).
 - **Alerting:** phobos emits no backup-failure alert and no
   missed-schedule signal; a backup that was never taken is silent.
   The operator's scheduler/client must check the backup API result
   (and periodically restore, below) — job exit code alone is not proof.
+  A prune that had to skip files or a directory sync that failed after
+  a publish/move/delete is logged on stderr (`phobos: warning: ...`)
+  but never returned to the API caller: the operation already happened,
+  and the warning is the only signal. Watch stderr/log output for
+  `phobos: warning:` after backup, upload, move, and delete calls.
 
 ## What a database backup guarantees
 
@@ -75,8 +89,21 @@ POST /server/database/restore  {"filename": "<backup name>"}
 Refused while printing. Before overwriting anything, phobos snapshots
 the current database to `pre-restore-<timestamp>` in the same backup
 directory and returns its name as `pre_restore_backup`; if that
-snapshot cannot be taken, the restore does not proceed. To undo a bad
-restore, restore the `pre_restore_backup` file the same way.
+snapshot cannot be taken, the restore does not proceed. That snapshot
+triggers the same 10-file retention prune as any backup, with one
+exception: the prune never deletes the backup being restored, even
+when it is the oldest file (the usual case for a restore-the-oldest
+disaster recovery). If you restore the oldest backup, the prune
+instead removes the next-oldest files, so afterwards **copy the
+restore source and the pre-restore snapshot out of
+`backup/database/` immediately** — they will be pruned by subsequent
+backups. To undo a bad restore, restore the `pre_restore_backup` file
+the same way. ⚠️ The pre-restore snapshot is the undo path for a bad
+restore, but it is a file in the **same directory, on the same disk,
+under the same credentials** as the data it protects: an attacker or
+fat-finger delete of `backup/database/` removes live database,
+backups, and undo copy together. Copy it off-device before trusting
+it through an incident.
 
 This replaces `namespace_store` contents in one transaction (SQLite) or
 rewrites/deletes per-namespace files (file backend). On SQLite it also
@@ -95,8 +122,11 @@ uploaded files.
    Never run two daemons against one database.
 2. Preserve the current `moonraker-sql.db` together with any `-wal` /
    `-shm` sidecars so the broken state remains inspectable.
-3. Copy the chosen backup (and, for a live-copy rollback, its matching
-   WAL/SHM files) over `database/moonraker-sql.db`.
+3. Copy the chosen backup over `database/moonraker-sql.db`. A backup
+   produced by the API is a checkpointed, standalone file with no
+   WAL/SHM sidecars; only a manual live copy of `moonraker-sql.db`
+   needs its matching `-wal`/`-shm` copied with it, and only while the
+   daemon is stopped (see step 2).
 4. Start phobos. Confirm `klippy_state: "ready"` via `/server/info`,
    then check users, temperatures and files in the UI.
 
@@ -113,16 +143,29 @@ remove or preserve sidecars deliberately, as in step 2.
   no off-device transfer.
 - **Same credentials:** anyone who can call the backup/delete/restore
   API or read the data directory can delete backups. There is no
-  immutability, versioning or separate-account copy.
+  immutability, versioning or separate-account copy. Backup *creation*
+  is restricted to trusted connections (`trusted_clients` / a trusted
+  `POST` — an untrusted API-key caller's backup request is refused).
+  Backup *deletion* and *restore*, however, are available to any
+  **authenticated** caller, including a stolen non-privileged API key:
+  the API key alone can delete every local backup (but cannot read the
+  secrets inside the backup files, which are `0600`). Treat a leaked
+  API key as a backup-deletion credential and rotate it; keep an
+  off-device copy a key thief cannot reach.
 - **No point-in-time recovery:** restores are whole-database snapshots.
   Hours of logical corruption (bad writes accepted between backups)
   can only be rolled back to the newest backup, losing everything
   since. Backup frequently if that window matters.
-- **Bad deploy:** a new phobos version writes the same SQLite schema
-  (`namespace_store`) and the same Moonraker record encoding, so
-  rollback to a previous binary reads the same database. A backup
-  taken before an upgrade (stop daemon, copy `.db` + sidecars) is the
+- **Bad deploy / schema:** phobos uses a single stable `namespace_store`
+  table (there are no versioned migrations in the store), so a previous
+  binary reads the same database. Rollback on the file backend means
+  restoring a pre-upgrade JSON archive (see Restore). A backup taken
+  before an upgrade (stop daemon, copy `.db` + sidecars) is the
   rollback path; see the [Forge-X installation guide](../README.md#roll-back).
+  There is no point-in-time recovery between backups: a bad deploy that
+  corrupts data for hours is recovered only to the newest backup, losing
+  every write since — take a pre-upgrade backup and keep it off-device
+  (outside `backup/database/`, per Retention above).
 
 ## Verification
 

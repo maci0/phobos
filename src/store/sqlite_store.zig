@@ -811,6 +811,14 @@ pub const SqliteStore = struct {
         file.sync(io) catch return Error.BackendError;
     }
 
+    /// fsync an already-open (checked) directory handle, so a rename,
+    /// link, or delete inside it survives power loss.
+    pub fn syncDirHandle(dir: std.Io.Dir, io: std.Io) Error!void {
+        var file = dir.openFile(io, ".", .{}) catch return Error.BackendError;
+        defer file.close(io);
+        file.sync(io) catch return Error.BackendError;
+    }
+
     /// Restore `src_path` over this database (Moonraker `restore_database`):
     /// attach the backup, swap namespace_store rows in one transaction.
     /// Caller removes the attached file after DETACH (deferred here).

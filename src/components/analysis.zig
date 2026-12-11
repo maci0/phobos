@@ -20,6 +20,7 @@ const file_manager = @import("file_manager.zig");
 const Core = @import("../server/core.zig").Core;
 const jv = @import("../json/value.zig");
 const Io = std.Io;
+const sqlite_store = @import("../store/sqlite_store.zig");
 
 const Registry = registry.Registry;
 

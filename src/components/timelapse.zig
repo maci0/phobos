@@ -13,6 +13,7 @@ const process = @import("../util/process.zig");
 const clock = @import("../util/clock.zig");
 const http_get = @import("http_get.zig");
 const files = @import("file_manager.zig");
+const sqlite_store = @import("../store/sqlite_store.zig");
 const max_frames = 1000;
 const max_snapshot_bytes = 8 * 1024 * 1024;
 const reserve_bytes = 128 * 1024 * 1024;
@@ -479,6 +480,9 @@ pub const Timelapse = struct {
         defer self.mutex.unlock(self.io);
         if (generation != self.generation) return error.Canceled;
         try atomic.link(self.io);
+        // Publish must survive power loss, not just the frame bytes.
+        sqlite_store.SqliteStore.syncDirHandle(dir, self.io) catch |err|
+            std.debug.print("phobos: warning: timelapse frame directory sync failed: {}\n", .{err});
         self.framecount += 1;
         self.lastframe = next;
         const value = try json(a, .{ .action = "newframe", .status = "success", .frame = try a.print("{d}", .{self.framecount}), .framefile = name });
@@ -602,6 +606,8 @@ pub const Timelapse = struct {
             self.mutex.unlock(self.io);
             return err;
         };
+        sqlite_store.SqliteStore.syncDirHandle(out, self.io) catch |err|
+            std.debug.print("phobos: warning: timelapse output directory sync failed: {}\n", .{err});
         const printfile = blk: {
             defer self.mutex.unlock(self.io);
             break :blk try a.dupe(u8, if (self.finalizing and self.final_filename_len != 0) self.final_filename[0..self.final_filename_len] else string(field(field(status, "print_stats"), "filename")));
