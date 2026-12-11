@@ -54,6 +54,9 @@ const NotifyBus = notify.NotifyBus;
 pub const DispatchFn = *const fn (ctx: *anyopaque, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value;
 const DispatchReason = enum { immediate, transition, startup };
 const startup_delay: std.Io.Duration = .fromSeconds(1);
+/// Hard bound on queued jobs (in memory and persisted). Authenticated
+/// `post_job` otherwise grows without limit / persists unboundedly.
+pub const max_queued_jobs: usize = 8192;
 
 pub const JobQueueCtx = struct {
     print_config: @import("print_config.zig").PrintConfig = .{},
@@ -391,6 +394,7 @@ pub const JobQueueCtx = struct {
         const qj = val.object.get("queued_jobs") orelse return;
         if (qj != .array) return;
         for (qj.array.items) |item| {
+            if (self.jobs.items.len >= max_queued_jobs) return;
             if (item != .object) continue;
             const obj2 = item.object;
             const filename = obj2.get("filename") orelse continue;
@@ -562,6 +566,15 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     for (files) |filename| {
         if (!c.fileExists(filename)) return error.InvalidParams;
     }
+    {
+        c.lockJobs();
+        defer c.unlockJobs();
+        const resulting = if (reset) files.len else blk: {
+            const current = c.jobs.items.len;
+            break :blk current +| files.len;
+        };
+        if (resulting > max_queued_jobs) return error.TooManyJobs;
+    }
 
     var pending: std.ArrayList(QueuedJob) = .empty;
     defer {
@@ -585,6 +598,8 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     {
         c.lockJobs();
         defer c.unlockJobs();
+        // Re-check at commit: a concurrent post_job may have filled the queue.
+        if (!reset and c.jobs.items.len +| pending.items.len > max_queued_jobs) return error.TooManyJobs;
         if (reset) {
             try c.jobs.ensureTotalCapacity(c.gpa, pending.items.len);
         } else {
@@ -1024,6 +1039,30 @@ test "handlePostJob: enqueues filenames" {
     try testing.expectEqual(@as(usize, 2), jobs.items.len);
     try testing.expectEqualStrings("a.gcode", jobs.items[0].object.get("filename").?.string);
     try testing.expectEqualStrings("b.gcode", jobs.items[1].object.get("filename").?.string);
+}
+
+test "post_job: rejects queue beyond bound without mutating it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(threaded.io());
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try JobQueueCtx.init(testing.allocator, threaded.io(), mem.dataStore(), &bus);
+    defer ctx.deinit();
+    try ctx.jobs.ensureTotalCapacity(ctx.gpa, max_queued_jobs);
+    for (0..max_queued_jobs) |i| {
+        ctx.jobs.appendAssumeCapacity(.{ .filename = try ctx.gpa.dupe(u8, "a.gcode"), .job_id = try std.fmt.allocPrint(ctx.gpa, "{d}", .{i}), .time_added = 0 });
+    }
+    try testing.expectError(error.TooManyJobs, handlePostJob(&ctx, try mkParams(a, "{\"filenames\":[\"a.gcode\"]}"), a));
+    try testing.expectEqual(max_queued_jobs, ctx.jobs.items.len);
+    _ = try handlePostJob(&ctx, try mkParams(a, "{\"filenames\":[\"b.gcode\"],\"reset\":true}"), a);
+    try testing.expectEqual(@as(usize, 1), ctx.jobs.items.len);
 }
 
 test "enqueue hook sees committed jobs without holding the jobs mutex" {

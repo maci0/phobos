@@ -95,6 +95,9 @@ const reconnect_delay: std.Io.Duration = .fromSeconds(1);
 const write_timeout: std.Io.Duration = .fromSeconds(5);
 /// Frames read while waiting for one handshake response.
 const handshake_max_frames = 40;
+/// Bound on in-flight Klippy request waiters. Each entry lives until its
+/// call times out; without a bound a stalled Klippy + hot callers grow it.
+pub const max_pending_requests: usize = 256;
 /// WebSocket close sent to `/klippysocket` clients (BridgeSocket.close_socket).
 const bridge_close_code = 1001;
 const bridge_close_reason = "Klippy Disconnected";
@@ -887,6 +890,7 @@ pub const KlippyCtx = struct {
             self.pending_mutex.lockUncancelable(io);
             defer self.pending_mutex.unlock(io);
             if (!self.connected.load(.acquire)) return error.KlippyDisconnected;
+            if (self.pending.count() >= max_pending_requests) return error.KlippyRequestTimedOut;
             try self.pending.put(self.gpa, id, &waiter);
         }
         defer {
@@ -2226,6 +2230,24 @@ test "a timed request removes its waiter when Klippy never responds" {
     defer arena.deinit();
     try std.testing.expectError(error.KlippyRequestTimedOut, ctx.call("info", "{}", null, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }, arena.allocator()));
     try std.testing.expectEqual(@as(u32, 0), ctx.pending.count());
+}
+
+test "call rejects at pending bound without registering" {
+    const io = std.testing.io;
+    const nb = try NullBus.init(std.testing.allocator);
+    defer nb.deinit(std.testing.allocator);
+    var ctx = try KlippyCtx.init(std.testing.allocator, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.connected.store(true, .release);
+    var waiters: [max_pending_requests]Waiter = @splat(.{});
+    for (&waiters, 0..) |*waiter, i| try ctx.pending.put(std.testing.allocator, @as(u64, i + 1_000_000), waiter);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.KlippyRequestTimedOut, ctx.call("info", "{}", null, .none, arena.allocator()));
+    try std.testing.expectEqual(@as(u32, max_pending_requests), ctx.pending.count());
+    _ = ctx.pending.remove(1_000_000);
+    try std.testing.expectEqual(@as(u32, max_pending_requests - 1), ctx.pending.count());
 }
 
 test "klippy error messages follow Moonraker" {
