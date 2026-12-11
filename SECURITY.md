@@ -18,5 +18,7 @@ The daemon listener (`[server] host`/`port`, default `127.0.0.1:7125`) is
 plaintext HTTP — there is no in-process TLS listener. Keep it on loopback or
 a trusted network, or front it with a TLS-terminating proxy. The datastore
 (`<data_path>/database/`, SQLite by default) holds password hashes, the API
-key, and JWT signing secrets without at-rest encryption; protect its
-permissions and backups accordingly. See `docs/THREAT_MODEL.md`.
+key, and JWT signing secrets without at-rest encryption; database backups
+under `<data_path>/backup/database/` are likewise plaintext, unsigned copies
+of the same secrets. Protect the datastore, that backup directory, and any
+copies accordingly. See `docs/THREAT_MODEL.md`.
