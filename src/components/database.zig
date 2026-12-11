@@ -491,6 +491,8 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) 
     var deleted: usize = 0;
     for (entries.items) |e| {
         if (deleted >= excess) break;
+        // Same-mtime bursts sort by name, which can place the just-written
+        // file first (e.g. "fresh" < "seed-000"); never prune it.
         if (retain) |keep| {
             if (std.mem.eql(u8, e.name, keep)) continue;
         }
