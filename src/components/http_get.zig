@@ -88,7 +88,7 @@ pub fn getConditional(
         extra = extra_storage[0..1];
     }
 
-    var req = try client.request(.GET, uri, .{ .headers = identity_headers, .extra_headers = extra });
+    var req = try client.request(.GET, uri, .{ .headers = identity_headers, .extra_headers = extra, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
     defer req.deinit();
     req.accept_encoding = identity_only;
     try req.sendBodiless();

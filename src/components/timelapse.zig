@@ -4,7 +4,6 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const params = @import("../json/params.zig");
-const values = @import("../json/value.zig");
 const config = @import("../config/confighelper.zig");
 const datastore = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");

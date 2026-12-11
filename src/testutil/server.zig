@@ -16,7 +16,6 @@ const ioz = @import("../io.zig");
 const app_mod = @import("../app.zig");
 const http_transport = @import("../transport/http.zig");
 const methods = @import("../server/methods.zig");
-const notify = @import("../server/notify.zig");
 const connections_mod = @import("../server/connections.zig");
 const MachineCtx = @import("../components/machine.zig").MachineCtx;
 const klippy_sim_mod = @import("klippy_sim.zig");

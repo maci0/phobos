@@ -300,7 +300,7 @@ pub const Ctx = struct {
         }
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
         defer client.deinit();
-        var request = try client.request(.GET, try std.Uri.parse(self.url), .{ .headers = http_get.identity_headers, .extra_headers = headers.items, .keep_alive = false });
+        var request = try client.request(.GET, try std.Uri.parse(self.url), .{ .headers = http_get.identity_headers, .extra_headers = headers.items, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
         defer request.deinit();
         request.accept_encoding = http_get.identity_only;
         try request.sendBodiless();

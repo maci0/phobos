@@ -436,7 +436,6 @@ const FileCtx = file_manager_component.FileCtx;
 const FileRoot = file_manager_component.Root;
 const MachineCtx = machine_component.MachineCtx;
 const UpdateCtx = update_manager_component.UpdateCtx;
-const UpdateSource = update_manager_component.Source;
 const PowerCtx = power_component.PowerCtx;
 const ButtonCtx = button_component.ButtonCtx;
 const WledCtx = wled_component.WledCtx;
