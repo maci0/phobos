@@ -1034,6 +1034,12 @@ pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
 /// DELETE /server/history/job — delete by uid or all=true
 pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
+    // An in-progress job is live aggregate state, not deletable history:
+    // removing its record would leave `current_job_id` pointing at a gone
+    // record, so the eventual finish is silently dropped and the job is
+    // never counted in totals. Refuse while any job is in progress,
+    // mirroring reset_totals' guard in the same aggregate.
+    if (c.getCurrentJobId() != null) return error.InvalidParams;
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
 
     var deleted: std.json.Array = .init(alloc);
@@ -1900,6 +1906,29 @@ test "handleResetTotals: resets and returns last_totals" {
     const after = try handleTotals(@ptrCast(&ctx), .null, a);
     const jt = after.object.get("job_totals").?.object;
     for (base_totals_keys) |k| try testing.expectEqual(@as(f64, 0), jt.get(k).?.float);
+}
+
+test "handleDeleteJob: refuses to delete while a job is in progress" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    try insertJob(&mem, a, "000001", "{\"filename\":\"x.gcode\",\"status\":\"in_progress\"}");
+    var core = NullCore.init();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 1, .job_user = "" };
+    try testing.expectError(error.InvalidParams, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"uid\":\"000001\"}"), a));
+    try testing.expectError(error.InvalidParams, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"all\":true}"), a));
+    try testing.expectEqual(@as(?u64, 1), ctx.getCurrentJobId());
+    var id_buf: [16]u8 = undefined;
+    const key = try std.mem.print(&id_buf, "{X:0>6}", .{@as(u64, 1)});
+    try testing.expect((try mem.dataStore().getItem(a, ns_history, key)) != null);
 }
 
 test "handleResetTotals: refuses to reset while a job is in progress" {
