@@ -64,6 +64,8 @@ const no_wake = std.math.maxInt(u32);
 const notification_delay_ns = 50 * std.time.ns_per_ms;
 const max_pending_notifications = 128;
 const max_feed_bytes = 16 * 1024 * 1024;
+/// Cap on stored+configured feed names; post_feed is per-request growth persisted to the store.
+pub const max_feeds: usize = 64;
 
 const PendingNotification = struct {
     deadline: i96,
@@ -265,6 +267,10 @@ pub const AnnouncementsCtx = struct {
         if (contains(self.configured.items, owned)) {
             self.gpa.free(owned);
             return;
+        }
+        if (self.configured.items.len + self.stored.items.len >= max_feeds) {
+            self.gpa.free(owned);
+            return error.ServiceUnavailable;
         }
         try self.configured.append(self.gpa, owned);
     }
@@ -780,6 +786,7 @@ pub fn handlePostFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
         try obj.put(alloc, "action", .{ .string = "skipped" });
         return .{ .object = obj };
     }
+    if (c.stored.items.len + c.configured.items.len >= max_feeds) return error.ServiceUnavailable;
     try appendOwned(c.gpa, &c.stored, name);
     try c.saveStoredFeeds(alloc);
     if (try c.refreshFeeds(alloc, &.{name})) c.notifyUpdate(alloc, true);
@@ -1227,6 +1234,29 @@ test "handlePostFeed: adds new feed" {
     try testing.expectEqualStrings("myapp", result.object.get("feed").?.string);
     try testing.expectEqualStrings("added", result.object.get("action").?.string);
     try testing.expect(ctx.hasFeed("myapp"));
+}
+
+test "handlePostFeed: stored feeds are capped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try AnnouncementsCtx.init(a, std.testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    const room = max_feeds - (ctx.stored.items.len + ctx.configured.items.len);
+    for (0..room) |i| {
+        const body = try std.fmt.allocPrint(a, "{{\"name\":\"feed{d}\"}}", .{i});
+        _ = try handlePostFeed(@ptrCast(&ctx), try mkParams(a, body), a);
+    }
+    try testing.expectError(error.ServiceUnavailable, handlePostFeed(@ptrCast(&ctx), try mkParams(a, "{\"name\":\"overflow\"}"), a));
 }
 
 test "handlePostFeed: duplicate feed returns skipped" {

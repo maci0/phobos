@@ -2042,7 +2042,11 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     var select: std.Io.Select(Outcome) = .init(io, &outcomes);
     defer select.cancelDiscard();
     if (child.stdout) |sout| {
-        select.concurrent(.drained, discardStdout, .{ io, sout }) catch return null;
+        child.stdout = null;
+        select.concurrent(.drained, discardStdout, .{ io, sout }) catch {
+            sout.close(io);
+            return null;
+        };
     } else {
         select.concurrent(.drained, discardStdout, .{ io, null }) catch return null;
     }
@@ -2084,6 +2088,8 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
 /// unreadable stdout is "unknown output", never "no output".
 fn discardStdout(io: std.Io, file: ?std.Io.File) ?usize {
     const sout = file orelse return 0;
+    // Caller hands over its pipe handle, so this drain is its one release.
+    defer sout.close(io);
     var rbuf: [256]u8 = undefined;
     var reader = sout.reader(io, &rbuf);
     return reader.interface.discardRemaining() catch null;

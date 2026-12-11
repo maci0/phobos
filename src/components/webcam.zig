@@ -213,6 +213,9 @@ fn formatUuid(bytes: *const [16]u8, buf: *[36]u8) []const u8 {
     return std.mem.print(buf, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch unreachable;
 }
 
+/// Cap on registered webcams (config + database); post_item can otherwise grow the map and datastore one entry per request, forever.
+pub const max_webcams: usize = 64;
+
 pub const WebcamCtx = struct {
     clock_io: std.Io,
     store: DataStore,
@@ -310,6 +313,7 @@ pub const WebcamCtx = struct {
 
         var it = ns_data.object.iterator();
         while (it.next()) |e| {
+            if (self.cams.count() >= max_webcams) break;
             const uid = e.key_ptr.*;
             const cam_data = e.value_ptr.*;
             if (cam_data != .object) continue;
@@ -602,6 +606,7 @@ pub fn handleWebcamPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     } else blk: {
         const name = try webreq.required([]const u8, params, "name");
         if (c.findByName(name) != null) return error.InvalidParams;
+        if (c.cams.count() >= max_webcams) return error.ServiceUnavailable;
         var uid_buf: [36]u8 = undefined;
         var new_cam = try camFromWebRequest(c.gpa, params, c.newUid(&uid_buf));
         errdefer freeWebcam(c.gpa, &new_cam);
@@ -1171,6 +1176,24 @@ test "webcam CRUD: create, get, update, delete round-trip" {
     // List should be empty again
     const list2 = try handleWebcamList(@ptrCast(&ctx), .null, a);
     try testing.expectEqual(@as(usize, 0), list2.object.get("webcams").?.array.items.len);
+}
+
+test "webcam POST create is capped at max_webcams" {
+    const ctx_alloc = std.heap.smp_allocator;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var nb: NullBus = undefined;
+    nb.init(ctx_alloc);
+    var ctx = try WebcamCtx.init(ctx_alloc, std.testing.io, NullDS.dataStore(), &nb.bus);
+    defer ctx.deinit();
+    for (0..max_webcams) |i| {
+        const body = try std.fmt.allocPrint(a, "{{\"name\":\"cam{d}\",\"stream_url\":\"http://localhost/stream\"}}", .{i});
+        _ = try handleWebcamPost(@ptrCast(&ctx), try mkParams(a, body), a);
+    }
+    try testing.expectEqual(max_webcams, ctx.cams.count());
+    try testing.expectError(error.ServiceUnavailable, handleWebcamPost(@ptrCast(&ctx), try mkParams(a, "{\"name\":\"overflow\",\"stream_url\":\"http://localhost/stream\"}"), a));
+    try testing.expectEqual(max_webcams, ctx.cams.count());
 }
 
 test "webcam: get non-existent cam → NotFound" {

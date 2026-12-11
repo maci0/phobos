@@ -634,7 +634,8 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         c.lockJobs();
         defer c.unlockJobs();
         // Re-check at commit: a concurrent post_job may have filled the queue.
-        if (!reset and c.jobs.items.len +| pending.items.len > max_queued_jobs) return error.TooManyJobs;
+        const retained: usize = if (reset) 0 else c.jobs.items.len;
+        if (retained +| pending.items.len > max_queued_jobs) return error.TooManyJobs;
         if (reset) {
             try c.jobs.ensureTotalCapacity(c.gpa, pending.items.len);
         } else {

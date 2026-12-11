@@ -80,6 +80,9 @@ pub const trusted_user = "_TRUSTED_USER_";
 pub const jwt_audience = "Moonraker";
 pub const jwt_exp_seconds: i64 = 3600; // JWT_EXP_TIME = 1 hour
 pub const oneshot_timeout_s: i64 = 5; // ONESHOT_TIMEOUT
+/// Bound on live oneshot tokens retained after lazy pruning; a client minting
+/// faster than the 5s expiry would otherwise grow `oneshot` without limit.
+pub const max_oneshot_tokens: usize = 128;
 pub const default_login_timeout_days: i64 = 90; // login_timeout default
 
 pub fn isReservedUser(name: []const u8) bool {
@@ -786,6 +789,7 @@ pub const AuthCtx = struct {
     /// holds `mutex`.
     fn createOneshot(self: *AuthCtx, ip: IpAddress, username: []const u8, now: i64) ![32]u8 {
         self.pruneOneshot(now);
+        if (self.oneshot.items.len >= max_oneshot_tokens) return error.ServiceUnavailable;
         var raw: [20]u8 = undefined;
         try self.io.randomSecure(&raw);
         var entry = OneshotToken{
@@ -2218,6 +2222,23 @@ test "oneshot token: expires after TTL" {
     const tok = try ctx.createOneshot(ip, api_user, 1000);
     // now = 1000 + 6 > 1000 + ONESHOT_TIMEOUT(5) → expired.
     try testing.expect(ctx.consumeOneshot(a, &tok, ip, 1006) == null);
+}
+
+test "oneshot tokens are bounded and prune frees room" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+    const ip = try parseIp("127.0.0.1");
+    for (0..max_oneshot_tokens) |_| _ = try ctx.createOneshot(ip, api_user, 1000);
+    try testing.expectEqual(max_oneshot_tokens, ctx.oneshot.items.len);
+    try testing.expectError(error.ServiceUnavailable, ctx.createOneshot(ip, api_user, 1000));
+    // Past expiry, pruning on the next mint frees the whole live set.
+    _ = try ctx.createOneshot(ip, api_user, 1000 + oneshot_timeout_s + 1);
+    try testing.expectEqual(@as(usize, 1), ctx.oneshot.items.len);
 }
 
 test "trusted client: exact IP and CIDR match" {
