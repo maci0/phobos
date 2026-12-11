@@ -600,7 +600,10 @@ pub const PowerCtx = struct {
     }
 
     /// Add or replace a device, copying all configuration strings.
+    /// `opts.state` must satisfy the same rule as `setState`; a rejected
+    /// replacement leaves the existing device untouched.
     pub fn addDevice(self: *PowerCtx, opts: Device) !void {
+        if (!validState(opts.state)) return error.InvalidParams;
         const k = try self.gpa.dupe(u8, opts.name);
         errdefer self.gpa.free(k);
         var dev = try opts.dupe(self.gpa);
@@ -1890,6 +1893,24 @@ test "setState: rejects states outside on|off|init|error, leaves state unchanged
         try testing.expectEqualStrings(good, ctx.findDevice("d").?.state);
     }
     try testing.expectError(error.NotFound, ctx.setState("ghost", "on"));
+}
+
+test "addDevice: rejects state outside on|off|init|error, leaves prior device unchanged" {
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = false });
+    for ([_][]const u8{ "changed", "", "ON", "on ", "ready" }) |bad| {
+        try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = bad, .locked_while_printing = true }));
+        const dev = ctx.findDevice("d").?;
+        try testing.expectEqualStrings("off", dev.state);
+        try testing.expect(!dev.locked_while_printing);
+        try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "new", .type_str = "gpio", .state = bad }));
+        try testing.expectEqual(@as(?*Device, null), ctx.findDevice("new"));
+    }
+    for ([_][]const u8{ "on", "off", "init", "error" }) |good| {
+        try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = good });
+        try testing.expectEqualStrings(good, ctx.findDevice("d").?.state);
+    }
 }
 
 test "fuzz setState: never panics, updates correctly" {

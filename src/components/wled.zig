@@ -341,7 +341,10 @@ pub const WledCtx = struct {
     }
 
     /// Add or replace a strip, copying all configuration strings.
+    /// `chain_count` must be positive (config entry enforces the same rule);
+    /// a zero-length chain has no pixel 1 for whole-chain sends.
     pub fn addStrip(self: *WledCtx, config: Config) !void {
+        if (config.chain_count == 0) return error.InvalidParams;
         if (config.transport == .serial) _ = try serial_mod.Serial.baudToSpeed(config.transport.serial.baud);
         const k = try self.gpa.dupe(u8, config.name);
         errdefer self.gpa.free(k);
@@ -1367,6 +1370,16 @@ test "WLED rejects unsupported serial baud before allocating or starting retries
         .transport = .{ .serial = .{ .path = "unused", .baud = 123456 } },
     }));
     try testing.expectEqual(@as(usize, 0), ctx.strips.count());
+}
+
+test "WLED addStrip: rejects zero chain_count, leaves prior strip unchanged" {
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.addStrip(.{ .name = "s", .chain_count = 2 });
+    try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "s", .chain_count = 0 }));
+    try testing.expectEqual(@as(usize, 2), ctx.findStrip("s").?.chain_count);
+    try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "new", .chain_count = 0 }));
+    try testing.expectEqual(@as(?*Strip, null), ctx.findStrip("new"));
 }
 
 test "updateColorData: whole chain, one pixel, out-of-range index ignored" {

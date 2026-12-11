@@ -320,6 +320,13 @@ pub const WebcamCtx = struct {
 
             var cam = fromDbValue(self.gpa, uid, cam_data.object) catch continue;
             errdefer freeWebcam(self.gpa, &cam);
+            // Reconstitution must not surface state creation/update would
+            // reject; skip (and free) the invalid record like a bad parse.
+            cam.validate() catch {
+                std.debug.print("phobos: warning: skipping invalid persisted webcam '{s}'\n", .{uid});
+                freeWebcam(self.gpa, &cam);
+                continue;
+            };
             const uid_owned = try self.gpa.dupe(u8, uid);
             errdefer self.gpa.free(uid_owned);
             try self.order.ensureUnusedCapacity(self.gpa, 1);
@@ -1625,6 +1632,29 @@ test "addFromConfig: hides a same-name database webcam without deleting it and l
     _ = try handleWebcamDelete(@ptrCast(&ctx), try mkParams(a, "{\"name\":\"db_cam\"}"), a);
     try testing.expectEqual(@as(usize, 2), ctx.config_count);
     try testing.expectEqual(@as(usize, 2), ctx.order.items.len);
+}
+
+test "loadFromStore: skips persisted webcams creation would reject" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    const good = try mkParams(a, "{\"name\":\"good\",\"urlStream\":\"/a\",\"rotation\":90}");
+    const bad_rot = try mkParams(a, "{\"name\":\"badrot\",\"urlStream\":\"/b\",\"rotation\":45}");
+    const bad_ratio = try mkParams(a, "{\"name\":\"badratio\",\"urlStream\":\"/c\",\"aspectRatio\":\"bogus\"}");
+    try db.dataStore().insertItem(a, "webcams", "uid-good", good);
+    try db.dataStore().insertItem(a, "webcams", "uid-badrot", bad_rot);
+    try db.dataStore().insertItem(a, "webcams", "uid-badratio", bad_ratio);
+    var nb: NullBus = undefined;
+    nb.init(a);
+    var ctx = try WebcamCtx.init(testing.allocator, std.testing.io, db.dataStore(), &nb.bus);
+    defer ctx.deinit();
+    try testing.expectEqual(@as(usize, 1), ctx.order.items.len);
+    const cam = ctx.findByName("good").?;
+    try testing.expectEqual(@as(i64, 90), cam.rotation);
+    try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badrot"));
+    try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badratio"));
 }
 
 test "resolveUrl: paths use the default host like Moonraker _get_url" {
