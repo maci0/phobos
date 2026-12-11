@@ -260,10 +260,10 @@ pub fn extract(io: Io, archive: Io.File, dest: Dir) !void {
     }
 }
 
-fn copyPersistent(io: Io, src: Dir, dest: Dir, path: []const u8, budget: *u64, entries: *usize, depth: usize) anyerror!void {
+fn copyPersistent(io: Io, source: Dir, target: Dir, path: []const u8, budget: *u64, entries: *usize, depth: usize) anyerror!void {
     if (depth > 64 or entries.* >= max_entries) return error.ReleaseTooLarge;
     entries.* += 1;
-    const stat = src.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const stat = source.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -271,11 +271,11 @@ fn copyPersistent(io: Io, src: Dir, dest: Dir, path: []const u8, budget: *u64, e
         .file => {
             if (stat.size > budget.*) return error.ReleaseTooLarge;
             budget.* -= stat.size;
-            const file = try src.openFile(io, path, .{ .follow_symlinks = false });
+            const file = try source.openFile(io, path, .{ .follow_symlinks = false });
             defer file.close(io);
             if ((try file.stat(io)).kind != .file) return error.UnsafePersistentFile;
             const permissions: Io.File.Permissions = .fromMode(stat.permissions.toMode() & 0o777);
-            const out = try dest.createFile(io, path, .{ .permissions = permissions });
+            const out = try target.createFile(io, path, .{ .permissions = permissions });
             defer out.close(io);
             try out.setPermissions(io, permissions);
             var output_buffer: [1024]u8 = undefined;
@@ -287,9 +287,9 @@ fn copyPersistent(io: Io, src: Dir, dest: Dir, path: []const u8, budget: *u64, e
             try out.sync(io);
         },
         .directory => {
-            const child = try src.openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+            const child = try source.openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
             defer child.close(io);
-            const output = try dest.createDirPathOpen(io, path, .{});
+            const output = try target.createDirPathOpen(io, path, .{});
             defer output.close(io);
             var iter = child.iterate();
             while (try iter.next(io)) |entry| try copyPersistent(io, child, output, entry.name, budget, entries, depth + 1);

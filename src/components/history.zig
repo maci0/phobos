@@ -37,6 +37,7 @@ const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");
 const clock = @import("../util/clock.zig");
+const rounding = @import("../util/rounding.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -89,22 +90,7 @@ const max_collected_values = 100;
 
 fn auxRounded(value: f64, precision: ?i64) f64 {
     const digits = precision orelse return value;
-    if (digits > 323) return value;
-    if (digits < -308) return std.math.copysign(@as(f64, 0), value);
-    var exponent: u16 = @intCast(@abs(digits));
-    var base: f128 = 10;
-    var scale: f128 = 1;
-    while (exponent != 0) : (exponent >>= 1) {
-        if (exponent & 1 != 0) scale *= base;
-        base *= base;
-    }
-    if (digits < 0) scale = 1 / scale;
-    const scaled = @as(f128, value) * scale;
-    const lower = @floor(scaled);
-    const fraction = scaled - lower;
-    const rounded = if (fraction < 0.5 or (fraction == 0.5 and @mod(lower, 2) == 0)) lower else lower + 1;
-    const result: f64 = @floatCast(std.math.copysign(@abs(rounded / scale), value));
-    return if (std.math.isFinite(result)) result else value;
+    return rounding.roundHalfEven(value, digits);
 }
 
 /// One sensor-provided auxiliary field tracked across a print job and totalled

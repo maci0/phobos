@@ -827,51 +827,38 @@ pub fn parseVersionParts(version: []const u8) struct { major: []const u8 = "", m
     return .{ .major = out[0], .minor = out[1], .build_number = out[2] };
 }
 
+fn osReleaseValue(line: []const u8) ?struct { key: []const u8, value: []const u8 } {
+    const eq = std.mem.findScalar(u8, line, '=') orelse return null;
+    var val = line[eq + 1 ..];
+    // Strip surrounding quotes.
+    if (val.len >= 2 and (val[0] == '"' or val[0] == '\'') and val[val.len - 1] == val[0]) {
+        val = val[1 .. val.len - 1];
+    }
+    return .{ .key = line[0..eq], .value = val };
+}
+
 pub fn parseOsRelease(text: []const u8) DistroParse {
     var out: DistroParse = .{};
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
-        const key = line[0..eq];
-        var val = line[eq + 1 ..];
-        // Strip surrounding quotes.
-        if (val.len >= 2 and (val[0] == '"' or val[0] == '\'') and val[val.len - 1] == val[0]) {
-            val = val[1 .. val.len - 1];
+        const kv = osReleaseValue(line) orelse continue;
+        if (std.mem.eql(u8, kv.key, "PRETTY_NAME")) {
+            out.name = kv.value;
+        } else if (std.mem.eql(u8, kv.key, "ID")) {
+            out.id = kv.value;
+        } else if (std.mem.eql(u8, kv.key, "VERSION_ID")) {
+            out.version = kv.value;
+        } else if (std.mem.eql(u8, kv.key, "VERSION_CODENAME")) {
+            out.version_codename = kv.value;
+        } else if (std.mem.eql(u8, kv.key, "ID_LIKE")) {
+            out.like = kv.value;
+        } else if (std.mem.eql(u8, kv.key, "NAME") and out.name.len == 0) {
+            out.name = kv.value;
         }
-        if (std.mem.eql(u8, key, "PRETTY_NAME")) {
-            out.name = val;
-        } else if (std.mem.eql(u8, key, "ID")) {
-            out.id = val;
-        } else if (std.mem.eql(u8, key, "VERSION_ID")) {
-            out.version = val;
-        } else if (std.mem.eql(u8, key, "VERSION_CODENAME")) {
-            out.version_codename = val;
-        } else if (std.mem.eql(u8, key, "ID_LIKE")) {
-            out.like = val;
-        }
-    }
-    // Fall back to NAME if PRETTY_NAME absent.
-    if (out.name.len == 0) {
-        if (matchKeyEq(text, "NAME")) |n| out.name = n;
     }
     return out;
-}
-
-fn matchKeyEq(text: []const u8, key: []const u8) ?[]const u8 {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        const eq = std.mem.findScalar(u8, line, '=') orelse continue;
-        if (!std.mem.eql(u8, line[0..eq], key)) continue;
-        var val = line[eq + 1 ..];
-        if (val.len >= 2 and (val[0] == '"' or val[0] == '\'') and val[val.len - 1] == val[0]) {
-            val = val[1 .. val.len - 1];
-        }
-        return val;
-    }
-    return null;
 }
 
 /// Build the `sd_info` object from /sys/block/mmcblk0/device/{cid,csd}.

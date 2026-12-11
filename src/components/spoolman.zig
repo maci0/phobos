@@ -285,14 +285,14 @@ pub const SpoolmanCtx = struct {
     /// read push frames (spool deletions), reconnect with backoff on drop.
     fn wsSupervisor(self: *SpoolmanCtx) void {
         var backoff_ms: u64 = 500;
-        const max_backoff: u64 = 30_000;
+        const backoff_ms_max: u64 = 30_000;
         const host = self.ws_host orelse return;
         const io = self.io orelse return;
         while (!self.ws_stop.isSet()) {
             const w = ws_client_mod.WsClient.connect(self.gpa, io, host, self.ws_port, self.ws_path.?, if (self.ws_tls) .{ .host = host } else null) catch {
                 if (self.ws_stop.isSet()) break;
                 if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
-                backoff_ms = @min(backoff_ms * 2, max_backoff);
+                backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
                 continue;
             };
             self.wsLock();
@@ -318,7 +318,7 @@ pub const SpoolmanCtx = struct {
             self.freeWsLocked();
             if (self.ws_stop.isSet()) break;
             if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
-            backoff_ms = @min(backoff_ms * 2, max_backoff);
+            backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
     }
 

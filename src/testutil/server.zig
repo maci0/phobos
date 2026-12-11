@@ -19,7 +19,6 @@ const methods = @import("../server/methods.zig");
 const notify = @import("../server/notify.zig");
 const connections_mod = @import("../server/connections.zig");
 const MachineCtx = @import("../components/machine.zig").MachineCtx;
-const authz = @import("../components/authorization.zig");
 const klippy_sim_mod = @import("klippy_sim.zig");
 
 test "Forge-X 3MF multipart selection accepts fields after the archive and preserves failed uploads" {

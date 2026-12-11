@@ -21,6 +21,7 @@ const ConfigParser = @import("../config/confighelper.zig").ConfigParser;
 const Serial = @import("serial.zig").Serial;
 const clock = @import("../util/clock.zig");
 const webreq = @import("../json/params.zig");
+const rounding = @import("../util/rounding.zig");
 
 pub const max_line = 4096;
 const queue_capacity = 32;
@@ -846,15 +847,7 @@ fn updateVector(out: []f64, value: Value) void {
 }
 fn rounded(value: f64, comptime decimals: u8) f64 {
     if (!std.math.isFinite(value)) return 0;
-    const factor: f128 = comptime std.math.pow(f64, 10, @floatFromInt(decimals));
-    // Extra precision retains binary64's decimal tie direction before rounding.
-    const scaled = @as(f128, value) * factor;
-    const lower = @floor(scaled);
-    const remainder = scaled - lower;
-    const even = @floor(lower / 2) == lower / 2;
-    const nearest = if (remainder < 0.5 or (remainder == 0.5 and even)) lower else lower + 1;
-    const result: f64 = @floatCast(nearest / factor);
-    return if (result == 0) std.math.copysign(@as(f64, 0), value) else result;
+    return rounding.roundHalfEven(value, decimals);
 }
 fn floats(a: Allocator, values: []const f64, comptime decimals: u8) !Value {
     var array: std.json.Array = .init(a);

@@ -24,7 +24,6 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
-const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
 const registry = @import("../server/registry.zig");
 

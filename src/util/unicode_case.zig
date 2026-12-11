@@ -24,54 +24,43 @@ const upper_expansions = [_]Expansion{ .{ .cp = 223, .text = "\u{53}\u{53}" }, .
 const title_expansions = [_]Expansion{ .{ .cp = 223, .text = "\u{53}\u{73}" }, .{ .cp = 329, .text = "\u{2bc}\u{4e}" }, .{ .cp = 496, .text = "\u{4a}\u{30c}" }, .{ .cp = 912, .text = "\u{399}\u{308}\u{301}" }, .{ .cp = 944, .text = "\u{3a5}\u{308}\u{301}" }, .{ .cp = 1415, .text = "\u{535}\u{582}" }, .{ .cp = 7830, .text = "\u{48}\u{331}" }, .{ .cp = 7831, .text = "\u{54}\u{308}" }, .{ .cp = 7832, .text = "\u{57}\u{30a}" }, .{ .cp = 7833, .text = "\u{59}\u{30a}" }, .{ .cp = 7834, .text = "\u{41}\u{2be}" }, .{ .cp = 8016, .text = "\u{3a5}\u{313}" }, .{ .cp = 8018, .text = "\u{3a5}\u{313}\u{300}" }, .{ .cp = 8020, .text = "\u{3a5}\u{313}\u{301}" }, .{ .cp = 8022, .text = "\u{3a5}\u{313}\u{342}" }, .{ .cp = 8114, .text = "\u{1fba}\u{345}" }, .{ .cp = 8116, .text = "\u{386}\u{345}" }, .{ .cp = 8118, .text = "\u{391}\u{342}" }, .{ .cp = 8119, .text = "\u{391}\u{342}\u{345}" }, .{ .cp = 8130, .text = "\u{1fca}\u{345}" }, .{ .cp = 8132, .text = "\u{389}\u{345}" }, .{ .cp = 8134, .text = "\u{397}\u{342}" }, .{ .cp = 8135, .text = "\u{397}\u{342}\u{345}" }, .{ .cp = 8146, .text = "\u{399}\u{308}\u{300}" }, .{ .cp = 8147, .text = "\u{399}\u{308}\u{301}" }, .{ .cp = 8150, .text = "\u{399}\u{342}" }, .{ .cp = 8151, .text = "\u{399}\u{308}\u{342}" }, .{ .cp = 8162, .text = "\u{3a5}\u{308}\u{300}" }, .{ .cp = 8163, .text = "\u{3a5}\u{308}\u{301}" }, .{ .cp = 8164, .text = "\u{3a1}\u{313}" }, .{ .cp = 8166, .text = "\u{3a5}\u{342}" }, .{ .cp = 8167, .text = "\u{3a5}\u{308}\u{342}" }, .{ .cp = 8178, .text = "\u{1ffa}\u{345}" }, .{ .cp = 8180, .text = "\u{38f}\u{345}" }, .{ .cp = 8182, .text = "\u{3a9}\u{342}" }, .{ .cp = 8183, .text = "\u{3a9}\u{342}\u{345}" }, .{ .cp = 64256, .text = "\u{46}\u{66}" }, .{ .cp = 64257, .text = "\u{46}\u{69}" }, .{ .cp = 64258, .text = "\u{46}\u{6c}" }, .{ .cp = 64259, .text = "\u{46}\u{66}\u{69}" }, .{ .cp = 64260, .text = "\u{46}\u{66}\u{6c}" }, .{ .cp = 64261, .text = "\u{53}\u{74}" }, .{ .cp = 64262, .text = "\u{53}\u{74}" }, .{ .cp = 64275, .text = "\u{544}\u{576}" }, .{ .cp = 64276, .text = "\u{544}\u{565}" }, .{ .cp = 64277, .text = "\u{544}\u{56b}" }, .{ .cp = 64278, .text = "\u{54e}\u{576}" }, .{ .cp = 64279, .text = "\u{544}\u{56d}" } };
 const lower_expansions = [_]Expansion{.{ .cp = 304, .text = "\u{69}\u{307}" }};
 
-fn mapSimple(table: []const Range3, cp: u21) ?u21 {
-    var lo: usize = 0;
-    var hi: usize = table.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        const r = table[mid];
-        if (cp < r.lo) {
-            hi = mid;
-        } else if (cp > r.hi) {
-            lo = mid + 1;
-        } else {
-            return r.dst_lo + (cp - r.lo);
+/// Index of the last entry whose `lo`/`cp` is <= `cp` (the only entry that
+/// can contain `cp`, tables being sorted and non-overlapping), or `null`
+/// when `cp` precedes the first entry. `std.sort.lowerBound` keeps the
+/// midpoint overflow-safe for free.
+fn rangeCandidate(table: anytype, cp: u21) ?usize {
+    const T = @TypeOf(table[0]);
+    const S = struct {
+        fn cmp(ctx: u21, item: T) std.math.Order {
+            const key: u21 = if (@hasField(T, "lo")) item.lo else item.cp;
+            return std.math.order(ctx, key);
         }
+    };
+    const succ = std.sort.lowerBound(T, table, cp, S.cmp);
+    // Exact hit: the successor is the entry itself (expansions, index 0).
+    if (succ < table.len) {
+        const key: u21 = if (@hasField(T, "lo")) table[succ].lo else table[succ].cp;
+        if (key == cp) return succ;
     }
-    return null;
+    if (succ == 0) return null;
+    return succ - 1;
+}
+
+fn mapSimple(table: []const Range3, cp: u21) ?u21 {
+    const i = rangeCandidate(table, cp) orelse return null;
+    const r = table[i];
+    return if (cp <= r.hi) r.dst_lo + (cp - r.lo) else null;
 }
 
 fn findExpansion(table: []const Expansion, cp: u21) ?[]const u8 {
-    var lo: usize = 0;
-    var hi: usize = table.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        if (cp < table[mid].cp) {
-            hi = mid;
-        } else if (cp > table[mid].cp) {
-            lo = mid + 1;
-        } else {
-            return table[mid].text;
-        }
-    }
-    return null;
+    const i = rangeCandidate(table, cp) orelse return null;
+    if (table[i].cp != cp) return null;
+    return table[i].text;
 }
 
 fn inRanges(table: []const Range2, cp: u21) bool {
-    var lo: usize = 0;
-    var hi: usize = table.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        const r = table[mid];
-        if (cp < r.lo) {
-            hi = mid;
-        } else if (cp > r.hi) {
-            lo = mid + 1;
-        } else {
-            return true;
-        }
-    }
-    return false;
+    const i = rangeCandidate(table, cp) orelse return false;
+    return cp <= table[i].hi;
 }
 
 /// True for Unicode letters (general category L*), as Python `str.isalpha`.

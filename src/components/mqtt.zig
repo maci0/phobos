@@ -46,8 +46,8 @@ const MqttClient = mqtt_client.MqttClient;
 /// CONNECT keepalive (paho's default). PINGREQ goes out every half interval.
 const default_keepalive_s: u16 = 60;
 /// Reconnect backoff: start at 500 ms, double per failure, cap at 30 s.
-const initial_backoff_ms: i64 = 500;
-const max_backoff_ms: i64 = 30_000;
+const backoff_ms_initial: i64 = 500;
+const backoff_ms_max: i64 = 30_000;
 /// Moonraker keeps the last 20 API request timestamps (`timestamp_deque`).
 const max_timestamp_history = 20;
 /// Concurrent `server.mqtt.subscribe` waits; more return 503.
@@ -55,7 +55,7 @@ const max_subscribe_waiters = 16;
 const max_permanent_topics = 128;
 const max_permanent_topic_bytes = 64 * 1024;
 /// Longest honoured subscribe `timeout`, keeping deadlines representable on 32-bit.
-const max_timeout_s: f64 = std.time.s_per_day;
+const timeout_s_max: f64 = std.time.s_per_day;
 /// Best-effort offline publication must not delay shutdown behind broker I/O.
 const shutdown_timeout: Io.Duration = .fromSeconds(1);
 const subscription_timeout: Io.Duration = .fromSeconds(5);
@@ -317,15 +317,15 @@ pub const MqttCtx = struct {
     fn supervise(self: *MqttCtx) void {
         const io = self.io.?;
         const cfg = &self.config.?;
-        var backoff_ms = initial_backoff_ms;
+        var backoff_ms = backoff_ms_initial;
         while (!self.reader_stop.isSet()) {
             if (self.connectBroker(io, cfg)) |client| {
-                backoff_ms = initial_backoff_ms;
+                backoff_ms = backoff_ms_initial;
                 self.keepAlive(io, client);
                 self.freeClient(io, client);
             } else |_| {}
             if (sleep.untilStopped(io, .fromMilliseconds(backoff_ms), &self.reader_stop)) break;
-            backoff_ms = @min(backoff_ms * 2, max_backoff_ms);
+            backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
     }
 
@@ -805,7 +805,7 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
     };
     const timeout = try requestTimeout(params);
     if (timeout) |seconds| if (seconds <= 0) return error.MqttPublishTimeout;
-    try ctx.publishAwait(topic, aw.written(), qos, retain, if (timeout) |seconds| .fromNanoseconds(std.math.lossyCast(i96, @min(seconds, max_timeout_s) * std.time.ns_per_s)) else null);
+    try ctx.publishAwait(topic, aw.written(), qos, retain, if (timeout) |seconds| .fromNanoseconds(std.math.lossyCast(i96, @min(seconds, timeout_s_max) * std.time.ns_per_s)) else null);
 }
 
 // ---------------------------------------------------------------------------
@@ -839,7 +839,7 @@ pub fn handleSubscribe(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.m
     var waiter: Waiter = .{ .topic = topic, .qos = qos };
     try ctx.addWaiter(io, &waiter);
     const woken = if (timeout) |t|
-        sleep.untilStopped(io, .fromNanoseconds(std.math.lossyCast(i96, @min(t, max_timeout_s) * std.time.ns_per_s)), &waiter.done)
+        sleep.untilStopped(io, .fromNanoseconds(std.math.lossyCast(i96, @min(t, timeout_s_max) * std.time.ns_per_s)), &waiter.done)
     else blk: {
         waiter.done.wait(io) catch {};
         break :blk true;
@@ -903,7 +903,8 @@ pub fn registerMqtt(reg: *Registry, ctx: *MqttCtx) !void {
 const testing = std.testing;
 
 fn mkParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
-    return std.json.parseFromSliceLeaky(std.json.Value, alloc, json_str, .{});
+    const p = try std.json.parseFromSlice(std.json.Value, alloc, json_str, .{});
+    return p.value;
 }
 
 const test_options: Options = .{ .address = "127.0.0.1", .instance_name = "phobos" };

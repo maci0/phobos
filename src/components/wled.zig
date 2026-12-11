@@ -30,7 +30,6 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
-const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const Core = @import("../server/core.zig").Core;
 const power = @import("power.zig");
