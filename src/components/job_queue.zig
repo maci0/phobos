@@ -431,9 +431,11 @@ pub const JobQueueCtx = struct {
                 const owned_key = try self.gpa.dupe(u8, job_id.string);
                 errdefer self.gpa.free(owned_key);
                 try self.post_keys.append(self.gpa, owned_key);
-                while (self.post_keys.items.len > max_post_keys) {
-                    const old_key = self.post_keys.orderedRemove(0);
-                    self.gpa.free(old_key);
+                if (self.post_keys.items.len > max_post_keys) {
+                    const excess = self.post_keys.items.len - max_post_keys;
+                    for (self.post_keys.items[0..excess]) |old_key| self.gpa.free(old_key);
+                    std.mem.copyForwards([]const u8, self.post_keys.items[0..max_post_keys], self.post_keys.items[excess..]);
+                    self.post_keys.shrinkRetainingCapacity(max_post_keys);
                 }
             }
             try self.jobs.append(self.gpa, .{
@@ -678,9 +680,11 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
                     job.deinit(c.gpa);
                 } else {
                     try c.post_keys.append(c.gpa, try c.gpa.dupe(u8, id));
-                    while (c.post_keys.items.len > max_post_keys) {
-                        const old = c.post_keys.orderedRemove(0);
-                        c.gpa.free(old);
+                    if (c.post_keys.items.len > max_post_keys) {
+                        const excess = c.post_keys.items.len - max_post_keys;
+                        for (c.post_keys.items[0..excess]) |old| c.gpa.free(old);
+                        std.mem.copyForwards([]const u8, c.post_keys.items[0..max_post_keys], c.post_keys.items[excess..]);
+                        c.post_keys.shrinkRetainingCapacity(max_post_keys);
                     }
                     pending.items[w] = job.*;
                     w += 1;

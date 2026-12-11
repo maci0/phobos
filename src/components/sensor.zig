@@ -46,6 +46,10 @@ pub const default_store_size: usize = 1200;
 /// truncated: every name holds a `store_size` ring, so the bound caps memory
 /// a publisher can claim.
 pub const max_parameters: usize = 64;
+/// Hard ceiling for `sensor_store_size`: each parameter ring allocates its
+/// full capacity up front, and 64 parameters × a typo'd huge size would
+/// pre-allocate gigabytes (same bound as `[data_store]` sizes).
+pub const max_store_size: usize = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Sensor state
@@ -85,8 +89,9 @@ pub const Sensor = struct {
         // store_size bounds each history ring; zero would silently drop every
         // sample (sampleHistory skips empty buffers) while measurements pile
         // up unbounded in the other maps. Config entry rejects negatives the
-        // same way; direct callers get the same rule here.
-        if (cfg.store_size == 0) return error.InvalidConfig;
+        // same way; direct callers get the same rule here. The ceiling stops
+        // a typo'd huge value pre-allocating gigabytes per parameter ring.
+        if (cfg.store_size == 0 or cfg.store_size > max_store_size) return error.InvalidConfig;
         const metadata = if (cfg.config) |parser| try sensor_config.Metadata.create(alloc, parser, cfg.section orelse return error.InvalidConfig) else null;
         errdefer if (metadata) |m| m.destroy(alloc);
         var tmpl: ?sensor_template.Template = if (cfg.state_response_template) |src| try .init(alloc, src) else null;
@@ -257,15 +262,24 @@ pub const Sensor = struct {
             try obj.put(alloc, "parameter_info", .{ .array = if (self.metadata) |m| m.parameters else .init(alloc) });
             var fields: std.json.Array = .init(alloc);
             if (self.metadata) |metadata| {
-                for (metadata.fields.items, 0..) |field, index| {
+                // Group fields by parameter, each group at its first
+                // occurrence. A seen-set makes the dedup O(n) instead of
+                // rescanning all prior fields per field; the regroup scan
+                // below keeps the original group order and member order.
+                var seen_params: std.StringHashMap(void) = .init(alloc);
+                defer seen_params.deinit();
+                var groups: std.ArrayList([]const u8) = .empty;
+                defer groups.deinit(alloc);
+                for (metadata.fields.items) |field| {
                     const parameter = field.object.get("parameter").?.string;
-                    var seen = false;
-                    for (metadata.fields.items[0..index]) |previous| if (std.mem.eql(u8, parameter, previous.object.get("parameter").?.string)) {
-                        seen = true;
-                        break;
-                    };
-                    if (seen) continue;
-                    for (metadata.fields.items[index..]) |member| if (std.mem.eql(u8, parameter, member.object.get("parameter").?.string)) try fields.append(member);
+                    if (seen_params.contains(parameter)) continue;
+                    try seen_params.put(parameter, {});
+                    try groups.append(alloc, parameter);
+                }
+                for (groups.items) |parameter| {
+                    for (metadata.fields.items) |member| {
+                        if (std.mem.eql(u8, parameter, member.object.get("parameter").?.string)) try fields.append(member);
+                    }
                 }
             }
             try obj.put(alloc, "history_fields", .{ .array = fields });
@@ -694,6 +708,11 @@ test "Sensor.init/addSensor: zero store_size rejected, prior sensor unchanged" {
     try testing.expectEqual(@as(usize, 2), ctx.findSensor("s1").?.store_size);
     try testing.expectError(error.InvalidConfig, ctx.addSensor("new", .{ .type = "test", .store_size = 0 }));
     try testing.expectEqual(@as(?*Sensor, null), ctx.findSensor("new"));
+}
+
+test "Sensor.init: store_size above ceiling rejected without allocating" {
+    try testing.expectError(error.InvalidConfig, Sensor.init(testing.allocator, "s", .{ .type = "t", .store_size = max_store_size + 1 }));
+    try testing.expectError(error.InvalidConfig, Sensor.init(testing.allocator, "s", .{ .type = "t", .store_size = std.math.maxInt(usize) }));
 }
 
 test "addSensor: a malformed template fails and adds nothing" {

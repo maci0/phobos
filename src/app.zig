@@ -1507,6 +1507,10 @@ pub const App = struct {
                         std.debug.print("phobos: warning: sensor '{s}' not added: negative sensor_store_size\n", .{sname});
                         continue;
                     };
+                    if (store_size > sensor_component.max_store_size) {
+                        std.debug.print("phobos: warning: sensor \'{s}\' not added: sensor_store_size {d} exceeds cap {d}\n", .{ sname, store_size, sensor_component.max_store_size });
+                        continue;
+                    }
                     _ = self.sensor_ctx.addSensor(sname, .{
                         .type = cfg.get(sect, "type") orelse "mqtt",
                         .name = cfg.get(sect, "name"),
