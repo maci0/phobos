@@ -288,14 +288,16 @@ fn transmit(gpa: std.mem.Allocator, io: std.Io, transport: Transport, link: ?*Se
                 if (attempt != 0) try std.Io.sleep(io, http_retry_pause, .awake);
                 const result = power.deviceRequest(gpa, io, .POST, url, body, timeout, &reply) catch |err| {
                     // POST bodies here are absolute-state JSON, so re-sending
-                    // after a proven non-success outcome (HttpStatus, or a
-                    // connect refusal that never reached the device) converges.
-                    // A timeout or lost connection is ambiguous: the strip may
-                    // already have applied the command, so do not re-send.
+                    // after a proven no-effect outcome (HttpStatusBeforeEffect:
+                    // a 4xx verdict before any effect, or a connect refusal
+                    // that never reached the device) converges. A 5xx
+                    // (HttpStatus) may follow the strip applying the command,
+                    // and a timeout or lost connection is likewise ambiguous,
+                    // so do not re-send those.
                     if (err == error.Canceled) return err;
                     last_error = err;
                     const retryable = switch (err) {
-                        error.HttpStatus, error.ConnectionRefused => true,
+                        error.HttpStatusBeforeEffect, error.ConnectionRefused => true,
                         else => false,
                     };
                     if (!retryable) return err;
@@ -1214,7 +1216,7 @@ test "HTTP initialization retries twice then queries before the initial command"
                 var wbuf: [256]u8 = undefined;
                 var writer = stream.writer(self.device.io, &wbuf);
                 try writer.interface.writeAll(if (index < 2)
-                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 else
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
                 try writer.interface.flush();
