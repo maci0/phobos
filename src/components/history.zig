@@ -1055,15 +1055,21 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
 
     if (all) {
         const all_jobs = try loadAllJobs(c, alloc);
+        // Prepped shapes are captured before deleting so notifications
+        // carry full data; the records themselves go in ONE bulk delete
+        // (one transaction / namespace save) instead of one store
+        // round-trip per job. A failed bulk delete is reported, never
+        // listed as deleted.
+        try deleted.ensureTotalCapacity(all_jobs.len);
+        var prepped_jobs: std.ArrayList(std.json.Value) = .empty;
+        defer prepped_jobs.deinit(alloc);
+        try prepped_jobs.ensureTotalCapacity(alloc, all_jobs.len);
         for (all_jobs) |je| {
-            // Capture the prepped job shape before deleting so we can emit
-            // the notification with full data. A failed delete is reported,
-            // never listed as deleted.
-            const prepped = try prepJob(c, alloc, je.val, je.key);
-            _ = try c.store.deleteItem(alloc, ns_history, je.key);
+            try prepped_jobs.append(alloc, try prepJob(c, alloc, je.val, je.key));
             try deleted.append(.{ .string = je.key });
-            emitHistoryChanged(c, alloc, "deleted", prepped);
         }
+        try c.store.deleteAllHistoryJobs(alloc);
+        for (prepped_jobs.items) |prepped| emitHistoryChanged(c, alloc, "deleted", prepped);
     } else {
         const uid_raw = ((try webreq.optional([]const u8, params, "uid"))) orelse return error.InvalidParams;
         const job_id_int = std.fmt.parseInt(u64, uid_raw, 16) catch return error.InvalidParams;

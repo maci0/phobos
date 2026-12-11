@@ -150,6 +150,19 @@ pub const FileStore = struct {
         return res.removed;
     }
 
+    /// Bulk form of deleteItem for the whole `history` namespace: one
+    /// load + one atomic save instead of load/save per job (the per-item
+    /// loop in history delete-all rewrote the entire file N times).
+    pub fn deleteAllHistoryJobs(self: *FileStore, arena: std.mem.Allocator) Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        _ = try self.load(arena, "history");
+        // Empty object, not a removed file: deleting every key the slow
+        // way leaves an empty namespace file (save of the last record's
+        // removal), so the on-disk shape is unchanged.
+        try self.save(arena, "history", .empty);
+    }
+
     pub fn getNamespace(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -382,6 +395,7 @@ pub const FileStore = struct {
         .getNamespace = vtGetNamespace,
         .getHistoryPage = vtGetHistoryPage,
         .getHistoryMaxJobId = vtGetHistoryMaxJobId,
+        .deleteAllHistoryJobs = vtDeleteAllHistoryJobs,
         .compactDatabase = vtCompactDatabase,
         .backupDatabase = vtBackupDatabase,
         .restoreDatabase = vtRestoreDatabase,
@@ -410,6 +424,9 @@ pub const FileStore = struct {
     }
     fn vtGetHistoryMaxJobId(ctx: *anyopaque, arena: std.mem.Allocator) Error!?u64 {
         return getHistoryMaxJobId(@ptrCast(@alignCast(ctx)), arena);
+    }
+    fn vtDeleteAllHistoryJobs(ctx: *anyopaque, arena: std.mem.Allocator) Error!void {
+        return deleteAllHistoryJobs(@ptrCast(@alignCast(ctx)), arena);
     }
     fn vtCompactDatabase(ctx: *anyopaque, arena: std.mem.Allocator) Error!ds.Compaction {
         return compactDatabase(@ptrCast(@alignCast(ctx)), arena);
@@ -601,6 +618,28 @@ test "FileStore: getHistoryPage pages hex keys in numeric order" {
     // Interface dispatch reaches the same page.
     const via_vt = (try fs.dataStore().getHistoryPage(a, .{ .limit = 1, .start = 0, .ascending = true })).?;
     try testing.expectEqualStrings("000001", via_vt[0].key);
+}
+
+test "FileStore: deleteAllHistoryJobs clears the namespace in one save" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var fs = try FileStore.open(io, dir);
+    defer fs.deinit();
+    try fs.insertItem(a, "history", "000001", .{ .integer = 1 });
+    try fs.insertItem(a, "history", "000002", .{ .integer = 2 });
+    try fs.insertItem(a, "other", "k", .{ .integer = 9 });
+    try fs.dataStore().deleteAllHistoryJobs(a);
+    try testing.expectEqual(@as(usize, 0), (try fs.getNamespace(a, "history")).object.count());
+    try testing.expectEqual(@as(i64, 9), (try fs.getItem(a, "other", "k")).?.integer);
+    // Idempotent on an already-empty namespace.
+    try fs.dataStore().deleteAllHistoryJobs(a);
 }
 
 test "fuzz FileStore restore: mutated archives never crash or mutate on error" {

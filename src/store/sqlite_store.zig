@@ -378,6 +378,27 @@ pub const SqliteStore = struct {
         return removed;
     }
 
+    /// Bulk form of deleteItem for the whole `history` namespace: one
+    /// transaction clears the KV rows and the migrated `job_history`
+    /// table, instead of one BEGIN/decode/delete/COMMIT per job (the
+    /// per-item loop in history delete-all was N+1 round-trips).
+    pub fn deleteAllHistoryJobs(self: *SqliteStore, arena: std.mem.Allocator) Error!void {
+        _ = arena;
+        self.lockRmw();
+        defer self.unlockRmw();
+        try self.execSql("BEGIN IMMEDIATE");
+        errdefer self.execSql("ROLLBACK") catch |err|
+            std.debug.print("phobos: warning: history deletion rollback failed: {}\n", .{err});
+        try self.execSql("DELETE FROM namespace_store WHERE namespace='history'");
+        // Drop-in rows only exist in a migrated Moonraker db; a fresh
+        // phobos db has no such table and must not error (mirrors the
+        // hasTable guards on the read/delete paths).
+        if (try self.hasTable("job_history")) {
+            try self.execSql("DELETE FROM job_history");
+        }
+        try self.execSql("COMMIT");
+    }
+
     fn deleteRecord(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, segs: []const []const u8) Error!json.Value {
         const record = (try self.getRecord(arena, namespace, segs[0])) orelse return Error.KeyNotFound;
         const res = try ds.deletePath(record, segs[1..]);
@@ -1189,6 +1210,7 @@ pub const SqliteStore = struct {
         .getNamespace = vtGetNamespace,
         .getHistoryPage = vtGetHistoryPage,
         .getHistoryMaxJobId = vtGetHistoryMaxJobId,
+        .deleteAllHistoryJobs = vtDeleteAllHistoryJobs,
         .compactDatabase = vtCompactDatabase,
         .backupDatabase = vtBackupDatabase,
         .restoreDatabase = vtRestoreDatabase,
@@ -1217,6 +1239,9 @@ pub const SqliteStore = struct {
     }
     fn vtGetHistoryMaxJobId(ctx: *anyopaque, arena: std.mem.Allocator) Error!?u64 {
         return getHistoryMaxJobId(@ptrCast(@alignCast(ctx)), arena);
+    }
+    fn vtDeleteAllHistoryJobs(ctx: *anyopaque, arena: std.mem.Allocator) Error!void {
+        return deleteAllHistoryJobs(@ptrCast(@alignCast(ctx)), arena);
     }
     fn vtCompactDatabase(ctx: *anyopaque, arena: std.mem.Allocator) Error!ds.Compaction {
         return compactDatabase(@ptrCast(@alignCast(ctx)), arena);
@@ -1981,6 +2006,35 @@ test "SqliteStore: migrated job_history stays visible beside new KV jobs" {
     try testing.expect((try s.getItem(a, "history", "000001")) == null);
     try testing.expectError(Error.KeyNotFound, s.deleteItem(a, "history", "000002"));
     try testing.expectEqual(@as(usize, 1), (try s.getNamespace(a, "history")).object.count());
+}
+
+test "SqliteStore: deleteAllHistoryJobs clears KV and migrated rows in one call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try createJobHistory(&s);
+    try s.insertItem(a, "history", "000003", .{ .string = "new" });
+    try s.insertItem(a, "history", "000001", .{ .string = "kv" });
+    try s.insertItem(a, "other", "000009", .{ .integer = 9 });
+    try s.dataStore().deleteAllHistoryJobs(a);
+    try testing.expectEqual(@as(usize, 0), (try s.getNamespace(a, "history")).object.count());
+    try testing.expect((try s.dataStore().getHistoryMaxJobId(a)).? == 0);
+    // Other namespaces and tables are untouched; totals still read back.
+    try testing.expectEqual(@as(i64, 9), (try s.getItem(a, "other", "000009")).?.integer);
+    _ = try s.getNamespace(a, "history_totals");
+}
+
+test "SqliteStore: deleteAllHistoryJobs on a fresh db without job_history succeeds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try s.insertItem(a, "history", "000001", .{ .integer = 1 });
+    try s.deleteAllHistoryJobs(a);
+    try testing.expectEqual(@as(usize, 0), (try s.getNamespace(a, "history")).object.count());
 }
 
 test "SqliteStore: dotted mutations preserve migrated job records" {
