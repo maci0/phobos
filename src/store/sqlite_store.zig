@@ -911,11 +911,13 @@ pub const SqliteStore = struct {
         // docs/BACKUP_RESTORE.md). Absent tables stay absent.
         if (try self.hasTable("job_history")) {
             if (try self.hasTableIn("backup", "job_history")) {
-                // Copy by column name, not position. restoreDatabase has
-                // already refused a backup whose column sequence drifts
-                // from the live table exactly, so common columns are the
-                // whole table here; naming them keeps the copy explicit
-                // instead of relying on positional SELECT *.
+                // Copy by column name, not position: restoreDatabase has
+                // already refused a backup missing a read-path or
+                // required NOT NULL column (see above), so the common
+                // set covers every column the live read path names.
+                // Backup-only columns are dropped and live-only columns
+                // with defaults take them; reordered columns cannot
+                // swap values the way a positional SELECT * would.
                 try self.execSql("DELETE FROM job_history;");
                 try copyTableByName(self, "job_history");
             } else {
@@ -937,12 +939,15 @@ pub const SqliteStore = struct {
 
     /// `INSERT INTO <table>(common...) SELECT common... FROM backup.<table>`,
     /// where the common set is every column present in BOTH schemas (in the
-    /// live table's order). Callers must first pass the exact-sequence
-    /// guard in restoreDatabase, which refuses a backup whose columns
-    /// differ from the live table in name or order; this helper then copies
-    /// by name instead of by position. Deriving the set from both schemas
-    /// (instead of a fixed known list) also carries NOT NULL columns such
-    /// as job_history.instance_id that a hard-coded list would miss.
+    /// live table's order). Callers must first pass restoreDatabase's
+    /// guards, which refuse a backup missing a read-path column or a live
+    /// NOT NULL column without a default; this helper then copies by name
+    /// instead of by position, so gained/dropped/reordered backup columns
+    /// cannot land values in the wrong live columns (backup-only columns
+    /// drop, live-only columns with defaults take them). Deriving the set
+    /// from both schemas (instead of a fixed known list) also carries
+    /// NOT NULL columns such as job_history.instance_id that a hard-coded
+    /// list would miss.
     /// Caller has already cleared the live table and holds the restore
     /// transaction. Table/column names come from the SQLite schema itself,
     /// quoted as identifiers, never from request input.
@@ -1583,11 +1588,11 @@ test "SqliteStore restore copies job_history by column name within the live sche
     const a = arena.allocator();
 
     // Live schema: current Moonraker job_history, columns in this order.
-    // restoreDatabase refuses a backup whose job_history columns do not
-    // match this sequence exactly (see the reordered-columns test below):
-    // a positional copy could land values in the wrong columns. The copy
-    // itself still names columns, so this happy-path fixture keeps the
-    // sequence identical and checks user/filename do not swap.
+    // This happy-path fixture keeps the backup sequence identical and
+    // checks user/filename do not swap; restoreDatabase refuses a backup
+    // only when it lacks a read-path or required NOT NULL column, and
+    // the by-name copy (see the reordered-columns test below) keeps
+    // reordered columns from swapping values.
     var live_buf: [512]u8 = undefined;
     const live_path = try std.mem.printSentinel(&live_buf, "{s}/live.db", .{root}, 0);
     var live = try SqliteStore.open(io, live_path);
@@ -1623,8 +1628,12 @@ test "SqliteStore restore copies job_history by column name within the live sche
     try testing.expectEqualStrings("default", colTextRaw(stmt, 3).?);
     try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(stmt));
 
-    // A drifted backup (extra column instead of instance_id) is refused
-    // before anything mutates: the row restored above stays put.
+    // A drifted backup missing instance_id (live NOT NULL but with the
+    // 'default' default above, so tableCanCopyByName permits it) plus an
+    // extra future_col restores by name: future_col drops, instance_id
+    // takes its default, and user/filename land in their own columns.
+    // Backups missing a read-path or no-default NOT NULL column are
+    // refused instead — see the missing-columns tests below.
     {
         var drift_buf: [512]u8 = undefined;
         const drift_path = try std.mem.printSentinel(&drift_buf, "{s}/drift.db", .{root}, 0);
@@ -1638,13 +1647,15 @@ test "SqliteStore restore copies job_history by column name within the live sche
             \\ (8,'mallory','evil.gcode','completed',10.0,20.0,5.0,10.0,1.5,NULL,'[]','x');
         );
         drift.deinit();
-        try testing.expectError(Error.BackendError, live.restoreDatabase(a, drift_path));
+        _ = try live.restoreDatabase(a, drift_path);
     }
-    const kept = try live.prepare("SELECT job_id, user, filename FROM job_history");
+    const kept = try live.prepare("SELECT job_id, user, filename, instance_id FROM job_history");
     defer _ = c.sqlite3_finalize(kept);
     try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(kept));
-    try testing.expectEqualStrings("alice", colTextRaw(kept, 1).?);
-    try testing.expectEqualStrings("old.gcode", colTextRaw(kept, 2).?);
+    try testing.expectEqual(@as(i64, 8), c.sqlite3_column_int64(kept, 0));
+    try testing.expectEqualStrings("mallory", colTextRaw(kept, 1).?);
+    try testing.expectEqualStrings("evil.gcode", colTextRaw(kept, 2).?);
+    try testing.expectEqualStrings("default", colTextRaw(kept, 3).?);
     try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(kept));
 }
 
