@@ -220,6 +220,51 @@ test "StringifyValue fits every exact output buffer at vector boundaries" {
     }
 }
 
+test "StringifyValue escapes land exactly on the compiled lane width" {
+    // Exact-output contract vs std.json at whatever width this binary was
+    // built with (shipped x86_64/aarch64 baseline and cortex_a7: 16; native
+    // host: 32; no-vector profiles: scalar tail). Fixed 16/32 boundary lists
+    // cannot place a special on the last/first lane of a differently-built
+    // binary, so derive positions from the compiled width. Null width uses
+    // 16 as the scalar-tail straddle basis.
+    const a = std.testing.allocator;
+    const width = std.simd.suggestVectorLength(u8) orelse 16;
+    var text: [4096]u8 = @splat('x');
+    // Valid UTF-8 (é = 2 bytes) and >= string_buffer_size with a special
+    // byte, so plainAscii is false and writeLongString takes the lane path
+    // whenever a vector width exists and the writer buffer is large enough.
+    const len = @max(2049, 3 * width + 65);
+    for ([_]u8{ '\n', '"', '\\', 0 }) |special| {
+        for ([_]usize{ width - 1, width, width + 1, 2 * width - 1, 2 * width, len - 1 }) |position| {
+            for (0..len) |i| text[i] = 'x';
+            @memcpy(text[100..102], "é");
+            text[position] = special;
+            const value: std.json.Value = .{ .string = text[0..len] };
+            const expected = try std.json.Stringify.valueAlloc(a, value, .{});
+            defer a.free(expected);
+            const actual = try std.json.Stringify.valueAlloc(a, StringifyValue{ .value = value }, .{});
+            defer a.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+            // Large fixed buffer: writer.buffer.len >= width + 6, so this
+            // is the writeLongString lane path, not writeBufferedString.
+            var output: [16384]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&output);
+            try std.json.Stringify.value(StringifyValue{ .value = value }, .{}, &writer);
+            try std.testing.expectEqualStrings(expected, output[0..writer.end]);
+        }
+    }
+    // Short batches around the lane width through the plainAscii fast path.
+    for ([_]usize{ width - 1, width, width + 1 }) |short_len| {
+        for (0..short_len) |i| text[i] = 'x';
+        const value: std.json.Value = .{ .string = text[0..short_len] };
+        const expected = try std.json.Stringify.valueAlloc(a, value, .{});
+        defer a.free(expected);
+        const actual = try std.json.Stringify.valueAlloc(a, StringifyValue{ .value = value }, .{});
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "StringifyValue drains small and unbuffered writers without changing UTF-8" {
     const Forwarder = struct {
         writer: std.Io.Writer,
