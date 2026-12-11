@@ -154,6 +154,16 @@ grep '  phobos-v0.7.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
 # On BSD/macOS (no GNU sha256sum), use: ... | shasum -a 256 --check -
 ```
 
+`SHA256SUMS` comes from the same release as the binary, so the check above
+only proves the download was not corrupted in transit. When `gh` is
+available, also verify the build attestation for both files against the
+repository — that is the signature that ties them to the tagged CI build:
+
+```sh
+gh attestation verify phobos-v0.7.0-arm-linux-musleabihf --repo maci0/phobos
+gh attestation verify SHA256SUMS --repo maci0/phobos
+```
+
 ### Run on a Forge-X printer
 
 Run Phobos inside the Forge-X chroot with `--compat forge-x`. The updater's

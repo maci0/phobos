@@ -56,7 +56,11 @@ def test_assemble_copies_every_asset_and_combines_manifests(tmp_path: Path) -> N
         "pkg:github/maci0/phobos@v" + version
     )
     names = {c["name"] for c in sbom["components"]}
-    assert "phobos" in names and "sqlite3" in names
+    assert "phobos" in names and "sqlite3" in names and "zig-stdlib-musl" in names
+    zig = next(c for c in sbom["components"] if c["name"] == "zig-stdlib-musl")
+    assert zig["version"] == "0.17.1"
+    assert zig["licenses"][0]["license"]["id"] == "MIT"
+    assert zig["bom-ref"] in sbom["dependencies"][0]["dependsOn"]
     notice_path = output / f"phobos-v{version}-LICENSE.txt"
     assert notice_path.is_file()
     assert notice_path.read_bytes().startswith(

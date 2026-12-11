@@ -84,7 +84,8 @@ fail; the workflow has no clobber path. Inspect a failed draft before removing
 it and rerunning the job. Stable `major.minor.patch` versions are supported.
 After publishing, the job adds GitHub SLSA build provenance
 (`actions/attest-build-provenance`, permissions `id-token: write` and
-`attestations: write`) over the `phobos-*` assets; verify a download with
+`attestations: write`) over the `phobos-*` assets plus `SHA256SUMS` and
+`sbom.cdx.json`; verify a download with
 `gh attestation verify <asset> --repo maci0/phobos`.
 
 Repository rules or branch protections are managed separately. A green workflow

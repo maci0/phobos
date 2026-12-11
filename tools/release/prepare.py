@@ -135,6 +135,17 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
     raise ValueError("sqlite3.c checksum not found in SHA256SUMS")
 
 
+def zig_toolchain_version(root: Path) -> str:
+    match = re.search(
+        r"^\s*\.minimum_zig_version\s*=\s*\"([^\"]+)\"",
+        (root / "build.zig.zon").read_text(),
+        re.MULTILINE,
+    )
+    if match is None:
+        raise ValueError("zig toolchain version not found in build.zig.zon")
+    return match.group(1)
+
+
 def sbom_document(
     root: Path,
     version: str,
@@ -143,11 +154,12 @@ def sbom_document(
 ) -> dict:
     """Deterministic CycloneDX 1.5 SBOM for the shipped binary.
 
-    Components: the phobos binary itself and its only vendored
+    Components: the phobos binary itself, its only vendored
     third-party code (SQLite amalgamation; public-domain dedication in
-    sqlite3.h). Zig stdlib/musl come from the pinned 0.17.1 toolchain
-    (scripts/setup-ci-zig.sh). One file entry per release asset lets
-    scanners match SBOM entries to release files by hash.
+    sqlite3.h), and the pinned Zig toolchain whose stdlib/musl libc is
+    linked into every static binary (see scripts/setup-ci-zig.sh).
+    One file entry per release asset lets scanners match SBOM entries
+    to release files by hash.
     """
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or any(
         part in (".", "..") for part in repository.split("/")
@@ -170,6 +182,18 @@ def sbom_document(
         "hashes": [{"alg": "SHA-256", "content": sqlite_hash}],
         "externalReferences": [
             {"type": "distribution", "url": "https://www.sqlite.org/download.html"}
+        ],
+    }
+    zig_ver = zig_toolchain_version(root)
+    zig = {
+        "type": "library",
+        "bom-ref": f"pkg:generic/zig-stdlib@{zig_ver}",
+        "name": "zig-stdlib-musl",
+        "version": zig_ver,
+        "licenses": [{"license": {"id": "MIT"}}],
+        "externalReferences": [
+            {"type": "distribution", "url": "https://ziglang.org/download/"},
+            {"type": "vcs", "url": "https://codeberg.org/ziglang/zig"},
         ],
     }
     files = [
@@ -196,8 +220,10 @@ def sbom_document(
             ],
             "component": app,
         },
-        "components": [app, sqlite, *files],
-        "dependencies": [{"ref": app["bom-ref"], "dependsOn": [sqlite["bom-ref"]]}],
+        "components": [app, sqlite, zig, *files],
+        "dependencies": [
+            {"ref": app["bom-ref"], "dependsOn": [sqlite["bom-ref"], zig["bom-ref"]]}
+        ],
     }
 
 
