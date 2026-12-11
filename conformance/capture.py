@@ -110,11 +110,13 @@ class OracleCapture:
         log_path = self.workdir / "moonraker.log"
 
         # Use `uv run` so Moonraker's Python dependencies are available without
-        # requiring a system-wide installation.
+        # requiring a system-wide installation. The --with pin matches the
+        # version in Moonraker's lockfile at the vendored commit (9008485);
+        # bump it with that checkout, never leave it floating.
         self.proc = subprocess.Popen(
             [
                 "uv", "run",
-                "--with", "importlib-metadata",
+                "--with", "importlib-metadata==8.7.0",
                 "python", "-m", "moonraker",
                 "-c", str(cfg_path),
                 "-l", str(log_path),

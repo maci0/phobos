@@ -237,6 +237,8 @@ jobs:
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -257,3 +259,9 @@ jobs:
           cmp .scratch/bundle/profiles.tsv .scratch/published/profiles.tsv
           cmp .scratch/bundle/sbom.cdx.json .scratch/published/sbom.cdx.json
           gh release edit "$TAG" --draft=false --latest
+      # GitHub-native SLSA provenance for the published assets; a draft
+      # that never published leaves nothing attested. Verify with:
+      # gh attestation verify <asset> --repo $GITHUB_REPOSITORY
+      - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-path: .scratch/bundle/phobos-*

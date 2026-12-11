@@ -82,6 +82,10 @@ and compares `SHA256SUMS`, `profiles.tsv` and the SBOM before publishing the dra
 failure leaves the release unpublished. An existing release causes creation to
 fail; the workflow has no clobber path. Inspect a failed draft before removing
 it and rerunning the job. Stable `major.minor.patch` versions are supported.
+After publishing, the job adds GitHub SLSA build provenance
+(`actions/attest-build-provenance`, permissions `id-token: write` and
+`attestations: write`) over the `phobos-*` assets; verify a download with
+`gh attestation verify <asset> --repo maci0/phobos`.
 
 Repository rules or branch protections are managed separately. A green workflow
 does not itself prevent a maintainer from pushing an unverified main commit.
