@@ -9,7 +9,7 @@ Responds to: info, objects/list, objects/query, objects/subscribe,
 gcode/subscribe_output, register_remote_method, gcode/script, and anything else
 with an empty result. No status pushes (benchmarks hit request/response paths).
 
-Usage: uv run python klippy_stub.py .scratch/<run>/klippy.sock
+Usage: uv run --locked python klippy_stub.py .scratch/<run>/klippy.sock
 """
 
 from __future__ import annotations

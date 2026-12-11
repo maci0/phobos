@@ -7,5 +7,10 @@ runs:
       run: scripts/setup-ci-zig.sh
     - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
       with:
+        # Pin the uv release itself: setup-uv otherwise installs the latest
+        # uv, so CI would run an unreviewed installer on every run. Bump
+        # with Dependabot (github-actions) and the local pin in
+        # scripts/check.sh together. Local dev uv must match.
+        uv-version: '0.13.14'
         python-version: '3.12'
         enable-cache: false

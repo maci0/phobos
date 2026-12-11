@@ -22,7 +22,7 @@ SOCK="$PERF_RUN/k.sock"
 "${ZIG:-zig}" build -Doptimize=ReleaseFast -Dprofile --prefix "$PERF_RUN/build"
 mkdir -p "$PERF_RUN/data" "$(dirname -- "$OUTPUT")"
 printf '[server]\nhost: 127.0.0.1\nport: %s\nklippy_uds_address: %s\n[machine]\nprovider: none\n[authorization]\ntrusted_clients:\n 127.0.0.1\n[announcements]\ndev_mode: true\n[update_manager]\nenable_auto_refresh: false\nenable_system_updates: false\n' "$PORT" "$SOCK" > "$PERF_RUN/phobos.conf"
-start_child uv run --offline python tools/perf_harness/klippy_stub.py "$SOCK" > "$PERF_RUN/stub.log" 2>&1
+start_child uv run --locked --offline python tools/perf_harness/klippy_stub.py "$SOCK" > "$PERF_RUN/stub.log" 2>&1
 start_child "$PERF_RUN/build/bin/phobos" -c "$PERF_RUN/phobos.conf" -d "$PERF_ROOT/$PERF_RUN/data" > "$PERF_RUN/phobos.log" 2>&1
 SERVER_PID=$PERF_CHILD_PID
 wait_ready "$SERVER_PID" "$PORT" klippy

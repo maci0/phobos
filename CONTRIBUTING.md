@@ -10,7 +10,7 @@ has the architecture rules; this file only collects the commands in order.
 | --- | --- | --- |
 | Zig | 0.17.1 | `build.zig.zon` (`minimum_zig_version`); CI downloads the exact archive in `scripts/setup-ci-zig.sh` |
 | Python | 3.12 | `.python-version`, `pyproject.toml` (`requires-python`) |
-| uv | any recent | `uv.lock` pins the Python dependencies |
+| uv | 0.13.14 | CI pins it in `.github/actions/setup/action.yml` (`uv-version`); `scripts/check.sh` enforces it locally. `uv.lock` pins the Python dependencies |
 
 System packages needed only by tests (CI installs the same set):
 

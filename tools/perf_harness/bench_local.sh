@@ -23,7 +23,7 @@ bench() {
     printf 'GET %s\n' "$1" |
         vegeta attack -rate="$2" -duration=8s -max-body=0 -timeout=5s -keepalive=true |
         vegeta report -type=json |
-        uv run --offline python tools/perf_harness/report.py
+        uv run --locked --offline python tools/perf_harness/report.py
 }
 
 run_server() {
@@ -53,7 +53,7 @@ cp "$PERF_RUN/moonraker/config/moonraker.conf" "$PERF_RUN/phobos.conf"
 printf '[update_manager]\nenable_auto_refresh: false\nenable_system_updates: false\n' >> "$PERF_RUN/phobos.conf"
 
 "${ZIG:-zig}" build -Doptimize=ReleaseFast --prefix "$PERF_RUN/build"
-start_child uv run --offline python tools/perf_harness/klippy_stub.py "$SOCK" > "$PERF_RUN/stub.log" 2>&1
+start_child uv run --locked --offline python tools/perf_harness/klippy_stub.py "$SOCK" > "$PERF_RUN/stub.log" 2>&1
 start_child "$PERF_RUN/build/bin/phobos" -c "$PERF_RUN/phobos.conf" -d "$PERF_ROOT/$PERF_RUN/phobos" > "$PERF_RUN/phobos.log" 2>&1
 SERVER_PID=$PERF_CHILD_PID
 run_server 'phobos (ReleaseFast)'

@@ -32,6 +32,12 @@ command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt instal
 zig_version="$(zig version)"
 [[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version)."
 
+# Keep in step with uv-version in .github/actions/setup/action.yml: a
+# floating uv would let an unreviewed toolchain resolve and install the
+# locked Python dependencies differently locally and in CI.
+uv_version="$(uv --version)"
+[[ "$uv_version" == "uv 0.13.14 "* ]] || fail "uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml)."
+
 echo "==> uv sync --locked"
 uv sync --locked
 
