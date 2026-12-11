@@ -68,6 +68,10 @@ fn authenticate(srv: *Server, transport: TransportType, creds: HttpCreds, alloc:
 pub const Response = struct {
     status: std.http.Status,
     body: []const u8,
+    /// `Allow` header value for a 405 response (RFC 9110 §15.5.6). Null on every
+    /// other response; the transport appends it from here so the header is
+    /// derived once, in `handleParsed`, where the route is known.
+    allow: ?[]const u8 = null,
     /// When set, the transport streams this file from disk in fixed-size chunks
     /// instead of sending `body` — so large gcode downloads use constant memory
     /// rather than buffering the whole file in the request arena. `body` is
@@ -191,15 +195,72 @@ fn errorResponse(alloc: std.mem.Allocator, status: std.http.Status, message: []c
 /// True if `path` matches any route (exact or pattern) on an HTTP transport.
 /// Used to answer 405 (not 404) when the path exists but not for this verb.
 fn hasRouteForPath(srv: *Server, path: []const u8) bool {
-    inline for (.{ RequestType.GET, RequestType.POST, RequestType.DELETE }) |v| {
-        if (srv.reg.lookup(v, path)) |r| {
-            if (routeHasTransport(r, .HTTP)) return true;
-        }
-        if (srv.reg.lookupPattern(v, path)) |m| {
-            if (routeHasTransport(m.route, .HTTP)) return true;
-        }
+    return allowedMethodsForPath(srv, path).len > 0;
+}
+
+/// Verbs served for a path as a value (never a slice of a local: callers dupe
+/// out of their own copy). `len == 0` means no HTTP route serves the path.
+const AllowList = struct {
+    buf: [32]u8 = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const AllowList) []const u8 {
+        return self.buf[0..self.len];
     }
-    return false;
+};
+
+fn verbName(v: RequestType) []const u8 {
+    return switch (v) {
+        .GET => "GET",
+        .POST => "POST",
+        .DELETE => "DELETE",
+    };
+}
+
+/// Verbs the path actually serves over HTTP, in GET/POST/DELETE order, as a
+/// ready-made `Allow` value. HTTP-transport only: a WebSocket-only route must
+/// not advertise methods the client cannot use (it 404s over HTTP). File-serve
+/// paths (GET/DELETE download/delete) fold in as a literal route, since they
+/// are matched by prefix and never enter the registry. OPTIONS is appended
+/// because the transport answers preflight on every path.
+fn allowedMethodsForPath(srv: *Server, path: []const u8) AllowList {
+    var out: AllowList = .{};
+    var len: usize = 0;
+    for ([_]RequestType{ .GET, .POST, .DELETE }) |v| {
+        const served = blk: {
+            if (srv.reg.lookup(v, path)) |r| if (routeHasTransport(r, .HTTP)) break :blk true;
+            if (srv.reg.lookupPattern(v, path)) |m| if (routeHasTransport(m.route, .HTTP)) break :blk true;
+            // File-serve prefix: GET (download) / DELETE only, never POST.
+            if (srv.file_ctx != null and isFileServePath(path) and v != .POST) break :blk true;
+            break :blk false;
+        };
+        if (!served) continue;
+        if (len > 0) {
+            out.buf[len] = ',';
+            len += 1;
+            out.buf[len] = ' ';
+            len += 1;
+        }
+        const name = verbName(v);
+        @memcpy(out.buf[len .. len + name.len], name);
+        len += name.len;
+    }
+    if (len == 0) return .{};
+    const sep = ", OPTIONS";
+    @memcpy(out.buf[len .. len + sep.len], sep);
+    len += sep.len;
+    out.len = len;
+    return out;
+}
+
+/// A 405 with the mandatory `Allow` header (RFC 9110 §15.5.6). Body keeps the
+/// existing `{"error":{"code":405,...}}` envelope; `Allow` rides on
+/// `Response.allow` and the transport emits it.
+fn methodNotAllowedResponse(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !Response {
+    var resp = try errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
+    const allow = allowedMethodsForPath(srv, path);
+    if (allow.len > 0) resp.allow = try alloc.dupe(u8, allow.slice());
+    return resp;
 }
 
 /// Wrap a handler result as `{"result": <r>}`.
@@ -297,9 +358,9 @@ pub fn handleParsed(
     // HTTP route, else 404. HEAD must not alias to GET — std.http.Server
     // would strip the body, silently answering a different contract.
     const verb = method orelse {
-        if (hasRouteForPath(srv, path)) return errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
-        // File-serve paths accept GET/DELETE only.
-        if (isFileServePath(path) and srv.file_ctx != null) return errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
+        if (hasRouteForPath(srv, path)) return methodNotAllowedResponse(srv, path, alloc);
+        // File-serve paths accept GET/DELETE only (folded into the Allow set).
+        if (isFileServePath(path) and srv.file_ctx != null) return methodNotAllowedResponse(srv, path, alloc);
         return errorResponse(alloc, .not_found, "Not Found");
     };
 
@@ -309,7 +370,7 @@ pub fn handleParsed(
     const route = srv.reg.lookup(verb, path) orelse if (pattern) |m| m.route else {
         // Distinguish wrong-verb (405, exact or pattern route) from a
         // genuinely-unknown path (404).
-        if (hasRouteForPath(srv, path)) return errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
+        if (hasRouteForPath(srv, path)) return methodNotAllowedResponse(srv, path, alloc);
         return errorResponse(alloc, .not_found, "Not Found");
     };
 
@@ -530,9 +591,18 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             // regardless of file size. Falls back to a 404 on open failure.
             sendFileStreaming(io, &req, file_request, alloc, headers) catch return;
         } else {
+            // A 405 carries its Allow list as a real header, not just fields
+            // in the body: clients discover the supported verbs from it.
+            var resp_headers = headers;
+            if (resp.allow) |allow| {
+                const with_allow = try alloc.alloc(std.http.Header, headers.len + 1);
+                @memcpy(with_allow[0..headers.len], headers);
+                with_allow[headers.len] = .{ .name = "Allow", .value = allow };
+                resp_headers = with_allow;
+            }
             req.respond(resp.body, .{
                 .status = resp.status,
-                .extra_headers = headers,
+                .extra_headers = resp_headers,
             }) catch return;
         }
 
@@ -1065,7 +1135,17 @@ fn handleUploadStreaming(
             const b = try errorBody(alloc, 403, if (err == error.FileInUse) "File currently in use" else "Path forbidden");
             return req.respond(b, .{ .status = .forbidden, .extra_headers = headers });
         }
-        return bad(req, alloc, headers, @errorName(err));
+        // A traversal/escape or unknown root is the client's bad path (400 +
+        // the same message the sibling resolve calls above use), not a 400
+        // whose body is the raw Zig error name. Everything else is an
+        // internal write failure: surface a stable message, never @errorName.
+        if (err == error.InvalidParams) return bad(req, alloc, headers, "Invalid upload path");
+        if (err == error.UploadChanged) {
+            const b = try errorBody(alloc, 409, "Upload storage changed during upload");
+            return req.respond(b, .{ .status = .conflict, .extra_headers = headers });
+        }
+        std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
+        return bad(req, alloc, headers, "Write error");
     };
     const packaged = fctx.print_config.profile == .forge_x and std.mem.eql(u8, root_field orelse "gcodes", "gcodes") and @import("../components/gcode_3mf.zig").isPackaged(filename);
     if (packaged) {
@@ -1410,8 +1490,13 @@ test "handleParsed: wrong verb on known path is 405 (exact, pattern, and unsuppo
     try std.testing.expectEqual(std.http.Status.method_not_allowed, wrong.status);
     const wrong_parsed = try std.json.parseFromSlice(std.json.Value, a, wrong.body, .{});
     try std.testing.expectEqual(@as(i64, 405), wrong_parsed.value.object.get("error").?.object.get("code").?.integer);
+    // RFC 9110 §15.5.6: the 405 carries an Allow header naming exactly the
+    // verbs served (plus OPTIONS preflight), not the global CORS list.
+    try std.testing.expect(wrong.allow != null);
+    try std.testing.expectEqualStrings("GET, OPTIONS", wrong.allow.?);
     const put_known = try handleParsed(&srv, .HTTP, null, "/server/info", "", .{}, a);
     try std.testing.expectEqual(std.http.Status.method_not_allowed, put_known.status);
+    try std.testing.expectEqualStrings("GET, OPTIONS", put_known.allow.?);
     const put_unknown = try handleParsed(&srv, .HTTP, null, "/does/not/exist", "", .{}, a);
     try std.testing.expectEqual(std.http.Status.not_found, put_unknown.status);
     // Pattern route with a supported-but-wrong verb: register a DELETE-only
@@ -1428,8 +1513,10 @@ test "handleParsed: wrong verb on known path is 405 (exact, pattern, and unsuppo
     );
     const wrong_pattern = try handleParsed(&srv, .HTTP, .GET, "/server/files/gcodes", "", .{}, a);
     try std.testing.expectEqual(std.http.Status.method_not_allowed, wrong_pattern.status);
+    try std.testing.expectEqualStrings("DELETE, OPTIONS", wrong_pattern.allow.?);
     const put_pattern = try handleParsed(&srv, .HTTP, null, "/server/files/gcodes", "", .{}, a);
     try std.testing.expectEqual(std.http.Status.method_not_allowed, put_pattern.status);
+    try std.testing.expectEqualStrings("DELETE, OPTIONS", put_pattern.allow.?);
 }
 
 test "handleParsed: malformed JSON body is 400, not silently discarded" {
@@ -1486,6 +1573,39 @@ test "handleParsed: unknown route is 404 with Moonraker error shape" {
     const err = p.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
     try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
+}
+
+test "allowedMethodsForPath: HTTP verbs only, WS-only route is empty, multi-verb lists all" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var core = Core.init();
+    var d: jsonrpc.Dispatcher = undefined;
+    var reg: Registry = undefined;
+    var info: methods.ServerInfo = undefined;
+    var srv = try buildTestServer(alloc, io, &core, &d, &reg, &info);
+    defer d.deinit();
+    defer reg.deinit();
+    try std.testing.expectEqualStrings("GET, OPTIONS", allowedMethodsForPath(&srv, "/server/info").slice());
+    try std.testing.expectEqualStrings("", allowedMethodsForPath(&srv, "/does/not/exist").slice());
+    const wsOnly = struct {
+        fn f(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return .null;
+        }
+    }.f;
+    try srv.reg.registerEndpoint(
+        .{ .path = "/server/websocket/id", .methods = &.{.GET}, .transports = &.{.WEBSOCKET} },
+        @ptrCast(&info),
+        wsOnly,
+    );
+    try std.testing.expectEqualStrings("", allowedMethodsForPath(&srv, "/server/websocket/id").slice());
+    try srv.reg.registerEndpoint(
+        .{ .path = "/server/multi", .methods = &.{ .DELETE, .POST, .GET } },
+        @ptrCast(&info),
+        wsOnly,
+    );
+    try std.testing.expectEqualStrings("GET, POST, DELETE, OPTIONS", allowedMethodsForPath(&srv, "/server/multi").slice());
 }
 
 test "corsOriginAllowed: wildcard, exact, subdomain, host" {
