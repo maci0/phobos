@@ -14,10 +14,6 @@ pub fn wallSecondsInt(io: Io) i64 {
     return Io.Clock.real.now(io).toSeconds();
 }
 
-pub fn wallNanos(io: Io) u64 {
-    return std.math.lossyCast(u64, Io.Clock.real.now(io).toNanoseconds());
-}
-
 pub fn monotonicSeconds(io: Io) f64 {
     return seconds(io, .awake);
 }
@@ -50,7 +46,6 @@ test "wall clocks are positive and consistent" {
     const s = wallSeconds(std.testing.io);
     try std.testing.expect(s > 1_700_000_000.0);
     try std.testing.expectApproxEqAbs(s, @as(f64, @floatFromInt(wallSecondsInt(std.testing.io))), 2.0);
-    try std.testing.expect(wallNanos(std.testing.io) > 0);
 }
 
 test "monotonic clocks and process CPU clocks are nonnegative" {

@@ -544,7 +544,7 @@ fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
     // against the previous tick.
     if (readFile(io, alloc, NET_DEV_PATH)) |txt| {
         network = try parseNetDev(alloc, txt);
-        applyBandwidth(&self.net_prev, network, nowSeconds(io));
+        applyBandwidth(&self.net_prev, network, clock.wallSeconds(io));
     }
 
     // Read system CPU usage.
@@ -566,7 +566,7 @@ fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
     const cpu_usage = procCpuUsage(self, io);
 
     // Push the new sample into the ring buffer.
-    pushMoonrakerSample(self, io, .{ .time = nowSeconds(io), .cpu_usage = cpu_usage, .memory = mem });
+    pushMoonrakerSample(self, io, .{ .time = clock.wallSeconds(io), .cpu_usage = cpu_usage, .memory = mem });
 
     // Build the samples array from the ring buffer.
     const samples = buildMoonrakerStats(self, alloc, io);
@@ -1593,7 +1593,7 @@ pub fn handleProcStats(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Al
             // Fill per-interface bandwidth from the rx/tx delta since the last
             // sample (Moonraker reports this on the GET too, not just the push).
             // Uses the GET's OWN baseline so it never perturbs the timer's samples.
-            applyBandwidth(&ctx.net_prev_get, network, nowSeconds(ctx.clock_io));
+            applyBandwidth(&ctx.net_prev_get, network, clock.wallSeconds(ctx.clock_io));
         }
         if (readFile(io, alloc, CPU_STAT_PATH)) |txt| {
             sys_cpu = try parseCpuStat(alloc, txt);
@@ -1613,7 +1613,7 @@ pub fn handleProcStats(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Al
     try out.put(alloc, "cpu_temp", cpu_temp);
     try out.put(alloc, "network", network);
     try out.put(alloc, "system_cpu_usage", sys_cpu);
-    try out.put(alloc, "system_uptime", .{ .float = uptimeSeconds(ctx.clock_io) });
+    try out.put(alloc, "system_uptime", .{ .float = clock.bootSeconds(ctx.clock_io) });
     try out.put(alloc, "system_memory", sys_mem);
     const ws_count: i64 = if (ctx.conns) |c| blk: {
         const cio = ctx.io orelse break :blk 0;
@@ -1621,15 +1621,6 @@ pub fn handleProcStats(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Al
     } else 0;
     try out.put(alloc, "websocket_connections", .{ .integer = ws_count });
     return .{ .object = out };
-}
-
-fn nowSeconds(io: std.Io) f64 {
-    return clock.wallSeconds(io);
-}
-
-/// System uptime from CLOCK_BOOTTIME (seconds). 0 on failure.
-fn uptimeSeconds(io: std.Io) f64 {
-    return clock.bootSeconds(io);
 }
 
 // ===========================================================================

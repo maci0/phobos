@@ -64,7 +64,7 @@ fn inRanges(table: []const Range2, cp: u21) bool {
 }
 
 /// True for Unicode letters (general category L*), as Python `str.isalpha`.
-pub fn isAlpha(cp: u21) bool {
+fn isAlpha(cp: u21) bool {
     return inRanges(&alpha_ranges, cp);
 }
 
