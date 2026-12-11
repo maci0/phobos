@@ -1,6 +1,6 @@
 //! WebSocket transport.
 //!
-//! On an HTTP upgrade (`http_transport.serveConn` detects it and hands off
+//! On an HTTP upgrade (`transport/http` serveConn detects it and hands off
 //! here), a per-connection record is allocated in the shared `Connections`
 //! registry with a monotonic `u64` id (Moonraker's `sc.uid`). The connection
 //! then loops reading masked client text frames, each a JSON-RPC request, and
@@ -196,7 +196,7 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
     return idResult(alloc, "connection_id", conn.id);
 }
 
-/// Bundle of shared state a WS connection needs. Mirrors `http_transport.Server`
+/// Bundle of shared state a WS connection needs. Mirrors `transport/http.Server`
 /// but adds the `Connections` registry.
 pub const WsServer = struct {
     io: Io,
@@ -328,7 +328,7 @@ fn runAgentRequest(srv: *WsServer, conn: *Connection, request: std.json.Parsed(s
 
 // --- tests ---------------------------------------------------------------
 
-const methods = @import("../core/methods.zig");
+const methods = @import("../server/methods.zig");
 const registry = @import("../server/registry.zig");
 const Core = @import("../server/core.zig").Core;
 

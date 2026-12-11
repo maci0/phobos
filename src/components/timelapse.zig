@@ -756,7 +756,7 @@ pub const Timelapse = struct {
         defer atomic.deinit(self.io);
         var buffer: [32768]u8 = undefined;
         var writer = atomic.file.writer(self.io, &buffer);
-        var archive = @import("../zip_writer.zig").Archive.init(a, &writer, true);
+        var archive = @import("../util/zip_writer.zig").Archive.init(a, &writer, true);
         defer archive.deinit();
         for (frames) |frame| {
             try Io.checkCancel(self.io);

@@ -17,18 +17,18 @@ const std = @import("std");
 const Io = std.Io;
 const net = std.Io.net;
 
-const Core = @import("server/core.zig").Core;
-const registry = @import("server/registry.zig");
-const jsonrpc = @import("jsonrpc.zig");
-const jv = @import("json/value.zig");
-const connections = @import("server/connections.zig");
-const ws = @import("transport/ws.zig");
-const authz = @import("components/authorization.zig");
-const file_manager = @import("components/file_manager.zig");
-const klippy_connection = @import("components/klippy_connection.zig");
-const DeadlineWriter = @import("util/deadline_writer.zig").DeadlineWriter;
-const ExtensionsCtx = @import("components/extensions.zig").ExtensionsCtx;
-const SocketDeadline = @import("util/socket_deadline.zig").SocketDeadline;
+const Core = @import("../server/core.zig").Core;
+const registry = @import("../server/registry.zig");
+const jsonrpc = @import("../jsonrpc.zig");
+const jv = @import("../json/value.zig");
+const connections = @import("../server/connections.zig");
+const ws = @import("ws.zig");
+const authz = @import("../components/authorization.zig");
+const file_manager = @import("../components/file_manager.zig");
+const klippy_connection = @import("../components/klippy_connection.zig");
+const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
+const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
+const SocketDeadline = @import("../util/socket_deadline.zig").SocketDeadline;
 
 const Registry = registry.Registry;
 const RequestType = registry.RequestType;
@@ -978,7 +978,7 @@ fn handleUploadStreaming(
             } else if (std.mem.eql(u8, n, "print")) {
                 var params: std.json.ObjectMap = .empty;
                 try params.put(alloc, "print", .{ .string = vb.written() });
-                print_requested = @import("json/params.zig").required(bool, .{ .object = params }, "print") catch
+                print_requested = @import("../json/params.zig").required(bool, .{ .object = params }, "print") catch
                     return bad(req, alloc, headers, "Invalid print argument");
             }
         } else {
@@ -1004,7 +1004,7 @@ fn handleUploadStreaming(
         }
         return bad(req, alloc, headers, @errorName(err));
     };
-    const packaged = fctx.print_config.profile == .forge_x and std.mem.eql(u8, root_field orelse "gcodes", "gcodes") and @import("components/gcode_3mf.zig").isPackaged(filename);
+    const packaged = fctx.print_config.profile == .forge_x and std.mem.eql(u8, root_field orelse "gcodes", "gcodes") and @import("../components/gcode_3mf.zig").isPackaged(filename);
     if (packaged) {
         if (print_requested) fctx.promptUpload(alloc, "stage", filename, "Starting print...");
         fctx.promptUpload(alloc, "close", filename, "");
@@ -1049,7 +1049,7 @@ fn extractDispositionField(headers: []const u8, key: []const u8) ?[]const u8 {
 
 // --- tests ---------------------------------------------------------------
 
-const methods = @import("core/methods.zig");
+const methods = @import("../server/methods.zig");
 
 test "streamUntilSeparator: extracts content before the separator and consumes it" {
     const a = std.testing.allocator;
@@ -1389,7 +1389,7 @@ test "buildResponseHeaders: CORS headers only when origin allowed" {
 
 test "CORS responses and WebSocket upgrades accept trusted Origin IPs only with configured domains" {
     const alloc = std.testing.allocator;
-    const TestServer = @import("testutil/server.zig").TestServer;
+    const TestServer = @import("../testutil/server.zig").TestServer;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1475,7 +1475,7 @@ test "fuzz trustedOriginIP parses bounded origins and honors IPv4 ranges" {
 }
 
 test "HTTP header deadlines close initial partial and keepalive idle connections" {
-    const ts = try @import("testutil/server.zig").TestServer.init(std.testing.allocator);
+    const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
     defer ts.stop();
     ts.srv.http_header_timeout = .fromMilliseconds(100);
     for ([_][]const u8{ "", "GET /server/info HTTP/1.1\r\nHost:", "OPTIONS /server/info HTTP/1.1\r\nHost: localhost\r\n\r\n" }, 0..) |prefix, i| {
@@ -1498,7 +1498,7 @@ test "HTTP header deadlines close initial partial and keepalive idle connections
 }
 
 test "HTTP header deadline does not limit a request body" {
-    const ts = try @import("testutil/server.zig").TestServer.init(std.testing.allocator);
+    const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
     defer ts.stop();
     ts.srv.http_header_timeout = .fromMilliseconds(100);
     const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
@@ -1520,7 +1520,7 @@ test "HTTP header deadline does not limit a request body" {
 test "fuzz incomplete HTTP headers expire without occupying a handler indefinitely" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
-            const ts = try @import("testutil/server.zig").TestServer.init(std.testing.allocator);
+            const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
             defer ts.stop();
             ts.srv.http_header_timeout = .fromMilliseconds(20);
             const head = "GET /server/info HTTP/1.1\r\nHost: localhost\r\nX-Partial: ";
@@ -1603,7 +1603,7 @@ test "fuzz peer address formatting stays within its buffer" {
 }
 
 test "file downloads send exactly the advertised size for a virtual file" {
-    const TestServer = @import("testutil/server.zig").TestServer;
+    const TestServer = @import("../testutil/server.zig").TestServer;
     const ts = try TestServer.init(std.testing.allocator);
     defer ts.stop();
     ts.app.file_ctx.roots = &.{.{ .name = "virtual", .path = "/proc", .full_access = false }};
@@ -1639,11 +1639,11 @@ test "fuzz HTTP query decoding returns UTF-8 or rejects the request" {
 }
 
 /// A live test server that trusts no client address.
-fn untrustedServer(alloc: std.mem.Allocator, io: Io, tmp: *std.testing.TmpDir) !*@import("testutil/server.zig").TestServer {
+fn untrustedServer(alloc: std.mem.Allocator, io: Io, tmp: *std.testing.TmpDir) !*@import("../testutil/server.zig").TestServer {
     try tmp.dir.writeFile(io, .{ .sub_path = "m.cfg", .data = "[authorization]\ntrusted_clients:\n 10.0.0.0/8\n" });
     const cfg_path = try tmp.dir.realPathFileAlloc(io, "m.cfg", alloc);
     defer alloc.free(cfg_path);
-    return @import("testutil/server.zig").TestServer.initWithConfig(alloc, cfg_path);
+    return @import("../testutil/server.zig").TestServer.initWithConfig(alloc, cfg_path);
 }
 
 /// Send raw request bytes to the live server and return the response status line.
@@ -1709,7 +1709,7 @@ test "an untrusted WebSocket client must identify with credentials" {
     defer tmp.cleanup();
     const ts = try untrustedServer(alloc, threaded.io(), &tmp);
     defer ts.stop();
-    const ws_client = @import("testutil/ws_client.zig");
+    const ws_client = @import("../testutil/ws_client.zig");
     const c = try ws_client.connect(ts, alloc);
     defer c.close();
 
@@ -1777,7 +1777,7 @@ test "fuzz originAllowed never crashes and allows a missing origin" {
 }
 
 test "Expect: 100-continue gets an interim response, then the body is read" {
-    const TestServer = @import("testutil/server.zig").TestServer;
+    const TestServer = @import("../testutil/server.zig").TestServer;
     const ts = try TestServer.init(std.testing.allocator);
     defer ts.stop();
     const body =
@@ -1799,7 +1799,7 @@ test "Expect: 100-continue gets an interim response, then the body is read" {
 }
 
 test "an oversized body gets 413 and the connection closes before its remainder" {
-    const TestServer = @import("testutil/server.zig").TestServer;
+    const TestServer = @import("../testutil/server.zig").TestServer;
     const ts = try TestServer.init(std.testing.allocator);
     defer ts.stop();
     const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
@@ -1823,7 +1823,7 @@ test "an oversized body gets 413 and the connection closes before its remainder"
 }
 
 test "a multipart boundary longer than RFC 2046 allows is refused" {
-    const TestServer = @import("testutil/server.zig").TestServer;
+    const TestServer = @import("../testutil/server.zig").TestServer;
     const ts = try TestServer.init(std.testing.allocator);
     defer ts.stop();
     // A 65535-byte boundary line fills the 64 KiB upload buffer; its

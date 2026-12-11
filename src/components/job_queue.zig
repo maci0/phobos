@@ -56,7 +56,7 @@ const DispatchReason = enum { immediate, transition, startup };
 const startup_delay: std.Io.Duration = .fromSeconds(1);
 
 pub const JobQueueCtx = struct {
-    print_config: @import("printer.zig").PrintConfig = .{},
+    print_config: @import("print_config.zig").PrintConfig = .{},
     clock_io: std.Io,
     store: DataStore,
     bus: *NotifyBus,

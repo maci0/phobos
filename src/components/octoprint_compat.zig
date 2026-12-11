@@ -16,7 +16,7 @@
 //!   GET  /api/printerprofiles                      → _get_printerprofiles
 //!   POST /api/files/moonraker/(?P<relative_path>.+) → _select_file
 //!   POST /api/files/local                          → slicer upload (streamed;
-//!        handled directly in http_transport.zig, returns the OctoPrint
+//!        handled directly in transport/http.zig, returns the OctoPrint
 //!        `{files:{local:{…}},done:true}` shape)
 //!
 //! State tracking: `printer_state()` reports live Klippy+print_stats state.
@@ -37,7 +37,7 @@ const octo_version = "1.5.0";
 const software_version = "1.5.0";
 
 pub const OctoPrintCtx = struct {
-    server_info: ?*@import("../core/methods.zig").ServerInfo = null,
+    server_info: ?*@import("../server/methods.zig").ServerInfo = null,
     temp_store: ?*@import("data_store.zig").DataStoreCtx = null,
     /// Runs `/api/printer/command` gcode and select-to-print. Borrowed; set by the App.
     klippy: ?*@import("klippy_connection.zig").KlippyCtx = null,
@@ -402,7 +402,7 @@ test "handleServer: klippy not ready → safemode settings" {
 test "handleServer: klippy ready → safemode null" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var info = @import("../core/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
     var ctx = OctoPrintCtx{ .server_info = &info };
     const r = try handleServer(@ptrCast(&ctx), .null, arena.allocator());
     try testing.expect(r.object.get("safemode").? == .null);
@@ -422,7 +422,7 @@ test "OctoPrint reads live connection state and cached heater temperatures" {
     temps.pushTemp(io, "extruder", 31.123, 0, 0, null);
     temps.pushTemp(io, "extruder1", 32, 0, 0, null);
     temps.pushTemp(io, "temperature_sensor chamber", 25, null, null, null);
-    var info = @import("../core/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
     var ctx = OctoPrintCtx{ .server_info = &info, .temp_store = &temps };
     const server = try handleServer(&ctx, .null, a);
     try testing.expect(server.object.get("safemode").? == .null);
@@ -494,7 +494,7 @@ test "handleJob and handlePrinter: operational state (klippy ready, print_stats 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var info = @import("../core/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
     var ctx = OctoPrintCtx{ .server_info = &info };
     // default print_state is standby → "Operational"
     const job = try handleJob(@ptrCast(&ctx), .null, a);
@@ -512,7 +512,7 @@ test "handleJob and handlePrinter: printing state" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var info = @import("../core/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
     var ctx = OctoPrintCtx{ .server_info = &info, .print_state = .printing };
     const job = try handleJob(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("Printing", job.object.get("state").?.string);
@@ -528,7 +528,7 @@ test "handleJob and handlePrinter: paused state" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var info = @import("../core/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
     var ctx = OctoPrintCtx{ .server_info = &info, .print_state = .paused };
     const pr = try handlePrinter(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("Paused", pr.object.get("state").?.object.get("text").?.string);
@@ -541,7 +541,7 @@ test "handleJob and handlePrinter: error state (klippy started but not ready)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var info = @import("../core/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "startup" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "startup" };
     var ctx = OctoPrintCtx{ .server_info = &info };
     const job = try handleJob(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("Error", job.object.get("state").?.string);
@@ -608,7 +608,7 @@ test "printerState: maps states correctly" {
     try testing.expectEqualStrings("Offline", ctx.printerState());
 
     // Klippy connected but not ready → Error
-    var info = @import("../core/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "startup" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "startup" };
     ctx.server_info = &info;
     try testing.expectEqualStrings("Error", ctx.printerState());
 
@@ -705,7 +705,7 @@ test "fuzz octoprint handlers: arbitrary params never crash, always serializable
             var buf: [16]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
 
-            var info = @import("../core/methods.zig").ServerInfo{
+            var info = @import("../server/methods.zig").ServerInfo{
                 .klippy_connected = buf[2] % 2 == 0,
                 .klippy_state = if (buf[3] % 2 == 0) "ready" else "shutdown",
             };

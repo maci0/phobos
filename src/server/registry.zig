@@ -15,40 +15,8 @@
 const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
 
-/// HTTP request verbs we route on. Declaration order is significant: it drives
-/// the iteration order used when deriving multi-verb JSON-RPC method names.
-pub const RequestType = enum {
-    GET,
-    POST,
-    DELETE,
-
-    /// Lower-cased verb name used as the JSON-RPC method-name prefix.
-    pub fn prefix(self: RequestType) []const u8 {
-        return switch (self) {
-            .GET => "get_",
-            .POST => "post_",
-            .DELETE => "delete_",
-        };
-    }
-
-    /// Map an `std.http.Method` to our `RequestType`, or null if unsupported.
-    pub fn fromHttp(m: std.http.Method) ?RequestType {
-        return switch (m) {
-            .GET => .GET,
-            .POST => .POST,
-            .DELETE => .DELETE,
-            else => null,
-        };
-    }
-};
-
-/// Transport channels an endpoint is reachable over.
-pub const TransportType = enum {
-    HTTP,
-    WEBSOCKET,
-    MQTT,
-    INTERNAL,
-};
+pub const RequestType = @import("enums.zig").RequestType;
+pub const TransportType = @import("enums.zig").TransportType;
 
 /// The handler signature is the Dispatcher's erased handler: it is invoked the
 /// same way for HTTP and JSON-RPC, the transport only differs in framing.

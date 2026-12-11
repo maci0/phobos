@@ -102,7 +102,7 @@ fn archiveFixture(dir: Io.Dir, entries: []const Fixture, compressed: bool) !Io.F
     errdefer archive.close(io);
     var buffer: [32768]u8 = undefined;
     var writer = archive.writer(io, &buffer);
-    var zip = @import("../zip_writer.zig").Archive.init(std.testing.allocator, &writer, !compressed);
+    var zip = @import("../util/zip_writer.zig").Archive.init(std.testing.allocator, &writer, !compressed);
     defer zip.deinit();
     for (entries) |fixture| {
         const input = try dir.createFile(io, "input", .{ .read = true });

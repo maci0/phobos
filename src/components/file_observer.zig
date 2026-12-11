@@ -1,5 +1,6 @@
 const std = @import("std");
 const files = @import("file_manager.zig");
+const file_roots = @import("file_roots.zig");
 const linux = std.os.linux;
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -159,7 +160,7 @@ pub const Observer = struct {
     fn excluded(self: *Observer, root: usize, path: []const u8) bool {
         var parts = std.mem.splitScalar(u8, path, '/');
         while (parts.next()) |part| if (std.mem.eql(u8, part, ".thumbs") or std.mem.eql(u8, part, ".git")) return true;
-        return files.FileCtx.pathExcluded(self.ctx.excludes, self.ctx.roots[root].name, path);
+        return file_roots.pathExcluded(self.ctx.excludes, self.ctx.roots[root].name, path);
     }
 
     fn resolved(self: *Observer, root: usize, path: []const u8) files.Resolved {
@@ -402,7 +403,7 @@ pub const Observer = struct {
             if (pending.created and pending.cookie != 0) continue;
             const from = pending.action == .from_file or pending.action == .from_dir;
             const target: Source = if (from) pending.source orelse .{ .root = pending.root, .path = pending.path } else .{ .root = pending.root, .path = pending.path };
-            const source: ?files.SourceItem = if (!from and pending.source != null) .{ .root = self.ctx.roots[pending.source.?.root], .rel = pending.source.?.path } else null;
+            const source: ?file_roots.SourceItem = if (!from and pending.source != null) .{ .root = self.ctx.roots[pending.source.?.root], .rel = pending.source.?.path } else null;
             try self.ctx.notifyObservedLocked(@tagName(action), self.ctx.roots[target.root], target.path, source);
         }
     }

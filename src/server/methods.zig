@@ -9,9 +9,9 @@
 const std = @import("std");
 const webreq = @import("../json/params.zig");
 const build_options = @import("build_options");
-const registry = @import("../server/registry.zig");
+const registry = @import("registry.zig");
 const config_mod = @import("../config/confighelper.zig");
-const Connections = @import("../server/connections.zig").Connections;
+const Connections = @import("connections.zig").Connections;
 const jv = @import("../json/value.zig");
 
 /// `(major, minor, patch)` returned both as the `api_version` array and the

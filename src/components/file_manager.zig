@@ -16,7 +16,7 @@
 //!   DELETE /server/files/delete_file→ server.files.delete_file (WS-only)
 //!
 //! Upload (POST /server/files/upload) and download
-//! (GET /server/files/<root>/<path>) are wired in `http_transport.zig` because
+//! (GET /server/files/<root>/<path>) are wired in `transport/http.zig` because
 //! they handle binary bodies / streamed responses outside the JSON handler path.
 //!
 //! Roots ("gcodes", "config", "logs", ...) come from the App datadir layout.
@@ -53,8 +53,8 @@ const confighelper = @import("../config/confighelper.zig");
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
 const gcode_metadata = @import("gcode_metadata.zig");
 const job_state_component = @import("job_state.zig");
-const ServerInfo = @import("../core/methods.zig").ServerInfo;
-const zip_writer = @import("../zip_writer.zig");
+const ServerInfo = @import("../server/methods.zig").ServerInfo;
+const zip_writer = @import("../util/zip_writer.zig");
 const file_observer = @import("file_observer.zig");
 const job_queue_component = @import("job_queue.zig");
 const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
@@ -66,19 +66,7 @@ const Dir = std.Io.Dir;
 // Roots
 // ---------------------------------------------------------------------------
 
-/// A configured file root: a named directory with read or read/write access.
-pub const Root = struct {
-    name: []const u8,
-    /// Absolute, canonical path to the root directory.
-    path: []const u8,
-    /// True → "rw" permissions; false → "r" (read-only).
-    full_access: bool,
-
-    pub fn permissions(self: Root) []const u8 {
-        return if (self.full_access) "rw" else "r";
-    }
-};
-
+pub const Root = @import("file_roots.zig").Root;
 /// Valid gcode file extensions (mirrors VALID_GCODE_EXTS in file_manager.py).
 pub const valid_gcode_exts = [_][]const u8{ ".gcode", ".g", ".gco", ".ufp", ".nc" };
 
@@ -142,7 +130,7 @@ pub const FileCtx = struct {
     /// Klippy readiness for the loaded-file lock. Borrowed; set by the App.
     server_info: ?*ServerInfo = null,
     queue_gcode_uploads: bool = false,
-    print_config: @import("printer.zig").PrintConfig = .{},
+    print_config: @import("print_config.zig").PrintConfig = .{},
     upload_prompt: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void = null,
     upload_prompt_ctx: ?*anyopaque = null,
     /// Borrowed upload/select-to-print dependencies, wired by the App.
@@ -218,15 +206,7 @@ pub const FileCtx = struct {
 
     /// True when `root/rel` is an exclude or sits under one.
     pub fn pathExcluded(excludes: []const []const u8, root: []const u8, rel: []const u8) bool {
-        for (excludes) |ex| {
-            if (!std.mem.startsWith(u8, ex, root)) continue;
-            if (ex.len == root.len) return true;
-            if (ex[root.len] != '/') continue;
-            const rest = ex[root.len + 1 ..];
-            if (std.mem.eql(u8, rel, rest)) return true;
-            if (rel.len > rest.len and std.mem.startsWith(u8, rel, rest) and rel[rest.len] == '/') return true;
-        }
-        return false;
+        return @import("file_roots.zig").pathExcluded(excludes, root, rel);
     }
 
     pub fn deinit(self: *FileCtx) void {
@@ -781,7 +761,7 @@ const StatKind = enum { file, dir, other, missing };
 // notify_filelist_changed emission
 // ---------------------------------------------------------------------------
 
-pub const SourceItem = struct { root: Root, rel: []const u8 };
+pub const SourceItem = @import("file_roots.zig").SourceItem;
 
 /// Build the notify_info object: `{ action, item, source_item? }`. The `item`
 /// is path_info augmented with `path` (relative) and `root`.
@@ -1535,7 +1515,7 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
 }
 
 // ---------------------------------------------------------------------------
-// Upload result (used by http_transport upload wiring)
+// Upload result (used by transport/http upload wiring)
 // ---------------------------------------------------------------------------
 
 /// Build the upload response and emit notify_filelist_changed (create_file).

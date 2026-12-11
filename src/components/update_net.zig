@@ -1,6 +1,7 @@
 //! Bounded release downloads and staged directory installation for web/ZIP sources.
 const std = @import("std");
-const Source = @import("update_manager.zig").Source;
+const update_source = @import("update_source.zig");
+const Source = update_source.Source;
 const http_get = @import("http_get.zig");
 const power = @import("power.zig");
 const jv = @import("../json/value.zig");
@@ -61,12 +62,7 @@ pub fn installed(alloc: Allocator, io: Io, dir: Dir, src: Source) !Installed {
     return .{ .version = try text(data, "version"), .asset_name = if (data.object.get("asset_name")) |asset| if (asset == .string) asset.string else return error.InvalidRelease else "" };
 }
 
-pub fn validRelative(path: []const u8) bool {
-    if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.findAny(u8, path, "\\\x00") != null) return false;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".git")) return false;
-    return true;
-}
+pub const validRelative = update_source.validRelative;
 
 /// Forge-X runs Moonraker inside this chroot. A host-started phobos sees the
 /// same config, whose `/root/www` paths exist only under the chroot.
@@ -450,7 +446,7 @@ const fixture_v1 = "{\"project_owner\":\"owner\",\"project_name\":\"project\",\"
 const fixture_v2 = "{\"project_owner\":\"owner\",\"project_name\":\"project\",\"version\":\"2.0\",\"asset_name\":\"client.zip\"}";
 
 fn fixtureArchive(io: Io, dir: Dir, store: bool) !Io.File {
-    const Archive = @import("../zip_writer.zig").Archive;
+    const Archive = @import("../util/zip_writer.zig").Archive;
     const archive = try dir.createFile(io, "bundle.zip", .{ .read = true });
     errdefer archive.close(io);
     var buffer: [32768]u8 = undefined;

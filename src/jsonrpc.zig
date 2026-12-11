@@ -17,10 +17,10 @@
 const std = @import("std");
 const jv = @import("json/value.zig");
 const Core = @import("server/core.zig").Core;
-const registry = @import("server/registry.zig");
+const enums = @import("server/enums.zig");
 
-const RequestType = registry.RequestType;
-const TransportType = registry.TransportType;
+const RequestType = enums.RequestType;
+const TransportType = enums.TransportType;
 
 /// Erased handler function pointer.
 pub const HandlerFn = *const fn (ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value;

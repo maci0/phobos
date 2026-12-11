@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
-const methods_mod = @import("../core/methods.zig");
+const methods_mod = @import("../server/methods.zig");
 const TestServer = @import("../testutil/server.zig").TestServer;
 
 const Dispatcher = jsonrpc.Dispatcher;

@@ -1,7 +1,7 @@
 //! In-process HTTP test harness.
 //!
 //! `TestServer` owns a `std.Io.Threaded` event loop, binds a `Listener` on an
-//! ephemeral 127.0.0.1 port, and runs the real `http_transport.serveConn` accept
+//! ephemeral 127.0.0.1 port, and runs the real `transport/http` serveConn accept
 //! loop in the background. `get` / `postJson` issue requests via
 //! `std.http.Client` and return the response body, so tests exercise the
 //! full socket → std.http.Server → registry → handler → std.http.Client path.
@@ -14,8 +14,8 @@ const Io = std.Io;
 
 const ioz = @import("../io.zig");
 const app_mod = @import("../app.zig");
-const http_transport = @import("../http_transport.zig");
-const methods = @import("../core/methods.zig");
+const http_transport = @import("../transport/http.zig");
+const methods = @import("../server/methods.zig");
 const notify = @import("../server/notify.zig");
 const connections_mod = @import("../server/connections.zig");
 const MachineCtx = @import("../components/machine.zig").MachineCtx;
@@ -31,7 +31,7 @@ test "Forge-X 3MF multipart selection accepts fields after the archive and prese
     defer archive.close(ts.io);
     var buffer: [4096]u8 = undefined;
     var writer = archive.writer(ts.io, &buffer);
-    var zip = @import("../zip_writer.zig").Archive.init(alloc, &writer, true);
+    var zip = @import("../util/zip_writer.zig").Archive.init(alloc, &writer, true);
     defer zip.deinit();
     const input = try ts.tmp.dir.createFile(ts.io, "source.gcode", .{ .read = true });
     defer input.close(ts.io);
