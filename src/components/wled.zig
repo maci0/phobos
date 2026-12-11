@@ -357,10 +357,18 @@ pub const WledCtx = struct {
     /// `chain_count` must be positive (config entry enforces the same rule);
     /// a zero-length chain has no pixel 1 for whole-chain sends. `timeout`
     /// must be positive too: a zero deadline would expire before the first
-    /// device I/O completes.
+    /// device I/O completes. `initial_preset` is -1 (no preset) or a preset
+    /// id >= 0 — the sentinel space the rest of the strip state uses — and
+    /// every initial color channel must be finite, since a NaN/inf channel
+    /// has no byte form and would silently become 0 on the first send.
+    /// A rejected replacement leaves the existing strip untouched.
     pub fn addStrip(self: *WledCtx, config: Config) !void {
         if (config.chain_count == 0) return error.InvalidParams;
         if (config.timeout.nanoseconds <= 0) return error.InvalidParams;
+        if (config.initial_preset < -1) return error.InvalidParams;
+        for (config.initial_color) |channel| {
+            if (!std.math.isFinite(channel)) return error.InvalidParams;
+        }
         if (config.transport == .serial) _ = try serial_mod.Serial.baudToSpeed(config.transport.serial.baud);
         const k = try self.gpa.dupe(u8, config.name);
         errdefer self.gpa.free(k);
@@ -1428,6 +1436,19 @@ test "WLED addStrip: rejects zero chain_count, leaves prior strip unchanged" {
     try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "s", .chain_count = 0 }));
     try testing.expectEqual(@as(usize, 2), ctx.findStrip("s").?.chain_count);
     try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "new", .chain_count = 0 }));
+    try testing.expectEqual(@as(?*Strip, null), ctx.findStrip("new"));
+}
+
+test "WLED addStrip: rejects initial_preset below -1 and non-finite color, leaves prior strip unchanged" {
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.addStrip(.{ .name = "s", .chain_count = 2, .initial_preset = 3 });
+    try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "s", .chain_count = 2, .initial_preset = -2 }));
+    try testing.expectEqual(@as(i64, 3), ctx.findStrip("s").?.initial_preset);
+    try testing.expectEqual(@as(i64, 3), ctx.findStrip("s").?.preset);
+    try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "new", .chain_count = 2, .initial_preset = -2 }));
+    try testing.expectEqual(@as(?*Strip, null), ctx.findStrip("new"));
+    try testing.expectError(error.InvalidParams, ctx.addStrip(.{ .name = "s", .chain_count = 2, .initial_color = .{ std.math.nan(f64), 0, 0, 0 } }));
     try testing.expectEqual(@as(?*Strip, null), ctx.findStrip("new"));
 }
 
