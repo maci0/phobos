@@ -13,11 +13,15 @@
 const std = @import("std");
 const json = std.json;
 const ds = @import("datastore.zig");
+const sqlite_store = @import("sqlite_store.zig");
 const Error = ds.Error;
 
 pub const FileStore = struct {
     io: std.Io,
     dir: std.Io.Dir,
+    /// Absolute path of `dir`, owned (smp_allocator); used to fsync the
+    /// directory after an atomic rename publishes a namespace file.
+    path: []const u8 = "",
     /// Serializes read-modify-write so concurrent inserts to one namespace can't
     /// lose updates. Required: `GET /server/database/item` and background
     /// workers reach the store outside the Core lock.
@@ -30,11 +34,15 @@ pub const FileStore = struct {
     pub fn open(io: std.Io, dir_path: []const u8) !FileStore {
         const cwd = std.Io.Dir.cwd();
         const dir = try cwd.createDirPathOpen(io, dir_path, .{ .open_options = .{ .iterate = true } });
-        return .{ .io = io, .dir = dir };
+        errdefer dir.close(io);
+        const abs = dir.realPathFileAlloc(io, ".", std.heap.smp_allocator) catch
+            (std.heap.smp_allocator.dupe(u8, dir_path) catch return error.OutOfMemory);
+        return .{ .io = io, .dir = dir, .path = abs };
     }
 
     pub fn deinit(self: *FileStore) void {
         self.dir.close(self.io);
+        if (self.path.len > 0) std.heap.smp_allocator.free(self.path);
     }
 
     // --- namespace file load/save -----------------------------------------
@@ -73,6 +81,9 @@ pub const FileStore = struct {
         pending.file.writeStreamingAll(self.io, bytes) catch return Error.BackendError;
         pending.file.sync(self.io) catch return Error.BackendError;
         pending.replace(self.io) catch return Error.BackendError;
+        // fsync the directory so the rename itself survives power loss;
+        // without it the new namespace file can vanish on reboot.
+        if (self.path.len > 0) sqlite_store.SqliteStore.syncDir(self.path, self.io) catch return Error.BackendError;
     }
 
     // --- DataStore API (shared dotted-key path helpers) -------------------
@@ -206,7 +217,7 @@ pub const FileStore = struct {
             }
         }.lt);
         var cwd = std.Io.Dir.cwd();
-        var out = cwd.createFileAtomic(self.io, dest_path, .{ .replace = true }) catch return Error.BackendError;
+        var out = cwd.createFileAtomic(self.io, dest_path, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return Error.BackendError;
         defer out.deinit(self.io);
         var buf: [8192]u8 = undefined;
         var w = out.file.writer(self.io, &buf);
@@ -223,6 +234,11 @@ pub const FileStore = struct {
         w.flush() catch return Error.BackendError;
         out.file.sync(self.io) catch return Error.BackendError;
         out.replace(self.io) catch return Error.BackendError;
+        // fsync the destination directory so the published backup name
+        // survives power loss (mirrors the SQLite backend).
+        if (std.fs.path.dirname(dest_path)) |parent| {
+            sqlite_store.SqliteStore.syncDir(parent, self.io) catch return Error.BackendError;
+        }
     }
 
     pub fn restoreDatabase(self: *FileStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
@@ -289,6 +305,8 @@ pub const FileStore = struct {
                 self.dir.deleteFile(self.io, fname) catch return Error.BackendError;
             }
         }
+        // Deletions above must survive power loss too.
+        if (self.path.len > 0) sqlite_store.SqliteStore.syncDir(self.path, self.io) catch return Error.BackendError;
         return .{ .restored_tables = try restored_names.toOwnedSlice(arena) };
     }
 

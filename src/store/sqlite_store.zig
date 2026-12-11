@@ -667,6 +667,9 @@ pub const SqliteStore = struct {
             // before the atomic rename publishes them.
             var synced = std.Io.Dir.cwd().openFile(self.io, tmp_path, .{ .mode = .write_only }) catch return Error.BackendError;
             defer synced.close(self.io);
+            // Backups contain API keys/JWT seeds (docs/BACKUP_RESTORE.md):
+            // publish 0600 regardless of umask before the rename.
+            synced.setPermissions(self.io, .fromMode(0o600)) catch return Error.BackendError;
             synced.sync(self.io) catch return Error.BackendError;
         }
         const parent_path = std.fs.path.dirname(tmp_path) orelse ".";
@@ -679,6 +682,18 @@ pub const SqliteStore = struct {
     fn destOk(db: *c.sqlite3, sql: [:0]const u8) Error!void {
         if (c.sqlite3_exec(db, sql.ptr, null, null, null) != c.SQLITE_OK) return Error.BackendError;
         if (c.sqlite3_errcode(db) != c.SQLITE_OK) return Error.BackendError;
+    }
+
+    fn verifyIntegrityIn(self: *SqliteStore, schema: []const u8) Error!void {
+        var buf: [128]u8 = undefined;
+        const sql = std.mem.print(&buf, "PRAGMA {s}.integrity_check", .{schema}) catch return Error.BackendError;
+        const stmt = try self.prepare(sql);
+        defer _ = c.sqlite3_finalize(stmt);
+        const rc = c.sqlite3_step(stmt);
+        if (rc != c.SQLITE_ROW) return Error.BackendError;
+        const text = colTextRaw(stmt, 0) orelse return Error.BackendError;
+        if (!std.mem.eql(u8, text, "ok")) return Error.BackendError;
+        if (c.sqlite3_step(stmt) == c.SQLITE_ROW) return Error.BackendError;
     }
 
     fn verifyIntegrity(db: *c.sqlite3) Error!void {
@@ -697,8 +712,9 @@ pub const SqliteStore = struct {
 
     /// fsync a directory by path (std.Io.Dir has no sync verb, and Dir
     /// handles may be O_PATH which fsync rejects; a plain open gives a
-    /// syncable fd).
-    fn syncDir(path: []const u8, io: std.Io) Error!void {
+    /// syncable fd). Shared with the file backend so both publish durable
+    /// renames (see docs/BACKUP_RESTORE.md).
+    pub fn syncDir(path: []const u8, io: std.Io) Error!void {
         var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return Error.BackendError;
         defer file.close(io);
         file.sync(io) catch return Error.BackendError;
@@ -738,6 +754,10 @@ pub const SqliteStore = struct {
             if (rc != c.SQLITE_DONE) return Error.BackendError;
         }
         defer self.execSql("DETACH DATABASE backup;") catch {};
+        // Refuse a corrupt backup before mutating anything; the backup
+        // path is operator/API input that may name any file in the
+        // backup directory (see docs/BACKUP_RESTORE.md).
+        try self.verifyIntegrityIn("backup");
         if (!try self.hasTableIn("backup", "namespace_store")) return Error.BackendError;
         if (!try self.tableHasColumns("backup", "namespace_store", &.{ "namespace", "key", "value" })) return Error.BackendError;
         var restored: std.ArrayList([]const u8) = .empty;
@@ -757,6 +777,26 @@ pub const SqliteStore = struct {
         errdefer self.execSql("ROLLBACK;") catch {};
         try self.execSql("DELETE FROM namespace_store;");
         try self.execSql("INSERT INTO namespace_store(namespace,key,value) SELECT namespace,key,value FROM backup.namespace_store;");
+        // Whole-database restore must also revert Moonraker's migrated
+        // job_history/job_totals tables; leaving them would resurrect
+        // post-backup jobs the restore was taken to undo (see
+        // docs/BACKUP_RESTORE.md). Absent tables stay absent.
+        if (try self.hasTable("job_history")) {
+            if (try self.hasTableIn("backup", "job_history")) {
+                try self.execSql("DELETE FROM job_history;");
+                try self.execSql("INSERT INTO job_history SELECT * FROM backup.job_history;");
+            } else {
+                try self.execSql("DELETE FROM job_history;");
+            }
+        }
+        if (try self.hasTable("job_totals")) {
+            if (try self.hasTableIn("backup", "job_totals")) {
+                try self.execSql("DELETE FROM job_totals;");
+                try self.execSql("INSERT INTO job_totals SELECT * FROM backup.job_totals;");
+            } else {
+                try self.execSql("DELETE FROM job_totals;");
+            }
+        }
         try self.execSql("COMMIT;");
         const tables = try restored.toOwnedSlice(arena);
         return .{ .restored_tables = tables };
@@ -1033,6 +1073,12 @@ test "SqliteStore backup publishes a verified durable file atomically" {
     var tmp_buf: [512]u8 = undefined;
     const tmp_path = try std.mem.printSentinel(&tmp_buf, "{s}/snap.db.tmp", .{root}, 0);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, std.mem.sliceTo(tmp_path, 0), .{}));
+    // Secret-bearing backups publish owner-only regardless of umask.
+    {
+        var bf = try std.Io.Dir.cwd().openFile(io, dest_path, .{});
+        defer bf.close(io);
+        try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try bf.stat(io)).permissions.toMode() & 0o777)));
+    }
     // A second backup atomically replaces the first.
     try db.insertItem(a, "proof", "k", .{ .integer = 9 });
     try db.backupDatabase(a, dest_path);
@@ -1040,6 +1086,48 @@ test "SqliteStore backup publishes a verified durable file atomically" {
     snap.deinit();
     snap = try SqliteStore.open(io, dest_path);
     try testing.expectEqual(@as(i64, 9), (try snap.getItem(a, "proof", "k")).?.integer);
+}
+
+test "SqliteStore restore reverts migrated job_history and rejects corrupt backups" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var src_buf: [512]u8 = undefined;
+    const src_path = try std.mem.printSentinel(&src_buf, "{s}/live.db", .{root}, 0);
+    var db = try SqliteStore.open(io, src_path);
+    defer db.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try createJobHistory(&db);
+    // Backup with only job 1/2 present at backup time.
+    try db.execSql("DELETE FROM job_history WHERE job_id=2;");
+    var dest_buf: [512]u8 = undefined;
+    const dest_path = try std.mem.printSentinel(&dest_buf, "{s}/snap.db", .{root}, 0);
+    try db.backupDatabase(a, dest_path);
+    // Post-backup migrated job must not survive restore.
+    try db.execSql("INSERT INTO job_history VALUES (2,'me','b.gcode','cancelled',300.0,350.0,40.0,50.0,10.0,NULL,'[]','default');");
+    _ = try db.restoreDatabase(a, dest_path);
+    try testing.expect(try db.hasTable("job_history"));
+    const only_one = try db.prepare("SELECT count(*) FROM job_history");
+    defer _ = c.sqlite3_finalize(only_one);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(only_one));
+    // Fixture also holds job -5; the deleted job 2 must stay deleted.
+    try testing.expectEqual(@as(i64, 2), c.sqlite3_column_int64(only_one, 0));
+    // Corrupt backup is refused before mutation.
+    var bad_buf: [512]u8 = undefined;
+    const bad_path = try std.mem.printSentinel(&bad_buf, "{s}/bad.db", .{root}, 0);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_path, .data = "not-a-database" });
+    try testing.expectError(Error.BackendError, db.restoreDatabase(a, bad_path));
+    try testing.expectEqual(c.SQLITE_ROW, blk: {
+        const s2 = try db.prepare("SELECT count(*) FROM job_history");
+        defer _ = c.sqlite3_finalize(s2);
+        break :blk c.sqlite3_step(s2);
+    });
 }
 
 test "fuzz SqliteStore.open creates bounded nested paths" {

@@ -11,7 +11,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 
 | State | Location | Durability |
 | --- | --- | --- |
-| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL`. File backend: atomic rename + fsync per namespace write. |
+| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. |
 | Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
 | G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files, atomic publish on upload. **Not** covered by database backup. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
@@ -32,8 +32,14 @@ Everything phobos writes lives under one data directory (`-d`, default
   time budget beyond backup size / local disk speed.
 - **Retention:** the 10 newest backups in `backup/database/` are kept;
   older ones are deleted automatically after each successful backup
-  (including the automatic pre-restore snapshot). Copy backups off the
-  printer to keep them longer or off-device.
+  (including the automatic pre-restore snapshot). Retention is by
+  backup count on this disk only — copy backups off the printer to
+  keep them longer, to survive disk loss, or to keep a point-in-time
+  copy an attacker with API access cannot delete.
+- **Alerting:** phobos emits no backup-failure alert and no
+  missed-schedule signal; a backup that was never taken is silent.
+  The operator's scheduler/client must check the backup API result
+  (and periodically restore, below) — job exit code alone is not proof.
 
 ## What a database backup guarantees
 
@@ -45,12 +51,18 @@ presented as good. A backup that cannot be verified or synced is
 rejected with an error and no file is published.
 
 The file backend writes its JSON archive the same way (atomic publish +
-fsync) and verifies every record on restore before mutating anything.
+file and directory fsync) and verifies every record on restore before
+mutating anything.
 
 Backups are **not encrypted**. They contain the same secrets as the live
-database (API key, per-user JWT seeds, password hashes). Treat
-`backup/database/` as secret-bearing: restrict permissions and keep
-copies private.
+database (API key, per-user JWT seeds, password hashes). Phobos
+publishes each backup `0600` (owner read/write only) regardless of
+umask, but copies you make off-device keep whatever permissions you
+give them. Treat `backup/database/` as secret-bearing: restrict
+permissions and keep copies private.
+
+A SQLite restore first runs `PRAGMA integrity_check` on the attached
+backup and refuses a corrupt file before mutating anything.
 
 ## Restore
 
@@ -67,8 +79,11 @@ snapshot cannot be taken, the restore does not proceed. To undo a bad
 restore, restore the `pre_restore_backup` file the same way.
 
 This replaces `namespace_store` contents in one transaction (SQLite) or
-rewrites/deletes per-namespace files (file backend). It does not touch
-configuration files or uploaded files.
+rewrites/deletes per-namespace files (file backend). On SQLite it also
+reverts Moonraker's migrated `job_history`/`job_totals` tables to the
+backup's contents (clearing them when the backup predates those
+tables), so post-backup migrated jobs cannot resurrect after an undo.
+It does not touch configuration files or uploaded files.
 
 ### Bare-metal / instance loss (stop, copy, start)
 
