@@ -48,9 +48,10 @@ scripts/test.sh ReleaseFast
 # Run only the tests whose name contains this text (any file, incl. src/components/):
 zig build test -Dtest-filter="parseBool: true spellings"
 
-# A single file with no ../ imports (e.g. config, jsonrpc, store):
+# A single file with no ../ imports in its transitive imports (e.g. config/backend, jsonrpc, util/sleep, server/core, store/datastore):
 zig test -target x86_64-linux-musl src/config/confighelper.zig
 zig test -target x86_64-linux-musl --test-filter "parseBool: true" src/config/backend.zig
+# NOT single-file-capable (fail "import of file outside module path"): src/components/*, src/server/{connections,methods,notify,registry}.zig, src/store/sqlite_store.zig, src/oracle/*, src/testutil/*, src/transport/* — use `zig build test -Dtest-filter=...` for those.
 
 # Cross-compile the deploy binary:
 zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast
@@ -79,10 +80,11 @@ Notes:
   Do not pass the unsupported runtime `--test-filter` option.
   After an ARM build, restore the host `zig-out/bin/phobos` with
   `zig build -Doptimize=Debug` before running the host suite.
-- Files under `src/components/`, `src/testutil/`, and `src/transport/` use `../`
+- Files under `src/components/`, `src/testutil/`, `src/transport/`, `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`, use `../`
   imports and **build only via `zig build test`** (the module root is
   `src/main.zig`). Single-file `zig test` fails on them with "import of file
-  outside module path".
+  outside module path". Rule of thumb: single-file `zig test` works only when
+  the file's transitive imports contain no `../`.
 - Run socket and WebSocket tests under a `timeout`; a deadlock otherwise hangs
   the suite.
 - `TestServer.startKlippyBridge` waits for the simulator and the bridge's proxy

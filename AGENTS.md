@@ -1,6 +1,8 @@
 # AGENTS.md: coding conventions for phobos
 
-Phobos is a memory-efficient Zig 0.17.1 reimplementation of Moonraker. Status: `TODO.md`, workflow: `DEVELOPMENT.md`, architecture: `docs/`, ledger: `docs/PROVENANCE.md`.
+Phobos is a memory-efficient Zig 0.17.1 reimplementation of Moonraker. Status: `TODO.md`, workflow: `DEVELOPMENT.md`, architecture: `docs/`, ledger: `docs/PROVENANCE.md`. This file is the per-session summary; `DEVELOPMENT.md`/`docs/STDLIB.md` are authoritative where they differ — fix drift here when you touch the area.
+
+> Load-bearing: `Core` is non-reentrant — under it use `emitLocked`/`emitStatusLocked`, never `emit`/`emitStatus`; never block on a network round-trip holding Core. Never store per-request arena memory in long-lived state. Never weaken a gate (coverage baseline, hash pin, test) to pass it. Details below; `DEVELOPMENT.md` §4 is authoritative.
 
 ## Project goals
 
@@ -17,14 +19,14 @@ Phobos is a memory-efficient Zig 0.17.1 reimplementation of Moonraker. Status: `
 
 ## Zig 0.17.1 constraints
 
-Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep`. Use `std.Io.Mutex`. `std.Thread.spawn`/`join` exist.
+Missing: `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep` (no `std.Thread.Mutex`/`sleep` at all). Use `std.Io.Mutex`. `std.Thread.spawn`/`join` exist. `std.fs.cwd` is gone — `std.fs` keeps only deprecated `path` aliases; use `std.Io.Dir.cwd()`.
 
-- **I/O**: `std.Io.Dir.cwd().<op>(io, ...)` for FS; `std.Io.net` for sockets; async/sleep via threaded `io` handle. No `std.fs.cwd()`, `std.net`, `std.Thread.sleep`, `std.Thread.Mutex`.
-- **Builtins**: `@typeInfo`, `@TypeOf`, `@import("builtin")`, `@intCast`, `@fromBackingInt`, `@backingInt`, `@memcpy`, `@memset`, `@atomicLoad`, `@atomicStore`. Comptime tables/dispatch from tagged unions; `inline for` over spec arrays. `const builtin = @import("builtin");`
-- **No raw OS**: no syscalls, no fork/exec, no `std.os`/`std.posix`/raw libc unless no Zig API. Platform exceptions (behind local wrappers): termios (`serial.zig`), system identity (`machine.zig`), V4L2 (`video_modes.zig`), CAN (`canbus.zig`), GPIO (`gpio_input.zig`), `statvfs`/`localtime` C shims, `TCP_NODELAY` (`io.zig`). See `docs/STDLIB.md`.
-- **Paths/addresses**: socket addresses from `socket.address`; file roots via `file_manager.Resolved` (mutate via checked handles, atomic replace). Timestamps: `std.Io.Clock`; secrets: `io.randomSecure` (propagate errors). Pass startup `io` through constructors; `clock_io` for early clocks.
+- **I/O**: `std.Io.Dir.cwd().<op>(io, ...)` for FS; `std.Io.net` for sockets; async/sleep via threaded `io` handle. No `std.fs.cwd()`, `std.net` (deleted in 0.17), `std.Thread.sleep`, `std.Thread.Mutex`.
+- **Builtins**: `@typeInfo`, `@TypeOf`, `@import("builtin")`, `@intCast`, `@fromBackingInt`, `@backingInt`, `@memcpy`, `@memset`. Comptime tables/dispatch from tagged unions; `inline for` over spec arrays. (No `@atomicLoad`/`@atomicStore` use in tree — cross-thread flags use `std.atomic.Value(T)`.)
+- **No raw OS**: no syscalls, no fork/exec, no `std.os`/`std.posix`/raw libc unless no Zig API. Platform exceptions (behind local wrappers): termios (`serial.zig`), system identity (`machine.zig`), V4L2 (`machine.zig`, `video_modes.zig`), CAN (`canbus.zig`), GPIO (`gpio_input.zig`), inotify (`file_observer.zig`), `statvfs`/`localtime` C shims, `TCP_NODELAY`+`SO_REUSEADDR` (`io.zig`). See `docs/STDLIB.md` (platform-adapter table is authoritative).
+- **Paths/addresses**: socket addresses from `socket.address`; file roots via `file_manager.Resolved` (mutate via checked handles, atomic replace; never open its lexical `abs`). Timestamps: `std.Io.Clock`; secrets: `io.randomSecure` (propagate errors). Pass startup `io` through constructors; `clock_io` for early clocks.
 - **Timers**: `std.Io.Event.waitTimeout` with absolute deadline; loop on `error.Timeout` until the deadline passes (spurious wakes are possible — see `util/sleep.zig` `untilStopped`, which caps native deadlines at one day). Signal event before joining worker.
-- **Stdlib**: `std.mem` (`find*` search, copy), `std.mem.print`/`printSentinel` (fixed buffers), `Allocator.print` (owned strings), `std.testing` (tests), `std.heap` only when fixed buffers insufficient. No deprecated std aliases: `std.mem.indexOf*` (use `std.mem.find*`/`indexOfScalar` equivalents in 0.17), `std.fmt.bufPrint`/`allocPrint`, `std.meta.fieldNames` (use `@typeInfo(T).@"struct".field_names`), `std.heap.DebugAllocator` (use `SafeAllocator`).
+- **Stdlib**: prefer `std.mem.find*`/`findScalar`/`indexOfScalar` (0.17 keeps `indexOf*` as deprecated aliases of `find*` — new code uses `find*`), `std.mem.print`/`printSentinel` (fixed buffers), `Allocator.print` (owned strings) or `std.fmt.allocPrint`/`bufPrint` (both still exist in 0.17.1 and are used in tree), `std.testing` (tests), `std.heap` only when fixed buffers insufficient. `std.meta.fieldNames(T)` still exists (prefer `@typeInfo(T).@"struct".field_names` in new code); `std.heap.DebugAllocator` is deprecated in favor of `SafeAllocator` — do not add new uses.
 
 ## Ownership & allocators
 
@@ -39,7 +41,7 @@ Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep
 
 - **Allocator lifetime** (main UAF/leak source):
   - never store per-request/per-message arena memory in long-lived structures (maps, caches, `last_value`). Dupe into stable owner (`self.gpa`).
-  - store APIs that deep-copy leave caller owning the result: `json_value.deepCopy(gpa, v)` → free with `json_value.free(gpa, copy)`; `Sensor.setMeasurement` stores into `self.gpa`-owned maps, caller keeps no builder. Never `defer builder.deinit(gpa)` — that API does not exist.
+  - caller owns deep-copy results: `json_value.deepCopy(alloc, v)` → free with `json_value.free(alloc, copy)` (depth-guard untrusted input first). `Sensor.setMeasurement(alloc, ...)` dupes the name into the caller's allocator and stores it in the sensor's maps — caller passes a stable allocator for long-lived sensors (see `snapshotValues`/`emitSensorUpdate` in `sensor.zig`); sensor state is freed by `Sensor.deinit` with that allocator, so never free it twice.
   - free map keys/values with their allocator. Snapshot map aliasing another map's entries → don't `clearRetainingCapacity` (leaks); deep-copy and free, or free entries explicitly.
 
 - **Slices**: `[]const u8`/`[]u8` internally; `[*:0]const u8` only at C boundaries; `std.mem.span()` only there.
@@ -48,34 +50,32 @@ Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep
 
 ## Concurrency
 
-- `std.Io.Mutex` via `io` handle (`lockUncancelable(io)`/`unlock(io)`); `std.atomic.Value(T)` for cross-thread flags. Teardown: `lockUncancelable` (not `lock(io) catch {}`).
-- `Core` mutex (`src/server/core.zig`) serializes handlers + notification fan-out; background tasks run outside. Inbound background work mutating shared state/emitting → `core.run(io, fn, args)`.
+- `std.Io.Mutex` via `io` handle (`lockUncancelable(io)`/`unlock(io)`); `std.atomic.Value(T)` for cross-thread flags. Teardown: `lockUncancelable`.
+- `Core` mutex (`src/server/core.zig`) serializes handlers + notification fan-out; background tasks run outside. **Non-reentrant**: under Core use `emitLocked`/`emitStatusLocked`, never `emit`/`emitStatus`. Inbound background work mutating shared state/emitting → `core.run(io, fn, args)`.
 - Klippy callbacks (`on_state`, `on_status`, `on_gcode`) run under Core on reader. Copy borrowed values or enqueue; no round trips. Internal subscription refresh off Core.
 - Fan-out over concurrently removable connections: don't hold registry lock across blocking writes. Pin (refcount++), release, write, re-lock, drop refs; `remove` defers free while pinned. See `Connections.broadcast` (`src/server/connections.zig`).
 - Never select-then-act across dropped lock without pinning (UAF).
 - Store every spawned thread/future referencing ctx state; join before freeing that state. Stop with atomic flag; `shutdown(.recv)` unblocks read before join.
-- **Never block on network round-trip while holding Core** (deadlock). Klippy bridge (`klippy_connection.zig`): persistent reader drains socket continuously, routes to per-id waiters, `request()` releases Core for round-trip via `call(..., release = self.bus.core, ...)` (off-Core callers use `requestOffCore`/`requestQuiet` with `release = null`). Reuse this pattern.
+- Never block on network round-trip while holding Core. Klippy bridge: persistent reader drains socket, routes to per-id waiters; `request()` releases Core via `call(..., release = self.bus.core, ...)` (off-Core: `requestOffCore`/`requestQuiet`, `release = null`). Reuse this pattern.
 - Background thread stacks default 16 MiB. Pass `.{ .stack_size = 1 << 20 }` to `std.Thread.spawn`.
 
 ## Process spawning
 
-- `std.process` only where Zig 0.17 env handling safe (prefer `util/process.zig` `run`, which bounds output/timeout).
-- Mockable command runner (`machine.zig` `RunCmdFn`) for unit testing.
-- Host-mutating commands (reboot, shutdown, apt, pip) = deliberate no-ops; never run by default.
+- Prefer `util/process.zig` `run` for subprocesses (bounds output; deadline includes pipe-close time — raw `std.process.run` waits unbounded after pipes close). Direct `std.process.run` appears only in tests/`analysis.zig`.
+- Mockable command runner (`machine.zig` `RunCmdFn`) for unit testing; tests must install it (see `testutil/server.zig`) so no real `systemctl` runs.
+- `/machine/reboot` and `/machine/shutdown` are deliberate no-ops returning `ok` (`machine.zig`) — never wire `systemctl reboot/poweroff`, `shutdown` or `reboot` behind a flag. `apt-get`/`pip` run only through an installed `update_ctx.shell` runner (null by default → `NoPackageProvider`); never invoke them directly.
 
 ## Tests
 
-- Python tools: `--basetemp=.scratch/<name>`; captures/data/build prefixes under `.scratch/`; terminate only created child PIDs.
-- Temperature sampling + auto-refresh start only in daemon entry (`main.zig` calls `startSampler`/`startAutoRefresh`); tests tick synchronously (`sampleTemperatures`/`tickAutoRefresh`); no sampler uses testing allocator.
-- Tests at module bottom (`test { ... }` blocks).
-- **Every function: unit test + fuzz test** (project rule).
-- Pure tests for parsers/builders/helpers.
+- Python tests: pass `--basetemp=.scratch/<name>` (pytest's default temp tree can escape the repo / exceed socket-path limits); captures/data/build prefixes under `.scratch/`; terminate only created child PIDs.
+- Temperature sampling + auto-refresh start only in daemon entry (`main.zig` calls `data_store_ctx.startSampler()`/`sensor_ctx.startSampler()`/`update_ctx.startAutoRefresh()`); tests tick synchronously (`sampleTemperatures` on DataStoreCtx, `tickAutoRefresh` on UpdateCtx); no sampler uses testing allocator.
+- Never weaken a quality gate to pass it: do not lower coverage baselines, re-pin hashes, or skip failing tests instead of fixing the code. Regenerate a baseline only after implementing the upstream delta (`DEVELOPMENT.md` §6).
+- Tests at module bottom (`test { ... }` blocks). **Every function: unit + fuzz test** (project rule; `DEVELOPMENT.md` §0/§7). Pure tests for parsers/helpers; fuzz harnesses deterministic + bounded.
 - Tests under `std.testing.allocator` (catches leaks/double-frees); exercise allocation paths with it (arenas hide bugs).
-- Fuzz harnesses: deterministic + bounded.
 - Update tests: local temp repos only; never checkout's `origin` or real deployment.
-- Fixtures (datadirs, configs, sockets, fake sysfs, missing paths): `std.testing.tmpDir` (never fixed `/tmp`/cwd). `App.init` takes datadir; Unix sockets: `.zig-cache/tmp/<sub_path>/...` (fits 108-byte `sun_path`). Every wait has deadline.
+- Fixtures (datadirs, configs, sockets, fake sysfs, missing paths): `std.testing.tmpDir` (never fixed `/tmp`/cwd; datadirs must be absolute — `App.init(alloc, io, data_path)` rejects relative). Unix sockets: build the path as `{TmpDir.parent_dir_path}/{tmp.sub_path}/<name>` (i.e. `.zig-cache/tmp/<sub_path>/<name>`, fits 108-byte `sun_path`); never use the absolute tmp path for a socket. Every wait has deadline.
 - Klippy sim (`src/testutil/klippy_sim.zig`) doesn't reproduce continuous status flood/backpressure → hides bridge concurrency bugs. Validate on real printer: cross-compile, deploy via SSH, symlink `/tmp/klippy_uds -> /tmp/uds`, run on port ≠ 7125, read-only requests, kill + remove symlink. Diagnose hangs: `/proc/<pid>/task/*/wchan` (`unix_stream_read_generic` = blocked read, `futex_wait_queue_me` = lock contention).
-- Files with no `../` imports: `zig test -target x86_64-linux-musl src/<f.zig>`; files under `src/components` (use `../` imports): `zig build test` only. Filtered runs: `zig build test -Dtest-filter="<text>"` or `zig test --test-filter "<text>" <file>` (substring match). The standalone `scripts/test.sh` artifact rejects `--test-filter` at runtime — filter at build time instead.
+- **Single-file `zig test` only works when the file (and its transitive imports) contains no `../` imports** — e.g. `src/config/backend.zig`, `src/util/sleep.zig`, `src/jsonrpc.zig`, `src/server/core.zig`, `src/store/datastore.zig` work; `src/components/*`, `src/server/{connections,methods,notify,registry}.zig`, `src/store/sqlite_store.zig`, `src/oracle/*`, `src/testutil/*`, `src/transport/*` fail with "import of file outside module path". For those use `zig build test` (optionally `-Dtest-filter="<text>"`, substring match) or `zig test --test-filter "<text>" <file>` for single-file-capable files. The standalone `scripts/test.sh` artifact rejects `--test-filter` at runtime — filter at build time instead.
 
 ## Build
 
@@ -88,10 +88,8 @@ Missing: `std.fs.cwd`, `std.posix.access`, `std.Thread.Mutex`, `std.Thread.sleep
 - **DataStore**: `[database] backend` = `sqlite` (default, compiles `vendor/sqlite/`) | `file` (pure-Zig JSON via Zig I/O; binary still links SQLite).
 - **Test suite**: `scripts/test.sh Debug|ReleaseSafe|ReleaseFast` (installs `bin/phobos-tests` under `.scratch/tests-<mode>/`; no runtime `--test-filter` — see Tests). Full CI checks locally: `scripts/check.sh`.
 - **CI**: `.github/workflows/ci.yml` (`docs/CI.md`); Python via `uv sync --locked`.
-- **CLI**: `schema [command]` (CLI Spec 0.3, no config/socket); `-o/--output` = `auto|text|json` (`auto`=text on pipe), read wherever it appears; `--compat` = `moonraker|forge-x`; `--dump-api`=API doc to stdout; `--version`=`phobos <version> (<build mode>)`, `-o json --version`=`{"version":...}` (build mode also in the startup log). Errors go to stderr as `phobos: error: ...` plus a hint line, or with `-o json` as one `{"error":{"kind","message","hint","details"}}` line; exit 2 = `usage`, 1 = `failure`. `-h` wins over argument errors. The listener sets SO_REUSEADDR only, so a port already in use fails at startup.
-- **Coverage gates** (100%, both profiles):
-  `mkdir -p .scratch && zig build -Doptimize=Debug && zig-out/bin/phobos -d "$PWD/.scratch/api-dump-data" --dump-api > .scratch/api-dump.json && zig-out/bin/phobos --compat forge-x -d "$PWD/.scratch/forge-x-dump-data" --dump-api > .scratch/forge-x-dump.json && PYTHONPATH=tools uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/api-dump.json && PYTHONPATH=tools uv run --locked python -m api_scanner coverage --baseline api/forge_x_surface.json --phobos .scratch/forge-x-dump.json`
-  (`scripts/check.sh` runs the same gates plus the generated-table check.)
+- **CLI**: `schema [command]` (CLI Spec 0.3, no config/socket); `-o/--output` = `auto|text|json` (`auto`=text on pipe), read wherever it appears; `--compat` = `moonraker|forge-x`; `--dump-api`=API doc to stdout; `--version`=`phobos <version> (<build mode>)`, `-o json --version`=`{"version":...}` (build mode also in startup log). Errors: stderr `phobos: error: ...` + hint line, or with `-o json` one `{"error":{"kind","message","hint","details"}}` line; exit 2=`usage`, 1=`failure`. `-h` wins over argument errors. Listener sets SO_REUSEADDR only, so a port in use fails at startup. (Source of truth: `src/main.zig` `usage_text`/`renderSchema` — verify there, not here.)
+- **Coverage gates** (100%, both profiles + generated table): `tools/coverage.sh` (builds Debug, dumps both profiles, runs both `api_scanner coverage` gates and `api_scanner table --check`; writes `.scratch/api-dump.json` / `.scratch/forge-x-dump.json`). Full CI checks locally: `scripts/check.sh`.
 - **Release** (LTO, stripped): `-Doptimize=ReleaseFast`.
 - **Cross-compile**: `zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast`.
 - **Release matrix**: `scripts/build-release.sh` (isolated static Linux profiles, ELF/ABI/checksums); `--verify-only` validates without compile. `docs/BUILDS.md` for CPU/kernel reqs and C-only `-Dsoftfp`. Never execute foreign artifacts on build host.

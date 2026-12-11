@@ -53,7 +53,7 @@ scripts/test.sh Debug
 zig build test -Dtest-filter="parseBool: true spellings"
 zig build test -Dtest-filter="parseBool"
 
-# Single file with no ../ imports (no SQLite link, seconds not minutes)
+# Single file with no ../ imports in its transitive imports (no SQLite link, seconds not minutes)
 zig test -target x86_64-linux-musl src/config/backend.zig
 zig test -target x86_64-linux-musl --test-filter "parseBool: true" src/config/backend.zig
 
@@ -61,9 +61,9 @@ zig test -target x86_64-linux-musl --test-filter "parseBool: true" src/config/ba
 tools/coverage.sh
 ```
 
-Files under `src/components/`, `src/testutil/` and `src/transport/` use `../`
+Files under `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`, use `../`
 imports and only build via `zig build test` (module root `src/main.zig`); use
-`-Dtest-filter` for those instead of a single-file run. The standalone test
+`-Dtest-filter` for those instead of a single-file run. Single-file `zig test` works only when transitive imports contain no `../`. The standalone test
 binary does not accept `--test-filter` — filter at build time with
 `-Dtest-filter`.
 
