@@ -52,3 +52,7 @@ pub extern "c" fn sqlite3_backup_init(dest: ?*sqlite3, destName: [*:0]const u8, 
 pub extern "c" fn sqlite3_backup_step(backup: ?*sqlite3_backup, nPage: c_int) c_int;
 pub extern "c" fn sqlite3_backup_finish(backup: ?*sqlite3_backup) c_int;
 pub extern "c" fn sqlite3_close_v2(db: ?*sqlite3) c_int;
+pub extern "c" fn sqlite3_errcode(db: ?*sqlite3) c_int;
+pub extern "c" fn sqlite3_file_control(db: ?*sqlite3, zDbName: [*:0]const u8, op: c_int, pArg: ?*anyopaque) c_int;
+/// SQLITE_FCNTL_FILE_POINTER: writes the underlying sqlite3_file*.
+pub const SQLITE_FCNTL_FILE_POINTER: c_int = 7;

@@ -356,6 +356,11 @@ fn ensureBackupDir(io: std.Io, dir: []const u8) !void {
     d.close(io);
 }
 
+/// How many backups to retain per directory; older files are deleted after
+/// a successful new backup (see docs/BACKUP_RESTORE.md). The pre-restore
+/// safety snapshot counts toward this cap.
+pub const max_backups: usize = 10;
+
 /// `<data>/backup/database/` entries (databases only, like Moonraker listing
 /// `files` that end in the source name; phobos keeps backup databases and
 /// file-backend archives there). Missing dir → empty list.
@@ -369,6 +374,8 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
     while (it.next(io) catch return out.toOwnedSlice(alloc)) |entry| {
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
         if (kind != .file) continue;
+        // Staging files from an interrupted backup publish are not backups.
+        if (std.mem.endsWith(u8, entry.name, ".tmp")) continue;
         if (std.mem.indexOfScalar(u8, entry.name, '/') != null) continue;
         try out.append(alloc, try alloc.dupe(u8, entry.name));
     }
@@ -439,10 +446,59 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
+    pruneBackups(c, alloc);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
     return .{ .object = obj };
+}
+
+/// Delete oldest backups beyond `max_backups` (newest kept). Best-effort:
+/// a failed prune never fails the backup that just succeeded, but the
+/// just-written file is always retained. Names sort chronologically for
+/// the default timestamped filenames; explicitly named backups sort by
+/// name, which still bounds total count.
+fn pruneBackups(c: *DbCtx, alloc: std.mem.Allocator) void {
+    const io = c.io orelse return;
+    const dir_path = backupDir(c, alloc) catch return;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var entries: std.ArrayList(struct { name: []const u8, mtime: i96 }) = .empty;
+    defer entries.deinit(alloc);
+    var it = dir.iterate();
+    while (it.next(io) catch return) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".tmp")) continue;
+        const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .file) continue;
+        entries.append(alloc, .{ .name = alloc.dupe(u8, entry.name) catch return, .mtime = st.mtime.nanoseconds }) catch return;
+    }
+    if (entries.items.len <= max_backups) return;
+    std.sort.pdq(@TypeOf(entries.items[0]), entries.items, {}, struct {
+        fn lt(_: void, a: @TypeOf(entries.items[0]), b: @TypeOf(entries.items[0])) bool {
+            return a.mtime < b.mtime or (a.mtime == b.mtime and std.mem.order(u8, a.name, b.name) == .lt);
+        }
+    }.lt);
+    const excess = entries.items.len - max_backups;
+    for (entries.items[0..excess]) |e| dir.deleteFile(io, e.name) catch {};
+}
+
+/// Snapshot of the live database taken immediately before a restore, so a
+/// bad restore target (wrong backup, corrupted store) can be undone.
+/// Returns the snapshot filename, or null when the backend has no backup
+/// operation. Restore refuses to proceed when this fails.
+fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
+    const dir_path = try backupDir(c, alloc);
+    try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
+    // Nanosecond suffix: second-resolution names would collide when a
+    // restore is immediately undone, overwriting the snapshot being
+    // restored with the state it was meant to undo.
+    const stamp = std.Io.Clock.Timestamp.now(c.io orelse return error.BackendError, .awake).raw.nanoseconds;
+    const filename = try alloc.print("pre-restore-{s}-{d}", .{ try defaultBackupFilename(c, alloc), stamp });
+    const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const dest_z = try alloc.dupeSentinel(u8, dest, 0);
+    _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
+    pruneBackups(c, alloc);
+    return filename;
 }
 
 fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -472,11 +528,15 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const dir_path = try backupDir(c, alloc);
     const src = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
+    // Undoable restore: snapshot current state first and refuse to
+    // overwrite it if the snapshot cannot be taken.
+    const snapshot = try snapshotBeforeRestore(c, alloc);
     const info = (try c.store.restoreDatabase(alloc, src_z)) orelse return error.BackendError;
     var arr: std.json.Array = .init(alloc);
     for (info.restored_tables) |name| try arr.append(.{ .string = name });
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "restored_tables", .{ .array = arr });
+    try obj.put(alloc, "pre_restore_backup", .{ .string = snapshot });
     return .{ .object = obj };
 }
 
@@ -1043,10 +1103,56 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     const rs = try handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\"}"), a);
     try testing.expectEqual(@as(usize, 1), rs.object.get("restored_tables").?.array.items.len);
     try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
+    // Restore is undoable: it snapshots current state first and names it.
+    const pre = rs.object.get("pre_restore_backup").?;
+    try testing.expect(std.mem.startsWith(u8, pre.string, "pre-restore-"));
+    // The snapshot captured the emptied state; restoring it removes k1,
+    // proving the pre-restore copy is a usable backup, not a placeholder.
+    const undo_json = try std.fmt.allocPrint(a, "{{\"filename\":\"{s}\"}}", .{pre.string});
+    const undo = try handleRestore(@ptrCast(&ctx), try mkParams(a, undo_json), a);
+    try testing.expect(undo.object.get("pre_restore_backup") != null);
+    try testing.expect((try sqlite.getItem(a, "moonraker", "k1")) == null);
     const del = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a);
     try testing.expectEqualStrings("bak1", del.object.get("filename").?.string);
     try testing.expectError(error.NotFound, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a));
     try testing.expectError(error.BackendError, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"missing\"}"), a));
+}
+
+test "handleBackup: retention keeps newest backups and hides staging files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 1 });
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
+    // Pre-seed more than the retention cap plus a staging file.
+    try ensureBackupDir(testing.io, bdir);
+    var bdir_handle = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
+    defer bdir_handle.close(testing.io);
+    const total = max_backups + 3;
+    for (0..total) |i| {
+        const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+        var f = try bdir_handle.createFile(testing.io, name, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, "x");
+    }
+    try bdir_handle.writeFile(testing.io, .{ .sub_path = "orphan.tmp", .data = "partial" });
+    // A new backup triggers pruning to exactly the cap and never lists .tmp.
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"fresh\",\"_method\":\"POST\"}"), a);
+    const listed = try handleList(@ptrCast(&ctx), .null, a);
+    const backups = listed.object.get("backups").?.array;
+    try testing.expectEqual(@as(usize, max_backups), backups.items.len);
+    for (backups.items) |b| try testing.expect(!std.mem.endsWith(u8, b.string, ".tmp"));
+    var has_fresh = false;
+    for (backups.items) |b| if (std.mem.eql(u8, b.string, "fresh")) {
+        has_fresh = true;
+    };
+    try testing.expect(has_fresh);
 }
 
 test "handleCompact/backup/restore: refused while printing" {

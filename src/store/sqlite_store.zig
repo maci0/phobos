@@ -561,29 +561,88 @@ pub const SqliteStore = struct {
     }
 
     /// Online backup to `dest_path` (Moonraker `backup_database`).
+    ///
+    /// Writes to a sibling `<name>.tmp` file, verifies it with
+    /// `PRAGMA integrity_check`, fsyncs file and parent directory, then
+    /// atomically renames it into place. A power loss mid-backup therefore
+    /// leaves either the previous backup or a complete new one, never a
+    /// truncated file acknowledged as good (see docs/BACKUP_RESTORE.md).
     pub fn backupDatabase(self: *SqliteStore, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
-        _ = arena;
         self.lockRmw();
         defer self.unlockRmw();
-        var dest_db: ?*c.sqlite3 = null;
-        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
-        if (c.sqlite3_open_v2(dest_path.ptr, &dest_db, flags, null) != c.SQLITE_OK) {
-            if (dest_db) |d| _ = c.sqlite3_close_v2(d);
-            return Error.BackendError;
-        }
-        const dest = dest_db.?;
-        defer _ = c.sqlite3_close_v2(dest);
-        const backup = c.sqlite3_backup_init(dest, "main", self.db, "main") orelse return Error.BackendError;
-        defer _ = c.sqlite3_backup_finish(backup);
-        var rc = c.sqlite3_backup_step(backup, -1);
-        if (rc != c.SQLITE_DONE) {
-            var tries: usize = 0;
-            while ((rc == 5 or rc == 6) and tries < 20) : (tries += 1) {
-                rc = c.sqlite3_backup_step(backup, -1);
-                if (rc == c.SQLITE_DONE) break;
+        const dest_slice: []const u8 = std.mem.sliceTo(dest_path, 0);
+        const tmp_path = try arena.print("{s}.tmp", .{dest_slice});
+        const tmp_z = try arena.dupeSentinel(u8, tmp_path, 0);
+        std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+        errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+        {
+            var dest_db: ?*c.sqlite3 = null;
+            const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
+            if (c.sqlite3_open_v2(tmp_z.ptr, &dest_db, flags, null) != c.SQLITE_OK) {
+                if (dest_db) |d| _ = c.sqlite3_close_v2(d);
+                return Error.BackendError;
             }
-            if (rc != c.SQLITE_DONE) return Error.BackendError;
+            const dest = dest_db.?;
+            try destOk(dest, "PRAGMA journal_mode=DELETE;");
+            const backup = c.sqlite3_backup_init(dest, "main", self.db, "main") orelse return Error.BackendError;
+            var rc = c.sqlite3_backup_step(backup, -1);
+            if (rc != c.SQLITE_DONE) {
+                var tries: usize = 0;
+                while ((rc == 5 or rc == 6) and tries < 20) : (tries += 1) {
+                    rc = c.sqlite3_backup_step(backup, -1);
+                    if (rc == c.SQLITE_DONE) break;
+                }
+            }
+            const finish_rc = c.sqlite3_backup_finish(backup);
+            if (rc != c.SQLITE_DONE or finish_rc != c.SQLITE_OK or c.sqlite3_errcode(dest) != c.SQLITE_OK) {
+                _ = c.sqlite3_close_v2(dest);
+                return Error.BackendError;
+            }
+            // Remove any stale WAL/sidecars left by an earlier aborted temp
+            // file; the publish below is a single database file.
+            try destOk(dest, "PRAGMA wal_checkpoint(TRUNCATE);");
+            try verifyIntegrity(dest);
+            if (c.sqlite3_close_v2(dest) != c.SQLITE_OK) return Error.BackendError;
+            // fsync the closed file through a fresh std.Io handle: closing
+            // flushed SQLite's caches; this sync makes the bytes durable
+            // before the atomic rename publishes them.
+            var synced = std.Io.Dir.cwd().openFile(self.io, tmp_path, .{ .mode = .write_only }) catch return Error.BackendError;
+            defer synced.close(self.io);
+            synced.sync(self.io) catch return Error.BackendError;
         }
+        const parent_path = std.fs.path.dirname(tmp_path) orelse ".";
+        var parent_dir = std.Io.Dir.cwd().openDir(self.io, parent_path, .{}) catch return Error.BackendError;
+        defer parent_dir.close(self.io);
+        parent_dir.rename(std.fs.path.basename(tmp_path), parent_dir, std.fs.path.basename(dest_slice), self.io) catch return Error.BackendError;
+        try syncDir(parent_path, self.io);
+    }
+
+    fn destOk(db: *c.sqlite3, sql: [:0]const u8) Error!void {
+        if (c.sqlite3_exec(db, sql.ptr, null, null, null) != c.SQLITE_OK) return Error.BackendError;
+        if (c.sqlite3_errcode(db) != c.SQLITE_OK) return Error.BackendError;
+    }
+
+    fn verifyIntegrity(db: *c.sqlite3) Error!void {
+        var stmt: ?*c.sqlite3_stmt = null;
+        const sql: [*:0]const u8 = "PRAGMA integrity_check";
+        if (c.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != c.SQLITE_OK) return Error.BackendError;
+        const st = stmt.?;
+        defer _ = c.sqlite3_finalize(st);
+        const rc = c.sqlite3_step(st);
+        if (rc != c.SQLITE_ROW) return Error.BackendError;
+        const text = colTextRaw(st, 0) orelse return Error.BackendError;
+        if (!std.mem.eql(u8, text, "ok")) return Error.BackendError;
+        // Any second row means further problems were reported.
+        if (c.sqlite3_step(st) == c.SQLITE_ROW) return Error.BackendError;
+    }
+
+    /// fsync a directory by path (std.Io.Dir has no sync verb, and Dir
+    /// handles may be O_PATH which fsync rejects; a plain open gives a
+    /// syncable fd).
+    fn syncDir(path: []const u8, io: std.Io) Error!void {
+        var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return Error.BackendError;
+        defer file.close(io);
+        file.sync(io) catch return Error.BackendError;
     }
 
     /// Restore `src_path` over this database (Moonraker `restore_database`):
@@ -840,6 +899,42 @@ test "SqliteStore.open creates missing database parents" {
     var again = try SqliteStore.open(testing.io, path);
     defer again.deinit();
     try testing.expectEqual(@as(i64, 42), (try again.getItem(a, "test", "value")).?.integer);
+}
+
+test "SqliteStore backup publishes a verified durable file atomically" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var src_buf: [512]u8 = undefined;
+    const src_path = try std.mem.printSentinel(&src_buf, "{s}/live.db", .{root}, 0);
+    var db = try SqliteStore.open(io, src_path);
+    defer db.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try db.insertItem(a, "proof", "k", .{ .integer = 7 });
+    var dest_buf: [512]u8 = undefined;
+    const dest_path = try std.mem.printSentinel(&dest_buf, "{s}/snap.db", .{root}, 0);
+    try db.backupDatabase(a, dest_path);
+    // Published file exists and is a readable database with the row;
+    // the staging file is gone.
+    var snap = try SqliteStore.open(io, dest_path);
+    defer snap.deinit();
+    try testing.expectEqual(@as(i64, 7), (try snap.getItem(a, "proof", "k")).?.integer);
+    var tmp_buf: [512]u8 = undefined;
+    const tmp_path = try std.mem.printSentinel(&tmp_buf, "{s}/snap.db.tmp", .{root}, 0);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, std.mem.sliceTo(tmp_path, 0), .{}));
+    // A second backup atomically replaces the first.
+    try db.insertItem(a, "proof", "k", .{ .integer = 9 });
+    try db.backupDatabase(a, dest_path);
+    // Reopen: the rename replaced the path beneath the first connection.
+    snap.deinit();
+    snap = try SqliteStore.open(io, dest_path);
+    try testing.expectEqual(@as(i64, 9), (try snap.getItem(a, "proof", "k")).?.integer);
 }
 
 test "fuzz SqliteStore.open creates bounded nested paths" {
