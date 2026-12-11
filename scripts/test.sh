@@ -46,7 +46,8 @@ timeout 600 "${ZIG:-zig}" build test-artifact -Doptimize="$mode" --prefix "$pref
 # Tee to a log so skipped tests are counted, not just printed: the summary
 # line ("N passed; M skipped; 0 failed") is the runner's own count. In strict
 # mode (CI) any skip beyond the documented real-Klippy gate fails the run —
-# that gate is the one test allowed to skip in CI (no /tmp/klippy_uds there).
+# real-Klippy tests may skip in CI (no /tmp/klippy_uds there); every other
+# skip fails.
 log=".scratch/tests-$mode.log"
 start=$SECONDS
 set +e

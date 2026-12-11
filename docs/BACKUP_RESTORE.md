@@ -114,11 +114,12 @@ rewrites/deletes per-namespace files (file backend). On SQLite it also
 reverts Moonraker's migrated `job_history`/`job_totals` tables to the
 backup's contents (clearing them when the backup predates those
 tables), so post-backup migrated jobs cannot resurrect after an undo.
-The table copy is by column name across both schemas, so a backup from
-a Moonraker version whose history tables gained, dropped, or reordered
-columns restores into this schema (newer columns take defaults) instead
-of failing the whole restore. It does not touch configuration files or
-uploaded files.
+Before that copy, restore refuses a backup whose history-table columns
+do not match the live table exactly in name and order. A gained,
+dropped, or reordered column would let a positional copy land values
+in the wrong columns, so the whole restore fails before anything is
+mutated. Within an exact match, the copy still names columns. It does
+not touch configuration files or uploaded files.
 
 ### Bare-metal / instance loss (stop, copy, start)
 

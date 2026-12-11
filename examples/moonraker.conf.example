@@ -6,8 +6,9 @@
 # There is no environment-variable configuration surface; HOME is used only
 # to expand `~/...` paths and MQTT credential templates.
 # A present-but-invalid value for a validated key fails startup; an absent
-# key keeps its default. Unknown keys are ignored silently (Moonraker
-# configparser parity) — check spelling against this file.
+# key keeps its default. One exception: an out-of-range
+# http_header_timeout falls back to the 60 s default. Unknown keys are
+# ignored silently (Moonraker configparser parity) — check spelling.
 # Secrets: never commit real values. MQTT credentials belong in the
 # separate data-path secrets file referenced by templates such as
 # {{secrets.mqtt.password}} (see docs/MQTT.md), not in this file.
@@ -19,7 +20,7 @@
 host: 127.0.0.1
 port: 7125
 # Unix socket of Klippy. Default /tmp/klippy_uds.
-klippy_uds_address: /tmp/uds
+klippy_uds_address: /tmp/klippy_uds
 # Trust X-Forwarded-For / X-Real-Ip (default true). Set false when phobos
 # is directly reachable, so clients cannot spoof their address.
 use_xheaders: true

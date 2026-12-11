@@ -916,10 +916,11 @@ pub const SqliteStore = struct {
         // docs/BACKUP_RESTORE.md). Absent tables stay absent.
         if (try self.hasTable("job_history")) {
             if (try self.hasTableIn("backup", "job_history")) {
-                // Copy by column name, not position: a backup from a
-                // Moonraker version whose job_history gained or reordered
-                // columns must restore into this schema (newer columns
-                // take their defaults), not fail the whole restore.
+                // Copy by column name, not position. restoreDatabase has
+                // already refused a backup whose column sequence drifts
+                // from the live table exactly, so common columns are the
+                // whole table here; naming them keeps the copy explicit
+                // instead of relying on positional SELECT *.
                 try self.execSql("DELETE FROM job_history;");
                 try copyTableByName(self, "job_history");
             } else {
@@ -941,12 +942,12 @@ pub const SqliteStore = struct {
 
     /// `INSERT INTO <table>(common...) SELECT common... FROM backup.<table>`,
     /// where the common set is every column present in BOTH schemas (in the
-    /// live table's order). Copying by name rather than by position keeps a
-    /// backup from a Moonraker version whose table gained, dropped, or
-    /// reordered columns restorable: backup-only columns are dropped and
-    /// live-only columns take their defaults. Deriving the set from both
-    /// schemas (instead of a fixed known list) also carries NOT NULL columns
-    /// such as job_history.instance_id that a hard-coded list would miss.
+    /// live table's order). Callers must first pass the exact-sequence
+    /// guard in restoreDatabase, which refuses a backup whose columns
+    /// differ from the live table in name or order; this helper then copies
+    /// by name instead of by position. Deriving the set from both schemas
+    /// (instead of a fixed known list) also carries NOT NULL columns such
+    /// as job_history.instance_id that a hard-coded list would miss.
     /// Caller has already cleared the live table and holds the restore
     /// transaction. Table/column names come from the SQLite schema itself,
     /// quoted as identifiers, never from request input.
@@ -1574,7 +1575,7 @@ fn createJobHistory(s: *SqliteStore) !void {
     );
 }
 
-test "SqliteStore restore copies job_history by column name across schema versions" {
+test "SqliteStore restore copies job_history by column name within the live schema" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -1586,10 +1587,12 @@ test "SqliteStore restore copies job_history by column name across schema versio
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Live schema: current Moonraker job_history. instance_id carries a
-    // default here (as in real Moonraker migrations) so a backup that
-    // predates the column can still restore; the NOT NULL/no-default
-    // fixture above exercises the same-name path.
+    // Live schema: current Moonraker job_history, columns in this order.
+    // restoreDatabase refuses a backup whose job_history columns do not
+    // match this sequence exactly (see the reordered-columns test below):
+    // a positional copy could land values in the wrong columns. The copy
+    // itself still names columns, so this happy-path fixture keeps the
+    // sequence identical and checks user/filename do not swap.
     var live_buf: [512]u8 = undefined;
     const live_path = try std.mem.printSentinel(&live_buf, "{s}/live.db", .{root}, 0);
     var live = try SqliteStore.open(io, live_path);
@@ -1601,19 +1604,17 @@ test "SqliteStore restore copies job_history by column name across schema versio
         \\ metadata pyjson, auxiliary_data pyjson NOT NULL, instance_id TEXT NOT NULL DEFAULT 'default');
     );
 
-    // Backup schema: older Moonraker job_history — no instance_id, an extra
-    // future column, and user/filename reordered. A positional
-    // INSERT..SELECT would fail (column count) or misalign user/filename.
+    // Backup schema: same job_history columns in the same order.
     var bak_buf: [512]u8 = undefined;
     const bak_path = try std.mem.printSentinel(&bak_buf, "{s}/old.db", .{root}, 0);
     var old = try SqliteStore.open(io, bak_path);
     try old.execSql(
-        \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, filename TEXT, user TEXT NOT NULL,
-        \\ status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
+        \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,
+        \\ filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
         \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
-        \\ metadata pyjson, auxiliary_data pyjson NOT NULL, future_col TEXT);
+        \\ metadata pyjson, auxiliary_data pyjson NOT NULL, instance_id TEXT NOT NULL);
         \\INSERT INTO job_history VALUES
-        \\ (7,'old.gcode','alice','completed',10.0,20.0,5.0,10.0,1.5,NULL,'[]','x');
+        \\ (7,'alice','old.gcode','completed',10.0,20.0,5.0,10.0,1.5,NULL,'[]','default');
     );
     old.deinit();
 
@@ -1626,6 +1627,30 @@ test "SqliteStore restore copies job_history by column name across schema versio
     try testing.expectEqualStrings("old.gcode", colTextRaw(stmt, 2).?);
     try testing.expectEqualStrings("default", colTextRaw(stmt, 3).?);
     try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(stmt));
+
+    // A drifted backup (extra column instead of instance_id) is refused
+    // before anything mutates: the row restored above stays put.
+    {
+        var drift_buf: [512]u8 = undefined;
+        const drift_path = try std.mem.printSentinel(&drift_buf, "{s}/drift.db", .{root}, 0);
+        var drift = try SqliteStore.open(io, drift_path);
+        try drift.execSql(
+            \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,
+            \\ filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
+            \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
+            \\ metadata pyjson, auxiliary_data pyjson NOT NULL, future_col TEXT);
+            \\INSERT INTO job_history VALUES
+            \\ (8,'mallory','evil.gcode','completed',10.0,20.0,5.0,10.0,1.5,NULL,'[]','x');
+        );
+        drift.deinit();
+        try testing.expectError(Error.BackendError, live.restoreDatabase(a, drift_path));
+    }
+    const kept = try live.prepare("SELECT job_id, user, filename FROM job_history");
+    defer _ = c.sqlite3_finalize(kept);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(kept));
+    try testing.expectEqualStrings("alice", colTextRaw(kept, 1).?);
+    try testing.expectEqualStrings("old.gcode", colTextRaw(kept, 2).?);
+    try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(kept));
 }
 
 test "SqliteStore history pages preserve namespace ordering overrides and filters" {

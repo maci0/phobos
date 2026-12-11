@@ -70,7 +70,9 @@ Notes:
   `openssl`/`socat`/`ffmpeg` are missing (those tests skip, runner still
   exits 0), but fails naming the missing tool under CI
   (`CI=true` or `PHOBOS_TEST_STRICT=1`), and in strict mode also fails
-  when the run's skip count exceeds the one documented real-Klippy gate.
+  when the run's skip count exceeds the number of skipped real-Klippy
+  tests (strict mode also fails closed when the runner summary line is
+  missing or its skip count cannot be parsed).
 - `scripts/check.sh` reproduces CI's `checks` job locally (shellcheck,
   `zig fmt --check`, build-policy tests, SQLite hashes, Python
   tests/lint, perf smoke, both coverage gates). Run it before pushing;
@@ -329,9 +331,13 @@ save mutex so concurrent changes cannot commit an older snapshot last. Callers
 release the jobs mutex before saving, and backend I/O holds only the save mutex.
 Configuration text, including every included file, must be valid UTF-8.
 
-HTTP headers have a fresh absolute one-hour idle deadline per request, matching
-Tornado's default. Bodies and upgraded sockets use their own I/O policy. CORS
-falls back to trusted IPv4 Origin hosts only when `cors_domains` is nonempty.
+HTTP request heads have a fresh absolute deadline per request: 60 seconds by
+default (`[server] http_header_timeout`, valid range 1 to 3600 seconds;
+out-of-range values fall back to 60). Tornado's 3600-second idle default is
+the maximum, not the default, so a slow-loris client cannot pin a connection
+slot for an hour per trickle. Bodies and upgraded sockets use their own I/O
+policy. CORS falls back to trusted IPv4 Origin hosts only when
+`cors_domains` is nonempty.
 
 Extension agents identify over WebSocket and own their registered Klippy methods
 until disconnect. Agent events exclude their originating connection. Transport
