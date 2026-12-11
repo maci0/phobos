@@ -138,7 +138,9 @@ pub const AuxField = struct {
         self.delta_total = 0;
         self.collected_count = 0;
         if (self.options.init_tracker) {
-            const value = self.latest orelse 0;
+            // No reading yet: seeding 0 would fabricate a value for delta/
+            // maximum/minimum jobs (e.g. negative-only maxima report 0).
+            const value = self.latest orelse return;
             if (self.strategy == .collect) return;
             if (self.strategy == .average) {
                 self.has_value = true;
@@ -388,7 +390,12 @@ pub const HistoryCtx = struct {
             if (!f.options.sensor_config or !std.mem.eql(u8, f.provider, provider)) continue;
             const value = if (values) |map| map.get(f.field) else null;
             const reading = value orelse {
-                f.latest = 0;
+                // Field absent from this message (or sensor disconnected):
+                // clear the stale reading so a later init_tracker job does
+                // not seed from a fabricated 0. latest is ?f64 precisely so
+                // "no reading" is representable separately from 0.
+                f.latest = null;
+                if (f.strategy == .delta) f.delta_previous = null;
                 continue;
             };
             if (!std.math.isFinite(reading)) continue;
@@ -464,7 +471,9 @@ pub const HistoryCtx = struct {
         for (self.aux_fields.items) |*f| {
             f.total = 0;
             f.total_maximum = 0;
-            f.has_totals_value = true;
+            // Not seeded: a zeroed sentinel left via has_totals_value=true
+            // would win @max over a first negative maximum after a reset.
+            f.has_totals_value = false;
             f.total_seeded = false;
         }
     }
@@ -1312,12 +1321,30 @@ test "sensor history maximum starts from the first completed value even when neg
     try testing.expectEqual(@as(f64, -10), field.total_maximum);
     // After reset_totals the flag is cleared like a fresh field, so a
     // negative first value seeds total_maximum instead of reporting 0.
-    field.has_totals_value = false;
-    field.total_maximum = 0;
+    // Exercised through a real HistoryCtx so the flag reset itself is pinned.
+    var hctx = HistoryCtx{ .clock_io = testing.io, .store = undefined, .bus = undefined, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    try hctx.aux_fields.append(testing.allocator, field);
+    defer hctx.aux_fields.deinit(testing.allocator);
+    hctx.resetAuxTotals();
+    field = hctx.aux_fields.items[0];
+    try testing.expect(!field.has_totals_value);
+    try testing.expectEqual(@as(f64, 0), field.total_maximum);
     field.resetJob();
     field.record(-33);
     field.accumulateTotal();
     try testing.expectEqual(@as(f64, -33), field.total_maximum);
+}
+
+test "AuxField init_tracker with no reading yet does not fabricate 0" {
+    var mx: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .maximum, .options = .{ .init_tracker = true } };
+    mx.resetJob();
+    try testing.expect(!mx.has_value);
+    mx.record(-5);
+    try testing.expectEqual(@as(f64, -5), mx.jobValue());
+    var d: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .delta, .options = .{ .init_tracker = true } };
+    d.resetJob();
+    try testing.expect(!d.has_value);
+    try testing.expectEqual(@as(?f64, null), d.delta_previous);
 }
 
 test "AuxField: minimum/maximum totals do not treat 0 as a sentinel" {
