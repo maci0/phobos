@@ -143,6 +143,11 @@ pub const AuxField = struct {
     }
 
     pub fn record(self: *AuxField, value: f64) void {
+        // Sensor measurements are finite-only (Sensor.setMeasurement drops
+        // non-finite); enforce the same value invariant here so direct
+        // callers cannot poison sums/maxima/totals with NaN/inf, which have
+        // no JSON form and would corrupt persisted history.
+        if (!std.math.isFinite(value)) return;
         self.latest = value;
         if (self.delta_previous) |previous| self.delta_total += value - previous;
         self.delta_previous = value;
@@ -320,6 +325,7 @@ pub const HistoryCtx = struct {
 
     /// Record a value for any aux field matching (provider, field).
     pub fn recordAuxValue(self: *HistoryCtx, provider: []const u8, field: []const u8, value: f64) void {
+        if (!std.math.isFinite(value)) return;
         const active = self.getCurrentJobId() != null;
         self.lockAux();
         defer self.unlockAux();
@@ -342,8 +348,12 @@ pub const HistoryCtx = struct {
         for (self.aux_fields.items) |*f| {
             if (!f.options.sensor_config or !std.mem.eql(u8, f.provider, provider)) continue;
             const value = if (values) |map| map.get(f.field) else null;
-            f.latest = value orelse 0;
-            const reading = value orelse continue;
+            const reading = value orelse {
+                f.latest = 0;
+                continue;
+            };
+            if (!std.math.isFinite(reading)) continue;
+            f.latest = reading;
             if (!active or (f.options.exclude_paused and self.aux_paused)) {
                 if (f.strategy == .delta) f.delta_previous = reading;
                 continue;
@@ -1134,6 +1144,45 @@ test "AuxField: total accumulation across jobs" {
     mx.record(2);
     mx.accumulateTotal();
     try testing.expectEqual(@as(f64, 7), mx.total); // max across jobs
+}
+
+test "AuxField: non-finite readings are dropped like sensor measurements" {
+    var f: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .maximum };
+    f.record(std.math.nan(f64));
+    f.record(std.math.inf(f64));
+    f.record(-std.math.inf(f64));
+    try testing.expect(!f.has_value);
+    try testing.expectEqual(@as(?f64, null), f.latest);
+    f.record(40);
+    f.record(std.math.nan(f64));
+    f.record(55);
+    try testing.expectEqual(@as(f64, 55), f.jobValue());
+    const before = f.sum;
+    f.record(std.math.inf(f64));
+    try testing.expectEqual(before, f.sum);
+    try testing.expectEqual(@as(f64, 55), f.jobValue());
+}
+
+test "history aux fields: non-finite values via recordAuxValue never reach totals" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 1, .job_user = "", .gpa = testing.allocator };
+    defer ctx.deinit();
+    try ctx.registerAuxField("chamber", "max_temp", "temperature", "C", .maximum);
+    ctx.recordAuxValue("chamber", "temperature", std.math.nan(f64));
+    ctx.recordAuxValue("chamber", "temperature", std.math.inf(f64));
+    try testing.expect(!ctx.aux_fields.items[0].has_value);
+    ctx.recordAuxValue("chamber", "temperature", 40);
+    ctx.recordAuxValue("chamber", "temperature", std.math.nan(f64));
+    ctx.recordAuxValue("chamber", "temperature", 55);
+    const aux = try ctx.buildAuxData(a);
+    try testing.expectEqual(@as(f64, 55), aux.items[0].object.get("value").?.float);
+    ctx.accumulateAux();
+    try testing.expectEqual(@as(f64, 55), ctx.aux_fields.items[0].total);
 }
 
 test "sensor history trackers honor initial readings, pauses, collection and report flags" {
