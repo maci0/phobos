@@ -39,6 +39,11 @@ const Registry = registry.Registry;
 /// the ring buffer allocates its full capacity up front.
 pub const max_store_capacity: usize = 1_000_000;
 
+/// Bound on distinct sensor/monitor names retained by the temperature store.
+/// Names come from Klippy status frames; without a bound a peer emitting
+/// ever-new object names grows both maps (and every retained ring) forever.
+pub const max_tracked_sensors: usize = 256;
+
 pub const GcodeEntryType = enum { response, command };
 
 pub const GcodeEntry = struct {
@@ -243,6 +248,7 @@ pub const DataStoreCtx = struct {
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);
         if (self.monitors.contains(name)) return;
+        if (self.monitors.count() >= max_tracked_sensors) return;
         const key = self.gpa.dupe(u8, name) catch return;
         self.monitors.put(self.gpa, key, {}) catch {
             self.gpa.free(key);
@@ -254,6 +260,7 @@ pub const DataStoreCtx = struct {
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);
         if (temperature == null and !self.sensors.contains(name)) return;
+        if (!self.sensors.contains(name) and self.sensors.count() >= max_tracked_sensors) return;
         const gop = self.sensors.getOrPut(self.gpa, name) catch return;
         if (!gop.found_existing) {
             const key = self.gpa.dupe(u8, name) catch {
@@ -1038,6 +1045,26 @@ test "temperature store: buffers heater and sensor at sampler cadence" {
     try testing.expect(shown.object.get("temperature_fan exhaust") != null);
 }
 
+test "temperature store bounds tracked sensor and monitor names" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ctx = try DataStoreCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var buf: [32]u8 = undefined;
+    for (0..max_tracked_sensors + 32) |i| {
+        const name = try std.fmt.bufPrint(&buf, "sensor {d}", .{i});
+        ctx.pushTemp(io, name, 25.0, null, null, null);
+        ctx.markTempMonitor(io, name);
+    }
+    try testing.expectEqual(max_tracked_sensors, ctx.sensors.count());
+    try testing.expectEqual(max_tracked_sensors, ctx.monitors.count());
+    // Existing names still update at the bound.
+    ctx.pushTemp(io, "sensor 0", 26.0, null, null, null);
+    try testing.expectEqual(@as(f64, 26.0), ctx.sensors.get("sensor 0").?.temperature);
+}
+
 test "fuzz temperature sampling: bounded rings retain cached fields" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -1061,12 +1088,15 @@ test "fuzz temperature sampling: bounded rings retain cached fields" {
             try testing.expectEqual(s.temperatures.values.len, s.powers.values.len);
             try testing.expectEqual(@as(usize, 0), s.speeds.values.buffer.len);
             try testing.expect(ctx.sampler_thread == null);
-            // io is set (synchronous sampling path above), so startSampler
-            // is allowed to spawn; stop it again so deinit stays clean.
+            // io was set above, so startSampler spawns; stop it again so
+            // deinit stays clean and the fuzz context owns no live thread.
             try ctx.startSampler();
             try testing.expect(ctx.sampler_thread != null);
             ctx.stopSampler();
             try testing.expect(ctx.sampler_thread == null);
+            var fresh = try DataStoreCtx.init(testing.allocator);
+            defer fresh.deinit();
+            try testing.expectError(error.IoNotSet, fresh.startSampler());
         }
     }.run, .{});
 }
