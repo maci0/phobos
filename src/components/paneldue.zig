@@ -271,7 +271,16 @@ pub const PanelDue = struct {
         }
         if (std.mem.eql(u8, cmd, "M290")) {
             if (args.len == 0 or args[0].len < 2) return error.InvalidParams;
-            return a.print("SET_GCODE_OFFSET Z_ADJUST={s} MOVE=1", .{args[0][1..]});
+            // Z arg is attacker-controlled PanelDue input embedded in a
+            // gcode line; parse it as a number so "Z0.02\nM112" cannot
+            // inject a second command. Reprint the parsed value.
+            const z_arg = args[0][1..];
+            // PanelDue may append a fixed-point count ("Z1.2345*89" style is
+            // stripped upstream); accept only a bare signed decimal here.
+            const sep = std.mem.findAny(u8, z_arg, " \t\r\n") orelse z_arg.len;
+            const z_text = std.mem.trim(u8, z_arg[0..sep], " \t\r\n");
+            if (!std.math.isFinite(std.fmt.parseFloat(f64, z_text) catch return error.InvalidParams)) return error.InvalidParams;
+            return a.print("SET_GCODE_OFFSET Z_ADJUST={s} MOVE=1", .{z_text});
         }
         if (std.mem.eql(u8, cmd, "M292")) {
             if (args.len == 0 or args[0].len < 2) return error.InvalidParams;

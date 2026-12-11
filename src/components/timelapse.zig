@@ -97,6 +97,11 @@ fn validate(s: Settings) !void {
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.InvalidParams;
     if (uri.host == null) return error.InvalidParams;
     if (std.mem.findAny(u8, s.time_format_code, "/\\\r\n") != null) return error.InvalidParams;
+    // `pixelformat` is passed as `-pix_fmt <value>`; keep it a bare ffmpeg
+    // pixel-format name, never an option or path.
+    for ([_][]const u8{ "yuv420p", "yuvj420p", "yuv422p", "yuv444p", "nv12", "nv21", "rgb24", "bgr24", "rgba", "argb", "gray", "gray16le", "p010le" }) |fmt| {
+        if (std.mem.eql(u8, s.pixelformat, fmt)) break;
+    } else return error.InvalidParams;
 }
 
 fn safeWord(word: []const u8) bool {
@@ -578,7 +583,13 @@ pub const Timelapse = struct {
         const filter = try videoFilter(a, s);
         if (filter.len != 0) try argv.appendSlice(a, &.{ "-vf", filter });
         try argv.appendSlice(a, &.{ "-threads", "1", "-preset", "ultrafast", "-g", "5", "-crf", try a.print("{d}", .{s.constant_rate_factor}), "-vcodec", "libx264", "-pix_fmt", s.pixelformat, "-an" });
-        try argv.appendSlice(a, try extraArguments(a, s.extraoutputparams));
+        {
+        const extra = try extraArguments(a, s.extraoutputparams);
+        // API/DB-origin extra params are untrusted ffmpeg argv; only a
+        // config-file value (`blocked` = operator-pinned) is trusted as-is.
+        if (!self.blocked[settingsFieldIndex("extraoutputparams")]) try validateExtraArguments(extra);
+        try argv.appendSlice(a, extra);
+    }
         try argv.appendSlice(a, &.{ "-f", "mp4", video_path, "-y" });
         const started = try json(a, .{ .action = "render", .status = "started", .framecount = try a.print("{d}", .{framecount}), .settings = .{ .framerate = fps, .crf = s.constant_rate_factor, .pixelformat = s.pixelformat } });
         self.emit(a, started);
@@ -963,6 +974,76 @@ fn extraArguments(a: Allocator, text: []const u8) ![]const []const u8 {
     }
     return result.toOwnedSlice(a);
 }
+
+fn settingsFieldIndex(comptime name: []const u8) usize {
+    inline for (@typeInfo(Settings).@"struct".field_names, 0..) |field_name, index| {
+        if (std.mem.eql(u8, field_name, name)) return index;
+    }
+    unreachable;
+}
+
+/// API-origin `extraoutputparams` become ffmpeg argv. Without this check an
+/// authenticated client could pass `-i <file>`, a bare output path, or a
+/// file-reading filtergraph (`movie=...`, `drawtext=textfile=...`) and turn
+/// the render into arbitrary local file read/write. Config-file values are
+/// operator-trusted and skip this; every other source goes through the
+/// allowlist. Only simple value/flag output options survive, values may not
+/// contain path separators, and filter values may not reference files.
+fn validateExtraArguments(args: []const []const u8) !void {
+    const value_options = [_][]const u8{ "vf", "filter", "metadata", "preset", "crf", "threads", "tune", "movflags", "b", "maxrate", "bufsize", "g", "bf", "qscale", "qp", "q", "r", "s", "pix_fmt", "profile", "level", "aspect", "frames" };
+    const flag_options = [_][]const u8{ "shortest", "copyts" };
+    var expect_value = false;
+    var previous_is_filter = false;
+    for (args) |token| {
+        if (token.len == 0) return error.InvalidParams;
+        for (token) |byte| if (byte < 32 or byte == 127) return error.InvalidParams;
+        if (std.mem.startsWith(u8, token, "-")) {
+            if (token.len < 2 or token[1] == '-') return error.InvalidParams;
+            var name = token[1..];
+            var inline_value: ?[]const u8 = null;
+            if (std.mem.findScalar(u8, name, '=')) |eq| {
+                inline_value = name[eq + 1 ..];
+                name = name[0..eq];
+            }
+            if (std.mem.findScalar(u8, name, ':')) |colon| name = name[0..colon];
+            const is_filter = std.mem.eql(u8, name, "vf") or std.mem.eql(u8, name, "filter");
+            var takes_value = false;
+            for (value_options) |option| if (std.mem.eql(u8, name, option)) {
+                takes_value = true;
+            };
+            var is_flag = false;
+            for (flag_options) |option| if (std.mem.eql(u8, name, option)) {
+                is_flag = true;
+            };
+            if (!takes_value and !is_flag) return error.InvalidParams;
+            if (inline_value) |value| {
+                if (value.len == 0 or std.mem.findAny(u8, value, "/\\") != null) return error.InvalidParams;
+                if (is_filter and unsafeFilterValue(value)) return error.InvalidParams;
+                expect_value = false;
+            } else {
+                expect_value = takes_value;
+            }
+            previous_is_filter = is_filter;
+            continue;
+        }
+        if (!expect_value) return error.InvalidParams;
+        expect_value = false;
+        if (std.mem.findAny(u8, token, "/\\") != null) return error.InvalidParams;
+        if (previous_is_filter and unsafeFilterValue(token)) return error.InvalidParams;
+        previous_is_filter = false;
+    }
+}
+
+fn unsafeFilterValue(value: []const u8) bool {
+    for ([_][]const u8{ "movie=", "amovie=", "textfile", "fontfile", "loadfile" }) |needle| {
+        if (std.mem.find(u8, value, needle) != null) return true;
+    }
+    for ([_][]const u8{ ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".mp3", ".wav", ".flac", ".ogg" }) |ext| {
+        if (value.len >= ext.len and std.ascii.eqlIgnoreCase(value[value.len - ext.len ..], ext)) return true;
+    }
+    return false;
+}
+
 fn runProcess(_: ?*anyopaque, a: Allocator, io: Io, options: std.process.RunOptions) !std.process.RunResult {
     return process.run(a, io, options);
 }
@@ -1372,6 +1453,13 @@ test "timelapse frame names, encoder arguments and filters reject malformed inpu
     try std.testing.expectEqualStrings("transpose=3", try videoFilter(a, .{ .rotation = 90, .flip_y = true }));
     try std.testing.expectEqualStrings("hflip", try videoFilter(a, .{ .flip_x = true }));
     try validate(.{});
+    // API-origin ffmpeg argv: file-read/write options and bare paths rejected.
+    try validateExtraArguments(try extraArguments(a, "-vf scale=640:480 -metadata title=hi"));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-i /etc/passwd")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "/tmp/out.mp4")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf movie=/etc/passwd")));
+    try std.testing.expectError(error.InvalidParams, validate(.{ .pixelformat = "-i" }));
+    try std.testing.expectError(error.InvalidParams, validate(.{ .pixelformat = "yuv440p10le" }));
 }
 
 test "fuzz timelapse settings, archive names and argument parsing remain bounded" {
