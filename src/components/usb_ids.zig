@@ -343,6 +343,9 @@ pub const Ctx = struct {
         try new_metadata.put(alloc, "sha256", .{ .string = &digest });
         try pending.file.sync(self.io);
         try pending.replace(self.io);
+        // fsync the destination directory so the rename survives power loss.
+        @import("../store/sqlite_store.zig").SqliteStore.syncDir(std.fs.path.dirname(self.path).?, self.io) catch |err|
+            std.debug.print("phobos: warning: usb ids directory sync failed: {} — download may vanish on power loss\n", .{err});
         try self.store.insertItem(alloc, "moonraker", "usb_id_req_info", .{ .object = new_metadata });
     }
 };

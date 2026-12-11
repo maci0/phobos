@@ -868,8 +868,12 @@ pub const SqliteStore = struct {
         // docs/BACKUP_RESTORE.md). Absent tables stay absent.
         if (try self.hasTable("job_history")) {
             if (try self.hasTableIn("backup", "job_history")) {
+                // Copy by column name, not position: a backup from a
+                // Moonraker version whose job_history gained or reordered
+                // columns must restore into this schema (newer columns
+                // take their defaults), not fail the whole restore.
                 try self.execSql("DELETE FROM job_history;");
-                try self.execSql("INSERT INTO job_history SELECT * FROM backup.job_history;");
+                try copyTableByName(self, "job_history");
             } else {
                 try self.execSql("DELETE FROM job_history;");
             }
@@ -877,7 +881,7 @@ pub const SqliteStore = struct {
         if (try self.hasTable("job_totals")) {
             if (try self.hasTableIn("backup", "job_totals")) {
                 try self.execSql("DELETE FROM job_totals;");
-                try self.execSql("INSERT INTO job_totals SELECT * FROM backup.job_totals;");
+                try copyTableByName(self, "job_totals");
             } else {
                 try self.execSql("DELETE FROM job_totals;");
             }
@@ -885,6 +889,69 @@ pub const SqliteStore = struct {
         try self.execSql("COMMIT;");
         const tables = try restored.toOwnedSlice(arena);
         return .{ .restored_tables = tables };
+    }
+
+    /// `INSERT INTO <table>(common...) SELECT common... FROM backup.<table>`,
+    /// where the common set is every column present in BOTH schemas (in the
+    /// live table's order). Copying by name rather than by position keeps a
+    /// backup from a Moonraker version whose table gained, dropped, or
+    /// reordered columns restorable: backup-only columns are dropped and
+    /// live-only columns take their defaults. Deriving the set from both
+    /// schemas (instead of a fixed known list) also carries NOT NULL columns
+    /// such as job_history.instance_id that a hard-coded list would miss.
+    /// Caller has already cleared the live table and holds the restore
+    /// transaction. Table/column names come from the SQLite schema itself,
+    /// quoted as identifiers, never from request input.
+    fn copyTableByName(self: *SqliteStore, table: []const u8) Error!void {
+        const live_cols = try tableColumnsIn(self, "main", table);
+        defer freeColumnNames(live_cols);
+        const backup_cols = try tableColumnsIn(self, "backup", table);
+        defer freeColumnNames(backup_cols);
+        var buf: [2048]u8 = undefined;
+        var stmt: std.Io.Writer = .fixed(&buf);
+        stmt.writeAll("INSERT INTO ") catch return Error.BackendError;
+        writeQuotedIdent(&stmt, table) catch return Error.BackendError;
+        stmt.writeAll("(") catch return Error.BackendError;
+        var n: usize = 0;
+        for (live_cols) |col| {
+            if (!containsStr(backup_cols, col)) continue;
+            if (n > 0) stmt.writeAll(",") catch return Error.BackendError;
+            writeQuotedIdent(&stmt, col) catch return Error.BackendError;
+            n += 1;
+        }
+        if (n == 0) return;
+        stmt.writeAll(") SELECT ") catch return Error.BackendError;
+        var m: usize = 0;
+        for (live_cols) |col| {
+            if (!containsStr(backup_cols, col)) continue;
+            if (m > 0) stmt.writeAll(",") catch return Error.BackendError;
+            writeQuotedIdent(&stmt, col) catch return Error.BackendError;
+            m += 1;
+        }
+        stmt.writeAll(" FROM backup.") catch return Error.BackendError;
+        writeQuotedIdent(&stmt, table) catch return Error.BackendError;
+        stmt.writeAll(";") catch return Error.BackendError;
+        const sql = std.heap.smp_allocator.dupeSentinel(u8, buf[0..stmt.end], 0) catch return Error.OutOfMemory;
+        defer std.heap.smp_allocator.free(sql);
+        try self.execSql(sql);
+    }
+
+    fn containsStr(items: []const []const u8, needle: []const u8) bool {
+        for (items) |it| if (std.mem.eql(u8, it, needle)) return true;
+        return false;
+    }
+
+    fn freeColumnNames(names: []const []const u8) void {
+        for (names) |name| std.heap.smp_allocator.free(name);
+        std.heap.smp_allocator.free(names);
+    }
+
+    fn writeQuotedIdent(w: *std.Io.Writer, name: []const u8) !void {
+        try w.writeAll("\"");
+        for (name) |ch| {
+            if (ch == '"') try w.writeAll("\"\"") else try w.writeAll(&.{ch});
+        }
+        try w.writeAll("\"");
     }
 
     fn hasTableIn(self: *SqliteStore, schema: []const u8, table: []const u8) Error!bool {
@@ -900,26 +967,127 @@ pub const SqliteStore = struct {
     }
 
     fn tableHasColumns(self: *SqliteStore, schema: []const u8, table: []const u8, cols: []const []const u8) Error!bool {
-        // Schema-qualified: unqualified pragma_table_info reads `main`, which
-        // would validate the live table instead of the attached backup.
+        // NOTE: `SELECT name FROM <schema>.pragma_table_info(...)` does NOT
+        // honor the schema qualifier — SQLite table-valued PRAGMAs always
+        // read `main` (verified against vendored SQLite; the dotted
+        // `PRAGMA <schema>.table_info` form returns no rows for attached
+        // databases either). Column checks against the attached backup must
+        // therefore read that schema's own sqlite_master. Columns are
+        // derived from its CREATE TABLE (see tableColumnsIn).
+        const have = try tableColumnsIn(self, schema, table);
+        defer freeColumnNames(have);
+        for (cols) |col| {
+            if (!containsStr(have, col)) return false;
+        }
+        return true;
+    }
+
+    /// Column names of `<schema>.<table>` in declaration order, parsed from
+    /// that schema's `sqlite_master.sql` (see tableHasColumns for why
+    /// pragma_table_info cannot be used for attached databases). Owned by
+    /// the caller. Names are taken from <table>.sql only — no request input
+    /// reaches the SQL (schema/table are code-internal constants).
+    fn tableColumnsIn(self: *SqliteStore, schema: []const u8, table: []const u8) Error![][]const u8 {
         var buf: [256]u8 = undefined;
-        const sql = std.mem.print(&buf, "SELECT name FROM {s}.pragma_table_info(?1)", .{schema}) catch return Error.BackendError;
+        const sql = std.mem.print(&buf, "SELECT sql FROM {s}.sqlite_master WHERE type='table' AND name=?1", .{schema}) catch return Error.BackendError;
         const stmt = try self.prepare(sql);
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, table);
-        var present: usize = 0;
-        var rc = c.sqlite3_step(stmt);
-        while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
-            const n = colTextRaw(stmt, 0) orelse continue;
-            for (cols) |col| {
-                if (std.mem.eql(u8, n, col)) {
-                    present += 1;
-                    break;
-                }
+        const rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_DONE) return &.{};
+        if (rc != c.SQLITE_ROW) return Error.BackendError;
+        const create_sql = colTextRaw(stmt, 0) orelse return &.{};
+        return parseCreateTableColumns(create_sql);
+    }
+
+    /// First parenthesized column list of a CREATE TABLE statement: split the
+    /// body on top-level commas and take each entry's leading identifier,
+    /// skipping table constraints (PRIMARY KEY/FOREIGN KEY/UNIQUE/CHECK/
+    /// CONSTRAINT). Quoted identifiers ("...", `...`, [...]) are unquoted.
+    /// Best-effort by design: a parse miss yields fewer names, which makes
+    /// the caller's column check fail closed (restore refused) rather than
+    /// accept a wrongly-shaped backup.
+    fn parseCreateTableColumns(create_sql: []const u8) Error![][]const u8 {
+        const open_paren = std.mem.indexOfScalar(u8, create_sql, '(') orelse return &.{};
+        var depth: usize = 0;
+        var close: usize = create_sql.len;
+        var i: usize = open_paren;
+        while (i < create_sql.len) : (i += 1) {
+            switch (create_sql[i]) {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) {
+                        close = i;
+                        break;
+                    }
+                },
+                else => {},
             }
         }
-        if (rc != c.SQLITE_DONE) return Error.BackendError;
-        return present == cols.len;
+        const body = create_sql[open_paren + 1 .. close];
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |name| std.heap.smp_allocator.free(name);
+            out.deinit(std.heap.smp_allocator);
+        }
+        var start: usize = 0;
+        var d: usize = 0;
+        var j: usize = 0;
+        while (j <= body.len) : (j += 1) {
+            if (j == body.len or (body[j] == ',' and d == 0)) {
+                const entry = std.mem.trim(u8, body[start..j], " \t\r\n");
+                start = j + 1;
+                if (entry.len == 0) continue;
+                const name = leadingIdent(entry) orelse continue;
+                if (isTableConstraintKeyword(name)) continue;
+                try out.append(std.heap.smp_allocator, std.heap.smp_allocator.dupe(u8, name) catch return Error.OutOfMemory);
+                continue;
+            }
+            switch (body[j]) {
+                '(' => d += 1,
+                ')' => d -= 1,
+                else => {},
+            }
+        }
+        return out.toOwnedSlice(std.heap.smp_allocator) catch Error.OutOfMemory;
+    }
+
+    fn leadingIdent(entry: []const u8) ?[]const u8 {
+        if (entry.len == 0) return null;
+        switch (entry[0]) {
+            '"', '`' => {
+                const end_quote = std.mem.indexOfScalarPos(u8, entry, 1, entry[0]) orelse return null;
+                return entry[1..end_quote];
+            },
+            '[' => {
+                const end_bracket = std.mem.indexOfScalar(u8, entry, ']') orelse return null;
+                return entry[1..end_bracket];
+            },
+            else => {
+                var n: usize = 0;
+                while (n < entry.len and (std.ascii.isAlphanumeric(entry[n]) or entry[n] == '_')) n += 1;
+                if (n == 0) return null;
+                return entry[0..n];
+            },
+        }
+    }
+
+    fn isTableConstraintKeyword(name: []const u8) bool {
+        // SQLite table-constraint starters only. ("key"/"index" are not
+        // SQLite constraint keywords — and `key` is a real column name in
+        // namespace_store, so listing it here would drop that column.)
+        const keywords = [_][]const u8{ "primary", "foreign", "unique", "check", "constraint" };
+        for (keywords) |kw| {
+            if (std.mem.eql(u8, name, kw)) return true;
+            // Case-insensitive compare for the common upper-case spellings.
+            var folded: [16]u8 = undefined;
+            if (name.len == kw.len and name.len <= folded.len) {
+                for (name, 0..) |ch, idx| folded[idx] = std.ascii.toLower(ch);
+                if (std.mem.eql(u8, folded[0..name.len], kw)) return true;
+            }
+        }
+        return false;
     }
 
     // --- DataStore vtable adapter -----------------------------------------
@@ -1324,6 +1492,60 @@ fn createJobHistory(s: *SqliteStore) !void {
         \\ (2,'me','b.gcode','cancelled',300.0,350.0,40.0,50.0,10.0,NULL,'[]','default'),
         \\ (-5,'me','c.gcode','completed',1.0,2.0,1.0,1.0,0.0,NULL,'[]','default');
     );
+}
+
+test "SqliteStore restore copies job_history by column name across schema versions" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Live schema: current Moonraker job_history. instance_id carries a
+    // default here (as in real Moonraker migrations) so a backup that
+    // predates the column can still restore; the NOT NULL/no-default
+    // fixture above exercises the same-name path.
+    var live_buf: [512]u8 = undefined;
+    const live_path = try std.mem.printSentinel(&live_buf, "{s}/live.db", .{root}, 0);
+    var live = try SqliteStore.open(io, live_path);
+    defer live.deinit();
+    try live.execSql(
+        \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,
+        \\ filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
+        \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
+        \\ metadata pyjson, auxiliary_data pyjson NOT NULL, instance_id TEXT NOT NULL DEFAULT 'default');
+    );
+
+    // Backup schema: older Moonraker job_history — no instance_id, an extra
+    // future column, and user/filename reordered. A positional
+    // INSERT..SELECT would fail (column count) or misalign user/filename.
+    var bak_buf: [512]u8 = undefined;
+    const bak_path = try std.mem.printSentinel(&bak_buf, "{s}/old.db", .{root}, 0);
+    var old = try SqliteStore.open(io, bak_path);
+    try old.execSql(
+        \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, filename TEXT, user TEXT NOT NULL,
+        \\ status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
+        \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
+        \\ metadata pyjson, auxiliary_data pyjson NOT NULL, future_col TEXT);
+        \\INSERT INTO job_history VALUES
+        \\ (7,'old.gcode','alice','completed',10.0,20.0,5.0,10.0,1.5,NULL,'[]','x');
+    );
+    old.deinit();
+
+    _ = try live.restoreDatabase(a, bak_path);
+    const stmt = try live.prepare("SELECT job_id, user, filename, instance_id FROM job_history");
+    defer _ = c.sqlite3_finalize(stmt);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    try testing.expectEqual(@as(i64, 7), c.sqlite3_column_int64(stmt, 0));
+    try testing.expectEqualStrings("alice", colTextRaw(stmt, 1).?);
+    try testing.expectEqualStrings("old.gcode", colTextRaw(stmt, 2).?);
+    try testing.expectEqualStrings("default", colTextRaw(stmt, 3).?);
+    try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(stmt));
 }
 
 test "SqliteStore history pages preserve namespace ordering overrides and filters" {

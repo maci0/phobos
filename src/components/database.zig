@@ -499,6 +499,11 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) 
         dir.deleteFile(io, e.name) catch continue;
         deleted += 1;
     }
+    if (deleted > 0) {
+        // Make the pruned entries durable; best-effort like the prune.
+        @import("../store/sqlite_store.zig").SqliteStore.syncDir(dir_path, io) catch |err|
+            std.debug.print("phobos: warning: backup directory sync after prune failed: {}\n", .{err});
+    }
 }
 
 /// Snapshot of the live database taken immediately before a restore, so a
@@ -525,10 +530,14 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
     if (filename.len == 0 or std.mem.indexOfScalar(u8, filename, '/') != null or std.mem.indexOfScalar(u8, filename, 0) != null) return error.InvalidParams;
     const dir_path = try backupDir(c, alloc);
     const path = try std.fs.path.join(alloc, &.{ dir_path, filename });
-    std.Io.Dir.cwd().deleteFile((c.io orelse return error.BackendError), path) catch |err| switch (err) {
+    const io = c.io orelse return error.BackendError;
+    std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
         error.FileNotFound => return error.NotFound,
         else => return error.BackendError,
     };
+    // Make the deletion durable so a power loss cannot resurrect the file.
+    @import("../store/sqlite_store.zig").SqliteStore.syncDir(dir_path, io) catch |err|
+        std.debug.print("phobos: warning: backup directory sync after delete failed: {}\n", .{err});
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, path) });

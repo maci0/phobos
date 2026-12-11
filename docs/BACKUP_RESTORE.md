@@ -13,7 +13,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 | --- | --- | --- |
 | DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. |
 | Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
-| G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files, atomic publish on upload. **Not** covered by database backup. |
+| G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files. Uploads publish atomically (file fsync + rename + directory fsync) via the file API; moves, copies, creates and deletes fsync the affected directories, so a published entry survives power loss. Files written by other tools on the host get only their own durability. **Not** covered by database backup. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
 
 ## Objectives
@@ -83,7 +83,11 @@ rewrites/deletes per-namespace files (file backend). On SQLite it also
 reverts Moonraker's migrated `job_history`/`job_totals` tables to the
 backup's contents (clearing them when the backup predates those
 tables), so post-backup migrated jobs cannot resurrect after an undo.
-It does not touch configuration files or uploaded files.
+The table copy is by column name across both schemas, so a backup from
+a Moonraker version whose history tables gained, dropped, or reordered
+columns restores into this schema (newer columns take defaults) instead
+of failing the whole restore. It does not touch configuration files or
+uploaded files.
 
 ### Bare-metal / instance loss (stop, copy, start)
 

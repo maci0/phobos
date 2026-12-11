@@ -399,9 +399,15 @@ pub const FileCtx = struct {
 
     /// An upload may outlive the print-state check made before streaming.
     /// Call under Core immediately before making its temporary file visible.
-    pub fn replaceUpload(self: *const FileCtx, atomic: *std.Io.File.Atomic, path: Resolved) !void {
+    pub fn replaceUpload(self: *const FileCtx, alloc: std.mem.Allocator, atomic: *std.Io.File.Atomic, path: Resolved) !void {
+        const io = try self.requireIo();
         try self.checkInUse(path, false);
-        try atomic.replace(try self.requireIo());
+        try atomic.replace(io);
+        // The caller synced the file before publishing; sync the directory
+        // too or the new entry can vanish on power loss.
+        var parent = try path.parent(io, alloc, .{});
+        defer parent.close(io);
+        try parent.sync(io);
     }
 
     pub const PrintResult = struct { started: bool = false, queued: bool = false };
@@ -475,6 +481,19 @@ pub const Resolved = struct {
         pub fn close(self: *Parent, io: std.Io) void {
             self.dir.close(io);
             self.arena.deinit();
+        }
+
+        /// fsync this directory so a rename/replace/update performed in it
+        /// survives power loss. `File.Atomic.replace` renames without
+        /// syncing the directory; callers that already sync the file must
+        /// also sync the directory or the new entry can vanish on reboot
+        /// (see docs/BACKUP_RESTORE.md).
+        pub fn sync(self: *Parent, io: std.Io) !void {
+            // `dir` may be an O_PATH handle, which fsync rejects: reopen
+            // through /proc/self/fd, the same approach as SqliteStore.syncDir.
+            var path_buf: [Dir.max_path_bytes]u8 = undefined;
+            const real = try self.dir.realPath(io, &path_buf);
+            try @import("../store/sqlite_store.zig").SqliteStore.syncDir(path_buf[0..real], io);
         }
     };
 
@@ -586,6 +605,7 @@ pub const Resolved = struct {
         // File.Atomic.replace renames without syncing; match the upload path.
         try output.file.sync(io);
         try output.replace(io);
+        try p.sync(io);
     }
 };
 
@@ -1051,6 +1071,7 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     };
     defer parent.close(io);
     parent.dir.createDir(io, parent.name, .default_dir) catch |err| return accessError(err);
+    parent.sync(io) catch |err| return accessError(err);
 
     const info = try buildNotifyInfo(io, alloc, "create_dir", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -1079,6 +1100,7 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     } else {
         parent.dir.deleteDir(io, parent.name) catch |err| return accessError(err);
     }
+    parent.sync(io) catch |err| return accessError(err);
 
     const info = try buildNotifyInfo(io, alloc, "delete_dir", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -1131,6 +1153,11 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         var dp = target.parent(io, alloc, .{}) catch |err| return accessError(err);
         defer dp.close(io);
         sp.dir.rename(sp.name, dp.dir, dp.name, io) catch |err| return accessError(err);
+        // Directory entries are not durable until the directories sync;
+        // fsync both sides so the move survives power loss. When source and
+        // destination share a directory the second sync is a no-op flush.
+        sp.sync(io) catch |err| return accessError(err);
+        dp.sync(io) catch |err| return accessError(err);
         action = if (src_kind == .dir) "move_dir" else "move_file";
     } else if (src_kind == .dir) {
         try copyTree(io, alloc, src, target);
@@ -1170,6 +1197,7 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
     if (std.mem.eql(u8, source_real, target_real) or
         (std.mem.startsWith(u8, target_real, source_real) and target_real.len > source_real.len and target_real[source_real.len] == '/')) return error.InvalidParams;
     try target.dir.createDirPath(io, target.name);
+    try target.sync(io);
     var walker = try RootWalker.init(io, alloc, source, .{ .copy = target_real });
     defer walker.deinit(io);
     while (try walker.next(io)) |entry| {
@@ -1184,6 +1212,7 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
                 var parent = try to.parent(io, alloc, .{ .make_path = true, .follow_leaf = true });
                 defer parent.close(io);
                 try parent.dir.createDirPath(io, parent.name);
+                try parent.sync(io);
             },
             .file => try from.copyTo(io, alloc, to),
             // shutil.copytree copies the target of a linked file.
@@ -1221,6 +1250,7 @@ pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8)
     var parent = resolved.parent(io, alloc, .{}) catch |err| return accessError(err);
     defer parent.close(io);
     parent.dir.deleteFile(io, parent.name) catch |err| return accessError(err);
+    parent.sync(io) catch |err| return accessError(err);
 
     const info = try buildNotifyInfo(io, alloc, "delete_file", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -1322,6 +1352,7 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
         try output.file.writePositionalAll(io, image, 0);
         try output.file.sync(io);
         try output.replace(io);
+        try parent.sync(io);
         var tobj: std.json.ObjectMap = .empty;
         try tobj.put(alloc, "width", .{ .integer = t.width });
         try tobj.put(alloc, "height", .{ .integer = t.height });
@@ -1575,6 +1606,11 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
     try out.put(alloc, "destination", item);
     try out.put(alloc, "action", .{ .string = "zip_files" });
     try atomic.replace(io);
+    // commitArchive runs under Core via core.run; fsync the destination
+    // directory so the published entry survives power loss.
+    var parent = try destination.parent(io, alloc, .{});
+    defer parent.close(io);
+    try parent.sync(io);
     emitFilelistChanged(ctx, io, alloc, .{ .object = notification });
     return .{ .object = out };
 }
@@ -1649,7 +1685,7 @@ pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.Fil
 }
 
 fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
-    try ctx.replaceUpload(output, resolved);
+    try ctx.replaceUpload(alloc, output, resolved);
     if (std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) {
         var params: std.json.ObjectMap = .empty;
         try params.put(alloc, "filename", .{ .string = resolved.rel });
@@ -3167,7 +3203,7 @@ test "upload replacement refuses a file that became active while streaming" {
     defer atomic.deinit(tr.io);
     try atomic.file.writePositionalAll(tr.io, "replacement", 0);
     state.initialize(try objParams(a, "{\"state\":\"printing\",\"filename\":\"active.gcode\"}"));
-    try testing.expectError(error.FileInUse, c.replaceUpload(&atomic, destination));
+    try testing.expectError(error.FileInUse, c.replaceUpload(a, &atomic, destination));
     try testing.expectEqualStrings("original print", try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/active.gcode", a, .limited(100)));
 }
 
@@ -3197,7 +3233,7 @@ test "fuzz upload replacement preserves active files and commits other files" {
             defer atomic.deinit(tr.io);
             try atomic.file.writePositionalAll(tr.io, "replacement", 0);
             const locked = active and loaded and ready;
-            if (locked) try testing.expectError(error.FileInUse, c.replaceUpload(&atomic, destination)) else try c.replaceUpload(&atomic, destination);
+            if (locked) try testing.expectError(error.FileInUse, c.replaceUpload(a, &atomic, destination)) else try c.replaceUpload(a, &atomic, destination);
             try testing.expectEqualStrings(if (locked) "original" else "replacement", try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/target.gcode", a, .limited(100)));
         }
     }.run, .{});

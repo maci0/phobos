@@ -217,6 +217,7 @@ fn copyOpen(io: Io, source: Io.File, destination: file_manager.Resolved, alloc: 
     defer output.deinit(io);
     try copyContents(io, source, output.file);
     try output.replace(io);
+    try parent.sync(io);
 }
 
 fn copyContents(io: Io, source: Io.File, destination: Io.File) !void {
@@ -438,6 +439,7 @@ fn runFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator
         defer current_parent.close(io);
         if ((try current_parent.dir.stat(io)).inode != (try parent.dir.stat(io)).inode) return error.EstimatorFileChanged;
         try pending.replace(io);
+        try parent.sync(io);
     }
     return .{ .object = result };
 }
@@ -478,6 +480,7 @@ pub fn handleDumpConfig(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     defer current_parent.close(io);
     if ((try current_parent.dir.stat(io)).inode != (try parent.dir.stat(io)).inode) return error.Conflict;
     try file.replace(io);
+    try parent.sync(io);
     return .{ .object = result };
 }
 
