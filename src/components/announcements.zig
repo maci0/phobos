@@ -1458,7 +1458,9 @@ test "handleUpdate: returns entries and modified=false" {
     defer ctx.deinit();
 
     const result = try handleUpdate(@ptrCast(&ctx), .null, a);
-    try testing.expect(result.object.get("entries") != null);
+    // No feeds configured and nothing stored: entries is an empty array, not
+    // merely present (a null/garbage value would break JSON-RPC clients).
+    try testing.expectEqual(@as(usize, 0), result.object.get("entries").?.array.items.len);
     try testing.expectEqual(false, result.object.get("modified").?.bool);
 }
 

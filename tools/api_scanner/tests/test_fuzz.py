@@ -70,7 +70,19 @@ def test_random_garbage_never_raises():
         n = rng.randint(0, 80)
         blob = "".join(rng.choice(alphabet) for _ in range(n))
         # must not raise regardless of content
-        extract_from_source(blob, "components/garbage.py", source_root=".")
+        v = extract_from_source(blob, "components/garbage.py", source_root=".")
+        # ...and whatever it returns must stay well-formed: a crash-free
+        # extractor that emitted non-str paths would poison the coverage
+        # gate downstream, so shape is asserted, not just non-raising.
+        for e in v.endpoints:
+            assert isinstance(e.path, str) and e.path
+            assert isinstance(e.request_types, list)
+            assert isinstance(e.transports, list)
+        for r in v.remote_methods:
+            assert isinstance(r.name, str) and r.name
+        for n_ in v.notifications:
+            assert isinstance(n_.name, str) and n_.name
+            assert n_.event_name is None or isinstance(n_.event_name, str)
 
 
 def test_register_endpoint_wrapped_in_random_context():

@@ -1712,7 +1712,12 @@ test "handleTotals: returns base totals when none stored" {
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
     const result = try handleTotals(@ptrCast(&ctx), .null, a);
     const jt = result.object.get("job_totals").?.object;
-    try testing.expect(jt.get("total_jobs") != null);
+    // Empty store → every base total is present and zero; a presence-only
+    // check would pass if a key were renamed or seeded with junk.
+    try testing.expectEqual(base_totals_keys.len, jt.count());
+    for (base_totals_keys, base_totals_values) |k, want| {
+        try testing.expectEqual(want, jt.get(k).?.float);
+    }
     try testing.expectEqual(@as(usize, 0), result.object.get("auxiliary_totals").?.array.items.len);
 }
 
@@ -1841,7 +1846,12 @@ test "onJobStateChanged started: creates job, sets current_job_id, emits added" 
     var id_buf: [16]u8 = undefined;
     const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{ctx.current_job_id.?});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
-    try testing.expect(stored != null);
+    // The stored record must be the started job, not merely present in the
+    // namespace: wrong filename/status here is what markInterruptedJobs and
+    // handleList key off, and a swapped-field bug would pass a null check.
+    try testing.expectEqualStrings("live_test.gcode", stored.?.object.get("filename").?.string);
+    try testing.expectEqualStrings("in_progress", stored.?.object.get("status").?.string);
+    try testing.expectEqual(@as(f64, 0.0), stored.?.object.get("end_time").?.float);
 }
 
 test "onJobStateChanged complete: finishes job, clears current_job_id" {

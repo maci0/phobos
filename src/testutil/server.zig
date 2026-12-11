@@ -2737,7 +2737,9 @@ test "Klipper remote methods run on the worker, not the Klippy reader" {
     var attempts: u16 = 0;
     while (ts.app.core.run(ts.io, SpoolmanCtx.getSpoolId, .{ts.app.spoolman_ctx}) != 7) : (attempts += 1) {
         if (attempts >= 500) return error.RemoteMethodNotRun;
-        std.Io.sleep(ts.io, .{ .nanoseconds = 10_000_000 }, .real) catch {};
+        // Swallowing sleep errors made a canceled io spin silently until the
+        // attempt budget ran out; surface them as the same failure.
+        std.Io.sleep(ts.io, .{ .nanoseconds = 10_000_000 }, .real) catch return error.RemoteMethodNotRun;
     }
 }
 

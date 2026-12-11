@@ -1610,7 +1610,10 @@ test "queue saves cannot persist older snapshots after newer changes" {
     defer second.cancel(io);
     defer fixture.release_first.set(io);
     try testing.expect(sleep.untilStopped(io, .fromSeconds(1), &fixture.second_started));
-    _ = sleep.untilStopped(io, .fromMilliseconds(100), &fixture.second_committed);
+    // The second save blocks on save_mutex behind the first, so it cannot
+    // commit until release_first — no timed wait is needed. (Discarding a
+    // 100 ms wait here only made the test slower and, on a loaded host,
+    // could silently skip the interleaving it exists to probe.)
     fixture.release_first.set(io);
     first.await(io);
     second.await(io);

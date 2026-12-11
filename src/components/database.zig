@@ -985,6 +985,9 @@ test "handlePostItem: rejects a pathologically deep value (guards the serializer
     // A shallow value in the same namespace still works (guard is not over-broad).
     const ok_params = try mkParams(a, "{\"namespace\":\"testns\",\"key\":\"shallow\",\"value\":{\"a\":[1,2,3]}}");
     _ = try handlePostItem(@ptrCast(&ctx), ok_params, a);
+    // And the rejected deep value was not stored: a later GET must miss, or
+    // the serializer guard this test exists for would be bypassed.
+    try testing.expectError(error.MissingDbKey, handleGetItem(@ptrCast(&ctx), try mkParams(a, "{\"namespace\":\"testns\",\"key\":\"deep\"}"), a));
 }
 
 test "item handlers on a FileStore reject a namespace outside the database directory" {

@@ -3027,7 +3027,8 @@ test "parseCpuStat: computes busy percent per cpu" {
     const v = try parseCpuStat(a, txt);
     // total=1000, idle=850 → used=150 → 15.0%
     try testing.expectEqual(@as(f64, 15.0), v.object.get("cpu").?.float);
-    try testing.expect(v.object.get("cpu0") != null);
+    // cpu0: total=100, idle=85 → 15.0% busy, same ratio as the aggregate.
+    try testing.expectEqual(@as(f64, 15.0), v.object.get("cpu0").?.float);
     try testing.expect(v.object.get("intr") == null);
 }
 
@@ -3056,7 +3057,7 @@ test "parseSystemMemory: missing available omits used" {
     defer arena.deinit();
     const a = arena.allocator();
     const v = try parseSystemMemory(a, "MemTotal: 1000 kB\n");
-    try testing.expect(v.object.get("total") != null);
+    try testing.expectEqual(@as(i64, 1000), v.object.get("total").?.integer);
     try testing.expect(v.object.get("used") == null);
 }
 
@@ -3076,7 +3077,9 @@ test "parseNetDev: parses device rows, skips headers" {
     try testing.expectEqual(@as(i64, 1142450583), lo.get("rx_bytes").?.integer);
     try testing.expectEqual(@as(i64, 1142450583), lo.get("tx_bytes").?.integer);
     try testing.expectEqual(@as(i64, 2033434), lo.get("rx_packets").?.integer);
-    try testing.expect(lo.get("bandwidth") != null);
+    // parseNetDev seeds bandwidth at 0.0 (filled later by delta); a stray
+    // non-float or missing key would break that later overwrite.
+    try testing.expectEqual(@as(f64, 0.0), lo.get("bandwidth").?.float);
 }
 
 test "parseNetDev: garbage safe (no crash, empty)" {

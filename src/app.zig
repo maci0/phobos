@@ -4184,6 +4184,12 @@ test "remote worker teardown drains pending calls under canceled lock contention
     teardown.cancel(io);
     holder.await(io);
     releaser.await(io);
+    teardown.await(io);
+    // The teardown ran App.deinit on its thread; it must have completed and
+    // freed the pending call (owned allocator reports no leaks at scope exit)
+    // before this test returns — without awaiting it, deinit could race the
+    // deferred `owned.deinit` assert and app teardown below.
+    try std.testing.expect(!live);
 }
 
 test "setConfig renders MQTT secrets and selects protocol and status configuration" {

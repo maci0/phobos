@@ -2305,10 +2305,14 @@ test "handleList: returns files in root with path/size/modified" {
 
     const result = try handleList(@ptrCast(&c), try objParams(a, "{\"root\":\"gcodes\"}"), a);
     try testing.expectEqual(@as(usize, 2), result.array.items.len);
+    // Sorted case-insensitively by path (handleList contract); sizes are the
+    // exact byte counts written above, modified is a positive float epoch.
+    try testing.expectEqualStrings("a.gcode", result.array.items[0].object.get("path").?.string);
+    try testing.expectEqualStrings("sub/b.gcode", result.array.items[1].object.get("path").?.string);
+    try testing.expectEqual(@as(i64, 4), result.array.items[0].object.get("size").?.integer); // "G28\n"
+    try testing.expectEqual(@as(i64, 3), result.array.items[1].object.get("size").?.integer); // "G1\n"
     for (result.array.items) |it| {
-        try testing.expect(it.object.get("path") != null);
-        try testing.expect(it.object.get("size") != null);
-        try testing.expect(it.object.get("modified") != null);
+        try testing.expect(it.object.get("modified").?.float > 0);
     }
 }
 
