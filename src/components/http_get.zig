@@ -23,10 +23,37 @@ pub const identity_only = blk: {
     break :blk accepted;
 };
 
+/// GitHub rate-limit headers from one response. Fields stay null when the
+/// header was absent or did not parse as a decimal integer.
+pub const RateLimit = struct {
+    limit: ?i64 = null,
+    remaining: ?i64 = null,
+    reset: ?i64 = null,
+
+    fn capture(self: *RateLimit, head: *const http.Client.Response.Head) void {
+        var it = head.iterateHeaders();
+        while (it.next()) |h| {
+            const value = std.mem.trim(u8, h.value, " \t");
+            if (std.ascii.eqlIgnoreCase(h.name, "x-ratelimit-limit")) {
+                self.limit = std.fmt.parseInt(i64, value, 10) catch null;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "x-ratelimit-remaining")) {
+                self.remaining = std.fmt.parseInt(i64, value, 10) catch null;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "x-ratelimit-reset")) {
+                self.reset = std.fmt.parseInt(i64, value, 10) catch null;
+            }
+        }
+    }
+};
+
 /// Send one request and stream its identity-encoded response to `writer`.
 /// All arguments borrow for the call; the caller keeps the client alive until
 /// any concurrent invocation has joined.
 pub fn requestToWriter(client: *http.Client, method: http.Method, url: []const u8, payload: ?[]const u8, headers: []const http.Header, writer: *Io.Writer) !http.Status {
+    return requestToWriterRate(client, method, url, payload, headers, writer, null);
+}
+
+/// `requestToWriter` plus GitHub rate-limit capture from the response head.
+pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []const u8, payload: ?[]const u8, headers: []const http.Header, writer: *Io.Writer, rate_out: ?*RateLimit) !http.Status {
     var req = try client.request(method, try std.Uri.parse(url), .{
         .headers = identity_headers,
         .extra_headers = headers,
@@ -44,6 +71,7 @@ pub fn requestToWriter(client: *http.Client, method: http.Method, url: []const u
     } else try req.sendBodiless();
     var redirect_buf: [8192]u8 = undefined;
     var response = try req.receiveHead(if (payload == null) &redirect_buf else &.{});
+    if (rate_out) |out| out.capture(&response.head);
     var transfer_buf: [1024]u8 = undefined;
     _ = response.reader(&transfer_buf).streamRemaining(writer) catch |err| switch (err) {
         error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,

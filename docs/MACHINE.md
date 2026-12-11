@@ -42,8 +42,10 @@ Video devices enumerate formats and discrete resolutions with typed
 `VIDIOC_ENUM_FMT` and `VIDIOC_ENUM_FRAMESIZES` structures through
 `std.Io.operate(.device_io_control)`. Each list is capped at Moonraker's 128
 entries. Modes with no discrete resolutions are omitted. Descriptions must be
-UTF-8; the fourcc decoder drops non-ASCII bytes like Moonraker.
-`libcamera_devices` remains empty.
+UTF-8; the fourcc decoder drops non-ASCII bytes like Moonraker. Libcamera
+pipeline nodes (sysfs `name` differing from the QUERYCAP card name) appear
+in `libcamera_devices` with the `enumVideo` object shape and empty `modes`
+(the pipeline owns the sensor; no mode ioctl runs).
 
 CAN discovery sends Klipper's unassigned-node query (admin ID `0x3f0`, command
 `0x00`) and collects replies for two seconds. It returns UUIDs and Klipper,

@@ -107,7 +107,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "machine.update.status": (
         S_PARTIAL,
-        "Reads Git and release caches and installed state. github_rate_limit, github_requests_remaining and github_limit_reset_time remain null because release requests do not retain those headers.",
+        "Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs.",
     ),
     "component:analysis": (
         S_PARTIAL,
@@ -159,7 +159,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "machine.peripherals.video": (
         S_PARTIAL,
-        "Enumerates V4L2 formats and discrete resolutions. libcamera_devices remains empty.",
+        "Enumerates V4L2 formats, discrete resolutions and libcamera pipeline nodes. Libcamera nodes carry no enumerated modes.",
     ),
     "machine.peripherals.canbus": (
         S_PARTIAL,

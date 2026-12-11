@@ -96,18 +96,28 @@ pub fn deviceRequest(
     return deviceRequestHeaders(gpa, io, method, url, payload, if (payload != null) &json_header else &.{}, timeout, body, null);
 }
 
+/// GET with `deviceRequest` semantics, additionally retaining the
+/// `x-ratelimit-*` response headers (release-metadata fetch).
+pub fn deviceRequestRateLimit(gpa: std.mem.Allocator, io: std.Io, url: []const u8, timeout: std.Io.Duration, body: []u8, rate_out: *http_get.RateLimit) ![]u8 {
+    return deviceRequestHeadersRate(gpa, io, .GET, url, null, &.{}, timeout, body, null, rate_out);
+}
+
 fn deviceRequestHeaders(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, status_out: ?*std.http.Status) ![]u8 {
+    return deviceRequestHeadersRate(gpa, io, method, url, payload, headers, timeout, body, status_out, null);
+}
+
+fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, status_out: ?*std.http.Status, rate_out: ?*http_get.RateLimit) ![]u8 {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     var writer: std.Io.Writer = .fixed(body);
     const Outcome = union(enum) {
-        fetched: @typeInfo(@TypeOf(http_get.requestToWriter)).@"fn".return_type.?,
+        fetched: @typeInfo(@TypeOf(http_get.requestToWriterRate)).@"fn".return_type.?,
         expired: std.Io.Cancelable!void,
     };
     var outcomes: [2]Outcome = undefined;
     var select: std.Io.Select(Outcome) = .init(io, &outcomes);
     defer select.cancelDiscard();
-    try select.concurrent(.fetched, http_get.requestToWriter, .{ &client, method, url, payload, headers, &writer });
+    try select.concurrent(.fetched, http_get.requestToWriterRate, .{ &client, method, url, payload, headers, &writer, rate_out });
     try select.concurrent(.expired, std.Io.sleep, .{ io, timeout, .awake });
     switch (try select.await()) {
         .expired => |result| {

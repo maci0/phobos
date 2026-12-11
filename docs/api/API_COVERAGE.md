@@ -44,7 +44,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/machine/peripherals/canbus` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Queries unassigned Klipper/Katapult CAN nodes with a two-second deadline. Unavailable interfaces deliberately return an empty list instead of a missing-device 500. |
 | `/machine/peripherals/serial` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | No recorded behavior difference. |
 | `/machine/peripherals/usb` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | Streams vendor, product and class names from the owned usb.ids cache, with built-in OpenMoko/Klipper fallback entries. The daemon starts a bounded, atomic cache download. |
-| `/machine/peripherals/video` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Enumerates V4L2 formats and discrete resolutions. libcamera_devices remains empty. |
+| `/machine/peripherals/video` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Enumerates V4L2 formats, discrete resolutions and libcamera pipeline nodes. Libcamera nodes carry no enumerated modes. |
 | `/machine/proc_stats` | GET | HTTP, WEBSOCKET, INTERNAL | proc_stats | ✅ Full | No recorded behavior difference. |
 | `/machine/reboot` | POST | HTTP, WEBSOCKET, INTERNAL | machine | 🚫 No-op | Deliberate no-op: returns ok without rebooting the host. |
 | `/machine/services/restart` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | See machine.services.start. |
@@ -63,7 +63,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/machine/update/recover` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/refresh` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/rollback` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
-| `/machine/update/status` | GET | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. github_rate_limit, github_requests_remaining and github_limit_reset_time remain null because release requests do not retain those headers. |
+| `/machine/update/status` | GET | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. |
 | `/machine/update/system` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
 | `/machine/update/upgrade` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/wled/off` | POST | HTTP, WEBSOCKET, INTERNAL | wled | ✅ Full | No recorded behavior difference. |
@@ -172,7 +172,7 @@ _Endpoints: 89 full, 34 partial, 2 no-op, 0 missing._
 | `machine.peripherals.canbus` |  | machine | ⚠️ Partial | Queries unassigned Klipper/Katapult CAN nodes with a two-second deadline. Unavailable interfaces deliberately return an empty list instead of a missing-device 500. |
 | `machine.peripherals.serial` |  | machine | ✅ Full | No recorded behavior difference. |
 | `machine.peripherals.usb` |  | machine | ✅ Full | Streams vendor, product and class names from the owned usb.ids cache, with built-in OpenMoko/Klipper fallback entries. The daemon starts a bounded, atomic cache download. |
-| `machine.peripherals.video` |  | machine | ⚠️ Partial | Enumerates V4L2 formats and discrete resolutions. libcamera_devices remains empty. |
+| `machine.peripherals.video` |  | machine | ⚠️ Partial | Enumerates V4L2 formats, discrete resolutions and libcamera pipeline nodes. Libcamera nodes carry no enumerated modes. |
 | `machine.proc_stats` |  | proc_stats | ✅ Full | No recorded behavior difference. |
 | `machine.reboot` |  | machine | 🚫 No-op | Deliberate no-op: returns ok without rebooting the host. |
 | `machine.services.restart` |  | machine | ✅ Full | See machine.services.start. |
@@ -191,7 +191,7 @@ _Endpoints: 89 full, 34 partial, 2 no-op, 0 missing._
 | `machine.update.recover` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.refresh` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.rollback` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.status` |  | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. github_rate_limit, github_requests_remaining and github_limit_reset_time remain null because release requests do not retain those headers. |
+| `machine.update.status` |  | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. |
 | `machine.update.system` |  | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
 | `machine.update.upgrade` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.wled.get_strip` |  | wled | ✅ Full | No recorded behavior difference. |

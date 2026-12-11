@@ -88,9 +88,6 @@ code and fixture coverage, not a new physical-printer conformance run.
 
 ## Remaining behavior limits
 
-- `machine.peripherals.video` enumerates V4L2 modes, but `libcamera_devices` stays empty.
-- `machine.update.status` leaves GitHub rate-limit telemetry null; the release
-  request helper does not expose those response headers.
 - Power backends without a native driver, including `tplink_smartplug` and
   `homeseer`, keep state in memory unless explicit HTTP URLs are configured.
 - Authorization supports trusted IPs and CIDRs, but does not load

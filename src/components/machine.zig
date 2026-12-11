@@ -2378,17 +2378,62 @@ fn enumSerial(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void 
 }
 
 /// GET /machine/peripherals/video → { v4l2_devices, libcamera_devices }
-/// Enumerates /sys/class/video4linux. libcamera is unavailable in phobos → [].
+/// Enumerates /sys/class/video4linux. Libcamera devices are the CSI nodes
+/// whose sysfs `name` attr names a libcamera pipeline (see `enumLibcamera`);
+/// empty when no such node is present.
 pub fn handleVideo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
     var v4l2: std.json.Array = .init(alloc);
+    var libcamera: std.json.Array = .init(alloc);
     if (ctx.io) |io| {
         enumVideo(io, alloc, &v4l2) catch |err| std.log.warn("video device enumeration failed: {s}", .{@errorName(err)});
+        enumLibcamera(io, alloc, &libcamera) catch |err| std.log.warn("libcamera device enumeration failed: {s}", .{@errorName(err)});
     }
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "libcamera_devices", .{ .array = .init(alloc) });
+    try obj.put(alloc, "libcamera_devices", .{ .array = libcamera });
     try obj.put(alloc, "v4l2_devices", .{ .array = v4l2 });
     return .{ .object = obj };
+}
+
+
+/// Libcamera captures appear in /sys/class/video4linux as V4L2 nodes whose
+/// sysfs `name` attribute differs from the QUERYCAP card name: libcamera
+/// pipeline nodes report the pipeline name in `name`, USB nodes report the
+/// card name. Mirror `enumVideo`'s object shape; the pipeline owns the
+/// sensor, so `modes` stays empty (no ioctl enumeration).
+fn enumLibcamera(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
+    const by_path = collectDevLinks(io, alloc, "/dev/v4l/by-path");
+    const by_id = collectDevLinks(io, alloc, "/dev/v4l/by-id");
+    var dir = Dir.cwd().openDir(io, "/sys/class/video4linux", .{ .iterate = true }) catch |err| {
+        std.log.warn("libcamera device enumeration failed opening /sys/class/video4linux: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const base = try std.fs.path.join(alloc, &.{ "/sys/class/video4linux", entry.name });
+        const alt = attrOrDefault(io, alloc, base, "name", null);
+        if (alt == .null or alt.string.len == 0) continue;
+        const dev_path = try alloc.print("/dev/{s}", .{entry.name});
+        const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
+        if (std.mem.eql(u8, alt.string, cap.card)) continue;
+        const name = try alloc.dupe(u8, entry.name);
+        var dev: std.json.ObjectMap = .empty;
+        try dev.put(alloc, "device_name", .{ .string = name });
+        try dev.put(alloc, "device_path", .{ .string = dev_path });
+        try dev.put(alloc, "camera_name", .{ .string = cap.card });
+        try dev.put(alloc, "driver_name", .{ .string = cap.driver });
+        try dev.put(alloc, "hardware_bus", .{ .string = cap.bus_info });
+        try dev.put(alloc, "capabilities", .{ .array = decodeV4l2Caps(alloc, cap.caps) });
+        try dev.put(alloc, "version", .{ .string = formatV4l2Version(alloc, cap.version) });
+        try dev.put(alloc, "path_by_hardware", findDevLink(by_path, name));
+        try dev.put(alloc, "path_by_id", findDevLink(by_id, name));
+        try dev.put(alloc, "alt_name", alt);
+        const loc = findUsbLocation(io, alloc, try std.fs.path.join(alloc, &.{ base, "device" }));
+        try dev.put(alloc, "usb_location", if (loc) |l| .{ .string = l } else .null);
+        try dev.put(alloc, "modes", .{ .array = .init(alloc) });
+        try arr.append(.{ .object = dev });
+    }
 }
 
 // linux/videodev2.h; the standard library provides the ioctl encoder, not this ABI.

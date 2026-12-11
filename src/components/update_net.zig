@@ -159,10 +159,15 @@ fn repoPartValid(part: []const u8) bool {
 }
 
 pub fn refresh(alloc: Allocator, io: Io, src: Source, current: Installed, api_base: []const u8) !Release {
+    var rate: http_get.RateLimit = .{};
+    return refreshRate(alloc, io, src, current, api_base, &rate);
+}
+
+pub fn refreshRate(alloc: Allocator, io: Io, src: Source, current: Installed, api_base: []const u8, rate_out: *http_get.RateLimit) !Release {
     if (!repoPartValid(src.owner) or !repoPartValid(src.repo_name)) return error.InvalidRelease;
     const url = try alloc.print("{s}/repos/{s}/{s}/releases{s}", .{ api_base, src.owner, src.repo_name, if (std.mem.eql(u8, src.channel, "dev")) "?per_page=1" else "/latest" });
     const buffer = try alloc.alloc(u8, 256 * 1024);
-    const body = try power.deviceRequest(alloc, io, .GET, url, null, .fromSeconds(30), buffer);
+    const body = try power.deviceRequestRateLimit(alloc, io, url, .fromSeconds(30), buffer, rate_out);
     return parseRelease(alloc, body, current.asset_name);
 }
 
@@ -480,6 +485,7 @@ const FixtureHttp = struct {
     body: []const u8 = "",
     status: u16 = 200,
     extra_length: u64 = 0,
+    rate_headers: []const u8 = "",
 
     fn init(io: Io) !FixtureHttp {
         return .{ .io = io, .server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{}) };
@@ -499,7 +505,7 @@ const FixtureHttp = struct {
         var output: [32768]u8 = undefined;
         var writer = stream.writer(self.io, &output);
         const length = if (self.file) |file| (file.stat(self.io) catch return).size else self.body.len;
-        writer.interface.print("HTTP/1.1 {d} Fixture\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ self.status, length + self.extra_length }) catch return;
+        writer.interface.print("HTTP/1.1 {d} Fixture\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n", .{ self.status, length + self.extra_length, self.rate_headers }) catch return;
         if (self.file) |file| {
             var file_buffer: [32768]u8 = undefined;
             var file_reader = file.reader(self.io, &file_buffer);
@@ -591,6 +597,30 @@ test "ZIP extraction rejects traversal symlinks bad checksums and excessive outp
         }, extract(testing.io, archive, out));
         try testing.expectError(error.FileNotFound, temp.dir.statFile(testing.io, "outside", .{}));
     }
+}
+
+test "refreshRate retains GitHub rate-limit headers" {
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var server = try FixtureHttp.init(io);
+    defer server.server.deinit(io);
+    var url_buffer: [96]u8 = undefined;
+    const url = try server.url(&url_buffer);
+    server.body = try alloc.print("{{\"name\":\"2.0\",\"assets\":[{{\"name\":\"client.zip\",\"browser_download_url\":\"{s}/client.zip\",\"size\":10}}]}}", .{url});
+    server.rate_headers = "X-RateLimit-Limit: 60\r\nX-RateLimit-Remaining: 59\r\nX-RateLimit-Reset: 1893456000\r\n";
+    var serving = try io.concurrent(FixtureHttp.serve, .{&server});
+    defer serving.cancel(io);
+    var rate: http_get.RateLimit = .{};
+    const release = try refreshRate(alloc, io, fixture_source, .{ .version = "1.0", .asset_name = "client.zip" }, url, &rate);
+    serving.await(io);
+    try testing.expectEqualStrings("2.0", release.version);
+    try testing.expectEqual(@as(?i64, 60), rate.limit);
+    try testing.expectEqual(@as(?i64, 59), rate.remaining);
+    try testing.expectEqual(@as(?i64, 1893456000), rate.reset);
 }
 
 test "release API refresh uses loopback metadata and truncated downloads retain the installation" {

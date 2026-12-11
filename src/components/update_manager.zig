@@ -56,6 +56,7 @@ const DataStore = @import("../store/datastore.zig").DataStore;
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
 const process = @import("../util/process.zig");
 const net_update = @import("update_net.zig");
+const http_get = @import("http_get.zig");
 
 const update_source = @import("update_source.zig");
 
@@ -118,6 +119,11 @@ pub const UpdateCtx = struct {
     failure_mutex: std.Io.Mutex = .init,
     operation_proc_id: i64 = 0,
     github_api_base: []const u8 = "https://api.github.com",
+    /// GitHub rate-limit headers from the last release-metadata fetch.
+    /// Written by refresh/update paths; read when building the status payload.
+    github_rate_limit: ?i64 = null,
+    github_requests_remaining: ?i64 = null,
+    github_limit_reset_time: ?i64 = null,
     /// `[update_manager] enable_auto_refresh`. False does not start a timer
     /// and `tickAutoRefresh` does not refresh. The printer sets this false.
     auto_refresh: bool = false,
@@ -628,13 +634,23 @@ fn overlayLiveGit(alloc: std.mem.Allocator, status: *std.json.ObjectMap, live: s
     }
 }
 
+fn rateValue(value: ?i64) std.json.Value {
+    return if (value) |v| .{ .integer = v } else .null;
+}
+
+fn storeRateLimit(ctx: *UpdateCtx, rate: http_get.RateLimit) void {
+    ctx.github_rate_limit = rate.limit;
+    ctx.github_requests_remaining = rate.remaining;
+    ctx.github_limit_reset_time = rate.reset;
+}
+
 /// Build the full status payload Moonraker returns from `_handle_status_request`
 /// and `_handle_refresh_request`:
 ///   { github_rate_limit, github_requests_remaining, github_limit_reset_time,
 ///     version_info: { <name>: {...} }, busy }
 ///
-/// GitHub rate-limit statistics remain null: the release metadata request helper
-/// currently returns the body without retaining rate-limit response headers.
+/// GitHub rate-limit statistics come from the last release-metadata fetch;
+/// they stay null until one runs (or the response carried no such headers).
 fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value {
     const cached = if (ctx.store) |store| try store.getNamespace(alloc, "update_manager") else .null;
     const own_cached = if (ctx.store) |store| try store.getNamespace(alloc, net_cache_namespace) else .null;
@@ -676,10 +692,9 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
     }
 
     var out: std.json.ObjectMap = .empty;
-    // The metadata fetcher does not retain GitHub rate-limit headers.
-    try out.put(alloc, "github_rate_limit", .null);
-    try out.put(alloc, "github_requests_remaining", .null);
-    try out.put(alloc, "github_limit_reset_time", .null);
+    try out.put(alloc, "github_rate_limit", rateValue(ctx.github_rate_limit));
+    try out.put(alloc, "github_requests_remaining", rateValue(ctx.github_requests_remaining));
+    try out.put(alloc, "github_limit_reset_time", rateValue(ctx.github_limit_reset_time));
     try out.put(alloc, "version_info", .{ .object = version_info });
     try out.put(alloc, "busy", .{ .bool = ctx.busy.load(.monotonic) });
     return .{ .object = out };
@@ -981,7 +996,12 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
                 (try netCacheEntry(alloc, src.name, try store.getNamespace(alloc, net_cache_namespace), try store.getNamespace(alloc, "update_manager"))) orelse .null
             else
                 .null;
-            const release = net_update.cachedRelease(cache) orelse try net_update.refresh(alloc, io, src, current, ctx.github_api_base);
+            var rate: http_get.RateLimit = .{};
+            const release = if (net_update.cachedRelease(cache)) |r| r else blk: {
+                const r = try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
+                storeRateLimit(ctx, rate);
+                break :blk r;
+            };
             changed = try net_update.install(alloc, io, target, src, release);
             try saveNetCache(ctx, alloc, src, release, (try target.read(alloc, io, src)).version);
         }
@@ -1052,7 +1072,9 @@ fn refreshNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         std.log.warn("update refresh for '{s}' failed reading current release: {s}", .{ src.name, @errorName(err) });
         return;
     };
-    const release = try net_update.refresh(alloc, io, src, current, ctx.github_api_base);
+    var rate: http_get.RateLimit = .{};
+    const release = try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
+    storeRateLimit(ctx, rate);
     try saveNetCache(ctx, alloc, src, release, current.version);
 }
 
@@ -1694,6 +1716,21 @@ test "buildWebStatus: web key set" {
     try testing.expectEqualStrings("mainsail", o.get("name").?.string);
     try testing.expect(o.get("last_error") != null);
     try testing.expect(o.get("warnings").? == .array);
+}
+
+test "buildStatusPayload: stored rate-limit values surface as integers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testCtx();
+    ctx.github_rate_limit = 60;
+    ctx.github_requests_remaining = 42;
+    ctx.github_limit_reset_time = 1893456000;
+    const v = try buildStatusPayload(&ctx, a);
+    const o = v.object;
+    try testing.expectEqual(@as(i64, 60), o.get("github_rate_limit").?.integer);
+    try testing.expectEqual(@as(i64, 42), o.get("github_requests_remaining").?.integer);
+    try testing.expectEqual(@as(i64, 1893456000), o.get("github_limit_reset_time").?.integer);
 }
 
 test "buildStatusPayload: version_info has all sources + rate-limit keys" {
