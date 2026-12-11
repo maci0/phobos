@@ -20,5 +20,7 @@ a trusted network, or front it with a TLS-terminating proxy. The datastore
 (`<data_path>/database/`, SQLite by default) holds password hashes, the API
 key, and JWT signing secrets without at-rest encryption; database backups
 under `<data_path>/backup/database/` are likewise plaintext, unsigned copies
-of the same secrets. Protect the datastore, that backup directory, and any
-copies accordingly. See `docs/THREAT_MODEL.md`.
+of the same secrets (published `0600`, no encryption or signature). Protect
+the datastore, that backup directory, and any copies accordingly. Failed
+logins are throttled (10 per username/IP per 300 s, then HTTP 429) but the
+throttle is in-memory only. See `docs/THREAT_MODEL.md`.
