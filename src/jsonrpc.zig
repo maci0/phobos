@@ -151,6 +151,14 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.AgentMethodDuplicate => .{ .bad_request, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
         error.AgentDisconnected => .{ .internal_server_error, "Client Socket Disconnected" },
         error.AgentRequestTimedOut => .{ .internal_server_error, "Agent request timed out" },
+        // Moonraker login failures (authorization.py): unknown user and wrong
+        // password are client errors naming which one failed.
+        error.UnknownUser => .{ .bad_request, "Invalid username" },
+        error.InvalidPassword => .{ .bad_request, "Invalid password" },
+        error.InvalidSource => .{ .bad_request, "Invalid source" },
+        error.ReservedUser => .{ .bad_request, "Username is reserved" },
+        error.UserExists => .{ .bad_request, "User already exists" },
+        error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
         error.AgentCapacity => .{ .service_unavailable, "Too many pending agent requests" },
         error.EstimatorNotAvailable => .{ .bad_request, "Estimator not available" },
         error.EstimatorConfigNotFound => .{ .bad_request, "Estimator config file does not exist" },
