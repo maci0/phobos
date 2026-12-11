@@ -1190,6 +1190,34 @@ fn handleUploadStreaming(
             const b = try errorBody(alloc, 409, "Upload storage changed during upload");
             return req.respond(b, .{ .status = .conflict, .extra_headers = headers });
         }
+        // Packaged (.gcode.3mf) extraction failures are caused by the
+        // uploaded bytes or the `plateindex` field, so they take a client
+        // status/message rather than the generic "Write error" below —
+        // ArchiveTooLarge is 413, the rest 400, malformed-zip errors from
+        // std.zip included. errorReply maps the named extraction errors;
+        // the std.zip parse errors it does not know are still the client's
+        // bad archive, never a server write failure.
+        if (err == error.ZipNoEndRecord or err == error.ZipInvalid or err == error.ZipTruncated or
+            err == error.ZipBadCdOffset or err == error.ZipBadCd64Size or err == error.ZipBadDirectorySize or
+            err == error.ZipCdOversized or err == error.ZipCdUndersized or err == error.ZipBadFilename or
+            err == error.ZipFilenameHasBackslash or err == error.ZipBadExtraFieldSize or
+            err == error.ZipBadFileOffset or err == error.ZipMismatchVersionNeeded or
+            err == error.ZipMismatchFlags or err == error.ZipMismatchCrc32 or err == error.ZipMismatchCompLen or
+            err == error.ZipMismatchUncompLen or err == error.ZipMismatchFilenameLen or
+            err == error.ZipDecompressTruncated or err == error.UnsupportedCompressionMethod or
+            err == error.ZipEncryptionUnsupported or err == error.ZipMultiDiskUnsupported or
+            err == error.EndOfStream)
+        {
+            return bad(req, alloc, headers, "Invalid archive");
+        }
+        {
+            const reply = try jsonrpc.errorReply(err, .null, alloc);
+            const code: u32 = @backingInt(reply.status);
+            if (code >= 400 and code < 500 and err != error.InvalidParams) {
+                const b = try errorBody(alloc, @intCast(code), reply.message);
+                return req.respond(b, .{ .status = reply.status, .extra_headers = headers });
+            }
+        }
         std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
         return bad(req, alloc, headers, "Write error");
     };

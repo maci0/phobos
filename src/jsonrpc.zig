@@ -144,6 +144,23 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.UnsupportedCommand => .{ .bad_request, try alloc.print("Unsupported Command: {s}", .{paramStr(params, "command")}) },
         error.SelectNotGcodes => .{ .bad_request, "File must be located in the 'gcodes' root" },
         error.FileDoesNotExist => .{ .bad_request, "File does not exist" },
+        // Forge-X packaged G-code upload (gcode_3mf.zig extract, reached via
+        // the multipart upload path): every failure here is caused by the
+        // bytes the client sent — a non-numeric/zero `plateindex`, a plate
+        // that is not in the archive, several plates with no selection, a
+        // linked/special entry, a corrupt zip/MD5, or an archive over the
+        // size/entry bound. ArchiveTooLarge is 413 like the upload handler's
+        // own UploadTooLarge; the rest are 400 like FileDoesNotExist. Without
+        // these arms they fell through to a generic 500.
+        error.InvalidPlateIndex => .{ .bad_request, "Invalid plateindex" },
+        error.PlateNotFound => .{ .bad_request, "Plate not found in archive" },
+        error.MultiplePlates => .{ .bad_request, "Multiple plates in archive; specify plateindex" },
+        error.DuplicatePlate => .{ .bad_request, "Duplicate plate in archive" },
+        error.UnsafeArchiveType => .{ .bad_request, "Unsafe archive entry type" },
+        error.InvalidMd5 => .{ .bad_request, "Invalid MD5 in archive" },
+        error.Md5Mismatch => .{ .bad_request, "MD5 mismatch in archive" },
+        error.ZipChecksumMismatch => .{ .bad_request, "Archive checksum mismatch" },
+        error.ArchiveTooLarge => .{ .payload_too_large, "Archive too large" },
         error.Conflict => .{ .conflict, "Conflict" },
         error.AgentNotConnected => .{ .bad_request, try alloc.print("Agent {s} not connected", .{paramStr(params, "agent")}) },
         error.ReservedEvent => .{ .bad_request, try alloc.print("Event '{s}' is reserved", .{paramStr(params, "event")}) },
@@ -987,6 +1004,26 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     var strip: std.json.ObjectMap = .empty;
     try strip.put(a, "strip", .{ .string = "lights" });
     try std.testing.expectEqualStrings("WLED: Error", (try errorReply(error.DeviceRequestFailed, .{ .object = strip }, a)).message);
+
+    // Packaged G-code upload failures are client errors in the uploaded
+    // archive / plateindex field, never a generic 500.
+    const archive_cases = [_]struct { err: anyerror, status: std.http.Status, message: []const u8 }{
+        .{ .err = error.InvalidPlateIndex, .status = .bad_request, .message = "Invalid plateindex" },
+        .{ .err = error.PlateNotFound, .status = .bad_request, .message = "Plate not found in archive" },
+        .{ .err = error.MultiplePlates, .status = .bad_request, .message = "Multiple plates in archive; specify plateindex" },
+        .{ .err = error.DuplicatePlate, .status = .bad_request, .message = "Duplicate plate in archive" },
+        .{ .err = error.UnsafeArchiveType, .status = .bad_request, .message = "Unsafe archive entry type" },
+        .{ .err = error.InvalidMd5, .status = .bad_request, .message = "Invalid MD5 in archive" },
+        .{ .err = error.Md5Mismatch, .status = .bad_request, .message = "MD5 mismatch in archive" },
+        .{ .err = error.ZipChecksumMismatch, .status = .bad_request, .message = "Archive checksum mismatch" },
+        .{ .err = error.ArchiveTooLarge, .status = .payload_too_large, .message = "Archive too large" },
+    };
+    for (archive_cases) |c| {
+        const reply = try errorReply(c.err, .null, a);
+        try std.testing.expectEqual(c.status, reply.status);
+        try std.testing.expectEqual(@as(i64, @intCast(@backingInt(c.status))), reply.rpc_code);
+        try std.testing.expectEqualStrings(c.message, reply.message);
+    }
 }
 
 test "fuzz requestParams never keeps a client-supplied transport key" {
