@@ -183,6 +183,23 @@ pub const FileStore = struct {
         return out;
     }
 
+    /// Largest hex job id in the `history` file. The one-file-per-namespace
+    /// backend still parses the file (there is no per-row store), but the
+    /// sort and page copy of getHistoryPage are skipped; callers needing only
+    /// the maximum get the same O(file) floor as any load, without O(n log n).
+    pub fn getHistoryMaxJobId(self: *FileStore, arena: std.mem.Allocator) Error!?u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const obj = try self.load(arena, "history");
+        var max_id: u64 = 0;
+        var it = obj.iterator();
+        while (it.next()) |kv| {
+            const id = std.fmt.parseInt(u64, kv.key_ptr.*, 16) catch continue;
+            if (id > max_id) max_id = id;
+        }
+        return max_id;
+    }
+
     pub fn listNamespaces(self: *FileStore, arena: std.mem.Allocator) Error![][]const u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -357,6 +374,7 @@ pub const FileStore = struct {
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
         .getHistoryPage = vtGetHistoryPage,
+        .getHistoryMaxJobId = vtGetHistoryMaxJobId,
         .compactDatabase = vtCompactDatabase,
         .backupDatabase = vtBackupDatabase,
         .restoreDatabase = vtRestoreDatabase,
@@ -382,6 +400,9 @@ pub const FileStore = struct {
     }
     fn vtGetHistoryPage(ctx: *anyopaque, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
         return getHistoryPage(@ptrCast(@alignCast(ctx)), arena, page);
+    }
+    fn vtGetHistoryMaxJobId(ctx: *anyopaque, arena: std.mem.Allocator) Error!?u64 {
+        return getHistoryMaxJobId(@ptrCast(@alignCast(ctx)), arena);
     }
     fn vtCompactDatabase(ctx: *anyopaque, arena: std.mem.Allocator) Error!ds.Compaction {
         return compactDatabase(@ptrCast(@alignCast(ctx)), arena);
@@ -516,6 +537,25 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dup_path, .data = dup.items });
     try testing.expectError(Error.BackendError, fs.restoreDatabase(a, try a.dupeSentinel(u8, dup_path, 0)));
     try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
+}
+
+test "FileStore: getHistoryMaxJobId returns the largest hex key" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var fs = try FileStore.open(io, dir);
+    defer fs.deinit();
+    try testing.expectEqual(@as(?u64, 0), try fs.getHistoryMaxJobId(a));
+    try fs.insertItem(a, "history", "00000A", .{ .object = .empty });
+    try fs.insertItem(a, "history", "000002", .{ .object = .empty });
+    try testing.expectEqual(@as(?u64, 10), try fs.getHistoryMaxJobId(a));
+    try testing.expectEqual(@as(?u64, 10), try fs.dataStore().getHistoryMaxJobId(a));
 }
 
 test "FileStore: getHistoryPage pages hex keys in numeric order" {

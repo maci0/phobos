@@ -648,12 +648,19 @@ pub const HistoryCtx = struct {
     }
 
     /// Find the next available job ID (max existing + 1, or 1 if none).
+    /// Backends that can answer from their index alone (sqlite `MAX`, file
+    /// keys-only) do so without decoding any job record; the namespace scan
+    /// is only the fallback for backends without that fast path.
     fn nextJobId(self: *HistoryCtx, alloc: std.mem.Allocator) !u64 {
-        const all = try loadAllJobs(self, alloc);
         var max_id: u64 = 0;
-        for (all) |je| {
-            const id = std.fmt.parseInt(u64, je.key, 16) catch continue;
-            if (id > max_id) max_id = id;
+        if (try self.store.getHistoryMaxJobId(alloc)) |m| {
+            max_id = m;
+        } else {
+            const all = try loadAllJobs(self, alloc);
+            for (all) |je| {
+                const id = std.fmt.parseInt(u64, je.key, 16) catch continue;
+                if (id > max_id) max_id = id;
+            }
         }
         return std.math.add(u64, max_id, 1) catch error.JobIdExhausted;
     }

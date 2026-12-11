@@ -313,6 +313,10 @@ pub const VTable = struct {
     getNamespace: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value,
     /// Optional unfiltered history page. Null selects the namespace fallback.
     getHistoryPage: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob = null,
+    /// Optional largest numeric job id in `history`. Null selects the
+    /// namespace-scan fallback in history.nextJobId, which otherwise would
+    /// decode every job record on each print start (O(history) per job).
+    getHistoryMaxJobId: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error!?u64 = null,
     /// Optional VACUUM compact / backup / restore (database.py). Null on
     /// backends without a native equivalent; the file backend implements
     /// all three over its per-namespace JSON files.
@@ -346,6 +350,10 @@ pub const DataStore = struct {
     pub fn getHistoryPage(self: DataStore, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob {
         const get_page = self.vtable.getHistoryPage orelse return null;
         return get_page(self.ctx, arena, page);
+    }
+    pub fn getHistoryMaxJobId(self: DataStore, arena: std.mem.Allocator) Error!?u64 {
+        const get_max = self.vtable.getHistoryMaxJobId orelse return null;
+        return get_max(self.ctx, arena);
     }
     pub fn compactDatabase(self: DataStore, arena: std.mem.Allocator) Error!?Compaction {
         const op = self.vtable.compactDatabase orelse return null;
