@@ -35,7 +35,7 @@ def test_assemble_copies_every_asset_and_combines_manifests(tmp_path: Path) -> N
     root, source = fixture_artifacts(tmp_path)
     output = tmp_path / "output"
     prepare.assemble(root, source, output, "maci0/phobos")
-    assert len((output / "SHA256SUMS").read_text().splitlines()) == 16
+    assert len((output / "SHA256SUMS").read_text().splitlines()) == 17
     assert len((output / "profiles.tsv").read_text().splitlines()) == 9
     version = prepare.package_version(root)
     assert (output / f"phobos-v{version}-armv7-soft").read_bytes() == b"armv7-soft\n"
@@ -46,8 +46,18 @@ def test_assemble_copies_every_asset_and_combines_manifests(tmp_path: Path) -> N
     )
     sbom = json.loads((output / "sbom.cdx.json").read_text())
     assert sbom["bomFormat"] == "CycloneDX" and sbom["specVersion"] == "1.5"
+    assert sbom["metadata"]["component"]["bom-ref"] == (
+        "pkg:github/maci0/phobos@v" + version
+    )
     names = {c["name"] for c in sbom["components"]}
     assert "phobos" in names and "sqlite3" in names
+    notice_path = output / f"phobos-v{version}-LICENSE.txt"
+    assert notice_path.is_file()
+    assert notice_path.read_bytes().startswith(
+        (root / "LICENSE").read_bytes() + b"\n\nThird-party notices"
+    )
+    with pytest.raises(ValueError, match="invalid repository name"):
+        prepare.sbom_document(root, version, {}, "../bad")
     sqlite = next(c for c in sbom["components"] if c["name"] == "sqlite3")
     assert sqlite["version"] == prepare.sqlite_version_and_hash(root)[0]
     hashes = {

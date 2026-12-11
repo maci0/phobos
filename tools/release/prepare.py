@@ -135,7 +135,12 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
     raise ValueError("sqlite3.c checksum not found in SHA256SUMS")
 
 
-def sbom_document(root: Path, version: str, asset_hashes: dict[str, str]) -> dict:
+def sbom_document(
+    root: Path,
+    version: str,
+    asset_hashes: dict[str, str],
+    repository: str = "maci0/phobos",
+) -> dict:
     """Deterministic CycloneDX 1.5 SBOM for the shipped binary.
 
     Components: the phobos binary itself and its only vendored
@@ -144,10 +149,14 @@ def sbom_document(root: Path, version: str, asset_hashes: dict[str, str]) -> dic
     (scripts/setup-ci-zig.sh). One file entry per release asset lets
     scanners match SBOM entries to release files by hash.
     """
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or any(
+        part in (".", "..") for part in repository.split("/")
+    ):
+        raise ValueError("invalid repository name")
     sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
     app = {
         "type": "application",
-        "bom-ref": "pkg:github/maci0/phobos@v" + version,
+        "bom-ref": f"pkg:github/{repository}@v" + version,
         "name": "phobos",
         "version": version,
         "licenses": [{"license": {"id": "GPL-3.0-only"}}],
@@ -241,6 +250,15 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         checksums.append(f"{zipped_hash}  {zipped.name}\n")
         asset_hashes[zipped.name] = zipped_hash
         metadata.append(entry)
+    # Bare binaries ship without the ZIP's LICENSE+SQLite notice; carry the
+    # same notice as a top-level asset so the grant stays traceable
+    # alongside them (and inside SHA256SUMS/SBOM like every other asset).
+    notice = output / f"phobos-v{version}-LICENSE.txt"
+    notice.write_bytes(sqlite_notice(root))
+    with notice.open("rb") as stream:
+        notice_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    checksums.append(f"{notice_hash}  {notice.name}\n")
+    asset_hashes[notice.name] = notice_hash
     (output / "SHA256SUMS").write_text("".join(checksums))
     with (output / "profiles.tsv").open("w") as stream:
         writer = csv.DictWriter(
@@ -252,7 +270,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         writer.writeheader()
         writer.writerows(metadata)
     (output / "release-notes.md").write_text(notes)
-    sbom = sbom_document(root, version, asset_hashes)
+    sbom = sbom_document(root, version, asset_hashes, repository)
     (output / "sbom.cdx.json").write_text(
         json.dumps(sbom, indent=2, sort_keys=True) + "\n"
     )

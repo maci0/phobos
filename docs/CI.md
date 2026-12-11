@@ -74,7 +74,8 @@ notes. Only a tag push can publish. Main, pull-request and manual runs produce
 the verified bundle without publishing anything.
 
 After all tests, builds, native smoke checks and packaging pass, CI creates a
-draft GitHub release containing the eight binaries, their ZIP packages, `SHA256SUMS`,
+draft GitHub release containing the eight binaries, their ZIP packages, the
+`phobos-v<version>-LICENSE.txt` notice for the bare binaries, `SHA256SUMS`,
 `profiles.tsv` and the CycloneDX SBOM (`sbom.cdx.json`, from
 `tools/release/prepare.py`). It downloads those uploaded files, repeats ELF/checksum checks
 and compares `SHA256SUMS`, `profiles.tsv` and the SBOM before publishing the draft. An upload/verification

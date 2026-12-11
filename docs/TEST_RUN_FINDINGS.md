@@ -56,7 +56,9 @@ collects all 473 tests:
 
 ```
 cd vendor/moonraker
-uv run --with pytest --with 'pytest-asyncio==0.21.2' --with 'pytest-timeout>=2.1.0' \
+# Historical pins recorded 2026-10-21; pytest-asyncio 0.21.2 predates the
+# current event-loop model this doc diagnoses, so treat as reproducer only.
+uv run --with 'pytest==9.1.1' --with 'pytest-asyncio==0.21.2' --with 'pytest-timeout==2.4.0' \
   pytest -o "pythonpath=scripts tests"
 ```
 
