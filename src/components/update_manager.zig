@@ -647,10 +647,10 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
 
     if (io) |live_io| {
         if (src.repo_path.len > 0) {
-            // branch: git rev-parse --abbrev-ref HEAD
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "--abbrev-ref", "HEAD" }, ctx)) |b| {
-                if (!std.mem.eql(u8, b, "HEAD")) branch = b;
-            }
+            // Read the full ref because a release tag can share the branch name.
+            if (gitOutput(live_io, alloc, src.repo_path, &.{ "symbolic-ref", "-q", "HEAD" }, ctx)) |ref| {
+                if (std.mem.startsWith(u8, ref, "refs/heads/")) branch = ref["refs/heads/".len..];
+            } else detached = true;
 
             // version: git describe --tags --always --long --dirty
             if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--tags", "--always", "--long", "--dirty" }, ctx)) |v| {
@@ -686,9 +686,6 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
             } else |err| {
                 is_dirty = err == error.StreamTooLong;
             }
-
-            // detached: git symbolic-ref -q HEAD fails
-            detached = !gitCheck(live_io, alloc, src.repo_path, &.{ "symbolic-ref", "-q", "HEAD" }, ctx);
 
             // commits_behind: git log HEAD..origin/<branch> with Moonraker's
             // format (unit separator \x1D between fields, record separator
@@ -1668,6 +1665,7 @@ test "status reports the live repository over a stale cached git record" {
     try testing.expect(gitReset(io, a, repo.path, "HEAD~1", null));
     const head = gitOutput(io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
     const remote = gitOutput(io, a, repo.path, &.{ "rev-parse", "origin/main" }, null).?;
+    try testing.expect(gitCheck(io, a, repo.path, &.{ "tag", "main", "HEAD" }, null));
 
     var db = try @import("../store/sqlite_store.zig").SqliteStore.open(io, ":memory:");
     defer db.deinit();
@@ -1684,8 +1682,8 @@ test "status reports the live repository over a stale cached git record" {
     try testing.expectEqualStrings("main", git.get("branch").?.string);
     try testing.expectEqual(@as(i64, 1), git.get("commits_behind_count").?.integer);
     try testing.expectEqual(@as(usize, 1), git.get("commits_behind").?.array.items.len);
-    try testing.expect(std.mem.startsWith(u8, head, git.get("version").?.string));
-    try testing.expect(std.mem.startsWith(u8, remote, git.get("remote_version").?.string));
+    try testing.expectEqualStrings("main-0", git.get("version").?.string);
+    try testing.expect(std.mem.startsWith(u8, git.get("remote_version").?.string, "main-1"));
     try testing.expectEqualStrings("1.0-0", git.get("rollback_version").?.string);
 }
 
