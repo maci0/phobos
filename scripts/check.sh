@@ -92,13 +92,25 @@ shellcheck -x "${SHELL_SCRIPTS[@]}"
 step_start "timing scripts build the shipped mode"
 # Benchmark/profile/memory scripts take speed-dependent figures; a
 # bare `zig build` there would silently measure Debug. Pin each one.
-for script in scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh; do
-    rg -q -- '-Doptimize=ReleaseFast' "$script" || { echo "$script does not build ReleaseFast" >&2; exit 1; }
+# The mode is pinned by variable (BUILD_MODE) so this gate fails on the
+# concrete line that builds the measured binary — a grep of the file for
+# the flag anywhere (e.g. in this comment or an echo) would pass on a
+# bare build added beside it. Direct flag form stays acceptable too.
+TIMING_SCRIPTS=(scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh)
+for script in "${TIMING_SCRIPTS[@]}"; do
+    rg -q -- '-Doptimize=ReleaseFast|-Doptimize=\$\{BUILD_MODE|BUILD_MODE=ReleaseFast' "$script" || { echo "$script does not build ReleaseFast" >&2; exit 1; }
 done
-if rg -n -- 'zig.*build' scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh | grep -v -- '-Doptimize=ReleaseFast'; then
-    echo 'timing script has a zig build without -Doptimize=ReleaseFast' >&2
-    exit 1
-fi
+# Every zig-build line in a timing script must carry ReleaseFast in
+# either form; a line relying on the variable needs BUILD_MODE pinned.
+# shellcheck disable=SC2016 # BUILD_MODE branch matches literal script text; must not expand here
+for script in "${TIMING_SCRIPTS[@]}"; do
+    while IFS= read -r line; do
+        case "$line" in
+            *'-Doptimize=ReleaseFast'*|*'-Doptimize=${BUILD_MODE}'*) ;;
+            *) echo "$script: timing script has a zig build without -Doptimize=ReleaseFast: $line" >&2; exit 1 ;;
+        esac
+    done < <(rg -n -- 'zig.*build' "$script" || true)
+done
 
 step_start "zig fmt --check"
 zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
@@ -295,7 +307,19 @@ export PYTHONPATH="$REPO_ROOT/tools"
 # No -j cap: zig defaults to all cores; the old -j2 measured 12-23% slower
 # cold on a 4-core runner with no recorded rationale (single-TU SQLite
 # still bounds the gain). Drop the cap; memory stays bounded by --maxrss if set.
-zig build -Doptimize=Debug
+# The Debug dump build installs into an owned prefix, never zig-out: a
+# plain `zig build` here overwrote whatever mode a developer had launched
+# from zig-out with a Debug binary they then measured as shipped.
+step_start "every artifact compiles in Debug (float-abi probe included)"
+# The float-abi probe is off the default target (only the release matrix
+# builds it, in ReleaseFast); compile it here in Debug too so an error
+# only that mode hits reaches this gate, not the next edit loop. The
+# probe binary itself runs only on a matching native target, so this
+# step compiles (builds) it and does not execute it.
+zig build float-abi-probe -Doptimize=Debug --prefix .scratch/ci-float-probe
+rm -rf -- .scratch/ci-coverage-build
+mkdir -p -- .scratch/ci-coverage-build
+zig build -Doptimize=Debug --prefix .scratch/ci-coverage-build
 step_start "default install set is exactly the declared deliverable"
 rm -rf -- .scratch/ci-install-check
 mkdir -p -- .scratch/ci-install-check
@@ -307,9 +331,9 @@ if [[ "$installed" != "$expected" ]]; then
     echo "$installed" >&2
     exit 1
 fi
-zig-out/bin/phobos -d "$PWD/.scratch/ci-api-data" --dump-api > .scratch/ci-api.json
+"$PWD/.scratch/ci-coverage-build/bin/phobos" -d "$PWD/.scratch/ci-api-data" --dump-api > .scratch/ci-api.json
 uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/ci-api.json
-zig-out/bin/phobos --compat forge-x -d "$PWD/.scratch/ci-forge-x-data" --dump-api > .scratch/ci-forge-x.json
+"$PWD/.scratch/ci-coverage-build/bin/phobos" --compat forge-x -d "$PWD/.scratch/ci-forge-x-data" --dump-api > .scratch/ci-forge-x.json
 uv run --locked python -m api_scanner coverage --baseline api/forge_x_surface.json --phobos .scratch/ci-forge-x.json
 uv run --locked python -m api_scanner table --phobos .scratch/ci-api.json --check
 

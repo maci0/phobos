@@ -14,13 +14,18 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PHOBOS_BIN="${REPO_ROOT}/zig-out/bin/phobos"
+# Own prefix under .scratch, never zig-out: a bare `zig build` here
+# overwrote whatever (possibly ReleaseFast) binary the developer launches
+# from zig-out with this Debug dump binary.
+BUILD_PREFIX="${REPO_ROOT}/.scratch/coverage-build"
+PHOBOS_BIN="${BUILD_PREFIX}/bin/phobos"
 DUMP="${REPO_ROOT}/.scratch/api-dump.json"
 FORGE_DUMP="${REPO_ROOT}/.scratch/forge-x-dump.json"
 
 echo "==> Building phobos..."
 # No -j cap: zig defaults to all cores (see scripts/check.sh rationale).
-(cd "${REPO_ROOT}" && zig build -Doptimize=Debug)
+mkdir -p "${BUILD_PREFIX}"
+(cd "${REPO_ROOT}" && zig build -Doptimize=Debug --prefix "${BUILD_PREFIX}")
 
 echo "==> Running phobos --dump-api..."
 mkdir -p "${REPO_ROOT}/.scratch"

@@ -58,9 +58,21 @@ echo "test.sh: $mode run finished in ${elapsed}s (rc=$rc); log: $log"
 grep -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log" || true
 grep -E '^.*SKIP ' "$log" || true
 if (( strict )); then
+    # Fail closed: no summary line means the runner's own count is missing
+    # (e.g. its wording changed in a toolchain upgrade), so a green exit
+    # must not be trusted to mean nothing skipped.
+    if ! grep -Eq '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log"; then
+        echo "test.sh: error: no runner summary line in $log; cannot prove the skip count in strict mode (runner wording may have changed). Failing closed." >&2
+        rc=1
+    fi
     skipped=$(grep -Eo '[0-9]+ skipped' "$log" | tail -1 | awk '{print $1}' || true)
     klippy_skips=$(grep -c 'SKIP real Klippy test' "$log" || true)
-    if [[ -n $skipped ]] && (( skipped > klippy_skips )); then
+    [[ $klippy_skips =~ ^[0-9]+$ ]] || klippy_skips=0
+    # grep -c prints 0 but exits 1 when the log is missing/unreadable only
+    # if it prints nothing at all; treat an empty count as the max skip so
+    # the comparison below cannot pass on an unparseable log.
+    [[ -n $skipped && $skipped =~ ^[0-9]+$ ]] || { echo "test.sh: error: cannot parse skipped count from $log in strict mode. Failing closed." >&2; rc=1; skipped=999999; }
+    if (( skipped > klippy_skips )); then
         echo "test.sh: error: $skipped test(s) skipped, only $klippy_skips allowed (real-Klippy gate). A skipped test is not a passed test; see SKIP lines above." >&2
         rc=1
     fi
