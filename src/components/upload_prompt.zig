@@ -2,12 +2,23 @@ const std = @import("std");
 
 fn safeText(buffer: []u8, value: []const u8) []const u8 {
     var count: usize = 0;
-    for (value) |byte| {
+    var i: usize = 0;
+    while (i < value.len) {
         if (count == buffer.len) break;
-        const c: u8 = if (byte < 32 or std.mem.findScalar(u8, "\\\";|#*", byte) != null) ' ' else byte;
-        if (c == ' ' and (count == 0 or buffer[count - 1] == ' ')) continue;
-        buffer[count] = c;
-        count += 1;
+        // Invalid bytes become spaces like other controls, so valid text
+        // after them survives; only a code point cut by the buffer limit
+        // is dropped by the tail trim below.
+        const seq_len = std.unicode.utf8ByteSequenceLength(value[i]) catch 1;
+        const valid_seq = i + seq_len <= value.len and std.unicode.utf8ValidateSlice(value[i .. i + seq_len]);
+        const seq: []const u8 = if (valid_seq) value[i .. i + seq_len] else value[i .. i + 1];
+        for (seq) |byte| {
+            if (count == buffer.len) break;
+            const c: u8 = if (!valid_seq or byte < 32 or std.mem.findScalar(u8, "\\\";|#*", byte) != null) ' ' else byte;
+            if (c == ' ' and (count == 0 or buffer[count - 1] == ' ')) continue;
+            buffer[count] = c;
+            count += 1;
+        }
+        i += seq.len;
     }
     while (count != 0 and !std.unicode.utf8ValidateSlice(buffer[0..count])) count -= 1;
     return std.mem.trimEnd(u8, buffer[0..count], " ");
@@ -36,6 +47,11 @@ test "upload prompts sanitize filenames and errors and retain dismissible failur
     try std.testing.expect(std.mem.find(u8, value, "action:prompt_text a G28.gcode.3mf") != null);
     try std.testing.expect(std.mem.find(u8, value, "action:prompt_footer_button OK|") != null);
     try std.testing.expect(std.mem.find(u8, value, "MSG=\"action:prompt_text bad\"") != null);
+}
+
+test "upload prompt text replaces invalid bytes without dropping the valid tail" {
+    var buffer: [180]u8 = undefined;
+    try std.testing.expectEqualStrings("a b.gcode", safeText(&buffer, "a\xffb.gcode"));
 }
 
 test "fuzz upload prompt text is valid UTF-8 without injected control characters" {

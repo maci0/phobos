@@ -160,6 +160,7 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
     }
     var best: ?[]const u8 = null;
     var best_dist: usize = 3;
+    var tied = false;
     for (candidates) |candidate| {
         var cand = candidate;
         while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
@@ -167,10 +168,15 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
         if (dist < best_dist) {
             best = candidate;
             best_dist = dist;
+            tied = false;
             if (dist == 0) break;
+        } else if (dist == best_dist) {
+            tied = true;
         }
     }
-    return if (best_dist <= 2) best else null;
+    // A tied nearest match (every one-letter short flag is distance 1 from
+    // any unknown one-letter flag) points at an arbitrary candidate.
+    return if (best_dist <= 2 and !tied) best else null;
 }
 
 fn isFlagWord(word: []const u8) bool {
@@ -919,6 +925,11 @@ test "parseArgs suggests the nearest known flag or command" {
     try std.testing.expectEqualStrings("--output", parseArgs(&.{"--outpu"}).failure.?.suggestion.?);
     try std.testing.expectEqualStrings("--help", parseArgs(&.{"--hel"}).failure.?.suggestion.?);
     try std.testing.expect(parseArgs(&.{"--bogus"}).failure.?.suggestion == null);
+    // Every one-letter short flag is edit distance 1 from "-x"; an arbitrary
+    // first-wins pick would point at "-h" for any unknown short flag.
+    try std.testing.expect(parseArgs(&.{
+        "-x",
+    }).failure.?.suggestion == null);
 }
 
 test "writeFailure renders text and the CLI Spec JSON envelope" {
