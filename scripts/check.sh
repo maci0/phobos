@@ -210,16 +210,6 @@ PYTHON_TY_FILES=(
     conformance
 )
 
-# Type-checked (ty) but not yet ruff/black-gated: api_scanner /
-# client_api_scanner carry 300+ pre-existing ruff violations (UP006, E501,
-# ...) owned by code-review. Their ty diagnostics are fixed, so gating ty
-# here ratchets type coverage without mass-reformatting. Promote a tree
-# into PYTHON_LINT_FILES once its ruff/black findings are cleared.
-PYTHON_TY_FILES=(
-    tools/api_scanner
-    tools/client_api_scanner
-)
-
 step_start "Ruff"
 uv run --locked ruff check "${PYTHON_LINT_FILES[@]}"
 
