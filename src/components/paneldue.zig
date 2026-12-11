@@ -258,9 +258,13 @@ pub const PanelDue = struct {
             if (args.len == 0 or args[0].len == 0) return error.InvalidParams;
             const filename = try cleanFilename(a, args[0]);
             if (std.mem.eql(u8, cmd, "M23")) return a.print("M23 {s}", .{filename});
+            // Escape backslashes as well as quotes: a literal `\` before a
+            // quote would consume the escaping backslash (or, at end of
+            // name, the closing quote), letting PanelDue input break out
+            // of FILENAME="...". Mirrors print_config.sanitizePrintFilename.
             var escaped: std.ArrayList(u8) = .empty;
             for (filename) |byte| {
-                if (byte == '"') try escaped.append(a, '\\');
+                if (byte == '"' or byte == '\\') try escaped.append(a, '\\');
                 try escaped.append(a, byte);
             }
             return a.print("SDCARD_PRINT_FILE FILENAME=\"{s}\"", .{escaped.items});
@@ -1095,6 +1099,17 @@ test "PanelDue configuration, command translation, confirmation and bounded queu
         defer testing.allocator.free(script);
         try testing.expectEqualStrings(pair[1], script);
     }
+    // M32 filename escaping: backslash+quote must not terminate
+    // FILENAME="..." early (the quote-only escape left `\"` to let the
+    // literal backslash consume the inserted escape).
+    try h.due.receiveLine("M32 a\\\"b.gcode");
+    const escaped_script = try h.script();
+    defer testing.allocator.free(escaped_script);
+    try testing.expectEqualStrings("SDCARD_PRINT_FILE FILENAME=\"/a\\\\\\\"b.gcode\"", escaped_script);
+    try h.due.receiveLine("M32 trail\\");
+    const trailing_script = try h.script();
+    defer testing.allocator.free(trailing_script);
+    try testing.expectEqualStrings("SDCARD_PRINT_FILE FILENAME=\"/trail\\\\\"", trailing_script);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try h.due.receiveLine("M98 P/macros/SAFE");
