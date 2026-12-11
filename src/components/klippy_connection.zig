@@ -72,8 +72,13 @@ pub const State = enum {
     shutdown,
 };
 
-/// Klippy `state` strings (`info` results and `webhooks.state`).
+/// Klippy `state` strings (`info` results and `webhooks.state`). Every
+/// `State` variant is listed: `disconnected` is phobos-internal (set on
+/// socket loss, never seen on the wire), but mapping it keeps the set
+/// closed — a peer or fixture reporting it parses instead of being
+/// silently dropped as unknown.
 const klippy_state_map = std.StaticStringMap(State).initComptime(.{
+    .{ "disconnected", .disconnected },
     .{ "startup", .startup },
     .{ "ready", .ready },
     .{ "error", .@"error" },
@@ -1379,6 +1384,7 @@ test "fuzz frameIdMatches reads only the root JSON string id" {
 
 test "parseKlippyState maps every Klippy state" {
     const cases = [_]struct { json: []const u8, state: ?State }{
+        .{ .json = "{\"state\":\"disconnected\"}", .state = .disconnected },
         .{ .json = "{\"state\":\"ready\"}", .state = .ready },
         .{ .json = "{\"state\":\"startup\"}", .state = .startup },
         .{ .json = "{\"state\":\"shutdown\"}", .state = .shutdown },
