@@ -406,16 +406,28 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
 
     c.temp_mutex.lockUncancelable(io);
     defer c.temp_mutex.unlock(io);
-    var it = c.sensors.iterator();
-    while (it.next()) |entry| {
-        if (!include_monitors and c.monitors.contains(entry.key_ptr.*)) continue;
-        const s = entry.value_ptr;
+    // Sorted names: StringHashMap iteration is hash order, so an unsorted
+    // walk makes response bytes depend on insertion/capacity history (DST).
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    {
+        var kit = c.sensors.keyIterator();
+        while (kit.next()) |k| try names.append(alloc, k.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        if (!include_monitors and c.monitors.contains(name)) continue;
+        const s = c.sensors.getPtr(name).?;
         var obj: std.json.ObjectMap = .empty;
         try putRing(alloc, &obj, "temperatures", &s.temperatures);
         if (s.has_target) try putRing(alloc, &obj, "targets", &s.targets);
         if (s.has_power) try putRing(alloc, &obj, "powers", &s.powers);
         if (s.has_speed) try putRing(alloc, &obj, "speeds", &s.speeds);
-        try result.put(alloc, try alloc.dupe(u8, entry.key_ptr.*), .{ .object = obj });
+        try result.put(alloc, try alloc.dupe(u8, name), .{ .object = obj });
     }
     return .{ .object = result };
 }
@@ -801,6 +813,25 @@ test "handleTempStore: include_monitors param accepted without error" {
     try testing.expect(result.object.contains("heater_bed"));
     // Wrong-typed flag is a type error, not silently coerced.
     try testing.expectError(error.InvalidParams, handleTempStore(@ptrCast(&ctx), try mkParams(a, "{\"include_monitors\":\"yes\"}"), a));
+}
+
+test "handleTempStore: sensor keys serialize sorted for byte-for-byte replay (DST)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = try DataStoreCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(std.testing.io);
+    // Insert in reverse-sorted order; serialized keys must still be sorted.
+    ctx.pushTemp(std.testing.io, "z-extruder", 200.0, null, null, null);
+    ctx.pushTemp(std.testing.io, "a-bed", 60.0, null, null, null);
+    ctx.pushTemp(std.testing.io, "m-chamber", 40.0, null, null, null);
+    const result = try handleTempStore(@ptrCast(&ctx), .null, a);
+    const keys = result.object.keys();
+    try testing.expectEqual(@as(usize, 3), keys.len);
+    try testing.expectEqualStrings("a-bed", keys[0]);
+    try testing.expectEqualStrings("m-chamber", keys[1]);
+    try testing.expectEqualStrings("z-extruder", keys[2]);
 }
 
 test "pushGcodeCommand: empty/whitespace-only message is not stored" {

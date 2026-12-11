@@ -1307,9 +1307,21 @@ pub fn handleUsersList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     defer c.mutex.unlock(c.io);
     _ = params;
     var arr: std.json.Array = .init(alloc);
-    var it = c.users.iterator();
-    while (it.next()) |e| {
-        const u = e.value_ptr;
+    // Sorted usernames: StringHashMap iteration is hash order, so an
+    // unsorted walk makes response bytes depend on insertion history (DST).
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    {
+        var kit = c.users.keyIterator();
+        while (kit.next()) |k| try names.append(alloc, k.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        const u = c.users.getPtr(name).?;
         if (std.mem.eql(u8, u.username, api_user)) continue;
         var uobj: std.json.ObjectMap = .empty;
         try uobj.put(alloc, "username", .{ .string = try alloc.dupe(u8, u.username) });
@@ -2399,6 +2411,27 @@ test "users.list excludes API user; includes created users" {
     }
     try testing.expect(found_u1);
     try testing.expect(!found_api);
+}
+
+test "users.list: usernames serialize sorted for byte-for-byte replay (DST)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+
+    // Insert in reverse-sorted order; the list must still be sorted.
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"zeta\",\"password\":\"p\"}"), a);
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alpha\",\"password\":\"p\"}"), a);
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"mid\",\"password\":\"p\"}"), a);
+    const list = try handleUsersList(@ptrCast(&ctx), .null, a);
+    const arr = list.object.get("users").?.array;
+    try testing.expectEqual(@as(usize, 3), arr.items.len);
+    try testing.expectEqualStrings("alpha", arr.items[0].object.get("username").?.string);
+    try testing.expectEqualStrings("mid", arr.items[1].object.get("username").?.string);
+    try testing.expectEqualStrings("zeta", arr.items[2].object.get("username").?.string);
 }
 
 test "password reset: verifies old, replaces hash" {

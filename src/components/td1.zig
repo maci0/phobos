@@ -598,9 +598,21 @@ pub fn handleGetData(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     try out.put(alloc, "status", .{ .string = "ok" });
 
     var devices: std.json.ObjectMap = .empty;
-    var it = ctx.conns.iterator();
-    while (it.next()) |entry| {
-        const conn = entry.value_ptr;
+    // Sorted serials: StringHashMap iteration is hash order, so an
+    // unsorted walk makes response bytes depend on insertion history (DST).
+    var serials: std.ArrayList([]const u8) = .empty;
+    defer serials.deinit(alloc);
+    {
+        var kit = ctx.conns.keyIterator();
+        while (kit.next()) |k| try serials.append(alloc, k.*);
+    }
+    std.mem.sort([]const u8, serials.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (serials.items) |serial| {
+        const conn = ctx.conns.getPtr(serial).?;
         if (try conn.getData(alloc)) |dd| {
             try devices.put(alloc, conn.serial_number, .{ .object = dd });
         }
@@ -1218,6 +1230,27 @@ test "addConnection: device appears in handleGetData" {
     try testing.expectEqualStrings("blue", dev.get("color").?.string);
     try testing.expectEqualStrings("2025-01-01T00:00:00Z", dev.get("scan_time").?.string);
     try testing.expect(dev.get("error").? == .null);
+}
+
+test "handleGetData: devices serialize sorted by serial for replay (DST)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = Td1Ctx.init(a, std.testing.io);
+    defer ctx.deinit();
+
+    // Insert in reverse-sorted order; serialized keys must still be sorted.
+    try ctx.addConnection(.{ .serial_number = "SN-009", .scan_time = "2025-01-01T00:00:00Z", .done_initializing = true });
+    try ctx.addConnection(.{ .serial_number = "SN-001", .scan_time = "2025-01-01T00:00:00Z", .done_initializing = true });
+    try ctx.addConnection(.{ .serial_number = "SN-005", .scan_time = "2025-01-01T00:00:00Z", .done_initializing = true });
+
+    const v = try handleGetData(@ptrCast(&ctx), .null, a);
+    const devices = v.object.get("devices").?.object;
+    const keys = devices.keys();
+    try testing.expectEqual(@as(usize, 3), keys.len);
+    try testing.expectEqualStrings("SN-001", keys[0]);
+    try testing.expectEqualStrings("SN-005", keys[1]);
+    try testing.expectEqualStrings("SN-009", keys[2]);
 }
 
 test "addConnection: device not done_initializing is excluded" {

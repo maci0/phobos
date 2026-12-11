@@ -399,6 +399,13 @@ pub const PowerCtx = struct {
             errdefer alloc.free(copy);
             try names.append(alloc, copy);
         }
+        // Sorted tick order: hash iteration would fire scheduled device
+        // actions in capacity-history order, not seed order (DST).
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
         for (names.items) |name| {
             const dev = self.findDevice(name) orelse continue;
             const queued = dev.queued_on;

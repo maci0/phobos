@@ -625,12 +625,22 @@ pub fn handleStatus(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "spoolman_connected", .{ .bool = c.connected() });
     var pending: std.json.Array = .init(alloc);
-    var reports = c.pending_reports.iterator();
-    while (reports.next()) |entry| {
-        if (entry.value_ptr.used <= 0) continue;
+    // Sorted spool ids: array-hash iteration is insertion order, which a
+    // replay must not depend on (DST).
+    var ids: std.ArrayList(i64) = .empty;
+    defer ids.deinit(alloc);
+    for (c.pending_reports.keys()) |id| try ids.append(alloc, id);
+    std.mem.sort(i64, ids.items, {}, struct {
+        fn lessThan(_: void, x: i64, y: i64) bool {
+            return x < y;
+        }
+    }.lessThan);
+    for (ids.items) |id| {
+        const report_ptr = c.pending_reports.getPtr(id).?;
+        if (report_ptr.used <= 0) continue;
         var report: std.json.ObjectMap = .empty;
-        try report.put(alloc, "spool_id", .{ .integer = entry.key_ptr.* });
-        try report.put(alloc, "filament_used", .{ .float = entry.value_ptr.used });
+        try report.put(alloc, "spool_id", .{ .integer = id });
+        try report.put(alloc, "filament_used", .{ .float = report_ptr.used });
         try pending.append(.{ .object = report });
     }
     try obj.put(alloc, "pending_reports", .{ .array = pending });
@@ -1445,6 +1455,32 @@ test "Spoolman accounts toolhead extrusion across retractions, flow and restarts
     try testing.expectEqualStrings("extruder1", ctx.extruder_name[0..ctx.extruder_name_len]);
     try testing.expectError(error.InvalidParams, ctx.onKlippyStatusLocked(try mkParams(a, "{\"toolhead\":{\"position\":[1]}}"), .null));
     _ = try jv.successResponse(a, .{ .integer = 1 }, status);
+}
+
+test "spoolman status: pending reports serialize sorted by spool_id (DST)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var nb = NullBus.init(a);
+    var ctx = try makeCtx(testing.allocator, &mem, &nb);
+    defer ctx.deinit();
+
+    // Insert out of order; the status list must still be sorted by id.
+    try ctx.setSpoolId(9);
+    ctx.pending_reports.getPtr(9).?.used = 3;
+    try ctx.setSpoolId(2);
+    ctx.pending_reports.getPtr(2).?.used = 5;
+    try ctx.setSpoolId(7);
+    ctx.pending_reports.getPtr(7).?.used = 1;
+
+    const status = try handleStatus(&ctx, .null, a);
+    const pending = status.object.get("pending_reports").?.array.items;
+    try testing.expectEqual(@as(usize, 3), pending.len);
+    try testing.expectEqual(@as(i64, 2), pending[0].object.get("spool_id").?.integer);
+    try testing.expectEqual(@as(i64, 7), pending[1].object.get("spool_id").?.integer);
+    try testing.expectEqual(@as(i64, 9), pending[2].object.get("spool_id").?.integer);
 }
 
 test "Spoolman refuses a selection before overflowing pending accounting" {

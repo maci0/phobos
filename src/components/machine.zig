@@ -544,7 +544,7 @@ fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
     // against the previous tick.
     if (readFile(io, alloc, NET_DEV_PATH)) |txt| {
         network = try parseNetDev(alloc, txt);
-        applyBandwidth(&self.net_prev, network, clock.wallSeconds(io));
+        applyBandwidth(&self.net_prev, network, clock.monotonicSeconds(io));
     }
 
     // Read system CPU usage.
@@ -1215,7 +1215,17 @@ pub fn buildAvailableServices(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.j
     ctx.lockServices();
     defer ctx.service_mutex.unlock(ctx.clock_io);
     try discoverServices(ctx, alloc);
-    for (ctx.services.keys()) |name| try arr.append(.{ .string = try alloc.dupe(u8, name) });
+    // `services` is insertion-ordered (ArrayHashMap): replay must not depend
+    // on discovery order, so emit sorted names (DST).
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    for (ctx.services.keys()) |name| try names.append(alloc, name);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| try arr.append(.{ .string = try alloc.dupe(u8, name) });
     return .{ .array = arr };
 }
 
@@ -1229,12 +1239,21 @@ pub fn buildServiceState(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.V
     defer ctx.service_mutex.unlock(ctx.clock_io);
     try discoverServices(ctx, alloc);
     try refreshServiceStates(ctx, alloc, false);
-    var it = ctx.services.iterator();
-    while (it.next()) |e| {
+    // Sorted names: insertion-ordered map would leak discovery order (DST).
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    for (ctx.services.keys()) |name| try names.append(alloc, name);
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        const e = ctx.services.getPtr(name).?;
         var entry: std.json.ObjectMap = .empty;
-        try entry.put(alloc, "active_state", .{ .string = e.value_ptr.active_state });
-        try entry.put(alloc, "sub_state", .{ .string = e.value_ptr.sub_state });
-        try obj.put(alloc, try alloc.dupe(u8, e.key_ptr.*), .{ .object = entry });
+        try entry.put(alloc, "active_state", .{ .string = e.active_state });
+        try entry.put(alloc, "sub_state", .{ .string = e.sub_state });
+        try obj.put(alloc, try alloc.dupe(u8, name), .{ .object = entry });
     }
     return .{ .object = obj };
 }
@@ -1589,7 +1608,7 @@ pub fn handleProcStats(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Al
             // Fill per-interface bandwidth from the rx/tx delta since the last
             // sample (Moonraker reports this on the GET too, not just the push).
             // Uses the GET's OWN baseline so it never perturbs the timer's samples.
-            applyBandwidth(&ctx.net_prev_get, network, clock.wallSeconds(ctx.clock_io));
+            applyBandwidth(&ctx.net_prev_get, network, clock.monotonicSeconds(ctx.clock_io));
         }
         if (readFile(io, alloc, CPU_STAT_PATH)) |txt| {
             sys_cpu = try parseCpuStat(alloc, txt);
@@ -3701,13 +3720,19 @@ test "service discovery: allowed systemd units only, discovered once" {
 
     const avail = try buildAvailableServices(&c, a);
     try testing.expectEqual(@as(usize, 3), avail.array.items.len);
-    for ([_][]const u8{ "klipper", "moonraker-2", "KlipperScreen" }, avail.array.items) |want, got| {
+    // Sorted for byte-for-byte replay (DST), not discovery order.
+    for ([_][]const u8{ "KlipperScreen", "klipper", "moonraker-2" }, avail.array.items) |want, got| {
         try testing.expectEqualStrings(want, got.string);
     }
     const state = try buildServiceState(&c, a);
     try testing.expectEqual(@as(usize, 1), mock.list_calls);
     try testing.expectEqual(@as(usize, 3), mock.show_names);
     try testing.expectEqual(@as(usize, 3), state.object.count());
+    // State object keys serialize in the same sorted order (DST).
+    const state_keys = state.object.keys();
+    try testing.expectEqualStrings("KlipperScreen", state_keys[0]);
+    try testing.expectEqualStrings("klipper", state_keys[1]);
+    try testing.expectEqualStrings("moonraker-2", state_keys[2]);
     try testing.expectEqualStrings("running", state.object.get("klipper").?.object.get("sub_state").?.string);
     try testing.expectEqualStrings("inactive", state.object.get("moonraker-2").?.object.get("active_state").?.string);
     try testing.expectEqualStrings("failed", state.object.get("KlipperScreen").?.object.get("active_state").?.string);
