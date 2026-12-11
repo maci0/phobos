@@ -230,7 +230,7 @@ Transports default to ALL (HTTP+WebSocket+MQTT+Internal) unless noted.
 **Dynamic Klipper-proxied endpoints** (registered at runtime from Klipper's endpoint
 list, `klippy_connection.py::_request_endpoints`, `is_remote=True`): each becomes
 `/printer/<endpoint>` (GET|POST) and JSON-RPC `printer.<dotted endpoint>`. The
-standard documented set (`docs/external_api/printer.md`) includes:
+standard documented set (`vendor/moonraker/docs/external_api/printer.md`) includes:
 
 | JSON-RPC method | HTTP path |
 |-----------------|-----------|
@@ -251,7 +251,7 @@ standard documented set (`docs/external_api/printer.md`) includes:
 ## 3. Per-component detail
 
 For brevity, request params and response shapes below summarize the documented
-contract (`docs/external_api/*.md`) plus the handler signatures. Field-level detail
+contract (`vendor/moonraker/docs/external_api/*.md`) plus the handler signatures. Field-level detail
 lives in those docs; this section captures the load-bearing parameters per method.
 
 ### 3.1 server (server.py, loghelper.py, data_store.py)
@@ -474,7 +474,7 @@ Registered via `Server.register_notification(event_name, notify_name=None)`; if
 Total: **27** distinct push notifications (26 registered via
 `register_notification` + `notify_status_update` which is pushed directly from the
 subscription pipeline). Documented set in
-`docs/external_api/jsonrpc_notifications.md` lists 26: it documents
+`vendor/moonraker/docs/external_api/jsonrpc_notifications.md` lists 26: it documents
 `notify_button_event` but omits `notify_power_changed`.
 
 `notify_user_deleted` and `notify_user_logged_out` additionally trigger a server-side
@@ -604,7 +604,7 @@ they are not added to the scanner's static name count. The tutorial method
 ## 9. Discrepancies between docs and code
 
 1. **`machine.td1.data` / `machine.td1.reboot`** (`td1.py`) exist in code but are not
-   in `docs/external_api/*`. Implement for parity.
+   in `vendor/moonraker/docs/external_api/*`. Implement for parity.
 2. **`notify_button_event` / `notify_power_changed`**: `power_changed` is registered
    in `power.py`; `button_event` is registered by the gpio buttons component.
    The notifications doc covers `button_event` but omits `power_changed`.

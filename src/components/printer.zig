@@ -236,7 +236,7 @@ pub const ProxyEndpoint = struct {
 
 /// The standard set of Klipper-proxied endpoints Moonraker registers from
 /// Klippy's `list_endpoints` (minus RESERVED_ENDPOINTS). These match the
-/// documented `docs/external_api/printer.md` surface and the set a real Klippy
+/// documented `vendor/moonraker/docs/external_api/printer.md` surface and the set a real Klippy
 /// reports. Each is registered with `is_remote=true`: GET|POST HTTP route, one
 /// plain dotted JSON-RPC method (`printer.<dotted endpoint>`).
 const ProxySpec = struct { path: []const u8, methods: []const RequestType, endpoint: []const u8, off_core: bool = false };
@@ -253,7 +253,7 @@ const proxy_specs = [_]ProxySpec{
 // ---------------------------------------------------------------------------
 // Handlers
 //
-// All six proxy to Klippy in Moonraker. With no Klippy connection every one
+// All seven proxy to Klippy in Moonraker. With no Klippy connection every one
 // returns the disconnected error. When connected, they call through to the
 // Klippy socket via `KlippyCtx.request()`.
 // ---------------------------------------------------------------------------
