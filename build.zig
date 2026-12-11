@@ -51,14 +51,17 @@ pub fn build(b: *std.Build) void {
                 // frame-pointer call-graph unwinds cleanly for flamegraphs.
                 .omit_frame_pointer = strip,
             });
-            addVendoredSqlite(bb, m, c_softfp);
             // Map the absolute checkout path out of C debug info (__FILE__,
             // assert paths) so a build from another directory is
             // byte-identical. Zig adds these itself only under --seed=0
             // (reproducible-build mode); make every build explicit.
+            // SQLite gets them too: its C flags previously lacked any
+            // prefix-map, so sqlite3.c __FILE__ paths (asserts) leaked
+            // the checkout path into shipped binaries.
             const build_root = bb.root.root_dir.path orelse ".";
             const prefix_map = bb.allocator.print("-ffile-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
             const debug_prefix_map = bb.allocator.print("-fdebug-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
+            addVendoredSqlite(bb, m, c_softfp, prefix_map, debug_prefix_map);
             const c_flags: []const []const u8 = if (c_softfp) &.{ "-std=c11", "-mfloat-abi=softfp", prefix_map, debug_prefix_map } else &.{ "-std=c11", prefix_map, debug_prefix_map };
             m.addCSourceFile(.{ .file = bb.path("src/disk_usage.c"), .flags = c_flags });
             m.addCSourceFile(.{ .file = bb.path("src/local_time.c"), .flags = c_flags });
@@ -71,6 +74,11 @@ pub fn build(b: *std.Build) void {
     // Link-time optimization in release: lets the linker drop unreachable code
     // across the Zig + vendored-C boundary and inline across objects (smaller
     // binary, tighter code). Skipped in Debug (slow, and we want fast iteration).
+    // Pin PIE explicitly: module `pic=true` alone yields EXEC on some
+    // musl targets (compiler default), DYN on others. `pie` is a
+    // Compile-step field (no addExecutable option in 0.17.1), same
+    // pattern as `lto` here.
+    exe.pie = true;
     exe.lto = releaseLtoMode(optimize, softfp);
     b.installArtifact(exe);
 
@@ -91,6 +99,7 @@ pub fn build(b: *std.Build) void {
         .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", probe_prefix_map, probe_debug_prefix_map },
     });
     const float_probe = b.addExecutable(.{ .name = "float-abi-probe", .root_module = float_probe_module });
+    float_probe.pie = true;
     float_probe.lto = releaseLtoMode(optimize, softfp);
     b.step("float-abi-probe", "Build the C/Zig floating-point ABI runtime check").dependOn(&b.addInstallArtifact(float_probe, .{}).step);
 
@@ -133,7 +142,7 @@ pub fn build(b: *std.Build) void {
 /// of the binary, so trim what phobos doesn't use. No -O flag: the module's
 /// optimize mode applies, so ReleaseSmall builds SQLite for size (an -O2
 /// override made the ReleaseSmall cortex_a7 binary 284,112 bytes larger).
-fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool) void {
+fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool, prefix_map: []const u8, debug_prefix_map: []const u8) void {
     const flags = &[_][]const u8{
         "-DSQLITE_THREADSAFE=1",
         "-DSQLITE_DEFAULT_MEMSTATUS=0",
@@ -151,7 +160,7 @@ fn addVendoredSqlite(b: *std.Build, module: *std.Build.Module, softfp: bool) voi
     module.addCSourceFiles(.{
         .root = b.path("vendor/sqlite"),
         .files = &.{"sqlite3.c"},
-        .flags = if (softfp) flags ++ &[_][]const u8{"-mfloat-abi=softfp"} else flags,
+        .flags = if (softfp) flags ++ &[_][]const u8{ "-mfloat-abi=softfp", prefix_map, debug_prefix_map } else flags ++ &[_][]const u8{ prefix_map, debug_prefix_map },
     });
 }
 

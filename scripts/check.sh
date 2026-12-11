@@ -320,14 +320,14 @@ step_start "every artifact compiles in Debug (float-abi probe included)"
 # only that mode hits reaches this gate, not the next edit loop. The
 # probe binary itself runs only on a matching native target, so this
 # step compiles (builds) it and does not execute it.
-zig build float-abi-probe -Doptimize=Debug --prefix .scratch/ci-float-probe
+zig build --seed=0 float-abi-probe -Doptimize=Debug --prefix .scratch/ci-float-probe
 rm -rf -- .scratch/ci-coverage-build
 mkdir -p -- .scratch/ci-coverage-build
-zig build -Doptimize=Debug --prefix .scratch/ci-coverage-build
+zig build --seed=0 -Doptimize=Debug --prefix .scratch/ci-coverage-build
 step_start "default install set is exactly the declared deliverable"
 rm -rf -- .scratch/ci-install-check
 mkdir -p -- .scratch/ci-install-check
-zig build -Doptimize=Debug --prefix .scratch/ci-install-check >/dev/null
+zig build --seed=0 -Doptimize=Debug --prefix .scratch/ci-install-check >/dev/null
 installed=$(cd .scratch/ci-install-check && find . -type f | LC_ALL=C sort)
 expected='./bin/phobos'
 if [[ "$installed" != "$expected" ]]; then

@@ -42,7 +42,7 @@ case "$mode" in Debug|ReleaseSafe|ReleaseFast) ;; *) echo 'expected Debug, Relea
 prefix=".scratch/tests-$mode"
 # No -j cap (see scripts/check.sh): zig defaults to all cores; -j2 was
 # measured slower cold with no recorded rationale.
-timeout 600 "${ZIG:-zig}" build test-artifact -Doptimize="$mode" --prefix "$prefix"
+timeout 600 "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
 # Tee to a log so skipped tests are counted, not just printed: the summary
 # line ("N passed; M skipped; 0 failed") is the runner's own count. In strict
 # mode (CI) any skip beyond the documented real-Klippy gate fails the run —

@@ -88,6 +88,7 @@ verify() {
     programs=$(readelf -lW -- "$binary")
     dynamic=$(readelf -dW -- "$binary")
     [[ $programs != *INTERP* && $dynamic != *'(NEEDED)'* ]] || fail "$name: binary is dynamically linked"
+    [[ $header == *'DYN (Position-Independent Executable file)'* ]] || fail "$name: binary is not PIE (Type must be DYN)"
     if [[ $MACHINE == ARM ]]; then
         [[ $header == *'Version5 EABI'* ]] || fail "$name: incorrect ARM EABI version"
         [[ $header == *"$FLOAT_ABI-float ABI"* ]] || fail "$name: incorrect ARM float ABI"
@@ -187,7 +188,7 @@ for selected in "${SELECTED[@]}"; do
         printf 'building %s (%s, %s)\n' "$selected" "$TARGET" "$CPU"
         jobs_flag=()
         [[ -z $BUILD_JOBS ]] || jobs_flag=("-j$BUILD_JOBS")
-        if ! timeout "$BUILD_TIMEOUT_SECONDS" "$ZIG" build -Doptimize=ReleaseFast -Dtarget="$TARGET" -Dcpu="$CPU" -Dsoftfp="$SOFTFP" "${jobs_flag[@]}" --prefix "$prefix" > "$prefix/build.log" 2>&1; then
+        if ! timeout "$BUILD_TIMEOUT_SECONDS" "$ZIG" build --seed=0 -Doptimize=ReleaseFast -Dtarget="$TARGET" -Dcpu="$CPU" -Dsoftfp="$SOFTFP" "${jobs_flag[@]}" --prefix "$prefix" > "$prefix/build.log" 2>&1; then
             cat "$prefix/build.log" >&2
             fail "$selected: build failed"
         fi
