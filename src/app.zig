@@ -50,9 +50,16 @@ const feather_updates_component = @import("components/feather_updates.zig");
 const timelapse_component = @import("components/timelapse.zig");
 const ds = @import("store/datastore.zig");
 const dir_sync = @import("util/dir_sync.zig");
+const sqlite_store = @import("store/sqlite_store.zig");
+const file_store = @import("store/file_store.zig");
+const compat = @import("compat.zig");
 const config_helper = @import("config/confighelper.zig");
 const json_value = @import("json/value.zig");
 const clock = @import("util/clock.zig");
+const upload_prompt = @import("components/upload_prompt.zig");
+const usb_ids_component = @import("components/usb_ids.zig");
+const serial_component = @import("components/serial.zig");
+const mqtt_proto = @import("components/mqtt_proto.zig");
 
 const feather_component_name = [_][]const u8{"feather_updates"};
 const timelapse_component_name = [_][]const u8{"timelapse"};
@@ -173,7 +180,7 @@ fn featherKlippySend(ctx: *anyopaque, alloc: std.mem.Allocator, method: []const 
 
 fn uploadPrompt(ctx: *anyopaque, alloc: std.mem.Allocator, stage: []const u8, filename: []const u8, detail: []const u8) !void {
     const app: *App = @ptrCast(@alignCast(ctx));
-    const script = try @import("components/upload_prompt.zig").script(alloc, stage, filename, detail);
+    const script = try upload_prompt.script(alloc, stage, filename, detail);
     defer alloc.free(script);
     var params: std.json.ObjectMap = .empty;
     try params.put(alloc, "script", .{ .string = script });
@@ -469,8 +476,8 @@ pub const StoreBackend = enum { sqlite, file };
 /// Owns the concrete store backend behind the DataStore vtable, so App can hold
 /// either without a comptime-fixed type. Dispatches dataStore()/deinit.
 const StoreHolder = union(StoreBackend) {
-    sqlite: *@import("store/sqlite_store.zig").SqliteStore,
-    file: *@import("store/file_store.zig").FileStore,
+    sqlite: *sqlite_store.SqliteStore,
+    file: *file_store.FileStore,
 
     fn dataStore(self: StoreHolder) ds.DataStore {
         return switch (self) {
@@ -491,7 +498,7 @@ const StoreHolder = union(StoreBackend) {
 /// owned by this struct; call `deinit` to release them.
 pub const App = struct {
     alloc: std.mem.Allocator,
-    compatibility: @import("compat.zig").Profile = .moonraker,
+    compatibility: compat.Profile = .moonraker,
 
     core: *Core,
     dispatcher: *Dispatcher,
@@ -649,14 +656,14 @@ pub const App = struct {
         defer alloc.free(store_path);
         const db_store: StoreHolder = switch (db_backend) {
             .sqlite => blk: {
-                const SqliteStore = @import("store/sqlite_store.zig").SqliteStore;
+                const SqliteStore = sqlite_store.SqliteStore;
                 const store_ptr = try alloc.create(SqliteStore);
                 errdefer alloc.destroy(store_ptr);
                 store_ptr.* = try SqliteStore.open(aio, store_path);
                 break :blk .{ .sqlite = store_ptr };
             },
             .file => blk: {
-                const FileStore = @import("store/file_store.zig").FileStore;
+                const FileStore = file_store.FileStore;
                 const store_ptr = try alloc.create(FileStore);
                 errdefer alloc.destroy(store_ptr);
                 store_ptr.* = FileStore.open(aio, store_path) catch return error.BackendOpenFailed;
@@ -808,7 +815,7 @@ pub const App = struct {
             .gpa = alloc,
             .bus = bus,
             .conns = conns,
-            .usb_ids = try @import("components/usb_ids.zig").Ctx.init(alloc, aio, datadir, db_ctx.store),
+            .usb_ids = try usb_ids_component.Ctx.init(alloc, aio, datadir, db_ctx.store),
         };
         errdefer machine_ctx.deinit();
         try machine_ctx.loadAllowedServices(aio, datadir);
@@ -962,7 +969,7 @@ pub const App = struct {
         return app;
     }
 
-    pub fn setCompatibility(self: *App, profile: @import("compat.zig").Profile) void {
+    pub fn setCompatibility(self: *App, profile: compat.Profile) void {
         std.debug.assert(self.cfg == null);
         self.compatibility = profile;
         self.update_ctx.compatibility = profile;
@@ -1070,7 +1077,7 @@ pub const App = struct {
                 error.NoOption => 115200,
                 else => return err,
             }) orelse return error.InvalidConfig;
-            _ = try @import("components/serial.zig").Serial.baudToSpeed(baud);
+            _ = try serial_component.Serial.baudToSpeed(baud);
             self.td1_ctx.baud = baud;
         }
 
@@ -1966,7 +1973,7 @@ pub const App = struct {
             error.NoOption => false,
             else => return err,
         };
-        const protocol = try @import("components/mqtt_proto.zig").Protocol.parse(cfg.get("mqtt", "mqtt_protocol") orelse "v3.1.1");
+        const protocol = try mqtt_proto.Protocol.parse(cfg.get("mqtt", "mqtt_protocol") orelse "v3.1.1");
         const status_interval = if (cfg.hasOption("mqtt", "status_interval")) blk: {
             const value = try cfg.getFloat("mqtt", "status_interval");
             if (!std.math.isFinite(value) or value <= 0.25) return error.InvalidStatusInterval;

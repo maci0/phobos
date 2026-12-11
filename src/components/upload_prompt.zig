@@ -1,3 +1,6 @@
+//! Klippy `action:prompt_*` upload prompts for G-code 3MF preparation:
+//! sanitized stage/failure text sent as `gcode/script` via App.
+
 const std = @import("std");
 
 fn safeText(buffer: []u8, value: []const u8) []const u8 {

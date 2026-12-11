@@ -41,6 +41,7 @@ const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const clock = @import("../util/clock.zig");
 const notify = @import("../server/notify.zig");
+const print_config = @import("print_config.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -64,7 +65,7 @@ const startup_delay: std.Io.Duration = .fromSeconds(1);
 pub const max_queued_jobs: usize = 8192;
 
 pub const JobQueueCtx = struct {
-    print_config: @import("print_config.zig").PrintConfig = .{},
+    print_config: print_config.PrintConfig = .{},
     clock_io: std.Io,
     store: DataStore,
     bus: *NotifyBus,

@@ -834,18 +834,6 @@ pub const SqliteStore = struct {
         if (c.sqlite3_step(st) == c.SQLITE_ROW) return Error.BackendError;
     }
 
-    /// fsync a directory by path; see `util/dir_sync.zig` (shared with the
-    /// file backend so both publish durable renames).
-    pub fn syncDir(path: []const u8, io: std.Io) Error!void {
-        dir_sync.syncDir(path, io) catch return Error.BackendError;
-    }
-
-    /// fsync an already-open (checked) directory handle, so a rename,
-    /// link, or delete inside it survives power loss.
-    pub fn syncDirHandle(dir: std.Io.Dir, io: std.Io) Error!void {
-        dir_sync.syncHandle(dir, io) catch return Error.BackendError;
-    }
-
     /// Restore `src_path` over this database (Moonraker `restore_database`):
     /// attach the backup, swap namespace_store rows in one transaction.
     /// Caller removes the attached file after DETACH (deferred here).

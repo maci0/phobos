@@ -45,6 +45,7 @@ const RequestType = registry.RequestType;
 const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 const JobStateCtx = @import("job_state.zig").JobStateCtx;
 const sanitizePrintFilename = @import("print_config.zig").sanitizePrintFilename;
+const print_start = @import("print_start.zig");
 
 const print_config_component = @import("print_config.zig");
 pub const PrintConfig = print_config_component.PrintConfig;
@@ -277,7 +278,7 @@ pub fn handlePrintStart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // treats any error as a failed upload, so the repeat is a success.
     if (k.repeatPrint(printable)) return .{ .string = "ok" };
     if (self.job_state) |state| if (state.isActive()) return error.PrinterBusy;
-    return @import("print_start.zig").startPrint(k, printable, alloc, self.print_config) catch |err| switch (err) {
+    return print_start.startPrint(k, printable, alloc, self.print_config) catch |err| switch (err) {
         error.KlippyRequestFailed => return k.rejectClient(alloc, params),
         else => |e| return e,
     };
@@ -285,7 +286,7 @@ pub fn handlePrintStart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 
 /// Re-export: the implementation lives in `print_start.zig` so
 /// `file_manager` can start-or-queue without importing this endpoint module.
-pub const startPrint = @import("print_start.zig").startPrint;
+pub const startPrint = print_start.startPrint;
 
 fn klippyRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, method: []const u8, script: ?[]const u8) anyerror!std.json.Value {
     const self: *PrinterCtx = @ptrCast(@alignCast(ctx));

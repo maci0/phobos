@@ -60,6 +60,12 @@ const job_queue_component = @import("job_queue.zig");
 const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 const sqlite_store = @import("../store/sqlite_store.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const print_config = @import("print_config.zig");
+const print_start = @import("print_start.zig");
+const file_roots = @import("file_roots.zig");
+const gcode_3mf = @import("gcode_3mf.zig");
+const dir_sync = @import("../util/dir_sync.zig");
+const clock = @import("../util/clock.zig");
 
 const Registry = registry.Registry;
 const Dir = std.Io.Dir;
@@ -132,7 +138,7 @@ pub const FileCtx = struct {
     /// Klippy readiness for the loaded-file lock. Borrowed; set by the App.
     server_info: ?*ServerInfo = null,
     queue_gcode_uploads: bool = false,
-    print_config: @import("print_config.zig").PrintConfig = .{},
+    print_config: print_config.PrintConfig = .{},
     upload_prompt: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8) anyerror!void = null,
     upload_prompt_ctx: ?*anyopaque = null,
     /// Borrowed upload/select-to-print dependencies, wired by the App.
@@ -272,7 +278,7 @@ pub const FileCtx = struct {
 
     /// True when `root/rel` is an exclude or sits under one.
     pub fn pathExcluded(excludes: []const []const u8, root: []const u8, rel: []const u8) bool {
-        return @import("file_roots.zig").pathExcluded(excludes, root, rel);
+        return file_roots.pathExcluded(excludes, root, rel);
     }
 
     pub fn deinit(self: *FileCtx) void {
@@ -442,7 +448,7 @@ pub const FileCtx = struct {
         }
         const active = if (self.job_state) |state| state.isActive() else false;
         if (can_start and ready and !active) if (self.klippy) |klippy| {
-            if (@import("print_start.zig").startPrint(klippy, filename, alloc, self.print_config)) |_| {
+            if (print_start.startPrint(klippy, filename, alloc, self.print_config)) |_| {
                 return .{ .started = true };
             } else |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
@@ -502,10 +508,10 @@ pub const Resolved = struct {
         /// (see docs/BACKUP_RESTORE.md).
         pub fn sync(self: *Parent, io: std.Io) !void {
             // `dir` may be an O_PATH handle, which fsync rejects: reopen
-            // through /proc/self/fd, the same approach as SqliteStore.syncDir.
+            // through /proc/self/fd (see util/dir_sync.zig).
             var path_buf: [Dir.max_path_bytes]u8 = undefined;
             const real = try self.dir.realPath(io, &path_buf);
-            try @import("../util/dir_sync.zig").syncDir(path_buf[0..real], io);
+            try dir_sync.syncDir(path_buf[0..real], io);
         }
     };
 
@@ -1505,7 +1511,7 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
     if (requested.len == 0 or requested.len > zip_writer.Archive.max_entries) return error.InvalidParams;
     const store_only = (try webreq.optional(bool, params, "store_only")) orelse false;
     var timestamp_buf: [32]u8 = undefined;
-    const timestamp = @import("../util/clock.zig").iso8601(io, &timestamp_buf);
+    const timestamp = clock.iso8601(io, &timestamp_buf);
     const default_dest = try alloc.print("config/collection-{s}{s}{s}-{s}{s}{s}.zip", .{ timestamp[0..4], timestamp[5..7], timestamp[8..10], timestamp[11..13], timestamp[14..16], timestamp[17..19] });
     const dest = (try webreq.optional([]const u8, params, "dest")) orelse default_dest;
 
@@ -1676,7 +1682,7 @@ pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Reso
 /// Called off Core after the complete form has arrived. The source stays private.
 pub fn finishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, staged: *std.Io.File.Atomic, initial: Resolved, root: []const u8, path: []const u8, filename: []const u8, plate_index: ?[]const u8) !Resolved {
     const io = try ctx.requireIo();
-    const packaged = ctx.print_config.profile == .forge_x and std.mem.eql(u8, root, "gcodes") and @import("gcode_3mf.zig").isPackaged(filename);
+    const packaged = ctx.print_config.profile == .forge_x and std.mem.eql(u8, root, "gcodes") and gcode_3mf.isPackaged(filename);
     const requested = try std.fs.path.join(alloc, &.{ root, path, filename });
     const destination = try resolveRequestPath(ctx, alloc, requested);
     if (!packaged and std.mem.eql(u8, initial.abs, destination.abs)) {
@@ -1693,7 +1699,7 @@ pub fn finishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, staged: *std.Io.Fil
 /// Extracts or relocates the private source into a checked destination.
 pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.File, root: []const u8, path: []const u8, filename: []const u8, plate_index: ?[]const u8) !Resolved {
     const io = try ctx.requireIo();
-    const packaged = ctx.print_config.profile == .forge_x and std.mem.eql(u8, root, "gcodes") and @import("gcode_3mf.zig").isPackaged(filename);
+    const packaged = ctx.print_config.profile == .forge_x and std.mem.eql(u8, root, "gcodes") and gcode_3mf.isPackaged(filename);
     const name = if (packaged) filename[0 .. filename.len - 4] else filename;
     const requested = try std.fs.path.join(alloc, &.{ root, path, name });
     const resolved = try resolveRequestPath(ctx, alloc, requested);
@@ -1705,7 +1711,7 @@ pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.Fil
     var output = try parent.dir.createFileAtomic(io, parent.name, .{ .replace = true });
     defer output.deinit(io);
     if (packaged) {
-        try @import("gcode_3mf.zig").extract(io, source, output.file, plate_index);
+        try gcode_3mf.extract(io, source, output.file, plate_index);
         ctx.promptUpload(alloc, "stage", filename, "Processing G-code...");
     } else {
         var input_buffer: [32768]u8 = undefined;

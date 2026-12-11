@@ -610,7 +610,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     }
     if (entries.items.len <= max_backups) {
         if (reclaimed_staging) {
-            @import("../store/sqlite_store.zig").SqliteStore.syncDir(dir_path, io) catch |err|
+            dir_sync.syncDir(dir_path, io) catch |err|
                 std.debug.print("phobos: warning: backup directory sync after staging reclaim failed: {}\n", .{err});
         }
         return;
