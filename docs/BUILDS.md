@@ -113,7 +113,8 @@ ABI and FPU requirements, and the AD5X MIPS ISA/float ABI. It writes ELF reports
 preserving the recorded manifest. Building a selected subset replaces the
 manifest with that subset.
 
-`BUILD_JOBS` controls compiler parallelism (default 2), and
+`BUILD_JOBS` controls compiler parallelism (unset leaves zig uncapped, all
+cores; set it to cap), and
 `BUILD_TIMEOUT_SECONDS` bounds each build (default 600 seconds). The helper
 does not publish, deploy, run QEMU, or start a server. Separate install prefixes
 leave `zig-out/bin/phobos` unchanged.

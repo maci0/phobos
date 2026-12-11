@@ -128,6 +128,63 @@ assert sbom["dependencies"][0]["dependsOn"] == [sqlite["bom-ref"]]
 print("sbom sqlite entry OK:", ver, chash)
 PY
 
+step_start "every declared test file is collected by a running binary"
+# A test file reached by import is not a test collected: pytest collects by
+# directory + test_*.py pattern, and Zig collects only modules reachable from
+# the test root (main.zig refAllDecls). Guard both lists against silent drift
+# (fail, naming the orphan) instead of trusting the hand-kept lists below.
+uv run --locked python - <<'PY'
+import os, pathlib, re, subprocess, sys
+root = pathlib.Path(".")
+py_dirs = ["tools/api_scanner/tests", "tools/client_api_scanner/tests",
+           "tools/perf_harness/tests", "tools/release/tests"]
+on_disk = sorted(str(p) for p in root.rglob("test_*.py")
+                 if "vendor" not in p.parts and ".venv" not in p.parts
+                 and "__pycache__" not in p.parts)
+orphans = [p for p in on_disk if not any(p.startswith(d + "/") for d in py_dirs)]
+if orphans:
+    print("python test files in no pytest directory:", orphans, file=sys.stderr)
+    sys.exit(1)
+out = subprocess.run([sys.executable, "-m", "pytest", *py_dirs,
+                      "--collect-only", "-q", "--basetemp=.scratch/ci-collect"],
+                     capture_output=True, text=True)
+if out.returncode != 0:
+    print(out.stdout[-2000:], out.stderr[-2000:], file=sys.stderr)
+    sys.exit(1)
+collected_files = {line.split("::")[0].strip() for line in out.stdout.splitlines() if "::" in line}
+missing = [p for p in on_disk if p not in collected_files]
+if missing:
+    print("python test files collecting zero tests:", missing, file=sys.stderr)
+    sys.exit(1)
+print(f"python collected check OK: {len(on_disk)} files, "
+      f"{sum(1 for l in out.stdout.splitlines() if '::' in l)} tests")
+imp = re.compile(r'@import\("([^"]+)"\)')
+files = sorted(root.rglob("src/**/*.zig"))
+allset = {str(p) for p in files}
+graph = {}
+for fp in files:
+    outs = set()
+    for m in imp.finditer(fp.read_text(errors="ignore")):
+        rel = m.group(1)
+        if rel in ("builtin", "build_options", "root", "std"):
+            continue
+        outs.add(os.path.normpath(os.path.join(str(fp.parent), rel)))
+    graph[str(fp)] = outs
+seen, stack = set(), ["src/main.zig"]
+while stack:
+    cur = stack.pop()
+    if cur in seen:
+        continue
+    seen.add(cur)
+    stack.extend(graph.get(cur, ()))
+orphan_tests = [x for x in sorted(allset - seen)
+                if re.search(r"(?m)^\s*test\s", pathlib.Path(x).read_text(errors="ignore"))]
+if orphan_tests:
+    print("zig test files unreachable from src/main.zig:", orphan_tests, file=sys.stderr)
+    sys.exit(1)
+print(f"zig reachable check OK: {len(allset)} files, 0 unreachable test files")
+PY
+
 step_start "Python tests"
 # --durations=0 (all, not just 10): per-test times and every skip reason
 # reason land in the CI log, so a silently-gated test (e.g. vegeta missing,

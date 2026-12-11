@@ -18,6 +18,7 @@ sleep 6
 kill -0 "$SERVER_PID"
 
 printf 'commit: %s\n' "$(git rev-parse HEAD)"
+printf 'build mode: ReleaseFast\n'
 printf 'binary bytes: %s\n' "$(wc -c < "$BINARY" | tr -d ' ')"
 awk '/^(VmRSS|VmHWM|VmData|Threads):/' "/proc/$SERVER_PID/status"
 uv run --locked --offline python scripts/python-memory.py

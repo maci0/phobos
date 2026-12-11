@@ -20,7 +20,9 @@ cd -- "$BUILD_ROOT"
 
 PROFILES=(armv6-hardfp armv7-soft armv7-softfp-c armv7-hardfp cortex-a7-hardfp aarch64 x86_64 ad5x-mipsel)
 ZIG=${ZIG:-zig}
-BUILD_JOBS=${BUILD_JOBS:-2}
+# Unset BUILD_JOBS leaves zig uncapped (all cores); the former -j2 default
+# measured 12-23% slower cold with no recorded rationale (see check.sh).
+BUILD_JOBS=${BUILD_JOBS:-}
 BUILD_TIMEOUT_SECONDS=${BUILD_TIMEOUT_SECONDS:-600}
 OUTPUT=
 VERIFY_ONLY=false
@@ -37,7 +39,7 @@ Build every profile in ReleaseFast by default, or select profiles from:
 
 Outputs must stay below the checkout's ignored .scratch directory.
 --verify-only checks existing artifacts without compiling or executing them.
-ZIG selects the compiler (must report version 0.17.1); BUILD_JOBS defaults to 2; BUILD_TIMEOUT_SECONDS to 600.
+ZIG selects the compiler (must report version 0.17.1); BUILD_JOBS unset leaves zig uncapped (set it to cap); BUILD_TIMEOUT_SECONDS to 600.
 armv7-softfp-c uses VFPv3-D32 in C and software floating point in Zig.
 USAGE
 }
@@ -123,7 +125,7 @@ while (($#)); do
         *) SELECTED+=("$1"); shift ;;
     esac
 done
-[[ $BUILD_JOBS =~ ^[1-9][0-9]*$ ]] || fail 'BUILD_JOBS must be a positive integer'
+[[ -z $BUILD_JOBS || $BUILD_JOBS =~ ^[1-9][0-9]*$ ]] || fail 'BUILD_JOBS must be a positive integer or unset'
 [[ $BUILD_TIMEOUT_SECONDS =~ ^[1-9][0-9]*$ ]] || fail 'BUILD_TIMEOUT_SECONDS must be a positive integer'
 VERSION=
 version_pattern='^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"([A-Za-z0-9.+-]+)"'
@@ -174,7 +176,9 @@ for selected in "${SELECTED[@]}"; do
     if ! $VERIFY_ONLY; then
         mkdir -p -- "$prefix"
         printf 'building %s (%s, %s)\n' "$selected" "$TARGET" "$CPU"
-        if ! timeout "$BUILD_TIMEOUT_SECONDS" "$ZIG" build -Doptimize=ReleaseFast -Dtarget="$TARGET" -Dcpu="$CPU" -Dsoftfp="$SOFTFP" -j"$BUILD_JOBS" --prefix "$prefix" > "$prefix/build.log" 2>&1; then
+        jobs_flag=()
+        [[ -z $BUILD_JOBS ]] || jobs_flag=("-j$BUILD_JOBS")
+        if ! timeout "$BUILD_TIMEOUT_SECONDS" "$ZIG" build -Doptimize=ReleaseFast -Dtarget="$TARGET" -Dcpu="$CPU" -Dsoftfp="$SOFTFP" "${jobs_flag[@]}" --prefix "$prefix" > "$prefix/build.log" 2>&1; then
             cat "$prefix/build.log" >&2
             fail "$selected: build failed"
         fi
