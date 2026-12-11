@@ -334,8 +334,12 @@ pub const Observer = struct {
             return;
         }
         if (event.name.len == 0) {
-            // shortcut: externally replaced roots stop observation; restart to watch their replacement.
-            if (watch.path.len == 0 and event.mask & (linux.IN.DELETE_SELF | linux.IN.MOVE_SELF | linux.IN.UNMOUNT) != 0) return error.ObserverRootChanged;
+            if (watch.path.len == 0 and event.mask & (linux.IN.DELETE_SELF | linux.IN.MOVE_SELF | linux.IN.UNMOUNT) != 0) {
+                // Root replaced/deleted externally: rebuild its watch tree
+                // (updateRoot is the sibling path for registered-root changes).
+                try self.updateRoot(watch.root);
+                return;
+            }
             return;
         }
         if (!std.unicode.utf8ValidateSlice(event.name) or std.mem.eql(u8, event.name, ".") or std.mem.eql(u8, event.name, "..")) return;
@@ -594,7 +598,9 @@ test "file observer: bounded state checked links and disabled startup" {
     defer observer.deinit();
     try testing.expectEqual(@as(usize, 2), observer.watch_count);
     try testing.expectError(error.ObserverOverflow, observer.process(.{ .wd = -1, .mask = linux.IN.Q_OVERFLOW, .cookie = 0, .name = "" }));
-    try testing.expectError(error.ObserverRootChanged, observer.process(.{ .wd = observer.watches[0].wd, .mask = linux.IN.MOVE_SELF, .cookie = 0, .name = "" }));
+    const root_wd = observer.watches[0].wd;
+    try observer.process(.{ .wd = root_wd, .mask = linux.IN.MOVE_SELF, .cookie = 0, .name = "" });
+    try testing.expectEqual(@as(usize, 2), observer.watch_count);
     try testing.expect(!try observer.add(0, "escape"));
     const owned = try observer.ownPath("abc");
     defer observer.freePath(owned);

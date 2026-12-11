@@ -155,6 +155,131 @@ pub const FileStore = struct {
         return out.toOwnedSlice(arena);
     }
 
+    // --- database.py maintenance: compact / backup / restore -------------
+    // File backend has no pages to reclaim: compact sums live file sizes.
+    // Backup writes one JSON manifest {"<ns>": <file bytes as string>} style
+    // is avoided; instead dest is a directory-less archive file holding
+    // concatenated namespace JSON objects separated by markers is fragile.
+    // Simpler contract kept symmetric: backup/restore operate on a single
+    // archive file whose format is:
+    //   line 1: "phobos-db-backup-v1\n"
+    //   then records: "<ns_len> <byte_len>\n<ns><bytes>" where bytes are the
+    //   raw <ns>.json contents. Restore validates all records first, then
+    //   atomically replaces each namespace file (save()), deleting live
+    //   namespaces absent from the archive.
+
+    const backup_magic = "phobos-db-backup-v1\n";
+
+    fn dirSizeLocked(self: *FileStore) Error!i64 {
+        var total: i64 = 0;
+        var it = self.dir.iterate();
+        while (it.next(self.io) catch return Error.BackendError) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const st = self.dir.statFile(self.io, entry.name, .{}) catch return Error.BackendError;
+            total += @intCast(st.size);
+        }
+        return total;
+    }
+
+    pub fn compactDatabase(self: *FileStore, arena: std.mem.Allocator) Error!ds.Compaction {
+        _ = arena;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const size = try self.dirSizeLocked();
+        return .{ .previous_size = size, .new_size = size };
+    }
+
+    pub fn backupDatabase(self: *FileStore, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        // Collect namespace names first (iterate copy under lock).
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(arena);
+        var it = self.dir.iterate();
+        while (it.next(self.io) catch return Error.BackendError) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            try names.append(arena, try arena.dupe(u8, entry.name[0 .. entry.name.len - ".json".len]));
+        }
+        std.sort.pdq([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool { return std.mem.order(u8, a, b) == .lt; }
+        }.lt);
+        var cwd = std.Io.Dir.cwd();
+        var out = cwd.createFileAtomic(self.io, dest_path, .{ .replace = true }) catch return Error.BackendError;
+        defer out.deinit(self.io);
+        var buf: [8192]u8 = undefined;
+        var w = out.file.writer(self.io, &buf);
+        w.interface.writeAll(backup_magic) catch return Error.BackendError;
+        for (names.items) |ns| {
+            const fname = try fileName(arena, ns);
+            const bytes = self.dir.readFileAlloc(self.io, fname, arena, .limited(max_file)) catch return Error.BackendError;
+            var hdr: [64]u8 = undefined;
+            const h = std.mem.print(&hdr, "{d} {d}\n", .{ ns.len, bytes.len }) catch return Error.BackendError;
+            w.interface.writeAll(h) catch return Error.BackendError;
+            w.interface.writeAll(ns) catch return Error.BackendError;
+            w.interface.writeAll(bytes) catch return Error.BackendError;
+        }
+        w.flush() catch return Error.BackendError;
+        out.file.sync(self.io) catch return Error.BackendError;
+        out.replace(self.io) catch return Error.BackendError;
+    }
+
+    pub fn restoreDatabase(self: *FileStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var cwd = std.Io.Dir.cwd();
+        const data = cwd.readFileAlloc(self.io, src_path, arena, .limited(max_file * 64)) catch return Error.BackendError;
+        if (!std.mem.startsWith(u8, data, backup_magic)) return Error.BackendError;
+        var rest = data[backup_magic.len..];
+        const Rec = struct { ns: []const u8, bytes: []const u8 };
+        var recs: std.ArrayList(Rec) = .empty;
+        defer recs.deinit(arena);
+        var restored_names: std.ArrayList([]const u8) = .empty;
+        defer restored_names.deinit(arena);
+        while (rest.len > 0) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse return Error.BackendError;
+            const hdr = rest[0..nl];
+            var parts = std.mem.splitScalar(u8, hdr, ' ');
+            const ns_len_s = parts.next() orelse return Error.BackendError;
+            const byt_len_s = parts.next() orelse return Error.BackendError;
+            if (parts.next() != null) return Error.BackendError;
+            const ns_len = std.fmt.parseInt(usize, ns_len_s, 10) catch return Error.BackendError;
+            const byt_len = std.fmt.parseInt(usize, byt_len_s, 10) catch return Error.BackendError;
+            if (ns_len == 0 or ns_len > 4096 or byt_len > max_file) return Error.BackendError;
+            rest = rest[nl + 1 ..];
+            if (rest.len < ns_len + byt_len) return Error.BackendError;
+            const ns = rest[0..ns_len];
+            const bytes = rest[ns_len .. ns_len + byt_len];
+            // Validate namespace + JSON object before any mutation.
+            _ = try fileName(arena, ns);
+            const v = json.parseFromSliceLeaky(json.Value, arena, bytes, .{}) catch return Error.BackendError;
+            if (v != .object) return Error.BackendError;
+            try recs.append(arena, .{ .ns = try arena.dupe(u8, ns), .bytes = bytes });
+            try restored_names.append(arena, try arena.dupe(u8, ns));
+            rest = rest[ns_len + byt_len ..];
+        }
+        // Remove live namespaces absent from archive, then replace present ones.
+        var existing: std.ArrayList([]const u8) = .empty;
+        defer existing.deinit(arena);
+        var it = self.dir.iterate();
+        while (it.next(self.io) catch return Error.BackendError) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+            try existing.append(arena, try arena.dupe(u8, entry.name[0 .. entry.name.len - ".json".len]));
+        }
+        for (existing.items) |ns| {
+            var present = false;
+            for (recs.items) |r| if (std.mem.eql(u8, r.ns, ns)) { present = true; break; };
+            if (!present) {
+                const fname = try fileName(arena, ns);
+                self.dir.deleteFile(self.io, fname) catch return Error.BackendError;
+            }
+        }
+        for (recs.items) |r| {
+            const v = json.parseFromSliceLeaky(json.Value, arena, r.bytes, .{}) catch return Error.BackendError;
+            try self.save(arena, r.ns, v.object);
+        }
+        return .{ .restored_tables = try restored_names.toOwnedSlice(arena) };
+    }
+
     // --- DataStore vtable adapter -----------------------------------------
 
     pub fn dataStore(self: *FileStore) ds.DataStore {
@@ -168,6 +293,9 @@ pub const FileStore = struct {
         .deleteItem = vtDeleteItem,
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
+        .compactDatabase = vtCompactDatabase,
+        .backupDatabase = vtBackupDatabase,
+        .restoreDatabase = vtRestoreDatabase,
     };
 
     fn vtGetItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key) Error!?json.Value {
@@ -187,6 +315,15 @@ pub const FileStore = struct {
     }
     fn vtGetNamespace(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value {
         return getNamespace(@ptrCast(@alignCast(ctx)), arena, namespace);
+    }
+    fn vtCompactDatabase(ctx: *anyopaque, arena: std.mem.Allocator) Error!ds.Compaction {
+        return compactDatabase(@ptrCast(@alignCast(ctx)), arena);
+    }
+    fn vtBackupDatabase(ctx: *anyopaque, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
+        return backupDatabase(@ptrCast(@alignCast(ctx)), arena, dest_path);
+    }
+    fn vtRestoreDatabase(ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
+        return restoreDatabase(@ptrCast(@alignCast(ctx)), arena, src_path);
     }
 };
 

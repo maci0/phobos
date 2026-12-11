@@ -297,6 +297,13 @@ pub fn deletePath(
 pub const HistoryJob = struct { key: []const u8, val: json.Value };
 pub const HistoryPage = struct { limit: i64, start: i64, ascending: bool };
 
+/// Result of a VACUUM compact (Moonraker `compact_database`).
+pub const Compaction = struct { previous_size: i64, new_size: i64 };
+
+/// Result of a restore (Moonraker `restore_database`): namespaces whose
+/// rows were replaced, rebuilt from `backup/<filename>` by the caller.
+pub const RestoreInfo = struct { restored_tables: [][]const u8 };
+
 pub const VTable = struct {
     getItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!?json.Value,
     insertItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key, value: json.Value) Error!void,
@@ -306,6 +313,12 @@ pub const VTable = struct {
     getNamespace: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value,
     /// Optional unfiltered history page. Null selects the namespace fallback.
     getHistoryPage: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob = null,
+    /// Optional VACUUM compact / backup / restore (database.py). Null on
+    /// backends without a native equivalent; the file backend implements
+    /// all three over its per-namespace JSON files.
+    compactDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error!Compaction = null,
+    backupDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void = null,
+    restoreDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!RestoreInfo = null,
 };
 
 pub const DataStore = struct {
@@ -333,6 +346,19 @@ pub const DataStore = struct {
     pub fn getHistoryPage(self: DataStore, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob {
         const get_page = self.vtable.getHistoryPage orelse return null;
         return get_page(self.ctx, arena, page);
+    }
+    pub fn compactDatabase(self: DataStore, arena: std.mem.Allocator) Error!?Compaction {
+        const op = self.vtable.compactDatabase orelse return null;
+        return try op(self.ctx, arena);
+    }
+    pub fn backupDatabase(self: DataStore, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!?void {
+        const op = self.vtable.backupDatabase orelse return null;
+        try op(self.ctx, arena, dest_path);
+        return {};
+    }
+    pub fn restoreDatabase(self: DataStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!?RestoreInfo {
+        const op = self.vtable.restoreDatabase orelse return null;
+        return try op(self.ctx, arena, src_path);
     }
 };
 

@@ -26,12 +26,12 @@
 //! Response shapes match Moonraker exactly:
 //!   list    → {"namespaces": [...], "backups": [...]}
 //!   item    → {"namespace": "ns", "key": "k", "value": <v>}
-//!   compact → {"old_size": 0, "new_size": 0}  (stub)
-//!   backup  → {"backup_path": ""}             (stub)
-//!   restore → {"status": "ok"}                (stub)
+//!   compact → {"previous_size": N, "new_size": N}
+//!   backup  → {"filename": ..., "backup_path": ...}
+//!   restore → {"restored_tables": [...]}
 //!
-//! NOTE: compact/backup/restore are registered with faithful response shapes.
-//! The underlying compact/backup/restore operations are stubs.
+//! compact/backup/restore run the store backend's native operation
+//! (SQLite VACUUM / online backup API; file-backend JSON archive).
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");
@@ -41,6 +41,8 @@ const webreq = @import("../json/params.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
+const jsonrpc = @import("../jsonrpc.zig");
+const clock_util = @import("../util/clock.zig");
 
 // ---------------------------------------------------------------------------
 // Namespace access policy (mirrors database.py defaults)
@@ -75,6 +77,21 @@ pub fn isProtected(namespace: []const u8) bool {
 pub const DbCtx = struct {
     store: DataStore,
     registered_namespaces: []const []const u8 = &.{},
+    /// Threaded io for backup/restore file work; tests use testing.io.
+    io: ?std.Io = null,
+    /// Data directory (`<data_path>/backup/database/` holds backups);
+    /// borrowed from App.datadir. Empty in unit tests → backups land in
+    /// a caller-set absolute dir via `backup_dir` instead.
+    data_path: []const u8 = "",
+    /// Override backup directory (tests). When set, wins over data_path.
+    backup_dir: ?[]const u8 = null,
+    printing_check: ?*const fn (*anyopaque) bool = null,
+    printing_ctx: ?*anyopaque = null,
+
+    pub fn isPrinting(self: *DbCtx) bool {
+        const f = self.printing_check orelse return false;
+        return f(self.printing_ctx.?);
+    }
 };
 
 fn namespaceListed(c: *DbCtx, alloc: std.mem.Allocator, policy: []const u8, namespace: []const u8) !bool {
@@ -158,8 +175,7 @@ fn handleListImpl(
         if (!exists) try visible.append(alloc, ns);
     }
 
-    // Backups: stub (no SQLite backup dir in phobos).
-    const backups: []const []const u8 = &.{};
+    const backups = try listBackups(c, alloc);
     return buildListResponse(alloc, visible.items, backups);
 }
 
@@ -318,7 +334,6 @@ fn requestKey(value: std.json.Value, segments: *[ds.max_key_segments][]const u8)
 // ---------------------------------------------------------------------------
 // /debug/database/table (GET)
 // ---------------------------------------------------------------------------
-// Stub: compact/backup/restore not implemented. Registered for API-surface coverage.
 
 pub fn handleTableDebug(_: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const table = try webreq.required([]const u8, params, "table");
@@ -328,37 +343,140 @@ pub fn handleTableDebug(_: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     return .{ .object = obj };
 }
 
+extern "c" fn phobos_local_strftime(seconds: i64, buffer: [*]u8, capacity: usize, format: [*:0]const u8) usize;
+
+fn backupDir(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
+    if (c.backup_dir) |d| return d;
+    if (c.data_path.len == 0) return error.BackendError;
+    return std.fs.path.join(alloc, &.{ c.data_path, "backup", "database" });
+}
+
+fn ensureBackupDir(io: std.Io, dir: []const u8) !void {
+    var d = std.Io.Dir.cwd().createDirPathOpen(io, dir, .{}) catch return error.BackendError;
+    d.close(io);
+}
+
+/// `<data>/backup/database/` entries (databases only, like Moonraker listing
+/// `files` that end in the source name; phobos keeps backup databases and
+/// file-backend archives there). Missing dir → empty list.
+fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
+    const io = c.io orelse return &.{};
+    const dir_path = backupDir(c, alloc) catch return &.{};
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch return out.toOwnedSlice(alloc)) |entry| {
+        const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
+        if (kind != .file) continue;
+        if (std.mem.indexOfScalar(u8, entry.name, '/') != null) continue;
+        try out.append(alloc, try alloc.dupe(u8, entry.name));
+    }
+    std.sort.pdq([]const u8, out.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool { return std.mem.order(u8, a, b) == .lt; }
+    }.lt);
+    return out.toOwnedSlice(alloc);
+}
+
+fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, msg: []const u8) !void {
+    if (!c.isPrinting()) return;
+    if (params == .object and params.object.contains("_method")) {
+        try jsonrpc.setErrorReply(alloc, params, .bad_request, msg);
+        return error.UpstreamRequestFailed;
+    }
+    return error.PrinterBusy;
+}
+
 // ---------------------------------------------------------------------------
 // /server/database/compact (POST)
 // ---------------------------------------------------------------------------
-// Stub: SQLite VACUUM equivalent. Returns shape matching Moonraker.
 
-pub fn handleCompact(_: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try printingRefusal(c, alloc, params, "Cannot compact database while printing");
+    const res = (try c.store.compactDatabase(alloc)) orelse return error.BackendError;
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "old_size", .{ .integer = 0 });
-    try obj.put(alloc, "new_size", .{ .integer = 0 });
+    try obj.put(alloc, "previous_size", .{ .integer = res.previous_size });
+    try obj.put(alloc, "new_size", .{ .integer = res.new_size });
     return .{ .object = obj };
 }
 
 // ---------------------------------------------------------------------------
 // /server/database/backup (POST + DELETE)
 // ---------------------------------------------------------------------------
-// Stub: SQLite backup. Returns shape matching Moonraker.
 
-pub fn handleBackup(_: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+pub fn handleBackup(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    const verb = (try webreq.optional([]const u8, params, "_method")) orelse "POST";
+    if (std.mem.eql(u8, verb, "DELETE")) return handleDeleteBackup(c, params, alloc);
+    return handlePostBackup(c, params, alloc);
+}
+
+fn defaultBackupFilename(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
+    var timebuf: [64]u8 = undefined;
+    const secs = clock_util.wallSecondsInt((c.io orelse return error.BackendError));
+    const n = phobos_local_strftime(secs, &timebuf, timebuf.len, "%Y%m%d-%H%M%S");
+    // phobos_local_strftime is also used by timelapse (linked via local_time.c
+    // in the main binary); unit builds link it too (build.zig test module).
+    const stamp = timebuf[0..n];
+    if (n == 0) {
+        var buf2: [32]u8 = undefined;
+        const s = clock_util.iso8601((c.io orelse return error.BackendError), &buf2);
+        _ = s;
+        return alloc.print("backup-{d}", .{secs});
+    }
+    return alloc.print("backup_{s}", .{stamp});
+}
+
+fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    try printingRefusal(c, alloc, params, "Cannot backup database while printing");
+    const dir_path = try backupDir(c, alloc);
+    try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
+    const filename = (try webreq.optional([]const u8, params, "filename")) orelse try defaultBackupFilename(c, alloc);
+    if (filename.len == 0 or std.mem.indexOfScalar(u8, filename, '/') != null or std.mem.indexOfScalar(u8, filename, 0) != null) return error.InvalidParams;
+    // Moonraker appends source name only in its own listing confusion; we keep
+    // filename verbatim so restore/delete address the same path.
+    const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const dest_z = try alloc.dupeSentinel(u8, dest, 0);
+    _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "backup_path", .{ .string = "" });
+    try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
+    try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
+    return .{ .object = obj };
+}
+
+fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const filename = try webreq.required([]const u8, params, "filename");
+    if (filename.len == 0 or std.mem.indexOfScalar(u8, filename, '/') != null or std.mem.indexOfScalar(u8, filename, 0) != null) return error.InvalidParams;
+    const dir_path = try backupDir(c, alloc);
+    const path = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    std.Io.Dir.cwd().deleteFile((c.io orelse return error.BackendError), path) catch |err| switch (err) {
+        error.FileNotFound => return error.NotFound,
+        else => return error.BackendError,
+    };
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
+    try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, path) });
     return .{ .object = obj };
 }
 
 // ---------------------------------------------------------------------------
 // /server/database/restore (POST)
 // ---------------------------------------------------------------------------
-// Stub: SQLite restore. Returns shape matching Moonraker.
 
-pub fn handleRestore(_: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try printingRefusal(c, alloc, params, "Cannot restore database while printing");
+    const filename = try webreq.required([]const u8, params, "filename");
+    if (filename.len == 0 or std.mem.indexOfScalar(u8, filename, '/') != null or std.mem.indexOfScalar(u8, filename, 0) != null) return error.InvalidParams;
+    const dir_path = try backupDir(c, alloc);
+    const src = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const src_z = try alloc.dupeSentinel(u8, src, 0);
+    const info = (try c.store.restoreDatabase(alloc, src_z)) orelse return error.BackendError;
+    var arr: std.json.Array = .init(alloc);
+    for (info.restored_tables) |name| try arr.append(.{ .string = name });
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "status", .{ .string = "ok" });
+    try obj.put(alloc, "restored_tables", .{ .array = arr });
     return .{ .object = obj };
 }
 
@@ -411,7 +529,7 @@ pub fn registerDatabase(reg: *Registry, ctx: *DbCtx) !void {
 
     // ---- /server/database/compact ----
     try reg.registerEndpoint(
-        .{ .path = "/server/database/compact", .methods = &.{.POST} },
+        .{ .path = "/server/database/compact", .methods = &.{.POST}, .off_core = true },
         c,
         handleCompact,
     );
@@ -420,14 +538,14 @@ pub fn registerDatabase(reg: *Registry, ctx: *DbCtx) !void {
     // POST + DELETE in one call → multi-verb → "server.database.post_backup"
     // and "server.database.delete_backup".
     try reg.registerEndpoint(
-        .{ .path = "/server/database/backup", .methods = &.{ .POST, .DELETE } },
+        .{ .path = "/server/database/backup", .methods = &.{ .POST, .DELETE }, .off_core = true },
         c,
         handleBackup,
     );
 
     // ---- /server/database/restore ----
     try reg.registerEndpoint(
-        .{ .path = "/server/database/restore", .methods = &.{.POST} },
+        .{ .path = "/server/database/restore", .methods = &.{.POST}, .off_core = true },
         c,
         handleRestore,
     );
@@ -891,29 +1009,59 @@ test "handleGetItem: no key → whole namespace returned" {
     try testing.expectError(error.InvalidParams, handleGetItem(@ptrCast(&ctx), try mkParams(a, "{\"namespace\":\"wholens\",\"key\":1}"), a));
 }
 
-test "handleCompact: response shape" {
+test "handleCompact: response shape has previous_size/new_size" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const result = try handleCompact(undefined, .null, a);
-    try testing.expectEqual(@as(i64, 0), result.object.get("old_size").?.integer);
-    try testing.expectEqual(@as(i64, 0), result.object.get("new_size").?.integer);
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io };
+    const result = try handleCompact(@ptrCast(&ctx), .null, a);
+    try testing.expect(result.object.get("previous_size").?.integer >= 0);
+    try testing.expect(result.object.get("new_size").?.integer >= 0);
+    try testing.expect(result.object.get("old_size") == null);
 }
 
-test "handleBackup: response shape" {
+test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const result = try handleBackup(undefined, .null, a);
-    try testing.expect(result.object.get("backup_path") != null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
+    const bk = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\"}"), a);
+    try testing.expectEqualStrings("bak1", bk.object.get("filename").?.string);
+    try testing.expect(std.mem.endsWith(u8, bk.object.get("backup_path").?.string, "bak1"));
+    const listed = try handleList(@ptrCast(&ctx), .null, a);
+    try testing.expectEqual(@as(usize, 1), listed.object.get("backups").?.array.items.len);
+    _ = try sqlite.deleteItem(a, "moonraker", "k1");
+    const rs = try handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\"}"), a);
+    try testing.expectEqual(@as(usize, 1), rs.object.get("restored_tables").?.array.items.len);
+    try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
+    const del = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a);
+    try testing.expectEqualStrings("bak1", del.object.get("filename").?.string);
+    try testing.expectError(error.NotFound, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a));
+    try testing.expectError(error.BackendError, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"missing\"}"), a));
 }
 
-test "handleRestore: response shape" {
+test "handleCompact/backup/restore: refused while printing" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const result = try handleRestore(undefined, .null, a);
-    try testing.expect(result.object.get("status") != null);
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    const always = struct {
+        fn yes(_: *anyopaque) bool { return true; }
+    }.yes;
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = "/nonexistent-backup-dir/phobos-test", .printing_check = always };
+    ctx.printing_ctx = @ptrCast(&ctx);
+    try testing.expectError(error.PrinterBusy, handleCompact(@ptrCast(&ctx), .null, a));
+    try testing.expectError(error.PrinterBusy, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"x\"}"), a));
 }
 
 test "handleTableDebug: stub returns table_name + empty rows" {
@@ -942,7 +1090,6 @@ test "isForbidden/isProtected match database.py defaults" {
 
 test "registerDatabase: wires expected routes and JSON-RPC methods" {
     const alloc = testing.allocator;
-    const jsonrpc = @import("../jsonrpc.zig");
 
     var d = jsonrpc.Dispatcher.init(alloc);
     defer d.deinit();

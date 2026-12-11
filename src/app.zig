@@ -657,7 +657,7 @@ pub const App = struct {
             },
         };
         errdefer db_store.deinit(alloc);
-        db_ctx.* = .{ .store = db_store.dataStore() };
+        db_ctx.* = .{ .store = db_store.dataStore(), .io = aio, .data_path = datadir };
 
         // --- History context ---
         const history_ctx = try alloc.create(HistoryCtx);
@@ -686,6 +686,8 @@ pub const App = struct {
         // Cross-wire: JobState → History + JobQueue for state-change events.
         job_state_ctx.history = history_ctx;
         job_state_ctx.job_queue = job_queue_ctx;
+        db_ctx.printing_check = JobStateCtx.isActiveErased;
+        db_ctx.printing_ctx = job_state_ctx;
 
         // Mark any jobs left "in_progress" from a previous run as interrupted.
         history_ctx.markInterruptedJobs() catch |err|

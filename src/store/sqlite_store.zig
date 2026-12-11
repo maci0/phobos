@@ -532,6 +532,129 @@ pub const SqliteStore = struct {
         return .{ .object = top };
     }
 
+    // --- database.py maintenance: compact / backup / restore -------------
+
+    fn scalarPragmaInt(self: *SqliteStore, comptime name: []const u8) Error!i64 {
+        const stmt = try self.prepare("PRAGMA " ++ name);
+        defer _ = c.sqlite3_finalize(stmt);
+        const rc = c.sqlite3_step(stmt);
+        if (rc != c.SQLITE_ROW) return Error.BackendError;
+        return c.sqlite3_column_int64(stmt, 0);
+    }
+
+    fn fileSizeLocked(self: *SqliteStore) Error!i64 {
+        return (try self.scalarPragmaInt("page_count")) * (try self.scalarPragmaInt("page_size"));
+    }
+
+    /// VACUUM the database (Moonraker `compact_database`).
+    pub fn compactDatabase(self: *SqliteStore, arena: std.mem.Allocator) Error!ds.Compaction {
+        _ = arena;
+        self.lockRmw();
+        defer self.unlockRmw();
+        if (self.namespace_list_stmt) |s| { _ = c.sqlite3_finalize(s); self.namespace_list_stmt = null; }
+        if (self.table_exists_stmt) |s| { _ = c.sqlite3_finalize(s); self.table_exists_stmt = null; }
+        if (self.record_get_stmt) |s| { _ = c.sqlite3_finalize(s); self.record_get_stmt = null; }
+        const previous = self.fileSizeLocked() catch 0;
+        try self.execSql("VACUUM;");
+        const new_size = self.fileSizeLocked() catch previous;
+        return .{ .previous_size = previous, .new_size = new_size };
+    }
+
+    /// Online backup to `dest_path` (Moonraker `backup_database`).
+    pub fn backupDatabase(self: *SqliteStore, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
+        _ = arena;
+        self.lockRmw();
+        defer self.unlockRmw();
+        var dest_db: ?*c.sqlite3 = null;
+        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
+        if (c.sqlite3_open_v2(dest_path.ptr, &dest_db, flags, null) != c.SQLITE_OK) {
+            if (dest_db) |d| _ = c.sqlite3_close_v2(d);
+            return Error.BackendError;
+        }
+        const dest = dest_db.?;
+        defer _ = c.sqlite3_close_v2(dest);
+        const backup = c.sqlite3_backup_init(dest, "main", self.db, "main") orelse return Error.BackendError;
+        defer _ = c.sqlite3_backup_finish(backup);
+        var rc = c.sqlite3_backup_step(backup, -1);
+        if (rc != c.SQLITE_DONE) {
+            var tries: usize = 0;
+            while ((rc == 5 or rc == 6) and tries < 20) : (tries += 1) {
+                rc = c.sqlite3_backup_step(backup, -1);
+                if (rc == c.SQLITE_DONE) break;
+            }
+            if (rc != c.SQLITE_DONE) return Error.BackendError;
+        }
+    }
+
+    /// Restore `src_path` over this database (Moonraker `restore_database`):
+    /// attach the backup, swap namespace_store rows in one transaction.
+    /// Caller removes the attached file after DETACH (deferred here).
+    pub fn restoreDatabase(self: *SqliteStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
+        self.lockRmw();
+        defer self.unlockRmw();
+        if (self.namespace_list_stmt) |s| { _ = c.sqlite3_finalize(s); self.namespace_list_stmt = null; }
+        if (self.table_exists_stmt) |s| { _ = c.sqlite3_finalize(s); self.table_exists_stmt = null; }
+        if (self.record_get_stmt) |s| { _ = c.sqlite3_finalize(s); self.record_get_stmt = null; }
+        {
+            const attach = try self.prepare("ATTACH DATABASE ?1 AS backup");
+            defer _ = c.sqlite3_finalize(attach);
+            if (c.sqlite3_bind_text(attach, 1, src_path.ptr, @intCast(src_path.len), c.SQLITE_TRANSIENT) != c.SQLITE_OK) return Error.BackendError;
+            const rc = c.sqlite3_step(attach);
+            if (rc != c.SQLITE_DONE) return Error.BackendError;
+        }
+        defer self.execSql("DETACH DATABASE backup;") catch {};
+        if (!try self.hasTableIn("backup", "namespace_store")) return Error.BackendError;
+        if (!try self.tableHasColumns("namespace_store", &.{ "namespace", "key", "value" })) return Error.BackendError;
+        var restored: std.ArrayList([]const u8) = .empty;
+        defer restored.deinit(arena);
+        {
+            const stmt = try self.prepare("SELECT DISTINCT namespace FROM backup.namespace_store ORDER BY namespace");
+            defer _ = c.sqlite3_finalize(stmt);
+            var rc = c.sqlite3_step(stmt);
+            while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
+                const name = colTextRaw(stmt, 0) orelse return Error.BackendError;
+                try restored.append(arena, try arena.dupe(u8, name));
+            }
+            if (rc != c.SQLITE_DONE) return Error.BackendError;
+        }
+        errdefer self.execSql("ROLLBACK;") catch {};
+        try self.execSql("BEGIN IMMEDIATE;");
+        errdefer self.execSql("ROLLBACK;") catch {};
+        try self.execSql("DELETE FROM namespace_store;");
+        try self.execSql("INSERT INTO namespace_store(namespace,key,value) SELECT namespace,key,value FROM backup.namespace_store;");
+        try self.execSql("COMMIT;");
+        const tables = try restored.toOwnedSlice(arena);
+        return .{ .restored_tables = tables };
+    }
+
+    fn hasTableIn(self: *SqliteStore, schema: []const u8, table: []const u8) Error!bool {
+        var buf: [256]u8 = undefined;
+        const sql = std.mem.print(&buf, "SELECT 1 FROM {s}.sqlite_master WHERE type='table' AND name=?1 LIMIT 1", .{schema}) catch return Error.BackendError;
+        const stmt = try self.prepare(sql);
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, table);
+        const rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_ROW) return true;
+        if (rc == c.SQLITE_DONE) return false;
+        return Error.BackendError;
+    }
+
+    fn tableHasColumns(self: *SqliteStore, table: []const u8, cols: []const []const u8) Error!bool {
+        const stmt = try self.prepare("SELECT name FROM pragma_table_info(?1)");
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, table);
+        var present: usize = 0;
+        var rc = c.sqlite3_step(stmt);
+        while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
+            const n = colTextRaw(stmt, 0) orelse continue;
+            for (cols) |col| {
+                if (std.mem.eql(u8, n, col)) { present += 1; break; }
+            }
+        }
+        if (rc != c.SQLITE_DONE) return Error.BackendError;
+        return present == cols.len;
+    }
+
     // --- DataStore vtable adapter -----------------------------------------
 
     pub fn dataStore(self: *SqliteStore) ds.DataStore {
@@ -546,6 +669,9 @@ pub const SqliteStore = struct {
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
         .getHistoryPage = vtGetHistoryPage,
+        .compactDatabase = vtCompactDatabase,
+        .backupDatabase = vtBackupDatabase,
+        .restoreDatabase = vtRestoreDatabase,
     };
 
     fn vtGetItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key) Error!?json.Value {
@@ -568,6 +694,15 @@ pub const SqliteStore = struct {
     }
     fn vtGetHistoryPage(ctx: *anyopaque, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
         return getHistoryPage(@ptrCast(@alignCast(ctx)), arena, page);
+    }
+    fn vtCompactDatabase(ctx: *anyopaque, arena: std.mem.Allocator) Error!ds.Compaction {
+        return compactDatabase(@ptrCast(@alignCast(ctx)), arena);
+    }
+    fn vtBackupDatabase(ctx: *anyopaque, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
+        return backupDatabase(@ptrCast(@alignCast(ctx)), arena, dest_path);
+    }
+    fn vtRestoreDatabase(ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
+        return restoreDatabase(@ptrCast(@alignCast(ctx)), arena, src_path);
     }
 };
 

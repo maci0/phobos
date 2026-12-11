@@ -6,6 +6,7 @@
 
 pub const sqlite3 = opaque {};
 pub const sqlite3_stmt = opaque {};
+pub const sqlite3_backup = opaque {};
 
 // Result codes.
 pub const SQLITE_OK: c_int = 0;
@@ -46,3 +47,8 @@ pub extern "c" fn sqlite3_column_blob(stmt: ?*sqlite3_stmt, iCol: c_int) ?*const
 pub extern "c" fn sqlite3_column_text(stmt: ?*sqlite3_stmt, iCol: c_int) ?[*:0]const u8;
 pub extern "c" fn sqlite3_column_int64(stmt: ?*sqlite3_stmt, iCol: c_int) i64;
 pub extern "c" fn sqlite3_column_double(stmt: ?*sqlite3_stmt, iCol: c_int) f64;
+
+pub extern "c" fn sqlite3_backup_init(dest: ?*sqlite3, destName: [*:0]const u8, source: ?*sqlite3, sourceName: [*:0]const u8) ?*sqlite3_backup;
+pub extern "c" fn sqlite3_backup_step(backup: ?*sqlite3_backup, nPage: c_int) c_int;
+pub extern "c" fn sqlite3_backup_finish(backup: ?*sqlite3_backup) c_int;
+pub extern "c" fn sqlite3_close_v2(db: ?*sqlite3) c_int;

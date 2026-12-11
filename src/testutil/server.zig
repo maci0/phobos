@@ -816,7 +816,7 @@ test "database: POST to protected namespace (moonraker) returns error" {
     try std.testing.expect(parsed.value.object.get("error") != null);
 }
 
-test "database: POST /server/database/compact returns old_size and new_size" {
+test "database: POST /server/database/compact returns previous_size and new_size" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);
     defer ts.stop();
@@ -827,7 +827,7 @@ test "database: POST /server/database/compact returns old_size and new_size" {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("old_size") != null);
+    try std.testing.expect(result.object.get("previous_size") != null);
     try std.testing.expect(result.object.get("new_size") != null);
 }
 
