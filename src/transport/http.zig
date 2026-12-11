@@ -2125,6 +2125,53 @@ test "an oversized body gets 413 and the connection closes before its remainder"
     try std.testing.expect(closes);
 }
 
+test "fuzz streaming multipart upload: mutated forms never crash or publish partials" {
+    // Streaming upload has no socket-free entry point, so fuzz through the
+    // live TestServer socket, seeded from a valid multipart form so the
+    // boundary, disposition, file-part and publish paths are reached.
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const alloc = std.testing.allocator;
+            const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+            defer ts.stop();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const valid =
+                "--upload\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\ngcodes\r\n" ++
+                "--upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fuzz.gcode\"\r\n\r\nG28\n" ++
+                "\r\n--upload--\r\n";
+            const mode = smith.valueRangeAtMostWithHash(u8, 0, 3, 0);
+            const pos = smith.valueRangeAtMostWithHash(u16, 0, @intCast(valid.len - 1), 1);
+            const span_len = smith.valueRangeAtMostWithHash(u16, 0, 32, 2);
+            var scratch: [32]u8 = undefined;
+            smith.bytesWithHash(&scratch, 3);
+            var body: std.Io.Writer.Allocating = .init(a);
+            try body.writer.writeAll(valid[0..pos]);
+            try body.writer.writeAll(scratch[0..span_len]);
+            try body.writer.writeAll(valid[@min(valid.len, pos +| span_len)..]);
+            const wire = if (mode == 3) blk: {
+                const keep = smith.valueRangeAtMostWithHash(u16, 0, @intCast(body.written().len), 4);
+                break :blk body.written()[0..keep];
+            } else body.written();
+            const resp = ts.postJson(a, "/server/files/upload", wire) catch |err| switch (err) {
+                error.Timeout => return error.Timeout,
+                else => return,
+            };
+            const parsed = std.json.parseFromSlice(std.json.Value, a, resp, .{}) catch return error.FuzzUploadNotJson;
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value == .object);
+            if (parsed.value.object.get("error")) |e| {
+                try std.testing.expect(e == .object and e.object.get("code") != null);
+                try std.testing.expectError(error.FileNotFound, ts.tmp.dir.access(ts.io, "gcodes/fuzz.gcode", .{}));
+            } else {
+                const item = parsed.value.object.get("result").?.object.get("item").?;
+                try std.testing.expectEqualStrings("gcodes", item.object.get("root").?.string);
+            }
+        }
+    }.run, .{});
+}
+
 test "a multipart boundary longer than RFC 2046 allows is refused" {
     const TestServer = @import("../testutil/server.zig").TestServer;
     const ts = try TestServer.init(std.testing.allocator);

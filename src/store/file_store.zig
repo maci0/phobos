@@ -596,6 +596,51 @@ test "FileStore: getHistoryPage pages hex keys in numeric order" {
     try testing.expectEqualStrings("000001", via_vt[0].key);
 }
 
+test "fuzz FileStore restore: mutated archives never crash or mutate on error" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const io = testing.io;
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const dir = try std.fs.path.join(a, &.{ root, "db" });
+            const dest = try std.fs.path.join(a, &.{ root, "snap" });
+            const dest_z = try a.dupeSentinel(u8, dest, 0);
+            var fs = try FileStore.open(io, dir);
+            defer fs.deinit();
+            try fs.insertItem(a, "keep", "k", .{ .integer = 41 });
+            try fs.backupDatabase(a, dest_z);
+            const valid = try std.Io.Dir.cwd().readFileAlloc(io, dest, a, .limited(8192));
+            var bytes: [2048]u8 = undefined;
+            @memset(&bytes, 0);
+            @memcpy(bytes[0..valid.len], valid);
+            const pos = smith.valueRangeAtMost(u16, 0, @intCast(bytes.len - 1));
+            const span = smith.valueRangeAtMostWithHash(u16, 0, 24, 1);
+            smith.bytesWithHash(bytes[pos..][0..span], 2);
+            const len = if (smith.value(bool)) smith.valueRangeAtMost(u16, 0, @intCast(bytes.len)) else @as(u16, @intCast(valid.len));
+            const crafted = bytes[0..len];
+            const crafted_path = try std.fs.path.join(a, &.{ root, "crafted" });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = crafted_path, .data = crafted });
+            const src_z = try a.dupeSentinel(u8, crafted_path, 0);
+            try fs.insertItem(a, "keep", "k", .{ .integer = 99 });
+            try fs.insertItem(a, "extra", "k", .{ .integer = 3 });
+            if (fs.restoreDatabase(a, src_z)) |info| {
+                for (info.restored_tables) |ns| {
+                    const ns_z = try a.dupeSentinel(u8, ns, 0);
+                    _ = try fs.getNamespace(a, ns_z);
+                }
+            } else |err| {
+                try testing.expectEqual(Error.BackendError, err);
+                try testing.expectEqual(@as(i64, 99), (try fs.getItem(a, "keep", "k")).?.integer);
+                try testing.expectEqual(@as(i64, 3), (try fs.getItem(a, "extra", "k")).?.integer);
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz FileStore: arbitrary namespace/key stays inside the directory" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
