@@ -13,6 +13,14 @@ case "$(uname -m)" in
     *) echo 'CI requires Linux x86-64 or AArch64' >&2; exit 1 ;;
 esac
 [[ $(uname -s) == Linux ]]
+# GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$@"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$@"; }
+else
+    echo 'setup-ci-zig.sh: required command missing: sha256sum (or shasum)' >&2; exit 1
+fi
 archive="zig-$arch-linux-0.17.1.tar.xz"
 directory="$BUILD_ROOT/.scratch/toolchains"
 toolchain="$directory/zig-$arch-linux-0.17.1"
@@ -21,7 +29,7 @@ mkdir -p "$directory"
 # repeated local runs — and any future cache restore — skip the download.
 if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]]; then
     curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
-    printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256sum --check
+    printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256 --check
     tar -xJf "$directory/$archive" -C "$directory"
     [[ $("$toolchain/zig" version) == 0.17.1 ]]
 fi

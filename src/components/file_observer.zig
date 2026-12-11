@@ -80,7 +80,18 @@ const Event = struct {
     fn take(input: *[]const u8) !?Event {
         if (input.len == 0) return null;
         if (input.len < @sizeOf(linux.inotify_event)) return error.InvalidEvent;
-        const header = std.mem.bytesToValue(linux.inotify_event, input.*[0..@sizeOf(linux.inotify_event)]);
+        // Kernel inotify records are native-endian but unaligned inside the
+        // read buffer (header+name length varies); decode fields explicitly
+        // instead of bytesToValue, which requires natural alignment and
+        // traps on strict-alignment targets (ARM/MIPS without fixups).
+        const header_bytes = input.*[0..@sizeOf(linux.inotify_event)];
+        const header: linux.inotify_event = .{
+            .wd = @bitCast(std.mem.readInt(u32, header_bytes[0..4], .native)),
+            .mask = std.mem.readInt(u32, header_bytes[4..8], .native),
+            .cookie = std.mem.readInt(u32, header_bytes[8..12], .native),
+            .len = std.mem.readInt(u32, header_bytes[12..16], .native),
+        };
+        comptime std.debug.assert(@sizeOf(linux.inotify_event) == 16);
         const rest = input.*[@sizeOf(linux.inotify_event)..];
         if (header.len > rest.len) return error.InvalidEvent;
         const padded = rest[0..header.len];

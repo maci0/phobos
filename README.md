@@ -151,6 +151,7 @@ cd .scratch/install-v0.7.0
 curl -fLO https://github.com/maci0/phobos/releases/download/v0.7.0/phobos-v0.7.0-arm-linux-musleabihf
 curl -fLO https://github.com/maci0/phobos/releases/download/v0.7.0/SHA256SUMS
 grep '  phobos-v0.7.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
+# On BSD/macOS (no GNU sha256sum), use: ... | shasum -a 256 --check -
 ```
 
 ### Run on a Forge-X printer

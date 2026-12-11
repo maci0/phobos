@@ -10,6 +10,14 @@ case "$(uname -m)" in
     *) echo 'vegeta install requires Linux x86-64 or AArch64' >&2; exit 1 ;;
 esac
 [[ $(uname -s) == Linux ]]
+# GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$@"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$@"; }
+else
+    echo 'install-vegeta.sh: required command missing: sha256sum (or shasum)' >&2; exit 1
+fi
 
 version=12.13.0
 archive="vegeta_${version}_linux_${arch}.tar.gz"
@@ -18,7 +26,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 --output "$tmp/$archive" "$url"
-printf '%s  %s\n' "$checksum" "$tmp/$archive" | sha256sum --check
+printf '%s  %s\n' "$checksum" "$tmp/$archive" | sha256 --check
 tar -xzf "$tmp/$archive" -C "$tmp"
 mkdir -p "${VEGETA_INSTALL_DIR:-/usr/local/bin}"
 install -m 0755 "$tmp/vegeta" "${VEGETA_INSTALL_DIR:-/usr/local/bin}/vegeta"

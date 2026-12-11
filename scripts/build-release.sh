@@ -30,6 +30,16 @@ SELECTED=()
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
+# SHA-256 tool: GNU sha256sum on Linux; BSD/macOS ship shasum(1) instead
+# (feature-probed once, not by OS name — BusyBox sha256sum also works).
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$@"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$@"; }
+else
+    fail "required command missing: sha256sum (or shasum)"
+fi
+
 usage() {
     cat <<'USAGE'
 Usage: scripts/build-release.sh [--output DIR] [--verify-only] [PROFILE ...]
@@ -136,7 +146,7 @@ done < build.zig.zon
 [[ -n $VERSION ]] || fail 'package version not found'
 ((${#SELECTED[@]})) || SELECTED=("${PROFILES[@]}")
 for selected in "${SELECTED[@]}"; do profile "$selected"; done
-for tool in readelf sha256sum realpath timeout; do command -v "$tool" >/dev/null || fail "required command missing: $tool"; done
+for tool in readelf realpath timeout; do command -v "$tool" >/dev/null || fail "required command missing: $tool"; done
 ZIG_VERSION=
 if ! $VERIFY_ONLY; then
     command -v "$ZIG" >/dev/null || fail "compiler not found: $ZIG"
@@ -203,7 +213,7 @@ for selected in "${SELECTED[@]}"; do
         $recorded || fail "$selected: checksum is not recorded"
     else
         readelf -hW -lW -AW -- "$binary" > "$OUTPUT/$ASSET.elf.txt"
-        (cd -- "$OUTPUT" && sha256sum -- "$ASSET") >> "$manifest"
+        (cd -- "$OUTPUT" && sha256 -- "$ASSET") >> "$manifest"
         printf '%s\t%s\t%s\t%s\t%s\n' "$selected" "$TARGET" "$CPU" "$SOFTFP" "$ASSET" >> "$metadata"
     fi
     printf 'verified %s\n' "$ASSET"
@@ -213,5 +223,5 @@ if ! $VERIFY_ONLY; then
     mv -- "$metadata" "$OUTPUT/profiles.tsv"
     mv -- "$buildinfo" "$OUTPUT/buildinfo.txt"
 fi
-(cd -- "$OUTPUT" && sha256sum --check SHA256SUMS)
+(cd -- "$OUTPUT" && sha256 --check SHA256SUMS)
 printf 'artifacts: %s\n' "$OUTPUT"

@@ -56,6 +56,14 @@ command -v uv >/dev/null 2>&1 || fail "uv not found. Install uv (https://docs.as
 command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck) — CI installs it too."
 command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep) — CI installs it too."
 command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq) — the perf-harness smoke step needs it."
+# GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$@"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$@"; }
+else
+    fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum — the SQLite hash step needs it."
+fi
 
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version). Set ZIG to the pinned toolchain (scripts/setup-ci-zig.sh fetches it into .scratch/toolchains/)."
@@ -128,7 +136,7 @@ step_start "zig test build.zig (build-policy tests)"
 zig test -target native-native-musl build.zig
 
 step_start "SQLite amalgamation hashes"
-(cd vendor/sqlite && sha256sum --check SHA256SUMS)
+(cd vendor/sqlite && sha256 --check SHA256SUMS)
 
 step_start "Release SBOM sqlite entry matches vendored sources"
 uv run --locked python - <<'PY'
