@@ -118,12 +118,67 @@ pub const SqliteStore = struct {
             std.debug.print("phobos: warning: sqlite PRAGMA foreign_keys=ON failed: {}\n", .{err});
         try self.execSql(
             \\CREATE TABLE IF NOT EXISTS namespace_store (
-            \\    namespace TEXT NOT NULL,
-            \\    key TEXT NOT NULL,
-            \\    value record NOT NULL,
+            \\    namespace TEXT NOT NULL CHECK (length(namespace) > 0),
+            \\    key TEXT NOT NULL CHECK (length(key) > 0),
+            \\    value record NOT NULL CHECK (length(value) > 0),
             \\    PRIMARY KEY (namespace, key)
             \\);
         );
+        // Migrate a pre-CHECK table in place (CREATE IF NOT EXISTS above is
+        // a no-op for it): rebuild under the tx below, copying only rows
+        // that satisfy the CHECKs (see the guarded WHERE) so a legacy DB
+        // with empty rows still opens instead of failing on data a
+        // constraint cannot retroactively reject; dropped rows are warned.
+        // A wrong-shape table skips the rebuild entirely.
+        // Foreign keys are ON on this connection: namespace_store is never
+        // a FK parent in this schema, so the rebuild cannot orphan rows.
+        const need_rebuild = blk: {
+            const stmt = try self.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='namespace_store'");
+            defer _ = c.sqlite3_finalize(stmt);
+            if (c.sqlite3_step(stmt) != c.SQLITE_ROW) break :blk false;
+            const sql = colTextRaw(stmt, 0) orelse break :blk false;
+            if (std.mem.containsAtLeast(u8, sql, 1, "CHECK") or std.mem.containsAtLeast(u8, sql, 1, "check") or std.mem.containsAtLeast(u8, sql, 1, "Check")) break :blk false;
+            // A wrong-shape table (restore tests/models recreate it) must
+            // not fail open: restoreDatabase refuses it later instead.
+            const cols = try tableColumnsIn(&self, "main", "namespace_store");
+            defer freeColumnNames(cols);
+            break :blk containsStr(cols, "namespace") and containsStr(cols, "key") and containsStr(cols, "value");
+        };
+        if (need_rebuild) {
+            // Guarded copy: INSERT..SELECT with the CHECK predicates in
+            // WHERE so a violating legacy row is skipped, never blocking
+            // open. Count rows first — a partial copy must be visible, so
+            // warn rather than silently drop.
+            const total_stmt = try self.prepare("SELECT count(*) FROM namespace_store");
+            if (c.sqlite3_step(total_stmt) != c.SQLITE_ROW) { _ = c.sqlite3_finalize(total_stmt); return Error.BackendError; }
+            const total = c.sqlite3_column_int64(total_stmt, 0);
+            _ = c.sqlite3_finalize(total_stmt);
+            try self.execSql("BEGIN IMMEDIATE;");
+            errdefer self.execSql("ROLLBACK;") catch |err|
+                std.debug.print("phobos: warning: namespace_store rebuild rollback failed: {}\n", .{err});
+            try self.execSql(
+                \\CREATE TABLE namespace_store_new (
+                \\    namespace TEXT NOT NULL CHECK (length(namespace) > 0),
+                \\    key TEXT NOT NULL CHECK (length(key) > 0),
+                \\    value record NOT NULL CHECK (length(value) > 0),
+                \\    PRIMARY KEY (namespace, key)
+                \\);
+            );
+            try self.execSql(
+                \\INSERT INTO namespace_store_new(namespace,key,value)
+                \\SELECT namespace,key,value FROM namespace_store
+                \\WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0;
+            );
+            const kept_stmt = try self.prepare("SELECT count(*) FROM namespace_store_new");
+            if (c.sqlite3_step(kept_stmt) != c.SQLITE_ROW) { _ = c.sqlite3_finalize(kept_stmt); return Error.BackendError; }
+            const kept = c.sqlite3_column_int64(kept_stmt, 0);
+            _ = c.sqlite3_finalize(kept_stmt);
+            try self.execSql("DROP TABLE namespace_store;");
+            try self.execSql("ALTER TABLE namespace_store_new RENAME TO namespace_store;");
+            try self.execSql("COMMIT;");
+            if (kept != total)
+                std.debug.print("phobos: warning: namespace_store schema migration dropped {d} empty/invalid row(s) of {d}; remaining rows kept\n", .{ total - kept, total });
+        }
         return self;
     }
 
@@ -2200,6 +2255,50 @@ test "fuzz SqliteStore history keys: arbitrary job keys never panic" {
             };
         }
     }.run, .{});
+}
+
+test "SqliteStore: CHECK rejects empty namespace/key/value; legacy table migrates in place" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
+    // Legacy pre-CHECK schema (as an older phobos/Moonraker DB has it), with
+    // one valid row and one empty-namespace row that violates the new CHECK.
+    {
+        var legacy = try SqliteStore.open(io, path);
+        try legacy.execSql("DROP TABLE namespace_store;");
+        try legacy.execSql("CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL, value record NOT NULL, PRIMARY KEY (namespace, key));");
+        try legacy.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'717100000000000000');");
+        try legacy.execSql("INSERT INTO namespace_store VALUES ('','bad',x'00');");
+        legacy.deinit();
+    }
+    // Reopen migrates: valid row survives, empty row is dropped (warned),
+    // and the CHECK now enforces at the DB level.
+    var s = try SqliteStore.open(io, path);
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try testing.expectEqual(@as(i64, 113), (try s.getItem(a, "demo", "k")).?.integer);
+    }
+    try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('','k',x'00');"));
+    try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('ns','',x'00');"));
+    try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('ns','k',x'');"));
+    // Reopen is a no-op (table already carries CHECKs).
+    s.deinit();
+    var s2 = try SqliteStore.open(io, path);
+    defer s2.deinit();
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try testing.expectEqual(@as(usize, 1), (try s2.listNamespaces(a)).len);
+    }
 }
 
 test "SqliteStore: insert/get/update/delete + persistence (in-file)" {
