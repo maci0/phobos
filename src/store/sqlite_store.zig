@@ -65,8 +65,23 @@ pub const SqliteStore = struct {
         // — we encode/decode the blobs ourselves — but keeps the schema identical).
         self.execSql("PRAGMA journal_mode=WAL;") catch |err|
             std.debug.print("phobos: warning: sqlite PRAGMA journal_mode=WAL failed: {} — reduced crash-safety\n", .{err});
-        self.execSql("PRAGMA synchronous=NORMAL;") catch |err|
-            std.debug.print("phobos: warning: sqlite PRAGMA synchronous=NORMAL failed: {}\n", .{err});
+        const wal_ok = blk: {
+            const stmt = (self.prepare("PRAGMA journal_mode") catch break :blk false);
+            defer _ = c.sqlite3_finalize(stmt);
+            if (c.sqlite3_step(stmt) != c.SQLITE_ROW) break :blk false;
+            const mode = colTextRaw(stmt, 0) orelse break :blk false;
+            break :blk std.mem.eql(u8, mode, "wal") or std.mem.eql(u8, mode, "memory");
+        };
+        if (wal_ok) {
+            self.execSql("PRAGMA synchronous=NORMAL;") catch |err|
+                std.debug.print("phobos: warning: sqlite PRAGMA synchronous=NORMAL failed: {}\n", .{err});
+        } else {
+            // Without WAL, synchronous=NORMAL can lose committed transactions
+            // on power loss; FULL is the rollback-journal durability mode.
+            std.debug.print("phobos: warning: sqlite WAL unavailable \u{2014} using synchronous=FULL\n", .{});
+            self.execSql("PRAGMA synchronous=FULL;") catch |err|
+                std.debug.print("phobos: warning: sqlite PRAGMA synchronous=FULL failed: {}\n", .{err});
+        }
         // Block (up to 5s) on a contended lock instead of failing a write
         // immediately with SQLITE_BUSY → BackendError. Covers WAL checkpoints
         // and any concurrent reader holding the DB momentarily.
@@ -592,6 +607,12 @@ pub const SqliteStore = struct {
                 return Error.BackendError;
             }
             const dest = dest_db.?;
+            // Close on every error path below (destOk/verifyIntegrity `try`s);
+            // the success path closes explicitly and clears this guard.
+            var dest_closed = false;
+            defer {
+                if (!dest_closed) _ = c.sqlite3_close_v2(dest);
+            }
             try destOk(dest, "PRAGMA journal_mode=DELETE;");
             const backup = c.sqlite3_backup_init(dest, "main", self.db, "main") orelse return Error.BackendError;
             var rc = c.sqlite3_backup_step(backup, -1);
@@ -604,14 +625,17 @@ pub const SqliteStore = struct {
             }
             const finish_rc = c.sqlite3_backup_finish(backup);
             if (rc != c.SQLITE_DONE or finish_rc != c.SQLITE_OK or c.sqlite3_errcode(dest) != c.SQLITE_OK) {
-                _ = c.sqlite3_close_v2(dest);
                 return Error.BackendError;
             }
             // Remove any stale WAL/sidecars left by an earlier aborted temp
             // file; the publish below is a single database file.
             try destOk(dest, "PRAGMA wal_checkpoint(TRUNCATE);");
             try verifyIntegrity(dest);
-            if (c.sqlite3_close_v2(dest) != c.SQLITE_OK) return Error.BackendError;
+            if (c.sqlite3_close_v2(dest) != c.SQLITE_OK) {
+                dest_closed = true;
+                return Error.BackendError;
+            }
+            dest_closed = true;
             // fsync the closed file through a fresh std.Io handle: closing
             // flushed SQLite's caches; this sync makes the bytes durable
             // before the atomic rename publishes them.
@@ -681,7 +705,7 @@ pub const SqliteStore = struct {
         }
         defer self.execSql("DETACH DATABASE backup;") catch {};
         if (!try self.hasTableIn("backup", "namespace_store")) return Error.BackendError;
-        if (!try self.tableHasColumns("namespace_store", &.{ "namespace", "key", "value" })) return Error.BackendError;
+        if (!try self.tableHasColumns("backup", "namespace_store", &.{ "namespace", "key", "value" })) return Error.BackendError;
         var restored: std.ArrayList([]const u8) = .empty;
         defer restored.deinit(arena);
         {
@@ -716,8 +740,12 @@ pub const SqliteStore = struct {
         return Error.BackendError;
     }
 
-    fn tableHasColumns(self: *SqliteStore, table: []const u8, cols: []const []const u8) Error!bool {
-        const stmt = try self.prepare("SELECT name FROM pragma_table_info(?1)");
+    fn tableHasColumns(self: *SqliteStore, schema: []const u8, table: []const u8, cols: []const []const u8) Error!bool {
+        // Schema-qualified: unqualified pragma_table_info reads `main`, which
+        // would validate the live table instead of the attached backup.
+        var buf: [256]u8 = undefined;
+        const sql = std.mem.print(&buf, "SELECT name FROM {s}.pragma_table_info(?1)", .{schema}) catch return Error.BackendError;
+        const stmt = try self.prepare(sql);
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, table);
         var present: usize = 0;
@@ -1767,6 +1795,41 @@ test "SqliteStore: reads Moonraker job_history/job_totals tables (drop-in compat
     try testing.expectEqual(@as(f64, 2.0), totals.get("total_jobs").?.float);
     try testing.expectEqual(@as(f64, 52.5), totals.get("total_filament_used").?.float);
     try testing.expectEqual(@as(f64, 150.0), totals.get("longest_job").?.float); // uses maximum col
+}
+
+test "SqliteStore restore validates the attached backup, not the live schema" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const live_path = try std.fs.path.join(a, &.{ root, "live.db" });
+    const src_path = try std.fs.path.join(a, &.{ root, "src.db" });
+    var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
+    defer live.deinit();
+    try live.insertItem(a, "demo", "k", .{ .integer = 7 });
+    // Backup file with a namespace_store of the wrong shape: restore must
+    // refuse it (the live table is well-formed, so an unqualified
+    // pragma_table_info would wrongly accept it) and leave data intact.
+    {
+        var bad = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
+        try bad.execSql("DROP TABLE namespace_store; CREATE TABLE namespace_store (wrong TEXT); INSERT INTO namespace_store VALUES ('x');");
+        bad.deinit();
+    }
+    try testing.expectError(Error.BackendError, live.restoreDatabase(a, try a.dupeSentinel(u8, src_path, 0)));
+    try testing.expectEqual(@as(i64, 7), (try live.getItem(a, "demo", "k")).?.integer);
+    // A well-formed backup restores in one transaction.
+    {
+        var good = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
+        try good.execSql("DROP TABLE namespace_store; CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL, value record NOT NULL, PRIMARY KEY (namespace,key)); INSERT INTO namespace_store VALUES ('demo','k',x'717100000000000000');");
+        good.deinit();
+    }
+    const info = try live.restoreDatabase(a, try a.dupeSentinel(u8, src_path, 0));
+    try testing.expectEqual(@as(usize, 1), info.restored_tables.len);
+    try testing.expectEqualStrings("demo", info.restored_tables[0]);
+    try testing.expectEqual(@as(i64, 113), (try live.getItem(a, "demo", "k")).?.integer);
 }
 
 test "fuzz SqliteStore record decode: arbitrary bytes never crash" {

@@ -255,17 +255,28 @@ pub const FileStore = struct {
             _ = try fileName(arena, ns);
             const v = json.parseFromSliceLeaky(json.Value, arena, bytes, .{}) catch return Error.BackendError;
             if (v != .object) return Error.BackendError;
+            // A repeated namespace would apply twice and report twice;
+            // reject the archive before any mutation.
+            for (recs.items) |r| {
+                if (std.mem.eql(u8, r.ns, ns)) return Error.BackendError;
+            }
             try recs.append(arena, .{ .ns = try arena.dupe(u8, ns), .bytes = bytes });
             try restored_names.append(arena, try arena.dupe(u8, ns));
             rest = rest[ns_len + byt_len ..];
         }
-        // Remove live namespaces absent from archive, then replace present ones.
         var existing: std.ArrayList([]const u8) = .empty;
         defer existing.deinit(arena);
         var it = self.dir.iterate();
         while (it.next(self.io) catch return Error.BackendError) |entry| {
             if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
             try existing.append(arena, try arena.dupe(u8, entry.name[0 .. entry.name.len - ".json".len]));
+        }
+        // Replace archived namespaces first (each save is atomic), then
+        // delete live namespaces absent from the archive: a failed save
+        // must not leave the store missing data the archive never replaced.
+        for (recs.items) |r| {
+            const v2 = json.parseFromSliceLeaky(json.Value, arena, r.bytes, .{}) catch return Error.BackendError;
+            try self.save(arena, r.ns, v2.object);
         }
         for (existing.items) |ns| {
             var present = false;
@@ -277,10 +288,6 @@ pub const FileStore = struct {
                 const fname = try fileName(arena, ns);
                 self.dir.deleteFile(self.io, fname) catch return Error.BackendError;
             }
-        }
-        for (recs.items) |r| {
-            const v = json.parseFromSliceLeaky(json.Value, arena, r.bytes, .{}) catch return Error.BackendError;
-            try self.save(arena, r.ns, v.object);
         }
         return .{ .restored_tables = try restored_names.toOwnedSlice(arena) };
     }
@@ -417,6 +424,43 @@ test "FileStore: a namespace cannot leave the database directory" {
     try testing.expectError(Error.InvalidKey, fs.getItem(a, "../escape", "k"));
     try testing.expectError(Error.InvalidKey, fs.getNamespace(a, "a/b"));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "escape.json", .{}));
+}
+
+test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dir = try std.fs.path.join(a, &.{ root, "db" });
+    const dest = try std.fs.path.join(a, &.{ root, "snap" });
+    const dest_z = try a.dupeSentinel(u8, dest, 0);
+    var fs = try FileStore.open(io, dir);
+    defer fs.deinit();
+    try fs.insertItem(a, "keep", "k", .{ .integer = 1 });
+    try fs.insertItem(a, "got", "k", .{ .integer = 2 });
+    try fs.backupDatabase(a, dest_z);
+    // Live store drifts: archived namespace replaced, live-only one dies on restore.
+    try fs.insertItem(a, "keep", "k", .{ .integer = 9 });
+    try fs.insertItem(a, "extra", "k", .{ .integer = 3 });
+    const info = try fs.restoreDatabase(a, dest_z);
+    try testing.expectEqual(@as(usize, 2), info.restored_tables.len);
+    try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
+    try testing.expect((try fs.getItem(a, "extra", "k")) == null);
+    try testing.expectEqual(@as(usize, 0), (try fs.getNamespace(a, "extra")).object.count());
+    // A hand-built archive repeating a namespace is rejected before mutation,
+    // with existing data untouched.
+    var dup: std.ArrayList(u8) = .empty;
+    try dup.appendSlice(a, FileStore.backup_magic);
+    const rec = "4 8\nkeep{\"k\":1}";
+    try dup.appendSlice(a, rec);
+    try dup.appendSlice(a, rec);
+    const dup_path = try std.fs.path.join(a, &.{ root, "dup" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dup_path, .data = dup.items });
+    try testing.expectError(Error.BackendError, fs.restoreDatabase(a, try a.dupeSentinel(u8, dup_path, 0)));
+    try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
 }
 
 test "fuzz FileStore: arbitrary namespace/key stays inside the directory" {
