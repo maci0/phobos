@@ -710,11 +710,11 @@ pub const SqliteStore = struct {
         const tmp_z = try arena.dupeSentinel(u8, tmp_path, 0);
         std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => std.log.warn("sqlite backup staging {s} removal failed: {s}", .{ tmp_path, @errorName(err) }),
+            else => std.debug.print("phobos: warning: sqlite backup staging {s} removal failed: {s}\n", .{ tmp_path, @errorName(err) }),
         };
         errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => std.log.warn("sqlite backup staging {s} cleanup failed: {s}", .{ tmp_path, @errorName(err) }),
+            else => std.debug.print("phobos: warning: sqlite backup staging {s} cleanup failed: {s}\n", .{ tmp_path, @errorName(err) }),
         };
         {
             var dest_db: ?*c.sqlite3 = null;

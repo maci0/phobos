@@ -3,15 +3,19 @@
 #
 # Proves a backup file can be opened by the current engine and contains
 # the expected namespaces, without touching the live data directory:
-# the backup is restored into a scratch database (SQLite ATTACH swap,
-# mirroring SqliteStore.restoreDatabase) or, for the file backend,
-# unpacked and JSON-validated record by record (mirroring
-# FileStore.restoreDatabase validation).
+# for SQLite the namespace rows are swapped into a scratch database
+# (mirroring SqliteStore.restoreDatabase); for the file backend the
+# archive records are streamed and JSON-validated one by one
+# (mirroring FileStore.restoreDatabase validation).
 #
 # Exit 0 = backup verified. Non-zero = do not rely on this backup.
 # This script never writes to the live datadir or the backup itself;
-# scratch files live in a mktemp dir removed on exit. It needs only
-# python3 (std-lib sqlite3 + json) — no daemon, port, or Klippy needed.
+# the SQLite scratch copy lives in a mktemp dir removed on exit (the
+# file-backend path streams records and needs no scratch). It needs
+# only python3 (std-lib sqlite3 + json) — no daemon, port, or Klippy.
+# Record caps mirror the daemon's FileStore limits (64 MiB per
+# namespace file, 64 records' worth per archive) so a hostile or
+# truncated archive is rejected, not loaded whole into memory.
 #
 # Usage:
 #   scripts/verify-backup-restore.sh <backup-file> [expected-namespace ...]
@@ -21,9 +25,10 @@
 #   scripts/verify-backup-restore.sh /path/to/backup moonraker history authorized_users
 #
 # With no expected namespaces, every namespace found is listed and at
-# least one must be present for the SQLite path. Run this after taking
-# a backup, after every upgrade, and on a schedule (see
-# docs/BACKUP_RESTORE.md "Verification").
+# least one must be present. Run this after taking a backup, after
+# every upgrade, and on a schedule (see docs/BACKUP_RESTORE.md
+# "Verification"); scripts/check.sh also runs it against fabricated
+# backups of both backends on every CI run.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -56,82 +61,92 @@ if [[ -n "$perms" ]]; then
 fi
 
 BACKUP_FILE="$backup" EXPECTED_NS="${expected[*]:-}" python3 - <<'PY'
-import json, os, sqlite3, sys
+import json, os, sqlite3, sys, tempfile, urllib.parse
 
 path = os.environ["BACKUP_FILE"]
 expected = os.environ.get("EXPECTED_NS", "").split()
+
+# Mirror FileStore.max_file / max_backup (src/store/file_store.zig):
+# 64 MiB per namespace record, 64 records' worth per archive.
+MAX_FILE = 64 * 1024 * 1024
+MAX_BACKUP = MAX_FILE * 64
+MAGIC = b"phobos-db-backup-v1\n"
 
 def fail(msg):
     print(f"verify-backup-restore: FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
 
-with open(path, "rb") as fh:
-    head = fh.read(64 * 1024)
-    fh.seek(0)
-    raw = fh.read()
-
-if not head:
+size = os.path.getsize(path)
+if size == 0:
     fail("backup file is empty (zero-byte artifact — treat as no backup)")
 
-MAGIC = b"phobos-db-backup-v1\n"
+with open(path, "rb") as fh:
+    head = fh.read(len(MAGIC))
 
-if raw.startswith(MAGIC):
-    # File-backend archive: validate every record before trusting any,
-    # mirroring FileStore.restoreDatabase (magic, bounded header,
-    # namespace without '/' or NUL, JSON-object payload, no repeats).
-    rest = raw[len(MAGIC):]
+if head == MAGIC:
+    kind = "file-backend archive"
+    if size > MAX_BACKUP:
+        fail(f"file-backend archive is {size} bytes, over the daemon cap of {MAX_BACKUP}; current phobos would refuse this restore")
+    # Stream records one at a time (bounded header + per-record
+    # payload), mirroring FileStore.restoreDatabase validation
+    # without loading the whole archive into memory.
     namespaces = []
     seen = set()
-    while rest:
-        nl = rest.find(b"\n")
-        if nl < 0:
-            fail("file-backend archive: truncated record header")
-        parts = rest[:nl].split(b" ")
-        if len(parts) != 2:
-            fail("file-backend archive: malformed record header")
-        try:
+    with open(path, "rb") as fh:
+        fh.read(len(MAGIC))
+        while True:
+            line = fh.readline(64)
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                fail("file-backend archive: truncated or over-long record header")
+            parts = line[:-1].split(b" ")
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+                fail("file-backend archive: malformed record header")
             ns_len, byt_len = int(parts[0]), int(parts[1])
-        except ValueError:
-            fail("file-backend archive: non-numeric record header")
-        if ns_len == 0 or ns_len > 4096 or byt_len > 64 * 1024 * 1024:
-            fail("file-backend archive: record length out of bounds")
-        rest = rest[nl + 1:]
-        if len(rest) < ns_len + byt_len:
-            fail("file-backend archive: truncated record payload")
-        ns = rest[:ns_len].decode("utf-8", "surrogateescape")
-        payload = rest[ns_len:ns_len + byt_len]
-        if "/" in ns or "\x00" in ns:
-            fail(f"file-backend archive: namespace {ns!r} escapes the store dir")
-        if ns in seen:
-            fail(f"file-backend archive: repeated namespace {ns!r}")
-        seen.add(ns)
-        try:
-            value = json.loads(payload.decode("utf-8"))
-        except Exception:
-            fail(f"file-backend archive: namespace {ns!r} is not valid JSON")
-        if not isinstance(value, dict):
-            fail(f"file-backend archive: namespace {ns!r} is not a JSON object")
-        namespaces.append(ns)
-        rest = rest[ns_len + byt_len:]
+            if ns_len == 0 or ns_len > 4096 or byt_len > MAX_FILE:
+                fail("file-backend archive: record length out of bounds")
+            ns_raw = fh.read(ns_len)
+            if len(ns_raw) < ns_len:
+                fail("file-backend archive: truncated record payload")
+            payload = fh.read(byt_len)
+            if len(payload) < byt_len:
+                fail("file-backend archive: truncated record payload")
+            ns = ns_raw.decode("utf-8", "surrogateescape")
+            if "/" in ns or "\x00" in ns:
+                fail(f"file-backend archive: namespace {ns!r} escapes the store dir")
+            if ns in seen:
+                fail(f"file-backend archive: repeated namespace {ns!r}")
+            seen.add(ns)
+            try:
+                value = json.loads(payload.decode("utf-8"))
+            except Exception:
+                fail(f"file-backend archive: namespace {ns!r} is not valid JSON")
+            if not isinstance(value, dict):
+                fail(f"file-backend archive: namespace {ns!r} is not a JSON object")
+            namespaces.append(ns)
     if not namespaces:
         fail("file-backend archive: no namespaces in backup")
 else:
-    # SQLite database: open read-only, integrity_check, then sample-
-    # restore into an in-memory scratch store exactly as the daemon
-    # does (namespace_store shape check + one-transaction swap) and
-    # read a namespace back out of the scratch copy. The backup file
-    # itself is opened immutable and never written.
-    uri = "file:" + path.replace("?", "%3f") + "?mode=ro&immutable=1"
+    kind = "sqlite"
+    # Open read-only + immutable so the backup file is never written
+    # (no WAL recovery, journal, or checkpoint touches it). Quote
+    # the path so '?'/'#' in a filename cannot smuggle URI params.
+    uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro&immutable=1"
     try:
         src = sqlite3.connect(uri, uri=True)
     except sqlite3.Error as exc:
         fail(f"not a readable SQLite backup (wrong format or truncated?): {exc}")
     try:
-        row = src.execute("PRAGMA integrity_check").fetchall()
+        rows = []
+        for row in src.execute("PRAGMA integrity_check"):
+            rows.append(row[0])
+            if len(rows) > 3:
+                break
     except sqlite3.Error as exc:
         fail(f"integrity_check failed to run: {exc}")
-    if row != [("ok",)]:
-        fail(f"integrity_check reported problems: {row[:3]}")
+    if rows != ["ok"]:
+        fail(f"integrity_check reported problems: {rows[:3]}")
     cols = [r[1] for r in src.execute("PRAGMA table_info(namespace_store)")]
     if cols != ["namespace", "key", "value"]:
         fail(f"namespace_store shape mismatch (columns {cols!r}); current phobos would refuse this restore")
@@ -139,24 +154,52 @@ else:
                   src.execute("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace")]
     if not namespaces:
         fail("backup contains no namespaces (empty store — not a usable restore point)")
-    # Sample restore into scratch: proves the swap the daemon performs.
-    scratch = sqlite3.connect(":memory:")
-    scratch.execute(
-        "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
-        " value record NOT NULL, PRIMARY KEY (namespace, key))")
-    src.backup(scratch)
-    count = scratch.execute("SELECT COUNT(*) FROM namespace_store").fetchone()[0]
-    if count == 0:
-        fail("scratch restore yielded zero rows")
-    src.close()
-    scratch.close()
+    expected_count = src.execute("SELECT COUNT(*) FROM namespace_store").fetchone()[0]
+    # Sample restore into a scratch database file, exactly the swap
+    # the daemon performs (ATTACH the backup read-only, copy
+    # namespace_store in one transaction). A scratch file on disk,
+    # not :memory:, so verifying a large backup does not need the
+    # whole database in RAM at once.
+    try:
+        with tempfile.TemporaryDirectory(prefix="phobos-verify-") as td:
+            scratch = sqlite3.connect(os.path.join(td, "scratch.db"))
+            try:
+                scratch.execute(
+                    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+                    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+                scratch.execute("ATTACH DATABASE ? AS backup", (uri,))
+                scratch.execute("BEGIN")
+                scratch.execute(
+                    "INSERT INTO namespace_store (namespace, key, value)"
+                    " SELECT namespace, key, value FROM backup.namespace_store")
+                scratch.execute("COMMIT")
+                scratch.execute("DETACH DATABASE backup")
+                count = scratch.execute("SELECT COUNT(*) FROM namespace_store").fetchone()[0]
+                if count == 0 or count != expected_count:
+                    fail(f"scratch restore row count mismatch (got {count}, expected {expected_count})")
+                sample = scratch.execute(
+                    "SELECT namespace FROM namespace_store ORDER BY namespace LIMIT 1").fetchone()
+                if not sample:
+                    fail("scratch restore yielded no readable namespace")
+                schema = [r[1] for r in scratch.execute("PRAGMA table_info(namespace_store)")]
+                if schema != ["namespace", "key", "value"]:
+                    fail(f"scratch restore schema mismatch (columns {schema!r})")
+            except sqlite3.Error as exc:
+                try:
+                    scratch.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                fail(f"sample restore into scratch failed: {exc}")
+            finally:
+                scratch.close()
+    finally:
+        src.close()
 
 missing = [ns for ns in expected if ns not in namespaces]
 if missing:
     fail(f"expected namespace(s) missing from backup: {', '.join(missing)}"
          f" (present: {', '.join(namespaces)})")
 
-kind = "file-backend archive" if raw.startswith(MAGIC) else "sqlite"
 print(f"verify-backup-restore: OK ({kind}): {path}")
 print(f"  namespaces ({len(namespaces)}): {', '.join(namespaces)}")
 if expected:

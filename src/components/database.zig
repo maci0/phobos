@@ -372,13 +372,13 @@ pub const max_backups: usize = 10;
 fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
     const io = c.io orelse return &.{};
     const dir_path = backupDir(c, alloc) catch |err| {
-        std.log.warn("database backup directory path allocation failed: {s}", .{@errorName(err)});
+        std.debug.print("phobos: warning: database backup directory path allocation failed: {s}\n", .{@errorName(err)});
         return &.{};
     };
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return &.{},
         else => {
-            std.log.warn("database backup directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
+            std.debug.print("phobos: warning: database backup directory {s} open failed: {s}\n", .{ dir_path, @errorName(err) });
             return &.{};
         },
     };
@@ -387,7 +387,7 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
     errdefer out.deinit(alloc);
     var it = dir.iterate();
     while (it.next(io) catch |err| {
-        std.log.warn("database backup directory {s} iteration failed: {s}; returning partial list", .{ dir_path, @errorName(err) });
+        std.debug.print("phobos: warning: database backup directory {s} iteration failed: {s}; returning partial list\n", .{ dir_path, @errorName(err) });
         return out.toOwnedSlice(alloc);
     }) |entry| {
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
@@ -455,12 +455,27 @@ fn defaultBackupFilename(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
     return alloc.print("backup_{s}", .{stamp});
 }
 
+/// A backup name must address one file in the backup directory and
+/// must not collide with publish staging: `listBackups` hides every
+/// staging-suffixed entry and the retention prune reclaims them as
+/// orphans, so a backup so named would be acknowledged, never
+/// listed, and deleted by a later prune - silent loss of the only
+/// copy. SQLite staging appends the same suffix, so warn operators
+/// off it here.
+fn backupFilenameValid(filename: []const u8) bool {
+    if (filename.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, filename, '/') != null) return false;
+    if (std.mem.indexOfScalar(u8, filename, 0) != null) return false;
+    if (std.mem.endsWith(u8, filename, ".tmp")) return false;
+    return true;
+}
+
 fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     try printingRefusal(c, alloc, params, "Cannot backup database while printing");
     const dir_path = try backupDir(c, alloc);
     try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
     const filename = (try webreq.optional([]const u8, params, "filename")) orelse try defaultBackupFilename(c, alloc);
-    if (filename.len == 0 or std.mem.indexOfScalar(u8, filename, '/') != null or std.mem.indexOfScalar(u8, filename, 0) != null) return error.InvalidParams;
+    if (!backupFilenameValid(filename)) return error.InvalidParams;
     // Moonraker appends source name only in its own listing confusion; we keep
     // filename verbatim so restore/delete address the same path.
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
@@ -495,13 +510,13 @@ fn pruneBackups(c: *DbCtx, alloc: std.mem.Allocator) void {
 fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, protect: ?[]const u8) void {
     const io = c.io orelse return;
     const dir_path = backupDir(c, alloc) catch |err| {
-        std.log.warn("database backup prune skipped, directory path allocation failed: {s}", .{@errorName(err)});
+        std.debug.print("phobos: warning: database backup prune skipped, directory path allocation failed: {s}\n", .{@errorName(err)});
         return;
     };
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => {
-            std.log.warn("database backup prune skipped, directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
+            std.debug.print("phobos: warning: database backup prune skipped, directory {s} open failed: {s}\n", .{ dir_path, @errorName(err) });
             return;
         },
     };
@@ -533,7 +548,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             const idle_ns: i96 = @intCast((@as(i64, 3600) * std.time.ns_per_s));
             if (!own_staging and now_ns * std.time.ns_per_s - st.mtime.nanoseconds <= idle_ns) continue;
             dir.deleteFile(io, entry.name) catch |err| {
-                std.log.warn("database backup prune failed to reclaim staging file {s}: {s}", .{ entry.name, @errorName(err) });
+                std.debug.print("phobos: warning: database backup prune failed to reclaim staging file {s}: {s}\n", .{ entry.name, @errorName(err) });
                 continue;
             };
             reclaimed_staging = true;
@@ -581,7 +596,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             if (std.mem.eql(u8, e.name, keep)) continue;
         }
         dir.deleteFile(io, e.name) catch |err| {
-            std.log.warn("database backup prune failed to delete {s}: {s}", .{ e.name, @errorName(err) });
+            std.debug.print("phobos: warning: database backup prune failed to delete {s}: {s}\n", .{ e.name, @errorName(err) });
             continue;
         };
         deleted += 1;
@@ -614,7 +629,7 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u
 
 fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const filename = try webreq.required([]const u8, params, "filename");
-    if (filename.len == 0 or std.mem.indexOfScalar(u8, filename, '/') != null or std.mem.indexOfScalar(u8, filename, 0) != null) return error.InvalidParams;
+    if (!backupFilenameValid(filename)) return error.InvalidParams;
     const dir_path = try backupDir(c, alloc);
     const path = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const io = c.io orelse return error.BackendError;
@@ -639,7 +654,7 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
     try printingRefusal(c, alloc, params, "Cannot restore database while printing");
     const filename = try webreq.required([]const u8, params, "filename");
-    if (filename.len == 0 or std.mem.indexOfScalar(u8, filename, '/') != null or std.mem.indexOfScalar(u8, filename, 0) != null) return error.InvalidParams;
+    if (!backupFilenameValid(filename)) return error.InvalidParams;
     const dir_path = try backupDir(c, alloc);
     const src = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
@@ -1236,6 +1251,17 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     try testing.expectEqualStrings("bak1", del.object.get("filename").?.string);
     try testing.expectError(error.NotFound, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a));
     try testing.expectError(error.BackendError, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"missing\"}"), a));
+}
+
+test "backup filename validation rejects staging-suffixed and path names" {
+    try testing.expect(!backupFilenameValid(""));
+    try testing.expect(!backupFilenameValid("a/b"));
+    // A staging-suffixed name would be hidden from listBackups and
+    // reclaimed by the retention prune: acknowledging it would
+    // silently lose the only copy of that backup.
+    try testing.expect(!backupFilenameValid("foo" ++ ".tmp"));
+    try testing.expect(backupFilenameValid("backup_20260101-120000"));
+    try testing.expect(backupFilenameValid("pre-restore-backup_20260101-120000-123"));
 }
 
 test "handleBackup: retention keeps newest backups and hides staging files" {

@@ -285,7 +285,8 @@ Use `createDirPathOpen` for data roots and database parents that may already be
 directory symlinks; `createDirPath` rejects an existing final symlink in the
 installed threaded backend. File-backed namespace replacement writes with
 `Dir.createFileAtomic`, syncs the complete temporary file, then replaces the
-previous namespace. It makes no directory-fsync guarantee against power loss.
+previous namespace, then fsyncs the store directory, so a published
+namespace survives power loss (see docs/BACKUP_RESTORE.md).
 
 Startup parses configuration once and resolves bind and datastore settings
 before opening the datastore. File-read errors, parse errors and unknown

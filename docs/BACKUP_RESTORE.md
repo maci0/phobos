@@ -44,7 +44,11 @@ Everything phobos writes lives under one data directory (`-d`, default
   there yourself**: a manually copied backup left in that directory
   will be pruned once 10 newer backups exist. Keep long-lived copies
   outside `backup/database/` (or accept they are on the same 10-file
-  rotation as API backups).
+  rotation as API backups). Backup filenames ending in the staging
+suffix `.tmp` are refused with a client error: that suffix marks
+in-flight publish files (hidden from listings, reclaimed by the
+prune), so a backup so named would be acknowledged and then
+silently deleted. Choose any other name.
 - **Alerting:** phobos emits no backup-failure alert and no
   missed-schedule signal; a backup that was never taken is silent.
   The operator's scheduler/client must check the backup API result
@@ -122,7 +126,9 @@ uploaded files.
    Never run two daemons against one database.
 2. Preserve the current `moonraker-sql.db` together with any `-wal` /
    `-shm` sidecars so the broken state remains inspectable.
-3. Copy the chosen backup over `database/moonraker-sql.db`. A backup
+3. Move any existing `moonraker-sql.db-wal` / `-shm` sidecars aside
+   with the preserved database (step 2), then copy the chosen backup
+   over `database/moonraker-sql.db`. A backup
    produced by the API is a checkpointed, standalone file with no
    WAL/SHM sidecars; only a manual live copy of `moonraker-sql.db`
    needs its matching `-wal`/`-shm` copied with it, and only while the
@@ -183,10 +189,13 @@ scripts/verify-backup-restore.sh \
 
 A non-zero exit means the backup is not a usable restore point (empty,
 corrupt, wrong format, or missing a namespace) — take a fresh one and
-investigate before relying on it. Schedule it after every backup you
+investigate before relying on it. `scripts/check.sh` also runs this
+script in CI against freshly fabricated backups of both backends
+(plus zero-byte and truncated artifacts it must reject), so a
+verifier regression fails the build rather than surfacing during
+an incident. Schedule it after every backup you
 take off-device (copying is where truncation happens) and after every
 upgrade; the script needs only `python3`, so it also runs on the
-off-device machine that holds the copy. For a full drill, additionally
 restore the newest backup into a scratch data directory on a stopped
 daemon and confirm `/server/info` reports ready with the expected
 users/history before relying on it in an incident.

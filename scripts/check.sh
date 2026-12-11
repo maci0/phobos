@@ -222,6 +222,74 @@ uv run --locked ty check "${PYTHON_LINT_FILES[@]}" "${PYTHON_TY_FILES[@]}"
 step_start "perf-harness smoke"
 timeout 90 bash tools/perf_harness/tests/smoke.sh
 
+step_start "backup sample-restore verification (both backends)"
+# A backup never restored is a hypothesis (docs/BACKUP_RESTORE.md).
+# Fabricate one backup per backend under .scratch, verify each with
+# the operator script (SQLite: integrity_check + scratch swap;
+# file backend: streamed record validation), then confirm the
+# verifier rejects damaged artifacts: a zero-byte file, a truncated
+# archive, and a good backup missing an expected namespace. This is
+# the only scheduled restore proof; the Zig suite's round-trip tests
+# prove the daemon's own code, not this operator-facing script.
+rm -rf -- .scratch/ci-backup-verify
+mkdir -p -- .scratch/ci-backup-verify
+python3 - "${PWD}/.scratch/ci-backup-verify" <<'PY'
+import json
+import os
+import sqlite3
+import sys
+
+out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
+
+# SQLite backup: real namespace_store schema (value declared `record`,
+# mirroring SqliteStore.open) with rows in two namespaces.
+con = sqlite3.connect(os.path.join(out, "sqlite-backup"))
+con.execute(
+    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+con.execute(
+    "INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)",
+    (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.execute(
+    "INSERT INTO namespace_store VALUES ('authorized_users', 'alice', ?)",
+    (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.commit()
+con.close()
+
+# File-backend archive: magic + "<ns_len> <byte_len>\n<ns><json>"
+# records (mirroring FileStore.backupDatabase), published 0600.
+archive = os.path.join(out, "file-backup")
+with open(archive, "wb") as fh:
+    fh.write(b"phobos-db-backup-v1\n")
+    for ns, obj in (("moonraker", {"k1": 1}),
+                    ("history", {"abc": {"filename": "x.gcode"}})):
+        payload = json.dumps(obj).encode()
+        fh.write(f"{len(ns)} {len(payload)}\n".encode())
+        fh.write(ns.encode())
+        fh.write(payload)
+os.chmod(archive, 0o600)
+
+open(os.path.join(out, "empty-backup"), "wb").close()
+with open(os.path.join(out, "truncated-backup"), "wb") as fh:
+    fh.write(b"phobos-db-backup-v1\n5 100\nmoona")
+print("fabricated backup fixtures OK")
+PY
+scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" moonraker authorized_users
+scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/file-backup" moonraker history
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-backup" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a zero-byte backup" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/truncated-backup" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a truncated backup" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" nosuchns >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a missing expected namespace" >&2
+    exit 1
+fi
+
 step_start "API coverage (upstream + Forge-X) and generated table"
 export PYTHONPATH="$REPO_ROOT/tools"
 # No -j cap: zig defaults to all cores; the old -j2 measured 12-23% slower
