@@ -133,7 +133,10 @@ def render(input_path: Path, output: Path, title: str) -> None:
     )
     repetitions = "/".join(str(count) for count in counts)
     success = min(trial.success for trial in trials)
-    footer = f"Median of {repetitions} trials; whiskers show trial min/max. Minimum request success: {success:.2%}."
+    footer = (
+        f"Median of {repetitions} trials; whiskers show trial min/max. "
+        f"Minimum request success: {success:.2%}."
+    )
     specs = (
         (
             "throughput",

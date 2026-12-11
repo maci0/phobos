@@ -32,7 +32,7 @@ def test_loadtest_drains_large_responses_without_retaining_their_bodies() -> Non
             self.wfile.write(payload)
             sent.append(len(payload))
 
-        def log_message(self, _format: str, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)

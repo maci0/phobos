@@ -35,15 +35,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y ripgrep shellcheck ffmpeg
-      - run: shellcheck scripts/build-release.sh scripts/setup-ci-zig.sh scripts/test.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
+      - run: shellcheck -x scripts/build-release.sh scripts/setup-ci-zig.sh scripts/test.sh scripts/measure-memory.sh tools/coverage.sh tools/perf_harness/*.sh tools/perf_harness/tests/*.sh
       - run: zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
       - run: zig test -target native-native-musl build.zig
       - run: sha256sum --check SHA256SUMS
         working-directory: vendor/sqlite
       - run: uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest
-      - run: uv run --locked ruff check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/tests tools/release
-      - run: uv run --locked black --check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/tests tools/release
-      - run: uv run --locked ty check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/tests/test_plot_perf.py tools/release
+      - run: uv run --locked ruff check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/klippy_stub.py tools/perf_harness/tests tools/release scripts/python-memory.py
+      - run: uv run --locked black --check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/klippy_stub.py tools/perf_harness/tests tools/release scripts/python-memory.py
+      - run: uv run --locked ty check tools/perf_harness/plot_perf.py tools/perf_harness/report.py tools/perf_harness/klippy_stub.py tools/perf_harness/tests tools/release scripts/python-memory.py
       - run: timeout 90 bash tools/perf_harness/tests/smoke.sh
       - name: API coverage and generated table
         env:

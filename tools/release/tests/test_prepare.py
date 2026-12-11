@@ -89,7 +89,7 @@ def test_assemble_refuses_old_output_and_wrong_profile(tmp_path: Path) -> None:
 
 def test_assemble_refuses_output_outside_scratch(tmp_path: Path) -> None:
     root, source = fixture_artifacts(tmp_path)
-    with pytest.raises(ValueError, match="inside project .scratch"):
+    with pytest.raises(ValueError, match=r"inside project .scratch"):
         prepare.assemble(root, source, root / "release-outside-scratch", "maci0/phobos")
 
 

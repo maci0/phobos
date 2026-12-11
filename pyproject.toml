@@ -20,5 +20,26 @@ dev = [
 [tool.uv]
 package = false
 
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "B",
+    "SIM",
+    "UP",
+    "I",
+    "RET",
+    "LOG",
+    "G",
+    "ASYNC",
+    "C4",
+    "RUF",
+]
+
 [tool.ty.analysis]
 allowed-unresolved-imports = ["matplotlib", "matplotlib.**"]
