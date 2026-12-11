@@ -2438,6 +2438,61 @@ test "SqliteStore restore validates the attached backup, not the live schema" {
     try testing.expectEqual(@as(i64, 113), (try live.getItem(a, "demo", "k")).?.integer);
 }
 
+test "fuzz SqliteStore restore: mutated backups never crash or mutate on error" {
+    // restoreDatabase ATTACHes an operator-supplied SQLite file and copies
+    // its schema/data into the live DB; no prior fuzz target reached it.
+    // Pair invariant: on error the live sentinel row is unchanged; on
+    // success the store stays readable with a harness-written row.
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const io = testing.io;
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            const live_path = try std.fs.path.join(a, &.{ root, "live.db" });
+            const src_path = try std.fs.path.join(a, &.{ root, "src.db" });
+            const crafted_path = try std.fs.path.join(a, &.{ root, "crafted.db" });
+            var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
+            defer live.deinit();
+            try live.insertItem(a, "demo", "k", .{ .integer = 41 });
+            {
+                var good = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
+                try good.insertItem(a, "demo", "k", .{ .integer = 7 });
+                good.deinit();
+            }
+            var bytes: [4096]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            var crafted_len: usize = bytes.len;
+            if (smith.value(bool)) {
+                const valid = try std.Io.Dir.cwd().readFileAlloc(io, src_path, a, .limited(bytes.len));
+                if (valid.len == 0) return;
+                @memcpy(bytes[0..valid.len], valid);
+                const at = smith.valueRangeAtMostWithHash(u16, 0, @intCast(valid.len - 1), 1);
+                const span = smith.valueRangeAtMostWithHash(u16, 0, 24, 2);
+                const end = @min(at + span, valid.len);
+                smith.bytesWithHash(bytes[at..end], 3);
+                crafted_len = if (smith.value(bool))
+                    smith.valueRangeAtMostWithHash(u16, 0, @intCast(valid.len), 4)
+                else
+                    valid.len;
+            }
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = crafted_path, .data = bytes[0..crafted_len] });
+            try live.insertItem(a, "demo", "k", .{ .integer = 99 });
+            if (live.restoreDatabase(a, try a.dupeSentinel(u8, crafted_path, 0))) |info| {
+                _ = info;
+                const got = (try live.getItem(a, "demo", "k")) orelse return error.TestUnexpectedResult;
+                try testing.expect(got == .integer and (got.integer == 99 or got.integer == 7));
+            } else |err| {
+                try testing.expectEqual(Error.BackendError, err);
+                try testing.expectEqual(@as(i64, 99), (try live.getItem(a, "demo", "k")).?.integer);
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz SqliteStore record decode: arbitrary bytes never crash" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {

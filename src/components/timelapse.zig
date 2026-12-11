@@ -1392,6 +1392,42 @@ test "fuzz timelapse settings, archive names and argument parsing remain bounded
     }.check, .{});
 }
 
+test "fuzz timelapse handlers: arbitrary params never crash or publish invalid settings" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const f = try Fixture.init();
+            defer f.deinit();
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            var buf: [192]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            var fields: std.json.ObjectMap = .empty;
+            try fields.put(a, "_method", .{ .string = "POST" });
+            try fields.put(a, "mode", .{ .string = buf[0..smith.slice(&buf)] });
+            try fields.put(a, "parkpos", .{ .string = buf[0..smith.slice(&buf)] });
+            try fields.put(a, "snapshoturl", .{ .string = buf[0..smith.slice(&buf)] });
+            try fields.put(a, "output_framerate", .{ .string = buf[0..smith.slice(&buf)] });
+            try fields.put(a, "constant_rate_factor", .{ .integer = smith.value(i64) });
+            try fields.put(a, "stream_delay_compensation", .{ .float = @bitCast(smith.value(u64)) });
+            try fields.put(a, "enabled", .{ .string = buf[0..smith.slice(&buf)] });
+            const args: Value = .{ .object = fields };
+            const before_mode = f.ctx.settings.mode;
+            const before_park = f.ctx.settings.parkpos;
+            if (handleSettings(&f.ctx, args, a)) |result| {
+                try validate(f.ctx.settings);
+                _ = result;
+            } else |err| {
+                try std.testing.expectEqual(error.InvalidParams, err);
+                try std.testing.expectEqualStrings(before_mode, f.ctx.settings.mode);
+                try std.testing.expectEqualStrings(before_park, f.ctx.settings.parkpos);
+            }
+            _ = handleInfo(&f.ctx, .null, a) catch {};
+            _ = f.ctx.capture(a, args, smith.value(bool)) catch {};
+        }
+    }.run, .{});
+}
+
 fn ffmpegPathForTest(io: Io) ?[]const u8 {
     // Bare `ffmpeg` resolves via PATH (Threaded default_PATH:
     // /usr/local/bin:/bin:/usr/bin). Probe those, then well-known
