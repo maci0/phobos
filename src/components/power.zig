@@ -104,6 +104,12 @@ fn deviceRequestHeaders(gpa: std.mem.Allocator, io: std.Io, method: std.http.Met
 // Device types (matches power.py dev_types)
 // ---------------------------------------------------------------------------
 
+/// The only states a power device may report (see Device.state).
+fn validState(state: []const u8) bool {
+    return std.mem.eql(u8, state, "on") or std.mem.eql(u8, state, "off") or
+        std.mem.eql(u8, state, "init") or std.mem.eql(u8, state, "error");
+}
+
 /// A configured power device. State is tracked in memory and, for HTTP and
 /// `type: gpio` devices, mirrored to real hardware on on/off (see setPower).
 pub const Device = struct {
@@ -553,6 +559,7 @@ pub const PowerCtx = struct {
     /// Update a device's state in-place.
     pub fn setState(self: *PowerCtx, name: []const u8, new_state: []const u8) !void {
         const dev = self.devices.getPtr(name) orelse return error.NotFound;
+        if (!validState(new_state)) return error.InvalidParams;
         const owned = try self.gpa.dupe(u8, new_state);
         self.gpa.free(dev.state);
         dev.state = owned;
@@ -1585,7 +1592,7 @@ test "fuzz_batch: arbitrary batch params never crash handleOn/Off/Status" {
                 const state = snapshot.object.get(nm).?.string;
                 try testing.expect(state.ptr != device.state.ptr);
                 const saved = try a.dupe(u8, state);
-                try ctx.setState(nm, "changed");
+                try ctx.setState(nm, if (std.mem.eql(u8, state, "on")) "off" else "on");
                 try testing.expectEqualStrings(saved, state);
             }
         }
@@ -1838,6 +1845,21 @@ test "fuzz checkPrintingLock: correct gating behaviour" {
             }
         }
     }.run, .{});
+}
+
+test "setState: rejects states outside on|off|init|error, leaves state unchanged" {
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = false });
+    for ([_][]const u8{ "changed", "", "ON", "on ", "ready" }) |bad| {
+        try testing.expectError(error.InvalidParams, ctx.setState("d", bad));
+        try testing.expectEqualStrings("off", ctx.findDevice("d").?.state);
+    }
+    for ([_][]const u8{ "on", "off", "init", "error" }) |good| {
+        try ctx.setState("d", good);
+        try testing.expectEqualStrings(good, ctx.findDevice("d").?.state);
+    }
+    try testing.expectError(error.NotFound, ctx.setState("ghost", "on"));
 }
 
 test "fuzz setState: never panics, updates correctly" {
