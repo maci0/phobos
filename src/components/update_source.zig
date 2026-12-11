@@ -95,7 +95,7 @@ fn githubOwnerRepo(origin: []const u8) struct { owner: []const u8, repo: []const
 /// static strings.
 pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.ConfigParser) ![]Source {
     var list: std.ArrayList(Source) = .empty;
-    const system_on = cfg.getBoolean("update_manager", "enable_system_updates") catch true;
+    const system_on = cfg.getBoolean("update_manager", "enable_system_updates") catch |err| if (err == config_helper.ConfigError.NoOption) true else return err;
     if (system_on) try list.append(arena, default_sources[0]);
     try list.appendSlice(arena, default_sources[1..]);
 
@@ -146,7 +146,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
                     if (!std.mem.eql(u8, service, name) and !std.mem.eql(u8, service, "klipper") and !std.mem.eql(u8, service, "moonraker")) return error.InvalidManagedService;
                     try services.append(arena, try arena.dupe(u8, service));
                 }
-            } else if ((cfg.getBoolean(sect, "is_system_service") catch true) and @import("machine.zig").isServiceAllowed(name)) {
+            } else if (((cfg.getBoolean(sect, "is_system_service") catch |err| if (err == config_helper.ConfigError.NoOption) true else return err)) and @import("machine.zig").isServiceAllowed(name)) {
                 try services.append(arena, try arena.dupe(u8, name));
             }
         }
@@ -246,6 +246,21 @@ test "source persistent files retain relative names and reject reserved paths" {
     }
 }
 
+test "sourcesFromConfig rejects malformed system-update booleans instead of defaulting on" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_][]const u8{
+        "[update_manager]\nenable_system_updates: maybe\n",
+        "[update_manager client]\ntype: git_repo\nis_system_service: maybe\n",
+    }) |body| {
+        var cfg = config_helper.ConfigParser.init(testing.allocator);
+        defer cfg.deinit();
+        try cfg.parseString(body, "<test>");
+        try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg));
+    }
+}
+
 test "fuzz validRelative: accepted paths are normalized relative paths" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
@@ -309,7 +324,7 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const sources = sourcesFromConfig(arena.allocator(), &cfg) catch |err| switch (err) {
-                error.InvalidPersistentFile, error.InvalidManagedService => return,
+                error.InvalidPersistentFile, error.InvalidManagedService, error.ParseError, error.NoSection, error.NoOption, error.InvalidValue => return,
                 error.OutOfMemory => return err,
             };
             try testing.expect(sources.len >= 2);

@@ -72,8 +72,8 @@ pub const AuxStrategy = enum {
     delta, // last - first
     collect,
 
-    pub fn fromString(s: []const u8) AuxStrategy {
-        return std.meta.stringToEnum(AuxStrategy, s) orelse .basic;
+    pub fn parse(s: []const u8) error{InvalidAuxStrategy}!AuxStrategy {
+        return std.meta.stringToEnum(AuxStrategy, s) orelse return error.InvalidAuxStrategy;
     }
 };
 
@@ -1064,6 +1064,26 @@ pub fn registerHistory(reg: *Registry, ctx: *HistoryCtx) !void {
 const testing = std.testing;
 
 // ---- AuxField tracker ----
+
+test "AuxStrategy parse rejects unknown names instead of silently using basic" {
+    inline for (std.enums.values(AuxStrategy)) |strategy| {
+        try testing.expectEqual(strategy, try AuxStrategy.parse(@tagName(strategy)));
+    }
+    try testing.expectError(error.InvalidAuxStrategy, AuxStrategy.parse("total"));
+    try testing.expectError(error.InvalidAuxStrategy, AuxStrategy.parse(""));
+}
+
+test "fuzz AuxStrategy parse never panics on arbitrary names" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            if (AuxStrategy.parse(&buf)) |strategy| {
+                try testing.expectEqualStrings(&buf, @tagName(strategy));
+            } else |_| {}
+        }
+    }.run, .{});
+}
 
 test "AuxField: per-strategy job value" {
     var f: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .accumulate };

@@ -1308,20 +1308,44 @@ pub const App = struct {
                     const cam_name = sect["webcam ".len..];
                     if (cam_name.len == 0) continue;
                     const stream = cfg.get(sect, "stream_url") orelse continue;
+                    const enabled = cfg.getBoolean(sect, "enabled") catch |err| if (err == config_helper.ConfigError.NoOption) true else {
+                        std.debug.print("phobos: warning: webcam '{s}': invalid enabled, webcam not added\n", .{cam_name});
+                        continue;
+                    };
+                    const target_fps = cfg.getInt(sect, "target_fps") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 15) else {
+                        std.debug.print("phobos: warning: webcam '{s}': invalid target_fps, webcam not added\n", .{cam_name});
+                        continue;
+                    };
+                    const target_fps_idle = cfg.getInt(sect, "target_fps_idle") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 5) else {
+                        std.debug.print("phobos: warning: webcam '{s}': invalid target_fps_idle, webcam not added\n", .{cam_name});
+                        continue;
+                    };
+                    const flip_horizontal = cfg.getBoolean(sect, "flip_horizontal") catch |err| if (err == config_helper.ConfigError.NoOption) false else {
+                        std.debug.print("phobos: warning: webcam '{s}': invalid flip_horizontal, webcam not added\n", .{cam_name});
+                        continue;
+                    };
+                    const flip_vertical = cfg.getBoolean(sect, "flip_vertical") catch |err| if (err == config_helper.ConfigError.NoOption) false else {
+                        std.debug.print("phobos: warning: webcam '{s}': invalid flip_vertical, webcam not added\n", .{cam_name});
+                        continue;
+                    };
+                    const rotation = cfg.getInt(sect, "rotation") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 0) else {
+                        std.debug.print("phobos: warning: webcam '{s}': invalid rotation, webcam not added\n", .{cam_name});
+                        continue;
+                    };
                     self.webcam_ctx.addFromConfig(.{
                         .name = cam_name,
-                        .enabled = cfg.getBoolean(sect, "enabled") catch true,
+                        .enabled = enabled,
                         .icon = cfg.get(sect, "icon") orelse "mdiWebcam",
                         .aspect_ratio = cfg.get(sect, "aspect_ratio") orelse "4:3",
-                        .target_fps = cfg.getInt(sect, "target_fps") catch 15,
-                        .target_fps_idle = cfg.getInt(sect, "target_fps_idle") catch 5,
+                        .target_fps = target_fps,
+                        .target_fps_idle = target_fps_idle,
                         .location = cfg.get(sect, "location") orelse "printer",
                         .service = cfg.get(sect, "service") orelse "mjpegstreamer",
                         .stream_url = stream,
                         .snapshot_url = cfg.get(sect, "snapshot_url") orelse "",
-                        .flip_horizontal = cfg.getBoolean(sect, "flip_horizontal") catch false,
-                        .flip_vertical = cfg.getBoolean(sect, "flip_vertical") catch false,
-                        .rotation = cfg.getInt(sect, "rotation") catch 0,
+                        .flip_horizontal = flip_horizontal,
+                        .flip_vertical = flip_vertical,
+                        .rotation = rotation,
                     }) catch |err| {
                         std.debug.print("phobos: warning: failed to add webcam '{s}': {}\n", .{ cam_name, err });
                     };
@@ -1339,7 +1363,11 @@ pub const App = struct {
                         std.debug.print("phobos: warning: wled strip '{s}': address required, strip not added\n", .{strip_name});
                         continue;
                     };
-                    const port: u16 = clampInt(u16, cfg.getInt(sect, "port") catch 80, 80);
+                    const port_raw = cfg.getInt(sect, "port") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 80) else {
+                        std.debug.print("phobos: warning: wled strip '{s}': invalid port, strip not added\n", .{strip_name});
+                        continue;
+                    };
+                    const port: u16 = clampInt(u16, port_raw, 80);
                     const protocol = cfg.get(sect, "protocol") orelse "http";
                     break :http .{ .http = std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ protocol, address, port }) catch {
                         std.debug.print("phobos: warning: wled strip '{s}': address too long, strip not added\n", .{strip_name});
@@ -1350,7 +1378,11 @@ pub const App = struct {
                         std.debug.print("phobos: warning: wled strip '{s}': serial required, strip not added\n", .{strip_name});
                         continue;
                     };
-                    const baud = std.math.cast(u32, cfg.getInt(sect, "baud") catch wled_component.default_baud) orelse {
+                    const baud_raw = cfg.getInt(sect, "baud") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, wled_component.default_baud) else {
+                        std.debug.print("phobos: warning: wled strip '{s}': invalid baud, strip not added\n", .{strip_name});
+                        continue;
+                    };
+                    const baud = std.math.cast(u32, baud_raw) orelse {
                         std.debug.print("phobos: warning: wled strip '{s}': invalid baud, strip not added\n", .{strip_name});
                         continue;
                     };
@@ -1359,21 +1391,49 @@ pub const App = struct {
                     std.debug.print("phobos: warning: wled strip '{s}': unsupported type '{s}', strip not added\n", .{ strip_name, strip_type });
                     continue;
                 };
-                const timeout_ms = std.math.lossyCast(i64, (cfg.getFloat(sect, "timeout") catch 2.0) * std.time.ms_per_s);
-                const chain_count = std.math.cast(usize, cfg.getInt(sect, "chain_count") catch 1) orelse 0;
+                const timeout_s = cfg.getFloat(sect, "timeout") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 2.0) else {
+                    std.debug.print("phobos: warning: wled strip '{s}': invalid timeout, strip not added\n", .{strip_name});
+                    continue;
+                };
+                const timeout_ms = std.math.lossyCast(i64, timeout_s * std.time.ms_per_s);
+                const chain_raw = cfg.getInt(sect, "chain_count") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 1) else {
+                    std.debug.print("phobos: warning: wled strip '{s}': invalid chain_count, strip not added\n", .{strip_name});
+                    continue;
+                };
+                const chain_count = std.math.cast(usize, chain_raw) orelse 0;
                 if (timeout_ms <= 0 or chain_count == 0) {
                     std.debug.print("phobos: warning: wled strip '{s}': chain_count and timeout must be positive, strip not added\n", .{strip_name});
                     continue;
                 }
+                const initial_preset = cfg.getInt(sect, "initial_preset") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, -1) else {
+                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_preset, strip not added\n", .{strip_name});
+                    continue;
+                };
+                const initial_red = cfg.getFloat(sect, "initial_red") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
+                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_red, strip not added\n", .{strip_name});
+                    continue;
+                };
+                const initial_green = cfg.getFloat(sect, "initial_green") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
+                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_green, strip not added\n", .{strip_name});
+                    continue;
+                };
+                const initial_blue = cfg.getFloat(sect, "initial_blue") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
+                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_blue, strip not added\n", .{strip_name});
+                    continue;
+                };
+                const initial_white = cfg.getFloat(sect, "initial_white") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
+                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_white, strip not added\n", .{strip_name});
+                    continue;
+                };
                 self.wled_ctx.addStrip(.{
                     .name = strip_name,
                     .chain_count = chain_count,
-                    .initial_preset = cfg.getInt(sect, "initial_preset") catch -1,
+                    .initial_preset = initial_preset,
                     .initial_color = .{
-                        cfg.getFloat(sect, "initial_red") catch 0.5,
-                        cfg.getFloat(sect, "initial_green") catch 0.5,
-                        cfg.getFloat(sect, "initial_blue") catch 0.5,
-                        cfg.getFloat(sect, "initial_white") catch 0.5,
+                        initial_red,
+                        initial_green,
+                        initial_blue,
+                        initial_white,
                     },
                     .transport = transport,
                     .timeout = .fromMilliseconds(timeout_ms),
@@ -1400,7 +1460,10 @@ pub const App = struct {
                     const provider = cfg.get(sect, "provider") orelse continue;
                     const parameter = cfg.get(sect, "parameter") orelse continue;
                     const units = cfg.get(sect, "units");
-                    const strategy = history_component.AuxStrategy.fromString(cfg.get(sect, "strategy") orelse "basic");
+                    const strategy = history_component.AuxStrategy.parse(cfg.get(sect, "strategy") orelse "basic") catch {
+                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid strategy\n", .{field_name});
+                        continue;
+                    };
                     self.history_ctx.registerAuxField(provider, field_name, parameter, units, strategy) catch |err| {
                         std.debug.print("phobos: warning: failed to add history_field '{s}': {}\n", .{ field_name, err });
                     };
@@ -2590,6 +2653,10 @@ test "setConfig loads [webcam name] cameras into the list" {
         \\stream_url: http://your_IP:8080/?action=stream
         \\snapshot_url: http://your_IP:8080/?action=snapshot
         \\
+        \\[webcam broken]
+        \\enabled: maybe
+        \\stream_url: /broken
+        \\
     ;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = body });
 
@@ -2835,6 +2902,10 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
         \\[wled odd]
         \\type: dmx
         \\
+        \\[wled broken]
+        \\address: 10.0.0.6
+        \\chain_count: many
+        \\
     ;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = body });
 
@@ -2850,6 +2921,7 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
     try std.testing.expectEqual(wled_component.default_baud, shelf.transport.serial.baud);
     try std.testing.expect(app.wled_ctx.findStrip("nowhere") == null);
     try std.testing.expect(app.wled_ctx.findStrip("odd") == null);
+    try std.testing.expect(app.wled_ctx.findStrip("broken") == null);
 }
 
 test "httpServer does not start TD1 discovery without its configuration section" {
@@ -2931,7 +3003,7 @@ test "setConfig [paneldue] processPanelDueLine strips checksummed file commands"
     try std.testing.expectError(error.InvalidChecksum, app.paneldue.processLine("N1 M30 my file.gco*0"));
 }
 
-test "setConfig [paneldue] keeps checksums on for a malformed enable_checksum" {
+test "setConfig [paneldue] rejects a malformed enable_checksum instead of defaulting on" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2941,8 +3013,7 @@ test "setConfig [paneldue] keeps checksums on for a malformed enable_checksum" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nenable_checksum: maybe\n" });
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
-    try app.setConfig(io, cfg_path);
-    try std.testing.expect(app.paneldue.enable_checksum);
+    try std.testing.expectError(error.InvalidValue, app.setConfig(io, cfg_path));
 }
 
 test "setConfig preserves a rejected PanelDue config until teardown" {

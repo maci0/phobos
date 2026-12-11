@@ -120,7 +120,7 @@ pub const PanelDue = struct {
 
     /// Config strings borrow cfg, which must outlive this component.
     pub fn configure(self: *PanelDue, cfg: *const ConfigParser) !void {
-        self.enable_checksum = cfg.getBoolean("paneldue", "enable_checksum") catch true;
+        self.enable_checksum = cfg.getBoolean("paneldue", "enable_checksum") catch |err| if (err == @import("../config/confighelper.zig").ConfigError.NoOption) true else return err;
         self.serial_path = cfg.get("paneldue", "serial") orelse return error.InvalidParams;
         if (self.serial_path) |path| if (path.len == 0 or path.len > max_line) return error.InvalidParams;
         self.baud = 57600;
@@ -1352,6 +1352,8 @@ test "PanelDue config rejects missing serial and bad baud and permits an empty m
     try testing.expectError(error.InvalidParams, due.configure(&cfg));
     try cfg.parseString("[paneldue]\nserial: fixture\nbaud: 123456\n", "fixture");
     try testing.expectError(error.UnsupportedBaud, due.configure(&cfg));
+    try cfg.parseString("[paneldue]\nserial: fixture\nenable_checksum: maybe\n", "fixture");
+    try testing.expectError(error.InvalidValue, due.configure(&cfg));
     var empty: ConfigParser = .init(testing.allocator);
     defer empty.deinit();
     try empty.parseString("[paneldue]\nserial: fixture\nmacros:\nconfirmed_macros:\n", "fixture");

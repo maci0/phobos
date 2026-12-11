@@ -279,7 +279,7 @@ pub const PowerCtx = struct {
                 const escaped = std.fmt.alt(std.Uri.Component{ .raw = delay }, .formatEscaped);
                 if (std.mem.eql(u8, kind, "shelly")) u.off = try a.print("{s}?turn=on&timer={f}", .{ u.status, escaped }) else if (std.mem.eql(u8, kind, "tasmota")) {
                     const address = cfg.get(section, "address").?;
-                    const id = cfg.getInt(section, "output_id") catch 1;
+                    const id = cfg.getInt(section, "output_id") catch |err| if (err == error.NoOption) @as(i64, 1) else return err;
                     const command = try a.print("Backlog Delay {s}0; Power{d} OFF", .{ delay, id });
                     const auth = if (cfg.get(section, "password")) |password| try a.print("&user=admin&password={f}", .{std.fmt.alt(std.Uri.Component{ .raw = password }, .formatEscaped)}) else "";
                     u.off = try a.print("http://{s}/cm?cmnd={f}{s}", .{ address, std.fmt.alt(std.Uri.Component{ .raw = command }, .formatEscaped), auth });

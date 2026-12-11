@@ -379,7 +379,7 @@ pub const SensorCtx = struct {
                     field.get("field").?.string,
                     field.get("parameter").?.string,
                     if (units == .string) units.string else null,
-                    @import("history.zig").AuxStrategy.fromString(field.get("strategy").?.string),
+                    try @import("history.zig").AuxStrategy.parse(field.get("strategy").?.string),
                     .{
                         .description = field.get("description").?.string,
                         .init_tracker = field.get("init_tracker").?.bool,
