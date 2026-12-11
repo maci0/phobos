@@ -56,8 +56,6 @@ pub const base_totals_keys = [_][]const u8{
     "longest_print",
 };
 
-pub const base_totals_values = [_]f64{ 0, 0, 0, 0, 0, 0 };
-
 // ---------------------------------------------------------------------------
 // Context
 // ---------------------------------------------------------------------------
@@ -812,8 +810,8 @@ pub const totals_key = "totals";
 /// Build a base-totals JSON object (zero-valued).
 fn buildBaseTotals(alloc: std.mem.Allocator) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
-    for (base_totals_keys, base_totals_values) |k, v| {
-        try obj.put(alloc, k, .{ .float = v });
+    for (base_totals_keys) |k| {
+        try obj.put(alloc, k, .{ .float = 0 });
     }
     return .{ .object = obj };
 }
@@ -1899,8 +1897,8 @@ test "handleTotals: returns base totals when none stored" {
     // Empty store → every base total is present and zero; a presence-only
     // check would pass if a key were renamed or seeded with junk.
     try testing.expectEqual(base_totals_keys.len, jt.count());
-    for (base_totals_keys, base_totals_values) |k, want| {
-        try testing.expectEqual(want, jt.get(k).?.float);
+    for (base_totals_keys) |k| {
+        try testing.expectEqual(@as(f64, 0), jt.get(k).?.float);
     }
     try testing.expectEqual(@as(usize, 0), result.object.get("auxiliary_totals").?.array.items.len);
 }

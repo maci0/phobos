@@ -2965,8 +2965,8 @@ test "setConfig loads auto-refresh, excludes, and hidden objects" {
     try std.testing.expectEqual(.none, app.file_ctx.observer_kind);
     try std.testing.expect(app.file_ctx.queue_gcode_uploads);
     try std.testing.expect(app.file_ctx.observer == null);
-    try std.testing.expect(file_manager_component.FileCtx.pathExcluded(app.file_ctx.excludes, "gcodes", ".mod"));
-    try std.testing.expect(file_manager_component.FileCtx.pathExcluded(app.file_ctx.excludes, "gcodes", "logFiles/a.log"));
+    try std.testing.expect(file_manager_component.pathExcluded(app.file_ctx.excludes, "gcodes", ".mod"));
+    try std.testing.expect(file_manager_component.pathExcluded(app.file_ctx.excludes, "gcodes", "logFiles/a.log"));
     try std.testing.expect(!app.update_ctx.tickAutoRefresh(2));
     try std.testing.expectEqual(@as(usize, 2), app.printer_ctx.hidden_objects.len);
     try std.testing.expectEqualStrings("output_pin level_h1", app.printer_ctx.hidden_objects[0]);

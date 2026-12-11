@@ -206,19 +206,11 @@ pub const JobStateCtx = struct {
 
     /// Borrowed snapshot of the current stats. Only valid until the NEXT
     /// updateStats (which recycles the inactive arena) — callers that need
-    /// the values beyond that must use `getLastStatsCopy` or dup under Core.
+    /// the values beyond that must dup under Core.
     /// Mutations (statusUpdate/handleDisconnect) run under Core, so a Core
     /// holder is safe; off-Core callers must not borrow (see analysis).
     pub fn getLastStats(self: *JobStateCtx) std.json.ObjectMap {
         return self.last_print_stats;
-    }
-
-    /// Owned copy of the current stats, safe to use after further updates.
-    /// `alloc` owns the copy; free with `jv.free`.
-    pub fn getLastStatsCopy(self: *JobStateCtx, alloc: std.mem.Allocator) !std.json.ObjectMap {
-        self.lock();
-        defer self.unlock();
-        return (try jv.deepCopy(alloc, .{ .object = self.last_print_stats })).object;
     }
 
     pub fn getLastEvent(self: *JobStateCtx) JobEvent {

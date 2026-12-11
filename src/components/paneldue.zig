@@ -524,7 +524,7 @@ pub const PanelDue = struct {
             while (try it.next(self.io.?)) |entry| {
                 if (entries.items.len == max_files) return error.ResponseTooLarge;
                 const child_rel = if (resolved.rel.len == 0) entry.name else try a.print("{s}/{s}", .{ resolved.rel, entry.name });
-                if (Files.FileCtx.pathExcluded(self.files.?.excludes, resolved.root.name, child_rel)) continue;
+                if (Files.pathExcluded(self.files.?.excludes, resolved.root.name, child_rel)) continue;
                 const kind = if (entry.kind == .unknown) (try dir.statFile(self.io.?, entry.name, .{ .follow_symlinks = false })).kind else entry.kind;
                 if (kind != .directory and kind != .file) continue;
                 if (kind == .file) {

@@ -74,7 +74,8 @@ const Dir = std.Io.Dir;
 // Roots
 // ---------------------------------------------------------------------------
 
-pub const Root = @import("file_roots.zig").Root;
+pub const Root = file_roots.Root;
+pub const pathExcluded = file_roots.pathExcluded;
 /// Valid gcode file extensions (mirrors VALID_GCODE_EXTS in file_manager.py).
 pub const valid_gcode_exts = [_][]const u8{ ".gcode", ".g", ".gco", ".ufp", ".nc" };
 
@@ -855,7 +856,7 @@ const StatKind = enum { file, dir, other, missing };
 // notify_filelist_changed emission
 // ---------------------------------------------------------------------------
 
-pub const SourceItem = @import("file_roots.zig").SourceItem;
+pub const SourceItem = file_roots.SourceItem;
 
 /// Build the notify_info object: `{ action, item, source_item? }`. The `item`
 /// is path_info augmented with `path` (relative) and `root`.
@@ -945,7 +946,7 @@ pub fn handleList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Al
         if (entry.kind == .directory) continue;
         // get_file_list lists only gcode extensions in the gcodes root.
         if (gcodes_only and !isGcodeExt(entry.basename)) continue;
-        if (FileCtx.pathExcluded(ctx.excludes, root_name, entry.path)) continue;
+        if (pathExcluded(ctx.excludes, root_name, entry.path)) continue;
         const rel = try alloc.dupe(u8, entry.path);
         const stat = try entryStat(io, alloc, entry.dir, entry.basename, entry.kind, .{ .root = root, .rel = rel, .abs = "" }) orelse continue;
         if (stat.kind != .file) continue;
@@ -1012,7 +1013,7 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
         const child_rel = if (resolved.rel.len == 0) entry.name else try alloc.print("{s}/{s}", .{ resolved.rel, entry.name });
-        if (FileCtx.pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
+        if (pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
         const child: Resolved = .{ .root = resolved.root, .rel = child_rel, .abs = "" };
         const stat = try entryStat(io, alloc, dir, entry.name, kind, child) orelse continue;
         var info = try buildPathInfo(alloc, stat, if (kind == .sym_link and stat.kind == .file) "r" else resolved.root.permissions());
@@ -1539,7 +1540,7 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
 }
 
 fn archiveReserved(excludes: []const []const u8, path: Resolved) bool {
-    if (FileCtx.pathExcluded(excludes, path.root.name, path.rel)) return true;
+    if (pathExcluded(excludes, path.root.name, path.rel)) return true;
     var parts = std.mem.splitScalar(u8, path.rel, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, ".git")) return true;
     return false;
@@ -1860,7 +1861,7 @@ test "excludes omit a directory from the file list" {
     }
     try testing.expect(saw_keep);
     try testing.expect(!saw_secret);
-    try testing.expect(FileCtx.pathExcluded(c.excludes, "gcodes", ".mod/secret.gcode"));
+    try testing.expect(pathExcluded(c.excludes, "gcodes", ".mod/secret.gcode"));
 }
 
 test "normalizeRel: collapses . and empty segments" {
