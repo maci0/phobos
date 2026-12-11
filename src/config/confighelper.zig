@@ -514,7 +514,15 @@ fn expandTabs(src: []const u8, buf: []u8, tab_size: usize) []const u8 {
 /// Strip inline comments: first ` #` or ` ;` (space + char) truncates.
 /// Then unescape ` \#` → ` #` and ` \;` → ` ;`.
 fn stripInlineComment(src: []const u8, buf: []u8) []const u8 {
-    const copy_len = @min(src.len, buf.len);
+    const raw_copy_len = @min(src.len, buf.len);
+    // Caller uses this buffer as long-lived config text later; a cut
+    // multi-byte sequence must be dropped, not stored (see
+    // `unicode_case.truncateUtf8`).
+    const copy_len = blk: {
+        var len = raw_copy_len;
+        while (len > 0 and !std.unicode.utf8ValidateSlice(src[0..len])) len -= 1;
+        break :blk len;
+    };
     @memcpy(buf[0..copy_len], src[0..copy_len]);
     var work_len = copy_len;
 
@@ -1212,6 +1220,13 @@ test "stripInlineComment: preserves escaped hash" {
 test "stripInlineComment: no comment unchanged" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("plain text", stripInlineComment("plain text", &buf));
+}
+
+test "stripInlineComment: buffer cut inside a multi-byte sequence drops the partial sequence" {
+    var buf: [5]u8 = undefined;
+    const out = stripInlineComment("abcd\u{20ac}xyz", &buf);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expectEqualStrings("abcd", out);
 }
 
 test "fuzz parseString: never crashes on arbitrary input" {

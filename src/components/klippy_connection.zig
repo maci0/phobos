@@ -31,6 +31,7 @@ const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
 const MessageBuffer = @import("../util/ws_message.zig").MessageBuffer;
 const connections = @import("../server/connections.zig");
 const json_parse = @import("../json/parse.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const read_buffer_size = 64 * 1024;
 
 /// One in-flight request awaiting its response. The persistent reader routes
@@ -960,9 +961,9 @@ pub const KlippyCtx = struct {
     }
 
     pub fn notePrint(self: *KlippyCtx, filename: []const u8) void {
-        const n = @min(filename.len, self.recent_print.len);
-        @memcpy(self.recent_print[0..n], filename[0..n]);
-        self.recent_print_len = n;
+        const stored = unicode_case.truncateUtf8(filename, self.recent_print.len);
+        @memcpy(self.recent_print[0..stored.len], stored);
+        self.recent_print_len = stored.len;
         self.recent_print_at = if (self.io) |io| clock.monotonicNanos(io) else 0;
     }
 
@@ -1168,6 +1169,22 @@ test "KlippyCtx.init: starts disconnected" {
     defer ctx.deinit();
     try std.testing.expect(!ctx.isConnected());
     try std.testing.expectEqual(State.disconnected, ctx.state);
+}
+
+test "KlippyCtx notePrint truncates on a UTF-8 boundary" {
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    var name_buf: [300]u8 = undefined;
+    @memset(name_buf[0..254], 'a');
+    @memcpy(name_buf[254..257], "\u{20ac}");
+    @memcpy(name_buf[257..264], "b.gcode");
+    ctx.notePrint(name_buf[0..264]);
+    const stored = ctx.recent_print[0..ctx.recent_print_len];
+    try std.testing.expect(std.unicode.utf8ValidateSlice(stored));
+    try std.testing.expectEqual(@as(usize, 254), stored.len);
 }
 
 test "buildSubscribeParams: base set, deduped extras and response_template" {

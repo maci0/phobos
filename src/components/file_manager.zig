@@ -59,6 +59,7 @@ const file_observer = @import("file_observer.zig");
 const job_queue_component = @import("job_queue.zig");
 const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 const sqlite_store = @import("../store/sqlite_store.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 const Registry = registry.Registry;
 const Dir = std.Io.Dir;
@@ -927,12 +928,26 @@ pub fn handleList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Al
         try info.object.put(alloc, "path", .{ .string = rel });
         try arr.append(info);
     }
-    // Moonraker sorts by `str.lower`; std.mem.sort is stable like `sorted`.
-    std.mem.sort(std.json.Value, arr.items, {}, struct {
-        fn lessThan(_: void, a: std.json.Value, b: std.json.Value) bool {
-            return std.ascii.orderIgnoreCase(a.object.get("path").?.string, b.object.get("path").?.string) == .lt;
+    // Moonraker sorts by `str.lower` (Unicode); std.mem.sort is stable
+    // like `sorted`. `std.ascii.orderIgnoreCase` would rank e.g. 'É'
+    // after 'Z' instead of with 'e'.
+    {
+        const Decorated = struct { key: []u8, value: std.json.Value };
+        const decorated = try alloc.alloc(Decorated, arr.items.len);
+        defer alloc.free(decorated);
+        var built: usize = 0;
+        defer for (decorated[0..built]) |entry| alloc.free(entry.key);
+        for (arr.items, 0..) |item, idx| {
+            decorated[idx] = .{ .key = try unicode_case.lower(alloc, item.object.get("path").?.string), .value = item };
+            built = idx + 1;
         }
-    }.lessThan);
+        std.mem.sort(Decorated, decorated, {}, struct {
+            fn lessThan(_: void, a: Decorated, b: Decorated) bool {
+                return std.mem.order(u8, a.key, b.key) == .lt;
+            }
+        }.lessThan);
+        for (decorated, 0..) |entry, idx| arr.items[idx] = entry.value;
+    }
     return .{ .array = arr };
 }
 
@@ -2295,6 +2310,23 @@ test "handleList: returns files in root with path/size/modified" {
         try testing.expect(it.object.get("size") != null);
         try testing.expect(it.object.get("modified") != null);
     }
+}
+
+test "handleList: sorts by Unicode lower, not ASCII order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/\u{00c9}.gcode", "G28\n");
+    try tr.writeFile("gcodes/Z.gcode", "G28\n");
+    try tr.writeFile("gcodes/e.gcode", "G28\n");
+    var c = tr.ctx();
+    const result = try handleList(@ptrCast(&c), try objParams(a, "{\"root\":\"gcodes\"}"), a);
+    try std.testing.expectEqual(@as(usize, 3), result.array.items.len);
+    try std.testing.expectEqualStrings("e.gcode", result.array.items[0].object.get("path").?.string);
+    try std.testing.expectEqualStrings("Z.gcode", result.array.items[1].object.get("path").?.string);
+    try std.testing.expectEqualStrings("\u{00c9}.gcode", result.array.items[2].object.get("path").?.string);
 }
 
 test "handleGetDirectory: dirs/files/disk_usage/root_info shape" {
