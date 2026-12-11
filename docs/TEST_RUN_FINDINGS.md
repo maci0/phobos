@@ -118,6 +118,6 @@ Only the one pass and the five `AssertionError`s reach a test body.
    streams; `conformance/replay.py` replays them against phobos and asserts
    normalized equality using the manifest in `conformance/replay.py`.
 3. The API contract is the Moonraker source plus
-   [`api/API_SURFACE.md`](api/API_SURFACE.md) (endpoint, JSON-RPC and
+   [`docs/api/API_SURFACE.md`](api/API_SURFACE.md) (endpoint, JSON-RPC and
    notification inventory). [`TEST_COVERAGE.md`](TEST_COVERAGE.md) maps what
    upstream nominally tests.

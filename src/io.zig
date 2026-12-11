@@ -1,7 +1,8 @@
 //! Io bootstrap: a thin listener over `std.Io.net` running on the
 //! `std.Io.Threaded` backend. Owns the accept loop and per-connection task
-//! spawning. Socket I/O uses `std.Io`; TCP_NODELAY and SO_REUSEPORT use typed libc because
-//! `std.Io.net` has no socket-option setter.
+//! spawning. Socket I/O uses `std.Io`; TCP_NODELAY and SO_REUSEADDR use typed libc because
+//! `std.Io.net` has no socket-option setter for them, and its `reuse_address`
+//! would also set SO_REUSEPORT, letting a second daemon bind the same port.
 
 const std = @import("std");
 const Io = std.Io;
