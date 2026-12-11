@@ -147,8 +147,13 @@ pub const DataStoreCtx = struct {
     /// Keys are owned.
     monitors: std.StringHashMapUnmanaged(void) = .empty,
     temp_mutex: std.Io.Mutex = .init,
-    /// Live io handle (set via setIo); the temperature-store handler needs it to
-    /// lock `temp_mutex`, since JSON-RPC handlers are not passed an io.
+    /// Leaf lock for `gcode_ring`: its writers (Klippy reader path) and
+    /// readers (server.gcode_store handler) are not serialized by Core, and
+    /// `setGcodeStoreSize` swaps the ring. Held only for ring operations,
+    /// never across I/O or callbacks.
+    gcode_mutex: std.Io.Mutex = .init,
+    /// Live io handle (set via setIo); the store handlers need it to
+    /// lock `temp_mutex`/`gcode_mutex`, since JSON-RPC handlers are not passed an io.
     io: ?std.Io = null,
     gpa: std.mem.Allocator,
     /// `[data_store] temperature_store_size`. Default 1200.
@@ -169,6 +174,9 @@ pub const DataStoreCtx = struct {
 
     /// `[data_store] gcode_store_size`. Keeps the newest entries that fit.
     pub fn setGcodeStoreSize(self: *DataStoreCtx, capacity: usize) !void {
+        const io = self.io orelse return error.IoNotSet;
+        self.gcode_mutex.lockUncancelable(io);
+        defer self.gcode_mutex.unlock(io);
         if (capacity == 0 or capacity == self.gcode_ring.entries.buffer.len) return;
         var next = try GcodeRingBuffer.init(self.gpa, capacity);
         errdefer next.deinit();
@@ -183,6 +191,9 @@ pub const DataStoreCtx = struct {
     /// `[data_store] temperature_store_size`. Drops samples already stored.
     pub fn setTemperatureStoreSize(self: *DataStoreCtx, capacity: usize) !void {
         if (capacity == 0) return error.InvalidCapacity;
+        const io = self.io orelse return error.IoNotSet;
+        self.temp_mutex.lockUncancelable(io);
+        defer self.temp_mutex.unlock(io);
         if (capacity == self.temp_capacity) return;
         var it = self.sensors.valueIterator();
         while (it.next()) |sensor| {
@@ -303,12 +314,18 @@ pub const DataStoreCtx = struct {
 
     /// Record a Klippy gcode response (type="response") before notification.
     pub fn pushGcodeResponse(self: *DataStoreCtx, message: []const u8, time: f64) !void {
+        const io_opt = self.io;
+        if (io_opt) |io| self.gcode_mutex.lockUncancelable(io);
+        defer if (io_opt) |io| self.gcode_mutex.unlock(io);
         try self.gcode_ring.push(message, time, .response);
     }
 
     /// Push a gcode command entry (type="command").
     pub fn pushGcodeCommand(self: *DataStoreCtx, message: []const u8, time: f64) !void {
         if (std.mem.trim(u8, message, " \t\r\n").len == 0) return;
+        const io_opt = self.io;
+        if (io_opt) |io| self.gcode_mutex.lockUncancelable(io);
+        defer if (io_opt) |io| self.gcode_mutex.unlock(io);
         try self.gcode_ring.push(message, time, .command);
     }
 };
@@ -324,9 +341,21 @@ pub const DataStoreCtx = struct {
 /// GET /server/gcode_store → {"gcode_store": [...]}
 pub fn handleGcodeStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DataStoreCtx = @ptrCast(@alignCast(ctx));
-    const ring = &c.gcode_ring;
-
-    const n = ring.entries.len;
+    // Writers (Klippy reader) and resize are not Core-serialized with this
+    // handler, so snapshot the ring entries under the leaf lock first.
+    // Without io (bare tests) no other thread can be running.
+    var snapshot: []GcodeEntry = &.{};
+    if (c.io) |io| {
+        c.gcode_mutex.lockUncancelable(io);
+        defer c.gcode_mutex.unlock(io);
+        snapshot = try c.gpa.alloc(GcodeEntry, c.gcode_ring.entries.len);
+        for (0..c.gcode_ring.entries.len) |i| snapshot[i] = c.gcode_ring.entries.at(i);
+    } else {
+        snapshot = try c.gpa.alloc(GcodeEntry, c.gcode_ring.entries.len);
+        for (0..c.gcode_ring.entries.len) |i| snapshot[i] = c.gcode_ring.entries.at(i);
+    }
+    defer c.gpa.free(snapshot);
+    const n = snapshot.len;
     // data_store.py returns `list(queue)[-count:]`: 0 keeps every entry and a
     // negative count drops the oldest |count|. lossyCast clamps i64 counts a
     // 32-bit usize cannot hold.
@@ -337,7 +366,7 @@ pub fn handleGcodeStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 
     var arr = try std.json.Array.initCapacity(alloc, n - first);
     for (first..n) |index| {
-        const entry = ring.entries.at(index);
+        const entry = snapshot[index];
         var obj: std.json.ObjectMap = .empty;
         // The fixed schema needs no growth slack.
         try obj.entries.setCapacity(alloc, @typeInfo(GcodeEntry).@"struct".field_names.len);
@@ -600,6 +629,7 @@ test "setGcodeStoreSize: keeps only the newest entries that fit" {
     const a = arena.allocator();
     var ctx = try DataStoreCtx.init(a);
     defer ctx.deinit();
+    ctx.setIo(std.testing.io);
     try ctx.setGcodeStoreSize(2);
     try ctx.pushGcodeCommand("one", 1);
     try ctx.pushGcodeCommand("two", 2);
@@ -1013,6 +1043,7 @@ test "fuzz temperature sampling: bounded rings retain cached fields" {
             var ctx = try DataStoreCtx.init(testing.allocator);
             defer ctx.deinit();
             const capacity = smith.valueRangeAtMostWithHash(u8, 1, 8, 0);
+            ctx.setIo(io);
             try ctx.setTemperatureStoreSize(capacity);
             ctx.pushTemp(io, "sensor", 25, 0, 0, null);
             const ticks = smith.valueRangeAtMostWithHash(u8, 0, 20, 1);

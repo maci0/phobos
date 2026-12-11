@@ -718,8 +718,8 @@ test "fuzz octoprint handlers: arbitrary params never crash, always serializable
             defer threaded.deinit();
             var temps = try @import("data_store.zig").DataStoreCtx.init(testing.allocator);
             defer temps.deinit();
-            try temps.setTemperatureStoreSize(1);
             temps.setIo(threaded.io());
+            try temps.setTemperatureStoreSize(1);
             const names = [_][]const u8{ "extruder", "extruder1", "extruder_invalid", "heater_bed", "temperature_sensor chamber" };
             temps.pushTemp(threaded.io(), names[buf[4] % names.len], @floatFromInt(buf[5]), 0, null, null);
             ctx.temp_store = &temps;
