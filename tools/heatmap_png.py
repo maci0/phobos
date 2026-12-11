@@ -34,8 +34,8 @@ def parse(md: str):
             continue
         name = m.group(1)
         ep_n, ep_d = int(m.group(2)), int(m.group(3))
-        me_n, me_d = int(m.group(4)), int(m.group(5))
-        no_n, no_d = int(m.group(6)), int(m.group(7))
+        _me_n, me_d = int(m.group(4)), int(m.group(5))
+        _no_n, no_d = int(m.group(6)), int(m.group(7))
         surface, depth, combined = int(m.group(8)), int(m.group(9)), int(m.group(10))
         items = ep_d + me_d + no_d  # API items for weighting / sizing
         rows.append({"name": name, "items": items, "endpoints": (ep_n, ep_d),
@@ -46,7 +46,6 @@ def parse(md: str):
 def render(rows, out_path: str):
     # Sort by combined desc, then by item count desc, so the eye lands on gaps.
     rows = sorted(rows, key=lambda r: (r["combined"], r["items"]), reverse=True)
-    names = [r["name"] for r in rows]
     cols = ["Surface", "Depth", "Combined"]
     data = [[r["surface"], r["depth"], r["combined"]] for r in rows]
 

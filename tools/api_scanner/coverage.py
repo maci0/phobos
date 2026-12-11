@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import re
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set
 
 
 def _norm_path(path: str) -> str:
@@ -122,7 +121,6 @@ def format_summary(report: Dict[str, Any]) -> str:
     ep = report["endpoints"]
     jrpc = report["jsonrpc_methods"]
     notif = report["notifications"]
-    routes = report["router_routes"]
 
     def pct(cat: Dict[str, Any]) -> str:
         t = cat["total"]

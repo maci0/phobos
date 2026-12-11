@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 # ---------------------------------------------------------------------------
 # Dependencies (checked lazily, after argument parsing)
@@ -38,15 +38,22 @@ from typing import Any, Dict, List, Optional, Set
 _MISSING_DEPS = ("httpx required: uv run --locked python conformance/replay.py ... "
                  "(project dev dependencies)")
 
+httpx = None  # imported lazily by _require_deps()
+ws_connect = None  # imported lazily by _require_deps()
+
 
 def _require_deps() -> tuple:
     """Import httpx and the websockets client, or exit 1 with how to get them."""
+    global httpx, ws_connect
     try:
-        import httpx
-        from websockets.asyncio.client import connect as ws_connect
+        # Availability probe only: the client symbols below are what run.
+        import websockets  # noqa: F401
+        import httpx as _httpx
+        from websockets.asyncio.client import connect as _ws_connect
     except ImportError:
         print(_MISSING_DEPS, file=sys.stderr)
         sys.exit(1)
+    httpx, ws_connect = _httpx, _ws_connect
     return httpx, ws_connect
 
 
@@ -684,7 +691,7 @@ async def main() -> None:
 
         try:
             engine = ReplayEngine(args.port, golden_stream, verbose=args.verbose)
-            ok = await engine.replay()
+            await engine.replay()
         finally:
             print("Stopping phobos...")
             runner.stop()

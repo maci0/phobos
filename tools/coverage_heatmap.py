@@ -9,9 +9,8 @@ from __future__ import annotations
 
 import json
 import sys
-from collections import Counter, defaultdict
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from collections import defaultdict
+from typing import Any, Dict, List, Set
 
 
 # --- Implementation depth scores per component (0.0–1.0) ---

@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 # ---------------------------------------------------------------------------
 # Dependencies (checked lazily, after argument parsing)
@@ -40,15 +40,22 @@ from typing import Any, Dict, List, Optional, Tuple
 _MISSING_DEPS = ("httpx required: uv run --locked python conformance/capture.py ... "
                  "(project dev dependencies)")
 
+httpx = None  # imported lazily by _require_deps()
+ws_connect = None  # imported lazily by _require_deps()
+
 
 def _require_deps() -> tuple:
     """Import httpx and the websockets client, or exit 1 with how to get them."""
+    global httpx, ws_connect
     try:
-        import httpx
-        from websockets.asyncio.client import connect as ws_connect
+        # Availability probe only: the client symbols below are what run.
+        import websockets  # noqa: F401
+        import httpx as _httpx
+        from websockets.asyncio.client import connect as _ws_connect
     except ImportError:
         print(_MISSING_DEPS, file=sys.stderr)
         sys.exit(1)
+    httpx, ws_connect = _httpx, _ws_connect
     return httpx, ws_connect
 
 
@@ -133,6 +140,7 @@ class OracleCapture:
     async def _wait_ready(self, timeout: float) -> None:
         """Poll /server/info until Moonraker responds."""
         deadline = time.monotonic() + timeout
+        httpx, _ws = _require_deps()
         while time.monotonic() < deadline:
             try:
                 async with httpx.AsyncClient() as cli:

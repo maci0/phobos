@@ -121,11 +121,15 @@ step_start "shellcheck"
 # previously omitted while check.sh itself and the perf harness were linted.
 # -x follows sourced helpers (common.sh); rg --files keeps this in step
 # with new scripts instead of a glob that silently misses subdirectories.
-mapfile -t SHELL_SCRIPTS < <(rg --files scripts tools .github | rg '\.sh$' | LC_ALL=C sort)
+# Discover tree-wide (--hidden, minus vendor/output dirs): a fixed root
+# list (scripts/ tools/ .github/) would silently miss a script added at
+# the repo root, in examples/ or conformance/ — the same failure the
+# hand-kept glob subset had, one level up.
+mapfile -t SHELL_SCRIPTS < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**' -g '!.venv/**' -g '!.testenv/**' -g '!.zig-cache/**' -g '!zig-out/**' -g '!vendor/**' -g '!__pycache__/**' | rg '\.sh$' | LC_ALL=C sort)
 # Fail closed on an empty list: `shellcheck -x` with no files exits 3
 # (usage), but a future refactor to a guarded call could turn an empty
 # collection (rg missing a tree) into a silent pass over zero scripts.
-(( ${#SHELL_SCRIPTS[@]} > 0 )) || fail "shellcheck: no shell scripts found via rg (scripts/ tools/ .github/); refusing to pass over an empty list."
+(( ${#SHELL_SCRIPTS[@]} > 0 )) || fail "shellcheck: no shell scripts found via rg (tree-wide, vendor/output excluded); refusing to pass over an empty list."
 printf 'check.sh: shellcheck on %s scripts\n' "${#SHELL_SCRIPTS[@]}"
 shellcheck -x "${SHELL_SCRIPTS[@]}"
 
@@ -153,7 +157,16 @@ for script in "${TIMING_SCRIPTS[@]}"; do
 done
 
 step_start "zig fmt --check"
-zig fmt --check build.zig build.zig.zon src tests/fixtures/float_abi_probe.zig
+# Discover every .zig file tree-wide instead of the hand-listed
+# `build.zig src tests/fixtures/float_abi_probe.zig`: a new .zig file
+# outside src/ (a fixture, a tool, a root module) escaped fmt silently.
+# vendor/ holds only C SQLite sources today; excluding it keeps a
+# future vendored .zig from failing fmt on upstream style. Fail closed
+# on an empty discovery, like the shellcheck list.
+mapfile -t ZIG_FILES < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**' -g '!.venv/**' -g '!.testenv/**' -g '!.zig-cache/**' -g '!zig-out/**' -g '!vendor/**' -g '!__pycache__/**' | rg '\.zig$' | LC_ALL=C sort)
+(( ${#ZIG_FILES[@]} > 0 )) || fail "zig fmt: no .zig files found via rg (tree-wide, vendor/output excluded); refusing to pass over an empty list."
+printf 'check.sh: zig fmt --check on %s files\n' "${#ZIG_FILES[@]}"
+zig fmt --check build.zig.zon "${ZIG_FILES[@]}"
 
 step_start "zig test build.zig (build-policy tests)"
 zig test -target native-native-musl build.zig
@@ -308,6 +321,84 @@ step_start "Ruff (A/PIE/PLC on the ty-only tree)"
 # so the scanner/conformance tree cannot regress on those categories while
 # its remaining ruff/black debt is worked off category by category.
 uv run --locked ruff check --select A,PIE,PLC --ignore PLC0415 "${PYTHON_TY_FILES[@]}"
+
+step_start "every Python file is linted, typed or named uncovered"
+# PYTHON_LINT_FILES / PYTHON_TY_FILES above are hand-kept root lists: a
+# new .py file under a root nobody listed (a new top-level tools/ module,
+# a new scripts/ helper) escaped ruff, black and ty silently, the same
+# drift the shellcheck glob subset had. Inventory every .py in the tree
+# (vendor/output excluded, like the shellcheck/zig-fmt discovery) and
+# fail, naming each orphan as uncovered, until it joins a list above —
+# or, deliberately, PYTHON_UNCOVERED below with a reason. A listed
+# entry that matches nothing on disk also fails, so a renamed tree
+# cannot shrink the gate unnoticed.
+PYTHON_UNCOVERED=(
+    # Deliberately outside full ruff/black (the legacy tree below had
+    # 559 findings incl. 114 E501). They are still typed via
+    # PYTHON_TY_FILES; the F,E9 floor below additionally catches dead
+    # imports/variables there that ty and A/PIE/PLC miss. Listing them
+    # here names the intent; a file listed ONLY here (in no TY entry)
+    # runs under the F,E9 floor alone.
+    conformance/capture.py
+    conformance/replay.py
+    tools/api_scanner
+    tools/client_api_scanner
+    tools/coverage_heatmap.py
+    tools/heatmap_png.py
+)
+mapfile -t PYTHON_FILES < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**' -g '!.venv/**' -g '!.testenv/**' -g '!.zig-cache/**' -g '!zig-out/**' -g '!vendor/**' -g '!__pycache__/**' | rg '\.py$' | LC_ALL=C sort)
+(( ${#PYTHON_FILES[@]} > 0 )) || fail "python inventory: no .py files found via rg (tree-wide, vendor/output excluded); refusing to pass over an empty list."
+uv run --locked python - "${PYTHON_LINT_FILES[@]}" ::: "${PYTHON_TY_FILES[@]}" ::: "${PYTHON_UNCOVERED[@]}" ::: "${PYTHON_FILES[@]}" <<'PY'
+import sys
+
+def covered(path: str, entries: list[str]) -> bool:
+    return any(path == e or path.startswith(e + "/") for e in entries)
+
+def split(argv: list[str]) -> list[list[str]]:
+    groups: list[list[str]] = [[]]
+    for arg in argv:
+        if arg == ":::":
+            groups.append([])
+        else:
+            groups[-1].append(arg)
+    return groups
+
+lint_entries, ty_entries, uncovered_entries, py_files = split(sys.argv[1:])
+on_disk = set(py_files)
+errors: list[str] = []
+for label, entries in (("PYTHON_LINT_FILES", lint_entries),
+                       ("PYTHON_TY_FILES", ty_entries),
+                       ("PYTHON_UNCOVERED", uncovered_entries)):
+    for entry in entries:
+        if entry not in on_disk and not any(f.startswith(entry + "/") for f in on_disk):
+            # A directory entry is covered by its files; a file entry
+            # must exist exactly. Either way a stale entry names itself.
+            errors.append(f"{label} entry matches no .py file: {entry}")
+orphans = [f for f in py_files
+           if not (covered(f, lint_entries) or covered(f, ty_entries)
+                   or covered(f, uncovered_entries))]
+if orphans:
+    errors.append(
+        ".py file(s) in no lint/ty/uncovered list (add to PYTHON_LINT_FILES, "
+        f"PYTHON_TY_FILES or PYTHON_UNCOVERED in scripts/check.sh): {orphans}")
+if errors:
+    for error in errors:
+        print(f"check.sh: error: python inventory: {error}", file=sys.stderr)
+    sys.exit(1)
+print(f"check.sh: python inventory OK: {len(py_files)} files, "
+      f"{sum(covered(f, lint_entries) for f in py_files)} linted, "
+      f"{sum(covered(f, ty_entries) and not covered(f, lint_entries) for f in py_files)} ty-only, "
+      f"{sum(covered(f, uncovered_entries) and not covered(f, lint_entries) and not covered(f, ty_entries) for f in py_files)} uncovered-only")
+PY
+
+step_start "Ruff (F,E9 floor on the uncovered-named tree)"
+# The uncovered-named files above still catch real bugs today: unused
+# imports/variables (F) and syntax/runtime errors (E9) on the whole
+# Python tree. Fixing F on the legacy tree (20 findings) earned this
+# floor; the remaining E501/UP/ANN/... debt stays out until worked off
+# category by category, like A/PIE/PLC above. Nothing in the tree is
+# outside every ruff selection after this step.
+uv run --locked ruff check --select F,E9 tools conformance scripts/python-memory.py
 
 step_start "perf-harness smoke"
 timeout 90 bash tools/perf_harness/tests/smoke.sh

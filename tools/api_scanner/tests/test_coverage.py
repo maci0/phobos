@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
-import sys
 
-import pytest
 
-from api_scanner import coverage as cov_module
 from api_scanner.coverage import compute_coverage, format_summary, format_missing
 from api_scanner import __main__ as cli
 

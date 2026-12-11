@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from api_scanner import table as table_module
 from api_scanner.table import generate, classify_extra, S_FULL, S_NOOP, S_PARTIAL, S_MISSING
 
 

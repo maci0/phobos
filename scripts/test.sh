@@ -75,8 +75,15 @@ rc=${PIPESTATUS[0]}
 set -e
 elapsed=$((SECONDS - start))
 echo "test.sh: $mode run finished in ${elapsed}s (rc=$rc); log: $log"
-grep -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log" || true
-grep -E '^.*SKIP ' "$log" || true
+# Display-only echoes of the runner's own summary and SKIP lines. The
+# strict-mode proof below re-reads the log and fails closed, so a
+# summary-less log must say so here instead of printing nothing (a
+# bare `|| true` grep exits 0 with no output and hides that the runner
+# never reported its skip count).
+if ! grep -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log"; then
+    echo "test.sh: warning: no runner summary line in $log (see the strict-mode check below)" >&2
+fi
+grep -E '^.*SKIP ' "$log" || echo "test.sh: no SKIP lines in $log"
 if (( strict )); then
     # Fail closed: no summary line means the runner's own count is missing
     # (e.g. its wording changed in a toolchain upgrade), so a green exit
