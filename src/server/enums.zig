@@ -59,4 +59,34 @@ test "RequestType: prefix, fromHttp, and declaration order" {
     try testing.expectEqual(@as(usize, 0), @backingInt(RequestType.GET));
     try testing.expectEqual(@as(usize, 1), @backingInt(RequestType.POST));
     try testing.expectEqual(@as(usize, 2), @backingInt(RequestType.DELETE));
+    // (declaration order is pinned above)
+}
+
+test "fuzz RequestType.fromHttp: arbitrary method tags route only routed verbs" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const tag = smith.valueRangeAtMostWithHash(u4, 0, 15, 0);
+            const method: std.http.Method = @fromBackingInt(tag);
+            const routed: ?RequestType = switch (method) {
+                .GET => .GET,
+                .POST => .POST,
+                .DELETE => .DELETE,
+                else => null,
+            };
+            try testing.expectEqual(routed, RequestType.fromHttp(method));
+            if (RequestType.fromHttp(method)) |rt| {
+                try testing.expect(rt.prefix().len > 0);
+                try testing.expectEqualStrings(switch (rt) {
+                    .GET => "get_",
+                    .POST => "post_",
+                    .DELETE => "delete_",
+                }, rt.prefix());
+                try testing.expectEqual(rt, RequestType.fromHttp(switch (rt) {
+                    .GET => std.http.Method.GET,
+                    .POST => std.http.Method.POST,
+                    .DELETE => std.http.Method.DELETE,
+                }).?);
+            }
+        }
+    }.run, .{});
 }

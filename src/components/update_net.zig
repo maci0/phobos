@@ -1017,6 +1017,66 @@ test "fuzz release and cached metadata remains bounded" {
     }.run, .{});
 }
 
+test "fuzz structured release metadata preserves selection and URL invariants" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            var version_buf: [24]u8 = undefined;
+            smith.bytesWithHash(&version_buf, 1);
+            const version = version_buf[0..smith.valueRangeAtMostWithHash(u16, 1, version_buf.len, 2)];
+            const asset_names = [_][]const u8{ "client.zip", "other.zip", "x.ZIP", "noext", "" };
+            const asset_name = asset_names[smith.valueWithHash(u8, 3) % asset_names.len];
+            const urls = [_][]const u8{ "https://example.invalid/a.zip", "http://127.0.0.1/a.zip", "file:///etc/passwd", "https://user@example.invalid/a.zip", "ftp://example.invalid/a.zip", "" };
+            const url = urls[smith.valueWithHash(u8, 4) % urls.len];
+            const sizes = [_]i64{ 42, 0, -1, @as(i64, @intCast(max_archive)), @as(i64, @intCast(max_archive)) + 1 };
+            const size = sizes[smith.valueWithHash(u8, 5) % sizes.len];
+            var asset: std.json.ObjectMap = .empty;
+            try asset.put(alloc, "name", .{ .string = asset_name });
+            try asset.put(alloc, "browser_download_url", .{ .string = url });
+            try asset.put(alloc, "size", .{ .integer = size });
+            var other: std.json.ObjectMap = .empty;
+            try other.put(alloc, "name", .{ .string = "other.zip" });
+            try other.put(alloc, "browser_download_url", .{ .string = "https://example.invalid/other.zip" });
+            try other.put(alloc, "size", .{ .integer = 12 });
+            var assets: std.json.Array = .init(alloc);
+            try assets.append(.{ .object = asset });
+            try assets.append(.{ .object = other });
+            var want: std.json.ObjectMap = .empty;
+            try want.put(alloc, "name", .{ .string = version });
+            try want.put(alloc, "assets", .{ .array = assets });
+            var doc: std.json.Value = .{ .object = want };
+            if (smith.valueWithHash(u8, 6) % 2 == 0) {
+                var root: std.json.Array = .init(alloc);
+                try root.append(doc);
+                doc = .{ .array = root };
+            }
+            const body = try std.json.Stringify.valueAlloc(alloc, doc, .{});
+            _ = cachedRelease(doc);
+            if (parseRelease(alloc, body, asset_name)) |release| {
+                try testing.expectEqualStrings(version, release.version);
+                try testing.expect(urlAllowed(release.url));
+                try testing.expect(release.size > 0 and release.size <= max_archive);
+                try testing.expect(release.url.len > 0);
+                const again = try parseRelease(alloc, body, asset_name);
+                try testing.expectEqualStrings(release.url, again.url);
+                try testing.expectEqual(release.size, again.size);
+            } else |err| switch (err) {
+                error.InvalidRelease, error.ReleaseTooLarge, error.ReleaseAssetMissing => {},
+                else => return err,
+            }
+            if (parseRelease(alloc, body, "")) |release| {
+                try testing.expect(urlAllowed(release.url));
+                try testing.expect(release.size > 0 and release.size <= max_archive);
+            } else |err| switch (err) {
+                error.InvalidRelease, error.ReleaseTooLarge, error.ReleaseAssetMissing => {},
+                else => return err,
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz installed metadata cannot follow a release-info symlink" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
