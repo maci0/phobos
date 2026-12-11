@@ -49,6 +49,7 @@ const paneldue_component = @import("components/paneldue.zig");
 const feather_updates_component = @import("components/feather_updates.zig");
 const timelapse_component = @import("components/timelapse.zig");
 const ds = @import("store/datastore.zig");
+const dir_sync = @import("util/dir_sync.zig");
 const config_helper = @import("config/confighelper.zig");
 const json_value = @import("json/value.zig");
 const clock = @import("util/clock.zig");
@@ -1803,19 +1804,42 @@ pub const App = struct {
         self.instance_uuid = owned;
         self.instance_uuid_owned = true;
         self.webcam_ctx.instance_uuid = owned;
-        const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
+        // Publish via createFileAtomic + file sync + dir sync (same
+        // pattern as FileStore.save / usb_ids): a plain createFile on
+        // an existing file and no fsync at all meant a power loss
+        // could leave a missing/empty uuid file and silently mint a
+        // new uuid (and new webcam uids) on the next start.
+        const parent_path = std.fs.path.dirname(path) orelse ".";
+        var parent_dir = std.Io.Dir.cwd().openDir(io, parent_path, .{}) catch |err| {
+            std.log.warn("instance uuid file {s} open failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
+            return;
+        };
+        defer parent_dir.close(io);
+        var pending = parent_dir.createFileAtomic(io, std.fs.path.basename(path), .{ .replace = true }) catch |err| {
             std.log.warn("instance uuid file {s} create failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
             return;
         };
-        defer file.close(io);
+        defer pending.deinit(io);
         var wbuf: [64]u8 = undefined;
-        var w = file.writer(io, &wbuf);
+        var w = pending.file.writer(io, &wbuf);
         w.interface.writeAll(&hex) catch |err| {
             std.log.warn("instance uuid file {s} write failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
             return;
         };
         w.interface.flush() catch |err| {
             std.log.warn("instance uuid file {s} flush failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
+            return;
+        };
+        pending.file.sync(io) catch |err| {
+            std.log.warn("instance uuid file {s} sync failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
+            return;
+        };
+        pending.replace(io) catch |err| {
+            std.log.warn("instance uuid file {s} publish failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
+            return;
+        };
+        dir_sync.syncDir(self.datadir, io) catch |err| {
+            std.log.warn("instance uuid directory sync failed: {s}; uuid may change on restart", .{@errorName(err)});
             return;
         };
     }

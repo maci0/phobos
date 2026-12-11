@@ -4,9 +4,13 @@
 # Proves a backup file can be opened by the current engine and contains
 # the expected namespaces, without touching the live data directory:
 # for SQLite the namespace rows are swapped into a scratch database
-# (mirroring SqliteStore.restoreDatabase); for the file backend the
-# archive records are streamed and JSON-validated one by one
-# (mirroring FileStore.restoreDatabase validation).
+# (mirroring SqliteStore.restoreDatabase, including its refusal of a
+# backup missing live read-path columns in job_history/job_totals;
+# the verifier additionally refuses a zero-row store, because an
+# empty backup is not a usable restore point); for the file backend
+# the archive records are streamed and JSON-validated one by one
+# (mirroring FileStore.restoreDatabase validation; the verifier
+# likewise refuses a magic-only archive with no records).
 #
 # Exit 0 = backup verified. Non-zero = do not rely on this backup.
 # This script never writes to the live datadir or the backup itself;
@@ -150,6 +154,25 @@ else:
     cols = [r[1] for r in src.execute("PRAGMA table_info(namespace_store)")]
     if cols != ["namespace", "key", "value"]:
         fail(f"namespace_store shape mismatch (columns {cols!r}); current phobos would refuse this restore")
+    # Mirror SqliteStore.restoreDatabase's column guards: if the backup
+    # carries the migrated history tables, it must carry every column
+    # the live read path names, or the daemon refuses the restore —
+    # a verifier that passes such a backup gives false confidence.
+    for table, required in (
+        ("job_history", {"job_id", "user", "filename", "status", "start_time",
+                         "end_time", "print_duration", "total_duration",
+                         "filament_used", "metadata", "auxiliary_data"}),
+        ("job_totals", {"provider", "field", "maximum", "total"}),
+    ):
+        present = src.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table,)).fetchone()
+        if present:
+            have = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
+            missing_cols = sorted(required - have)
+            if missing_cols:
+                fail(f"{table} in backup is missing column(s) {missing_cols}; "
+                     "current phobos would refuse this restore")
     namespaces = [r[0] for r in
                   src.execute("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace")]
     if not namespaces:

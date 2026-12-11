@@ -454,6 +454,21 @@ os.chmod(archive, 0o600)
 open(os.path.join(out, "empty-backup"), "wb").close()
 with open(os.path.join(out, "truncated-backup"), "wb") as fh:
     fh.write(b"phobos-db-backup-v1\n5 100\nmoona")
+# Magic-only file archive: valid header, zero records. The verifier
+# must refuse it (an empty backup is not a usable restore point).
+with open(os.path.join(out, "empty-archive"), "wb") as fh:
+    fh.write(b"phobos-db-backup-v1\n")
+# SQLite backup whose job_history lacks columns the live read path
+# names: the daemon refuses this restore, so the verifier must too.
+con = sqlite3.connect(os.path.join(out, "bad-history-backup"))
+con.execute(
+    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)",
+            (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.execute("CREATE TABLE job_history (job_id INTEGER PRIMARY KEY, filename TEXT)")
+con.commit()
+con.close()
 print("fabricated backup fixtures OK")
 PY
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" moonraker authorized_users
@@ -468,6 +483,14 @@ if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/truncated-ba
 fi
 if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" nosuchns >/dev/null 2>&1; then
     echo "check.sh: verify-backup-restore accepted a missing expected namespace" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-archive" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a magic-only (zero-record) archive" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/bad-history-backup" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a backup missing live job_history columns" >&2
     exit 1
 fi
 

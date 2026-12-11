@@ -17,6 +17,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 | Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced, so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Neither is covered by database backup. |
 | USB device IDs cache | `misc/usb.ids` under the data directory | Downloaded snapshot published by atomic rename + file/directory fsync; re-downloadable from linux-usb.org, so loss is recoverable. **Not** covered by database backup. |
 | Job queue | persisted in the DataStore (`job_queue` namespace) | Covered by database backup; a restored queue resumes from the backed-up state, never from blank. |
+| Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` or webcam uids change after a bare-metal restore. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
 
 ## Objectives
@@ -80,7 +81,13 @@ give them. Treat `backup/database/` as secret-bearing: restrict
 permissions and keep copies private.
 
 A SQLite restore first runs `PRAGMA integrity_check` on the attached
-backup and refuses a corrupt file before mutating anything.
+backup and refuses a corrupt file before mutating anything. The
+operator verifier (`scripts/verify-backup-restore.sh`) additionally
+refuses an empty backup (a SQLite store with zero `namespace_store`
+rows, or a file archive with zero records): an empty backup is not a
+usable restore point — take a fresh one instead. (The daemon itself
+still restores an empty backup, because restoring the pre-restore
+snapshot of an emptied store is how an accidental restore is undone.)
 
 ## Restore
 
