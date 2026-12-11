@@ -74,9 +74,10 @@ notes. Only a tag push can publish. Main, pull-request and manual runs produce
 the verified bundle without publishing anything.
 
 After all tests, builds, native smoke checks and packaging pass, CI creates a
-draft GitHub release containing the eight binaries, their ZIP packages, `SHA256SUMS` and
-`profiles.tsv`. It downloads those uploaded files, repeats ELF/checksum checks
-and compares both manifests before publishing the draft. An upload/verification
+draft GitHub release containing the eight binaries, their ZIP packages, `SHA256SUMS`,
+`profiles.tsv` and the CycloneDX SBOM (`sbom.cdx.json`, from
+`tools/release/prepare.py`). It downloads those uploaded files, repeats ELF/checksum checks
+and compares `SHA256SUMS`, `profiles.tsv` and the SBOM before publishing the draft. An upload/verification
 failure leaves the release unpublished. An existing release causes creation to
 fail; the workflow has no clobber path. Inspect a failed draft before removing
 it and rerunning the job. Stable `major.minor.patch` versions are supported.

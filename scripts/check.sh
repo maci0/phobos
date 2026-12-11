@@ -64,6 +64,10 @@ elif command -v shasum >/dev/null 2>&1; then
 else
     fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum — the SQLite hash step needs it."
 fi
+# The backup-verify fabrication step below invokes bare `python3` (not
+# `uv run python`); preflight it so a missing interpreter fails here
+# named, not mid-run as "command not found" after the long test steps.
+command -v python3 >/dev/null 2>&1 || fail "python3 not found. Install Python 3.12 (see DEVELOPMENT.md section 1; CI provides it via uv) — the backup-fixture fabrication step needs a bare python3."
 
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version). Set ZIG to the pinned toolchain (scripts/setup-ci-zig.sh fetches it into .scratch/toolchains/)."

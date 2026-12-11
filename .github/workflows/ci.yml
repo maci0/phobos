@@ -120,7 +120,17 @@ jobs:
       - id: profiles
         run: |
           set -o pipefail
-          printf 'profiles=%s\n' "$(scripts/build-release.sh --list | jq -Rsc 'split("\n")[:-1]')" >> "$GITHUB_OUTPUT"
+          # Pure-bash JSON: profile names are fixed identifiers ([a-z0-9-])
+          # from build-release.sh, so no jq — undeclared on this runner —
+          # and no escaping needed. Output matches jq's compact form.
+          profiles_json='['
+          first=1
+          while IFS= read -r profile; do
+            [[ -n "$profile" ]] || continue
+            if (( first )); then first=0; else profiles_json+=','; fi
+            profiles_json+="\"$profile\""
+          done < <(scripts/build-release.sh --list)
+          printf 'profiles=%s]\n' "$profiles_json" >> "$GITHUB_OUTPUT"
 
   build:
     needs: profiles

@@ -37,6 +37,7 @@ def test_ad5x_profile_checks_real_elf_abi(
             f"-mcpu={cpu}",
             "-static",
             "-nostdlib",
+            "-pie",
             "-Wl,-e,_start",
             str(source),
             "-o",

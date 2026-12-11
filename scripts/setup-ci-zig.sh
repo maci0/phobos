@@ -28,9 +28,9 @@ mkdir -p "$directory"
 # Reuse an already-extracted pinned toolchain (verified by version) so
 # repeated local runs — and any future cache restore — skip the download.
 if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]]; then
-    curl --fail --location --retry 3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
+    curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
     printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256 --check
-    tar -xJf "$directory/$archive" -C "$directory"
+    tar --no-same-owner --no-same-permissions -xJf "$directory/$archive" -C "$directory"
     [[ $("$toolchain/zig" version) == 0.17.1 ]]
 fi
 # $GITHUB_PATH only exists on hosted runners; locally just report the path.
