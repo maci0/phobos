@@ -164,6 +164,12 @@ pub const MachineCtx = struct {
     service_poll_enabled: std.atomic.Value(bool) = .init(false),
     /// Borrowed startup identity, also reported in system_info.instance_ids.
     unit_name: []const u8 = "moonraker",
+    /// Host identity seam (system_info processor/kernel_version, sudo
+    /// linux_user). Null = live host via uname/geteuid; tests/sim set all
+    /// three for byte-for-byte replay under a fake `std.Io`.
+    uname_machine: ?[]const u8 = null,
+    uname_release: ?[]const u8 = null,
+    euid: ?u32 = null,
     /// Optional reference to the live connection registry for websocket_connections count.
     conns: ?*@import("../server/connections.zig").Connections = null,
     /// Configured system `provider` string (Moonraker's `[machine] provider`),
@@ -781,7 +787,7 @@ fn buildCpuInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "cpu_count", .{ .integer = cpu_count });
     try obj.put(alloc, "bits", .{ .string = if (@bitSizeOf(usize) == 64) "64bit" else "32bit" });
-    try obj.put(alloc, "processor", .{ .string = unameField(.machine, alloc) });
+    try obj.put(alloc, "processor", .{ .string = unameField(ctx, .machine, alloc) });
     try obj.put(alloc, "cpu_desc", .{ .string = cpu.cpu_desc });
     try obj.put(alloc, "serial_number", .{ .string = cpu.serial_number });
     try obj.put(alloc, "hardware_desc", .{ .string = cpu.hardware_desc });
@@ -982,8 +988,14 @@ const UnameField = enum { release, machine };
 
 /// `release` is the kernel version. `machine` is `uname -m` (`armv7l` on the
 /// printer), which is what Moonraker uses for `processor` when
-/// `platform.processor()` is empty.
-fn unameField(which: UnameField, alloc: std.mem.Allocator) []const u8 {
+/// `platform.processor()` is empty. Injected ctx fields win over the live
+/// host so a fake `std.Io` run replays byte-for-byte.
+fn unameField(ctx: *MachineCtx, which: UnameField, alloc: std.mem.Allocator) []const u8 {
+    const injected = switch (which) {
+        .release => ctx.uname_release,
+        .machine => ctx.uname_machine,
+    };
+    if (injected) |raw| return alloc.dupe(u8, raw) catch "";
     const uts = std.posix.uname();
     const raw = switch (which) {
         .release => std.mem.sliceTo(&uts.release, 0),
@@ -994,8 +1006,7 @@ fn unameField(which: UnameField, alloc: std.mem.Allocator) []const u8 {
 
 /// Kernel release string from uname(2). Empty string on failure.
 fn readKernelVersion(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
-    _ = ctx;
-    return unameField(.release, alloc);
+    return unameField(ctx, .release, alloc);
 }
 
 // ===========================================================================
@@ -1937,7 +1948,7 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
 /// (std.posix.getenv / std.process env access are unavailable on the static
 /// musl target, so we resolve through passwd instead.)
 fn linuxUser(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
-    const uid = std.os.linux.geteuid();
+    const uid = ctx.euid orelse std.os.linux.geteuid();
     if (ctx.io) |io| {
         if (readFile(io, alloc, "/etc/passwd")) |txt| {
             if (userForUid(txt, uid)) |name| return name;
@@ -3800,6 +3811,39 @@ test "handleSudoInfo: shape" {
     try testing.expect(r.object.get("linux_user") != null);
     try testing.expectEqual(false, r.object.get("sudo_requested").?.bool);
     try testing.expect(r.object.get("request_messages").? == .array);
+}
+
+test "host identity seam: injected uname/euid replay byte-for-byte" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = testCtx(a);
+    c.uname_machine = "sim-arch";
+    c.uname_release = "sim-kernel";
+    c.euid = 4242;
+    const si = try handleSystemInfo(@ptrCast(&c), .null, a);
+    const cpu = si.object.get("system_info").?.object.get("cpu_info").?.object;
+    try testing.expectEqualStrings("sim-arch", cpu.get("processor").?.string);
+    try testing.expectEqualStrings("sim-kernel", readKernelVersion(&c, a));
+    try testing.expectEqualStrings("4242", linuxUser(&c, a));
+}
+
+test "fuzz host identity seam: injected fields never crash" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer ar.deinit();
+            var cc = testCtx(ar.allocator());
+            defer cc.deinit();
+            var buf: [16]u8 = undefined;
+            const arch = std.fmt.bufPrint(&buf, "arch{d}", .{smith.valueRangeAtMostWithHash(u32, 0, 9999, 0)}) catch return;
+            cc.uname_machine = arch;
+            cc.uname_release = arch;
+            cc.euid = smith.valueRangeAtMostWithHash(u32, 0, 65534, 0);
+            _ = unameField(&cc, .machine, ar.allocator());
+            _ = linuxUser(&cc, ar.allocator());
+        }
+    }.run, .{});
 }
 
 test "handleSudoPassword: stores password and acks" {

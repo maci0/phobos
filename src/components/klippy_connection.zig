@@ -394,11 +394,22 @@ pub const KlippyCtx = struct {
             try objects.put(alloc, owned, .null);
         }
         {
+            // Sort extras: StringHashMap iteration is hash order, so an
+            // unsorted append makes subscribe bytes differ run-to-run for
+            // the same registered set (DST replay leak).
             self.sub_mutex.lockUncancelable(io);
             defer self.sub_mutex.unlock(io);
+            var extras: std.ArrayList([]const u8) = .empty;
+            defer extras.deinit(alloc);
             var it = self.extra_sub_objects.keyIterator();
-            while (it.next()) |k| {
-                const owned = try alloc.dupe(u8, k.*);
+            while (it.next()) |k| try extras.append(alloc, k.*);
+            std.mem.sort([]const u8, extras.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lessThan);
+            for (extras.items) |name| {
+                const owned = try alloc.dupe(u8, name);
                 errdefer alloc.free(owned);
                 try objects.put(alloc, owned, .null);
             }
@@ -542,6 +553,13 @@ pub const KlippyCtx = struct {
                 defer self.agent_methods_mutex.unlock(io);
                 var it = self.agent_methods.keyIterator();
                 while (it.next()) |name| if (!registered.contains(name.*)) try names.append(alloc, try alloc.dupe(u8, name.*));
+                // Deterministic registration order: hash iteration would
+                // make the Klippy request sequence seed-dependent.
+                std.mem.sort([]const u8, names.items, {}, struct {
+                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.lessThan(u8, a, b);
+                    }
+                }.lessThan);
                 if (names.items.len == 0 or self.state != .ready) {
                     self.pending_mutex.lockUncancelable(io);
                     self.connected.store(true, .release);
@@ -1176,6 +1194,26 @@ test "buildSubscribeParams: base set, deduped extras and response_template" {
         try std.testing.expect(objects.get(name).? == .null);
     }
     try std.testing.expectEqualStrings("process_status_update", parsed.value.object.get("response_template").?.object.get("method").?.string);
+}
+
+test "buildSubscribeParams: extras sorted, bytes replay identically" {
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    ctx.io = std.testing.io;
+    for ([_][]const u8{ "zeta", "alpha", "mid", "beta" }) |n| try ctx.addSubscriptionObject(n);
+    const raw1 = try ctx.buildSubscribeParams(std.testing.io, alloc);
+    defer alloc.free(raw1);
+    const raw2 = try ctx.buildSubscribeParams(std.testing.io, alloc);
+    defer alloc.free(raw2);
+    try std.testing.expectEqualStrings(raw1, raw2);
+    const ia = std.mem.find(u8, raw1, "\"alpha\"").?;
+    const ib = std.mem.find(u8, raw1, "\"beta\"").?;
+    const im = std.mem.find(u8, raw1, "\"mid\"").?;
+    const iz = std.mem.find(u8, raw1, "\"zeta\"").?;
+    try std.testing.expect(ia < ib and ib < im and im < iz);
 }
 
 test "addSubscriptionObject escapes client names and bounds the set" {

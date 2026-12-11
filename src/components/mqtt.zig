@@ -360,6 +360,12 @@ pub const MqttCtx = struct {
             self.reader_thread = try io.concurrent(runReader, .{ self, client });
             self.setClient(io, client);
         }
+        // Deterministic resubscribe order (hash-map prefix is unordered).
+        std.mem.sort([]const u8, topics.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
         errdefer {
             client.shutdownRecv();
             self.reader_thread.?.await(io);
