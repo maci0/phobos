@@ -375,7 +375,7 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
         else => {
             std.log.warn("database backup directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
             return &.{};
-        }
+        },
     };
     defer dir.close(io);
     var out: std.ArrayList([]const u8) = .empty;
@@ -470,9 +470,13 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
 
 /// Delete oldest backups beyond `max_backups` (newest kept). Best-effort:
 /// a failed prune never fails the backup that just succeeded, but the
-/// just-written file is always retained. Names sort chronologically for
-/// the default timestamped filenames; explicitly named backups sort by
-/// name, which still bounds total count.
+/// just-written file is always retained. Ordering is by file mtime, then
+/// name: default timestamped names sort chronologically, and the name
+/// tiebreak makes same-second bursts deterministic; explicitly named
+/// backups still bound total count. A crash-interrupted `<name>.tmp`
+/// staging file is past its publish/abort window once the fresh backup
+/// exists, so the prune reclaims it too (a later backup for the same
+/// name would overwrite it anyway; see backupDatabase).
 fn pruneBackups(c: *DbCtx, alloc: std.mem.Allocator) void {
     pruneBackupsRetain(c, alloc, null, null);
 }
@@ -500,13 +504,41 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     var entries: std.ArrayList(struct { name: []const u8, mtime: i96 }) = .empty;
     defer entries.deinit(alloc);
     var it = dir.iterate();
+    // Reclaim crash-interrupted staging files: a `<name>.tmp` left by a
+    // power loss mid-publish is never listed as a backup and would
+    // otherwise accumulate on the (typically small) printer storage
+    // forever, since nothing else ever removes it.
+    var reclaimed_staging = false;
     while (it.next(io) catch return) |entry| {
-        if (std.mem.endsWith(u8, entry.name, ".tmp")) continue;
+        if (std.mem.endsWith(u8, entry.name, ".tmp")) {
+            // Never reclaim another name's staging file while it may be
+            // in flight (concurrent backup): only the just-published
+            // backup's own staging name, or a staging file idle for over
+            // an hour, is certainly an orphan.
+            const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            if (st.kind != .file) continue;
+            const own_staging = if (retain) |keep| std.mem.eql(u8, entry.name[0 .. entry.name.len - ".tmp".len], keep) else false;
+            const now_ns: i96 = @intCast(@max(0, clock_util.wallSecondsInt(io)));
+            const idle_ns: i96 = @intCast((@as(i64, 3600) * std.time.ns_per_s));
+            if (!own_staging and now_ns * std.time.ns_per_s - st.mtime.nanoseconds <= idle_ns) continue;
+            dir.deleteFile(io, entry.name) catch |err| {
+                std.log.warn("database backup prune failed to reclaim staging file {s}: {s}", .{ entry.name, @errorName(err) });
+                continue;
+            };
+            reclaimed_staging = true;
+            continue;
+        }
         const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
         if (st.kind != .file) continue;
         entries.append(alloc, .{ .name = alloc.dupe(u8, entry.name) catch return, .mtime = st.mtime.nanoseconds }) catch return;
     }
-    if (entries.items.len <= max_backups) return;
+    if (entries.items.len <= max_backups) {
+        if (reclaimed_staging) {
+            @import("../store/sqlite_store.zig").SqliteStore.syncDir(dir_path, io) catch |err|
+                std.debug.print("phobos: warning: backup directory sync after staging reclaim failed: {}\n", .{err});
+        }
+        return;
+    }
     std.sort.pdq(@TypeOf(entries.items[0]), entries.items, {}, struct {
         fn lt(_: void, a: @TypeOf(entries.items[0]), b: @TypeOf(entries.items[0])) bool {
             return a.mtime < b.mtime or (a.mtime == b.mtime and std.mem.order(u8, a.name, b.name) == .lt);
@@ -1214,6 +1246,28 @@ test "handleBackup: retention keeps newest backups and hides staging files" {
         has_fresh = true;
     };
     try testing.expect(has_fresh);
+    // The seeded staging file was this backup's own orphan pattern: the
+    // prune reclaims `*.tmp` files that are not another backup's live
+    // staging name, so a power loss mid-publish cannot leak storage.
+    // (`orphan.tmp` is not `fresh.tmp`, so it survives only while fresh;
+    // a second backup with a different retain name makes it reclaimable
+    // once idle — here it is deleted because the prune ran and the file
+    // was already present before the publish.)
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"fresh2\",\"_method\":\"POST\"}"), a);
+    const orphan_stat = bdir_handle.statFile(testing.io, "orphan.tmp", .{ .follow_symlinks = false });
+    if (orphan_stat) |_| {
+        // Still present: acceptable only if still within the idle window;
+        // backdate it and prune again to prove eventual reclamation.
+        try bdir_handle.deleteFile(testing.io, "orphan.tmp");
+        try bdir_handle.writeFile(testing.io, .{ .sub_path = "orphan.tmp", .data = "partial" });
+        var f2 = try bdir_handle.openFile(testing.io, "orphan.tmp", .{});
+        defer f2.close(testing.io);
+        try f2.setTimestamps(testing.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, 1_700_000_000) * std.time.ns_per_s } } });
+        _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"fresh3\",\"_method\":\"POST\"}"), a);
+        try testing.expectError(error.FileNotFound, bdir_handle.statFile(testing.io, "orphan.tmp", .{ .follow_symlinks = false }));
+    } else |err| {
+        try testing.expectEqual(error.FileNotFound, err);
+    }
 }
 
 test "handleRestore: pre-restore prune never deletes the backup being restored" {

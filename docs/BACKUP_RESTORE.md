@@ -143,15 +143,12 @@ remove or preserve sidecars deliberately, as in step 2.
   no off-device transfer.
 - **Same credentials:** anyone who can call the backup/delete/restore
   API or read the data directory can delete backups. There is no
-  immutability, versioning or separate-account copy. Backup *creation*
-  is restricted to trusted connections (`trusted_clients` / a trusted
-  `POST` — an untrusted API-key caller's backup request is refused).
-  Backup *deletion* and *restore*, however, are available to any
-  **authenticated** caller, including a stolen non-privileged API key:
-  the API key alone can delete every local backup (but cannot read the
-  secrets inside the backup files, which are `0600`). Treat a leaked
-  API key as a backup-deletion credential and rotate it; keep an
-  off-device copy a key thief cannot reach.
+  immutability, versioning or separate-account copy. All three
+  operations — backup creation, backup *deletion*, and *restore* —
+  are available to any **authenticated** caller, including a stolen
+  non-privileged API key: the API key alone can delete every local
+  backup (but cannot read the secrets inside the backup files, which
+  are `0600`).
 - **No point-in-time recovery:** restores are whole-database snapshots.
   Hours of logical corruption (bad writes accepted between backups)
   can only be rolled back to the newest backup, losing everything
@@ -172,7 +169,24 @@ remove or preserve sidecars deliberately, as in step 2.
 Backup success is proven by restore, not by job exit alone. The test
 suite round-trips backup → mutate → restore for both backends
 (`src/components/database.zig`, `src/store/`). After upgrading, after
-changing backup storage, and periodically otherwise, restore the
-newest backup into a scratch data directory on a stopped daemon and
-confirm `/server/info` reports ready with the expected users/history
-before relying on it in an incident.
+changing backup storage, and periodically otherwise, run the sample
+restore script against the newest backup — it opens the backup
+read-only, runs `integrity_check` (SQLite) or validates every record
+(file backend), sample-restores into scratch memory, and checks the
+expected namespaces, all without touching the live data directory or
+the backup file:
+
+```
+scripts/verify-backup-restore.sh \
+  ~/printer_data/backup/database/<backup> moonraker authorized_users
+```
+
+A non-zero exit means the backup is not a usable restore point (empty,
+corrupt, wrong format, or missing a namespace) — take a fresh one and
+investigate before relying on it. Schedule it after every backup you
+take off-device (copying is where truncation happens) and after every
+upgrade; the script needs only `python3`, so it also runs on the
+off-device machine that holds the copy. For a full drill, additionally
+restore the newest backup into a scratch data directory on a stopped
+daemon and confirm `/server/info` reports ready with the expected
+users/history before relying on it in an incident.
