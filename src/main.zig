@@ -106,7 +106,7 @@ const usage_text =
     \\
     \\Options:
     \\  -c, --config <path>      Moonraker-style config file to load
-    \\  -d, --data-path <path>   Data directory. With no -c, loads <path>/config/moonraker.conf
+    \\  -d, --data-path <path>   Data directory. With no --config, loads <path>/config/moonraker.conf
     \\                           and opens <path>/database/moonraker-sql.db
     \\      --compat PROFILE     moonraker (default) or forge-x
     \\      --dump-api           Print the API surface as JSON to stdout and exit
@@ -118,9 +118,13 @@ const usage_text =
     \\  schema [command]         Print the CLI Spec document, optionally for one command
     \\
     \\Examples:
-    \\  phobos -d ~/printer_data
-    \\  phobos --compat forge-x -d /root/printer_data
-    \\  phobos -o json --version
+    \\  phobos --data-path ~/printer_data
+    \\  phobos --compat forge-x --data-path /root/printer_data
+    \\  phobos --output json --version
+    \\
+    \\Exit codes: 0 success (including --help and a one-shot output cut short
+    \\by a closed pipe), 1 failure, 2 usage error. Full --help text goes to
+    \\stdout; errors go to stderr.
     \\
     \\Docs and issues: https://github.com/maci0/phobos
     \\
@@ -151,6 +155,9 @@ const Failure = struct {
     cause: ?anyerror = null,
     /// Nearest known flag or command name, when the subject is a near miss.
     suggestion: ?[]const u8 = null,
+    /// The other mode in a conflicting-arguments error. Kept apart from
+    /// `suggestion` so the text reads "conflicts with", not "did you mean".
+    conflicts_with: ?[]const u8 = null,
     hint: []const u8 = usage_hint,
 };
 
@@ -200,6 +207,14 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
     while (name.len > 0 and name[0] == '-') name = name[1..];
     if (std.mem.indexOfScalar(u8, name, '=')) |eq| name = name[0..eq];
     if (name.len == 0 or name.len > 32) return null;
+    // Flags are lower-case, but `--OUTPUT`/`--HELP` are one case flip from a
+    // known flag, not a stranger: match them case-insensitively when the
+    // exact-cased edit distance below would miss entirely.
+    for (candidates) |candidate| {
+        var cand = candidate;
+        while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
+        if (name.len == cand.len and std.ascii.eqlIgnoreCase(name, cand) and !std.mem.eql(u8, name, cand)) return candidate;
+    }
     // Exact match is not a near miss (e.g. `-- --help`): no suggestion.
     for (candidates) |candidate| {
         var cand0 = candidate;
@@ -352,9 +367,26 @@ fn parseArgs(args: []const []const u8) ParseResult {
         }
     }
     // --dump-api ignores --config by construction; refuse it instead of
-    // silently running as if the config had been read.
+    // silently running as if the config had been read. Same rule for the
+    // other one-shot modes: --version and schema read no config or data
+    // directory, so `--config`/`--data-path` there would silently do
+    // nothing (the schema document declares them only for serve, and
+    // --data-path also for dump-api).
     if (failure == null and cli.dump_api and cli.config_path != null) {
         failure = .{ .kind = .usage, .message = "--config is not supported with --dump-api", .subject = cli.config_path };
+    }
+    if (failure == null and (cli.version or cli.schema)) {
+        if (cli.config_path) |path| {
+            failure = if (cli.version)
+                .{ .kind = .usage, .message = "--config is not supported with --version", .subject = path }
+            else
+                .{ .kind = .usage, .message = "--config is not supported with schema", .subject = path };
+        } else if (cli.data_path) |path| {
+            failure = if (cli.version)
+                .{ .kind = .usage, .message = "--data-path is not supported with --version", .subject = path }
+            else
+                .{ .kind = .usage, .message = "--data-path is not supported with schema", .subject = path };
+        }
     }
     // One output mode per invocation: combining two would silently drop one
     // (e.g. `--version --dump-api` printed only the version). --help is the
@@ -369,7 +401,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
         for (modes) |m| {
             if (!m.set) continue;
             if (first) |f| {
-                failure = .{ .kind = .usage, .message = "conflicting arguments", .subject = f, .suggestion = m.name, .hint = "pass only one of --help, --version, schema, or --dump-api" };
+                failure = .{ .kind = .usage, .message = "conflicting arguments", .subject = f, .conflicts_with = m.name, .hint = "pass only one of --help, --version, schema, or --dump-api" };
                 break;
             }
             first = m.name;
@@ -386,16 +418,18 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
         .auto, .text => {
             try w.print("phobos: error: {s}", .{f.message});
             if (f.subject) |subject| try w.print(": '{s}'", .{subject});
+            if (f.conflicts_with) |other| try w.print("; conflicts with '{s}'", .{other});
             if (f.suggestion) |suggestion| try w.print("; did you mean '{s}'?", .{suggestion});
             if (f.cause) |cause| try w.print(" ({s})", .{@errorName(cause)});
             try w.print("\n{s}\n", .{f.hint});
         },
         .json => {
-            const Details = struct { subject: ?[]const u8, cause: ?[]const u8, suggestion: ?[]const u8 };
-            const details: ?Details = if (f.subject == null and f.cause == null and f.suggestion == null) null else .{
+            const Details = struct { subject: ?[]const u8, cause: ?[]const u8, suggestion: ?[]const u8, conflicts_with: ?[]const u8 };
+            const details: ?Details = if (f.subject == null and f.cause == null and f.suggestion == null and f.conflicts_with == null) null else .{
                 .subject = f.subject,
                 .cause = if (f.cause) |cause| @errorName(cause) else null,
                 .suggestion = f.suggestion,
+                .conflicts_with = f.conflicts_with,
             };
             const envelope = .{ .@"error" = .{ .kind = @tagName(f.kind), .message = f.message, .hint = f.hint, .details = details } };
             try w.print("{f}\n", .{std.json.fmt(envelope, .{ .emit_null_optional_fields = false })});
@@ -412,6 +446,24 @@ fn fail(mode: OutputMode, f: Failure) noreturn {
     stderr.file_writer.interface.flush() catch {};
     std.debug.unlockStderr();
     std.process.exit(f.kind.exitCode());
+}
+
+/// Report a config load failure. `subject` names the resolved config file,
+/// not the bare data directory: with only `-d <dir>` the file that could not
+/// be read is `<dir>/config/moonraker.conf`. The process exits next, so the
+/// joined path is deliberately not freed.
+fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror) noreturn {
+    const subject: ?[]const u8 = if (config_path) |path| path else if (data_path) |path| blk: {
+        const joined = std.fs.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch break :blk path;
+        break :blk joined;
+    } else null;
+    fail(mode, .{
+        .kind = .failure,
+        .message = "cannot read or parse the config file",
+        .subject = subject,
+        .cause = err,
+        .hint = "check the file, or pass -c/--config or -d/--data-path",
+    });
 }
 
 fn schemaSelected(name: []const u8, filter: []const u8) bool {
@@ -481,7 +533,7 @@ fn renderSchema(alloc: std.mem.Allocator, filter: []const u8) ![]u8 {
         count += 1;
     }
     if (count == 0) return error.UnknownPath;
-    try list.appendSlice(alloc, "],\"errors\":[{\"kind\":\"usage\",\"exit_code\":2,\"retryable\":false,\"description\":\"The arguments are not valid.\"},{\"kind\":\"failure\",\"exit_code\":1,\"retryable\":true,\"description\":\"The server failed to start.\"}]}\n");
+    try list.appendSlice(alloc, "],\"errors\":[{\"kind\":\"usage\",\"exit_code\":2,\"retryable\":false,\"description\":\"The arguments are not valid.\"},{\"kind\":\"failure\",\"exit_code\":1,\"retryable\":true,\"description\":\"The command failed. For serve, the server failed to start.\"}]}\n");
     return list.toOwnedSlice(alloc);
 }
 
@@ -524,11 +576,24 @@ pub fn main(init: std.process.Init) !void {
         // silently, as Unix filters do, instead of reporting "the server
         // stopped" on stderr and exiting 1.
         if (isBrokenPipeExit(cliMode(parsed.cli), stdoutIsPipe(), err)) std.process.exit(0);
+        // One-shot modes never started a server, so "the server stopped"
+        // would misdescribe e.g. `--dump-api` failing on a bad data path.
+        const mode = cliMode(parsed.cli);
+        const message: []const u8 = switch (mode) {
+            .serve => "the server stopped",
+            .help, .version, .schema, .dump_api => "cannot produce the requested output",
+        };
+        const hint: []const u8 = switch (mode) {
+            .serve => "see the messages above; report unexpected errors at https://github.com/maci0/phobos/issues",
+            .dump_api => "check --data-path, or pass --data-path with an existing directory",
+            .help, .version, .schema => "report unexpected errors at https://github.com/maci0/phobos/issues",
+        };
         fail(parsed.cli.output, .{
             .kind = .failure,
-            .message = "the server stopped",
+            .message = message,
+            .subject = if (mode == .dump_api) parsed.cli.data_path else null,
             .cause = err,
-            .hint = "see the messages above; report unexpected errors at https://github.com/maci0/phobos/issues",
+            .hint = hint,
         });
     };
 }
@@ -592,13 +657,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     const data_path = cli.data_path;
     if (cli.dump_api) return dumpApi(alloc, aio, data_path, cli.compatibility);
 
-    var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| fail(cli.output, .{
-        .kind = .failure,
-        .message = "cannot read or parse the config file",
-        .subject = cli.config_path orelse data_path,
-        .cause = err,
-        .hint = "check the file, or pass -c/--config or -d/--data-path",
-    });
+    var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| configLoadFail(cli.output, alloc, cli.config_path, data_path, err);
     defer startup.deinit();
     std.debug.print("phobos: bind host='{s}' port={d}\n", .{ startup.host, startup.port });
     std.debug.print("phobos: datastore backend = {s}{s}\n", .{ @tagName(startup.backend), startup.db_path orelse "" });
@@ -1023,25 +1082,26 @@ test "parseArgs does not swallow a following flag as a value" {
     const inline_dash = parseArgs(&.{"--data-path=--help"});
     try std.testing.expect(!inline_dash.cli.help);
     try std.testing.expectEqualStrings("--help", inline_dash.cli.data_path.?);
-    const lone_dash = parseArgs(&.{ "-d", "-", "--version" });
+    const lone_dash = parseArgs(&.{ "-d", "-" });
     try std.testing.expect(lone_dash.failure == null);
     try std.testing.expectEqualStrings("-", lone_dash.cli.data_path.?);
 }
 
 test "parseArgs rejects conflicting output modes" {
-    for ([_]struct { argv: []const []const u8, subject: []const u8, suggestion: []const u8 }{
-        .{ .argv = &.{ "--version", "--dump-api" }, .subject = "--version", .suggestion = "--dump-api" },
-        .{ .argv = &.{ "--dump-api", "--version" }, .subject = "--version", .suggestion = "--dump-api" },
-        .{ .argv = &.{ "schema", "--version" }, .subject = "--version", .suggestion = "schema" },
-        .{ .argv = &.{ "--version", "schema" }, .subject = "--version", .suggestion = "schema" },
-        .{ .argv = &.{ "schema", "--dump-api" }, .subject = "schema", .suggestion = "--dump-api" },
-        .{ .argv = &.{ "--dump-api", "schema" }, .subject = "schema", .suggestion = "--dump-api" },
+    for ([_]struct { argv: []const []const u8, subject: []const u8, conflicts_with: []const u8 }{
+        .{ .argv = &.{ "--version", "--dump-api" }, .subject = "--version", .conflicts_with = "--dump-api" },
+        .{ .argv = &.{ "--dump-api", "--version" }, .subject = "--version", .conflicts_with = "--dump-api" },
+        .{ .argv = &.{ "schema", "--version" }, .subject = "--version", .conflicts_with = "schema" },
+        .{ .argv = &.{ "--version", "schema" }, .subject = "--version", .conflicts_with = "schema" },
+        .{ .argv = &.{ "schema", "--dump-api" }, .subject = "schema", .conflicts_with = "--dump-api" },
+        .{ .argv = &.{ "--dump-api", "schema" }, .subject = "schema", .conflicts_with = "--dump-api" },
     }) |case| {
         const parsed = parseArgs(case.argv);
         try std.testing.expect(parsed.failure != null);
         try std.testing.expectEqualStrings("conflicting arguments", parsed.failure.?.message);
         try std.testing.expectEqualStrings(case.subject, parsed.failure.?.subject.?);
-        try std.testing.expectEqualStrings(case.suggestion, parsed.failure.?.suggestion.?);
+        try std.testing.expectEqualStrings(case.conflicts_with, parsed.failure.?.conflicts_with.?);
+        try std.testing.expect(parsed.failure.?.suggestion == null);
         try std.testing.expectEqual(@as(u8, 2), parsed.failure.?.kind.exitCode());
     }
     // --help still wins over conflicts, and repeats of one mode are fine.
@@ -1076,7 +1136,33 @@ test "parseArgs rejects --config with --dump-api" {
     try std.testing.expect(ok.failure == null);
 }
 
+test "parseArgs rejects --config and --data-path with --version and schema" {
+    // The schema document declares those flags only for serve (and
+    // --data-path for dump-api): accepting them here would silently ignore
+    // a path the caller believes was read.
+    const cases = [_]struct { argv: []const []const u8, message: []const u8, subject: []const u8 }{
+        .{ .argv = &.{ "--version", "-c", "/x.conf" }, .message = "--config is not supported with --version", .subject = "/x.conf" },
+        .{ .argv = &.{ "--version", "-d", "/data" }, .message = "--data-path is not supported with --version", .subject = "/data" },
+        .{ .argv = &.{ "schema", "-c", "/x.conf" }, .message = "--config is not supported with schema", .subject = "/x.conf" },
+        .{ .argv = &.{ "schema", "-d", "/data" }, .message = "--data-path is not supported with schema", .subject = "/data" },
+    };
+    for (cases) |case| {
+        const parsed = parseArgs(case.argv);
+        try std.testing.expect(parsed.failure != null);
+        try std.testing.expectEqualStrings(case.message, parsed.failure.?.message);
+        try std.testing.expectEqualStrings(case.subject, parsed.failure.?.subject.?);
+        try std.testing.expectEqual(ErrorKind.usage, parsed.failure.?.kind);
+    }
+    // Global flags stay valid with the one-shot modes, and --help still wins.
+    try std.testing.expect(parseArgs(&.{ "--version", "--compat", "forge-x", "-o", "json" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "schema", "--compat", "forge-x" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "--version", "-c", "/x.conf", "--help" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "-c", "/x.conf", "-d", "/data" }).failure == null);
+}
+
 test "parseArgs suggests the nearest known flag or command" {
+    try std.testing.expectEqualStrings("--output", parseArgs(&.{"--OUTPUT"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("--help", parseArgs(&.{"--HELP"}).failure.?.suggestion.?);
     try std.testing.expectEqualStrings("--version", parseArgs(&.{"--versio"}).failure.?.suggestion.?);
     try std.testing.expectEqualStrings("--output", parseArgs(&.{"--outpu"}).failure.?.suggestion.?);
     try std.testing.expectEqualStrings("--help", parseArgs(&.{"--hel"}).failure.?.suggestion.?);
@@ -1098,6 +1184,9 @@ test "writeFailure renders text and the CLI Spec JSON envelope" {
     try expectFailureText(.json, .{ .kind = .usage, .message = "m" }, "{\"error\":{\"kind\":\"usage\",\"message\":\"m\",\"hint\":\"run 'phobos --help' for usage\"}}\n");
     try expectFailureText(.auto, .{ .kind = .usage, .message = "unknown argument", .subject = "--versio", .suggestion = "--version" }, "phobos: error: unknown argument: '--versio'; did you mean '--version'?\nrun 'phobos --help' for usage\n");
     try expectFailureText(.json, .{ .kind = .usage, .message = "unknown argument", .subject = "--versio", .suggestion = "--version" }, "{\"error\":{\"kind\":\"usage\",\"message\":\"unknown argument\",\"hint\":\"run 'phobos --help' for usage\",\"details\":{\"subject\":\"--versio\",\"suggestion\":\"--version\"}}}\n");
+    const conflict: Failure = .{ .kind = .usage, .message = "conflicting arguments", .subject = "--version", .conflicts_with = "--dump-api", .hint = "pass only one" };
+    try expectFailureText(.auto, conflict, "phobos: error: conflicting arguments: '--version'; conflicts with '--dump-api'\npass only one\n");
+    try expectFailureText(.json, conflict, "{\"error\":{\"kind\":\"usage\",\"message\":\"conflicting arguments\",\"hint\":\"pass only one\",\"details\":{\"subject\":\"--version\",\"conflicts_with\":\"--dump-api\"}}}\n");
     try std.testing.expectEqual(@as(u8, 2), ErrorKind.usage.exitCode());
     try std.testing.expectEqual(@as(u8, 1), ErrorKind.failure.exitCode());
 }
