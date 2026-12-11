@@ -112,7 +112,20 @@ pub const Target = struct {
 
 fn urlAllowed(url: []const u8) bool {
     const uri = std.Uri.parse(url) catch return false;
-    return (std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https")) and uri.host != null and uri.user == null and uri.password == null;
+    if (uri.host == null or uri.user != null or uri.password != null) return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    // Plaintext HTTP is only acceptable for a loopback literal (local mirror
+    // or test server): the downloaded zip replaces a web UI, so a network
+    // attacker must not be able to serve it unauthenticated.
+    var buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = uri.host.?.toRaw(&buf) catch return false;
+    const bare = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    const ip = std.Io.net.IpAddress.parse(bare, 0) catch return false;
+    return switch (ip) {
+        .ip4 => |v| v.bytes[0] == 127,
+        .ip6 => |v| std.mem.eql(u8, &v.bytes, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }),
+    };
 }
 
 /// Cached Moonraker dl_info is used without contacting a release API.
@@ -955,6 +968,12 @@ test "release metadata selects the named ZIP and reads a Moonraker download cach
     try testing.expectEqual(@as(u64, 42), cachedRelease(cache).?.size);
     try testing.expect(cachedRelease(.null) == null);
     try testing.expect(!urlAllowed("file:///etc/passwd"));
+    try testing.expect(urlAllowed("https://example.invalid/a.zip"));
+    try testing.expect(urlAllowed("http://127.0.0.1/a.zip"));
+    try testing.expect(urlAllowed("http://[::1]/a.zip"));
+    try testing.expect(!urlAllowed("http://example.invalid/a.zip"));
+    try testing.expect(!urlAllowed("http://192.168.1.9/a.zip"));
+    try testing.expect(!urlAllowed("http://localhost/a.zip"));
     try testing.expect(!repoPartValid("../escape"));
 }
 

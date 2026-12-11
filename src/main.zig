@@ -10,7 +10,50 @@ const build_options = @import("build_options");
 /// warn or above. Pinning it here makes that contract explicit instead of
 /// depending on the stdlib default, and keeps debug noise out of the
 /// journal even if a future stdlib changes the default.
-pub const std_options: std.Options = .{ .log_level = .info };
+pub const std_options: std.Options = .{ .log_level = .info, .logFn = logFn };
+
+/// `std.log` sink that escapes control bytes in the formatted message.
+/// Log lines routinely embed request paths, filenames, and monitor names
+/// (`{s}`), so an embedded newline must not be able to forge a new log
+/// line (log injection). Formatting goes through a fixed buffer; a
+/// message longer than the buffer is truncated, never allocated.
+pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+    var msg_buf: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&msg_buf);
+    writer.print(format, args) catch {};
+    const msg = writer.buffered();
+
+    var err_buf: [64]u8 = undefined;
+    const stderr = std.debug.lockStderr(&err_buf).terminal();
+    defer std.debug.unlockStderr();
+    const w = stderr.writer;
+    _ = w.writeAll(level.asText()) catch {};
+    if (scope != .default) _ = w.print("({t})", .{scope}) catch {};
+    _ = w.writeAll(": ") catch {};
+    writeEscaped(w, msg) catch {};
+    _ = w.writeAll("\n") catch {};
+    _ = w.flush() catch {};
+}
+
+/// Write `bytes`, replacing control bytes (except tab) and DEL with
+/// `\xNN` escapes so embedded newlines cannot forge log lines.
+fn writeEscaped(w: *std.Io.Writer, bytes: []const u8) !void {
+    var start: usize = 0;
+    for (bytes, 0..) |b, i| {
+        if ((b < 0x20 and b != '\t') or b == 0x7f) {
+            if (i > start) try w.writeAll(bytes[start..i]);
+            var esc: [4]u8 = undefined;
+            const hex = "0123456789abcdef";
+            esc[0] = '\\';
+            esc[1] = 'x';
+            esc[2] = hex[b >> 4];
+            esc[3] = hex[b & 0xf];
+            try w.writeAll(&esc);
+            start = i + 1;
+        }
+    }
+    if (bytes.len > start) try w.writeAll(bytes[start..]);
+}
 
 pub const clock = @import("util/clock.zig");
 pub const compat = @import("compat.zig");
@@ -1632,4 +1675,11 @@ test "startup releases every partial configuration on allocation failure" {
         } else |_| {}
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+}
+
+test "log escape: control bytes become hex escapes, text passes through" {
+    var storage: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&storage);
+    try writeEscaped(&writer, "a\nb\x00c\x7fd\te");
+    try std.testing.expectEqualStrings("a\\x0ab\\x00c\\x7fd\te", writer.buffered());
 }

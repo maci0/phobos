@@ -364,10 +364,21 @@ fn gitFetch(io: ?std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ctx: ?
     return exitedZero(alloc, result);
 }
 
+/// A git revision/branch/ref value is safe to pass as a bare argv word only
+/// when it cannot be parsed as an option and contains no whitespace or
+/// control bytes. Config (`primary_branch`), live repo output
+/// (`symbolic-ref`), and rollback refs flow here; a leading `-` would
+/// otherwise turn the word into a git option.
+fn gitRefSafe(ref: []const u8) bool {
+    if (ref.len == 0 or ref[0] == '-') return false;
+    for (ref) |c| if (c <= ' ') return false;
+    return true;
+}
+
 /// Run `git reset --hard <ref>` in a repo. Destructive: overwrites local
 /// changes. Returns true on success, false on failure.
 fn gitReset(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ref: []const u8, ctx: ?*const UpdateCtx) bool {
-    if (repo_path.len == 0) return false;
+    if (repo_path.len == 0 or !gitRefSafe(ref)) return false;
     return gitCheck(io, alloc, repo_path, &.{ "reset", "--hard", ref }, ctx);
 }
 
@@ -1276,7 +1287,7 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
         } else {
             const ref = try alloc.print("origin/{s}", .{src.branch});
             defer alloc.free(ref);
-            if (!gitCheck(io, alloc, src.repo_path, &.{ "checkout", src.branch }, ctx)) return error.GitFailed;
+            if (!gitRefSafe(src.branch) or !gitCheck(io, alloc, src.repo_path, &.{ "checkout", src.branch }, ctx)) return error.GitFailed;
             if (!gitReset(io, alloc, src.repo_path, ref, ctx)) return error.GitFailed;
         }
     }
@@ -2617,6 +2628,21 @@ test "fuzz_buildGitStatus: arbitrary source fields never crash" {
             _ = try buildGitStatus(null, a, src, null);
         }
     }.run, .{});
+}
+
+test "gitRefSafe rejects option-like and whitespace refs" {
+    try testing.expect(!gitRefSafe(""));
+    try testing.expect(!gitRefSafe("--upload-pack=touch pwned"));
+    try testing.expect(!gitRefSafe("-c"));
+    try testing.expect(!gitRefSafe("main branch"));
+    try testing.expect(!gitRefSafe("a\tb"));
+    try testing.expect(gitRefSafe("main"));
+    try testing.expect(gitRefSafe("origin/1.4.2"));
+    try testing.expect(gitRefSafe("HEAD"));
+}
+
+test "gitReset refuses an option-like ref without spawning git" {
+    try testing.expect(!gitReset(std.testing.io, testing.allocator, "/nonexistent/repo", "--upload-pack=x", null));
 }
 
 test "gitOutput: returns null for empty repo_path" {
