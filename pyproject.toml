@@ -44,6 +44,10 @@ select = [
     "ASYNC",
     "C4",
     "RUF",
+    "AIR", # flake8-airflow, clean on the whole tree
+    "NPY", # NumPy-specific rules, clean on the linted set
+    "T10", # no-debugger, clean on the linted set
+    "YTT", # flake8-2020, clean on the linted set
     # bug-prone / correctness beyond defaults, proven clean on the linted set:
     "BLE", # blind except
     "C90", # complexity (mccabe)

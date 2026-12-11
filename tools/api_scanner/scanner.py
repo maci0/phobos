@@ -37,7 +37,7 @@ def discover_version(source_root: str) -> Dict[str, Any]:
         try:
             out = subprocess.run(
                 ["git", "-C", candidate, "rev-parse", "HEAD"],
-                capture_output=True, text=True, timeout=10,
+                check=False, capture_output=True, text=True, timeout=10,
             )
             if out.returncode == 0 and out.stdout.strip():
                 info["commit"] = out.stdout.strip()

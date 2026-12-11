@@ -317,12 +317,14 @@ uv run --locked black --check "${PYTHON_LINT_FILES[@]}"
 step_start "ty"
 uv run --locked ty check "${PYTHON_TY_FILES[@]}"
 
-step_start "Ruff (A/PIE/PLC on the ty-only tree)"
-# A, PIE and PLC (minus PLC0415: deferred imports in conformance/replay.py
-# retry loops) are proven clean on the full Python tree; enforce them there
-# so the scanner/conformance tree cannot regress on those categories while
+step_start "Ruff (proven-clean categories on the ty-only tree)"
+# A, PIE, PLC (minus PLC0415: deferred imports in conformance/replay.py
+# retry loops), W, RET, LOG, G, FA, PGH, PLE, PLW, PYI, TC, TRY004,
+# TRY201, ARG, DTZ, ERA, FIX, FLY, Q, TID, AIR, NPY, T10, YTT and EXE
+# are proven clean on the full Python tree; enforce them there so the
+# scanner/conformance tree cannot regress on those categories while
 # its remaining ruff/black debt is worked off category by category.
-uv run --locked ruff check --select A,PIE,PLC --ignore PLC0415 "${PYTHON_TY_FILES[@]}"
+uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,NPY,T10,YTT,EXE --ignore PLC0415 "${PYTHON_TY_FILES[@]}"
 
 step_start "every Python file is linted, typed or named uncovered"
 # PYTHON_LINT_FILES / PYTHON_TY_FILES above are hand-kept root lists: a
@@ -338,9 +340,9 @@ PYTHON_UNCOVERED=(
     # Deliberately outside full ruff/black (the legacy tree below had
     # 559 findings incl. 114 E501). They are still typed via
     # PYTHON_TY_FILES; the F,E9 floor below additionally catches dead
-    # imports/variables there that ty and A/PIE/PLC miss. Listing them
-    # here names the intent; a file listed ONLY here (in no TY entry)
-    # runs under the F,E9 floor alone.
+    # imports/variables there that ty and the proven-clean categories
+    # miss. Listing them here names the intent; a file listed ONLY here
+    # (in no TY entry) runs under the F,E9 floor alone.
     conformance/capture.py
     conformance/replay.py
     tools/api_scanner
@@ -398,8 +400,8 @@ step_start "Ruff (F,E9 floor on the uncovered-named tree)"
 # imports/variables (F) and syntax/runtime errors (E9) on the whole
 # Python tree. Fixing F on the legacy tree (20 findings) earned this
 # floor; the remaining E501/UP/ANN/... debt stays out until worked off
-# category by category, like A/PIE/PLC above. Nothing in the tree is
-# outside every ruff selection after this step.
+# category by category, like the proven-clean categories above. Nothing
+# in the tree is outside every ruff selection after this step.
 uv run --locked ruff check --select F,E9 tools conformance scripts/python-memory.py
 
 step_start "perf-harness smoke"
