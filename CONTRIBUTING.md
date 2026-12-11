@@ -26,6 +26,20 @@ Do not run a plain glibc `zig build`: the build defaults to musl (see
 `DEVELOPMENT.md` §2). `scripts/test.sh` and `scripts/check.sh` fail early with
 a named message if the Zig version is wrong.
 
+No Zig installed yet? Fetch the pinned compiler into the checkout (the same
+verified archive CI uses, no global install) and put it on `PATH` for the
+session:
+
+```sh
+export PATH="$PWD/$(scripts/setup-ci-zig.sh):$PATH"
+zig version   # 0.17.1
+```
+
+Export `ZIG="$PWD/$(scripts/setup-ci-zig.sh)/zig"` instead to point
+`scripts/test.sh`, `scripts/check.sh`, `tools/coverage.sh` and
+`scripts/build-release.sh` at it without touching `PATH`
+(`scripts/check.sh` and `tools/coverage.sh` honor `ZIG` like the others).
+
 ## 2. Bootstrap (one-time)
 
 ```sh

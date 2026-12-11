@@ -89,3 +89,22 @@ def test_cli_diff_missing_baseline(tmp_path):
     rc = cli.main(["diff", "--source", src,
                    "--baseline", str(tmp_path / "nope.json")])
     assert rc == 2
+
+
+def test_cli_diff_missing_source(tmp_path, capsys):
+    # A missing Moonraker checkout must fail naming the clone command,
+    # not scan an empty tree and report every baseline entry REMOVED.
+    rc = cli.main(["diff", "--source", str(tmp_path / "nope"),
+                   "--baseline", str(tmp_path / "api.json")])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "source not found" in err
+    assert "git clone https://github.com/Arksine/moonraker" in err
+
+
+def test_cli_baseline_missing_source(tmp_path, capsys):
+    rc = cli.main(["baseline", "--source", str(tmp_path / "nope"),
+                   "--baseline", str(tmp_path / "api.json")])
+    assert rc == 2
+    assert not os.path.isfile(str(tmp_path / "api.json"))
+    assert "source not found" in capsys.readouterr().err

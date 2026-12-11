@@ -22,10 +22,15 @@ PHOBOS_BIN="${BUILD_PREFIX}/bin/phobos"
 DUMP="${REPO_ROOT}/.scratch/api-dump.json"
 FORGE_DUMP="${REPO_ROOT}/.scratch/forge-x-dump.json"
 
+ZIG=${ZIG:-zig}
+command -v "${ZIG}" >/dev/null 2>&1 || { echo "coverage.sh: zig not found ('${ZIG}'). Install Zig 0.17.1, or fetch the pinned toolchain into this checkout: export PATH=\"\$PWD/\$(scripts/setup-ci-zig.sh):\$PATH\"" >&2; exit 1; }
+zig_version="$("${ZIG}" version)"
+[[ "$zig_version" == 0.17.1 ]] || { echo "coverage.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
+
 echo "==> Building phobos..."
 # No -j cap: zig defaults to all cores (see scripts/check.sh rationale).
 mkdir -p "${BUILD_PREFIX}"
-(cd "${REPO_ROOT}" && zig build -Doptimize=Debug --prefix "${BUILD_PREFIX}")
+(cd "${REPO_ROOT}" && "${ZIG}" build -Doptimize=Debug --prefix "${BUILD_PREFIX}")
 
 echo "==> Running phobos --dump-api..."
 mkdir -p "${REPO_ROOT}/.scratch"

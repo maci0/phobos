@@ -47,14 +47,18 @@ print_step_times() {
 }
 trap print_step_times EXIT
 
-command -v zig >/dev/null 2>&1 || fail "zig not found. Install Zig 0.17.1 (see DEVELOPMENT.md §1)."
+ZIG=${ZIG:-zig}
+command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Zig 0.17.1 (see DEVELOPMENT.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$PWD/\$(scripts/setup-ci-zig.sh):\$PATH\""
+# Export so `zig` calls below and child scripts resolve the same compiler.
+zig_bin_dir="$(dirname "$(command -v "${ZIG}")")"
+export PATH="${zig_bin_dir}:$PATH"
 command -v uv >/dev/null 2>&1 || fail "uv not found. Install uv (https://docs.astral.sh/uv/getting-started/installation/) then run: uv sync --locked"
 command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck) — CI installs it too."
 command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep) — CI installs it too."
 command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq) — the perf-harness smoke step needs it."
 
-zig_version="$(zig version)"
-[[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version)."
+zig_version="$("${ZIG}" version)"
+[[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version). Set ZIG to the pinned toolchain (scripts/setup-ci-zig.sh fetches it into .scratch/toolchains/)."
 
 # Keep in step with uv-version in .github/actions/setup/action.yml: a
 # floating uv would let an unreviewed toolchain resolve and install the

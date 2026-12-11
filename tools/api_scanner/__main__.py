@@ -29,13 +29,28 @@ def _load(path: str) -> Dict[str, Any]:
         return json.load(fh)
 
 
+def _require_source(source: str) -> bool:
+    if os.path.isdir(source):
+        return True
+    sys.stderr.write(
+        f"source not found: {source} (expected the Moonraker checkout; "
+        "clone it with: git clone https://github.com/Arksine/moonraker "
+        "vendor/moonraker && git -C vendor/moonraker checkout 900848584374)\n"
+    )
+    return False
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
+    if not _require_source(args.source):
+        return 2
     result = scanner.scan(args.source)
     sys.stdout.write(_dump(result))
     return 0
 
 
 def cmd_baseline(args: argparse.Namespace) -> int:
+    if not _require_source(args.source):
+        return 2
     result = scanner.scan(args.source)
     out_path = args.baseline
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
@@ -103,6 +118,8 @@ def cmd_table(args: argparse.Namespace) -> int:
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
+    if not _require_source(args.source):
+        return 2
     if not os.path.isfile(args.baseline):
         sys.stderr.write(f"baseline not found: {args.baseline}\n")
         return 2
