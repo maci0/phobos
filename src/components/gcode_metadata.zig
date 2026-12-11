@@ -1347,3 +1347,32 @@ test "fuzz detectSlicer: matches the per-family detectors" {
         }
     }.run, .{});
 }
+
+test "fuzz parseThumbnails: arbitrary blocks never crash, data stays within bounds" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var buf: [1024]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            // Structure-aware seed: splice the real delimiters into random
+            // bytes so the header parse, size clamp and line stripping run.
+            var text: [1056]u8 = undefined;
+            const prefix = "; thumbnail begin ";
+            @memcpy(text[0..prefix.len], prefix);
+            const fill = smith.valueRangeAtMostWithHash(u16, 0, 1024, 1);
+            @memcpy(text[prefix.len..][0..fill], buf[0..fill]);
+            const mid = prefix.len + fill;
+            const suffix = "; thumbnail end\n";
+            if (mid + suffix.len <= text.len) @memcpy(text[mid..][0..suffix.len], suffix);
+            const len = smith.valueRangeAtMostWithHash(u16, 0, @intCast(text.len), 2);
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const thumbs = parseThumbnails(arena.allocator(), text[0..len]) catch return;
+            for (thumbs) |thumb| {
+                try testing.expect(thumb.data.len <= text.len);
+                try testing.expect(thumb.size > 0);
+            }
+            // Raw random bytes exercise the no-operator path too.
+            _ = parseThumbnails(arena.allocator(), buf[0..fill]) catch {};
+        }
+    }.run, .{});
+}

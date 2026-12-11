@@ -205,3 +205,65 @@ test "3MF rejects duplicate plates, damaged CRC and linked entries" {
     defer output.deinit(io);
     try std.testing.expectError(error.UnsafeArchiveType, extract(io, archive, output.file, null));
 }
+
+test "fuzz 3MF extract: arbitrary archive bytes never crash, publish nothing on error" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var bytes: [2048]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            // Half the iterations mutate a valid archive so the
+            // central-directory walk, plate selection, CRC/MD5 checks and
+            // inflate path are reached, not only the EOCD rejection.
+            if (smith.value(bool)) {
+                const archive = try archiveFixture(tmp.dir, &.{
+                    .{ .name = "Metadata/plate_1.gcode", .data = "hello" },
+                    .{ .name = "Metadata/plate_1.gcode.md5", .data = "5d41402abc4b2a76b9719d911017c592\n" },
+                }, smith.value(bool));
+                archive.close(io);
+                const valid = try tmp.dir.readFileAlloc(io, "bundle.3mf", std.testing.allocator, .limited(bytes.len));
+                defer std.testing.allocator.free(valid);
+                if (valid.len == 0) return;
+                @memcpy(bytes[0..valid.len], valid);
+                const at = smith.valueRangeAtMostWithHash(u16, 0, @intCast(valid.len - 1), 1);
+                bytes[at] ^= smith.valueWithHash(u8, 2);
+            }
+            const len = if (smith.value(bool))
+                smith.valueRangeAtMostWithHash(u16, 0, @intCast(bytes.len), 3)
+            else
+                bytes.len;
+            var plate_buf: [8]u8 = undefined;
+            smith.bytesWithHash(&plate_buf, 4);
+            const plate_index: ?[]const u8 = switch (smith.valueWithHash(u8, 5) % 3) {
+                0 => null,
+                1 => "1",
+                else => &plate_buf,
+            };
+            const archive = try tmp.dir.createFile(io, "fuzz.3mf", .{ .read = true, .truncate = true });
+            defer archive.close(io);
+            try archive.writeStreamingAll(io, bytes[0..len]);
+            var output = try tmp.dir.createFileAtomic(io, "result.gcode", .{ .replace = true });
+            defer output.deinit(io);
+            extract(io, archive, output.file, plate_index) catch |err| switch (err) {
+                else => {
+                    // A failed extraction must not publish a partial result.
+                    const published = tmp.dir.readFileAlloc(io, "result.gcode", std.testing.allocator, .limited(64)) catch |read_err| switch (read_err) {
+                        error.FileNotFound => return,
+                        else => return read_err,
+                    };
+                    defer std.testing.allocator.free(published);
+                    try std.testing.expectEqualStrings("", published);
+                    return;
+                },
+            };
+            // Success: output is bounded by the archive size plus the
+            // optional "; MD5:..." header line.
+            try output.replace(io);
+            const actual = try tmp.dir.readFileAlloc(io, "result.gcode", std.testing.allocator, .limited(4096));
+            defer std.testing.allocator.free(actual);
+            try std.testing.expect(actual.len <= len + 40);
+        }
+    }.run, .{});
+}
