@@ -33,6 +33,12 @@ const Registry = registry.Registry;
 // Gcode Store entry (matches data_store.py GCodeStore deque element)
 // ---------------------------------------------------------------------------
 
+/// Hard ceiling for `[data_store] gcode_store_size` / `temperature_store_size`.
+/// Config is operator-trusted, but a typo'd huge value (or a cast that lands
+/// near `usize` max on 32-bit) must not pre-allocate gigabytes at startup:
+/// the ring buffer allocates its full capacity up front.
+pub const max_store_capacity: usize = 1_000_000;
+
 pub const GcodeEntryType = enum { response, command };
 
 pub const GcodeEntry = struct {
@@ -52,7 +58,7 @@ pub const GcodeRingBuffer = struct {
     entries: std.Deque(GcodeEntry),
 
     pub fn init(alloc: std.mem.Allocator, capacity: usize) !GcodeRingBuffer {
-        if (capacity == 0) return error.InvalidCapacity;
+        if (capacity == 0 or capacity > max_store_capacity) return error.InvalidCapacity;
         return .{ .alloc = alloc, .entries = try .initCapacity(alloc, capacity) };
     }
 
@@ -190,7 +196,7 @@ pub const DataStoreCtx = struct {
 
     /// `[data_store] temperature_store_size`. Drops samples already stored.
     pub fn setTemperatureStoreSize(self: *DataStoreCtx, capacity: usize) !void {
-        if (capacity == 0) return error.InvalidCapacity;
+        if (capacity == 0 or capacity > max_store_capacity) return error.InvalidCapacity;
         const io = self.io orelse return error.IoNotSet;
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);

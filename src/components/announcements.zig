@@ -183,6 +183,10 @@ pub const AnnouncementsCtx = struct {
         if (val != .array) return;
         for (val.array.items) |item| {
             if (item != .string or contains(self.stored.items, item.string)) continue;
+            // Bound the persisted list at load like the post_feed path does:
+            // a hand-edited or corrupted stored_feeds row must not grow the
+            // feed lists (and the per-refresh fetch set) without limit.
+            if (self.stored.items.len + self.configured.items.len >= max_feeds) break;
             try appendOwned(self.gpa, &self.stored, item.string);
         }
     }

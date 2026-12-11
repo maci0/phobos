@@ -406,7 +406,11 @@ pub const Observer = struct {
                     if (child.root == candidate.root and child.writing and child.cookie == 0 and inside(candidate.path, child.path)) break true;
                 } else false;
                 if (writing) {
-                    candidate.deadline = null;
+                    // Re-arm instead of clearing: a writer that never closes
+                    // (crashed/slow upload) must not park this entry forever.
+                    // The child still flushes on its own deadline; the dir
+                    // gets a fresh bundle window once it is gone.
+                    candidate.deadline = current + bundle_ms;
                     index += 1;
                     continue;
                 }
@@ -821,7 +825,7 @@ test "fuzz file observer: bounded native event decoding and coalescing" {
             try observer.queue(.create_file, 0, "dir/open.gcode", false, null);
             observer.pending[0].deadline = 0;
             try observer.flush();
-            try testing.expect(observer.pending[0].deadline == null);
+            try testing.expect(observer.pending[0].deadline != null); // re-armed, not parked
             try observer.queue(.modify_file, 0, "dir/open.gcode", true, null);
             observer.pending[0].deadline = 0;
             try observer.flush();

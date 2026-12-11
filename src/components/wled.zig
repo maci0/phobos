@@ -83,9 +83,14 @@ const SerialLink = struct {
     fn closePort(self: *SerialLink) void {
         const port = if (self.port) |*port| port else return;
         self.stop.set(port.io);
+        // Closing the fd first unblocks a readSome stuck on a silent device:
+        // stop is only polled between reads, and the reader holds no timeout.
+        // The fd may race with a concurrent read, but the reader is joined
+        // before any reopen or reuse, and this is the existing close-under-
+        // read pattern for serial links.
+        port.close();
         if (self.reader) |reader| reader.join();
         self.reader = null;
-        port.close();
         self.port = null;
     }
 
@@ -96,6 +101,7 @@ const SerialLink = struct {
         var dropping = false;
         while (!self.stop.isSet()) {
             const n = port.readSome(reply[len..]) catch {
+                if (self.stop.isSet()) return;
                 self.failed.store(true, .release);
                 self.reply_ready.set(port.io);
                 return;
@@ -1337,6 +1343,26 @@ test "fuzz serial query discards arbitrary startup lines before a JSON reply" {
             try serving.await(aio);
         }
     }.run, .{});
+}
+
+test "serial link release joins a reader blocked on a silent device" {
+    const Pty = @import("../testutil/pty.zig").Pty;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const aio = threaded.io();
+    var pty = try Pty.init(aio);
+    defer pty.deinit();
+    var keepalive = try serial_mod.Serial.open(aio, pty.path(), default_baud);
+    defer keepalive.close();
+    const link = try SerialLink.create(std.heap.smp_allocator);
+    // Open the port and its reader via a non-query send; the silent PTY
+    // never replies, so readReplies blocks in readSome.
+    try link.send(aio, pty.path(), default_baud, .fromSeconds(2), "{\"v\":true}", false);
+    // Release must close the fd, wake the blocked read, and join promptly
+    // instead of hanging forever on join().
+    const started = std.Io.Clock.Timestamp.now(aio, .awake);
+    link.release();
+    try std.testing.expect(started.untilNow(aio).raw.toMilliseconds() < 2000);
 }
 
 test "registerWled: wires expected routes and JSON-RPC methods" {
