@@ -88,6 +88,14 @@ pub const DbCtx = struct {
     backup_dir: ?[]const u8 = null,
     printing_check: ?*const fn (*anyopaque) bool = null,
     printing_ctx: ?*anyopaque = null,
+    /// `[database] enable_database_debug` (default false, as `server.config`
+    /// reports). While false every `/debug/database/*` handler refuses, so
+    /// the namespace guards public routes enforce cannot be skipped by
+    /// calling the debug twin — an authenticated principal (incl. the
+    /// shared API key / trusted-IP user) otherwise reaches `authorized_users`
+    /// credential material the public API forbids. Set from config before
+    /// serving; registration stays unconditional for API reflection.
+    enable_database_debug: bool = false,
 
     pub fn isPrinting(self: *DbCtx) bool {
         const f = self.printing_check orelse return false;
@@ -148,9 +156,27 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     return handleListImpl(c, params, alloc, false);
 }
 
+/// Debug routes are registered unconditionally (API reflection parity) but
+/// refuse while `[database] enable_database_debug` is off — the default
+/// `server.config` already reports. Without this gate any authenticated
+/// principal skips the forbidden/protected namespace guards by using the
+/// debug twin of a public route.
+fn requireDebugEnabled(c: *DbCtx) !void {
+    if (!c.enable_database_debug) return error.Forbidden;
+}
+
 pub fn handleListDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try requireDebugEnabled(c);
     return handleListImpl(c, params, alloc, true);
+}
+
+/// Authentication material never crosses the API, even on debug routes:
+/// `authorized_users` holds password hashes and the API key. Debug mode
+/// still bypasses the operator-configurable namespace lists for the
+/// namespaces it exists to inspect, but never this one.
+fn isCredentialNamespace(namespace: []const u8) bool {
+    return std.mem.eql(u8, namespace, "authorized_users");
 }
 
 fn handleListImpl(
@@ -163,10 +189,12 @@ fn handleListImpl(
 
     var visible: std.ArrayList([]const u8) = .empty;
     for (all_ns) |ns| {
+        if (isCredentialNamespace(ns)) continue;
         if (!is_debug and (isForbidden(ns) or try namespaceListed(c, alloc, "forbidden_namespaces", ns))) continue;
         try visible.append(alloc, ns);
     }
     for (c.registered_namespaces) |ns| {
+        if (isCredentialNamespace(ns)) continue;
         if (!is_debug and (isForbidden(ns) or try namespaceListed(c, alloc, "forbidden_namespaces", ns))) continue;
         var exists = false;
         for (visible.items) |name| if (std.mem.eql(u8, name, ns)) {
@@ -192,6 +220,7 @@ pub fn handleGetItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 
 pub fn handleGetItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try requireDebugEnabled(c);
     return handleItemGet(c, params, alloc, true);
 }
 
@@ -202,6 +231,7 @@ fn handleItemGet(
     is_debug: bool,
 ) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
+    if (isCredentialNamespace(namespace)) return error.Forbidden;
     if (!is_debug and (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace))) return error.Forbidden;
 
     const key = (try webreq.optional(std.json.Value, params, "key")) orelse .null;
@@ -243,6 +273,7 @@ pub fn handlePostItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
 
 pub fn handlePostItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try requireDebugEnabled(c);
     return handleItemPost(c, params, alloc, true);
 }
 
@@ -253,6 +284,7 @@ fn handleItemPost(
     is_debug: bool,
 ) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
+    if (isCredentialNamespace(namespace)) return error.Forbidden;
     if (!is_debug and (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace))) return error.Forbidden;
     if (!is_debug and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace))) return error.Forbidden;
 
@@ -282,6 +314,7 @@ pub fn handleDeleteItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 
 pub fn handleDeleteItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try requireDebugEnabled(c);
     return handleItemDelete(c, params, alloc, true);
 }
 
@@ -292,6 +325,7 @@ fn handleItemDelete(
     is_debug: bool,
 ) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
+    if (isCredentialNamespace(namespace)) return error.Forbidden;
     if (!is_debug and (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace))) return error.Forbidden;
     if (!is_debug and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace))) return error.Forbidden;
 
@@ -336,7 +370,9 @@ fn requestKey(value: std.json.Value, segments: *[ds.max_key_segments][]const u8)
 // /debug/database/table (GET)
 // ---------------------------------------------------------------------------
 
-pub fn handleTableDebug(_: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try requireDebugEnabled(c);
     const table = try webreq.required([]const u8, params, "table");
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "table_name", .{ .string = table });
@@ -953,8 +989,17 @@ test "database policies hide auth records and honor persisted namespace access" 
     const params = try mkParams(a, "{\"namespace\":\"announcements\",\"key\":\"one\",\"value\":1}");
     try testing.expectError(error.Forbidden, handlePostItem(&ctx, params, a));
     try testing.expectError(error.Forbidden, handleDeleteItem(&ctx, params, a));
+    // Debug twins refuse while `[database] enable_database_debug` is off
+    // (the default), then bypass the configurable lists once enabled.
+    try testing.expectError(error.Forbidden, handlePostItemDebug(&ctx, params, a));
+    try testing.expectError(error.Forbidden, handleGetItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"secret\"}"), a));
+    ctx.enable_database_debug = true;
     _ = try handlePostItemDebug(&ctx, params, a);
     _ = try handleGetItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"secret\"}"), a);
+    // Credential material stays unreachable even with debug enabled.
+    try testing.expectError(error.Forbidden, handleGetItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"authorized_users\"}"), a));
+    try testing.expectError(error.Forbidden, handlePostItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"authorized_users\",\"key\":\"user\",\"value\":\"x\"}"), a));
+    try testing.expectError(error.Forbidden, handleDeleteItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"authorized_users\",\"key\":\"user\"}"), a));
 }
 
 test "handleListDebug: includes forbidden namespaces" {
@@ -967,6 +1012,8 @@ test "handleListDebug: includes forbidden namespaces" {
     _ = try mem.getOrCreateNs("database");
 
     var ctx = makeCtx(a, &mem);
+    try testing.expectError(error.Forbidden, handleListDebug(@ptrCast(&ctx), .null, a));
+    ctx.enable_database_debug = true;
     const result = try handleListDebug(@ptrCast(&ctx), .null, a);
     const ns_arr = result.object.get("namespaces").?.array;
 
@@ -1179,6 +1226,8 @@ test "handlePostItemDebug: protected namespace allowed" {
     var ctx = makeCtx(a, &mem);
 
     const params = try mkParams(a, "{\"namespace\":\"moonraker\",\"key\":\"testkey\",\"value\":\"v\"}");
+    try testing.expectError(error.Forbidden, handlePostItemDebug(@ptrCast(&ctx), params, a));
+    ctx.enable_database_debug = true;
     const result = try handlePostItemDebug(@ptrCast(&ctx), params, a);
     try testing.expectEqualStrings("moonraker", result.object.get("namespace").?.string);
 }
@@ -1387,6 +1436,8 @@ test "handleTableDebug: stub returns table_name + empty rows" {
     var ctx = makeCtx(a, &mem);
 
     const params = try mkParams(a, "{\"table\":\"mytable\"}");
+    try testing.expectError(error.Forbidden, handleTableDebug(@ptrCast(&ctx), params, a));
+    ctx.enable_database_debug = true;
     const result = try handleTableDebug(@ptrCast(&ctx), params, a);
     try testing.expectEqualStrings("mytable", result.object.get("table_name").?.string);
     try testing.expectEqual(@as(usize, 0), result.object.get("rows").?.array.items.len);

@@ -1023,6 +1023,14 @@ pub const App = struct {
         self.data_store_ctx.setIo(aio);
         self.ensureInstanceUuid(aio);
 
+        // [database] enable_database_debug (default false, as Moonraker and
+        // `server.config` report): `/debug/database/*` handlers refuse while
+        // off, so their namespace-guard bypass cannot be reached by any
+        // authenticated principal. Fail-fast on a present-but-invalid value.
+        if (cfg.getBoolean("database", "enable_database_debug")) |v| {
+            self.db_ctx.enable_database_debug = v;
+        } else |err| if (err != error.NoOption) return err;
+
         // [server] use_xheaders defaults true. False keeps the socket peer
         // even when X-Forwarded-For / X-Real-Ip are present. Fail-fast on a
         // present-but-invalid value (distinguish NoOption from InvalidValue):
