@@ -84,6 +84,19 @@ fn reportRetryable(err: anyerror) bool {
     return err == error.ConnectionRefused;
 }
 
+/// Settle a usage report from its HTTP status. A 4xx is a final verdict
+/// rendered before any effect (same convention as power.zig
+/// `HttpStatusBeforeEffect`), so the delta may be re-queued. A 5xx may be
+/// raised after Spoolman applied the increment and then failed, so it is
+/// ambiguous like a lost reply: settle as `uncertain` (dropped) rather
+/// than re-sending and double-counting.
+fn reportResultForStatus(status: u16) ReportResult {
+    if (status == 404) return .missing;
+    if (status >= 200 and status < 300) return .sent;
+    if (status >= 400 and status < 500) return .retry;
+    return .uncertain;
+}
+
 /// Methods the proxy forwards (spoolman.py `_proxy_spoolman_request`).
 const proxy_methods = std.StaticStringMap(std.http.Method).initComptime(.{
     .{ "GET", .GET },
@@ -461,12 +474,12 @@ pub const SpoolmanCtx = struct {
                 }
                 continue;
             };
-            const result: ReportResult = if (response.status == 404) .missing else if (response.status < 200 or response.status >= 300) .retry else .sent;
+            const result: ReportResult = reportResultForStatus(response.status);
             self.bus.core.run(io, finishReportLocked, .{ self, claim, result }) catch |err| {
                 self.logReportError(err);
                 continue;
             };
-            if (result == .retry) self.logReportError(error.UpstreamRequestFailed) else self.report_error_logged = false;
+            if (result == .retry or result == .uncertain) self.logReportError(error.UpstreamRequestFailed) else self.report_error_logged = false;
         }
     }
 
@@ -2450,7 +2463,18 @@ const ReportPeer = struct {
     }
 };
 
-test "Spoolman live reporter retries, obeys sync rate and validates on reconnect" {
+test "reportResultForStatus: 5xx settles uncertain, 4xx retries, 404 missing" {
+    // PUT /v1/spool/{id}/use is a delta increment with no dedup key. A 5xx
+    // may follow Spoolman applying the increment, so re-sending (retry)
+    // would double-count; only a proven pre-effect 4xx verdict may retry.
+    try testing.expectEqual(ReportResult.sent, reportResultForStatus(200));
+    try testing.expectEqual(ReportResult.sent, reportResultForStatus(204));
+    try testing.expectEqual(ReportResult.missing, reportResultForStatus(404));
+    for ([_]u16{ 400, 401, 409, 422, 429 }) |s| try testing.expectEqual(ReportResult.retry, reportResultForStatus(s));
+    for ([_]u16{ 500, 502, 503, 504, 100, 301 }) |s| try testing.expectEqual(ReportResult.uncertain, reportResultForStatus(s));
+}
+
+test "Spoolman live reporter drops 5xx-ambiguous delta, obeys sync rate and validates on reconnect" {
     const alloc = std.heap.smp_allocator;
     var threaded = std.Io.Threaded.init(alloc, .{});
     defer threaded.deinit();
@@ -2474,22 +2498,23 @@ test "Spoolman live reporter retries, obeys sync rate and validates on reconnect
     try ctx.setSpoolId(17);
     ctx.pending_reports.getPtr(17).?.used = 10;
     ctx.io = io;
-    const started = std.Io.Clock.Timestamp.now(io, .awake);
     ctx.startWs();
-    try ReportPeer.waitCount(&peer.reports, io, 2);
-    try testing.expect(started.untilNow(io).raw.toMilliseconds() >= 900);
+    // The peer applies the first delta then replies 503. That outcome is
+    // ambiguous, so the claim settles uncertain and is never re-sent: only
+    // the next 1 s sync cycle carries newly recorded extrusion.
+    try ReportPeer.waitCount(&peer.reports, io, 1);
     peer.disconnect_through.store(1, .release);
     core.lock(io);
     ctx.pending_reports.getPtr(17).?.used += 3;
     core.unlock(io);
     try ReportPeer.waitCount(&peer.sockets, io, 2);
-    try ReportPeer.waitCount(&peer.reports, io, 3);
+    try ReportPeer.waitCount(&peer.reports, io, 2);
     peer.mutex.lockUncancelable(io);
-    const uses = peer.uses[0..3].*;
-    const ids = peer.ids[0..3].*;
+    const uses = peer.uses[0..2].*;
+    const ids = peer.ids[0..2].*;
     peer.mutex.unlock(io);
-    try testing.expectEqualSlices(f64, &.{ 10, 10, 3 }, &uses);
-    try testing.expectEqualSlices(i64, &.{ 17, 17, 17 }, &ids);
+    try testing.expectEqualSlices(f64, &.{ 10, 3 }, &uses);
+    try testing.expectEqualSlices(i64, &.{ 17, 17 }, &ids);
     peer.missing.store(true, .release);
     peer.disconnect_through.store(2, .release);
     try ReportPeer.waitCount(&peer.validations, io, 3);
