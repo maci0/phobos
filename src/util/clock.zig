@@ -73,3 +73,29 @@ test "fuzz iso8601: any buffer at least 20 bytes never crashes" {
         }
     }.run, .{});
 }
+
+test "fake Io clock replays byte-for-byte (DST)" {
+    // A simulator drives every clock through the caller's `Io`; pinning
+    // `vtable.now` must make wall/monotonic reads and iso8601 identical
+    // across runs. Guards against a future direct wall-clock read here.
+    const Fake = struct {
+        fn now(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            return .{ .nanoseconds = 1_700_000_000 * std.time.ns_per_s };
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Fake.now;
+    const fake_io: Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+
+    try std.testing.expectEqual(@as(i64, 1_700_000_000), wallSecondsInt(fake_io));
+    try std.testing.expectEqual(@as(f64, 1_700_000_000.0), wallSeconds(fake_io));
+    try std.testing.expectEqual(@as(f64, 1_700_000_000.0), monotonicSeconds(fake_io));
+    try std.testing.expectEqual(@as(u64, 1_700_000_000 * std.time.ns_per_s), monotonicNanos(fake_io));
+
+    var buf1: [32]u8 = undefined;
+    var buf2: [32]u8 = undefined;
+    const first = iso8601(fake_io, &buf1);
+    const second = iso8601(fake_io, &buf2);
+    try std.testing.expectEqualStrings(first, second);
+    try std.testing.expectEqualStrings("2023-11-14T22:13:20Z", first);
+}

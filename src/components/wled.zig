@@ -646,8 +646,21 @@ fn processRequest(
 pub fn handleStrips(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *WledCtx = @ptrCast(@alignCast(ctx_ptr));
     var strips_obj: std.json.ObjectMap = .empty;
-    var it = ctx.strips.valueIterator();
-    while (it.next()) |s| {
+    // Sorted by name: `strips` is a StringHashMap, so value iteration would
+    // serialize in hash order and break seeded replay (DST).
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    {
+        var kit = ctx.strips.keyIterator();
+        while (kit.next()) |k| try names.append(alloc, k.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        const s = ctx.strips.getPtr(name).?;
         try strips_obj.put(alloc, s.name, try buildStripInfo(alloc, s));
     }
     var out: std.json.ObjectMap = .empty;

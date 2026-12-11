@@ -236,9 +236,21 @@ pub const Sensor = struct {
         try obj.put(alloc, "friendly_name", .{ .string = self.name });
         try obj.put(alloc, "type", .{ .string = self.type_str });
         var vals: std.json.ObjectMap = .empty;
-        var it = self.last_measurements.iterator();
-        while (it.next()) |entry| {
-            try vals.put(alloc, entry.key_ptr.*, .{ .float = entry.value_ptr.* });
+        // Sorted params: hash iteration would leak insertion/capacity history
+        // into serialized bytes (DST replay leak).
+        {
+            var params: std.ArrayList([]const u8) = .empty;
+            defer params.deinit(alloc);
+            var pit = self.last_measurements.keyIterator();
+            while (pit.next()) |pk| try params.append(alloc, pk.*);
+            std.mem.sort([]const u8, params.items, {}, struct {
+                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.lessThan);
+            for (params.items) |pname| {
+                try vals.put(alloc, pname, .{ .float = self.last_measurements.get(pname).? });
+            }
         }
         try obj.put(alloc, "values", .{ .object = vals });
         if (extended) {
@@ -263,12 +275,24 @@ pub const Sensor = struct {
 
     pub fn getSensorMeasurements(self: *const Sensor, alloc: std.mem.Allocator) !std.json.Value {
         var obj: std.json.ObjectMap = .empty;
-        var it = self.history.iterator();
-        while (it.next()) |entry| {
-            var arr: std.json.Array = try .initCapacity(alloc, entry.value_ptr.len);
-            var values = entry.value_ptr.iterator();
+        // Sorted params for byte-for-byte replay (DST); see getSensorInfoExtended.
+        var params: std.ArrayList([]const u8) = .empty;
+        defer params.deinit(alloc);
+        {
+            var pit = self.history.keyIterator();
+            while (pit.next()) |pk| try params.append(alloc, pk.*);
+        }
+        std.mem.sort([]const u8, params.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+        for (params.items) |pname| {
+            const ring = self.history.getPtr(pname).?;
+            var arr: std.json.Array = try .initCapacity(alloc, ring.len);
+            var values = ring.iterator();
             while (values.next()) |v| arr.appendAssumeCapacity(.{ .float = v });
-            try obj.put(alloc, entry.key_ptr.*, .{ .array = arr });
+            try obj.put(alloc, pname, .{ .array = arr });
         }
         return .{ .object = obj };
     }
@@ -467,18 +491,42 @@ pub const SensorCtx = struct {
 
     pub fn emitSensorUpdate(self: *SensorCtx, a: std.mem.Allocator) void {
         // Build payload: { "<sensor_id>": { "<param>": value, ... }, ... }
+        // Sorted ids/params: StringHashMap iteration is hash order, so an
+        // unsorted walk makes notification bytes depend on insertion and
+        // capacity history rather than the seed (DST replay leak).
         var payload: std.json.ObjectMap = .empty;
         var changed = false;
-        var it = self.sensors.iterator();
-        while (it.next()) |entry| {
-            const s = entry.value_ptr;
+        var ids: std.ArrayList([]const u8) = .empty;
+        defer ids.deinit(a);
+        {
+            var it = self.sensors.keyIterator();
+            while (it.next()) |k| ids.append(a, k.*) catch return;
+        }
+        std.mem.sort([]const u8, ids.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+        for (ids.items) |id| {
+            const s = self.sensors.getPtr(id) orelse continue;
             if (!s.hasChanges()) continue;
             var svals: std.json.ObjectMap = .empty;
-            var mit = s.last_measurements.iterator();
-            while (mit.next()) |mentry| {
-                svals.put(a, mentry.key_ptr.*, .{ .float = mentry.value_ptr.* }) catch continue;
+            var params: std.ArrayList([]const u8) = .empty;
+            defer params.deinit(a);
+            {
+                var mit = s.last_measurements.keyIterator();
+                while (mit.next()) |pk| params.append(a, pk.*) catch continue;
             }
-            payload.put(a, entry.key_ptr.*, .{ .object = svals }) catch continue;
+            std.mem.sort([]const u8, params.items, {}, struct {
+                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.lessThan);
+            for (params.items) |pname| {
+                const v = s.last_measurements.get(pname) orelse continue;
+                svals.put(a, pname, .{ .float = v }) catch continue;
+            }
+            payload.put(a, id, .{ .object = svals }) catch continue;
             // Snapshot into the STABLE ctx allocator, not `a`: `last_value`
             // outlives this call (the timer passes a temporary arena freed on
             // return). Keys must be gpa-owned to match
@@ -507,10 +555,22 @@ pub fn handleSensorList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const ctx: *SensorCtx = @ptrCast(@alignCast(ctx_ptr));
     const extended = (try webreq.optional(bool, params, "extended")) orelse false;
     var sensors_obj: std.json.ObjectMap = .empty;
-    var it = ctx.sensors.iterator();
-    while (it.next()) |entry| {
-        const info = try entry.value_ptr.getSensorInfoExtended(alloc, extended);
-        try sensors_obj.put(alloc, entry.key_ptr.*, info);
+    // Sorted ids: identical replay must serialize identically regardless of
+    // registration order history (DST).
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(alloc);
+    {
+        var kit = ctx.sensors.keyIterator();
+        while (kit.next()) |k| try ids.append(alloc, k.*);
+    }
+    std.mem.sort([]const u8, ids.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (ids.items) |id| {
+        const info = try ctx.sensors.getPtr(id).?.getSensorInfoExtended(alloc, extended);
+        try sensors_obj.put(alloc, id, info);
     }
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "sensors", .{ .object = sensors_obj });
@@ -538,12 +598,22 @@ pub fn handleSensorMeasurements(ctx_ptr: *anyopaque, params: std.json.Value, all
         try out.put(alloc, sensor_name, m);
         return .{ .object = out };
     }
-    // All sensors.
+    // All sensors. Sorted ids for byte-for-byte replay (DST).
     var out: std.json.ObjectMap = .empty;
-    var it = ctx.sensors.iterator();
-    while (it.next()) |entry| {
-        const m = try entry.value_ptr.getSensorMeasurements(alloc);
-        try out.put(alloc, entry.key_ptr.*, m);
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(alloc);
+    {
+        var kit = ctx.sensors.keyIterator();
+        while (kit.next()) |k| try ids.append(alloc, k.*);
+    }
+    std.mem.sort([]const u8, ids.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (ids.items) |id| {
+        const m = try ctx.sensors.getPtr(id).?.getSensorMeasurements(alloc);
+        try out.put(alloc, id, m);
     }
     return .{ .object = out };
 }

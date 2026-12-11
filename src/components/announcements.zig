@@ -251,12 +251,18 @@ pub const AnnouncementsCtx = struct {
             },
             else => {},
         }
-        // Sort descending by date
+        // Sort descending by date, ties by entry_id: `pdq` is unstable, so
+        // equal-date entries would otherwise replay in iteration order (DST).
         std.sort.pdq(std.json.Value, arr.items, {}, struct {
-            fn gt(_: void, a: std.json.Value, b: std.json.Value) bool {
-                return floatMember(a, "date") orelse 0 > floatMember(b, "date") orelse 0;
+            fn lt(_: void, a: std.json.Value, b: std.json.Value) bool {
+                const da = floatMember(a, "date") orelse 0;
+                const db = floatMember(b, "date") orelse 0;
+                if (da != db) return da > db;
+                const ea = stringMember(a, "entry_id") orelse "";
+                const eb = stringMember(b, "entry_id") orelse "";
+                return std.mem.lessThan(u8, ea, eb);
             }
-        }.gt);
+        }.lt);
         return arr;
     }
 
@@ -616,18 +622,33 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
     if (ns != .object) return;
 
     const now = clock.wallSeconds(self.clock_io);
-    var it = ns.object.iterator();
-    while (it.next()) |kv| {
-        const entry = kv.value_ptr;
-        if (!entryShouldWake(entry.*, now)) continue;
+    // Collect due keys first, then wake in key order: emission order must
+    // not depend on ObjectMap insertion history or a seeded replay of the
+    // same entries diverges byte-for-byte.
+    var due: std.ArrayList([]const u8) = .empty;
+    defer due.deinit(arena);
+    {
+        var it = ns.object.iterator();
+        while (it.next()) |kv| {
+            if (!entryShouldWake(kv.value_ptr.*, now)) continue;
+            due.append(arena, kv.key_ptr.*) catch continue;
+        }
+    }
+    std.mem.sort([]const u8, due.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    for (due.items) |due_key| {
+        const entry = ns.object.getPtr(due_key) orelse continue;
         const eid = stringMember(entry.*, "entry_id") orelse continue;
 
         // Un-dismiss and persist.
         entry.object.put(arena, "dismissed", .{ .bool = false }) catch continue;
         entry.object.put(arena, "date_dismissed", .null) catch continue;
         entry.object.put(arena, "dismiss_wake", .null) catch continue;
-        self.store.insertItem(arena, ns_entries, kv.key_ptr.*, entry.*) catch |err| {
-            std.debug.print("phobos: warning: failed to persist announcement '{s}': {}, dismiss state lost on restart\n", .{ kv.key_ptr.*, err });
+        self.store.insertItem(arena, ns_entries, due_key, entry.*) catch |err| {
+            std.debug.print("phobos: warning: failed to persist announcement '{s}': {}, dismiss state lost on restart\n", .{ due_key, err });
         };
 
         var inner: std.json.ObjectMap = .empty;

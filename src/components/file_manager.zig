@@ -979,6 +979,20 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         }
     }
 
+    // Readdir order is filesystem-dependent; sort by name (as get_file_list
+    // sorts by path, loadBackups by name) so a seeded replay of the same
+    // tree serializes byte-for-byte (DST).
+    std.mem.sort(std.json.Value, dirs.items, {}, struct {
+        fn lessThan(_: void, a: std.json.Value, b: std.json.Value) bool {
+            return std.mem.lessThan(u8, a.object.get("dirname").?.string, b.object.get("dirname").?.string);
+        }
+    }.lessThan);
+    std.mem.sort(std.json.Value, files.items, {}, struct {
+        fn lessThan(_: void, a: std.json.Value, b: std.json.Value) bool {
+            return std.mem.lessThan(u8, a.object.get("filename").?.string, b.object.get("filename").?.string);
+        }
+    }.lessThan);
+
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "dirs", .{ .array = dirs });
     try out.put(alloc, "files", .{ .array = files });

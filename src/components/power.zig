@@ -915,9 +915,21 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
 pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     var arr: std.json.Array = .init(alloc);
-    var it = ctx.devices.valueIterator();
-    while (it.next()) |dev| {
-        try arr.append(try buildDeviceInfo(alloc, dev));
+    // Sorted by name: `devices` is a StringHashMap, so value iteration
+    // would serialize in hash order and break seeded replay (DST).
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    {
+        var kit = ctx.devices.keyIterator();
+        while (kit.next()) |k| try names.append(alloc, k.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        try arr.append(try buildDeviceInfo(alloc, ctx.devices.getPtr(name).?));
     }
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "devices", .{ .array = arr });
