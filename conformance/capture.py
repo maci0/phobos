@@ -8,7 +8,7 @@ JSON golden files under ``conformance/golden/``.
 
 Usage:
   cd vendor/moonraker
-  uv run --with httpx --with websockets \
+  uv run --locked \
     python ../../conformance/capture.py --config ../../conformance/golden/moonraker.conf
 
 The script starts Moonraker as a subprocess, waits for it to become ready, then
@@ -36,14 +36,14 @@ from typing import Any, Dict, List, Optional, Tuple
 try:
     import httpx
 except ImportError:
-    print("httpx required: uv run --with httpx ...", file=sys.stderr)
+    print("httpx required: uv run --locked ... (project dev dependencies)", file=sys.stderr)
     sys.exit(1)
 
 try:
     import websockets
     from websockets.asyncio.client import connect as ws_connect
 except ImportError:
-    print("websockets required: uv run --with websockets ...", file=sys.stderr)
+    print("websockets required: uv run --locked ... (project dev dependencies)", file=sys.stderr)
     sys.exit(1)
 
 

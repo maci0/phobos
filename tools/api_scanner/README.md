@@ -48,7 +48,7 @@ Run from the repo root with `tools` on the path. The examples below use this
 shell function:
 
 ```sh
-api_scanner() { PYTHONPATH=tools uv run --with tree-sitter --with tree-sitter-python python -m api_scanner "$@"; }
+api_scanner() { PYTHONPATH=tools uv run --locked python -m api_scanner "$@"; }
 api_scanner <mode> [--source DIR] [--baseline FILE]
 ```
 
@@ -137,8 +137,7 @@ are registered; configuration, macro and hardware requirements remain in the
 ## Tests
 
 ```sh
-PYTHONPATH=tools uv run --with pytest --with tree-sitter --with tree-sitter-python \
-  pytest tools/api_scanner/tests -q --basetemp=.scratch/api-scanner-tests
+PYTHONPATH=tools uv run --locked python -m pytest tools/api_scanner/tests -q --basetemp=.scratch/api-scanner-tests
 ```
 
 They cover every extractor function (endpoint, method, remote, static, and

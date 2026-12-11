@@ -34,14 +34,14 @@ from typing import Any, Dict, List, Optional, Set
 try:
     import httpx
 except ImportError:
-    print("httpx required: pip install httpx", file=sys.stderr)
+    print("httpx required: uv run --locked ... (project dev dependencies)", file=sys.stderr)
     sys.exit(1)
 
 try:
     import websockets
     from websockets.asyncio.client import connect as ws_connect
 except ImportError:
-    print("websockets required: pip install websockets", file=sys.stderr)
+    print("websockets required: uv run --locked ... (project dev dependencies)", file=sys.stderr)
     sys.exit(1)
 
 

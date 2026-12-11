@@ -38,7 +38,7 @@ calls that phobos lacks.
 ## Regenerate
 
 ```sh
-ts() { uv run --with tree-sitter --with tree-sitter-typescript --with tree-sitter-python --with tree-sitter-cpp "$@"; }
+ts() { uv run --locked "$@"; }
 
 # clone each client at the version you support (pin the tags), then scan its source:
 ts python tools/client_api_scanner/scan.py <fluidd>/src       --ui fluidd        --version vX -o docs/api/client/fluidd.json
@@ -52,7 +52,7 @@ zig build && ./zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --du
 PYTHONPATH=tools ts python -m api_scanner scan --source vendor/moonraker/moonraker | jq '{jsonrpc_methods:([.jsonrpc_methods[].method]|sort)}' > docs/api/client/moonraker_methods.json
 
 # rebuild the matrix (exit 1 if any client calls a method phobos lacks)
-uv run python tools/client_api_scanner/coverage.py --dir docs/api/client \
+uv run --locked python tools/client_api_scanner/coverage.py --dir docs/api/client \
   --md docs/api/CLIENT_API_COVERAGE.md --json docs/api/client/coverage.json
 ```
 
@@ -63,8 +63,7 @@ started or stopped calling. Adding a client takes a clone, one `scan.py` line
 Tests:
 
 ```sh
-uv run --with pytest --with tree-sitter --with tree-sitter-typescript --with tree-sitter-python \
-  --with tree-sitter-cpp pytest tools/client_api_scanner/tests -q \
+uv run --locked python -m pytest tools/client_api_scanner/tests -q \
   --basetemp=.scratch/client-api-scanner-tests
 ```
 

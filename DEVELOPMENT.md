@@ -222,17 +222,17 @@ code comment. Do not invent behavior and do not skip the endpoint.
 
 ```sh
 # regenerate the baseline after bumping vendor/moonraker:
-PYTHONPATH=tools uv run --with tree-sitter --with tree-sitter-python python -m api_scanner baseline --source vendor/moonraker/moonraker
+PYTHONPATH=tools uv run --locked python -m api_scanner baseline --source vendor/moonraker/moonraker
 
 # drift gate: exit 1 if the surface changed vs the committed baseline
-PYTHONPATH=tools uv run --with tree-sitter --with tree-sitter-python python -m api_scanner diff --source vendor/moonraker/moonraker \
+PYTHONPATH=tools uv run --locked python -m api_scanner diff --source vendor/moonraker/moonraker \
   --baseline api/api_surface.json
 
 # coverage of phobos vs the baseline (exit 0 == 100%)
 tools/coverage.sh
 
 # scanner's own tests
-uv run --with pytest --with tree-sitter --with tree-sitter-python python -m pytest tools/api_scanner/tests -q \
+uv run --locked python -m pytest tools/api_scanner/tests -q \
   --basetemp=.scratch/api-scanner-tests
 ```
 

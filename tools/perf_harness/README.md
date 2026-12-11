@@ -110,4 +110,4 @@ records the actual Forge-X comparison and this kernel's disabled perf events.
 `timeout 90 bash tools/perf_harness/tests/smoke.sh` checks setup, capture paths,
 failure propagation and owned-process cleanup with command doubles. It runs no
 load or privileged profiler. The Python checks are
-`uv run --with pytest --with matplotlib python -m pytest tools/perf_harness/tests --basetemp=.scratch/metrics-tests`.
+`uv run --locked python -m pytest tools/perf_harness/tests --basetemp=.scratch/metrics-tests`.

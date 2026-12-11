@@ -379,7 +379,7 @@ bumping that checkout, the drift check exits 1 if the API changed:
 ```sh
 git clone https://github.com/Arksine/moonraker vendor/moonraker
 git -C vendor/moonraker checkout 900848584374
-PYTHONPATH=tools uv run --with tree-sitter --with tree-sitter-python \
+PYTHONPATH=tools uv run --locked \
   python -m api_scanner diff --source vendor/moonraker/moonraker --baseline api/api_surface.json
 ```
 
