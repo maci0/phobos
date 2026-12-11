@@ -181,6 +181,39 @@ fn compare(alloc: std.mem.Allocator, wire: []const u8) !void {
     try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(arena.allocator(), leaky, .{}));
 }
 
+test "long strings keep every byte at each vector width" {
+    // Exact-output contract vs std.json. Shipped widths are compile-time
+    // (16 on x86_64/aarch64 baseline and cortex_a7, 32 on a native host,
+    // none on several ARM/MIPS profiles): cover every candidate boundary.
+    const a = std.testing.allocator;
+    var text: [2049]u8 = @splat('x');
+    for ([_]usize{ 16, 32 }) |width| {
+        for ([_]u8{ 0, 0x1f, 0x20, 0x7f, 0x80, 0xff, '"' }) |byte| {
+            for ([_]usize{ 1024, 1025, 2048 }) |len| {
+                for (0..len) |i| text[i] = @intCast('a' + i % 26);
+                for ([_]usize{ 0, width -| 1, width, len - 1 }) |position| {
+                    text[position] = byte;
+                    defer text[position] = 'x';
+                    const wire = try std.json.Stringify.valueAlloc(a, .{ .message = text[0..len], .after = true }, .{});
+                    defer a.free(wire);
+                    try compare(a, wire);
+                }
+            }
+        }
+    }
+    // Escaped pair straddling each width boundary (short batch + split escape).
+    inline for ([_]usize{ 16, 32 }) |width| {
+        for ([_]usize{ width - 1, width, 1024 }) |position| {
+            var raw: [2048]u8 = @splat('x');
+            raw[position] = '\\';
+            raw[position + 1] = 'n';
+            const wire = try a.print("{{\"message\":\"{s}{s}\",\"after\":true}}", .{ raw[0..position], raw[position + 2 ..][0..64] });
+            defer a.free(wire);
+            try compare(a, wire);
+        }
+    }
+}
+
 test "long strings preserve every byte, validation and trailing document checks" {
     const a = std.testing.allocator;
     var text: [2049]u8 = @splat('x');
