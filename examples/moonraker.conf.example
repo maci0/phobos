@@ -52,6 +52,10 @@ backend: sqlite
 # Override the default <data-path>/database/moonraker-sql.db (sqlite) or
 # <data-path>/database (file). Empty = default.
 # path: /path/to/moonraker-sql.db
+# Gate /debug/database/* handlers (default false): while off every debug
+# handler refuses; authorized_users is refused even when on. Enable only
+# for temporary inspection.
+# enable_database_debug: false
 
 [file_manager]
 # Filesystem observer: inotify (default) or none. Unknown values warn and
