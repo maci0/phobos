@@ -383,9 +383,24 @@ PYTHONPATH=tools uv run --locked \
   python -m api_scanner diff --source vendor/moonraker/moonraker --baseline api/api_surface.json
 ```
 
+## Configuration
+
+Phobos loads one Moonraker-style INI file: `-c <path>`, else
+`<data-path>/config/moonraker.conf` (with `-d`), else no file and built-in
+defaults only. There is no environment-variable configuration surface.
+Precedence is file (including `[include ...]`, later writes win) over
+built-in defaults. A present-but-invalid value for a validated key (for
+example `[server] port`, `[authorization] force_logins`/`enable_api_key`/
+`login_timeout`, `[database] backend`) fails startup; an absent key keeps
+its documented default. Unknown keys are ignored (Moonraker parity), so
+check spelling. Defaults bind loopback `127.0.0.1:7125` with no CORS
+origins; see [`examples/moonraker.conf.example`](examples/moonraker.conf.example)
+for every common key and its default, and keep secrets in the separate
+secrets file (see [`docs/MQTT.md`](docs/MQTT.md)), never in this config.
+
 ## Documentation
 
-Change and verification history: [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
+History: [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 
 - [`TODO.md`](TODO.md): implemented work and remaining behavior limits.
 - [`DEVELOPMENT.md`](DEVELOPMENT.md): building, testing, adding a component.

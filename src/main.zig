@@ -645,20 +645,18 @@ const StartupConfig = struct {
 
 /// Extract host/port from an already-parsed ConfigParser.
 /// Testable without filesystem access (pair with parseString).
+/// Fail-fast: a present-but-invalid host/port is a startup error, never a
+/// silent fallback to the default bind — the operator believes the typo'd
+/// port is in effect while clients connect (or fail) elsewhere.
 pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8, default_port: u16) !struct { []const u8, u16 } {
     const host = cfg.get("server", "host") orelse default_host;
+    if (host.len == 0) return error.InvalidValue;
     var port: u16 = default_port;
     if (cfg.hasOption("server", "port")) {
-        const raw = cfg.getInt("server", "port") catch |err| {
-            std.debug.print("phobos: warning: invalid [server] port in config: {} — using default\n", .{err});
-            return .{ host, default_port };
-        };
+        const raw = try cfg.getInt("server", "port");
         // Range-check before @intCast: getInt returns i64, so an out-of-range
         // value (e.g. 70000 or -1) parses fine and would panic the cast.
-        if (raw < 1 or raw > 65535) {
-            std.debug.print("phobos: warning: [server] port {d} out of range — using default\n", .{raw});
-            return .{ host, default_port };
-        }
+        if (raw < 1 or raw > 65535) return error.InvalidValue;
         port = @intCast(raw);
     }
 
@@ -1231,20 +1229,41 @@ test "extractBindAddr: host-only falls back on default port" {
     try std.testing.expectEqual(@as(u16, 7125), port);
 }
 
-test "extractBindAddr: invalid port uses default" {
+test "extractBindAddr: invalid port fails fast instead of using default" {
     const alloc = std.testing.allocator;
-    const src =
-        \\[server]
-        \\port: notanumber
-        \\
-    ;
     var cfg = config.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString(src, "<test>");
+    try cfg.parseString("[server]\nport: notanumber\n", "<test>");
+    try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg, "127.0.0.1", 7125));
 
-    const host, const port = try extractBindAddr(&cfg, "127.0.0.1", 7125);
-    try std.testing.expectEqualStrings("127.0.0.1", host);
-    try std.testing.expectEqual(@as(u16, 7125), port);
+    var cfg2 = config.ConfigParser.init(alloc);
+    defer cfg2.deinit();
+    try cfg2.parseString("[server]\nport: 70000\n", "<test>");
+    try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg2, "127.0.0.1", 7125));
+
+    var cfg3 = config.ConfigParser.init(alloc);
+    defer cfg3.deinit();
+    try cfg3.parseString("[server]\nhost:\n", "<test>");
+    try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg3, "127.0.0.1", 7125));
+}
+
+test "fuzz extractBindAddr: arbitrary port/host text returns a value or error.Describe" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const alloc = std.testing.allocator;
+            var bytes: [32]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            for (&bytes) |*b| b.* = 'a' + b.* % 26;
+            var buf: [128]u8 = undefined;
+            const src = try std.mem.print(&buf, "[server]\nport: {s}\n", .{bytes});
+            var cfg = config.ConfigParser.init(alloc);
+            defer cfg.deinit();
+            try cfg.parseString(src, "<test>");
+            const host, const port = extractBindAddr(&cfg, "127.0.0.1", 7125) catch return;
+            try std.testing.expectEqualStrings("127.0.0.1", host);
+            try std.testing.expect(port >= 1);
+        }
+    }.run, .{});
 }
 
 test "extractBindAddr: enabled boolean has no effect on bind addr" {

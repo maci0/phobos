@@ -1022,13 +1022,15 @@ pub const App = struct {
         self.ensureInstanceUuid(aio);
 
         // [server] use_xheaders defaults true. False keeps the socket peer
-        // even when X-Forwarded-For / X-Real-Ip are present.
+        // even when X-Forwarded-For / X-Real-Ip are present. Fail-fast on a
+        // present-but-invalid value (distinguish NoOption from InvalidValue):
+        // silently keeping the default inverts the operator's intent.
         if (cfg.getBoolean("server", "use_xheaders")) |v| {
             self.use_xheaders = v;
-        } else |_| {}
+        } else |err| if (err != error.NoOption) return err;
         if (cfg.getInt("server", "max_websocket_connections")) |n| {
             self.max_websocket_connections = clampInt(usize, n, http_transport.default_max_websocket_connections);
-        } else |_| {}
+        } else |err| if (err != error.NoOption) return err;
 
         if (cfg.get("server", "klippy_uds_address")) |uds| {
             if (uds.len > 0) {
@@ -1081,7 +1083,7 @@ pub const App = struct {
         }
         if (cfg.getFloat("machine", "script_timeout")) |t| {
             if (t > 0) self.machine_ctx.script_timeout_s = t;
-        } else |_| {}
+        } else |err| if (err != error.NoOption) return err;
 
         // CORS allow-list ([authorization] cors_domains): a whitespace/newline
         // separated list of origins (`*`, `*.dom`, or exact). Enables a
@@ -1102,18 +1104,22 @@ pub const App = struct {
         // login requirement that is never enforced, or an API key that stays
         // enabled after being disabled, is a security misconfiguration.
         if (cfg.hasSection("authorization")) {
+            // Fail-fast on present-but-invalid security values: `force_logins:
+            // ture` must not leave logins off while the operator believes
+            // they are on. NoOption (absent) keeps the documented default.
             if (cfg.getBoolean("authorization", "force_logins")) |v| {
                 self.auth_ctx.force_logins = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getBoolean("authorization", "enable_api_key")) |v| {
                 self.auth_ctx.enable_api_key = v;
-            } else |_| {}
-            // login_timeout is expressed in days (Moonraker default 90); ignore
-            // non-positive or unparseable values rather than minting tokens that
-            // expire immediately.
+            } else |err| if (err != error.NoOption) return err;
+            // login_timeout is expressed in days (Moonraker default 90); a
+            // non-positive or unparseable present value is a startup error,
+            // not a silently-kept default, for the same reason.
             if (cfg.getInt("authorization", "login_timeout")) |days| {
-                if (days > 0) self.auth_ctx.login_timeout_days = days;
-            } else |_| {}
+                if (days <= 0) return error.InvalidValue;
+                self.auth_ctx.login_timeout_days = days;
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.get("authorization", "trusted_clients")) |raw| {
                 self.auth_ctx.setTrustedClients(raw) catch |err| {
                     std.debug.print("phobos: warning: trusted_clients not applied: {}\n", .{err});
@@ -1138,10 +1144,10 @@ pub const App = struct {
         if (cfg.hasSection("announcements")) {
             if (cfg.getBoolean("announcements", "dev_mode")) |v| {
                 self.announcements_ctx.dev_mode = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getBoolean("announcements", "enable_moonlight")) |v| {
                 self.announcements_ctx.moonlight_enabled = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.get("announcements", "subscriptions")) |raw| {
                 var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
                 while (it.next()) |name| {
@@ -1157,21 +1163,21 @@ pub const App = struct {
                 if (n > 0) self.data_store_ctx.setGcodeStoreSize(clampInt(usize, n, 0)) catch |err| {
                     std.debug.print("phobos: warning: gcode_store_size not applied: {}\n", .{err});
                 };
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getInt("data_store", "temperature_store_size")) |n| {
                 if (n > 0) self.data_store_ctx.setTemperatureStoreSize(clampInt(usize, n, 0)) catch |err| {
                     std.debug.print("phobos: warning: temperature_store_size not applied: {}\n", .{err});
                 };
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
         }
 
         if (cfg.hasSection("update_manager")) {
             if (cfg.getBoolean("update_manager", "enable_auto_refresh")) |v| {
                 self.update_ctx.auto_refresh = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getInt("update_manager", "refresh_interval")) |hours| {
                 if (hours > 0) self.update_ctx.refresh_interval_hours = hours;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.get("update_manager", "refresh_window")) |raw| {
                 var nums: [2]i64 = .{ 0, 5 };
                 var n: usize = 0;
@@ -1211,19 +1217,19 @@ pub const App = struct {
         if (cfg.hasSection("octoprint_compat")) {
             if (cfg.getBoolean("octoprint_compat", "enable_ufp")) |v| {
                 self.octoprint_ctx.enable_ufp = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getBoolean("octoprint_compat", "flip_h")) |v| {
                 self.octoprint_ctx.flip_h = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getBoolean("octoprint_compat", "flip_v")) |v| {
                 self.octoprint_ctx.flip_v = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getBoolean("octoprint_compat", "rotate_90")) |v| {
                 self.octoprint_ctx.rotate_90 = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.getBoolean("octoprint_compat", "webcam_enabled")) |v| {
                 self.octoprint_ctx.webcam_enabled = v;
-            } else |_| {}
+            } else |err| if (err != error.NoOption) return err;
             if (cfg.get("octoprint_compat", "stream_url")) |url| {
                 if (self.alloc.dupe(u8, url)) |duped| {
                     if (self.octoprint_ctx.stream_url_owned) self.alloc.free(self.octoprint_ctx.stream_url);
@@ -1246,10 +1252,16 @@ pub const App = struct {
         // [job_queue] section.
         if (cfg.hasSection("job_queue")) {
             const tg = cfg.get("job_queue", "job_transition_gcode");
-            const td: f64 = cfg.getFloat("job_queue", "job_transition_delay") catch 0.0;
+            const td: f64 = cfg.getFloat("job_queue", "job_transition_delay") catch |err| switch (err) {
+                error.NoOption => 0.0,
+                else => return err,
+            };
             self.job_queue_ctx.setTransitionConfig(tg, td);
             // Moonraker defaults: both false.
-            const automatic = cfg.getBoolean("job_queue", "automatic_transition") catch false;
+            const automatic = cfg.getBoolean("job_queue", "automatic_transition") catch |err| switch (err) {
+                error.NoOption => false,
+                else => return err,
+            };
             self.job_queue_ctx.setAutomaticTransition(automatic);
             self.job_queue_ctx.load_on_startup = if (cfg.get("job_queue", "load_on_startup") != null)
                 try cfg.getBoolean("job_queue", "load_on_startup")
@@ -2183,6 +2195,71 @@ test "setConfig [server] use_xheaders false is what httpServer serves" {
     try app.setConfig(io, cfg_path);
     const after = app.httpServer(io);
     try std.testing.expect(!after.use_xheaders);
+}
+
+test "setConfig rejects invalid security and server values, valid values apply" {
+    const aio = std.testing.io;
+    const alloc = std.testing.allocator;
+    const bad_configs = [_][]const u8{
+        "[authorization]\nforce_logins: ture\n",
+        "[authorization]\nenable_api_key: maybe\n",
+        "[authorization]\nlogin_timeout: -5\n",
+        "[authorization]\nlogin_timeout: soon\n",
+        "[server]\nuse_xheaders: perhap\n",
+        "[server]\nmax_websocket_connections: many\n",
+    };
+    for (bad_configs) |data| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(aio, .{ .sub_path = "bad.cfg", .data = data });
+        const path = try tmp.dir.realPathFileAlloc(aio, "bad.cfg", alloc);
+        defer alloc.free(path);
+        var app = try testApp(alloc, aio, &tmp);
+        defer app.deinit(aio);
+        try std.testing.expectError(error.InvalidValue, app.setConfig(aio, path));
+        try std.testing.expect(!app.auth_ctx.force_logins);
+        try std.testing.expect(app.auth_ctx.enable_api_key);
+        try std.testing.expectEqual(@as(i64, 90), app.auth_ctx.login_timeout_days);
+        try std.testing.expect(app.use_xheaders);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(aio, .{ .sub_path = "good.cfg", .data = "[authorization]\nforce_logins: true\nlogin_timeout: 30\n[server]\nuse_xheaders: false\n" });
+    const path = try tmp.dir.realPathFileAlloc(aio, "good.cfg", alloc);
+    defer alloc.free(path);
+    var app = try testApp(alloc, aio, &tmp);
+    defer app.deinit(aio);
+    try app.setConfig(aio, path);
+    try std.testing.expect(app.auth_ctx.force_logins);
+    try std.testing.expectEqual(@as(i64, 30), app.auth_ctx.login_timeout_days);
+    try std.testing.expect(!app.use_xheaders);
+}
+
+test "fuzz setConfig security values never panic and reject invalid spellings" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const aio = std.testing.io;
+            const alloc = std.testing.allocator;
+            var bytes: [24]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            for (&bytes) |*b| b.* = 'a' + b.* % 26;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var buf: [128]u8 = undefined;
+            const data = try std.mem.print(&buf, "[authorization]\nforce_logins: {s}\n", .{bytes});
+            try tmp.dir.writeFile(aio, .{ .sub_path = "f.cfg", .data = data });
+            const path = try tmp.dir.realPathFileAlloc(aio, "f.cfg", alloc);
+            defer alloc.free(path);
+            var app = try testApp(alloc, aio, &tmp);
+            defer app.deinit(aio);
+            if (app.setConfig(aio, path)) {
+                try std.testing.expect(app.auth_ctx.force_logins);
+            } else |err| {
+                try std.testing.expectEqual(error.InvalidValue, err);
+                try std.testing.expect(!app.auth_ctx.force_logins);
+            }
+        }
+    }.run, .{});
 }
 
 test "a late config error retains borrowed configuration until App teardown" {

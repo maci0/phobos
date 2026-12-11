@@ -1,0 +1,72 @@
+# Example phobos (Moonraker-style) configuration.
+# Copy to <data-path>/config/moonraker.conf, edit, and start phobos with
+# `-d <data-path>` (or `-c <this-file>`). Precedence, highest first:
+#   1. this file (including [include ...] files, later writes win)
+#   2. built-in defaults noted below
+# There is no environment-variable configuration surface; HOME is used only
+# to expand `~/...` paths and MQTT credential templates.
+# A present-but-invalid value for a validated key fails startup; an absent
+# key keeps its default. Unknown keys are ignored silently (Moonraker
+# configparser parity) — check spelling against this file.
+# Secrets: never commit real values. MQTT credentials belong in the
+# separate data-path secrets file referenced by templates such as
+# {{secrets.mqtt.password}} (see docs/MQTT.md), not in this file.
+
+[server]
+# Host/port to bind. Default 127.0.0.1:7125 (loopback only — safe default).
+# Use 0.0.0.0 or :: only with [authorization] below configured; phobos has
+# no TLS, so expose it beyond trusted LANs only behind a TLS proxy.
+host: 127.0.0.1
+port: 7125
+# Unix socket of Klippy. Default /tmp/klippy_uds.
+klippy_uds_address: /tmp/uds
+# Trust X-Forwarded-For / X-Real-Ip (default true). Set false when phobos
+# is directly reachable, so clients cannot spoof their address.
+use_xheaders: true
+# WebSocket connection limit (default 50).
+max_websocket_connections: 50
+
+[authorization]
+# Authenticate trusted IPs without login. Keep narrow (loopback/LAN CIDR
+# or single IPs, space/comma separated). Empty = no trusted clients.
+trusted_clients: 127.0.0.1
+# Require login even from trusted IPs once a real user exists (default false).
+force_logins: false
+# Accept the generated API key via X-Api-Key (default true).
+enable_api_key: true
+# Refresh-token lifetime in days (default 90). Must be positive.
+login_timeout: 90
+# Browser origins allowed cross-origin (default: none). `*` allows any
+# origin — avoid unless the UI is intentionally cross-origin.
+# cors_domains: https://ui.example
+
+[database]
+# Storage backend: sqlite (default) or file. Any other value fails startup.
+backend: sqlite
+# Override the default <data-path>/database/moonraker-sql.db (sqlite) or
+# <data-path>/database (file). Empty = default.
+# path: /path/to/moonraker-sql.db
+
+[file_manager]
+# Filesystem observer: inotify (default) or none. Unknown values warn and
+# fall back to none. Forge-X kernels may lack inotify — keep `none` there.
+file_system_observer: inotify
+# Recognised boolean (default false): queue a print that starts on upload
+# when another print is running, instead of starting immediately.
+queue_gcode_uploads: false
+
+# Optional sections (present only when configured; see docs/ for each):
+#   [machine]       provider / supervisord_config_path / script_path
+#   [mqtt]          broker address, QoS, status objects (docs/MQTT.md)
+#   [spoolman]      server (required if section present) and sync_rate
+#   [power <name>]  controllable power devices (docs/POWER_BUTTONS.md)
+#   [wled <name>]   WLED strips (http address/port or serial/baud)
+#   [webcam <name>] stream_url (required) plus display options
+#   [notifier <name>] url and events (both required)
+#   [sensor <name>] MQTT sensor topics and store size
+#   [job_queue]     load_on_startup / automatic_transition / transition gcode
+#   [data_store]    gcode_store_size / temperature_store_size
+#   [update_manager] auto-refresh toggle, interval hours, refresh window
+#   [announcements] subscriptions, dev_mode, enable_moonlight
+#   [octoprint_compat] enable_ufp / flip_h / flip_v / rotate_90 / webcam_enabled
+#   [timelapse]     render settings (docs/TIMELAPSE.md)
