@@ -302,80 +302,46 @@ pub fn startPrint(k: *KlippyCtx, filename: []const u8, alloc: std.mem.Allocator,
     return result;
 }
 
-/// POST /printer/print/pause → printer.print.pause
-/// Moonraker: klippy_apis.pause_print() → pause_resume/pause.
+fn klippyRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, method: []const u8, script: ?[]const u8) anyerror!std.json.Value {
+    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
+    const k = self.klippy orelse return error.KlippyDisconnected;
+    if (!k.isConnected()) return error.KlippyDisconnected;
+    var sent = try std.json.ObjectMap.init(alloc, &.{}, &.{});
+    if (script) |s| try sent.put(alloc, "script", .{ .string = s });
+    return k.request(method, .{ .object = sent }, alloc) catch |err| switch (err) {
+        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
+        else => |e| return e,
+    };
+}
+
+/// POST /printer/print/pause → printer.print.pause (pause_resume/pause).
 pub fn handlePrintPause(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
-    const k = self.klippy orelse return error.KlippyDisconnected;
-    if (!k.isConnected()) return error.KlippyDisconnected;
-    return k.request("pause_resume/pause", .{ .object = try std.json.ObjectMap.init(alloc, &.{}, &.{}) }, alloc) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return klippyRequest(ctx, params, alloc, "pause_resume/pause", null);
 }
 
-/// POST /printer/print/resume → printer.print.resume
-/// Moonraker: klippy_apis.resume_print() → pause_resume/resume.
+/// POST /printer/print/resume → printer.print.resume (pause_resume/resume).
 pub fn handlePrintResume(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
-    const k = self.klippy orelse return error.KlippyDisconnected;
-    if (!k.isConnected()) return error.KlippyDisconnected;
-    return k.request("pause_resume/resume", .{ .object = try std.json.ObjectMap.init(alloc, &.{}, &.{}) }, alloc) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return klippyRequest(ctx, params, alloc, "pause_resume/resume", null);
 }
 
-/// POST /printer/print/cancel → printer.print.cancel
-/// Moonraker: klippy_apis.cancel_print() → pause_resume/cancel.
+/// POST /printer/print/cancel → printer.print.cancel (pause_resume/cancel).
 pub fn handlePrintCancel(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
-    const k = self.klippy orelse return error.KlippyDisconnected;
-    if (!k.isConnected()) return error.KlippyDisconnected;
-    return k.request("pause_resume/cancel", .{ .object = try std.json.ObjectMap.init(alloc, &.{}, &.{}) }, alloc) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return klippyRequest(ctx, params, alloc, "pause_resume/cancel", null);
 }
 
-/// POST /printer/restart → printer.restart
-/// Moonraker: klippy_apis.do_restart("RESTART") → gcode/script RESTART.
+/// POST /printer/restart → printer.restart (gcode/script RESTART).
 pub fn handleRestart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
-    const k = self.klippy orelse return error.KlippyDisconnected;
-    if (!k.isConnected()) return error.KlippyDisconnected;
-    var params_obj = try std.json.ObjectMap.init(alloc, &.{}, &.{});
-    try params_obj.put(alloc, "script", .{ .string = "RESTART" });
-    return k.request("gcode/script", .{ .object = params_obj }, alloc) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return klippyRequest(ctx, params, alloc, "gcode/script", "RESTART");
 }
 
-/// POST /printer/firmware_restart → printer.firmware_restart
-/// Moonraker: klippy_apis.do_restart("FIRMWARE_RESTART") → gcode/script FIRMWARE_RESTART.
+/// POST /printer/firmware_restart → printer.firmware_restart (gcode/script FIRMWARE_RESTART).
 pub fn handleFirmwareRestart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
-    const k = self.klippy orelse return error.KlippyDisconnected;
-    if (!k.isConnected()) return error.KlippyDisconnected;
-    var params_obj = try std.json.ObjectMap.init(alloc, &.{}, &.{});
-    try params_obj.put(alloc, "script", .{ .string = "FIRMWARE_RESTART" });
-    return k.request("gcode/script", .{ .object = params_obj }, alloc) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return klippyRequest(ctx, params, alloc, "gcode/script", "FIRMWARE_RESTART");
 }
 
-/// POST /printer/emergency_stop → printer.emergency_stop
-/// Moonraker: klippy_apis.emergency_stop() → Klippy emergency_stop RPC.
+/// POST /printer/emergency_stop → printer.emergency_stop.
 pub fn handleEmergencyStop(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
-    const k = self.klippy orelse return error.KlippyDisconnected;
-    if (!k.isConnected()) return error.KlippyDisconnected;
-    return k.request("emergency_stop", .{ .object = try std.json.ObjectMap.init(alloc, &.{}, &.{}) }, alloc) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return klippyRequest(ctx, params, alloc, "emergency_stop", null);
 }
 
 // ---------------------------------------------------------------------------

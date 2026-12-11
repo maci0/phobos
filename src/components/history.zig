@@ -704,55 +704,28 @@ pub const HistoryCtx = struct {
             try new_obj.put(alloc, kv.key_ptr.*, kv.value_ptr.*);
         }
 
-        // total_time
-        if (new_obj.get("total_time")) |v| {
-            const cur: f64 = switch (v) {
-                .float => |f| f,
-                .integer => |i| @floatFromInt(i),
-                else => 0.0,
-            };
-            try new_obj.put(alloc, "total_time", .{ .float = cur + total_dur });
-        }
-        // total_print_time
-        if (new_obj.get("total_print_time")) |v| {
-            const cur: f64 = switch (v) {
-                .float => |f| f,
-                .integer => |i| @floatFromInt(i),
-                else => 0.0,
-            };
-            try new_obj.put(alloc, "total_print_time", .{ .float = cur + print_dur });
-        }
-        // total_filament_used
-        if (new_obj.get("total_filament_used")) |v| {
-            const cur: f64 = switch (v) {
-                .float => |f| f,
-                .integer => |i| @floatFromInt(i),
-                else => 0.0,
-            };
-            try new_obj.put(alloc, "total_filament_used", .{ .float = cur + filament });
-        }
-        // longest_job
-        if (new_obj.get("longest_job")) |v| {
-            const cur: f64 = switch (v) {
-                .float => |f| f,
-                .integer => |i| @floatFromInt(i),
-                else => 0.0,
-            };
-            if (total_dur > cur) {
-                try new_obj.put(alloc, "longest_job", .{ .float = total_dur });
+        const addTotal = struct {
+            fn numeric(v: std.json.Value) f64 {
+                return switch (v) {
+                    .float => |f| f,
+                    .integer => |i| @floatFromInt(i),
+                    else => 0.0,
+                };
             }
-        }
-        // longest_print
-        if (new_obj.get("longest_print")) |v| {
-            const cur: f64 = switch (v) {
-                .float => |f| f,
-                .integer => |i| @floatFromInt(i),
-                else => 0.0,
-            };
-            if (print_dur > cur) {
-                try new_obj.put(alloc, "longest_print", .{ .float = print_dur });
+            fn add(obj: *std.json.ObjectMap, a: std.mem.Allocator, key: []const u8, delta: f64) !void {
+                if (obj.get(key)) |v| try obj.put(a, key, .{ .float = numeric(v) + delta });
             }
-        }
+            fn maxField(obj: *std.json.ObjectMap, a: std.mem.Allocator, key: []const u8, candidate: f64) !void {
+                if (obj.get(key)) |v| {
+                    if (candidate > numeric(v)) try obj.put(a, key, .{ .float = candidate });
+                }
+            }
+        };
+        try addTotal.add(&new_obj, alloc, "total_time", total_dur);
+        try addTotal.add(&new_obj, alloc, "total_print_time", print_dur);
+        try addTotal.add(&new_obj, alloc, "total_filament_used", filament);
+        try addTotal.maxField(&new_obj, alloc, "longest_job", total_dur);
+        try addTotal.maxField(&new_obj, alloc, "longest_print", print_dur);
         try saveTotals(self, alloc, .{ .object = new_obj });
     }
 
@@ -1480,7 +1453,6 @@ test "history pages retain only requested job metadata" {
     try testing.expectEqualStrings("0000B5", jobs[19].object.get("job_id").?.string);
     try testing.expectEqualStrings(&payload, jobs[19].object.get("metadata").?.object.get("payload").?.string);
     const retained = tracked.allocated_bytes - tracked.freed_bytes;
-    std.debug.print("history page retained request storage: {d} bytes\n", .{retained});
     try testing.expect(retained < 512 * 1024);
 }
 

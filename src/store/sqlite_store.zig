@@ -910,7 +910,6 @@ test "SqliteStore legacy history rows reserve their known fields" {
         try testing.expect(job.val.object.get("end_time").? == .null);
     }
     const retained = tracked.allocated_bytes - tracked.freed_bytes;
-    std.debug.print("legacy history rows retained request storage: {d} bytes\n", .{retained});
     try testing.expect(retained < 768 * 1024);
 }
 
@@ -936,7 +935,6 @@ test "SqliteStore history page key indexes retain scalar IDs" {
     try testing.expectEqualStrings("7FFFFFFFFFFFFFFF", page[2].key);
     try testing.expectEqualStrings("0003F0", page[19].key);
     const retained = tracked.allocated_bytes - tracked.freed_bytes;
-    std.debug.print("history key index retained request storage: {d} bytes\n", .{retained});
     try testing.expect(retained < 64 * 1024);
     const first = (try s.getHistoryPage(a, .{ .limit = 1, .start = 0, .ascending = true })).?;
     try testing.expectEqualStrings("000000", first[0].key);
@@ -1103,7 +1101,6 @@ test "SqliteStore JSON reads own their bytes without a retained encoded copy" {
     try s.insertItem(a, "test", "large", .{ .string = "replacement" });
     try testing.expectEqualStrings(&payload, result.object.get("payload").?.string);
     const retained = tracked.allocated_bytes - tracked.freed_bytes;
-    std.debug.print("large database read retained request storage: {d} bytes\n", .{retained});
     try testing.expect(retained < 3 * payload.len);
 }
 

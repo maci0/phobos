@@ -2611,7 +2611,6 @@ test "extended directory metadata releases per-file parsing buffers" {
             }
             const live = memory.allocated_bytes - memory.freed_bytes;
             peak_retained = @max(peak_retained, live);
-            if (live > retained_limit) std.debug.print("metadata retains {d} bytes for {d} files\n", .{ live, count });
         }
     }
     try testing.expectEqual(memory.allocated_bytes, memory.freed_bytes);

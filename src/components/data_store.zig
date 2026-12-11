@@ -910,7 +910,6 @@ test "plain temperature sensors allocate only their reported field" {
     const before = tracked.allocated_bytes;
     ctx.pushTemp(io, "plain", 25, null, null, null);
     const allocated = tracked.allocated_bytes - before;
-    std.debug.print("plain sensor requested storage: {d} bytes\n", .{allocated});
     try testing.expect(allocated < 2 * temp_store_size * @sizeOf(f64));
     ctx.sampleTemperatures(io);
     ctx.pushTemp(io, "plain", null, 40, null, null);
@@ -946,7 +945,6 @@ test "temperature response retains less than two full JSON windows" {
     try testing.expectEqual(@as(f64, 50), values[0].float);
     try testing.expectEqual(@as(f64, temp_store_size + 49), values[values.len - 1].float);
     const retained = tracked.allocated_bytes - tracked.freed_bytes;
-    std.debug.print("full temperature response request storage: {d} bytes\n", .{retained});
     try testing.expect(retained < 2 * temp_store_size * @sizeOf(std.json.Value));
 }
 
