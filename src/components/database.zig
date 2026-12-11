@@ -448,7 +448,7 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    pruneBackups(c, alloc);
+    pruneBackupsRetain(c, alloc, filename);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
@@ -461,6 +461,13 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
 /// the default timestamped filenames; explicitly named backups sort by
 /// name, which still bounds total count.
 fn pruneBackups(c: *DbCtx, alloc: std.mem.Allocator) void {
+    pruneBackupsRetain(c, alloc, null);
+}
+
+/// `retain` names the just-written backup: it is never pruned, even when
+/// its mtime ties with (or the filesystem reports it older than) seeded
+/// files created moments earlier — mtime alone cannot guarantee that.
+fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8) void {
     const io = c.io orelse return;
     const dir_path = backupDir(c, alloc) catch return;
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
@@ -481,7 +488,15 @@ fn pruneBackups(c: *DbCtx, alloc: std.mem.Allocator) void {
         }
     }.lt);
     const excess = entries.items.len - max_backups;
-    for (entries.items[0..excess]) |e| dir.deleteFile(io, e.name) catch {};
+    var deleted: usize = 0;
+    for (entries.items) |e| {
+        if (deleted >= excess) break;
+        if (retain) |keep| {
+            if (std.mem.eql(u8, e.name, keep)) continue;
+        }
+        dir.deleteFile(io, e.name) catch continue;
+        deleted += 1;
+    }
 }
 
 /// Snapshot of the live database taken immediately before a restore, so a
@@ -499,7 +514,7 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    pruneBackups(c, alloc);
+    pruneBackupsRetain(c, alloc, filename);
     return filename;
 }
 

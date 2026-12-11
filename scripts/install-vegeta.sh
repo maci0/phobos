@@ -17,7 +17,7 @@ url="https://github.com/tsenart/vegeta/releases/download/v${version}/${archive}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-curl --fail --location --retry 3 --output "$tmp/$archive" "$url"
+curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 --output "$tmp/$archive" "$url"
 printf '%s  %s\n' "$checksum" "$tmp/$archive" | sha256sum --check
 tar -xzf "$tmp/$archive" -C "$tmp"
 mkdir -p "${VEGETA_INSTALL_DIR:-/usr/local/bin}"

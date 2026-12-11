@@ -1,0 +1,13 @@
+# Keep SHA-pinned workflow actions current. Dependabot replaces the
+# commit SHA and preserves the trailing "# vX.Y.Z" version comment.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns:
+          - "*"
