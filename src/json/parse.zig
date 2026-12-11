@@ -237,6 +237,35 @@ test "long strings preserve every byte, validation and trailing document checks"
     try compare(a, key);
 }
 
+test "long string escape lanes land on the compiled width and scalar tail" {
+    // Exact-output contract vs std.json at the width this binary was built
+    // with (shipped x86_64/aarch64 baseline and cortex_a7: 16; native host:
+    // 32; no-vector profiles: scalar tail only). Width-derived positions
+    // pin the last/first lane and the short batch for any target; fixed
+    // 16/32 lists cannot do so for a differently-built binary.
+    const a = std.testing.allocator;
+    const width = std.simd.suggestVectorLength(u8) orelse 16;
+    for ([_]u8{ 'n', '"', '\\', '/', 'b', 't', 0, 'x' }) |esc| {
+        for ([_]usize{ width - 1, width, width + 1, 2 * width - 1, 2 * width, 1023, 1024, 1025 }) |position| {
+            // Build the wire as bytes: a.print would interpret "\b" etc.
+            // in the substituted text as a format escape and drop the
+            // backslash, so the lane unescape would never run.
+            const prefix = "{\"message\":\"";
+            const suffix = "\",\"after\":true}";
+            const raw_len = position + 65;
+            const wire = try a.alloc(u8, prefix.len + raw_len + suffix.len);
+            defer a.free(wire);
+            @memcpy(wire[0..prefix.len], prefix);
+            @memset(wire[prefix.len..][0..position], 'x');
+            wire[prefix.len + position] = '\\';
+            wire[prefix.len + position + 1] = esc;
+            @memset(wire[prefix.len + position + 2 ..][0..63], 'x');
+            @memcpy(wire[prefix.len + raw_len ..], suffix);
+            try compare(a, wire);
+        }
+    }
+}
+
 test "long strings obey decoded token limits" {
     const a = std.testing.allocator;
     var text: [2048]u8 = @splat('\n');
