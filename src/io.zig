@@ -140,8 +140,14 @@ pub const Listener = struct {
                 stream.close(io);
                 return err;
             };
-            group.concurrent(io, connTaskCtxBounded, .{ ctx, io, stream, handler, &sem }) catch
-                group.async(io, connTaskCtxBounded, .{ ctx, io, stream, handler, &sem });
+            group.concurrent(io, connTaskCtxBounded, .{ ctx, io, stream, handler, &sem }) catch |err| {
+                // Spawn failed after acquiring sem: release the slot and close
+                // the accepted stream, else both leak and the listener wedges.
+                sem.post(io);
+                stream.close(io);
+                std.log.warn("failed to spawn connection handler: {s}", .{@errorName(err)});
+                continue;
+            };
         }
     }
 

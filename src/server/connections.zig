@@ -206,7 +206,15 @@ pub const Connections = struct {
 
         // Phase 2: write outside the lock. A pinned (refs>0) connection cannot be
         // freed by `remove`, so this is safe even if the client disconnects mid-write.
-        for (targets.items) |target| self.writeFrame(io, target.conn, target.frame) catch {};
+        for (targets.items) |target| {
+            self.writeFrame(io, target.conn, target.frame) catch |err| {
+                // `writeFrame` already flagged the connection dead; for a first
+                // failure (not an already-dead skip) record which client and why,
+                // otherwise a dead/slow client silently drops every notification.
+                if (err != error.ConnectionDead)
+                    std.log.warn("broadcast write to websocket client {d} failed: {s}", .{ target.conn.id, @errorName(err) });
+            };
+        }
 
         // Phase 3: release refs; perform any free deferred by `remove`.
         {

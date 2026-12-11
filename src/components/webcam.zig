@@ -262,7 +262,8 @@ pub const WebcamCtx = struct {
         wrapper.put(arena, "webcams", list) catch return;
         var arr: std.json.Array = .init(arena);
         arr.append(.{ .object = wrapper }) catch return;
-        self.bus.emitLocked(io, notify.names.webcams_changed, .{ .array = arr }) catch {};
+        self.bus.emitLocked(io, notify.names.webcams_changed, .{ .array = arr }) catch |err|
+            std.log.warn("webcams_changed notification failed: {s}", .{@errorName(err)});
     }
 
     pub fn deinit(self: *WebcamCtx) void {

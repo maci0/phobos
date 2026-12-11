@@ -744,7 +744,8 @@ fn emitPowerChanged(ctx: *PowerCtx, alloc: std.mem.Allocator, dev: *const Device
     const info = buildDeviceInfo(alloc, dev) catch return;
     var arr: std.json.Array = .init(alloc);
     arr.append(info) catch return;
-    bus.emitLocked(io, notify.names.power_changed, .{ .array = arr }) catch {};
+    bus.emitLocked(io, notify.names.power_changed, .{ .array = arr }) catch |err|
+        std.log.warn("power change notification failed for device '{s}': {s}", .{ dev.name, @errorName(err) });
 }
 
 // ---------------------------------------------------------------------------

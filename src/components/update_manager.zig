@@ -705,7 +705,8 @@ fn emitRefreshed(ctx: *UpdateCtx, alloc: std.mem.Allocator, payload: std.json.Va
     const io = ctx.io orelse return;
     var arr: std.json.Array = .init(alloc);
     arr.append(payload) catch return;
-    bus.emit(io, notify.names.update_refreshed, .{ .array = arr }) catch {};
+    bus.emit(io, notify.names.update_refreshed, .{ .array = arr }) catch |err|
+        std.log.warn("update_refreshed notification failed: {s}", .{@errorName(err)});
 }
 
 /// Build the `notify_update_response` notification object (CommandHelper
@@ -743,7 +744,8 @@ fn emitResponse(
     const io = ctx.io orelse return;
     var arr: std.json.Array = .init(alloc);
     arr.append(notification) catch return;
-    bus.emit(io, notify.names.update_response, .{ .array = arr }) catch {};
+    bus.emit(io, notify.names.update_response, .{ .array = arr }) catch |err|
+        std.log.warn("update_response notification failed: {s}", .{@errorName(err)});
 }
 
 /// Monotonic proc-id source (stands in for Moonraker's `id(web_request)`).

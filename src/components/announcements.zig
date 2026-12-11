@@ -432,7 +432,9 @@ pub const AnnouncementsCtx = struct {
         map.put(arena, "entries", .{ .array = entries }) catch return;
         var params: std.json.Array = .init(arena);
         params.append(.{ .object = map }) catch return;
-        if (delayed) self.queueNotification(notify.names.announcement_update, .{ .array = params }) else self.bus.emitLocked(io, notify.names.announcement_update, .{ .array = params }) catch {};
+        if (delayed) self.queueNotification(notify.names.announcement_update, .{ .array = params }) else self.bus.emitLocked(io, notify.names.announcement_update, .{ .array = params }) catch |err| {
+            std.debug.print("phobos: warning: announcement update notification failed: {}\n", .{err});
+        };
     }
 
     fn queueNotification(self: *AnnouncementsCtx, method: []const u8, params: std.json.Value) void {
@@ -460,7 +462,9 @@ pub const AnnouncementsCtx = struct {
         while (self.pending.items.len > 0 and self.pending.items[0].deadline <= now) {
             const event = self.pending.orderedRemove(0);
             defer json_value.free(self.gpa, event.params);
-            self.bus.emitLocked(io, event.method, event.params) catch {};
+            self.bus.emitLocked(io, event.method, event.params) catch |err| {
+                std.debug.print("phobos: warning: queued announcement notification '{s}' failed: {}\n", .{ event.method, err });
+            };
         }
     }
 
@@ -612,7 +616,9 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
         inner.put(arena, "entry_id", .{ .string = eid }) catch continue;
         var params: std.json.Array = .init(arena);
         params.append(.{ .object = inner }) catch continue;
-        self.bus.emitLocked(io, notify.names.announcement_wake, .{ .array = params }) catch {};
+        self.bus.emitLocked(io, notify.names.announcement_wake, .{ .array = params }) catch |err| {
+            std.debug.print("phobos: warning: announcement wake notification failed: {}\n", .{err});
+        };
     }
     self.wake_at.store(earliestWake(ns.object), .monotonic);
 }

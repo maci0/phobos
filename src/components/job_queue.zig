@@ -534,7 +534,8 @@ fn emitQueueChanged(c: *JobQueueCtx, alloc: std.mem.Allocator, action: []const u
     // it (cancelDelayTimer). emitLocked broadcasts under per-connection write
     // locks, so it's safe from both. No-op without io.
     const io = c.io orelse return;
-    c.bus.emitLocked(io, notify.names.job_queue_changed, .{ .array = params }) catch {};
+    c.bus.emitLocked(io, notify.names.job_queue_changed, .{ .array = params }) catch |err|
+        std.log.warn("job_queue_changed notification failed: {s}", .{@errorName(err)});
 }
 
 // ---------------------------------------------------------------------------

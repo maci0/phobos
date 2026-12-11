@@ -488,7 +488,8 @@ pub const SensorCtx = struct {
         // single-element data tuple [changed_data]; emit requires a JSON array.
         var arr: std.json.Array = .init(a);
         arr.append(.{ .object = payload }) catch return;
-        bus.emitLocked(io, notify.names.sensor_update, .{ .array = arr }) catch {};
+        bus.emitLocked(io, notify.names.sensor_update, .{ .array = arr }) catch |err|
+            std.log.warn("sensor_update notification failed: {s}", .{@errorName(err)});
     }
 };
 

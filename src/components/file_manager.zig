@@ -803,7 +803,8 @@ fn emitFilelistChanged(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, noti
     const bus = ctx.bus orelse return;
     var arr: std.json.Array = .init(alloc);
     arr.append(notify_info) catch return;
-    bus.emitLocked(io, notify.names.filelist_changed, .{ .array = arr }) catch {};
+    bus.emitLocked(io, notify.names.filelist_changed, .{ .array = arr }) catch |err|
+        std.log.warn("filelist_changed notification failed: {s}", .{@errorName(err)});
 }
 
 // ---------------------------------------------------------------------------

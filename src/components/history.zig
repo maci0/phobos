@@ -1014,7 +1014,8 @@ fn emitHistoryChanged(ctx: *HistoryCtx, alloc: std.mem.Allocator, action: []cons
     item.put(alloc, "action", .{ .string = action }) catch return;
     item.put(alloc, "job", job) catch return;
     arr.append(.{ .object = item }) catch return;
-    bus.emitLocked(io, notify.names.history_changed, .{ .array = arr }) catch {};
+    bus.emitLocked(io, notify.names.history_changed, .{ .array = arr }) catch |err|
+        std.log.warn("history_changed notification failed ({s}): {s}", .{ action, @errorName(err) });
 }
 
 // ---------------------------------------------------------------------------

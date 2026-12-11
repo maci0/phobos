@@ -364,7 +364,10 @@ fn peerAddress(buf: []u8, address: net.IpAddress) ![]const u8 {
 /// receive the head, dispatch, and respond. Keeps the connection alive for
 /// subsequent requests until the client closes or an error occurs.
 pub fn serveConn(srv: *Server, stream: net.Stream) void {
-    serveConnInner(srv, stream) catch {};
+    // Disconnect/read/write failures are handled (and swallowed) inside
+    // serveConnInner; anything escaping here is a handler fault worth logging.
+    serveConnInner(srv, stream) catch |err|
+        std.log.warn("http connection handler failed: {s}", .{@errorName(err)});
 }
 
 fn serveConnInner(srv: *Server, stream: net.Stream) !void {
@@ -434,7 +437,12 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                 }
                 // The parser consumes the body only up to the closing boundary,
                 // so the connection is not byte-synced for another request.
-                handleUploadStreaming(srv, fctx, &req, alloc, headers, is_octo_upload) catch {};
+                handleUploadStreaming(srv, fctx, &req, alloc, headers, is_octo_upload) catch |err| {
+                    // Upload already answered (bad form / too large / write
+                    // error) on most paths; an escaping error (e.g. OOM while
+                    // building the error body) must not vanish silently.
+                    std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
+                };
                 return;
             }
         }

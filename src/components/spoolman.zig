@@ -203,9 +203,11 @@ pub const SpoolmanCtx = struct {
         var arr: std.json.Array = .init(a);
         arr.append(.{ .object = payload }) catch return;
         if (locked)
-            self.bus.emitLocked(io, notify.names.spoolman_status_changed, .{ .array = arr }) catch {}
+            self.bus.emitLocked(io, notify.names.spoolman_status_changed, .{ .array = arr }) catch |err|
+                std.log.warn("spoolman status notification failed: {s}", .{@errorName(err)})
         else
-            self.bus.emit(io, notify.names.spoolman_status_changed, .{ .array = arr }) catch {};
+            self.bus.emit(io, notify.names.spoolman_status_changed, .{ .array = arr }) catch |err|
+                std.log.warn("spoolman status notification failed: {s}", .{@errorName(err)});
     }
 
     fn wsLock(self: *SpoolmanCtx) void {
@@ -522,7 +524,8 @@ pub const SpoolmanCtx = struct {
         // setSpoolId is reached from the POST /server/spoolman/spool_id handler,
         // which runs under the held Core lock (Core.run). Re-acquiring via emit
         // would deadlock the non-reentrant mutex; use emitLocked.
-        self.bus.emitLocked(io, notify.names.active_spool_set, .{ .array = arr }) catch {};
+        self.bus.emitLocked(io, notify.names.active_spool_set, .{ .array = arr }) catch |err|
+            std.log.warn("active spool notification failed: {s}", .{@errorName(err)});
     }
 
     fn reserveReport(self: *SpoolmanCtx, id: i64) !bool {

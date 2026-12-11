@@ -454,13 +454,18 @@ pub const KlippyCtx = struct {
             if (self.openStream(io)) |_| {
                 if (self.handshake(io)) |_| {
                     // Any error here means the connection ended.
-                    self.readerLoop(io) catch {};
-                } else |_| {}
+                    self.readerLoop(io) catch |err|
+                        std.log.warn("klippy reader loop ended ({s}); will reconnect", .{@errorName(err)});
+                } else |err| {
+                    std.log.warn("klippy handshake failed ({s}); will reconnect", .{@errorName(err)});
+                }
                 self.failAllWaiters(io);
                 _ = self.setState(.disconnected);
                 self.closeStream(io);
                 self.bus.core.run(io, disconnectedLocked, .{ self, io });
-            } else |_| {}
+            } else |err| {
+                std.log.warn("klippy connect to {s} failed ({s}); retrying", .{ self.uds_path, @errorName(err) });
+            }
             if (sleep.untilStopped(io, reconnect_delay, &self.stopping)) break;
         }
     }
@@ -556,7 +561,8 @@ pub const KlippyCtx = struct {
     fn handshakeCompleteLocked(self: *KlippyCtx, io: std.Io) void {
         _ = self.setState(self.state);
         if (self.on_state) |callback| if (self.event_ctx) |ctx| callback(ctx, io, self.state);
-        if (self.state == .ready) self.bus.emitLocked(io, notify.names.klippy_ready, .null) catch {};
+        if (self.state == .ready) self.bus.emitLocked(io, notify.names.klippy_ready, .null) catch |err|
+            std.log.warn("klippy_ready notification failed: {s}", .{@errorName(err)});
     }
 
     /// Send `info` until Klippy leaves `startup`. The first successful
@@ -712,7 +718,10 @@ pub const KlippyCtx = struct {
         while (!self.stopping.isSet()) {
             const payload = try self.readFrame();
             defer self.gpa.free(payload);
-            self.dispatchFrame(io, payload) catch {};
+            // Malformed frames are skipped (Moonraker parity), but log so a
+            // permanently-broken peer is not indistinguishable from silence.
+            self.dispatchFrame(io, payload) catch |err|
+                std.log.debug("klippy dispatch skipped malformed frame: {s}", .{@errorName(err)});
         }
     }
 
@@ -785,7 +794,8 @@ pub const KlippyCtx = struct {
             defer params_arr.deinit();
             params_arr.appendAssumeCapacity(status_dict);
             params_arr.appendAssumeCapacity(eventtime);
-            self.bus.emitStatusLocked(io, notify.names.status_update, .{ .array = params_arr }) catch {};
+            self.bus.emitStatusLocked(io, notify.names.status_update, .{ .array = params_arr }) catch |err|
+                std.log.debug("status_update notification failed: {s}", .{@errorName(err)});
         }
 
         if (status_dict.object.get("print_stats")) |ps| {
@@ -1066,7 +1076,8 @@ pub const KlippyCtx = struct {
     /// and finish it as `klippy_disconnect`.
     fn disconnectedLocked(self: *KlippyCtx, io: std.Io) void {
         if (self.on_state) |callback| if (self.event_ctx) |ctx| callback(ctx, io, .disconnected);
-        self.bus.emitLocked(io, notify.names.klippy_disconnected, .null) catch {};
+        self.bus.emitLocked(io, notify.names.klippy_disconnected, .null) catch |err|
+            std.log.warn("klippy_disconnected notification failed: {s}", .{@errorName(err)});
         if (self.job_state) |js| {
             js.handleDisconnect();
             if (self.history) |h| h.handleKlippyDisconnect(js.getLastStats());
@@ -1078,7 +1089,8 @@ pub const KlippyCtx = struct {
     /// `klippy_shutdown`.
     fn shutdownLocked(self: *KlippyCtx, io: std.Io) void {
         if (self.on_state) |callback| if (self.event_ctx) |ctx| callback(ctx, io, .shutdown);
-        self.bus.emitLocked(io, notify.names.klippy_shutdown, .null) catch {};
+        self.bus.emitLocked(io, notify.names.klippy_shutdown, .null) catch |err|
+            std.log.warn("klippy_shutdown notification failed: {s}", .{@errorName(err)});
         if (self.history) |h| {
             if (self.job_state) |js| h.handleKlippyShutdown(js.getLastStats());
         }
