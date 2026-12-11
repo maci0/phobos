@@ -637,9 +637,20 @@ pub const App = struct {
             data_dir.close(aio);
             break :dd try alloc.dupe(u8, dp);
         } else dd: {
-            const dd_tmp = try std.mem.print(&dd_buf, "/tmp/phobos-data-{x}", .{@intFromPtr(core)});
-            try std.Io.Dir.cwd().createDirPath(aio, dd_tmp);
-            break :dd try alloc.dupe(u8, dd_tmp);
+            // Fixed scratch name, not the core pointer: an address-derived
+            // path appears in logs/responses and cannot replay byte-for-byte.
+            // Probe upward from 0 so concurrent instances still get distinct
+            // dirs and a crashed run's stale dir is skipped, not reused.
+            var suffix: u32 = 0;
+            while (suffix < 1000) : (suffix += 1) {
+                const dd_tmp = try std.mem.print(&dd_buf, "/tmp/phobos-data-{d}", .{suffix});
+                std.Io.Dir.cwd().createDirPath(aio, dd_tmp) catch |err| switch (err) {
+                    error.PathAlreadyExists => continue,
+                    else => return err,
+                };
+                break :dd try alloc.dupe(u8, dd_tmp);
+            }
+            return error.PathAlreadyExists;
         };
         errdefer alloc.free(datadir);
         // Best-effort: a failed temp cleanup must not mask the init error.

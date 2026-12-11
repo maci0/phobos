@@ -233,6 +233,14 @@ pub const FileStore = struct {
             const ns = name[0 .. name.len - ".json".len];
             try out.append(arena, try arena.dupe(u8, ns));
         }
+        // Sorted: readdir order is filesystem-defined. Mirrors the SQLite
+        // backend's ORDER BY so both backends return the same sequence
+        // for the same logical contents.
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
         return out.toOwnedSlice(arena);
     }
 

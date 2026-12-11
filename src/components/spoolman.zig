@@ -400,15 +400,32 @@ pub const SpoolmanCtx = struct {
 
     /// Claim a bounded batch so new extrusion can accumulate during HTTP requests.
     fn claimReportsLocked(self: *SpoolmanCtx, batch: *[max_pending_spools]ReportClaim) usize {
+        // Ascending spool-id order, not insertion order: with the batch
+        // capped at max_pending_spools, insertion order decides which
+        // reports claim first when the map is full — that must replay
+        // identically from the seed. Keys are copied out because claiming
+        // mutates values (tokens) while the iterator is live.
+        var ids: [max_pending_spools]i64 = undefined;
+        var id_count: usize = 0;
+        for (self.pending_reports.keys()) |id| {
+            if (id_count >= ids.len) break;
+            ids[id_count] = id;
+            id_count += 1;
+        }
+        std.mem.sort(i64, ids[0..id_count], {}, struct {
+            fn lessThan(_: void, x: i64, y: i64) bool {
+                return x < y;
+            }
+        }.lessThan);
         var count: usize = 0;
-        var entries = self.pending_reports.iterator();
-        while (entries.next()) |entry| {
-            if (entry.value_ptr.used <= 0 or entry.value_ptr.in_flight != null) continue;
+        for (ids[0..id_count]) |id| {
+            const entry = self.pending_reports.getPtr(id) orelse continue;
+            if (entry.used <= 0 or entry.in_flight != null) continue;
             self.next_report_token +%= 1;
             if (self.next_report_token == 0) self.next_report_token = 1;
-            const claim: ReportClaim = .{ .id = entry.key_ptr.*, .used = entry.value_ptr.used, .token = self.next_report_token };
-            entry.value_ptr.used = 0;
-            entry.value_ptr.in_flight = claim;
+            const claim: ReportClaim = .{ .id = id, .used = entry.used, .token = self.next_report_token };
+            entry.used = 0;
+            entry.in_flight = claim;
             batch[count] = claim;
             count += 1;
         }

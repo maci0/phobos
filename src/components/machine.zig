@@ -2214,9 +2214,22 @@ fn enumUsb(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array, ids_path:
         else => return err,
     };
     defer dir.close(io);
+    // readdir order is filesystem-defined; sort names so the response
+    // bytes replay identically for a given simulated sysfs tree.
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        const base = try std.fs.path.join(alloc, &.{ "/sys/bus/usb/devices", entry.name });
+    while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        const base = try std.fs.path.join(alloc, &.{ "/sys/bus/usb/devices", name });
         if (try buildUsbDevice(io, alloc, base, ids_path)) |dev| try arr.append(dev);
     }
 }
@@ -2286,6 +2299,13 @@ fn collectDevLinks(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) [
         },
     };
     defer dir.close(io);
+    // Sorted by link path: findDevLink returns the first match, so readdir
+    // order would pick among duplicate targets nondeterministically.
+    defer std.mem.sort(DevLink, list.items, {}, struct {
+        fn lessThan(_: void, a: DevLink, b: DevLink) bool {
+            return std.mem.lessThan(u8, a.link, b.link);
+        }
+    }.lessThan);
     var it = dir.iterate();
     while (it.next(io) catch |err| blk: {
         std.log.warn("device link directory {s} iteration failed: {s}; returning partial list", .{ dir_path, @errorName(err) });
@@ -2369,9 +2389,20 @@ fn enumSerial(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void 
         return err;
     };
     defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (try buildSerialDevice(io, alloc, "/sys/class/tty", entry.name, by_id, by_path)) |dev| try arr.append(dev);
+    while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |name| {
+        if (try buildSerialDevice(io, alloc, "/sys/class/tty", name, by_id, by_path)) |dev| try arr.append(dev);
     }
 }
 
@@ -2407,15 +2438,26 @@ fn enumLibcamera(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !vo
         return err;
     };
     defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        const base = try std.fs.path.join(alloc, &.{ "/sys/class/video4linux", entry.name });
+    while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    for (names.items) |entry_name| {
+        const base = try std.fs.path.join(alloc, &.{ "/sys/class/video4linux", entry_name });
         const alt = attrOrDefault(io, alloc, base, "name", null);
         if (alt == .null or alt.string.len == 0) continue;
-        const dev_path = try alloc.print("/dev/{s}", .{entry.name});
+        const dev_path = try alloc.print("/dev/{s}", .{entry_name});
         const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
         if (std.mem.eql(u8, alt.string, cap.card)) continue;
-        const name = try alloc.dupe(u8, entry.name);
+        const name = entry_name;
         var dev: std.json.ObjectMap = .empty;
         try dev.put(alloc, "device_name", .{ .string = name });
         try dev.put(alloc, "device_path", .{ .string = dev_path });

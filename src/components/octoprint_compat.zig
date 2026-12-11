@@ -224,17 +224,31 @@ pub fn handlePrinter(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
         if (store.io) |io| {
             store.temp_mutex.lockUncancelable(io);
             defer store.temp_mutex.unlock(io);
-            var it = store.sensors.iterator();
-            while (it.next()) |entry| {
-                const heater = entry.key_ptr.*;
+            // Sorted heater names: StringHashMap iteration is hash order,
+            // so the temperature object must not be built in map order
+            // (DST replay leak).
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(alloc);
+            {
+                var kit = store.sensors.keyIterator();
+                while (kit.next()) |k| try names.append(alloc, k.*);
+            }
+            std.mem.sort([]const u8, names.items, {}, struct {
+                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.lessThan);
+            for (names.items) |heater_name| {
+                const entry_ptr = store.sensors.getPtr(heater_name) orelse continue;
+                const heater = heater_name;
                 const name = if (std.mem.eql(u8, heater, "heater_bed")) "bed" else if (std.mem.startsWith(u8, heater, "extruder")) blk: {
                     const tool = std.fmt.parseInt(u32, heater[8..], 10) catch 0;
                     break :blk try alloc.print("tool{d}", .{tool});
                 } else continue;
                 var data: std.json.ObjectMap = .empty;
-                try data.put(alloc, "actual", .{ .float = entry.value_ptr.temperature });
+                try data.put(alloc, "actual", .{ .float = entry_ptr.temperature });
                 try data.put(alloc, "offset", .{ .integer = 0 });
-                try data.put(alloc, "target", .{ .float = entry.value_ptr.target });
+                try data.put(alloc, "target", .{ .float = entry_ptr.target });
                 try temperatures.put(alloc, name, .{ .object = data });
             }
         }

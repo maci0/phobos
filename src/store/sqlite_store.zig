@@ -473,7 +473,7 @@ pub const SqliteStore = struct {
         self.lockRmw();
         defer self.unlockRmw();
         if (self.namespace_list_stmt == null)
-            self.namespace_list_stmt = try self.prepare("SELECT DISTINCT namespace FROM namespace_store");
+            self.namespace_list_stmt = try self.prepare("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace");
         const stmt = self.namespace_list_stmt.?;
         errdefer _ = c.sqlite3_reset(stmt);
         var out: std.ArrayList([]const u8) = .empty;

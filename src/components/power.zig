@@ -494,17 +494,31 @@ pub const PowerCtx = struct {
     /// startup (Moonraker `_set_initial_state`). Runtime callers hold Core after
     /// validating bound services. A failed device is left in "error".
     /// Does not emit a change notification (this is the boot baseline).
+    /// Devices are driven in name order, not StringHashMap iteration order:
+    /// side effects (service starts, HTTP requests) must replay identically
+    /// for a given seed regardless of hash-map capacity/insertion history.
+    /// Call sites snapshot names first because setPower may rehash the map.
     pub fn applyInitialStates(self: *PowerCtx) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        var it = self.devices.valueIterator();
-        while (it.next()) |dev| {
+        const alloc = arena.allocator();
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(alloc);
+        var kit = self.devices.keyIterator();
+        while (kit.next()) |k| names.append(alloc, k.*) catch return;
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+        for (names.items) |name| {
+            const dev = self.devices.getPtr(name) orelse continue;
             const target = dev.initial_state orelse continue;
             const on = std.mem.eql(u8, target, "on");
             if (!on and !std.mem.eql(u8, target, "off")) continue;
-            self.setPower(arena.allocator(), dev.name, on) catch |err|
+            self.setPower(alloc, dev.name, on) catch |err|
                 std.debug.print("phobos: warning: power device '{s}' initial state failed: {}\n", .{ dev.name, err });
-            self.processServices(dev.name, arena.allocator()) catch |err|
+            self.processServices(dev.name, alloc) catch |err|
                 std.debug.print("phobos: warning: power device '{s}' initial services failed: {}\n", .{ dev.name, err });
         }
     }
