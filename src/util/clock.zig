@@ -50,18 +50,51 @@ test "wall clocks are positive and consistent" {
 
 test "monotonic clocks and process CPU clocks are nonnegative" {
     const a = monotonicSeconds(std.testing.io);
-    try std.testing.expect(monotonicSeconds(std.testing.io) >= a);
-    try std.testing.expect(monotonicNanos(std.testing.io) > 0);
+    const b = monotonicSeconds(std.testing.io);
+    try std.testing.expect(b >= a);
+    try std.testing.expect(b - a < 5.0); // consecutive reads cannot jump seconds
+    const ns = monotonicNanos(std.testing.io);
+    try std.testing.expect(ns > 0);
+    // Seconds and nanoseconds views of the same clock must agree.
+    try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(ns)) / std.time.ns_per_s, monotonicSeconds(std.testing.io), 1.0);
     try std.testing.expect(bootSeconds(std.testing.io) >= 0);
     try std.testing.expect(processCpuSeconds(std.testing.io) >= 0);
 }
 
 test "iso8601 shape" {
     var buf: [32]u8 = undefined;
+    const before = wallSecondsInt(std.testing.io);
     const s = iso8601(std.testing.io, &buf);
+    const after = wallSecondsInt(std.testing.io);
     try std.testing.expectEqual(@as(usize, 20), s.len);
+    try std.testing.expectEqual(@as(u8, '-'), s[4]);
+    try std.testing.expectEqual(@as(u8, '-'), s[7]);
     try std.testing.expectEqual(@as(u8, 'T'), s[10]);
+    try std.testing.expectEqual(@as(u8, ':'), s[13]);
+    try std.testing.expectEqual(@as(u8, ':'), s[16]);
     try std.testing.expectEqual(@as(u8, 'Z'), s[19]);
+    for ([_][]const u8{ s[0..4], s[5..7], s[8..10], s[11..13], s[14..16], s[17..19] }) |parts| {
+        for (parts) |c| try std.testing.expect(std.ascii.isDigit(c));
+    }
+    // The formatted instant must be the wall clock at call time, not a fixed
+    // epoch string: re-parse and require it to lie between the bracketing reads.
+    const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, before)) };
+    const yd = epoch.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = epoch.getDaySeconds();
+    var want_buf: [32]u8 = undefined;
+    const want = try std.mem.print(&want_buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+    });
+    const same_second = before == after;
+    if (same_second) {
+        try std.testing.expectEqualStrings(want, s);
+    } else {
+        // Straddled a second boundary: accept either bracketing second.
+        try std.testing.expect(std.mem.eql(u8, want, s) or std.mem.order(u8, want, s) == .lt);
+        try std.testing.expect(after - before <= 1);
+    }
 }
 
 test "fuzz iso8601: any buffer at least 20 bytes never crashes" {

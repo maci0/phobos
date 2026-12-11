@@ -2108,7 +2108,18 @@ test "markInterruptedJobs: no in_progress jobs is no-op" {
     var bus: NotifyBus = undefined;
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
 
+    // A completed job must survive untouched, and no phantom job may appear.
+    var done_obj: std.json.ObjectMap = .empty;
+    try done_obj.put(a, "filename", .{ .string = "done.gcode" });
+    try done_obj.put(a, "status", .{ .string = "completed" });
+    try mem.dataStore().insertItem(a, "history", "000001", .{ .object = done_obj });
+
     try ctx.markInterruptedJobs();
+
+    const done = (try mem.dataStore().getItem(a, "history", "000001")).?;
+    try testing.expectEqualStrings("completed", done.object.get("status").?.string);
+    try testing.expectEqualStrings("done.gcode", done.object.get("filename").?.string);
+    try testing.expectEqual(@as(usize, 1), (try loadAllJobs(&ctx, a)).len);
 }
 
 test "finishJob: a non-object history record clears the job instead of panicking" {

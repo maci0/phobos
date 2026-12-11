@@ -2954,7 +2954,14 @@ test "buildNetworkInfo uses /usr/sbin/ip when ip is not on PATH" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const net = buildNetworkInfo(&c, arena.allocator());
-    try testing.expect(net.network.object.get("wlan0") != null);
+    try testing.expectEqual(@as(usize, 1), net.network.object.count());
+    const wlan0 = net.network.object.get("wlan0").?.object;
+    try testing.expectEqualStrings("dc:84:03:6d:ea:6a", wlan0.get("mac_address").?.string);
+    const ips = wlan0.get("ip_addresses").?.array;
+    try testing.expectEqual(@as(usize, 1), ips.items.len);
+    try testing.expectEqualStrings("ipv4", ips.items[0].object.get("family").?.string);
+    try testing.expectEqualStrings("192.168.0.150", ips.items[0].object.get("address").?.string);
+    try testing.expectEqual(false, ips.items[0].object.get("is_link_local").?.bool);
 }
 
 test "parseIpAddrJson: garbage/empty yields empty maps" {

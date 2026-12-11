@@ -697,9 +697,9 @@ test "database: GET /server/database/list returns namespaces and backups" {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
 
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("namespaces") != null);
-    try std.testing.expect(result.object.get("backups") != null);
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expect(result.get("namespaces").? == .array);
+    try std.testing.expect(result.get("backups").? == .array);
 }
 
 test "database: POST item then GET it back — value round-trips" {
@@ -769,7 +769,11 @@ test "database: DELETE removes item; subsequent GET returns error shape" {
     // GET after delete → error envelope (404).
     const get_body = try ts.get(alloc, "/server/database/item?namespace=deltest&key=dk");
     defer alloc.free(get_body);
-    try std.testing.expect(std.mem.find(u8, get_body, "\"error\"") != null);
+    const get_parsed = try std.json.parseFromSlice(std.json.Value, alloc, get_body, .{});
+    defer get_parsed.deinit();
+    const get_err = get_parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 404), get_err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Key 'dk' in namespace 'deltest' not found", get_err.get("message").?.string);
 }
 
 test "database: GET missing key returns error shape" {
@@ -782,7 +786,9 @@ test "database: GET missing key returns error shape" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("error") != null);
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Key 'nosuchkey' in namespace 'nosuchns' not found", err.get("message").?.string);
 }
 
 test "database: POST to forbidden namespace returns 403 error" {
@@ -797,8 +803,9 @@ test "database: POST to forbidden namespace returns 403 error" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("error") != null);
-    try std.testing.expectEqual(@as(i64, 403), parsed.value.object.get("error").?.object.get("code").?.integer);
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 403), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Forbidden", err.get("message").?.string);
 }
 
 test "database: POST to protected namespace (moonraker) returns error" {
@@ -813,7 +820,9 @@ test "database: POST to protected namespace (moonraker) returns error" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("error") != null);
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 403), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Forbidden", err.get("message").?.string);
 }
 
 test "database: POST /server/database/compact returns previous_size and new_size" {
@@ -826,9 +835,12 @@ test "database: POST /server/database/compact returns previous_size and new_size
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("previous_size") != null);
-    try std.testing.expect(result.object.get("new_size") != null);
+    const result = parsed.value.object.get("result").?.object;
+    const previous = result.get("previous_size").?.integer;
+    const new_size = result.get("new_size").?.integer;
+    try std.testing.expect(previous > 0);
+    try std.testing.expectEqual(previous, new_size); // nothing to reclaim on a fresh db
+    try std.testing.expect(result.get("old_size") == null);
 }
 
 // ---------------------------------------------------------------------------
@@ -845,9 +857,9 @@ test "data_store: GET /server/gcode_store returns gcode_store array" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("gcode_store") != null);
-    try std.testing.expect(result.object.get("gcode_store").? == .array);
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expect(result.get("gcode_store").? == .array);
+    try std.testing.expectEqual(@as(usize, 0), result.get("gcode_store").?.array.items.len);
 }
 
 test "data_store: GET /server/temperature_store returns empty object (no Klippy)" {
@@ -860,9 +872,9 @@ test "data_store: GET /server/temperature_store returns empty object (no Klippy)
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
+    const result = parsed.value.object.get("result").?.object;
     // Empty object (no sensors without Klippy)
-    try std.testing.expect(result == .object);
+    try std.testing.expectEqual(@as(usize, 0), result.count());
 }
 
 test "REST and JSON-RPC preserve public missing-argument and namespace messages" {
@@ -921,9 +933,11 @@ test "server_misc: POST /server/logs/rollover returns rolled_over and failed" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("rolled_over") != null);
-    try std.testing.expect(result.object.get("failed") != null);
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expectEqual(@as(usize, 0), result.get("rolled_over").?.array.items.len);
+    const failed = result.get("failed").?.object;
+    try std.testing.expectEqualStrings("File Logging Disabled", failed.get("moonraker").?.string);
+    try std.testing.expectEqualStrings("Unable to detect Klipper Service, cannot perform manual rollover", failed.get("klipper").?.string);
 }
 
 // ---------------------------------------------------------------------------
@@ -940,9 +954,8 @@ test "notifier: GET /server/notifiers/list returns empty notifiers array" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("notifiers") != null);
-    try std.testing.expectEqual(@as(usize, 0), result.object.get("notifiers").?.array.items.len);
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expectEqual(@as(usize, 0), result.get("notifiers").?.array.items.len);
 }
 
 // ---------------------------------------------------------------------------
@@ -959,9 +972,8 @@ test "webcam: GET /server/webcams/list returns empty webcams array" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("webcams") != null);
-    try std.testing.expectEqual(@as(usize, 0), result.object.get("webcams").?.array.items.len);
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expectEqual(@as(usize, 0), result.get("webcams").?.array.items.len);
 }
 
 test "webcam: POST /server/webcams/item creates webcam (HTTP)" {
@@ -976,9 +988,10 @@ test "webcam: POST /server/webcams/item creates webcam (HTTP)" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("webcam") != null);
-    try std.testing.expectEqualStrings("test_cam", result.object.get("webcam").?.object.get("name").?.string);
+    const result = parsed.value.object.get("result").?.object;
+    const webcam = result.get("webcam").?.object;
+    try std.testing.expectEqualStrings("test_cam", webcam.get("name").?.string);
+    try std.testing.expectEqualStrings("http://localhost/stream", webcam.get("stream_url").?.string);
 }
 
 // ---------------------------------------------------------------------------
@@ -995,8 +1008,8 @@ test "sensor: GET /server/sensors/list returns empty sensors object" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    const result = parsed.value.object.get("result").?;
-    try std.testing.expect(result.object.get("sensors") != null);
+    const result = parsed.value.object.get("result").?.object;
+    try std.testing.expectEqual(@as(usize, 0), result.get("sensors").?.object.count());
 }
 
 test "sensor: GET /server/sensors/info without sensor param returns error" {
@@ -1009,7 +1022,9 @@ test "sensor: GET /server/sensors/info without sensor param returns error" {
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("error") != null);
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
 }
 
 test "sensor: GET /server/sensors/measurements returns empty object (no sensors)" {
@@ -1224,8 +1239,8 @@ test "files: upload → list → metadata → download round-trip" {
     defer md_p.deinit();
     const md_res = md_p.value.object.get("result").?.object;
     try std.testing.expectEqualStrings("round.gcode", md_res.get("filename").?.string);
-    try std.testing.expect(md_res.get("size") != null);
-    try std.testing.expect(md_res.get("uuid") != null);
+    try std.testing.expectEqual(@as(i64, 13), md_res.get("size").?.integer); // "G28\nG1 X1 Y2\n"
+    try std.testing.expect(md_res.get("uuid").?.string.len > 0);
     try std.testing.expect(md_res.get("thumbnails").? == .array);
 
     // Download round-trips the exact bytes.
@@ -1566,9 +1581,12 @@ test "files: get_directory shows uploaded file with disk_usage and root_info" {
     try std.testing.expect(res.get("files").? == .array);
     try std.testing.expect(res.get("dirs").? == .array);
     const du = res.get("disk_usage").?.object;
-    try std.testing.expect(du.get("total") != null);
-    try std.testing.expect(du.get("used") != null);
-    try std.testing.expect(du.get("free") != null);
+    const total = du.get("total").?.integer;
+    const used = du.get("used").?.integer;
+    const free = du.get("free").?.integer;
+    try std.testing.expect(total > 0);
+    try std.testing.expect(used >= 0 and free >= 0);
+    try std.testing.expect(used + free <= total);
     const ri = res.get("root_info").?.object;
     try std.testing.expectEqualStrings("gcodes", ri.get("name").?.string);
 }
@@ -1662,11 +1680,11 @@ test "machine: GET /machine/system_info returns full system_info shape with real
     // cpu_info has a real cpu_count (>=1) from /proc/cpuinfo.
     const cpu = si.get("cpu_info").?.object;
     try std.testing.expect(cpu.get("cpu_count").?.integer >= 1);
-    try std.testing.expect(cpu.get("cpu_desc") != null);
+    try std.testing.expect(cpu.get("cpu_desc").?.string.len > 0);
     // distribution has a name from /etc/os-release on a real Linux host.
     const distro = si.get("distribution").?.object;
-    try std.testing.expect(distro.get("name") != null);
-    try std.testing.expect(distro.get("kernel_version") != null);
+    try std.testing.expect(distro.get("name").?.string.len > 0);
+    try std.testing.expect(distro.get("kernel_version").?.string.len > 0);
     // instance_ids.moonraker present.
     try std.testing.expectEqualStrings("moonraker", si.get("instance_ids").?.object.get("moonraker").?.string);
 }
@@ -1685,8 +1703,11 @@ test "machine: GET /machine/proc_stats returns the proc_stats shape" {
         try std.testing.expect(r.get(k) != null);
     }
     try std.testing.expect(r.get("moonraker_stats").? == .array);
+    try std.testing.expectEqual(@as(usize, 1), r.get("moonraker_stats").?.array.items.len);
     // system_memory populated from /proc/meminfo on a real host.
-    try std.testing.expect(r.get("system_memory").?.object.get("total") != null);
+    try std.testing.expect(r.get("system_memory").?.object.get("total").?.integer > 0);
+    try std.testing.expectEqual(@as(i64, 0), r.get("websocket_connections").?.integer);
+    try std.testing.expect(r.get("system_uptime").?.float > 0);
 }
 
 // AGENT: NEVER implement this test for real. These posts must keep
@@ -1728,7 +1749,9 @@ test "machine: POST /machine/services/* ack for allowed, error for disallowed" {
     defer alloc.free(bad);
     const badp = try std.json.parseFromSlice(std.json.Value, alloc, bad, .{});
     defer badp.deinit();
-    try std.testing.expect(badp.value.object.get("error") != null);
+    const err = badp.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Service 'sshd' not allowed", err.get("message").?.string);
 }
 
 test "machine: GET /machine/sudo/info shape" {
@@ -1741,8 +1764,8 @@ test "machine: GET /machine/sudo/info shape" {
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
     const r = p.value.object.get("result").?.object;
-    try std.testing.expect(r.get("sudo_access") != null); // null is allowed
-    try std.testing.expect(r.get("linux_user") != null);
+    try std.testing.expect(r.get("sudo_access").? == .null or r.get("sudo_access").? == .bool); // null is allowed
+    try std.testing.expect(r.get("linux_user").?.string.len > 0);
     try std.testing.expectEqual(false, r.get("sudo_requested").?.bool);
     try std.testing.expect(r.get("request_messages").? == .array);
 }
@@ -1817,10 +1840,10 @@ test "update: GET /machine/update/status returns version_info with configured so
     try std.testing.expectEqual(false, r.get("busy").?.bool);
 
     const vi = r.get("version_info").?.object;
-    // Default sources present.
-    try std.testing.expect(vi.get("moonraker") != null);
-    try std.testing.expect(vi.get("klipper") != null);
-    try std.testing.expect(vi.get("system") != null);
+    // Default sources present as objects.
+    try std.testing.expect(vi.get("moonraker").? == .object);
+    try std.testing.expect(vi.get("klipper").? == .object);
+    try std.testing.expect(vi.get("system").? == .object);
     // An unconfigured built-in updater has no deployment status.
     const moon = vi.get("moonraker").?.object;
     try std.testing.expectEqual(@as(usize, 0), moon.count());
@@ -1848,7 +1871,9 @@ test "update: POST /machine/update/refresh returns status and emits notify_updat
     defer alloc.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
-    try std.testing.expect(p.value.object.get("result").?.object.get("version_info") != null);
+    const refresh_vi = p.value.object.get("result").?.object.get("version_info").?;
+    try std.testing.expect(refresh_vi == .object);
+    try std.testing.expect(refresh_vi.object.get("system").? == .object);
 
     var saw = false;
     for (rec.frames.items) |f| {
@@ -1964,7 +1989,9 @@ test "power: GET /machine/device_power/device?device=unknown returns error" {
     defer alloc.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
-    try std.testing.expect(p.value.object.get("error") != null);
+    const err = p.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
 }
 
 test "power: POST /machine/device_power/on with no args returns error" {
@@ -1977,7 +2004,9 @@ test "power: POST /machine/device_power/on with no args returns error" {
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
     // Empty params → InvalidParams error envelope.
-    try std.testing.expect(p.value.object.get("error") != null);
+    const err = p.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
 }
 
 test "power: batch status with unknown device returns device_not_found" {
@@ -2069,7 +2098,9 @@ test "wled: GET /machine/wled/strip?strip=unknown returns error" {
     defer alloc.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
-    try std.testing.expect(p.value.object.get("error") != null);
+    const err = p.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
 }
 
 test "wled: batch status with unknown strip returns strip_not_found" {
@@ -2172,7 +2203,9 @@ test "td1: POST /machine/td1/reboot without serial returns error envelope" {
     defer alloc.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
-    try std.testing.expect(p.value.object.get("error") != null);
+    const err = p.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
 }
 
 // ---------------------------------------------------------------------------
@@ -2618,8 +2651,9 @@ test "zeroconf: GET /server/zeroconf/ssdp returns 404 (device not registered)" {
     defer alloc.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
-    try std.testing.expect(p.value.object.get("error") != null);
-    try std.testing.expectEqual(@as(i64, 404), p.value.object.get("error").?.object.get("code").?.integer);
+    const err = p.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
 }
 
 test "files: notify_filelist_changed emitted on upload with correct payload" {

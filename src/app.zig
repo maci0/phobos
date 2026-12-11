@@ -2255,7 +2255,12 @@ test "deinit drains queued remote calls even without a worker" {
     var instance = try App.init(alloc, std.testing.io, path);
     instance.remote_calls = .init(&instance.remote_call_buf);
     const req = (try remoteMethodRequest(alloc, "set_wled", .null)).?;
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"set_wled","params":{},"id":0}
+    , req);
     try instance.remote_calls.putAll(std.testing.io, &.{req});
+    // deinit must free the queued request (a leak here fails the leak check
+    // at test end) and leave the queue empty for its drain loop to exit.
     instance.deinit(std.testing.io);
 }
 
