@@ -392,7 +392,9 @@ Precedence is file (including `[include ...]`, later writes win) over
 built-in defaults. A present-but-invalid value for a validated key (for
 example `[server] port`, `[authorization] force_logins`/`enable_api_key`/
 `login_timeout`, `[database] backend`) fails startup; an absent key keeps
-its documented default. Unknown keys are ignored (Moonraker parity), so
+its documented default. One exception: out-of-range
+`[server] http_header_timeout` values fall back to the 60-second default.
+Unknown keys are ignored (Moonraker parity), so
 check spelling. Defaults bind loopback `127.0.0.1:7125` with no CORS
 origins; see [`examples/moonraker.conf.example`](examples/moonraker.conf.example)
 for every common key and its default, and keep secrets in the separate
@@ -416,7 +418,10 @@ History: [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 - [`docs/MQTT.md`](docs/MQTT.md): protocols, credentials, QoS and Klippy status topics.
 - [`docs/POWER_BUTTONS.md`](docs/POWER_BUTTONS.md): power hooks, HTTP templates and GPIO buttons.
 - [`docs/ANALYSIS.md`](docs/ANALYSIS.md): injected estimator execution, ownership and file safety.
+- [`docs/BACKUP_RESTORE.md`](docs/BACKUP_RESTORE.md): database backup, restore and verification.
 - [`docs/TEST_RUN_FINDINGS.md`](docs/TEST_RUN_FINDINGS.md): why Moonraker's own test suite cannot be the parity oracle.
+- [`docs/TEST_COVERAGE.md`](docs/TEST_COVERAGE.md): Moonraker's Python test coverage.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md): trusted boundaries, exposure and mitigations.
 
 ## License
 

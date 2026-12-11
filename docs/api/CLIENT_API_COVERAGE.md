@@ -2,22 +2,17 @@
 
 Every JSON-RPC method registered by upstream Moonraker or phobos, or called by a reference client (web UIs and touchscreens). Regenerate with `tools/client_api_scanner/` after bumping any source; the diff is the changelog.
 
-- Moonraker: **130** · phobos: **147**
+- Moonraker: **130** · phobos: **152**
 - fluidd (v1.37.1): **98** calls
 - guppyscreen (git): **24** calls
 - helixscreen (git): **53** calls
 - klipperscreen (git): **36** calls
 - mainsail (v2.13.2): **65** calls
 
-## Client-called methods phobos does not register (9)
+## Client-called methods phobos does not register (4)
 
 These method names are absent from the checked-in phobos method set. The matrix shows whether upstream Moonraker registers them; notes identify known plugin calls. Client fallback behavior is not tested here.
 
-- `machine.timelapse.get_settings`, called by fluidd, mainsail: `moonraker-timelapse` plugin (3rd-party)
-- `machine.timelapse.lastframeinfo`, called by fluidd, helixscreen, mainsail: `moonraker-timelapse` plugin (3rd-party)
-- `machine.timelapse.post_settings`, called by fluidd, mainsail: `moonraker-timelapse` plugin (3rd-party)
-- `machine.timelapse.render`, called by fluidd, helixscreen, mainsail: `moonraker-timelapse` plugin (3rd-party)
-- `machine.timelapse.saveframes`, called by fluidd, helixscreen, mainsail: `moonraker-timelapse` plugin (3rd-party)
 - `server.files.get_file`, called by helixscreen: non-standard (not a core Moonraker JSON-RPC method; file download is HTTP)
 - `server.helix.phase_tracking.status`, called by helixscreen: HelixScreen's own Moonraker plugin
 - `server.helix.print_modified`, called by helixscreen: HelixScreen's own Moonraker plugin
@@ -68,11 +63,11 @@ These method names are absent from the checked-in phobos method set. The matrix 
 | `machine.system_info` | ✅ | ✅ | ✅ | · | ✅ | ✅ | ✅ |
 | `machine.td1.data` | ✅ | ✅ | · | · | · | · | · |
 | `machine.td1.reboot` | ✅ | ✅ | · | · | · | · | · |
-| `machine.timelapse.get_settings` | · | · | ✅ | · | · | · | ✅ |
-| `machine.timelapse.lastframeinfo` | · | · | ✅ | · | ✅ | · | ✅ |
-| `machine.timelapse.post_settings` | · | · | ✅ | · | · | · | ✅ |
-| `machine.timelapse.render` | · | · | ✅ | · | ✅ | · | ✅ |
-| `machine.timelapse.saveframes` | · | · | ✅ | · | ✅ | · | ✅ |
+| `machine.timelapse.get_settings` | · | ✅ | ✅ | · | · | · | ✅ |
+| `machine.timelapse.lastframeinfo` | · | ✅ | ✅ | · | ✅ | · | ✅ |
+| `machine.timelapse.post_settings` | · | ✅ | ✅ | · | · | · | ✅ |
+| `machine.timelapse.render` | · | ✅ | ✅ | · | ✅ | · | ✅ |
+| `machine.timelapse.saveframes` | · | ✅ | ✅ | · | ✅ | · | ✅ |
 | `machine.update.client` | ✅ | ✅ | ✅ | · | · | ✅ | ✅ |
 | `machine.update.full` | ✅ | ✅ | ✅ | · | · | · | ✅ |
 | `machine.update.klipper` | ✅ | ✅ | ✅ | · | · | · | · |

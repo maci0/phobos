@@ -200,7 +200,8 @@ script in CI against freshly fabricated backups of both backends
 verifier regression fails the build rather than surfacing during
 an incident. Schedule it after every backup you
 take off-device (copying is where truncation happens) and after every
-upgrade; the script needs only `python3`, so it also runs on the
+upgrade. The script needs only `python3`, so it also runs on the
+printer. Before relying on a backup in an incident, also sample
 restore the newest backup into a scratch data directory on a stopped
 daemon and confirm `/server/info` reports ready with the expected
-users/history before relying on it in an incident.
+users/history.
