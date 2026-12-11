@@ -1236,7 +1236,6 @@ fn extractDispositionField(headers: []const u8, key: []const u8) ?[]const u8 {
     return headers[start..end];
 }
 
-
 /// RFC 5987 `filename*` value: `charset'lang'percent-encoded`.
 /// Only UTF-8 is accepted; other charsets and malformed values yield
 /// null so the caller falls back to plain `filename`.

@@ -69,6 +69,11 @@ select = [
     "FIX",
     "FLY",
     "ISC",
+    "PIE", # flake8-pie, proven clean on the linted set
+    "PLC", # pylint convention (PLC0415 excluded below, see per-file-ignores)
+    # A (builtin shadowing) proven clean on the linted set except A002 in
+    # test_metrics.py Handler.log_message, scoped out below.
+    "A",
     "Q",
     "TID",
     "RUF012",
@@ -77,6 +82,14 @@ select = [
     "TRY301",
     "TRY401",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# plot_perf.py defers matplotlib imports until after backend selection
+# inside render(); PLC0415 would force top-level imports before use().
+"tools/perf_harness/plot_perf.py" = ["PLC0415"]
+# log_message mirrors BaseHTTPRequestHandler.log_message(self, format, *args);
+# renaming the parameter to dodge A002 would break the override signature.
+"tools/perf_harness/tests/test_metrics.py" = ["A002"]
 
 [tool.ty.analysis]
 allowed-unresolved-imports = ["matplotlib", "matplotlib.**"]

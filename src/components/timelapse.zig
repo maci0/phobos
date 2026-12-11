@@ -584,12 +584,12 @@ pub const Timelapse = struct {
         if (filter.len != 0) try argv.appendSlice(a, &.{ "-vf", filter });
         try argv.appendSlice(a, &.{ "-threads", "1", "-preset", "ultrafast", "-g", "5", "-crf", try a.print("{d}", .{s.constant_rate_factor}), "-vcodec", "libx264", "-pix_fmt", s.pixelformat, "-an" });
         {
-        const extra = try extraArguments(a, s.extraoutputparams);
-        // API/DB-origin extra params are untrusted ffmpeg argv; only a
-        // config-file value (`blocked` = operator-pinned) is trusted as-is.
-        if (!self.blocked[settingsFieldIndex("extraoutputparams")]) try validateExtraArguments(extra);
-        try argv.appendSlice(a, extra);
-    }
+            const extra = try extraArguments(a, s.extraoutputparams);
+            // API/DB-origin extra params are untrusted ffmpeg argv; only a
+            // config-file value (`blocked` = operator-pinned) is trusted as-is.
+            if (!self.blocked[settingsFieldIndex("extraoutputparams")]) try validateExtraArguments(extra);
+            try argv.appendSlice(a, extra);
+        }
         try argv.appendSlice(a, &.{ "-f", "mp4", video_path, "-y" });
         const started = try json(a, .{ .action = "render", .status = "started", .framecount = try a.print("{d}", .{framecount}), .settings = .{ .framerate = fps, .crf = s.constant_rate_factor, .pixelformat = s.pixelformat } });
         self.emit(a, started);

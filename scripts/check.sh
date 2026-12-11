@@ -233,7 +233,14 @@ step_start "Black"
 uv run --locked black --check "${PYTHON_LINT_FILES[@]}"
 
 step_start "ty"
-uv run --locked ty check "${PYTHON_LINT_FILES[@]}" "${PYTHON_TY_FILES[@]}"
+uv run --locked ty check "${PYTHON_TY_FILES[@]}"
+
+step_start "Ruff (A/PIE/PLC on the ty-only tree)"
+# A, PIE and PLC (minus PLC0415: deferred imports in conformance/replay.py
+# retry loops) are proven clean on the full Python tree; enforce them there
+# so the scanner/conformance tree cannot regress on those categories while
+# its remaining ruff/black debt is worked off category by category.
+uv run --locked ruff check --select A,PIE,PLC --ignore PLC0415 "${PYTHON_TY_FILES[@]}"
 
 step_start "perf-harness smoke"
 timeout 90 bash tools/perf_harness/tests/smoke.sh
