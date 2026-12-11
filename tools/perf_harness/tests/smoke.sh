@@ -21,12 +21,12 @@ case "$COMMAND" in
             trap '' TERM
         fi
         printf '%s\n' "$$" >> "$PERF_FAKE_PIDS"
-        exec /usr/bin/sleep 60
+        exec "$PERF_REAL_SLEEP" 60
         ;;
     uv)
         if [[ "$*" == *klippy_stub.py* || "$*" == *'-m moonraker'* ]]; then
             printf '%s\n' "$$" >> "$PERF_FAKE_PIDS"
-            exec /usr/bin/sleep 60
+            exec "$PERF_REAL_SLEEP" 60
         fi
         exec "$PERF_REAL_UV" "$@"
         ;;
@@ -43,7 +43,7 @@ case "$COMMAND" in
         exit 0
         ;;
     sleep)
-        exec /usr/bin/sleep 0.01
+        exec "$PERF_REAL_SLEEP" 0.01
         ;;
     sudo)
         [[ $1 == -n ]] || exit 1
@@ -107,8 +107,12 @@ mkdir -p .scratch
 TEST_DIR=$(mktemp -d .scratch/measurement-smoke-XXXXXX)
 PERF_FAKE_SCRIPT="$ROOT/tools/perf_harness/tests/smoke.sh"
 PERF_REAL_UV=$(command -v uv)
+# Resolve real sleep before PATH is shadowed with the fake-sleep symlink:
+# sleep may live at /bin/sleep (BusyBox/Alpine), /usr/bin/sleep, or a
+# Nix store path, so never hardcode /usr/bin/sleep.
+PERF_REAL_SLEEP=$(command -v sleep)
 PERF_FAKE_PIDS="$ROOT/$TEST_DIR/pids"
-export PERF_FAKE_SCRIPT PERF_REAL_UV PERF_FAKE_PIDS
+export PERF_FAKE_SCRIPT PERF_REAL_UV PERF_REAL_SLEEP PERF_FAKE_PIDS
 mkdir "$TEST_DIR/bin"
 for name in zig phobos uv curl sleep sudo vegeta perf bpftrace stackcollapse-bpftrace.pl stackcollapse-perf.pl flamegraph.pl; do
     ln -s "$PERF_FAKE_SCRIPT" "$TEST_DIR/bin/$name"
@@ -206,7 +210,7 @@ start_child env PERF_FAKE_IGNORE_TERM=1 "$ROOT/$TEST_DIR/bin/phobos"
 STUB_PID=$PERF_CHILD_PID
 DEADLINE=$((SECONDS + 5))
 while ! rg -q "^$STUB_PID$" "$PERF_FAKE_PIDS" && (( SECONDS < DEADLINE )); do
-    /usr/bin/sleep 0.01
+    "$PERF_REAL_SLEEP" 0.01
 done
 rg -q "^$STUB_PID$" "$PERF_FAKE_PIDS"
 stop_child "$STUB_PID"

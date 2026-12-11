@@ -113,7 +113,7 @@ def _handle(method: str, params: dict[str, object]) -> dict[str, object]:
             "state_message": "Printer is ready",
             "hostname": "perfbench",
             "klipper_path": "/opt/klipper",
-            "python_path": "/usr/bin/python3",
+            "python_path": sys.executable,
             "log_file": "/tmp/klippy.log",
             "config_file": "/tmp/printer.cfg",
             "software_version": "v0.12.0-stub",

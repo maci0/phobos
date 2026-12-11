@@ -94,7 +94,8 @@ Use `armv7-soft` for the profile that does not require an FPU, or
 ## Build and validate artifacts
 
 Run from a checkout with Zig 0.17.1, Bash, GNU `readelf`, `sha256sum`, `realpath`
-and `timeout` available. The helper finds the checkout from `build.zig.zon` and
+and `timeout` available. `realpath -m` is GNU-only; the helper probes for it
+and falls back to resolving an existing directory on BSD/macOS. The helper finds the checkout from `build.zig.zon` and
 derives asset versions from that manifest.
 
 ```sh

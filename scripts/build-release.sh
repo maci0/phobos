@@ -142,7 +142,16 @@ if ! $VERIFY_ONLY; then
     ZIG_VERSION=$("$ZIG" version 2>/dev/null || true)
     [[ $ZIG_VERSION == "$PINNED_ZIG_VERSION" ]] || fail "compiler must be Zig $PINNED_ZIG_VERSION (found '${ZIG_VERSION:-unknown}'); set ZIG to the pinned toolchain"
 fi
-OUTPUT=$(realpath -m -- "${OUTPUT:-$BUILD_ROOT/.scratch/release-v$VERSION}")
+# `realpath -m` is GNU-only (BSD/macOS realpath has no -m and requires
+# the path to exist). Probe capability, not OS name: fall back to
+# creating the directory then resolving it, which works everywhere.
+OUTPUT_RAW=${OUTPUT:-$BUILD_ROOT/.scratch/release-v$VERSION}
+if OUTPUT=$(realpath -m -- "$OUTPUT_RAW" 2>/dev/null); then
+    :
+else
+    mkdir -p -- "$OUTPUT_RAW"
+    OUTPUT=$(realpath -- "$OUTPUT_RAW")
+fi
 case "$OUTPUT/" in "$BUILD_ROOT"/.scratch/*) ;; *) fail 'output must be below this checkout .scratch directory' ;; esac
 if $VERIFY_ONLY; then
     [[ -f $OUTPUT/SHA256SUMS ]] || fail 'recorded SHA256SUMS is missing'
