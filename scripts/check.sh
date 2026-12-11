@@ -14,6 +14,8 @@
 # Missing tools are named with an install hint instead of a bare
 # "command not found" halfway through the run.
 set -euo pipefail
+export LC_ALL=C
+export TZ=UTC
 
 usage() {
     cat <<'USAGE'

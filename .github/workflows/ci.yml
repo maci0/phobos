@@ -14,6 +14,10 @@ defaults:
   run:
     shell: bash
 
+env:
+  LC_ALL: C
+  TZ: UTC
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -167,6 +171,7 @@ jobs:
             .scratch/release-artifacts/phobos-v*
             .scratch/release-artifacts/SHA256SUMS
             .scratch/release-artifacts/profiles.tsv
+            .scratch/release-artifacts/buildinfo.txt
             .scratch/release-artifacts/float-abi-probe
           if-no-files-found: error
           retention-days: 14
@@ -252,12 +257,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" --verify-tag --draft --title "phobos $TAG" --notes-file .scratch/bundle/release-notes.md .scratch/bundle/phobos-* .scratch/bundle/SHA256SUMS .scratch/bundle/profiles.tsv .scratch/bundle/sbom.cdx.json
+          gh release create "$TAG" --verify-tag --draft --title "phobos $TAG" --notes-file .scratch/bundle/release-notes.md .scratch/bundle/phobos-* .scratch/bundle/SHA256SUMS .scratch/bundle/profiles.tsv .scratch/bundle/sbom.cdx.json .scratch/bundle/buildinfo.txt
           gh release download "$TAG" --dir .scratch/published
           scripts/build-release.sh --verify-only --output .scratch/published
           cmp .scratch/bundle/SHA256SUMS .scratch/published/SHA256SUMS
           cmp .scratch/bundle/profiles.tsv .scratch/published/profiles.tsv
           cmp .scratch/bundle/sbom.cdx.json .scratch/published/sbom.cdx.json
+          cmp .scratch/bundle/buildinfo.txt .scratch/published/buildinfo.txt
           gh release edit "$TAG" --draft=false --latest
       # GitHub-native SLSA provenance for the published assets; a draft
       # that never published leaves nothing attested. Verify with:

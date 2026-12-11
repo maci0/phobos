@@ -12,6 +12,8 @@
 #   4. Exits 0 if 100% covered on both, 1 if not.
 
 set -euo pipefail
+export LC_ALL=C
+export TZ=UTC
 
 usage() {
     cat <<'USAGE'
@@ -46,7 +48,7 @@ zig_version="$("${ZIG}" version)"
 echo "==> Building phobos..."
 # No -j cap: zig defaults to all cores (see scripts/check.sh rationale).
 mkdir -p "${BUILD_PREFIX}"
-(cd "${REPO_ROOT}" && "${ZIG}" build -Doptimize=Debug --prefix "${BUILD_PREFIX}")
+(cd "${REPO_ROOT}" && "${ZIG}" build --seed=0 -Doptimize=Debug --prefix "${BUILD_PREFIX}")
 
 echo "==> Running phobos --dump-api..."
 mkdir -p "${REPO_ROOT}/.scratch"

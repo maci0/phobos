@@ -28,6 +28,9 @@ def fixture_artifacts(tmp_path: Path) -> tuple[Path, Path]:
             "profile\ttarget\tcpu\tc_softfp\tasset\n"
             f"{profile}\tfixture-target\tfixture-cpu\tfalse\t{asset}\n"
         )
+        (directory / "buildinfo.txt").write_text(
+            f"zig_version=0.17.1\nsource_date_epoch=0\nprofile={profile}\n"
+        )
     return root, source
 
 
@@ -44,6 +47,9 @@ def test_assemble_copies_every_asset_and_combines_manifests(tmp_path: Path) -> N
         f"https://github.com/maci0/phobos/blob/v{version}/"
         in (output / "release-notes.md").read_text()
     )
+    buildinfo = (output / "buildinfo.txt").read_text()
+    assert "[armv7-soft]\nzig_version=0.17.1" in buildinfo
+    assert "profile=cortex-a7-hardfp" in buildinfo
     sbom = json.loads((output / "sbom.cdx.json").read_text())
     assert sbom["bomFormat"] == "CycloneDX" and sbom["specVersion"] == "1.5"
     assert sbom["metadata"]["component"]["bom-ref"] == (

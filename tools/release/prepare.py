@@ -217,6 +217,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         raise ValueError("output must be empty")
     checksums = []
     metadata = []
+    buildinfo_sections = []
     asset_hashes: dict[str, str] = {}
     seen = set()
     for profile in profiles:
@@ -241,6 +242,12 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if match is None or match[1] != actual:
             raise ValueError(f"asset checksum mismatch: {profile}")
+        buildinfo_path = directory / "buildinfo.txt"
+        if not buildinfo_path.is_file():
+            raise ValueError(f"missing buildinfo.txt: {profile}")
+        buildinfo_sections.append(
+            f"[{profile}]\n{buildinfo_path.read_text().rstrip()}\n"
+        )
         shutil.copyfile(directory / asset, output / asset)
         checksums.append(f"{actual}  {asset}\n")
         asset_hashes[asset] = actual
@@ -269,8 +276,9 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         )
         writer.writeheader()
         writer.writerows(metadata)
-    (output / "release-notes.md").write_text(notes)
     sbom = sbom_document(root, version, asset_hashes, repository)
+    (output / "buildinfo.txt").write_text("\n".join(buildinfo_sections) + "\n")
+    (output / "release-notes.md").write_text(notes)
     (output / "sbom.cdx.json").write_text(
         json.dumps(sbom, indent=2, sort_keys=True) + "\n"
     )
