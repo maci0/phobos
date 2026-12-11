@@ -924,9 +924,20 @@ fn safeOutput(a: Allocator, text: []const u8) ![]const u8 {
     for (copy) |*byte| if (byte.* < 32 and byte.* != '\n' and byte.* != '\t') {
         byte.* = ' ';
     };
-    if (!std.unicode.utf8ValidateSlice(copy)) for (copy) |*byte| {
-        if (byte.* >= 128) byte.* = '?';
-    };
+    // Replace each invalid byte with '?' in place, keeping valid sequences
+    // (and the text after a bad byte) intact; blanket-replacing every
+    // byte >= 128 corrupted valid non-ASCII output whenever any invalid
+    // byte was present anywhere in the text.
+    var i: usize = 0;
+    while (i < copy.len) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(copy[i]) catch 1;
+        if (i + seq_len <= copy.len and std.unicode.utf8ValidateSlice(copy[i .. i + seq_len])) {
+            i += seq_len;
+        } else {
+            copy[i] = '?';
+            i += 1;
+        }
+    }
     return copy;
 }
 fn extraArguments(a: Allocator, text: []const u8) ![]const []const u8 {

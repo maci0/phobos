@@ -73,9 +73,24 @@ fn progressText(buffer: []u8, raw: []const u8) []const u8 {
         if (length != 0) {
             buffer[length] = ' ';
             length += 1;
+            if (length == buffer.len) break;
         }
         const count = @min(word.len, buffer.len - length);
+        // Replace invalid bytes in place (one '?' per bad byte) before
+        // copying, so valid text after a bad byte survives instead of the
+        // whole tail being dropped by the validity trim below. A cut
+        // multi-byte sequence at the buffer limit is then trimmed back.
         @memcpy(buffer[length..][0..count], word[0..count]);
+        var i = length;
+        while (i < length + count) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(buffer[i]) catch 1;
+            if (i + seq_len <= length + count and std.unicode.utf8ValidateSlice(buffer[i .. i + seq_len])) {
+                i += seq_len;
+            } else {
+                buffer[i] = '?';
+                i += 1;
+            }
+        }
         length += count;
     }
     while (length != 0 and !std.unicode.utf8ValidateSlice(buffer[0..length])) length -= 1;
@@ -369,6 +384,12 @@ test "Feather failure reports bounded deduplicated conflict paths" {
     try std.testing.expectEqual(@as(i64, 1), value.object.get("conflicts_total").?.integer);
     try std.testing.expectEqualStrings("MODIFIED: printer.cfg", value.object.get("conflicting_files").?.array.items[0].string);
     try std.testing.expectEqual(@as(i64, 42), value.object.get("token").?.integer);
+}
+
+test "progressText: invalid byte becomes a marker without dropping the valid tail" {
+    var buffer: [max_progress_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("a?b caf\u{e9}", progressText(&buffer, "a\xffb caf\u{e9}"));
+    try std.testing.expectEqualStrings("caf\u{e9}", progressText(&buffer, "caf\u{e9}"));
 }
 
 test "Feather forwards intermediate progress only for the active source and token" {

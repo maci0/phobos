@@ -4,8 +4,8 @@
 //!
 //!  * Sections:   [section name]  — names may contain spaces.
 //!  * Options:    key: value  OR  key = value  (both separators). Option
-//!                names are ASCII case-insensitive (configparser
-//!                `optionxform`); section names are case-sensitive. An
+//!                names are case-insensitive (configparser
+//!                `optionxform`, Unicode `str.lower`); section names are case-sensitive. An
 //!                option before any section header, a line without a
 //!                separator, or a repeated option within one section of one
 //!                file is a ParseError, as in Moonraker.
@@ -30,6 +30,7 @@
 //! has inline_comment_prefixes unset).  We match the wrapper.
 const std = @import("std");
 const backend = @import("backend.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 pub const ConfigError = backend.Error;
 const parseBool = backend.parseBool;
@@ -278,8 +279,8 @@ pub const ConfigParser = struct {
             if (key.len == 0) return ConfigError.ParseError;
             const val = std.mem.trim(u8, stripped[sep_idx + 1 ..], &std.ascii.whitespace);
 
-            const owned_key = self.alloc.dupe(u8, key) catch return ConfigError.OutOfMemory;
-            current_key = std.ascii.lowerString(owned_key, owned_key);
+            const owned_key = unicode_case.lower(self.alloc, key) catch return ConfigError.OutOfMemory;
+            current_key = owned_key;
             const gop = section_options.getOrPut(self.alloc, current_key.?) catch return ConfigError.OutOfMemory;
             if (gop.found_existing) return ConfigError.ParseError;
             gop.key_ptr.* = self.alloc.dupe(u8, current_key.?) catch {
@@ -391,18 +392,35 @@ pub const ConfigParser = struct {
     // Accessors
     // -----------------------------------------------------------------------
 
-    /// Option names match ASCII case-insensitively (configparser
-    /// `optionxform`). Long names use a scan to keep lookup allocation-free.
+    /// Option names match case-insensitively (configparser
+    /// `optionxform` = Unicode `str.lower`, so "CAFÉ" matches "café").
     pub fn get(self: *const ConfigParser, section: []const u8, option: []const u8) ?[]const u8 {
         const sec = self.sections_map.get(section) orelse return null;
-        var buf: [max_lookup_option]u8 = undefined;
-        if (option.len <= buf.len)
-            return sec.options.get(std.ascii.lowerString(buf[0..option.len], option));
+        // Fast ASCII path (no allocation, the common case); any non-ASCII
+        // byte falls through to a Unicode-lowered lookup so É/é, İ/i̇ and
+        // final-sigma spellings compare as Python's configparser does.
+        if (isAllAscii(option)) {
+            var buf: [max_lookup_option]u8 = undefined;
+            if (option.len <= buf.len)
+                return sec.options.get(std.ascii.lowerString(buf[0..option.len], option));
+        }
+        const lowered = unicode_case.lower(self.alloc, option) catch return self.getIgnoreCaseFallback(sec, option);
+        defer self.alloc.free(lowered);
+        return sec.options.get(lowered);
+    }
+
+    fn getIgnoreCaseFallback(self: *const ConfigParser, sec: Section, option: []const u8) ?[]const u8 {
+        _ = self;
         var it = sec.options.iterator();
         while (it.next()) |entry| {
             if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, option)) return entry.value_ptr.*;
         }
         return null;
+    }
+
+    fn isAllAscii(text: []const u8) bool {
+        for (text) |b| if (b >= 0x80) return false;
+        return true;
     }
 
     pub fn hasSection(self: *const ConfigParser, section: []const u8) bool {
@@ -1061,6 +1079,22 @@ test "parse: option names are case-insensitive, section names are not" {
     const names = try p.optionNames("Server", std.testing.allocator);
     defer std.testing.allocator.free(names);
     try std.testing.expectEqualStrings("port", names[0]);
+}
+
+test "get: non-ASCII option names fold like Python str.lower" {
+    var p = ConfigParser.init(std.testing.allocator);
+    defer p.deinit();
+    try p.parseString("[s]\nCAF\u{c9}: 1\n\u{c9}LAN: 2\n", "");
+    // É lowers to é on both write and lookup; ASCII-only lowering kept
+    // the stored key "CAFÉ" distinct from a "café" lookup.
+    try std.testing.expectEqualStrings("1", p.get("s", "caf\u{e9}").?);
+    try std.testing.expectEqualStrings("1", p.get("s", "CAF\u{c9}").?);
+    try std.testing.expect(p.hasOption("s", "caf\u{e9}"));
+    try std.testing.expectEqualStrings("2", p.get("s", "\u{e9}lan").?);
+    // Duplicate detection folds the same way: CAFÉ then café is a dup.
+    var p_dup = ConfigParser.init(std.testing.allocator);
+    defer p_dup.deinit();
+    try std.testing.expectError(ConfigError.ParseError, p_dup.parseString("[s]\nCAF\u{c9}: 1\ncaf\u{e9}: 2\n", ""));
 }
 
 test "get: long option names stay case-insensitive without allocating" {

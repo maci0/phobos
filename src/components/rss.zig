@@ -249,6 +249,11 @@ fn decodeEntity(name: []const u8, buf: *[4]u8) ?[]const u8 {
         std.fmt.parseInt(u21, name[2..], 16) catch return null
     else
         std.fmt.parseInt(u21, name[1..], 10) catch return null;
+    // XML 1.0 Char production: tab/LF/CR, U+0020..D7FF, U+E000..FFFD,
+    // U+10000..10FFFF. References outside it (&#0;, &#xD800;, &#xFFFE;) are
+    // malformed XML — Python's ElementTree rejects them — so the reference
+    // stays literal instead of decoding to bytes no consumer can represent.
+    if (!(cp == 0x9 or cp == 0xA or cp == 0xD or (cp >= 0x20 and cp <= 0xD7FF) or (cp >= 0xE000 and cp <= 0xFFFD) or (cp >= 0x10000 and cp <= 0x10FFFF))) return null;
     const n = std.unicode.utf8Encode(cp, buf) catch return null;
     return buf[0..n];
 }
@@ -530,6 +535,16 @@ test "decodeEntity: predefined and numeric references" {
     try testing.expectEqualStrings("\u{e9}", decodeEntity("#233", &buf).?);
     try testing.expectEqualStrings("\u{1f600}", decodeEntity("#x1F600", &buf).?);
     try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#xD800", &buf));
+    // XML-invalid code points stay literal: ElementTree rejects &#0;,
+    // surrogates, U+FFFE/U+FFFF and controls outside tab/LF/CR.
+    try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#0", &buf));
+    try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#xFFFE", &buf));
+    try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#xFFFF", &buf));
+    try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#x1", &buf));
+    try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#xDFFF", &buf));
+    try testing.expectEqualStrings("\u{9}", decodeEntity("#9", &buf).?);
+    try testing.expectEqualStrings("\u{10ffff}", decodeEntity("#x10FFFF", &buf).?);
+    try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#x110000", &buf));
     try testing.expectEqual(@as(?[]const u8, null), decodeEntity("#", &buf));
     try testing.expectEqual(@as(?[]const u8, null), decodeEntity("nbsp", &buf));
 }
