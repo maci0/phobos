@@ -118,6 +118,16 @@ PYTHON_LINT_FILES=(
     tools/release
     scripts/python-memory.py
 )
+# ty covers the partially-typed scanner/conformance tree too (full ruff/black
+# there is still dirty legacy; ty passes after the Endpoint/test fixes).
+PYTHON_TY_FILES=(
+    "${PYTHON_LINT_FILES[@]}"
+    tools/api_scanner
+    tools/client_api_scanner
+    tools/coverage_heatmap.py
+    tools/heatmap_png.py
+    conformance
+)
 
 # Type-checked (ty) but not yet ruff/black-gated: api_scanner /
 # client_api_scanner carry 300+ pre-existing ruff violations (UP006, E501,

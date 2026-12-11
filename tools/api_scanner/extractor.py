@@ -38,7 +38,7 @@ class Endpoint:
     path: str
     request_types: list[str]
     transports: list[str]
-    wrap_result: bool | None
+    wrap_result: bool | None | str
     content_type: str | None
     # bool, None (via _bool_kw), or the DYNAMIC sentinel when an `auth=`
     # kwarg is present but not a literal bool (see _handle_endpoint).

@@ -58,6 +58,24 @@ select = [
     "TC", # flake8-type-checking
     "TRY004", # prefer TypeError over ValueError for wrong type
     "TRY201", # use raise without from inside except
+    # Categories proven clean on the linted tree (perf/release helpers).
+    # PLC0415 excluded: plot_perf.py defers matplotlib imports until after
+    # backend selection inside render().
+    "ANN",
+    "ARG",
+    "DTZ",
+    "ERA",
+    "EXE",
+    "FIX",
+    "FLY",
+    "ISC",
+    "Q",
+    "TID",
+    "RUF012",
+    "B039",
+    "B905",
+    "TRY301",
+    "TRY401",
 ]
 
 [tool.ty.analysis]
