@@ -1103,12 +1103,49 @@ pub fn upgradePackages(ctx: *UpdateCtx, alloc: std.mem.Allocator) !void {
     try sh(shell_ctx, alloc, "sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes");
 }
 
+/// POSIX single-quote one shell word: wrap in `'...'`, escaping embedded
+/// single quotes as `'\''`. Safe for any byte string (a NUL would truncate
+/// at execve, but such a path cannot name a file anyway).
+pub fn shellQuote(alloc: std.mem.Allocator, word: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try out.append(alloc, '\'');
+    for (word) |c| {
+        if (c == '\'') {
+            try out.appendSlice(alloc, "'\\''");
+        } else {
+            try out.append(alloc, c);
+        }
+    }
+    try out.append(alloc, '\'');
+    return out.toOwnedSlice(alloc);
+}
+
+/// Join argv into one shell command line, quoting every word (see
+/// `shellQuote`). The shell runners installed via `ShellFn` receive a
+/// string, so any word interpolated into it must be quoted; unquoted
+/// interpolation is command injection when the word carries spaces or
+/// shell metacharacters (`;`, `$(...)`, ...).
+pub fn shellJoin(alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    for (argv, 0..) |arg, i| {
+        if (i != 0) try out.append(alloc, ' ');
+        const quoted = try shellQuote(alloc, arg);
+        defer alloc.free(quoted);
+        try out.appendSlice(alloc, quoted);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// Moonraker `AsyncPipExecutor.install_packages` for a requirements file:
-/// `pip install -r <path>`.
+/// `pip install -r <path>`. The path is single-quoted before it reaches the
+/// shell string.
 pub fn pipInstallRequirements(ctx: *UpdateCtx, alloc: std.mem.Allocator, requirements: []const u8) !void {
     const sh = ctx.shell orelse return error.NoPackageProvider;
     const shell_ctx = ctx.shell_ctx orelse return error.NoPackageProvider;
-    const cmd = try alloc.print("pip install -r {s}", .{requirements});
+    const cmd = try shellJoin(alloc, &.{ "pip", "install", "-r", requirements });
+    defer alloc.free(cmd);
     try sh(shell_ctx, alloc, cmd);
 }
 
@@ -1763,7 +1800,19 @@ test "git update with requirements runs pip install -r" {
     ctx.shell_ctx = &log;
     try testing.expectEqualStrings("ok", (try handleUpdateMoonraker(@ptrCast(&ctx), .null, a)).string);
     try testing.expectEqual(@as(usize, 1), log.n);
-    try testing.expectEqualStrings("pip install -r scripts/moonraker-requirements.txt", log.cmds[0]);
+    try testing.expectEqualStrings("'pip' 'install' '-r' 'scripts/moonraker-requirements.txt'", log.cmds[0]);
+}
+
+test "shellQuote/shellJoin neutralize shell metacharacters" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("'plain'", try shellQuote(a, "plain"));
+    try testing.expectEqualStrings("''", try shellQuote(a, ""));
+    try testing.expectEqualStrings("'a'\\''b'", try shellQuote(a, "a'b"));
+    try testing.expectEqualStrings("'a;rm -rf /'", try shellQuote(a, "a;rm -rf /"));
+    try testing.expectEqualStrings("'$(id)'", try shellQuote(a, "$(id)"));
+    try testing.expectEqualStrings("'pip' 'install' '-r' 'x;id>f'", try shellJoin(a, &.{ "pip", "install", "-r", "x;id>f" }));
 }
 
 test "handleUpgrade/Client: name=source ok; no name → full update ok" {

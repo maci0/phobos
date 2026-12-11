@@ -813,10 +813,33 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
 fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) []const std.http.Header {
     var list: std.ArrayList(std.http.Header) = .empty;
     list.append(alloc, .{ .name = "content-type", .value = "application/json" }) catch return &.{};
+    // Low-cost hardening on every response: stop MIME sniffing turning a
+    // JSON/error body (or an uploaded file served below) into active
+    // content, and refuse framing by other origins. No CSP/HSTS: this is a
+    // JSON API over often-plain-HTTP LAN sockets, and a CSP would only
+    // affect the web UI served by the browser app, not these endpoints.
+    list.append(alloc, .{ .name = "X-Content-Type-Options", .value = "nosniff" }) catch {};
+    list.append(alloc, .{ .name = "X-Frame-Options", .value = "DENY" }) catch {};
+    list.append(alloc, .{ .name = "Referrer-Policy", .value = "no-referrer" }) catch {};
     if (origin) |o| {
-        if (corsOriginAllowed(cors_domains, o, auth)) {
+        // Never reflect an Origin carrying CR/LF (or other controls) into a
+        // response header value: that is response splitting. std.http would
+        // also reject most of these, but refuse before it gets there.
+        const origin_clean = std.mem.findAny(u8, o, "\r\n") == null and blk: {
+            for (o) |c| if (c < 0x20 or c == 0x7f) break :blk false;
+            break :blk true;
+        };
+        if (origin_clean and corsOriginAllowed(cors_domains, o, auth)) {
+            // A wildcard cors_domain must never be combined with credentialed
+            // reflection: `Access-Control-Allow-Origin: <any-origin>` plus
+            // `Allow-Credentials: true` lets any website read authenticated
+            // responses. With `*` configured, echo the origin but withhold
+            // credentials so the browser blocks credentialed reads.
+            const wildcard = for (cors_domains) |d| {
+                if (std.mem.eql(u8, d, "*")) break true;
+            } else false;
             list.append(alloc, .{ .name = "Access-Control-Allow-Origin", .value = o }) catch {};
-            list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch {};
+            if (!wildcard) list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch {};
             // Only verbs this server routes (RequestType) plus OPTIONS preflight;
             // advertising PUT promised a verb that always answered 405/404.
             list.append(alloc, .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, DELETE, OPTIONS" }) catch {};
@@ -1639,6 +1662,32 @@ test "buildResponseHeaders: CORS headers only when origin allowed" {
     // No origin / no cors config → just content-type, no ACAO.
     const h2 = buildResponseHeaders(a, &.{}, "http://ui.example", null);
     for (h2) |h| try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Origin"));
+    // Wildcard origin: reflected ACAO but no credentials grant.
+    var star_has_creds = false;
+    for (h1) |h| if (std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Credentials")) {
+        star_has_creds = true;
+    };
+    try std.testing.expect(!star_has_creds);
+    // Explicit origin keeps the credentials grant.
+    const exact = [_][]const u8{"http://ui.example"};
+    const h3 = buildResponseHeaders(a, &exact, "http://ui.example", null);
+    var exact_has_creds = false;
+    for (h3) |h| if (std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Credentials")) {
+        exact_has_creds = true;
+        try std.testing.expectEqualStrings("true", h.value);
+    };
+    try std.testing.expect(exact_has_creds);
+    // CR/LF in Origin is never reflected (response splitting).
+    const h4 = buildResponseHeaders(a, &allow, "http://ui.example\r\nX-Injected: 1", null);
+    for (h4) |h| try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Origin"));
+    // Hardening headers ride on every response, CORS or not.
+    var nosniff = false;
+    var framed = false;
+    for (h2) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "X-Content-Type-Options") and std.mem.eql(u8, h.value, "nosniff")) nosniff = true;
+        if (std.ascii.eqlIgnoreCase(h.name, "X-Frame-Options") and std.mem.eql(u8, h.value, "DENY")) framed = true;
+    }
+    try std.testing.expect(nosniff and framed);
 }
 
 test "CORS responses and WebSocket upgrades accept trusted Origin IPs only with configured domains" {

@@ -153,13 +153,12 @@ fn featherCmd(ctx: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u
     // not spawn git, apt, or pip. The daemon runs `daemonFeatherRun`.
     if (app.update_ctx.shell) |sh| {
         const shell_ctx = app.update_ctx.shell_ctx orelse return error.NoCommandRunner;
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(alloc);
-        for (argv, 0..) |arg, i| {
-            if (i != 0) try buf.append(alloc, ' ');
-            try buf.appendSlice(alloc, arg);
-        }
-        try sh(shell_ctx, alloc, buf.items);
+        // The shell runner takes a command string; quote every argv word so
+        // a Feather filename/ref containing spaces or metacharacters cannot
+        // break out into a second command.
+        const buf = try update_manager_component.shellJoin(alloc, argv);
+        defer alloc.free(buf);
+        try sh(shell_ctx, alloc, buf);
         return;
     }
     try daemonFeatherRun(app, alloc, argv);

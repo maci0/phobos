@@ -621,6 +621,13 @@ pub const AuthCtx = struct {
     /// authenticate outside Core while access.* handlers mutate under Core.
     /// Leaf lock: never acquire Core or another lock while holding it.
     mutex: std.Io.Mutex = .init,
+    /// Failed-login timestamps per username (and per remote IP when present),
+    /// in memory only. Bounds online password guessing against /access/login
+    /// without a persistent lockout an attacker could use to deny service
+    /// (entries expire with the window).
+    login_failures: std.StringHashMapUnmanaged(std.ArrayList(i64)) = .{},
+    /// Total failed-login entries retained across usernames/IPs (bounded).
+    login_failure_count: usize = 0,
     /// Called after persisted logout/deletion, with `mutex` released.
     on_user_logout: ?*const fn (*anyopaque, []const u8) void = null,
     on_user_logout_ctx: ?*anyopaque = null,
@@ -654,6 +661,13 @@ pub const AuthCtx = struct {
             self.gpa.free(t.username);
         }
         self.oneshot.deinit(self.gpa);
+        var fail_it = self.login_failures.iterator();
+        while (fail_it.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            var list = entry.value_ptr.*;
+            list.deinit(self.gpa);
+        }
+        self.login_failures.deinit(self.gpa);
         if (self.trusted_owned) {
             self.gpa.free(self.trusted.ips);
             self.gpa.free(self.trusted.ranges);
@@ -848,7 +862,113 @@ pub const AuthError = error{
     OutOfMemory,
     Forbidden,
     NotFound,
+    TooManyAttempts,
 };
+
+/// Failed-login throttle: once this many failures land inside the window,
+/// further attempts for that username/IP are refused until the oldest ages
+/// out. Generous enough for a human mistyping a password, far below an
+/// online-guessing rate.
+pub const max_login_failures: usize = 10;
+pub const login_failure_window_s: i64 = 300;
+/// Hard bound on retained failed-login entries (usernames * window), so the
+/// map cannot grow without bound under credential stuffing.
+pub const max_login_failure_entries: usize = 4096;
+
+/// Failure key for `tag`+`src` ("u:<user>" / "i:<ip>", so a username cannot
+/// collide with an IP). Null when the bounded buffer cannot hold it (such a
+/// key just is not throttled). Caller holds `mutex`; `buf` must outlive use.
+fn failureKey(tag: u8, src: []const u8, buf: []u8) ?[]const u8 {
+    return std.fmt.bufPrint(buf, "{c}:{s}", .{ tag, src }) catch null;
+}
+
+/// Prune failure timestamps older than the window; true when either bucket
+/// has reached the cap. Caller holds `mutex`.
+fn loginThrottled(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now: i64) bool {
+    const cutoff = now -| login_failure_window_s;
+    var throttled = false;
+    for ([_]u8{ 'u', 'i' }) |tag| {
+        const src: []const u8 = if (tag == 'u') username else (remote_ip orelse continue);
+        var buf: [300]u8 = undefined;
+        const key = failureKey(tag, src, &buf) orelse continue;
+        const entry = c.login_failures.getPtr(key) orelse continue;
+        var kept: usize = 0;
+        for (entry.items) |ts| {
+            if (ts > cutoff) {
+                entry.items[kept] = ts;
+                kept += 1;
+            } else if (c.login_failure_count > 0) {
+                c.login_failure_count -= 1;
+            }
+        }
+        entry.shrinkRetainingCapacity(kept);
+        if (kept >= max_login_failures) throttled = true;
+    }
+    return throttled;
+}
+
+/// Drop one bucket entirely and settle the entry count. `key` must be the
+/// map-owned key (from an iterator) or a probe equal to it; the owned key is
+/// freed via the returned entry. Caller holds `mutex`.
+fn dropFailureBucket(c: *AuthCtx, key: []const u8) void {
+    const kv = c.login_failures.fetchRemove(key) orelse return;
+    c.login_failure_count -|= kv.value.items.len;
+    c.gpa.free(kv.key);
+    var list = kv.value;
+    list.deinit(c.gpa);
+}
+
+/// Record one failed login in both buckets. At capacity, shed the bucket
+/// holding the oldest timestamp so the table stays bounded. Caller holds
+/// `mutex`. Best-effort: OOM simply skips recording.
+fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now: i64) void {
+    _ = loginThrottled(c, username, remote_ip, now);
+    for ([_]u8{ 'u', 'i' }) |tag| {
+        const src: []const u8 = if (tag == 'u') username else (remote_ip orelse continue);
+        var buf: [300]u8 = undefined;
+        const probe = failureKey(tag, src, &buf) orelse continue;
+        if (c.login_failure_count >= max_login_failure_entries and
+            c.login_failures.getPtr(probe) == null)
+        {
+            var victim: ?[]const u8 = null;
+            var victim_ts: i64 = std.math.maxInt(i64);
+            var it = c.login_failures.iterator();
+            while (it.next()) |entry| {
+                var oldest: i64 = std.math.maxInt(i64);
+                for (entry.value_ptr.items) |ts| oldest = @min(oldest, ts);
+                if (oldest < victim_ts) {
+                    victim_ts = oldest;
+                    victim = entry.key_ptr.*;
+                }
+            }
+            if (victim) |v| dropFailureBucket(c, v);
+        }
+        const key_owned = c.gpa.dupe(u8, probe) catch continue;
+        errdefer c.gpa.free(key_owned);
+        const gop = c.login_failures.getOrPut(c.gpa, key_owned) catch {
+            c.gpa.free(key_owned);
+            continue;
+        };
+        if (gop.found_existing) {
+            c.gpa.free(key_owned);
+        } else {
+            gop.value_ptr.* = .empty;
+        }
+        gop.value_ptr.append(c.gpa, now) catch return;
+        c.login_failure_count += 1;
+    }
+}
+
+/// Clear a username's/IP's failure buckets after a successful login.
+/// Caller holds `mutex`.
+fn clearLoginFailures(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8) void {
+    for ([_]u8{ 'u', 'i' }) |tag| {
+        const src: []const u8 = if (tag == 'u') username else (remote_ip orelse continue);
+        var buf: [300]u8 = undefined;
+        const key = failureKey(tag, src, &buf) orelse continue;
+        dropFailureBucket(c, key);
+    }
+}
 
 /// Shared login/create logic. Returns a JSON object
 /// {username, token, source, refresh_token, action}.
@@ -867,6 +987,12 @@ fn loginOrCreate(
     const source = std.ascii.lowerString(src_buf[0..@min(source_in.len, src_buf.len)], source_in[0..@min(source_in.len, src_buf.len)]);
     if (!std.mem.eql(u8, source, "moonraker")) return error.InvalidSource;
     if (isReservedUser(username)) return error.ReservedUser;
+    // Transport injects the peer address as `_remote_ip` (remote_ip field).
+    const remote_ip: ?[]const u8 = blk: {
+        if (params != .object) break :blk null;
+        const v = params.object.get("_remote_ip") orelse break :blk null;
+        break :blk if (v == .string) v.string else null;
+    };
 
     if (new_user) {
         if (c.users.getPtr(username) != null) return error.UserExists;
@@ -883,14 +1009,37 @@ fn loginOrCreate(
         };
         return issueTokens(c, alloc, u, true);
     } else {
-        const u = c.users.getPtr(username) orelse return error.UnknownUser;
-        if (!std.mem.eql(u8, u.source, source)) return error.Unauthorized;
+        const now = nowSecondsInt(c.io);
+        if (loginThrottled(c, username, remote_ip, now)) return error.TooManyAttempts;
+        const u = c.users.getPtr(username);
+        if (u == null) {
+            // Unknown user: run one PBKDF2 against a fixed salt so the
+            // response time matches the wrong-password path, then refuse
+            // with the same error. Both enumeration signals (distinct
+            // error, fast reject) are removed.
+            var zero_salt: [32]u8 = undefined;
+            @memset(&zero_salt, 0);
+            const probe = hashPassword(password, &zero_salt);
+            var zeros: [64]u8 = undefined;
+            @memset(&zeros, '0');
+            _ = constEql(64, &probe, &zeros);
+            recordLoginFailure(c, username, remote_ip, now);
+            return error.InvalidPassword;
+        }
+        if (!std.mem.eql(u8, u.?.source, source)) return error.Unauthorized;
         // Verify password.
         var salt: [32]u8 = undefined;
-        const salt_bytes = std.fmt.hexToBytes(&salt, u.salt) catch return error.InvalidPassword;
+        const salt_bytes = std.fmt.hexToBytes(&salt, u.?.salt) catch {
+            recordLoginFailure(c, username, remote_ip, now);
+            return error.InvalidPassword;
+        };
         const hashed = hashPassword(password, salt_bytes);
-        if (!constEql(64, &hashed, u.password)) return error.InvalidPassword;
-        return issueTokens(c, alloc, u.*, false);
+        if (!constEql(64, &hashed, u.?.password)) {
+            recordLoginFailure(c, username, remote_ip, now);
+            return error.InvalidPassword;
+        }
+        clearLoginFailures(c, username, remote_ip);
+        return issueTokens(c, alloc, u.?.*, false);
     }
 }
 
@@ -2060,6 +2209,44 @@ test "login: wrong password rejected" {
     try testing.expectError(error.InvalidPassword, handleLogin(
         @ptrCast(&ctx),
         try mkParams(a, "{\"username\":\"bob\",\"password\":\"bad\"}"),
+        a,
+    ));
+}
+
+test "login: unknown user indistinguishable from wrong password; throttle engages" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"victim\",\"password\":\"good\"}"), a);
+    // Unknown user answers exactly like a wrong password (no enumeration).
+    try testing.expectError(error.InvalidPassword, handleLogin(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"nosuch\",\"password\":\"bad\"}"),
+        a,
+    ));
+    // Repeated failures throttle further attempts for the username.
+    for (0..max_login_failures) |_| {
+        try testing.expectError(error.InvalidPassword, handleLogin(
+            @ptrCast(&ctx),
+            try mkParams(a, "{\"username\":\"victim\",\"password\":\"bad\"}"),
+            a,
+        ));
+    }
+    try testing.expectError(error.TooManyAttempts, handleLogin(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"victim\",\"password\":\"good\"}"),
+        a,
+    ));
+    // A different username from the same (absent) IP bucket style is not
+    // throttled by the victim's bucket alone: username key is per-user.
+    try testing.expectError(error.InvalidPassword, handleLogin(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"nosuch2\",\"password\":\"bad\"}"),
         a,
     ));
 }

@@ -167,6 +167,9 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.PrinterBusy => .{ .conflict, "Printer is busy" },
         error.KlippyRequestTimedOut => .{ .internal_server_error, "Klippy request timed out" },
         error.Unauthorized => .{ .unauthorized, "Unauthorized" },
+        // Login throttle (authorization login path): floods of failed
+        // passwords answer 429 once the window budget is spent.
+        error.TooManyAttempts => .{ .too_many_requests, "Too Many Attempts" },
         // Moonraker klippy_connection.py: objects/subscribe needs a socket.
         error.NoSubscriptionConnection => .{ .bad_request, "No connection associated with subscription request" },
         else => .{ .internal_server_error, "Internal Server Error" },
@@ -867,6 +870,7 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.not_found, nf.status);
     try std.testing.expectEqual(@as(i64, -32601), nf.rpc_code);
     try std.testing.expectEqual(@as(i64, -32602), (try errorReply(error.Unauthorized, .null, a)).rpc_code);
+    try std.testing.expectEqual(@as(i64, 429), (try errorReply(error.TooManyAttempts, .null, a)).rpc_code);
     try std.testing.expectEqual(@as(i64, 400), (try errorReply(error.InvalidParams, .null, a)).rpc_code);
     try std.testing.expectEqual(@as(i64, 503), (try errorReply(error.KlippyDisconnected, .null, a)).rpc_code);
     const mqtt_timeout = try errorReply(error.MqttTimeout, .null, a);
