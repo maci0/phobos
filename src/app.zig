@@ -233,7 +233,11 @@ fn onKlippyState(ctx: *anyopaque, aio: std.Io, state: klippy_connection_componen
             if (app.timelapse_ctx.enabled) timelapseQueue(app, "_timelapse_setup") catch |err|
                 std.debug.print("phobos: timelapse setup queue: {}\n", .{err});
         },
-        .shutdown, .disconnected, .@"error" => app.job_queue_ctx.onKlippyShutdown(),
+        .disconnected => {
+            app.octoprint_ctx.setKlippyDisconnected();
+            app.job_queue_ctx.onKlippyShutdown();
+        },
+        .shutdown, .@"error" => app.job_queue_ctx.onKlippyShutdown(),
         .startup => {},
     }
 }
@@ -250,6 +254,7 @@ fn onKlippyStatus(ctx: *anyopaque, _: std.Io, status: std.json.Value, eventtime:
         std.debug.print("phobos: warning: Spoolman Klippy status: {}\n", .{err});
     app.paneldue.statusUpdate(status);
     app.timelapse_ctx.statusUpdate(status);
+    if (status == .object) if (status.object.get("print_stats")) |ps| app.octoprint_ctx.statusUpdate(ps);
 }
 
 fn onKlippyGcode(ctx: *anyopaque, _: std.Io, params: std.json.Value) void {
@@ -897,9 +902,10 @@ pub const App = struct {
         octoprint_ctx.* = .{};
         octoprint_ctx.server_info = info;
         octoprint_ctx.temp_store = data_store_ctx;
-        octoprint_ctx.klippy = klippy_ctx;
+        octoprint_ctx.run_gcode = octoprintKlippyRequest;
+        octoprint_ctx.run_gcode_ctx = klippy_ctx;
+        octoprint_ctx.klippy_connected = octoprintKlippyConnected;
         octoprint_ctx.files = file_ctx;
-        klippy_ctx.octoprint = octoprint_ctx;
         klippy_ctx.temp_store = data_store_ctx;
         db_ctx.registered_namespaces = &.{ "moonraker", "announcements", "update_manager" };
 
@@ -2099,6 +2105,21 @@ fn jobQueueKlippyDispatch(klippy_opaque: *anyopaque, method: []const u8, params:
     // (job_queue.scheduleNextJobDispatch) that holds no Core and is not the
     // Klippy reader (which would block on its own response).
     return k.requestOffCore(method, params, alloc);
+}
+
+/// Adapters bridging the OctoPrint shim's Klippy callbacks (kept opaque so
+/// `octoprint_compat.zig` does not import `klippy_connection.zig`) to
+/// KlippyCtx. Called via OctoPrintCtx.run_gcode / klippy_connected.
+fn octoprintKlippyRequest(klippy_opaque: *anyopaque, command: []const u8, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const k: *KlippyConnectionCtx = @ptrCast(@alignCast(klippy_opaque));
+    var script: std.json.ObjectMap = .empty;
+    try script.put(alloc, "script", .{ .string = command });
+    return k.request("gcode/script", .{ .object = script }, alloc);
+}
+
+fn octoprintKlippyConnected(klippy_opaque: *anyopaque) bool {
+    const k: *KlippyConnectionCtx = @ptrCast(@alignCast(klippy_opaque));
+    return k.isConnected();
 }
 
 // --- tests ---------------------------------------------------------------

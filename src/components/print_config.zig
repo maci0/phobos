@@ -4,7 +4,8 @@
 //! Split out of `printer.zig` so `file_manager`, `job_queue` and `printer`
 //! can share one `PrintConfig` value (set identically by `App`) without
 //! importing each other for the type. `printer.zig` re-exports
-//! `PrintConfig` and `startPrint` stays there (it needs a live KlippyCtx).
+//! `PrintConfig`; `startPrint` lives in `print_start.zig` (it needs a live
+//! KlippyCtx, which would cycle back through `job_queue` here).
 
 const std = @import("std");
 const Profile = @import("../compat.zig").Profile;

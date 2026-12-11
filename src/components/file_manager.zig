@@ -145,7 +145,7 @@ pub const FileCtx = struct {
         if (self.bus) |bus| bus.core.lock(io);
         defer if (self.bus) |bus| bus.core.unlock(io);
         if (self.observer != null) return;
-        self.observer = try file_observer.Observer.start(self);
+        self.observer = try file_observer.Observer.start(self.observerHost());
     }
 
     pub fn stopObserver(self: *FileCtx) void {
@@ -194,6 +194,60 @@ pub const FileCtx = struct {
 
     pub fn setIo(self: *FileCtx, io: std.Io) void {
         self.io = io;
+    }
+
+    /// Host services for `file_observer`: the observer reads live roots,
+    /// excludes and bus through these callbacks and opens directories via
+    /// `Resolved`, so path safety stays here and the observer never imports
+    /// this module.
+    pub fn observerHost(self: *FileCtx) file_observer.Host {
+        return .{
+            .ctx = self,
+            .gpa = self.gpa,
+            .io = self.io,
+            .root_count = struct {
+                fn func(ctx: *anyopaque) usize {
+                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).roots.len;
+                }
+            }.func,
+            .root_at = struct {
+                fn func(ctx: *anyopaque, index: usize) Root {
+                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).roots[index];
+                }
+            }.func,
+            .excludes = struct {
+                fn func(ctx: *anyopaque) []const []const u8 {
+                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).excludes;
+                }
+            }.func,
+            .bus = struct {
+                fn func(ctx: *anyopaque) ?*NotifyBus {
+                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).bus;
+                }
+            }.func,
+            .notify_observed = struct {
+                fn func(ctx: *anyopaque, action: []const u8, root: Root, rel: []const u8, source: ?SourceItem) anyerror!void {
+                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).notifyObservedLocked(action, root, rel, source);
+                }
+            }.func,
+            .open_directory = struct {
+                fn func(ctx: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) anyerror!std.Io.Dir {
+                    _ = ctx;
+                    const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
+                    return resolved.openDirectory(io, alloc);
+                }
+            }.func,
+            .leaf_is_symlink = struct {
+                fn func(ctx: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) bool {
+                    _ = ctx;
+                    const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
+                    var parent = resolved.parent(io, alloc, .{}) catch return false;
+                    defer parent.close(io);
+                    const st = parent.dir.statFile(io, parent.name, .{ .follow_symlinks = false }) catch return false;
+                    return st.kind == .sym_link;
+                }
+            }.func,
+        };
     }
 
     /// Replace the exclude list. Each entry is `root/relative`, one per line.
@@ -370,7 +424,7 @@ pub const FileCtx = struct {
         }
         const active = if (self.job_state) |state| state.isActive() else false;
         if (can_start and ready and !active) if (self.klippy) |klippy| {
-            if (@import("printer.zig").startPrint(klippy, filename, alloc, self.print_config)) |_| {
+            if (@import("print_start.zig").startPrint(klippy, filename, alloc, self.print_config)) |_| {
                 return .{ .started = true };
             } else |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,

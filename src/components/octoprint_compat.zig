@@ -39,8 +39,13 @@ const software_version = "1.5.0";
 pub const OctoPrintCtx = struct {
     server_info: ?*@import("../server/methods.zig").ServerInfo = null,
     temp_store: ?*@import("data_store.zig").DataStoreCtx = null,
-    /// Runs `/api/printer/command` gcode and select-to-print. Borrowed; set by the App.
-    klippy: ?*@import("klippy_connection.zig").KlippyCtx = null,
+    /// Runs `/api/printer/command` gcode through Klippy. Borrowed; set by
+    /// the App to an adapter over KlippyCtx (null = no Klippy). Kept as
+    /// callbacks so this shim never imports `klippy_connection.zig`, which
+    /// must not import this module either (one-way: app wires both).
+    run_gcode: ?*const fn (*anyopaque, []const u8, std.mem.Allocator) anyerror!std.json.Value = null,
+    run_gcode_ctx: ?*anyopaque = null,
+    klippy_connected: ?*const fn (*anyopaque) bool = null,
     /// Checks select-to-print files. Borrowed; set by the App.
     files: ?*const @import("file_manager.zig").FileCtx = null,
     /// Latest print_stats state from Klippy. Updated by statusUpdate()
@@ -60,8 +65,9 @@ pub const OctoPrintCtx = struct {
         if (self.stream_url_owned) alloc.free(self.stream_url);
     }
 
-    /// Called by klippy_connection when a status update contains print_stats.
-    /// Extracts the state field for printer_state() queries.
+    /// Fed by the App from Klippy status updates (via on_status) when a
+    /// status update contains print_stats. Extracts the state field for
+    /// printer_state() queries.
     /// The status frame is freed after dispatch, so only the parsed state is kept.
     pub fn statusUpdate(self: *OctoPrintCtx, print_stats: std.json.Value) void {
         if (print_stats != .object) return;
@@ -70,7 +76,7 @@ pub const OctoPrintCtx = struct {
         }
     }
 
-    /// Called by klippy_connection when Klippy disconnects or shuts down.
+    /// Called by the App (via on_state) when Klippy disconnects.
     pub fn setKlippyDisconnected(self: *OctoPrintCtx) void {
         self.print_state = .standby;
     }
@@ -263,12 +269,10 @@ pub fn handleCommand(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     if (commands != .array) return .{ .object = .empty };
     for (commands.array.items) |command| {
         if (command != .string) continue;
-        const k = ctx.klippy orelse continue;
-        if (!k.isConnected()) continue;
-        var script: std.json.ObjectMap = .empty;
-        try script.put(alloc, "script", .{ .string = command.string });
+        const run = ctx.run_gcode orelse continue;
+        if (ctx.klippy_connected) |connected| if (!connected(ctx.run_gcode_ctx orelse continue)) continue;
         // octoprint_compat.py logs the per-command ServerError and continues.
-        _ = k.request("gcode/script", .{ .object = script }, alloc) catch |err| switch (err) {
+        _ = run(ctx.run_gcode_ctx orelse continue, command.string, alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => std.debug.print("phobos: warning: octoprint gcode '{s}' failed: {}\n", .{ command.string, err }),
         };

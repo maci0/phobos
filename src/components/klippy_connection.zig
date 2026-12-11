@@ -297,8 +297,6 @@ pub const KlippyCtx = struct {
     job_state: ?*@import("job_state.zig").JobStateCtx = null,
     /// History component (set by App). Finishes the job on disconnect/shutdown.
     history: ?*@import("history.zig").HistoryCtx = null,
-    /// OctoPrint compat component (set by App). Fed print_stats.
-    octoprint: ?*@import("octoprint_compat.zig").OctoPrintCtx = null,
     /// Temperature store (set by App). Fed a sample per temperature object.
     temp_store: ?*@import("data_store.zig").DataStoreCtx = null,
 
@@ -671,7 +669,7 @@ pub const KlippyCtx = struct {
         self.seedSubscribedStatus(io, sresp);
     }
 
-    /// Seed job state, OctoPrint state and the temperature store from an
+    /// Seed job state and the temperature store from an
     /// `objects/subscribe` response frame. Later pushes take the reader path.
     fn seedSubscribedStatus(self: *KlippyCtx, io: std.Io, payload: []const u8) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -686,7 +684,6 @@ pub const KlippyCtx = struct {
         if (status != .object) return;
         if (status.object.get("print_stats")) |ps| {
             if (self.job_state) |js| js.initialize(ps);
-            if (self.octoprint) |oc| oc.statusUpdate(ps);
         }
         if (self.on_status) |callback| if (self.event_ctx) |ctx|
             callback(ctx, io, status, result.object.get("eventtime") orelse .{ .float = 0 });
@@ -768,7 +765,7 @@ pub const KlippyCtx = struct {
     }
 
     /// Process `process_status_update` params (Core held): track
-    /// `webhooks.state`, fan out per object, feed job state, OctoPrint and the
+    /// `webhooks.state`, fan out per object, feed job state and the
     /// temperature store.
     fn processStatusUpdate(self: *KlippyCtx, io: std.Io, params: std.json.Value) !void {
         // Klippy sends params as an OBJECT: {"eventtime": t, "status": {obj:{..}}}.
@@ -818,7 +815,6 @@ pub const KlippyCtx = struct {
 
         if (status_dict.object.get("print_stats")) |ps| {
             if (self.job_state) |js| js.statusUpdate(ps);
-            if (self.octoprint) |oc| oc.statusUpdate(ps);
         }
     }
 
@@ -1100,7 +1096,6 @@ pub const KlippyCtx = struct {
             js.handleDisconnect();
             if (self.history) |h| h.handleKlippyDisconnect(js.getLastStats());
         }
-        if (self.octoprint) |oc| oc.setKlippyDisconnected();
     }
 
     /// `server:klippy_shutdown`: notify clients and finish the active job as

@@ -1,6 +1,13 @@
+//! Inotify file observer. Started by `file_manager.zig`, which supplies a
+//! `Host` (allocator, io, live roots/excludes/bus, symlink-safe directory
+//! opens and the observed-change notification). This module deliberately
+//! does not import the file manager: the manager owns `Resolved` path
+//! safety and the notification payload, the observer owns watch state and
+//! event coalescing. That keeps the dependency one-way (manager -> observer).
+
 const std = @import("std");
-const files = @import("file_manager.zig");
 const file_roots = @import("file_roots.zig");
+const notify = @import("../server/notify.zig");
 const linux = std.os.linux;
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -84,8 +91,26 @@ const Event = struct {
     }
 };
 
+/// Services the observer needs from its host (the file manager). Roots,
+/// excludes and the bus are read through callbacks so live replacement of
+/// the root slice (registered Klippy roots) stays visible; `gpa`/`io`
+/// never change for a started observer. Stored by value in the observer;
+/// `ctx` borrows the host object, which outlives the observer.
+pub const Host = struct {
+    ctx: *anyopaque,
+    gpa: std.mem.Allocator,
+    io: ?std.Io,
+    root_count: *const fn (*anyopaque) usize,
+    root_at: *const fn (*anyopaque, usize) file_roots.Root,
+    excludes: *const fn (*anyopaque) []const []const u8,
+    bus: *const fn (*anyopaque) ?*notify.NotifyBus,
+    notify_observed: *const fn (*anyopaque, []const u8, file_roots.Root, []const u8, ?file_roots.SourceItem) anyerror!void,
+    open_directory: *const fn (*anyopaque, file_roots.Root, []const u8, std.Io, std.mem.Allocator) anyerror!std.Io.Dir,
+    leaf_is_symlink: *const fn (*anyopaque, file_roots.Root, []const u8, std.Io, std.mem.Allocator) bool,
+};
+
 pub const Observer = struct {
-    ctx: *files.FileCtx,
+    host: Host,
     io: Io,
     file: Io.File,
     future: ?Io.Future(void) = null,
@@ -96,10 +121,10 @@ pub const Observer = struct {
     pending_count: usize = 0,
     path_bytes: usize = 0,
 
-    pub fn start(ctx: *files.FileCtx) !*Observer {
-        const self = try ctx.gpa.create(Observer);
-        errdefer ctx.gpa.destroy(self);
-        try self.init(ctx);
+    pub fn start(host: Host) !*Observer {
+        const self = try host.gpa.create(Observer);
+        errdefer host.gpa.destroy(self);
+        try self.init(host);
         errdefer self.deinit();
         self.active.store(true, .release);
         self.future = try self.io.concurrent(run, .{self});
@@ -109,16 +134,16 @@ pub const Observer = struct {
     pub fn stop(self: *Observer) void {
         self.active.store(false, .release);
         if (self.future) |*future| future.cancel(self.io);
-        const alloc = self.ctx.gpa;
+        const alloc = self.host.gpa;
         self.deinit();
         alloc.destroy(self);
     }
 
-    fn init(self: *Observer, ctx: *files.FileCtx) !void {
-        const io = ctx.io orelse return error.NotReady;
-        self.* = .{ .ctx = ctx, .io = io, .file = try Native.open() };
+    fn init(self: *Observer, host: Host) !void {
+        const io = host.io orelse return error.NotReady;
+        self.* = .{ .host = host, .io = io, .file = try Native.open() };
         errdefer self.deinit();
-        for (ctx.roots, 0..) |_, index| try self.scan(index, "");
+        for (0..host.root_count(host.ctx)) |index| try self.scan(index, "");
     }
 
     /// Registered roots change under Core, which also guards worker processing.
@@ -131,7 +156,7 @@ pub const Observer = struct {
             } else index += 1;
         }
         try self.scan(root, "");
-        try self.ctx.notifyObservedLocked("root_update", self.ctx.roots[root], "", null);
+        try self.host.notify_observed(self.host.ctx, "root_update", self.host.root_at(self.host.ctx, root), "", null);
     }
 
     fn deinit(self: *Observer) void {
@@ -142,14 +167,14 @@ pub const Observer = struct {
 
     fn ownPath(self: *Observer, path: []const u8) ![]const u8 {
         if (path.len > Dir.max_path_bytes or path.len > max_owned_path_bytes - self.path_bytes) return error.ObserverPathLimit;
-        const owned = try self.ctx.gpa.dupe(u8, path);
+        const owned = try self.host.gpa.dupe(u8, path);
         self.path_bytes += path.len;
         return owned;
     }
 
     fn freePath(self: *Observer, path: []const u8) void {
         self.path_bytes -= path.len;
-        self.ctx.gpa.free(path);
+        self.host.gpa.free(path);
     }
 
     fn freePending(self: *Observer, pending: Pending) void {
@@ -160,16 +185,12 @@ pub const Observer = struct {
     fn excluded(self: *Observer, root: usize, path: []const u8) bool {
         var parts = std.mem.splitScalar(u8, path, '/');
         while (parts.next()) |part| if (std.mem.eql(u8, part, ".thumbs") or std.mem.eql(u8, part, ".git")) return true;
-        return file_roots.pathExcluded(self.ctx.excludes, self.ctx.roots[root].name, path);
-    }
-
-    fn resolved(self: *Observer, root: usize, path: []const u8) files.Resolved {
-        return .{ .root = self.ctx.roots[root], .rel = path, .abs = "" };
+        return file_roots.pathExcluded(self.host.excludes(self.host.ctx), self.host.root_at(self.host.ctx, root).name, path);
     }
 
     fn add(self: *Observer, root: usize, path: []const u8) !bool {
         if (self.excluded(root, path)) return false;
-        const dir = self.resolved(root, path).openDirectory(self.io, self.ctx.gpa) catch |err| switch (err) {
+        const dir = self.host.open_directory(self.host.ctx, self.host.root_at(self.host.ctx, root), path, self.io, self.host.gpa) catch |err| switch (err) {
             error.NotFound, error.FileNotFound, error.NotDir, error.Forbidden => return false,
             else => return err,
         };
@@ -194,7 +215,7 @@ pub const Observer = struct {
         var index = start_index;
         while (index < self.watch_count) : (index += 1) {
             const watch = self.watches[index];
-            const dir = self.resolved(watch.root, watch.path).openDirectory(self.io, self.ctx.gpa) catch |err| switch (err) {
+            const dir = self.host.open_directory(self.host.ctx, self.host.root_at(self.host.ctx, watch.root), watch.path, self.io, self.host.gpa) catch |err| switch (err) {
                 error.NotFound, error.FileNotFound, error.NotDir, error.Forbidden => continue,
                 else => return err,
             };
@@ -353,12 +374,7 @@ pub const Observer = struct {
             try self.movedTo(watch.root, path, event.cookie, is_dir);
         } else if (event.mask & linux.IN.CREATE != 0) {
             if (is_dir) try self.scan(watch.root, path);
-            const linked = if (self.resolved(watch.root, path).parent(self.io, self.ctx.gpa, .{})) |parent| blk: {
-                var p = parent;
-                defer p.close(self.io);
-                const st = p.dir.statFile(self.io, p.name, .{ .follow_symlinks = false }) catch break :blk false;
-                break :blk st.kind == .sym_link;
-            } else |_| false;
+            const linked = self.host.leaf_is_symlink(self.host.ctx, self.host.root_at(self.host.ctx, watch.root), path, self.io, self.host.gpa);
             if (linked) try self.scan(watch.root, path);
             try self.queue(if (is_dir) .create_dir else .create_file, watch.root, path, is_dir or linked, null);
         } else if (event.mask & linux.IN.DELETE != 0) {
@@ -407,8 +423,8 @@ pub const Observer = struct {
             if (pending.created and pending.cookie != 0) continue;
             const from = pending.action == .from_file or pending.action == .from_dir;
             const target: Source = if (from) pending.source orelse .{ .root = pending.root, .path = pending.path } else .{ .root = pending.root, .path = pending.path };
-            const source: ?file_roots.SourceItem = if (!from and pending.source != null) .{ .root = self.ctx.roots[pending.source.?.root], .rel = pending.source.?.path } else null;
-            try self.ctx.notifyObservedLocked(@tagName(action), self.ctx.roots[target.root], target.path, source);
+            const source: ?file_roots.SourceItem = if (!from and pending.source != null) .{ .root = self.host.root_at(self.host.ctx, pending.source.?.root), .rel = pending.source.?.path } else null;
+            try self.host.notify_observed(self.host.ctx, @tagName(action), self.host.root_at(self.host.ctx, target.root), target.path, source);
         }
     }
 
@@ -424,7 +440,7 @@ pub const Observer = struct {
     fn loop(self: *Observer) !void {
         var buffer: [read_buffer_bytes]u8 = undefined;
         while (self.active.load(.acquire)) {
-            const deadline = if (self.ctx.bus) |bus| bus.core.run(self.io, Observer.timeout, .{self}) else self.timeout();
+            const deadline = if (self.host.bus(self.host.ctx)) |bus| bus.core.run(self.io, Observer.timeout, .{self}) else self.timeout();
             const result = self.io.operateTimeout(.{ .file_read_streaming = .{ .file = self.file, .data = &.{&buffer} } }, deadline) catch |err| switch (err) {
                 error.Timeout => {
                     try self.consume(&.{});
@@ -438,8 +454,8 @@ pub const Observer = struct {
     }
 
     fn consume(self: *Observer, bytes: []const u8) !void {
-        if (self.ctx.bus) |bus| bus.core.lock(self.io);
-        defer if (self.ctx.bus) |bus| bus.core.unlock(self.io);
+        if (self.host.bus(self.host.ctx)) |bus| bus.core.lock(self.io);
+        defer if (self.host.bus(self.host.ctx)) |bus| bus.core.unlock(self.io);
         if (!self.active.load(.acquire)) return;
         var input = bytes;
         while (try Event.take(&input)) |event| try self.process(event);
@@ -586,15 +602,15 @@ test "file observer: bounded state checked links and disabled startup" {
     try tmp.dir.symLink(io, ".", "root/cycle", .{});
     const root_path = try tmp.dir.realPathFileAlloc(io, "root", testing.allocator);
     defer testing.allocator.free(root_path);
-    const roots = [_]files.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
-    var ctx: files.FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = io };
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
+    var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = io };
     defer ctx.deinit();
     ctx.observer_kind = .none;
     try ctx.startObserver();
     try testing.expect(ctx.observer == null);
     const observer = try testing.allocator.create(Observer);
     defer testing.allocator.destroy(observer);
-    try observer.init(&ctx);
+    try observer.init(ctx.observerHost());
     defer observer.deinit();
     try testing.expectEqual(@as(usize, 2), observer.watch_count);
     try testing.expectError(error.ObserverOverflow, observer.process(.{ .wd = -1, .mask = linux.IN.Q_OVERFLOW, .cookie = 0, .name = "" }));
@@ -738,14 +754,14 @@ test "file observer: allocation failures release watched paths and pending sourc
     try tmp.dir.createDirPath(testing.io, "child");
     const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(path);
-    const roots = [_]files.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
     const Harness = struct {
-        fn run(alloc: std.mem.Allocator, root_slice: []const files.Root) !void {
-            var ctx: files.FileCtx = .{ .gpa = alloc, .roots = root_slice, .bus = null, .io = testing.io };
+        fn run(alloc: std.mem.Allocator, root_slice: []const file_roots.Root) !void {
+            var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = alloc, .roots = root_slice, .bus = null, .io = testing.io };
             defer ctx.deinit();
             const observer = try alloc.create(Observer);
             defer alloc.destroy(observer);
-            try observer.init(&ctx);
+            try observer.init(ctx.observerHost());
             defer observer.deinit();
             try observer.queue(.create_file, 0, "file.gcode", false, null);
             try observer.queue(.move_file, 0, "moved.gcode", true, .{ .root = 0, .path = "source.gcode" });
@@ -762,12 +778,12 @@ test "fuzz file observer: bounded native event decoding and coalescing" {
             defer tmp.cleanup();
             const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
             defer testing.allocator.free(root_path);
-            const roots = [_]files.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
-            var ctx: files.FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = testing.io };
+            const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
+            var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = testing.io };
             defer ctx.deinit();
             const observer = try testing.allocator.create(Observer);
             defer testing.allocator.destroy(observer);
-            try observer.init(&ctx);
+            try observer.init(ctx.observerHost());
             defer observer.deinit();
             try observer.updateRoot(0);
             observer.active.store(true, .release);
@@ -812,7 +828,7 @@ test "fuzz file observer: bounded native event decoding and coalescing" {
             try testing.expectEqual(@as(usize, 0), observer.pending_count);
             try testing.expect(observer.path_bytes <= max_owned_path_bytes);
             try observer.removeTree(0, "");
-            var worker_ctx: files.FileCtx = .{ .gpa = std.heap.smp_allocator, .roots = &roots, .bus = null, .io = testing.io };
+            var worker_ctx: @import("file_manager.zig").FileCtx = .{ .gpa = std.heap.smp_allocator, .roots = &roots, .bus = null, .io = testing.io };
             defer worker_ctx.deinit();
             try worker_ctx.startObserver();
             try worker_ctx.startObserver();
@@ -833,8 +849,8 @@ test "file observer: startup watch limit fails without retaining partial state" 
     }
     const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
     defer testing.allocator.free(path);
-    const roots = [_]files.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
-    var ctx: files.FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = testing.io };
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = testing.io };
     defer ctx.deinit();
     try testing.expectError(error.ObserverWatchLimit, ctx.startObserver());
     try testing.expect(ctx.observer == null);

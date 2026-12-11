@@ -46,7 +46,8 @@ const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 const JobStateCtx = @import("job_state.zig").JobStateCtx;
 const sanitizePrintFilename = @import("print_config.zig").sanitizePrintFilename;
 
-pub const PrintConfig = @import("print_config.zig").PrintConfig;
+const print_config_component = @import("print_config.zig");
+pub const PrintConfig = print_config_component.PrintConfig;
 
 /// The exact message Moonraker raises when a printer.* request is made while
 /// Klippy is not connected. Surfaced verbatim by both transports.
@@ -276,30 +277,15 @@ pub fn handlePrintStart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // treats any error as a failed upload, so the repeat is a success.
     if (k.repeatPrint(printable)) return .{ .string = "ok" };
     if (self.job_state) |state| if (state.isActive()) return error.PrinterBusy;
-    return startPrint(k, printable, alloc, self.print_config) catch |err| switch (err) {
+    return @import("print_start.zig").startPrint(k, printable, alloc, self.print_config) catch |err| switch (err) {
         error.KlippyRequestFailed => return k.rejectClient(alloc, params),
         else => |e| return e,
     };
 }
 
-/// Profile-selected print macro with a leading slash stripped and quotes escaped.
-/// Core held; the Klippy request releases it while waiting.
-pub fn startPrint(k: *KlippyCtx, filename: []const u8, alloc: std.mem.Allocator, config: PrintConfig) anyerror!std.json.Value {
-    if (!k.isConnected()) return error.KlippyDisconnected;
-    if (filename.len == 0) return error.InvalidParams;
-    // The upload and a following printer.print.start both arrive here. The
-    // second one is the archive name or the extracted name of a start that
-    // just opened the virtual SD card. It is already printing.
-    if (k.repeatPrint(filename)) return .{ .string = "ok" };
-    const script = try config.script(alloc, filename);
-
-    // Build params: {"script": "<script>"}
-    var params_obj = try std.json.ObjectMap.init(alloc, &.{}, &.{});
-    try params_obj.put(alloc, "script", .{ .string = script });
-    const result = try k.request("gcode/script", .{ .object = params_obj }, alloc);
-    k.notePrint(filename);
-    return result;
-}
+/// Re-export: the implementation lives in `print_start.zig` so
+/// `file_manager` can start-or-queue without importing this endpoint module.
+pub const startPrint = @import("print_start.zig").startPrint;
 
 fn klippyRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, method: []const u8, script: ?[]const u8) anyerror!std.json.Value {
     const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
