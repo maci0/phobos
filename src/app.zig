@@ -1028,6 +1028,10 @@ pub const App = struct {
             self.use_xheaders = v;
         } else |err| if (err != error.NoOption) return err;
         if (cfg.getInt("server", "max_websocket_connections")) |n| {
+            // Present-but-non-positive is a startup error, not a silent
+            // default: 0 would refuse every WebSocket and -1 casts to the
+            // default only by accident of clampInt.
+            if (n <= 0) return error.InvalidValue;
             self.max_websocket_connections = clampInt(usize, n, http_transport.default_max_websocket_connections);
         } else |err| if (err != error.NoOption) return err;
 
@@ -1081,7 +1085,8 @@ pub const App = struct {
             };
         }
         if (cfg.getFloat("machine", "script_timeout")) |t| {
-            if (t > 0) self.machine_ctx.script_timeout_s = t;
+            if (t <= 0) return error.InvalidValue;
+            self.machine_ctx.script_timeout_s = t;
         } else |err| if (err != error.NoOption) return err;
 
         // CORS allow-list ([authorization] cors_domains): a whitespace/newline
@@ -1158,12 +1163,16 @@ pub const App = struct {
         }
 
         if (cfg.hasSection("data_store")) {
+            // 0 is Moonraker's "keep default" sentinel (conformance configs
+            // use it); a negative present value is a startup error.
             if (cfg.getInt("data_store", "gcode_store_size")) |n| {
+                if (n < 0) return error.InvalidValue;
                 if (n > 0) self.data_store_ctx.setGcodeStoreSize(clampInt(usize, n, 0)) catch |err| {
                     std.debug.print("phobos: warning: gcode_store_size not applied: {}\n", .{err});
                 };
             } else |err| if (err != error.NoOption) return err;
             if (cfg.getInt("data_store", "temperature_store_size")) |n| {
+                if (n < 0) return error.InvalidValue;
                 if (n > 0) self.data_store_ctx.setTemperatureStoreSize(clampInt(usize, n, 0)) catch |err| {
                     std.debug.print("phobos: warning: temperature_store_size not applied: {}\n", .{err});
                 };
@@ -1175,21 +1184,29 @@ pub const App = struct {
                 self.update_ctx.auto_refresh = v;
             } else |err| if (err != error.NoOption) return err;
             if (cfg.getInt("update_manager", "refresh_interval")) |hours| {
-                if (hours > 0) self.update_ctx.refresh_interval_hours = hours;
+                if (hours <= 0) return error.InvalidValue;
+                self.update_ctx.refresh_interval_hours = hours;
             } else |err| if (err != error.NoOption) return err;
             if (cfg.get("update_manager", "refresh_window")) |raw| {
-                var nums: [2]i64 = .{ 0, 5 };
+                var nums: [2]i64 = .{ 0, 0 };
                 var n: usize = 0;
                 var it = std.mem.tokenizeAny(u8, raw, "-,\n\t ");
                 while (it.next()) |tok| {
-                    if (n >= 2) break;
-                    nums[n] = std.fmt.parseInt(i64, tok, 10) catch break;
+                    if (n >= 2) {
+                        // A third token means the present value is malformed;
+                        // silently truncating it keeps a different window
+                        // than the operator wrote.
+                        return error.InvalidValue;
+                    }
+                    nums[n] = std.fmt.parseInt(i64, tok, 10) catch return error.InvalidValue;
                     n += 1;
                 }
-                if (n == 2 and nums[0] != nums[1] and nums[0] >= 0 and nums[0] <= 23 and nums[1] >= 0 and nums[1] <= 23) {
-                    self.update_ctx.refresh_window_start = nums[0];
-                    self.update_ctx.refresh_window_end = nums[1];
-                }
+                if (n != 2) return error.InvalidValue;
+                // Require two distinct hours in [0,23]; an equal pair would
+                // make inRefreshWindow's wrap branch match every hour.
+                if (nums[0] == nums[1] or nums[0] < 0 or nums[0] > 23 or nums[1] < 0 or nums[1] > 23) return error.InvalidValue;
+                self.update_ctx.refresh_window_start = nums[0];
+                self.update_ctx.refresh_window_end = nums[1];
             }
         }
 
@@ -2274,6 +2291,19 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[authorization]\nlogin_timeout: soon\n",
         "[server]\nuse_xheaders: perhap\n",
         "[server]\nmax_websocket_connections: many\n",
+        "[server]\nmax_websocket_connections: 0\n",
+        "[server]\nmax_websocket_connections: -1\n",
+        "[machine]\nscript_timeout: 0\n",
+        "[machine]\nscript_timeout: -2\n",
+        "[data_store]\ngcode_store_size: -1\n",
+        "[data_store]\ntemperature_store_size: -1\n",
+        "[update_manager]\nrefresh_interval: 0\n",
+        "[update_manager]\nrefresh_interval: -3\n",
+        "[update_manager]\nrefresh_window: soon\n",
+        "[update_manager]\nrefresh_window: 0-0\n",
+        "[update_manager]\nrefresh_window: 0-24\n",
+        "[update_manager]\nrefresh_window: 1-2-3\n",
+        "[update_manager]\nrefresh_window: 5\n",
     };
     for (bad_configs) |data| {
         var tmp = std.testing.tmpDir(.{});

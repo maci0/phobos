@@ -23,7 +23,8 @@ klippy_uds_address: /tmp/uds
 # Trust X-Forwarded-For / X-Real-Ip (default true). Set false when phobos
 # is directly reachable, so clients cannot spoof their address.
 use_xheaders: true
-# WebSocket connection limit (default 50).
+# WebSocket connection limit (default 50). Must be positive; 0 or negative
+# fails startup.
 max_websocket_connections: 50
 
 [authorization]
@@ -56,7 +57,8 @@ file_system_observer: inotify
 queue_gcode_uploads: false
 
 # Optional sections (present only when configured; see docs/ for each):
-#   [machine]       provider / supervisord_config_path / script_path
+#   [machine]       provider / supervisord_config_path / script_path /
+#                   script_timeout (seconds, default 30; must be positive)
 #   [mqtt]          broker address, QoS, status objects (docs/MQTT.md)
 #   [spoolman]      server (required if section present) and sync_rate
 #   [power <name>]  controllable power devices (docs/POWER_BUTTONS.md)
@@ -65,8 +67,11 @@ queue_gcode_uploads: false
 #   [notifier <name>] url and events (both required)
 #   [sensor <name>] MQTT sensor topics and store size
 #   [job_queue]     load_on_startup / automatic_transition / transition gcode
-#   [data_store]    gcode_store_size / temperature_store_size
-#   [update_manager] auto-refresh toggle, interval hours, refresh window
+#   [data_store]    gcode_store_size (default 1000) / temperature_store_size
+#                   (default 1200); 0 keeps the default, negative fails startup
+#   [update_manager] auto-refresh toggle, refresh_interval (hours, default
+#                   168; must be positive), refresh_window (e.g. 0-5,
+#                   distinct hours 0-23)
 #   [announcements] subscriptions, dev_mode, enable_moonlight
 #   [octoprint_compat] enable_ufp / flip_h / flip_v / rotate_90 / webcam_enabled
 #   [timelapse]     render settings (docs/TIMELAPSE.md)
