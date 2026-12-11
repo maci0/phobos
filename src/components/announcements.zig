@@ -585,6 +585,9 @@ fn floatMember(v: std.json.Value, key: []const u8) ?f64 {
 fn entryShouldWake(entry: std.json.Value, now: f64) bool {
     if (!boolMember(entry, "dismissed")) return false;
     const wake = floatMember(entry, "dismiss_wake") orelse return false; // no wake time → stays dismissed
+    // NaN wake (corrupt/forged store): comparisons are false, so it would
+    // stay dismissed forever; treat it as already due.
+    if (std.math.isNan(wake)) return true;
     return wake <= now;
 }
 
@@ -594,6 +597,9 @@ fn earliestWake(entries: std.json.ObjectMap) u32 {
     for (entries.values()) |entry| {
         if (!boolMember(entry, "dismissed")) continue;
         const wake = floatMember(entry, "dismiss_wake") orelse continue;
+        // NaN must not saturate to `no_wake` via lossyCast the way -Inf/0 do;
+        // entryShouldWake treats NaN as due now, so wake_at is 0.
+        if (std.math.isNan(wake)) return 0;
         earliest = @min(earliest, std.math.lossyCast(u32, @ceil(wake)));
     }
     return earliest;
@@ -2255,7 +2261,10 @@ test "fuzz earliestWake: any wake time, including NaN and infinities, never cras
             var entries: std.json.ObjectMap = .empty;
             try entries.put(a, "000001", .{ .object = entry });
             const earliest = earliestWake(entries);
-            if (wake <= 0) try testing.expect(earliest <= 0);
+            if (wake <= 0 or std.math.isNan(wake)) try testing.expect(earliest <= 0);
+            if (std.math.isNan(wake)) {
+                try testing.expect(entryShouldWake(.{ .object = entry }, 0));
+            }
         }
     }.run, .{});
 }

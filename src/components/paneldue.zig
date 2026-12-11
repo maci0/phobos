@@ -860,7 +860,21 @@ fn integers(a: Allocator, values: []const u8) !Value {
     return .{ .array = array };
 }
 fn secondsLeft(value: f64) i64 {
+    // std.math.clamp maps NaN to the upper bound; a NaN estimate (progress
+    // already guarded > 0 at call sites, but duration/progress can be
+    // inf-inf) must read as 0, not ~292 years.
+    if (!std.math.isFinite(value)) return 0;
     return @intFromFloat(std.math.clamp(value, -9.22e18, 9.22e18));
+}
+
+test "secondsLeft: non-finite reads 0, huge estimates saturate" {
+    try testing.expectEqual(@as(i64, 0), secondsLeft(std.math.nan(f64)));
+    try testing.expectEqual(@as(i64, 0), secondsLeft(std.math.inf(f64)));
+    try testing.expectEqual(@as(i64, 0), secondsLeft(-std.math.inf(f64)));
+    try testing.expectEqual(@as(i64, 90), secondsLeft(90.9));
+    try testing.expectEqual(@as(i64, -90), secondsLeft(-90.9));
+    try testing.expect(secondsLeft(1e30) > 0);
+    try testing.expect(secondsLeft(-1e30) < 0);
 }
 extern "c" fn phobos_local_ctime(seconds: i64, buffer: [*]u8, capacity: usize) usize;
 
