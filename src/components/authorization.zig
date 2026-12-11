@@ -1279,6 +1279,14 @@ pub fn handleUserPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
+    // Creating an account is privileged: only the reserved principals may
+    // mint new users. A logged-in regular user must not create accounts
+    // (horizontal escalation to other identities). An absent identity is
+    // an internal caller (see handleUserDelete); network callers always
+    // carry the identity the transport authenticated.
+    if (currentUser(params)) |cur| {
+        if (!isPrivilegedUser(cur)) return error.Forbidden;
+    }
     return loginOrCreate(c, params, alloc, true);
 }
 
@@ -1287,7 +1295,13 @@ pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     c.mutex.lockUncancelable(c.io);
     errdefer c.mutex.unlock(c.io);
     const username = webreq.required([]const u8, params, "username") catch return error.InvalidParams;
+    // Only the reserved principals may delete another account; a regular
+    // user must not delete anyone (not even themselves — Moonraker has no
+    // self-delete route). An absent identity is an internal caller: the
+    // transports guarantee authentication before dispatch, so network
+    // callers always carry one.
     if (currentUser(params)) |cur| {
+        if (!isPrivilegedUser(cur)) return error.Forbidden;
         if (std.mem.eql(u8, cur, username)) return error.Forbidden;
     }
     if (isReservedUser(username)) return error.Forbidden;
@@ -1370,7 +1384,12 @@ pub fn handleGetApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
-    _ = params;
+    // The API key is the shared credential for the reserved principal;
+    // only that principal (or the trusted-IP identity) may read it. A
+    // regular user's JWT must not disclose or rotate it.
+    if (currentUser(params)) |cur| {
+        if (!isPrivilegedUser(cur)) return error.Forbidden;
+    }
     return .{ .string = try alloc.dupe(u8, &c.api_key) };
 }
 
@@ -1379,7 +1398,9 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
-    _ = params;
+    if (currentUser(params)) |cur| {
+        if (!isPrivilegedUser(cur)) return error.Forbidden;
+    }
     var raw: [16]u8 = undefined;
     try c.io.randomSecure(&raw);
     const new_key = std.fmt.bytesToHex(raw, .lower);
@@ -1424,6 +1445,14 @@ fn currentUser(params: std.json.Value) ?[]const u8 {
         },
         else => null,
     };
+}
+
+/// The reserved principals (`_API_KEY_USER_`, `_TRUSTED_USER_`) are the only
+/// identities allowed to administer accounts and the global API key. A
+/// logged-in regular user may only touch their own record (and, via
+/// `handlePasswordReset`, their own password).
+fn isPrivilegedUser(name: []const u8) bool {
+    return std.mem.eql(u8, name, api_user) or std.mem.eql(u8, name, trusted_user);
 }
 
 fn currentIp(params: std.json.Value) ?IpAddress {
@@ -2881,6 +2910,62 @@ test "registerAuthorization wires routes + jsonrpc methods" {
     try testing.expect(d.methods.get("access.post_api_key") != null);
     try testing.expect(d.methods.get("access.oneshot_token") != null);
     try testing.expect(d.methods.get("access.info") != null);
+}
+
+test "horizontal escalation: regular user cannot administer other accounts or the api key" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alice\",\"password\":\"secret\"}"), a);
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"bob\",\"password\":\"secret\"}"), a);
+
+    // A regular user (bob) minting a new account is denied.
+    try testing.expectError(error.Forbidden, handleUserPost(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"mallory\",\"password\":\"p\",\"_current_user\":\"bob\"}"),
+        a,
+    ));
+    try testing.expect(ctx.users.getPtr("mallory") == null);
+
+    // A regular user deleting another account, or themselves, is denied.
+    try testing.expectError(error.Forbidden, handleUserDelete(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"alice\",\"_current_user\":\"bob\"}"),
+        a,
+    ));
+    try testing.expectError(error.Forbidden, handleUserDelete(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"bob\",\"_current_user\":\"bob\"}"),
+        a,
+    ));
+    try testing.expect(ctx.users.getPtr("alice") != null);
+    try testing.expect(ctx.users.getPtr("bob") != null);
+
+    // A regular user cannot read or rotate the global API key.
+    try testing.expectError(error.Forbidden, handleGetApiKey(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"_current_user\":\"bob\"}"),
+        a,
+    ));
+    try testing.expectError(error.Forbidden, handlePostApiKey(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"_current_user\":\"bob\"}"),
+        a,
+    ));
+
+    // The reserved principals still can.
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"mallory\",\"password\":\"p\",\"_current_user\":\"_TRUSTED_USER_\"}"), a);
+    try testing.expect(ctx.users.getPtr("mallory") != null);
+    _ = try handleGetApiKey(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_API_KEY_USER_\"}"), a);
+    _ = try handlePostApiKey(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_API_KEY_USER_\"}"), a);
+    const deleted = try handleUserDelete(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"mallory\",\"_current_user\":\"_TRUSTED_USER_\"}"), a);
+    try testing.expectEqualStrings("user_deleted", deleted.object.get("action").?.string);
+    try testing.expect(ctx.users.getPtr("mallory") == null);
 }
 
 test "login auth_required=false on the route" {
