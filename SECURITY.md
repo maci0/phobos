@@ -5,3 +5,18 @@ or release, configuration, reproduction steps, and expected security impact.
 Do not include real credentials or disclose an unpatched vulnerability publicly.
 
 Reports should cover Phobos code. Report dependency defects to their maintainers.
+
+## Supported versions
+
+Only the current release in `build.zig.zon` (`version`) receives security
+fixes; older releases in `docs/releases/` are not patched unless a later
+release note says so. Upgrade to the current release to get a fix.
+
+## Deployment note (verified against code)
+
+The daemon listener (`[server] host`/`port`, default `127.0.0.1:7125`) is
+plaintext HTTP — there is no in-process TLS listener. Keep it on loopback or
+a trusted network, or front it with a TLS-terminating proxy. The datastore
+(`<data_path>/database/`, SQLite by default) holds password hashes, the API
+key, and JWT signing secrets without at-rest encryption; protect its
+permissions and backups accordingly. See `docs/THREAT_MODEL.md`.
