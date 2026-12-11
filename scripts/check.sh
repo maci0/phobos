@@ -49,6 +49,12 @@ if ! command -v vegeta >/dev/null 2>&1; then
     VEGETA_INSTALL_DIR="$REPO_ROOT/.scratch/toolchains/vegeta" scripts/install-vegeta.sh
     export PATH="$REPO_ROOT/.scratch/toolchains/vegeta:$PATH"
 fi
+# Never skip silently: if vegeta is still missing/wrong after the install
+# attempt, fail here naming it — otherwise test_metrics.py's skipif turns a
+# missing tool into a green gate that never ran the loadtest body-drain check.
+command -v vegeta >/dev/null 2>&1 || fail "vegeta not found after install attempt; loadtest test would skip. Install pinned Vegeta (scripts/install-vegeta.sh) and rerun."
+vegeta_version="$(vegeta --version 2>&1)"
+[[ "$vegeta_version" == *"Version: v12.13.0"* ]] || fail "vegeta version is $vegeta_version, expected v12.13.0 (pinned in scripts/install-vegeta.sh)."
 
 echo "==> shellcheck"
 # Every shell script in the tree, not a hand-maintained glob subset:
@@ -99,7 +105,10 @@ print("sbom sqlite entry OK:", ver, chash)
 PY
 
 echo "==> Python tests"
-uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=10
+# --durations=0 (all, not just 10): per-test times and every skip reason
+# reason land in the CI log, so a silently-gated test (e.g. vegeta missing,
+# test_metrics.py skipif) is visible instead of buried. Cost: log lines only.
+uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=0
 
 PYTHON_LINT_FILES=(
     tools/perf_harness/plot_perf.py
@@ -134,11 +143,14 @@ timeout 90 bash tools/perf_harness/tests/smoke.sh
 
 echo "==> API coverage (upstream + Forge-X) and generated table"
 export PYTHONPATH="$REPO_ROOT/tools"
-zig build -Doptimize=Debug -j2
+# No -j cap: zig defaults to all cores; the old -j2 measured 12-23% slower
+# cold on a 4-core runner with no recorded rationale (single-TU SQLite
+# still bounds the gain). Drop the cap; memory stays bounded by --maxrss if set.
+zig build -Doptimize=Debug
 echo "==> default install set is exactly the declared deliverable"
 rm -rf -- .scratch/ci-install-check
 mkdir -p -- .scratch/ci-install-check
-zig build -Doptimize=Debug -j2 --prefix .scratch/ci-install-check >/dev/null
+zig build -Doptimize=Debug --prefix .scratch/ci-install-check >/dev/null
 installed=$(cd .scratch/ci-install-check && find . -type f | LC_ALL=C sort)
 expected='./bin/phobos'
 if [[ "$installed" != "$expected" ]]; then

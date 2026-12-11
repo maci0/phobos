@@ -19,7 +19,8 @@ DUMP="${REPO_ROOT}/.scratch/api-dump.json"
 FORGE_DUMP="${REPO_ROOT}/.scratch/forge-x-dump.json"
 
 echo "==> Building phobos..."
-(cd "${REPO_ROOT}" && zig build -Doptimize=Debug -j2)
+# No -j cap: zig defaults to all cores (see scripts/check.sh rationale).
+(cd "${REPO_ROOT}" && zig build -Doptimize=Debug)
 
 echo "==> Running phobos --dump-api..."
 mkdir -p "${REPO_ROOT}/.scratch"
