@@ -327,12 +327,28 @@ pub const AnnouncementsCtx = struct {
     fn refreshLocalFeeds(self: *AnnouncementsCtx, arena: std.mem.Allocator, names: []const []const u8) !bool {
         const io = self.io orelse return false;
         const data_path = self.data_path orelse return false;
+        // Prune mtimes for feeds no longer subscribed: a deleted feed is
+        // removed in handleDeleteFeed, but a feed dropped from config (or a
+        // never-subscribed name passed to update) would otherwise retain a
+        // gpa-owned key forever. Live subscriptions are capped by max_feeds.
+        {
+            var it = self.local_mtimes.iterator();
+            while (it.next()) |entry| {
+                if (self.hasFeed(entry.key_ptr.*)) continue;
+                self.gpa.free(entry.key_ptr.*);
+                _ = self.local_mtimes.remove(entry.key_ptr.*);
+                it = self.local_mtimes.iterator();
+            }
+        }
         const folder = try std.fs.path.join(arena, &.{ data_path, "development", "announcements" });
         try std.Io.Dir.cwd().createDirPath(io, folder);
         var index: ?EntryIndex = null;
         var changed = false;
         for (names) |name| {
             if (name.len == 0 or std.mem.findAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            // Only track subscribed feeds: an arbitrary name from an update
+            // request must not grow local_mtimes (see prune above).
+            if (!self.hasFeed(name)) continue;
             const filename = try arena.print("{s}.xml", .{name});
             const path = try std.fs.path.join(arena, &.{ folder, filename });
             var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue;

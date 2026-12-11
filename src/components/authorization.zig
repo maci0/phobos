@@ -955,6 +955,11 @@ fn loginThrottled(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now
             }
         }
         entry.shrinkRetainingCapacity(kept);
+        if (kept == 0) {
+            // Window expired: drop the bucket so its key + ArrayList
+            // capacity are freed instead of retained until capacity eviction.
+            dropFailureBucket(c, key);
+        }
         if (kept >= max_login_failures) throttled = true;
     }
     return throttled;
