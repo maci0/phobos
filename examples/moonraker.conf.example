@@ -6,8 +6,7 @@
 # There is no environment-variable configuration surface; HOME is used only
 # to expand `~/...` paths and MQTT credential templates.
 # A present-but-invalid value for a validated key fails startup; an absent
-# key keeps its default. One exception: an out-of-range
-# http_header_timeout falls back to the 60 s default. Unknown keys are
+# key keeps its default. Unknown keys are
 # ignored silently (Moonraker configparser parity) — check spelling.
 # Secrets: never commit real values. MQTT credentials belong in the
 # separate data-path secrets file referenced by templates such as
@@ -27,13 +26,15 @@ use_xheaders: true
 # WebSocket connection limit (default 50). Must be positive; 0 or negative
 # fails startup.
 max_websocket_connections: 50
-# Seconds allowed to receive one HTTP request head (default 60, max 3600).
-# Lower values blunt slow-loris clients pinning connection slots.
+# Seconds allowed to receive one HTTP request head (default 60, range
+# 1..3600; out-of-range fails startup). Lower values blunt slow-loris
+# clients pinning connection slots.
 http_header_timeout: 60
 
 [authorization]
 # Authenticate trusted IPs without login. Keep narrow (loopback/LAN CIDR
-# or single IPs, space/comma separated). Empty = no trusted clients.
+# or single IPs, space/comma separated). Default when absent: 127.0.0.1
+# only. Present-but-empty = no trusted clients (everyone must log in).
 trusted_clients: 127.0.0.1
 # Require login even from trusted IPs once a real user exists (default false).
 force_logins: false

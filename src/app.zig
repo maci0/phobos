@@ -1047,11 +1047,11 @@ pub const App = struct {
         } else |err| if (err != error.NoOption) return err;
         if (cfg.getInt("server", "http_header_timeout")) |n| {
             // Seconds, bounded: below 1 s would race real clients, above the
-            // old 3600 s Tornado default reopens the slow-loris pin.
-            self.http_header_timeout = if (n >= 1 and n <= 3600)
-                .fromSeconds(@intCast(n))
-            else
-                http_transport.default_http_header_timeout;
+            // old 3600 s Tornado default reopens the slow-loris pin. A
+            // present-but-out-of-range value fails startup like every other
+            // validated key; silently keeping the default inverts intent.
+            if (n < 1 or n > 3600) return error.InvalidValue;
+            self.http_header_timeout = .fromSeconds(@intCast(n));
         } else |err| if (err != error.NoOption) return err;
 
         if (cfg.get("server", "klippy_uds_address")) |uds| {
@@ -2398,7 +2398,7 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     try std.testing.expectEqual(@as(i64, 120), app.httpServer(aio).http_header_timeout.toSeconds());
 }
 
-test "http_header_timeout out of range falls back to the bounded default" {
+test "http_header_timeout out of range fails startup instead of silently changing the bound" {
     const aio = std.testing.io;
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "[server]\nhttp_header_timeout: 0\n", "[server]\nhttp_header_timeout: 99999\n", "[server]\nhttp_header_timeout: -3\n" }) |data| {
@@ -2409,8 +2409,22 @@ test "http_header_timeout out of range falls back to the bounded default" {
         defer alloc.free(path);
         var app = try testApp(alloc, aio, &tmp);
         defer app.deinit(aio);
-        try app.setConfig(aio, path);
+        try std.testing.expectError(error.InvalidValue, app.setConfig(aio, path));
         try std.testing.expectEqual(http_transport.default_http_header_timeout.toSeconds(), app.http_header_timeout.toSeconds());
+    }
+    // Both bounds are accepted verbatim.
+    for ([_]i64{ 1, 3600 }) |secs| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buf: [64]u8 = undefined;
+        const data = try std.mem.print(&buf, "[server]\nhttp_header_timeout: {d}\n", .{secs});
+        try tmp.dir.writeFile(aio, .{ .sub_path = "edge.cfg", .data = data });
+        const path = try tmp.dir.realPathFileAlloc(aio, "edge.cfg", alloc);
+        defer alloc.free(path);
+        var app = try testApp(alloc, aio, &tmp);
+        defer app.deinit(aio);
+        try app.setConfig(aio, path);
+        try std.testing.expectEqual(secs, app.http_header_timeout.toSeconds());
     }
 }
 

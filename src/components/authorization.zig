@@ -521,8 +521,11 @@ pub const User = struct {
 // ---------------------------------------------------------------------------
 
 pub const TrustedConfig = struct {
-    /// Exact IPs (v4/v6) that are trusted.
-    ips: []const IpAddress = &.{},
+    /// Exact IPs (v4/v6) that are trusted. Defaults to loopback v4,
+    /// matching Moonraker's `trusted_clients` default and the value
+    /// `buildConfigDefaults` reports in `server.config`; a configured
+    /// `[authorization] trusted_clients` replaces this table wholesale.
+    ips: []const IpAddress = &.{.{ .ip4 = .loopback(1) }},
     /// CIDR ranges: (network address, prefix bits).
     ranges: []const Cidr = &.{},
 
@@ -739,7 +742,10 @@ pub const AuthCtx = struct {
             switch (parsed) {
                 .ip => |ip| try ips.append(self.gpa, ip),
                 .cidr => |cidr| try ranges.append(self.gpa, cidr),
-                .domain => {},
+                // A hostname entry looks configured but can never match:
+                // warn (like an invalid entry) instead of silently
+                // dropping a trust the operator believes is in effect.
+                .domain => std.debug.print("phobos: warning: [authorization]: trusted_clients domain '{s}' ignored (hostnames are not resolved)\n", .{entry}),
             }
         }
         const ip_slice = try ips.toOwnedSlice(self.gpa);
@@ -2651,6 +2657,26 @@ test "createOneshot frees the username when storing the token fails" {
     failing.fail_index = failing.alloc_index + 1;
     try testing.expectError(error.OutOfMemory, ctx.createOneshot(try parseIp("127.0.0.1"), "alice", 1000));
     try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+}
+
+test "default trusted_clients is loopback only and a configured list replaces it" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    // No config applied (the server.config reported default): loopback
+    // passes, a remote address does not.
+    const loop = authenticateRequest(&ctx, testing.allocator, .HTTP, .{ .remote_ip = "127.0.0.1" }, true);
+    try testing.expect(loop == .user);
+    try testing.expectEqualStrings(trusted_user, loop.user);
+    try testing.expect(authenticateRequest(&ctx, testing.allocator, .HTTP, .{ .remote_ip = "8.8.8.8" }, true) == .unauthorized);
+    // A present-but-empty/remote-only list replaces the default wholesale:
+    // loopback is no longer trusted.
+    try ctx.setTrustedClients("10.0.0.0/8");
+    try testing.expect(authenticateRequest(&ctx, testing.allocator, .HTTP, .{ .remote_ip = "127.0.0.1" }, true) == .unauthorized);
+    try testing.expect(authenticateRequest(&ctx, testing.allocator, .HTTP, .{ .remote_ip = "10.1.2.3" }, true) == .user);
+    try ctx.setTrustedClients("");
+    try testing.expect(authenticateRequest(&ctx, testing.allocator, .HTTP, .{ .remote_ip = "127.0.0.1" }, true) == .unauthorized);
 }
 
 test "authenticateRequest waits for a handler holding the auth lock" {
