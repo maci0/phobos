@@ -147,7 +147,7 @@ assert the scanner never crashes and degrades to `<dynamic>` or skips the input.
 
 ## Counts at the pinned baseline
 
-Scanned `vendor/moonraker` (`0.10.1.dev20+g9008485`, commit `900848584374`):
+Scanned `vendor/moonraker` (`0.11.1.dev11+g73e8d79`, commit `73e8d797660c`):
 
 | Surface | Count |
 | --- | --- |

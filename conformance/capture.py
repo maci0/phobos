@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Golden capture harness for the phobos conformance oracle.
 
-Boots stock Moonraker (vendored, commit 9008485) **without Klippy**, sends a
+Boots stock Moonraker (vendored, commit 73e8d79) **without Klippy**, sends a
 scripted sequence of HTTP REST + HTTP JSON-RPC + WebSocket JSON-RPC requests,
 captures the ordered response+notification stream, and writes the result as
 JSON golden files under ``conformance/golden/``.
@@ -111,12 +111,12 @@ class OracleCapture:
 
         # Use `uv run` so Moonraker's Python dependencies are available without
         # requiring a system-wide installation. The --with pin matches the
-        # version in Moonraker's lockfile at the vendored commit (9008485);
+        # version in Moonraker's lockfile at the vendored commit (73e8d79);
         # bump it with that checkout, never leave it floating.
         self.proc = subprocess.Popen(
             [
                 "uv", "run",
-                "--with", "importlib-metadata==8.7.0",
+                "--with", "importlib-metadata==9.0.0",
                 "python", "-m", "moonraker",
                 "-c", str(cfg_path),
                 "-l", str(log_path),
@@ -266,7 +266,7 @@ class OracleCapture:
         """Write the capture stream as a golden JSON file."""
         outdir.mkdir(parents=True, exist_ok=True)
         golden = {
-            "moonraker_commit": "9008485",
+            "moonraker_commit": "73e8d79",
             "port": self.port,
             "stream": self.stream,
         }
@@ -281,9 +281,9 @@ async def run_sequence(cap: OracleCapture) -> None:
     """Execute the comprehensive request sequence against the running Moonraker.
 
     Only includes methods validated against the pinned vendored Moonraker
-    (commit 9008485).  Newer components (sensor, spoolman, notifier, wled,
-    td1, device_power, update_manager, octoprint_compat) are not present in
-    the pinned commit and are excluded from the golden capture.
+    (commit 73e8d79).  Components the minimal config does not load (sensor,
+    spoolman, notifier, wled, td1, power, update_manager, octoprint_compat)
+    are excluded from the golden capture.
     """
 
     # ── Phase 1: HTTP REST read-only endpoints ──

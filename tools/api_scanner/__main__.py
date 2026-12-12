@@ -35,7 +35,7 @@ def _require_source(source: str) -> bool:
     sys.stderr.write(
         f"source not found: {source} (expected the Moonraker checkout; "
         "clone it with: git clone https://github.com/Arksine/moonraker "
-        "vendor/moonraker && git -C vendor/moonraker checkout 900848584374)\n"
+        "vendor/moonraker && git -C vendor/moonraker checkout 73e8d797660c)\n"
     )
     return False
 
