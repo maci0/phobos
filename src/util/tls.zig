@@ -87,6 +87,15 @@ pub fn deinit(gpa: std.mem.Allocator, t: *State) void {
     gpa.destroy(t);
 }
 
+/// Point the underlying net reader/writer at `io`. Call after a handshake
+/// that ran through a short-lived adapter (e.g. a deadline): the TLS
+/// client's interface pointers stay valid, only the socket-facing handle
+/// changes, exactly as `WsClient.enableHeartbeat` swaps it.
+pub fn rebindIo(state: *State, io: Io) void {
+    state.net_reader.io = io;
+    state.net_writer.io = io;
+}
+
 pub fn flush(state: *State) !void {
     try state.client.writer.flush();
     try state.net_writer.interface.flush();

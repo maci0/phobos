@@ -1373,7 +1373,7 @@ fn buildMetadata(io: std.Io, gpa: std.mem.Allocator, response_alloc: std.mem.All
     // PrusaSlicer/Orca/Bambu files carry their config block at the end, so
     // also scan the footer for est-time/filament/height/temps.
     const header_text = try readFileHeader(io, alloc, file, st.size);
-    const footer_text = readFileFooter(io, alloc, file, st.size);
+    const footer_text = try readFileFooter(io, alloc, file, st.size);
     const meta = gcode_metadata.parseFull(alloc, header_text, footer_text);
 
     try obj.put(alloc, "slicer", .{ .string = meta.slicer orelse "Unknown" });
@@ -1439,18 +1439,13 @@ fn readFileHeader(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, size:
 /// Read the last `footer_max_bytes` of a file of `size` bytes (slicer config
 /// block for PrusaSlicer/Orca/Bambu). Returns "" when the file is no larger
 /// than the header window (the header already covers it).
-fn readFileFooter(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, size: u64) []u8 {
+fn readFileFooter(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, size: u64) ![]u8 {
     if (size <= header_max_bytes) return ""; // header already has the whole file
     const n: usize = @intCast(@min(size, @as(u64, footer_max_bytes)));
-    const buf = alloc.alloc(u8, n) catch return "";
-    const got = file.readPositionalAll(io, buf, size - n) catch {
-        alloc.free(buf);
-        return "";
-    };
-    return alloc.realloc(buf, got) catch {
-        alloc.free(buf);
-        return "";
-    };
+    const buf = try alloc.alloc(u8, n);
+    errdefer alloc.free(buf);
+    const got = try file.readPositionalAll(io, buf, size - n);
+    return try alloc.realloc(buf, got);
 }
 
 /// A deterministic uuid-shaped string derived from the filename (NOT a parsed

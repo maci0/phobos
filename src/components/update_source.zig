@@ -111,7 +111,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
     if (system_on) try list.append(arena, default_sources[0]);
     try list.appendSlice(arena, default_sources[1..]);
 
-    const names = cfg.sectionNames(arena) catch return list.items;
+    const names = try cfg.sectionNames(arena);
     const prefix = "update_manager ";
     for (names) |sect| {
         if (!std.mem.startsWith(u8, sect, prefix)) continue;

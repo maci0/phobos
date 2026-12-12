@@ -38,6 +38,8 @@ const mqtt_client = @import("mqtt_client.zig");
 const mqtt_proto = @import("mqtt_proto.zig");
 const mqtt_status = @import("mqtt_status.zig");
 const connections = @import("../server/connections.zig");
+const deadline_writer = @import("../util/deadline_writer.zig");
+const socket_deadline = @import("../util/socket_deadline.zig");
 
 const Registry = registry.Registry;
 const Io = std.Io;
@@ -59,6 +61,9 @@ const timeout_s_max: f64 = std.time.s_per_day;
 /// Best-effort offline publication must not delay shutdown behind broker I/O.
 const shutdown_timeout: Io.Duration = .fromSeconds(1);
 const subscription_timeout: Io.Duration = .fromSeconds(5);
+/// Broker CONNECT/handshake/write budget, matching announcements
+/// connect_timeout and the Klippy write deadline.
+const connect_timeout: Io.Duration = deadline_writer.write_timeout;
 const local_transports = [_]registry.TransportType{ .HTTP, .WEBSOCKET, .INTERNAL };
 const scientific_min: f64 = 1e-4;
 const scientific_max: f64 = 1e16;
@@ -344,10 +349,12 @@ pub const MqttCtx = struct {
         const client = try self.gpa.create(MqttClient);
         errdefer self.gpa.destroy(client);
         const opts = self.connectOptions(cfg);
+        var deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = connect_timeout, .clock = .awake }) } };
+        const cio = deadline.io();
         client.* = if (cfg.enable_tls)
-            try MqttClient.connectTls(self.gpa, io, cfg.address, cfg.port, opts, .{ .host = cfg.address })
+            try MqttClient.connectTlsBounded(self.gpa, cio, io, cfg.address, cfg.port, opts, .{ .host = cfg.address })
         else
-            try MqttClient.connect(self.gpa, io, cfg.address, cfg.port, opts);
+            try MqttClient.connectBounded(self.gpa, cio, io, cfg.address, cfg.port, opts);
         errdefer client.deinit();
         client.on_publish = onPublish;
         client.on_publish_ctx = self;

@@ -29,6 +29,9 @@ pub const max_pending = proto.receive_maximum;
 
 pub const MqttClient = struct {
     gpa: std.mem.Allocator,
+    /// I/O stored for steady-state use. When the handshake ran through a
+    /// caller-supplied deadline adapter, this is the underlying handle
+    /// (see `connectInner`), never the short-lived adapter userdata.
     io: Io,
     stream: net.Stream,
     protocol: proto.Protocol = .v311,
@@ -77,7 +80,22 @@ pub const MqttClient = struct {
         port: u16,
         opts: proto.ConnectOptions,
     ) !MqttClient {
-        return connectInner(gpa, io, host, port, opts, null);
+        return connectInner(gpa, io, io, host, port, opts, null);
+    }
+
+    /// Like `connect`, but the handshake runs through `handshake_io`
+    /// (e.g. a deadline adapter) while the returned client stores
+    /// `steady_io` for all post-handshake I/O. Use when `handshake_io`
+    /// wraps a handle whose userdata must not outlive the handshake.
+    pub fn connectBounded(
+        gpa: std.mem.Allocator,
+        handshake_io: Io,
+        steady_io: Io,
+        host: []const u8,
+        port: u16,
+        opts: proto.ConnectOptions,
+    ) !MqttClient {
+        return connectInner(gpa, handshake_io, steady_io, host, port, opts, null);
     }
 
     /// Like `connect`, but wraps the transport in TLS (MQTT over TLS, e.g. port
@@ -90,12 +108,27 @@ pub const MqttClient = struct {
         opts: proto.ConnectOptions,
         tls_opts: TlsOpts,
     ) !MqttClient {
-        return connectInner(gpa, io, host, port, opts, tls_opts);
+        return connectInner(gpa, io, io, host, port, opts, tls_opts);
+    }
+
+    /// TLS variant of `connectBounded`: handshake through `handshake_io`,
+    /// steady-state through `steady_io`.
+    pub fn connectTlsBounded(
+        gpa: std.mem.Allocator,
+        handshake_io: Io,
+        steady_io: Io,
+        host: []const u8,
+        port: u16,
+        opts: proto.ConnectOptions,
+        tls_opts: TlsOpts,
+    ) !MqttClient {
+        return connectInner(gpa, handshake_io, steady_io, host, port, opts, tls_opts);
     }
 
     fn connectInner(
         gpa: std.mem.Allocator,
         io: Io,
+        steady_io: Io,
         host: []const u8,
         port: u16,
         opts: proto.ConnectOptions,
@@ -112,11 +145,11 @@ pub const MqttClient = struct {
 
         var self: MqttClient = .{
             .gpa = gpa,
-            .io = io,
+            .io = steady_io,
             .stream = stream,
             .protocol = opts.protocol,
             .reader_buf = reader_buf,
-            .rdr = stream.reader(io, reader_buf),
+            .rdr = stream.reader(steady_io, reader_buf),
         };
         // On any handshake-failure return below, release the socket + the
         // (possibly grown) body scratch. These do NOT fire on the success path
@@ -139,6 +172,9 @@ pub const MqttClient = struct {
         if (try proto.parseConnack(opts.protocol, pkt) != .accepted) return error.ConnectionRejected;
         if (opts.clean_session and pkt.body[0] != 0) return error.MalformedPacket;
         if (opts.protocol == .v5) self.limits = try proto.properties(pkt.body, 2, .connack);
+        // Handshake (incl. TLS) done: steady-state socket I/O must not
+        // retain a short-lived deadline adapter as userdata.
+        if (self.tls) |tls_state| tls_transport.rebindIo(tls_state, steady_io);
         return self;
     }
 
