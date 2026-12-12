@@ -448,7 +448,17 @@ pub const Dispatcher = struct {
 
         var scoped_caller = caller;
         if (!std.mem.startsWith(u8, method, "connection.")) scoped_caller.connection_id = null;
-        var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, std.mem.startsWith(u8, method, "access."));
+        // Identity is injected for access.* plus the database backup/restore
+        // lifecycle, whose handlers gate destructive operations on the
+        // privileged principals (same set as account/API-key admin). Every
+        // other method gets the key stripped, so a client cannot spoof it:
+        // requestParams always drops the client-supplied value first.
+        const injects_identity = std.mem.startsWith(u8, method, "access.") or
+            std.mem.eql(u8, method, "server.database.post_backup") or
+            std.mem.eql(u8, method, "server.database.delete_backup") or
+            std.mem.eql(u8, method, "server.database.restore") or
+            std.mem.eql(u8, method, "server.database.compact");
+        var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, injects_identity);
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
             logFault(caller.transport, method, err, reply);

@@ -161,9 +161,15 @@ else:
     # daemon then refuses too when a live NOT NULL column without a
     # default (incl. the tables' instance_id) is absent from the
     # backup or a generated column is required, because its by-name
-    # copy could not supply them. The verifier has no live schema to
-    # probe, so it names those known-required columns directly: a
-    # backup the daemon would refuse must not verify clean.
+    # copy could not supply them (tableCanCopyByName: NOT NULL with
+    # no default and not INTEGER PRIMARY KEY / generated). The
+    # verifier has no live schema to probe — the live schema is a
+    # Moonraker database this verifier does not open — so it names
+    # the known-required columns directly (job_history.instance_id,
+    # job_totals.instance_id — both NOT NULL with no default in
+    # migrated Moonraker schemas; see sqlite_store.zig fixtures): a
+    # backup the daemon would refuse must not verify clean. If a
+    # future live schema adds another, extend this set.
     for table, required in (
         ("job_history", {"job_id", "user", "filename", "status", "start_time",
                          "end_time", "print_duration", "total_duration",

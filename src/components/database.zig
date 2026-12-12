@@ -44,6 +44,7 @@ const DataStore = ds.DataStore;
 const jsonrpc = @import("../jsonrpc.zig");
 const clock_util = @import("../util/clock.zig");
 const dir_sync = @import("../util/dir_sync.zig");
+const authorization = @import("authorization.zig");
 
 // ---------------------------------------------------------------------------
 // Namespace access policy (mirrors database.py defaults)
@@ -484,8 +485,27 @@ fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, 
 // /server/database/compact (POST)
 // ---------------------------------------------------------------------------
 
+/// Destructive database-lifecycle operations (delete backup, restore,
+/// compact) require a privileged principal (shared API key or trusted-IP
+/// identity), the same set that administers accounts and the API key
+/// (`authorization.isPrivilegedUser`). Any other authenticated user is
+/// refused: a stolen low-privilege credential must not be able to delete
+/// every backup or replace `authorized_users` wholesale via restore
+/// (see docs/BACKUP_RESTORE.md "Same credentials" and THREAT_MODEL T13).
+/// An absent identity is an internal caller (transports guarantee
+/// authentication before dispatch and inject identity for these methods;
+/// direct in-process/unit callers carry none) and stays allowed, matching
+/// the account-admin handlers. Backup *creation* stays open to any
+/// authenticated caller: it only reads.
+fn requirePrivilegedForDestructive(params: std.json.Value) !void {
+    if (authorization.currentUser(params)) |cur| {
+        if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
+    }
+}
+
 pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try requirePrivilegedForDestructive(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot compact database while printing");
@@ -739,6 +759,7 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u
 }
 
 fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    try requirePrivilegedForDestructive(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     const filename = try webreq.required([]const u8, params, "filename");
@@ -765,6 +786,7 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
 
 pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    try requirePrivilegedForDestructive(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot restore database while printing");
@@ -1290,6 +1312,38 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
         if (std.mem.startsWith(u8, b.string, "pre-restore-")) pre_count += 1;
     }
     try testing.expectEqual(@as(usize, 2), pre_count);
+}
+
+test "destructive backup lifecycle requires a privileged principal" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
+    // Backup creation stays open to any authenticated user (read-only).
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\",\"_current_user\":\"alice\"}"), a);
+    // A regular user cannot delete backups, restore over the live store,
+    // or compact: refusal must precede any mutation.
+    try testing.expectError(error.Forbidden, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\",\"_current_user\":\"alice\"}"), a));
+    try testing.expectError(error.Forbidden, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_current_user\":\"alice\"}"), a));
+    try testing.expectError(error.Forbidden, handleCompact(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"alice\"}"), a));
+    try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
+    const listed = try handleList(@ptrCast(&ctx), .null, a);
+    try testing.expectEqual(@as(usize, 1), listed.object.get("backups").?.array.items.len);
+    // Reserved principals may do all three.
+    _ = try handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_current_user\":\"_API_KEY_USER_\"}"), a);
+    _ = try handleCompact(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_TRUSTED_USER_\"}"), a);
+    const del = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\",\"_current_user\":\"_API_KEY_USER_\"}"), a);
+    try testing.expectEqualStrings("bak1", del.object.get("filename").?.string);
+    // Absent identity (internal caller) stays allowed, as on account admin.
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak2\",\"_method\":\"POST\"}"), a);
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak2\",\"_method\":\"DELETE\"}"), a);
 }
 
 test "backup filename validation rejects staging-suffixed and path names" {

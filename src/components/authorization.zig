@@ -1428,7 +1428,7 @@ pub fn handleOneshot(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 pub const current_user_key = "_current_user";
 pub const current_ip_key = "_remote_ip";
 
-fn currentUser(params: std.json.Value) ?[]const u8 {
+pub fn currentUser(params: std.json.Value) ?[]const u8 {
     return switch (params) {
         .object => |o| switch (o.get(current_user_key) orelse return null) {
             .string => |s| if (s.len == 0) null else s,
@@ -1442,7 +1442,7 @@ fn currentUser(params: std.json.Value) ?[]const u8 {
 /// identities allowed to administer accounts and the global API key. A
 /// logged-in regular user may only touch their own record (and, via
 /// `handlePasswordReset`, their own password).
-fn isPrivilegedUser(name: []const u8) bool {
+pub fn isPrivilegedUser(name: []const u8) bool {
     return std.mem.eql(u8, name, api_user) or std.mem.eql(u8, name, trusted_user);
 }
 

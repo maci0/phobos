@@ -441,8 +441,14 @@ pub fn handleParsed(
         const qp = queryParams(alloc, target) catch |err| return fileErrResponse(alloc, err);
         if (qp == .object) src = qp.object;
     }
-    // `_method` for every route; the caller's user and address for access.*.
-    var params = try jsonrpc.requestParams(alloc, src, verb, caller, std.mem.startsWith(u8, path, "/access/"));
+    // `_method` for every route; the caller's identity for access.* and for
+    // the database backup/restore lifecycle (handlers there gate destructive
+    // operations on the privileged principals).
+    const injects_identity = std.mem.startsWith(u8, path, "/access/") or
+        std.mem.eql(u8, path, "/server/database/backup") or
+        std.mem.eql(u8, path, "/server/database/restore") or
+        std.mem.eql(u8, path, "/server/database/compact");
+    var params = try jsonrpc.requestParams(alloc, src, verb, caller, injects_identity);
     if (pattern) |m| try params.object.put(alloc, m.name, .{ .string = m.value });
 
     // Run the handler under the serialized core. `Core.run` needs a

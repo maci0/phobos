@@ -103,7 +103,8 @@ snapshot of an emptied store is how an accidental restore is undone.)
 POST /server/database/restore  {"filename": "<backup name>"}
 ```
 
-Refused while printing. Refused with `NotFound` before anything is
+Privileged principals only (see Failure domains); refused for regular
+users and while printing. Refused with `NotFound` before anything is
 snapshotted if `filename` does not name an existing backup file, so a
 mistyped restore mints no snapshot and prunes nothing. Before
 overwriting anything, phobos snapshots
@@ -173,14 +174,22 @@ remove or preserve sidecars deliberately, as in step 2.
   and every local backup together. The mitigation is operator copying
   `backup/database/`, `config/` and file roots off-device; phobos has
   no off-device transfer.
-- **Same credentials:** anyone who can call the backup/delete/restore
-  API or read the data directory can delete backups. There is no
-  immutability, versioning or separate-account copy. All three
-  operations — backup creation, backup *deletion*, and *restore* —
-  are available to any **authenticated** caller, including a stolen
-  non-privileged API key: the API key alone can delete every local
-  backup (but cannot read the secrets inside the backup files, which
-  are `0600`).
+- **Same credentials:** deleting a backup, restoring one, and
+  compacting the database require a **privileged** principal — the
+  shared API key (`_API_KEY_USER_`) or a trusted-IP identity
+  (`_TRUSTED_USER_`), the same set that administers accounts and the
+  API key. A regular authenticated user's JWT is refused (`Forbidden`)
+  for those three operations; backup *creation* stays open to any
+  authenticated caller (read-only). Internal in-process callers carry
+  no identity and stay allowed. That narrows, but does not remove,
+  the blast radius: a stolen API key or a trusted-IP session can
+  still delete every local backup and restore a planted file over
+  `authorized_users`. There is no immutability, versioning or
+  separate-account copy, and phobos cannot read the secrets inside
+  backup files for you — they are `0600`, so other local users cannot,
+  but the privileged caller above is the daemon's own user anyway.
+  Copy backups off-device under separate credentials to survive
+  either.
 - **No point-in-time recovery:** restores are whole-database snapshots.
   Hours of logical corruption (bad writes accepted between backups)
   can only be rolled back to the newest backup, losing everything
