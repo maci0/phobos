@@ -4,6 +4,7 @@ const Io = std.Io;
 const net = Io.net;
 const tls = std.crypto.tls;
 const Certificate = std.crypto.Certificate;
+const socket_deadline = @import("socket_deadline.zig");
 
 /// TLS transport options for `connectTls`. When `insecure` is set, the server
 /// certificate is accepted as a self-signed cert with no host verification
@@ -28,7 +29,9 @@ pub const State = struct {
     client: tls.Client = undefined,
 };
 
-pub fn connect(gpa: std.mem.Allocator, io: Io, stream: net.Stream, to: Options) !*State {
+/// Run the TLS handshake on `stream`, failing once `timeout` expires.
+/// Post-handshake I/O is unbounded.
+pub fn connect(gpa: std.mem.Allocator, io: Io, stream: net.Stream, to: Options, timeout: Io.Timeout) !*State {
     const t = try gpa.create(State);
     errdefer gpa.destroy(t);
     const min = tls.Client.min_buffer_len;
@@ -48,8 +51,9 @@ pub fn connect(gpa: std.mem.Allocator, io: Io, stream: net.Stream, to: Options) 
         .net_reader = undefined,
         .net_writer = undefined,
     };
-    t.net_reader = stream.reader(io, t.nrbuf);
-    t.net_writer = stream.writer(io, t.nwbuf);
+    var deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = timeout };
+    t.net_reader = stream.reader(deadline.io(), t.nrbuf);
+    t.net_writer = stream.writer(deadline.io(), t.nwbuf);
 
     var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
     try io.randomSecure(&entropy);
@@ -81,6 +85,9 @@ pub fn connect(gpa: std.mem.Allocator, io: Io, stream: net.Stream, to: Options) 
         options.ca = .{ .bundle = .{ .gpa = gpa, .io = io, .lock = &lock, .bundle = &bundle } };
     }
     t.client = try tls.Client.init(&t.net_reader.interface, &t.net_writer.interface, options);
+    // `deadline` dies on return; the client's interface pointers stay valid.
+    t.net_reader.io = io;
+    t.net_writer.io = io;
     return t;
 }
 
@@ -92,10 +99,8 @@ pub fn deinit(gpa: std.mem.Allocator, t: *State) void {
     gpa.destroy(t);
 }
 
-/// Point the underlying net reader/writer at `io`. Call after a handshake
-/// that ran through a short-lived adapter (e.g. a deadline): the TLS
-/// client's interface pointers stay valid, only the socket-facing handle
-/// changes, exactly as `WsClient.enableHeartbeat` swaps it.
+/// Point the underlying net reader/writer at `io`, e.g. a deadline adapter
+/// for a bounded exchange. The TLS client's interface pointers stay valid.
 pub fn rebindIo(state: *State, io: Io) void {
     state.net_reader.io = io;
     state.net_writer.io = io;
@@ -153,7 +158,7 @@ test "fuzz connect fails closed on arbitrary peer handshake bytes" {
             peer.interface.writeAll(payload[0..payload_len]) catch return;
             peer.interface.flush() catch return;
             server_stream.shutdown(io, .send) catch {};
-            if (connect(alloc, io, client_stream, .{ .host = "localhost", .ca_path = null })) |state| {
+            if (connect(alloc, io, client_stream, .{ .host = "localhost", .ca_path = null }, .none)) |state| {
                 deinit(alloc, state);
                 return error.TestUnexpectedResult;
             } else |_| {}

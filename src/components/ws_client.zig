@@ -115,7 +115,7 @@ pub const WsClient = struct {
         };
         self.reader = stream.reader(io, self.rbuf);
         self.writer = stream.writer(io, self.wbuf);
-        if (tls_opts) |opts| self.tls = try tls_transport.connect(gpa, io, stream, opts);
+        if (tls_opts) |opts| self.tls = try tls_transport.connect(gpa, io, stream, opts, .none);
         errdefer if (self.tls) |t| tls_transport.deinit(gpa, t);
         try self.handshake(host, port, path);
         return self;

@@ -13,6 +13,7 @@ const proto = @import("mqtt_proto.zig");
 const net = std.Io.net;
 const Io = std.Io;
 
+const socket_deadline = @import("../util/socket_deadline.zig");
 const tls_transport = @import("../util/tls.zig");
 pub const TlsOpts = tls_transport.Options;
 const TlsState = tls_transport.State;
@@ -29,9 +30,6 @@ pub const max_pending = proto.receive_maximum;
 
 pub const MqttClient = struct {
     gpa: std.mem.Allocator,
-    /// I/O stored for steady-state use. When the handshake ran through a
-    /// caller-supplied deadline adapter, this is the underlying handle
-    /// (see `connectInner`), never the short-lived adapter userdata.
     io: Io,
     stream: net.Stream,
     protocol: proto.Protocol = .v311,
@@ -80,22 +78,21 @@ pub const MqttClient = struct {
         port: u16,
         opts: proto.ConnectOptions,
     ) !MqttClient {
-        return connectInner(gpa, io, io, host, port, opts, null);
+        return connectInner(gpa, io, .none, host, port, opts, null);
     }
 
-    /// Like `connect`, but the handshake runs through `handshake_io`
-    /// (e.g. a deadline adapter) while the returned client stores
-    /// `steady_io` for all post-handshake I/O. Use when `handshake_io`
-    /// wraps a handle whose userdata must not outlive the handshake.
+    /// Like `connect`, but the CONNECT/CONNACK handshake fails with
+    /// `error.ReadFailed`/`WriteFailed` once `timeout` expires. The TCP
+    /// connect and post-handshake I/O are unbounded.
     pub fn connectBounded(
         gpa: std.mem.Allocator,
-        handshake_io: Io,
-        steady_io: Io,
+        io: Io,
+        timeout: Io.Timeout,
         host: []const u8,
         port: u16,
         opts: proto.ConnectOptions,
     ) !MqttClient {
-        return connectInner(gpa, handshake_io, steady_io, host, port, opts, null);
+        return connectInner(gpa, io, timeout, host, port, opts, null);
     }
 
     /// Like `connect`, but wraps the transport in TLS (MQTT over TLS, e.g. port
@@ -108,32 +105,34 @@ pub const MqttClient = struct {
         opts: proto.ConnectOptions,
         tls_opts: TlsOpts,
     ) !MqttClient {
-        return connectInner(gpa, io, io, host, port, opts, tls_opts);
+        return connectInner(gpa, io, .none, host, port, opts, tls_opts);
     }
 
-    /// TLS variant of `connectBounded`: handshake through `handshake_io`,
-    /// steady-state through `steady_io`.
+    /// TLS variant of `connectBounded`; `timeout` also covers the TLS handshake.
     pub fn connectTlsBounded(
         gpa: std.mem.Allocator,
-        handshake_io: Io,
-        steady_io: Io,
+        io: Io,
+        timeout: Io.Timeout,
         host: []const u8,
         port: u16,
         opts: proto.ConnectOptions,
         tls_opts: TlsOpts,
     ) !MqttClient {
-        return connectInner(gpa, handshake_io, steady_io, host, port, opts, tls_opts);
+        return connectInner(gpa, io, timeout, host, port, opts, tls_opts);
     }
 
     fn connectInner(
         gpa: std.mem.Allocator,
         io: Io,
-        steady_io: Io,
+        timeout: Io.Timeout,
         host: []const u8,
         port: u16,
         opts: proto.ConnectOptions,
         tls_opts: ?TlsOpts,
     ) !MqttClient {
+        // shortcut: Zig 0.17.1 Io.Threaded panics on a non-.none
+        // ConnectOptions.timeout, so the TCP connect is unbounded; pass
+        // `timeout` here once std implements it.
         const stream = if (net.IpAddress.parse(host, port)) |ip|
             try ip.connect(io, .{ .mode = .stream })
         else |_|
@@ -143,13 +142,17 @@ pub const MqttClient = struct {
         const reader_buf = try gpa.alloc(u8, 4096);
         errdefer gpa.free(reader_buf);
 
+        // The handshake reads and writes through this stack-local adapter;
+        // the client is rebound to `io` before it is returned.
+        var deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = timeout };
+        const handshake_io = deadline.io();
         var self: MqttClient = .{
             .gpa = gpa,
-            .io = steady_io,
+            .io = handshake_io,
             .stream = stream,
             .protocol = opts.protocol,
             .reader_buf = reader_buf,
-            .rdr = stream.reader(steady_io, reader_buf),
+            .rdr = stream.reader(handshake_io, reader_buf),
         };
         // On any handshake-failure return below, release the socket + the
         // (possibly grown) body scratch. These do NOT fire on the success path
@@ -158,7 +161,9 @@ pub const MqttClient = struct {
 
         // Optional TLS handshake before MQTT CONNECT.
         if (tls_opts) |to| {
-            self.tls = try tls_transport.connect(gpa, io, stream, to);
+            const tls_state = try tls_transport.connect(gpa, io, stream, to, timeout);
+            tls_transport.rebindIo(tls_state, handshake_io);
+            self.tls = tls_state;
         }
         errdefer if (self.tls) |t| tls_transport.deinit(gpa, t);
 
@@ -172,9 +177,9 @@ pub const MqttClient = struct {
         if (try proto.parseConnack(opts.protocol, pkt) != .accepted) return error.ConnectionRejected;
         if (opts.clean_session and pkt.body[0] != 0) return error.MalformedPacket;
         if (opts.protocol == .v5) self.limits = try proto.properties(pkt.body, 2, .connack);
-        // Handshake (incl. TLS) done: steady-state socket I/O must not
-        // retain a short-lived deadline adapter as userdata.
-        if (self.tls) |tls_state| tls_transport.rebindIo(tls_state, steady_io);
+        self.io = io;
+        self.rdr.io = io;
+        if (self.tls) |tls_state| tls_transport.rebindIo(tls_state, io);
         return self;
     }
 
@@ -578,6 +583,15 @@ fn drainClient(client: *MqttClient) void {
     while (true) _ = client.readOne() catch return;
 }
 
+test "connectBounded fails at its deadline when the broker never sends CONNACK" {
+    const io = testing.io;
+    // The kernel accepts the TCP connection into the backlog; nothing replies.
+    var server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
+    try testing.expectError(error.ReadFailed, MqttClient.connectBounded(testing.allocator, io, timeout, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "silent" }));
+}
+
 test "publishAwait completes QoS 1 and 2, then unsubscribes in every protocol" {
     const io = testing.io;
     inline for (std.meta.tags(proto.Protocol)) |protocol| {
@@ -585,7 +599,7 @@ test "publishAwait completes QoS 1 and 2, then unsubscribes in every protocol" {
         defer broker.server.deinit(io);
         var peer = try io.concurrent(AckBroker.run, .{&broker});
         defer peer.cancel(io) catch {};
-        var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "allprotocols", .protocol = protocol });
+        var client = try MqttClient.connectBounded(std.heap.smp_allocator, io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "allprotocols", .protocol = protocol });
         defer client.deinit();
         var reader = try io.concurrent(drainClient, .{&client});
         defer {

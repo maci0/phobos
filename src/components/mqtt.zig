@@ -39,7 +39,6 @@ const mqtt_proto = @import("mqtt_proto.zig");
 const mqtt_status = @import("mqtt_status.zig");
 const connections = @import("../server/connections.zig");
 const deadline_writer = @import("../util/deadline_writer.zig");
-const socket_deadline = @import("../util/socket_deadline.zig");
 
 const Registry = registry.Registry;
 const Io = std.Io;
@@ -349,12 +348,11 @@ pub const MqttCtx = struct {
         const client = try self.gpa.create(MqttClient);
         errdefer self.gpa.destroy(client);
         const opts = self.connectOptions(cfg);
-        var deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = connect_timeout, .clock = .awake }) } };
-        const cio = deadline.io();
+        const timeout: Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = connect_timeout, .clock = .awake }) };
         client.* = if (cfg.enable_tls)
-            try MqttClient.connectTlsBounded(self.gpa, cio, io, cfg.address, cfg.port, opts, .{ .host = cfg.address })
+            try MqttClient.connectTlsBounded(self.gpa, io, timeout, cfg.address, cfg.port, opts, .{ .host = cfg.address })
         else
-            try MqttClient.connectBounded(self.gpa, cio, io, cfg.address, cfg.port, opts);
+            try MqttClient.connectBounded(self.gpa, io, timeout, cfg.address, cfg.port, opts);
         errdefer client.deinit();
         client.on_publish = onPublish;
         client.on_publish_ctx = self;
