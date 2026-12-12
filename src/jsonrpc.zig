@@ -171,8 +171,8 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.AgentEventsOnly => .{ .bad_request, "Only connections of the 'agent' type can send events" },
         error.AgentMethodsOnly => .{ .bad_request, "Only connections of the 'agent' type can register methods" },
         error.AgentArgumentsInvalid => .{ .bad_request, "The 'arguments' field must contain an object or a list" },
-        error.AgentDuplicate => .{ .bad_request, try alloc.print("Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
-        error.AgentMethodDuplicate => .{ .bad_request, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
+        error.AgentDuplicate => .{ .conflict, try alloc.print("Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
+        error.AgentMethodDuplicate => .{ .conflict, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
         error.AgentDisconnected => .{ .internal_server_error, "Client Socket Disconnected" },
         error.AgentRequestTimedOut => .{ .internal_server_error, "Agent request timed out" },
         // Moonraker login failures (authorization.py): unknown user and wrong
@@ -181,7 +181,7 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.InvalidPassword => .{ .bad_request, "Invalid password" },
         error.InvalidSource => .{ .bad_request, "Invalid source" },
         error.ReservedUser => .{ .bad_request, "Username is reserved" },
-        error.UserExists => .{ .bad_request, "User already exists" },
+        error.UserExists => .{ .conflict, "User already exists" },
         error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
         error.AgentCapacity => .{ .service_unavailable, "Too many pending agent requests" },
         error.EstimatorNotAvailable => .{ .bad_request, "Estimator not available" },
@@ -391,6 +391,10 @@ pub const Dispatcher = struct {
         switch (root) {
             .object => |obj| return (try self.processObject(caller, obj, alloc)) orelse alloc.dupe(u8, &.{}),
             .array => |items| {
+                // An empty batch is an invalid request, like a non-object
+                // batch item below — never a silent empty reply the client
+                // cannot distinguish from a notification-only batch gap.
+                if (items.items.len == 0) return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
                 var out: std.Io.Writer.Allocating = .init(alloc);
                 defer out.deinit();
                 for (items.items) |item| {
@@ -952,12 +956,18 @@ test "requests follow Moonraker's JsonRPC.process_object order" {
         \\{"jsonrpc":"2.0","result":1,"id":3}
         ,
         \\{"jsonrpc":"2.0","method":"echo","id":null}
-        ,
-        \\[]
     }) |req| {
         const resp = try d.handle(req, alloc);
         defer alloc.free(resp);
         try std.testing.expectEqual(@as(usize, 0), resp.len);
+    }
+    // An empty batch is invalid, like a non-object batch item — not silent.
+    {
+        const resp = try d.handle("[]", alloc);
+        defer alloc.free(resp);
+        try std.testing.expectEqualStrings(
+            \\{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}
+        , resp);
     }
 }
 
@@ -1030,6 +1040,11 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidTopic, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidUtf8, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AppriseNotAvailable, .null, a)).status);
+    // Duplicate-resource creation conflicts with current state (409), like
+    // PreflightRejected/PrinterBusy — not a malformed-request 400.
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.UserExists, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentDuplicate, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentMethodDuplicate, .null, a)).status);
     // Login throttle carries its window as Retry-After; the job-queue 429
     // has no honest delay and carries none.
     try std.testing.expectEqual(@as(?u64, 300), (try errorReply(error.TooManyAttempts, .null, a)).retry_after);

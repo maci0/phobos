@@ -1133,6 +1133,14 @@ fn handleUploadStreaming(
     // An over-long boundary would make the separator outgrow the read buffer.
     if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len > max_boundary_line) return bad(req, alloc, headers, "Invalid upload form");
     const part_sep = try alloc.print("\r\n{s}", .{boundary_line});
+    // Server-side write failures are 500, not the `bad` 400 used for client
+    // form/path errors above — same envelope, correct status class.
+    const writeError = struct {
+        fn f(rq: *std.http.Server.Request, a: std.mem.Allocator, h: []const std.http.Header) !void {
+            const b = try errorBody(a, 500, "Write error");
+            try rq.respond(b, .{ .status = .internal_server_error, .extra_headers = h });
+        }
+    }.f;
 
     var root_field: ?[]const u8 = null;
     var path_field: ?[]const u8 = null;
@@ -1171,15 +1179,15 @@ fn handleUploadStreaming(
             staged_destination = res;
             if (!res.root.full_access or res.rel.len == 0) return bad(req, alloc, headers, "Invalid upload path");
             upload_parent = res.parent(io, alloc, .{ .make_path = true }) catch return bad(req, alloc, headers, "Invalid upload path");
-            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return bad(req, alloc, headers, "Write error");
+            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return writeError(req, alloc, headers);
             var wbuf2: [32 * 1024]u8 = undefined;
             var fw = staged.?.file.writer(io, &wbuf2);
             streamUntilSeparator(r, &fw.interface, part_sep, max_upload_bytes) catch |err| {
                 if (err == error.UploadTooLarge) return tooLarge(req, alloc, headers);
                 return bad(req, alloc, headers, "Invalid upload form");
             };
-            fw.interface.flush() catch return bad(req, alloc, headers, "Write error");
-            staged.?.file.sync(io) catch return bad(req, alloc, headers, "Write error");
+            fw.interface.flush() catch return writeError(req, alloc, headers);
+            staged.?.file.sync(io) catch return writeError(req, alloc, headers);
         } else if (extractDispositionField(cd, "name")) |n| {
             // Small field value. Print/select fields may follow the file part.
             var vb: std.Io.Writer.Allocating = .init(alloc);
@@ -1258,7 +1266,7 @@ fn handleUploadStreaming(
             }
         }
         std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
-        return bad(req, alloc, headers, "Write error");
+        return writeError(req, alloc, headers);
     };
     const packaged = fctx.print_config.profile == .forge_x and std.mem.eql(u8, root_field orelse "gcodes", "gcodes") and @import("../components/gcode_3mf.zig").isPackaged(filename);
     if (packaged) {
@@ -1268,7 +1276,7 @@ fn handleUploadStreaming(
     // notify_filelist_changed + result build run under Core (emitLocked assumes it).
     const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch |err| {
         std.debug.print("phobos: warning: upload '{s}' post-write failed: {}\n", .{ filename, err });
-        return bad(req, alloc, headers, "Write error");
+        return writeError(req, alloc, headers);
     };
     if (packaged and print_requested and !result.object.get("print_started").?.bool and !result.object.get("print_queued").?.bool)
         fctx.promptUpload(alloc, "failed", filename, "Print did not start. The file was saved.");
