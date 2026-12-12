@@ -58,28 +58,25 @@ class Spec:
 
 
 def _build_specs():
+    # Every grammar in pyproject.toml [dependency-groups] is load-bearing:
+    # a missing or ABI-incompatible grammar must fail loudly, not silently
+    # drop a client's language and emit a partial method list with exit 0.
+    # (Was: bare `except Exception: pass` per spec — a broken tree-sitter
+    # pin/update made scan.py produce empty .cpp/.py/.ts results that the
+    # coverage matrix would happily record as "client calls nothing".)
     specs = []
-    try:
-        specs.append(Spec(_lang("tree_sitter_typescript", "language_typescript"),
-                          {".ts", ".js", ".vue"}, {"call_expression"}, "arguments",
-                          {"string"}, "string_fragment",
-                          {"emit": 0, "baseEmit": 0, "request": 0, "socketEmit": 0}))
-    except Exception:
-        pass
-    try:
-        specs.append(Spec(_lang("tree_sitter_python"),
-                          {".py"}, {"call"}, "arguments",
-                          {"string"}, "string_content",
-                          {"send_method": 0, "send_request": 0, "_send_action": 1, "send_action": 1}))
-    except Exception:
-        pass
-    try:
-        specs.append(Spec(_lang("tree_sitter_cpp"),
-                          {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hxx"}, {"call_expression"}, "arguments",
-                          {"string_literal"}, "string_content",
-                          {"send_jsonrpc": 0, "send_method": 0}))
-    except Exception:
-        pass
+    specs.append(Spec(_lang("tree_sitter_typescript", "language_typescript"),
+                      {".ts", ".js", ".vue"}, {"call_expression"}, "arguments",
+                      {"string"}, "string_fragment",
+                      {"emit": 0, "baseEmit": 0, "request": 0, "socketEmit": 0}))
+    specs.append(Spec(_lang("tree_sitter_python"),
+                      {".py"}, {"call"}, "arguments",
+                      {"string"}, "string_content",
+                      {"send_method": 0, "send_request": 0, "_send_action": 1, "send_action": 1}))
+    specs.append(Spec(_lang("tree_sitter_cpp"),
+                      {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hxx"}, {"call_expression"}, "arguments",
+                      {"string_literal"}, "string_content",
+                      {"send_jsonrpc": 0, "send_method": 0}))
     by_ext = {}
     for s in specs:
         for e in s.exts:
