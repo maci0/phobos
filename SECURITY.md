@@ -23,7 +23,8 @@ under `<data_path>/backup/database/` are likewise plaintext, unsigned copies
 of the same secrets (published `0600`, no encryption or signature). Protect
 the datastore, that backup directory, and any copies accordingly. Failed
 logins are throttled (10 per username/IP per 300 s, then HTTP 429) but the
-throttle is in-memory only. Unauthenticated network RPC callers are
+throttle is in-memory only (expired failure buckets are dropped; a restart
+clears it). Unauthenticated network RPC callers are
 default-denied for auth-required methods even if a future transport omits
 its auth flag (`src/jsonrpc.zig` dispatcher); only in-process callers are
 implicitly trusted. Slow HTTP headers are bounded by a 60 s default
