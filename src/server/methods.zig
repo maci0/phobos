@@ -159,7 +159,7 @@ pub fn buildServerInfo(info: *const ServerInfo, raw: bool, alloc: std.mem.Alloca
 /// component's config section with per-component defaults.
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
     // Moonraker's exact component config defaults, extracted from the golden
-    // capture of a stock Moonraker (commit 9008485) started without Klippy.
+    // capture of a stock Moonraker (commit 73e8d79) started without Klippy.
     // Each known section gets these defaults unless overridden by the parsed
     // config file.  Sorted alphabetically to match Moonraker serialization.
     var config_obj = try buildConfigDefaults(alloc);
@@ -266,6 +266,7 @@ fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
     {
         var sec: std.json.ObjectMap = .empty;
         try sec.put(alloc, "dev_mode", .{ .bool = false });
+        try sec.put(alloc, "enable_moonlight", .{ .bool = true });
         const subs: std.json.Array = .init(alloc);
         try sec.put(alloc, "subscriptions", .{ .array = subs });
         try obj.put(alloc, "announcements", .{ .object = sec });
@@ -355,6 +356,7 @@ fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
         try sec.put(alloc, "ssl_certificate_path", .null);
         try sec.put(alloc, "ssl_key_path", .null);
         try sec.put(alloc, "ssl_port", .{ .integer = 7130 });
+        try sec.put(alloc, "use_xheaders", .{ .bool = true });
         try obj.put(alloc, "server", .{ .object = sec });
     }
     try obj.put(alloc, "shell_command", .{ .object = .empty });
@@ -558,6 +560,20 @@ test "buildServerConfig: Python-invalid numeric forms stay strings" {
     const delay = config_obj.get("job_queue").?.object.get("job_transition_delay").?;
     try std.testing.expect(delay == .string);
     try std.testing.expectEqualStrings("0x1p3", delay.string);
+}
+
+test "buildServerConfig reports Moonraker 0.11 enable_moonlight and use_xheaders" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults = (try buildServerConfig(a, null, null)).object.get("config").?.object;
+    try std.testing.expectEqual(true, defaults.get("announcements").?.object.get("enable_moonlight").?.bool);
+    try std.testing.expectEqual(true, defaults.get("server").?.object.get("use_xheaders").?.bool);
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[server]\nuse_xheaders: False\n", "test");
+    const configured = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
+    try std.testing.expectEqual(false, configured.get("server").?.object.get("use_xheaders").?.bool);
 }
 
 test "buildServerConfig: shape" {
