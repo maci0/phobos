@@ -1,5 +1,5 @@
 {
-  "moonraker_commit": "9008485",
+  "moonraker_commit": "73e8d79",
   "port": 7020,
   "stream": [
     {
@@ -44,7 +44,7 @@
           "klippy_connected": false,
           "klippy_state": "disconnected",
           "missing_klippy_requirements": [],
-          "moonraker_version": "v0.10.0-20-g9008485",
+          "moonraker_version": "v0.11.0-11-g73e8d79",
           "registered_directories": [
             "config",
             "logs",
@@ -65,6 +65,7 @@
           "config": {
             "announcements": {
               "dev_mode": false,
+              "enable_moonlight": true,
               "subscriptions": []
             },
             "authorization": {
@@ -132,7 +133,8 @@
               "route_prefix": null,
               "ssl_certificate_path": null,
               "ssl_key_path": null,
-              "ssl_port": 7130
+              "ssl_port": 7130,
+              "use_xheaders": true
             },
             "shell_command": {},
             "template": {},
@@ -251,17 +253,17 @@
         "result": [
           {
             "name": "config",
-            "path": "/home/maci/printer_data/config",
+            "path": "/home/ubuntu/printer_data/config",
             "permissions": "rw"
           },
           {
             "name": "logs",
-            "path": "/home/maci/printer_data/logs",
+            "path": "/home/ubuntu/printer_data/logs",
             "permissions": "r"
           },
           {
             "name": "gcodes",
-            "path": "/home/maci/printer_data/gcodes",
+            "path": "/home/ubuntu/printer_data/gcodes",
             "permissions": "rw"
           }
         ]
@@ -285,9 +287,9 @@
         "result": {
           "dirs": [],
           "disk_usage": {
-            "free": 414895222784,
-            "total": 2997370052608,
-            "used": 2440461946880
+            "free": 261127200768,
+            "total": 271966183424,
+            "used": 10822205440
           },
           "files": [],
           "root_info": {
@@ -358,8 +360,8 @@
           "backups": [],
           "namespaces": [
             "gcode_metadata",
-            "moonraker",
-            "announcements"
+            "announcements",
+            "moonraker"
           ]
         }
       }
@@ -398,7 +400,7 @@
       },
       "response": {
         "result": {
-          "created_on": 1780403143.2959177,
+          "created_on": 1797058301.893554,
           "source": "moonraker",
           "username": "_TRUSTED_USER_"
         }
@@ -411,50 +413,17 @@
       },
       "response": {
         "result": {
-          "cpu_temp": 59.375,
+          "cpu_temp": null,
           "moonraker_stats": [
             {
               "cpu_usage": -0.0,
               "mem_units": "kB",
-              "memory": 55244,
-              "time": 1780403143.1553273
+              "memory": 50896,
+              "time": 1797058301.6803677
             }
           ],
           "network": {
-            "d22b8fca1687": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142850,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
             "docker0": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 128924,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "enp125s0f4u1": {
-              "bandwidth": 0.0,
-              "rx_bytes": 52740186507,
-              "rx_drop": 612800,
-              "rx_errs": 0,
-              "rx_packets": 46304126,
-              "tx_bytes": 34740508108,
-              "tx_drop": 0,
-              "tx_errs": 0,
-              "tx_packets": 40990150
-            },
-            "enp14s0": {
               "bandwidth": 0.0,
               "rx_bytes": 0,
               "rx_drop": 0,
@@ -465,69 +434,36 @@
               "tx_errs": 0,
               "tx_packets": 0
             },
+            "enp0s3": {
+              "bandwidth": 0.0,
+              "rx_bytes": 391774711,
+              "rx_drop": 0,
+              "rx_errs": 0,
+              "rx_packets": 124851,
+              "tx_bytes": 11454596,
+              "tx_drop": 0,
+              "tx_errs": 0,
+              "tx_packets": 107203
+            },
             "lo": {
               "bandwidth": 0.0,
-              "rx_bytes": 1359746976,
+              "rx_bytes": 158615673,
               "rx_drop": 0,
               "rx_errs": 0,
-              "rx_packets": 3065788,
-              "tx_bytes": 1359746976,
+              "rx_packets": 34066,
+              "tx_bytes": 158615673,
               "tx_drop": 0,
               "tx_errs": 0,
-              "tx_packets": 3065788
-            },
-            "virbr0": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142914,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "virbr1": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142914,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "virbr2": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142914,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "ztklhw5udj": {
-              "bandwidth": 0.0,
-              "rx_bytes": 36223065,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 214729,
-              "tx_bytes": 192176195,
-              "tx_drop": 0,
-              "tx_errs": 0,
-              "tx_packets": 168117
+              "tx_packets": 34066
             }
           },
           "system_cpu_usage": {},
           "system_memory": {
-            "available": 99566256,
-            "total": 129446704,
-            "used": 29880448
+            "available": 4900972,
+            "total": 16387312,
+            "used": 11486340
           },
-          "system_uptime": 294035.3175599,
+          "system_uptime": 2980.133561546,
           "throttled_state": null,
           "websocket_connections": 0
         }
@@ -545,68 +481,44 @@
             "canbus": {},
             "cpu_info": {
               "bits": "64bit",
-              "cpu_count": 32,
-              "cpu_desc": "AMD Ryzen 9 9950X 16-Core Processor",
+              "cpu_count": 4,
+              "cpu_desc": "Intel(R) Xeon(R) Processor",
               "hardware_desc": "",
               "memory_units": "kB",
               "model": "",
               "processor": "x86_64",
               "serial_number": "",
-              "total_memory": 129446704
+              "total_memory": 16387312
             },
             "distribution": {
-              "codename": "n/a",
-              "id": "cachyos",
-              "kernel_version": "7.0.10-2-cachyos",
-              "like": "arch",
-              "name": "CachyOS",
-              "release_info": {
-                "id": "arch",
-                "name": ""
-              },
-              "version": "rolling",
+              "codename": "noble",
+              "id": "ubuntu",
+              "kernel_version": "6.12.115+",
+              "like": "debian",
+              "name": "Ubuntu 24.04.5 LTS",
+              "release_info": {},
+              "version": "24.04",
               "version_parts": {
                 "build_number": "",
-                "major": "",
-                "minor": ""
+                "major": "24",
+                "minor": "04"
               }
             },
             "instance_ids": {
               "klipper": "klipper",
               "moonraker": "moonraker"
             },
-            "network": {
-              "enp125s0f4u1": {
-                "ip_addresses": [
-                  {
-                    "address": "192.168.0.77",
-                    "family": "ipv4",
-                    "is_link_local": false
-                  },
-                  {
-                    "address": "2401:7400:c804:aa80:f18e:7ba2:5a61:2f3b",
-                    "family": "ipv6",
-                    "is_link_local": false
-                  },
-                  {
-                    "address": "fe80::884c:494d:e062:d16f",
-                    "family": "ipv6",
-                    "is_link_local": true
-                  }
-                ],
-                "mac_address": "30:23:03:05:23:a2"
-              }
-            },
+            "network": {},
             "provider": "none",
             "python": {
               "version": [
                 3,
                 12,
-                12,
+                3,
                 "final",
                 0
               ],
-              "version_string": "3.12.12 (main, Feb  3 2026, 22:51:04) [Clang 21.1.4 ]"
+              "version_string": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]"
             },
             "sd_info": {},
             "service_state": {},
@@ -627,287 +539,8 @@
         "result": {
           "serial_devices": [
             {
-              "device_name": "ttyS15",
-              "device_path": "/dev/ttyS15",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS6",
-              "device_path": "/dev/ttyS6",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS23",
-              "device_path": "/dev/ttyS23",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS13",
-              "device_path": "/dev/ttyS13",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS31",
-              "device_path": "/dev/ttyS31",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS4",
-              "device_path": "/dev/ttyS4",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS21",
-              "device_path": "/dev/ttyS21",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS11",
-              "device_path": "/dev/ttyS11",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS2",
-              "device_path": "/dev/ttyS2",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS28",
-              "device_path": "/dev/ttyS28",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
               "device_name": "ttyS0",
               "device_path": "/dev/ttyS0",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS18",
-              "device_path": "/dev/ttyS18",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS9",
-              "device_path": "/dev/ttyS9",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS26",
-              "device_path": "/dev/ttyS26",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS16",
-              "device_path": "/dev/ttyS16",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS7",
-              "device_path": "/dev/ttyS7",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS24",
-              "device_path": "/dev/ttyS24",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS14",
-              "device_path": "/dev/ttyS14",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS5",
-              "device_path": "/dev/ttyS5",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS22",
-              "device_path": "/dev/ttyS22",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS12",
-              "device_path": "/dev/ttyS12",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS30",
-              "device_path": "/dev/ttyS30",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS3",
-              "device_path": "/dev/ttyS3",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS20",
-              "device_path": "/dev/ttyS20",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS10",
-              "device_path": "/dev/ttyS10",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS29",
-              "device_path": "/dev/ttyS29",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS1",
-              "device_path": "/dev/ttyS1",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS19",
-              "device_path": "/dev/ttyS19",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS27",
-              "device_path": "/dev/ttyS27",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS17",
-              "device_path": "/dev/ttyS17",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS8",
-              "device_path": "/dev/ttyS8",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS25",
-              "device_path": "/dev/ttyS25",
               "device_type": "hardware_uart",
               "driver_name": "port",
               "path_by_hardware": null,
@@ -925,456 +558,7 @@
       },
       "response": {
         "result": {
-          "usb_devices": [
-            {
-              "bus_num": 5,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7b:00.0",
-              "subclass": null,
-              "usb_location": "5:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 1,
-              "class": "Miscellaneous Device",
-              "description": "Foxconn / Hon Hai",
-              "device_num": 2,
-              "manufacturer": "MediaTek Inc.",
-              "product": "Wireless_Device",
-              "product_id": "e13a",
-              "protocol": "Interface Association",
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "1:2",
-              "vendor_id": "0489"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:13:00.0",
-              "subclass": null,
-              "usb_location": "3:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": "Miscellaneous Device",
-              "description": "ASUSTek Computer, Inc.",
-              "device_num": 5,
-              "manufacturer": "Generic",
-              "product": "USB Audio",
-              "product_id": "1b9b",
-              "protocol": "Interface Association",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:5",
-              "vendor_id": "0b05"
-            },
-            {
-              "bus_num": 10,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:7d:00.4",
-              "subclass": null,
-              "usb_location": "10:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 1,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:11:00.0",
-              "subclass": null,
-              "usb_location": "1:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc. ASM1074 High-Speed hub",
-              "device_num": 2,
-              "manufacturer": "ASUS TEK.",
-              "product": "ASM107x",
-              "product_id": "2074",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:2",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": "Application Specific Interface",
-              "description": "VIA Labs, Inc.",
-              "device_num": 10,
-              "manufacturer": "VIA Labs, Inc.",
-              "product": "USB Billboard Device",
-              "product_id": "8883",
-              "protocol": null,
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "3:10",
-              "vendor_id": "2109"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "VIA Labs, Inc.",
-              "device_num": 5,
-              "manufacturer": "VIA Labs, Inc.",
-              "product": "USB3.0 Hub",
-              "product_id": "0817",
-              "protocol": null,
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "4:5",
-              "vendor_id": "2109"
-            },
-            {
-              "bus_num": 10,
-              "class": null,
-              "description": "Realtek Semiconductor Corp. RTL8153 Gigabit Ethernet Adapter",
-              "device_num": 2,
-              "manufacturer": "Belkin",
-              "product": "Belkin USB-C LAN",
-              "product_id": "8153",
-              "protocol": null,
-              "serial": "0523A2000000",
-              "subclass": null,
-              "usb_location": "10:2",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. RTS5411 Hub",
-              "device_num": 8,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 2.0 Hub",
-              "product_id": "5411",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:8",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "Blue Microphones Yeti Stereo Microphone",
-              "device_num": 13,
-              "manufacturer": "Blue Microphones",
-              "product": "Yeti Stereo Microphone",
-              "product_id": "9e84",
-              "protocol": null,
-              "serial": "797_2019/09/17_14926",
-              "subclass": null,
-              "usb_location": "3:13",
-              "vendor_id": "b58e"
-            },
-            {
-              "bus_num": 8,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:7d:00.3",
-              "subclass": null,
-              "usb_location": "8:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "8BitDo",
-              "device_num": 4,
-              "manufacturer": "8BitDo",
-              "product": "Ultimate Wireless Controller",
-              "product_id": "3109",
-              "protocol": null,
-              "serial": "5317d8d817e4",
-              "subclass": null,
-              "usb_location": "3:4",
-              "vendor_id": "2dc8"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc.",
-              "device_num": 3,
-              "manufacturer": "ASMT",
-              "product": "ASMT2307",
-              "product_id": "3174",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:3",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "Cambridge Silicon Radio, Ltd CSRA64210 [TaoTronics Headset BH-22 in charging mode]",
-              "device_num": 9,
-              "manufacturer": "Audioengine",
-              "product": "Audioengine HD3",
-              "product_id": "1243",
-              "protocol": null,
-              "serial": "B40020170802",
-              "subclass": null,
-              "usb_location": "3:9",
-              "vendor_id": "0a12"
-            },
-            {
-              "bus_num": 6,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:7b:00.0",
-              "subclass": null,
-              "usb_location": "6:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:13:00.0",
-              "subclass": null,
-              "usb_location": "4:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "ASUSTek Computer, Inc.",
-              "device_num": 12,
-              "manufacturer": "AsusTek Computer Inc.",
-              "product": "AURA LED Controller",
-              "product_id": "1aa6",
-              "protocol": null,
-              "serial": "9876543210",
-              "subclass": null,
-              "usb_location": "3:12",
-              "vendor_id": "0b05"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. Hub",
-              "device_num": 6,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 3.0 Hub",
-              "product_id": "0411",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:6",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "Logitech, Inc.",
-              "device_num": 14,
-              "manufacturer": "Logitech",
-              "product": "USB Receiver",
-              "product_id": "c54d",
-              "protocol": null,
-              "serial": "336D347B3234",
-              "subclass": null,
-              "usb_location": "3:14",
-              "vendor_id": "046d"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. RTS5411 Hub",
-              "device_num": 6,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 2.0 Hub",
-              "product_id": "5411",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:6",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 11,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7e:00.0",
-              "subclass": null,
-              "usb_location": "11:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 2,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:11:00.0",
-              "subclass": null,
-              "usb_location": "2:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc.",
-              "device_num": 3,
-              "manufacturer": "ASMT",
-              "product": "ASMT2307",
-              "product_id": "2174",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:3",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": null,
-              "device_num": 15,
-              "manufacturer": "RAMA WORKS",
-              "product": "RAMA WORKS U80-A",
-              "product_id": "080a",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:15",
-              "vendor_id": "5241"
-            },
-            {
-              "bus_num": 9,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7d:00.4",
-              "subclass": null,
-              "usb_location": "9:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. Hub",
-              "device_num": 4,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 3.0 Hub",
-              "product_id": "0411",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:4",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": "Miscellaneous Device",
-              "description": "Elgato Systems GmbH",
-              "device_num": 11,
-              "manufacturer": "Elgato",
-              "product": "Game Capture HD60 S+",
-              "product_id": "006b",
-              "protocol": "Interface Association",
-              "serial": "0007E95724000",
-              "subclass": null,
-              "usb_location": "3:11",
-              "vendor_id": "0fd9"
-            },
-            {
-              "bus_num": 7,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7d:00.3",
-              "subclass": null,
-              "usb_location": "7:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc. ASM1074 SuperSpeed hub",
-              "device_num": 2,
-              "manufacturer": "ASUS TEK.",
-              "product": "ASM107x",
-              "product_id": "3074",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:2",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "VIA Labs, Inc.",
-              "device_num": 7,
-              "manufacturer": "VIA Labs, Inc.",
-              "product": "USB2.0 Hub",
-              "product_id": "2817",
-              "protocol": "TT per port",
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "3:7",
-              "vendor_id": "2109"
-            }
-          ]
+          "usb_devices": []
         }
       }
     },
@@ -1386,51 +570,7 @@
       "response": {
         "result": {
           "libcamera_devices": [],
-          "v4l2_devices": [
-            {
-              "alt_name": "Game Capture HD60 S+: Game Capt",
-              "camera_name": "Game Capture HD60 S+: Game Capt",
-              "capabilities": [
-                "VIDEO_CAPTURE",
-                "EXT_PIX_FORMAT",
-                "STREAMING"
-              ],
-              "device_name": "video0",
-              "device_path": "/dev/video0",
-              "driver_name": "uvcvideo",
-              "hardware_bus": "usb-0000:13:00.0-5.1.1.2",
-              "modes": [
-                {
-                  "description": "YUYV 4:2:2",
-                  "flags": [],
-                  "format": "YUYV",
-                  "resolutions": [
-                    "1920x1080"
-                  ]
-                },
-                {
-                  "description": "Y/UV 4:2:0",
-                  "flags": [],
-                  "format": "NV12",
-                  "resolutions": [
-                    "1920x1080"
-                  ]
-                },
-                {
-                  "description": "Planar YUV 4:2:0",
-                  "flags": [],
-                  "format": "YU12",
-                  "resolutions": [
-                    "1920x1080"
-                  ]
-                }
-              ],
-              "path_by_hardware": "/dev/v4l/by-path/pci-0000:13:00.0-usbv2-0:5.1.1.2:1.0-video-index0",
-              "path_by_id": "/dev/v4l/by-id/usb-Elgato_Game_Capture_HD60_S+_0007E95724000-video-index0",
-              "usb_location": "3:11",
-              "version": "7.0.10"
-            }
-          ]
+          "v4l2_devices": []
         }
       }
     },
@@ -1441,7 +581,7 @@
       },
       "response": {
         "result": {
-          "linux_user": "maci",
+          "linux_user": "ubuntu",
           "request_messages": [],
           "sudo_access": null,
           "sudo_requested": false
@@ -1494,7 +634,7 @@
           "klippy_connected": false,
           "klippy_state": "disconnected",
           "missing_klippy_requirements": [],
-          "moonraker_version": "v0.10.0-20-g9008485",
+          "moonraker_version": "v0.11.0-11-g73e8d79",
           "registered_directories": [
             "config",
             "logs",
@@ -1519,6 +659,7 @@
           "config": {
             "announcements": {
               "dev_mode": false,
+              "enable_moonlight": true,
               "subscriptions": []
             },
             "authorization": {
@@ -1586,7 +727,8 @@
               "route_prefix": null,
               "ssl_certificate_path": null,
               "ssl_key_path": null,
-              "ssl_port": 7130
+              "ssl_port": 7130,
+              "use_xheaders": true
             },
             "shell_command": {},
             "template": {},
@@ -1733,17 +875,17 @@
         "result": [
           {
             "name": "config",
-            "path": "/home/maci/printer_data/config",
+            "path": "/home/ubuntu/printer_data/config",
             "permissions": "rw"
           },
           {
             "name": "logs",
-            "path": "/home/maci/printer_data/logs",
+            "path": "/home/ubuntu/printer_data/logs",
             "permissions": "r"
           },
           {
             "name": "gcodes",
-            "path": "/home/maci/printer_data/gcodes",
+            "path": "/home/ubuntu/printer_data/gcodes",
             "permissions": "rw"
           }
         ]
@@ -1830,8 +972,8 @@
           "backups": [],
           "namespaces": [
             "gcode_metadata",
-            "moonraker",
-            "announcements"
+            "announcements",
+            "moonraker"
           ]
         }
       }
@@ -1882,50 +1024,17 @@
         "id": 17,
         "jsonrpc": "2.0",
         "result": {
-          "cpu_temp": 61.5,
+          "cpu_temp": null,
           "moonraker_stats": [
             {
               "cpu_usage": -0.0,
               "mem_units": "kB",
-              "memory": 55244,
-              "time": 1780403143.1553273
+              "memory": 50896,
+              "time": 1797058301.6803677
             }
           ],
           "network": {
-            "d22b8fca1687": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142850,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
             "docker0": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 128924,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "enp125s0f4u1": {
-              "bandwidth": 0.0,
-              "rx_bytes": 52740186507,
-              "rx_drop": 612800,
-              "rx_errs": 0,
-              "rx_packets": 46304126,
-              "tx_bytes": 34740508108,
-              "tx_drop": 0,
-              "tx_errs": 0,
-              "tx_packets": 40990150
-            },
-            "enp14s0": {
               "bandwidth": 0.0,
               "rx_bytes": 0,
               "rx_drop": 0,
@@ -1936,69 +1045,36 @@
               "tx_errs": 0,
               "tx_packets": 0
             },
+            "enp0s3": {
+              "bandwidth": 0.0,
+              "rx_bytes": 391774711,
+              "rx_drop": 0,
+              "rx_errs": 0,
+              "rx_packets": 124851,
+              "tx_bytes": 11454596,
+              "tx_drop": 0,
+              "tx_errs": 0,
+              "tx_packets": 107203
+            },
             "lo": {
               "bandwidth": 0.0,
-              "rx_bytes": 1359746976,
+              "rx_bytes": 158615673,
               "rx_drop": 0,
               "rx_errs": 0,
-              "rx_packets": 3065788,
-              "tx_bytes": 1359746976,
+              "rx_packets": 34066,
+              "tx_bytes": 158615673,
               "tx_drop": 0,
               "tx_errs": 0,
-              "tx_packets": 3065788
-            },
-            "virbr0": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142914,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "virbr1": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142914,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "virbr2": {
-              "bandwidth": 0.0,
-              "rx_bytes": 0,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 0,
-              "tx_bytes": 0,
-              "tx_drop": 142914,
-              "tx_errs": 0,
-              "tx_packets": 0
-            },
-            "ztklhw5udj": {
-              "bandwidth": 0.0,
-              "rx_bytes": 36223065,
-              "rx_drop": 0,
-              "rx_errs": 0,
-              "rx_packets": 214729,
-              "tx_bytes": 192176195,
-              "tx_drop": 0,
-              "tx_errs": 0,
-              "tx_packets": 168117
+              "tx_packets": 34066
             }
           },
           "system_cpu_usage": {},
           "system_memory": {
-            "available": 99566256,
-            "total": 129446704,
-            "used": 29880448
+            "available": 4900972,
+            "total": 16387312,
+            "used": 11486340
           },
-          "system_uptime": 294035.401967201,
+          "system_uptime": 2980.510005614,
           "throttled_state": null,
           "websocket_connections": 0
         }
@@ -2020,68 +1096,44 @@
             "canbus": {},
             "cpu_info": {
               "bits": "64bit",
-              "cpu_count": 32,
-              "cpu_desc": "AMD Ryzen 9 9950X 16-Core Processor",
+              "cpu_count": 4,
+              "cpu_desc": "Intel(R) Xeon(R) Processor",
               "hardware_desc": "",
               "memory_units": "kB",
               "model": "",
               "processor": "x86_64",
               "serial_number": "",
-              "total_memory": 129446704
+              "total_memory": 16387312
             },
             "distribution": {
-              "codename": "n/a",
-              "id": "cachyos",
-              "kernel_version": "7.0.10-2-cachyos",
-              "like": "arch",
-              "name": "CachyOS",
-              "release_info": {
-                "id": "arch",
-                "name": ""
-              },
-              "version": "rolling",
+              "codename": "noble",
+              "id": "ubuntu",
+              "kernel_version": "6.12.115+",
+              "like": "debian",
+              "name": "Ubuntu 24.04.5 LTS",
+              "release_info": {},
+              "version": "24.04",
               "version_parts": {
                 "build_number": "",
-                "major": "",
-                "minor": ""
+                "major": "24",
+                "minor": "04"
               }
             },
             "instance_ids": {
               "klipper": "klipper",
               "moonraker": "moonraker"
             },
-            "network": {
-              "enp125s0f4u1": {
-                "ip_addresses": [
-                  {
-                    "address": "192.168.0.77",
-                    "family": "ipv4",
-                    "is_link_local": false
-                  },
-                  {
-                    "address": "2401:7400:c804:aa80:f18e:7ba2:5a61:2f3b",
-                    "family": "ipv6",
-                    "is_link_local": false
-                  },
-                  {
-                    "address": "fe80::884c:494d:e062:d16f",
-                    "family": "ipv6",
-                    "is_link_local": true
-                  }
-                ],
-                "mac_address": "30:23:03:05:23:a2"
-              }
-            },
+            "network": {},
             "provider": "none",
             "python": {
               "version": [
                 3,
                 12,
-                12,
+                3,
                 "final",
                 0
               ],
-              "version_string": "3.12.12 (main, Feb  3 2026, 22:51:04) [Clang 21.1.4 ]"
+              "version_string": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]"
             },
             "sd_info": {},
             "service_state": {},
@@ -2106,287 +1158,8 @@
         "result": {
           "serial_devices": [
             {
-              "device_name": "ttyS15",
-              "device_path": "/dev/ttyS15",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS6",
-              "device_path": "/dev/ttyS6",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS23",
-              "device_path": "/dev/ttyS23",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS13",
-              "device_path": "/dev/ttyS13",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS31",
-              "device_path": "/dev/ttyS31",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS4",
-              "device_path": "/dev/ttyS4",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS21",
-              "device_path": "/dev/ttyS21",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS11",
-              "device_path": "/dev/ttyS11",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS2",
-              "device_path": "/dev/ttyS2",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS28",
-              "device_path": "/dev/ttyS28",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
               "device_name": "ttyS0",
               "device_path": "/dev/ttyS0",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS18",
-              "device_path": "/dev/ttyS18",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS9",
-              "device_path": "/dev/ttyS9",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS26",
-              "device_path": "/dev/ttyS26",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS16",
-              "device_path": "/dev/ttyS16",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS7",
-              "device_path": "/dev/ttyS7",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS24",
-              "device_path": "/dev/ttyS24",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS14",
-              "device_path": "/dev/ttyS14",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS5",
-              "device_path": "/dev/ttyS5",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS22",
-              "device_path": "/dev/ttyS22",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS12",
-              "device_path": "/dev/ttyS12",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS30",
-              "device_path": "/dev/ttyS30",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS3",
-              "device_path": "/dev/ttyS3",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS20",
-              "device_path": "/dev/ttyS20",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS10",
-              "device_path": "/dev/ttyS10",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS29",
-              "device_path": "/dev/ttyS29",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS1",
-              "device_path": "/dev/ttyS1",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS19",
-              "device_path": "/dev/ttyS19",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS27",
-              "device_path": "/dev/ttyS27",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS17",
-              "device_path": "/dev/ttyS17",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS8",
-              "device_path": "/dev/ttyS8",
-              "device_type": "hardware_uart",
-              "driver_name": "port",
-              "path_by_hardware": null,
-              "path_by_id": null,
-              "usb_location": null
-            },
-            {
-              "device_name": "ttyS25",
-              "device_path": "/dev/ttyS25",
               "device_type": "hardware_uart",
               "driver_name": "port",
               "path_by_hardware": null,
@@ -2408,456 +1181,7 @@
         "id": 20,
         "jsonrpc": "2.0",
         "result": {
-          "usb_devices": [
-            {
-              "bus_num": 5,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7b:00.0",
-              "subclass": null,
-              "usb_location": "5:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 1,
-              "class": "Miscellaneous Device",
-              "description": "Foxconn / Hon Hai",
-              "device_num": 2,
-              "manufacturer": "MediaTek Inc.",
-              "product": "Wireless_Device",
-              "product_id": "e13a",
-              "protocol": "Interface Association",
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "1:2",
-              "vendor_id": "0489"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:13:00.0",
-              "subclass": null,
-              "usb_location": "3:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": "Miscellaneous Device",
-              "description": "ASUSTek Computer, Inc.",
-              "device_num": 5,
-              "manufacturer": "Generic",
-              "product": "USB Audio",
-              "product_id": "1b9b",
-              "protocol": "Interface Association",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:5",
-              "vendor_id": "0b05"
-            },
-            {
-              "bus_num": 10,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:7d:00.4",
-              "subclass": null,
-              "usb_location": "10:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 1,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:11:00.0",
-              "subclass": null,
-              "usb_location": "1:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc. ASM1074 High-Speed hub",
-              "device_num": 2,
-              "manufacturer": "ASUS TEK.",
-              "product": "ASM107x",
-              "product_id": "2074",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:2",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": "Application Specific Interface",
-              "description": "VIA Labs, Inc.",
-              "device_num": 10,
-              "manufacturer": "VIA Labs, Inc.",
-              "product": "USB Billboard Device",
-              "product_id": "8883",
-              "protocol": null,
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "3:10",
-              "vendor_id": "2109"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "VIA Labs, Inc.",
-              "device_num": 5,
-              "manufacturer": "VIA Labs, Inc.",
-              "product": "USB3.0 Hub",
-              "product_id": "0817",
-              "protocol": null,
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "4:5",
-              "vendor_id": "2109"
-            },
-            {
-              "bus_num": 10,
-              "class": null,
-              "description": "Realtek Semiconductor Corp. RTL8153 Gigabit Ethernet Adapter",
-              "device_num": 2,
-              "manufacturer": "Belkin",
-              "product": "Belkin USB-C LAN",
-              "product_id": "8153",
-              "protocol": null,
-              "serial": "0523A2000000",
-              "subclass": null,
-              "usb_location": "10:2",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. RTS5411 Hub",
-              "device_num": 8,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 2.0 Hub",
-              "product_id": "5411",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:8",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "Blue Microphones Yeti Stereo Microphone",
-              "device_num": 13,
-              "manufacturer": "Blue Microphones",
-              "product": "Yeti Stereo Microphone",
-              "product_id": "9e84",
-              "protocol": null,
-              "serial": "797_2019/09/17_14926",
-              "subclass": null,
-              "usb_location": "3:13",
-              "vendor_id": "b58e"
-            },
-            {
-              "bus_num": 8,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:7d:00.3",
-              "subclass": null,
-              "usb_location": "8:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "8BitDo",
-              "device_num": 4,
-              "manufacturer": "8BitDo",
-              "product": "Ultimate Wireless Controller",
-              "product_id": "3109",
-              "protocol": null,
-              "serial": "5317d8d817e4",
-              "subclass": null,
-              "usb_location": "3:4",
-              "vendor_id": "2dc8"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc.",
-              "device_num": 3,
-              "manufacturer": "ASMT",
-              "product": "ASMT2307",
-              "product_id": "3174",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:3",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "Cambridge Silicon Radio, Ltd CSRA64210 [TaoTronics Headset BH-22 in charging mode]",
-              "device_num": 9,
-              "manufacturer": "Audioengine",
-              "product": "Audioengine HD3",
-              "product_id": "1243",
-              "protocol": null,
-              "serial": "B40020170802",
-              "subclass": null,
-              "usb_location": "3:9",
-              "vendor_id": "0a12"
-            },
-            {
-              "bus_num": 6,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:7b:00.0",
-              "subclass": null,
-              "usb_location": "6:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:13:00.0",
-              "subclass": null,
-              "usb_location": "4:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "ASUSTek Computer, Inc.",
-              "device_num": 12,
-              "manufacturer": "AsusTek Computer Inc.",
-              "product": "AURA LED Controller",
-              "product_id": "1aa6",
-              "protocol": null,
-              "serial": "9876543210",
-              "subclass": null,
-              "usb_location": "3:12",
-              "vendor_id": "0b05"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. Hub",
-              "device_num": 6,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 3.0 Hub",
-              "product_id": "0411",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:6",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": "Logitech, Inc.",
-              "device_num": 14,
-              "manufacturer": "Logitech",
-              "product": "USB Receiver",
-              "product_id": "c54d",
-              "protocol": null,
-              "serial": "336D347B3234",
-              "subclass": null,
-              "usb_location": "3:14",
-              "vendor_id": "046d"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. RTS5411 Hub",
-              "device_num": 6,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 2.0 Hub",
-              "product_id": "5411",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:6",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 11,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7e:00.0",
-              "subclass": null,
-              "usb_location": "11:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 2,
-              "class": "Hub",
-              "description": "Linux Foundation 3.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0003",
-              "protocol": null,
-              "serial": "0000:11:00.0",
-              "subclass": null,
-              "usb_location": "2:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc.",
-              "device_num": 3,
-              "manufacturer": "ASMT",
-              "product": "ASMT2307",
-              "product_id": "2174",
-              "protocol": "TT per port",
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:3",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": null,
-              "description": null,
-              "device_num": 15,
-              "manufacturer": "RAMA WORKS",
-              "product": "RAMA WORKS U80-A",
-              "product_id": "080a",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "3:15",
-              "vendor_id": "5241"
-            },
-            {
-              "bus_num": 9,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7d:00.4",
-              "subclass": null,
-              "usb_location": "9:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "Realtek Semiconductor Corp. Hub",
-              "device_num": 4,
-              "manufacturer": "Generic",
-              "product": "4-Port USB 3.0 Hub",
-              "product_id": "0411",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:4",
-              "vendor_id": "0bda"
-            },
-            {
-              "bus_num": 3,
-              "class": "Miscellaneous Device",
-              "description": "Elgato Systems GmbH",
-              "device_num": 11,
-              "manufacturer": "Elgato",
-              "product": "Game Capture HD60 S+",
-              "product_id": "006b",
-              "protocol": "Interface Association",
-              "serial": "0007E95724000",
-              "subclass": null,
-              "usb_location": "3:11",
-              "vendor_id": "0fd9"
-            },
-            {
-              "bus_num": 7,
-              "class": "Hub",
-              "description": "Linux Foundation 2.0 root hub",
-              "device_num": 1,
-              "manufacturer": "Linux 7.0.10-2-cachyos xhci-hcd",
-              "product": "xHCI Host Controller",
-              "product_id": "0002",
-              "protocol": "Single TT",
-              "serial": "0000:7d:00.3",
-              "subclass": null,
-              "usb_location": "7:1",
-              "vendor_id": "1d6b"
-            },
-            {
-              "bus_num": 4,
-              "class": "Hub",
-              "description": "ASMedia Technology Inc. ASM1074 SuperSpeed hub",
-              "device_num": 2,
-              "manufacturer": "ASUS TEK.",
-              "product": "ASM107x",
-              "product_id": "3074",
-              "protocol": null,
-              "serial": null,
-              "subclass": null,
-              "usb_location": "4:2",
-              "vendor_id": "174c"
-            },
-            {
-              "bus_num": 3,
-              "class": "Hub",
-              "description": "VIA Labs, Inc.",
-              "device_num": 7,
-              "manufacturer": "VIA Labs, Inc.",
-              "product": "USB2.0 Hub",
-              "product_id": "2817",
-              "protocol": "TT per port",
-              "serial": "000000000",
-              "subclass": null,
-              "usb_location": "3:7",
-              "vendor_id": "2109"
-            }
-          ]
+          "usb_devices": []
         }
       }
     },
@@ -2873,51 +1197,7 @@
         "jsonrpc": "2.0",
         "result": {
           "libcamera_devices": [],
-          "v4l2_devices": [
-            {
-              "alt_name": "Game Capture HD60 S+: Game Capt",
-              "camera_name": "Game Capture HD60 S+: Game Capt",
-              "capabilities": [
-                "VIDEO_CAPTURE",
-                "EXT_PIX_FORMAT",
-                "STREAMING"
-              ],
-              "device_name": "video0",
-              "device_path": "/dev/video0",
-              "driver_name": "uvcvideo",
-              "hardware_bus": "usb-0000:13:00.0-5.1.1.2",
-              "modes": [
-                {
-                  "description": "YUYV 4:2:2",
-                  "flags": [],
-                  "format": "YUYV",
-                  "resolutions": [
-                    "1920x1080"
-                  ]
-                },
-                {
-                  "description": "Y/UV 4:2:0",
-                  "flags": [],
-                  "format": "NV12",
-                  "resolutions": [
-                    "1920x1080"
-                  ]
-                },
-                {
-                  "description": "Planar YUV 4:2:0",
-                  "flags": [],
-                  "format": "YU12",
-                  "resolutions": [
-                    "1920x1080"
-                  ]
-                }
-              ],
-              "path_by_hardware": "/dev/v4l/by-path/pci-0000:13:00.0-usbv2-0:5.1.1.2:1.0-video-index0",
-              "path_by_id": "/dev/v4l/by-id/usb-Elgato_Game_Capture_HD60_S+_0007E95724000-video-index0",
-              "usb_location": "3:11",
-              "version": "7.0.10"
-            }
-          ]
+          "v4l2_devices": []
         }
       }
     },
@@ -2932,7 +1212,7 @@
         "id": 22,
         "jsonrpc": "2.0",
         "result": {
-          "linux_user": "maci",
+          "linux_user": "ubuntu",
           "request_messages": [],
           "sudo_access": null,
           "sudo_requested": false
@@ -3001,7 +1281,7 @@
           "klippy_connected": false,
           "klippy_state": "disconnected",
           "missing_klippy_requirements": [],
-          "moonraker_version": "v0.10.0-20-g9008485",
+          "moonraker_version": "v0.11.0-11-g73e8d79",
           "registered_directories": [
             "config",
             "logs",
@@ -3029,7 +1309,7 @@
         "id": 9901,
         "jsonrpc": "2.0",
         "result": {
-          "connection_id": 139710460132336
+          "connection_id": 140564802524400
         }
       }
     },
@@ -3044,7 +1324,7 @@
         "id": 9902,
         "jsonrpc": "2.0",
         "result": {
-          "websocket_id": 139710460132336
+          "websocket_id": 140564802524448
         }
       }
     },
@@ -3056,48 +1336,15 @@
         "method": "notify_proc_stat_update",
         "params": [
           {
-            "cpu_temp": 62.0,
+            "cpu_temp": null,
             "moonraker_stats": {
-              "cpu_usage": 5.58,
+              "cpu_usage": 1.06,
               "mem_units": "kB",
-              "memory": 62512,
-              "time": 1780403144.1560242
+              "memory": 52024,
+              "time": 1797058303.6802642
             },
             "network": {
-              "d22b8fca1687": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142850,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
               "docker0": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 128924,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "enp125s0f4u1": {
-                "bandwidth": 44625.96,
-                "rx_bytes": 52740222108,
-                "rx_drop": 612800,
-                "rx_errs": 0,
-                "rx_packets": 46304197,
-                "tx_bytes": 34740517186,
-                "tx_drop": 0,
-                "tx_errs": 0,
-                "tx_packets": 40990215
-              },
-              "enp14s0": {
                 "bandwidth": 0.0,
                 "rx_bytes": 0,
                 "rx_drop": 0,
@@ -3108,101 +1355,40 @@
                 "tx_errs": 0,
                 "tx_packets": 0
               },
+              "enp0s3": {
+                "bandwidth": 1997.12,
+                "rx_bytes": 391789073,
+                "rx_drop": 0,
+                "rx_errs": 0,
+                "rx_packets": 124889,
+                "tx_bytes": 11470706,
+                "tx_drop": 0,
+                "tx_errs": 0,
+                "tx_packets": 107304
+              },
               "lo": {
-                "bandwidth": 196620.3,
-                "rx_bytes": 1359845403,
+                "bandwidth": 18941.64,
+                "rx_bytes": 158682888,
                 "rx_drop": 0,
                 "rx_errs": 0,
-                "rx_packets": 3066384,
-                "tx_bytes": 1359845403,
+                "rx_packets": 34662,
+                "tx_bytes": 158682888,
                 "tx_drop": 0,
                 "tx_errs": 0,
-                "tx_packets": 3066384
-              },
-              "virbr0": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "virbr1": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "virbr2": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "ztklhw5udj": {
-                "bandwidth": 0.0,
-                "rx_bytes": 36223065,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 214729,
-                "tx_bytes": 192176195,
-                "tx_drop": 0,
-                "tx_errs": 0,
-                "tx_packets": 168117
+                "tx_packets": 34662
               }
             },
             "system_cpu_usage": {
-              "cpu": 2.63,
-              "cpu0": 22.0,
-              "cpu1": 10.89,
-              "cpu10": 5.1,
-              "cpu11": 2.0,
-              "cpu12": 0.0,
-              "cpu13": 6.86,
-              "cpu14": 3.0,
-              "cpu15": 1.0,
-              "cpu16": 2.02,
-              "cpu17": 6.0,
-              "cpu18": 1.98,
-              "cpu19": 0.0,
-              "cpu2": 6.06,
-              "cpu20": 0.0,
-              "cpu21": 0.0,
-              "cpu22": 0.0,
-              "cpu23": 0.0,
-              "cpu24": 0.0,
-              "cpu25": 0.0,
-              "cpu26": 4.0,
-              "cpu27": 0.0,
-              "cpu28": 0.0,
-              "cpu29": 0.0,
-              "cpu3": 1.01,
-              "cpu30": 0.0,
-              "cpu31": 0.0,
-              "cpu4": 1.0,
-              "cpu5": 1.01,
-              "cpu6": 1.98,
-              "cpu7": 1.0,
-              "cpu8": 4.95,
-              "cpu9": 3.96
+              "cpu": 1.26,
+              "cpu0": 1.0,
+              "cpu1": 0.0,
+              "cpu2": 0.0,
+              "cpu3": 5.05
             },
             "system_memory": {
-              "available": 99544348,
-              "total": 129446704,
-              "used": 29902356
+              "available": 4898888,
+              "total": 16387312,
+              "used": 11488424
             },
             "websocket_connections": 1
           }
@@ -3217,48 +1403,15 @@
         "method": "notify_proc_stat_update",
         "params": [
           {
-            "cpu_temp": 61.0,
+            "cpu_temp": null,
             "moonraker_stats": {
-              "cpu_usage": 0.2,
+              "cpu_usage": 0.13,
               "mem_units": "kB",
-              "memory": 62512,
-              "time": 1780403145.1572876
+              "memory": 52028,
+              "time": 1797058304.6807027
             },
             "network": {
-              "d22b8fca1687": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142850,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
               "docker0": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 128924,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "enp125s0f4u1": {
-                "bandwidth": 22966.81,
-                "rx_bytes": 52740241681,
-                "rx_drop": 612804,
-                "rx_errs": 0,
-                "rx_packets": 46304236,
-                "tx_bytes": 34740520605,
-                "tx_drop": 0,
-                "tx_errs": 0,
-                "tx_packets": 40990253
-              },
-              "enp14s0": {
                 "bandwidth": 0.0,
                 "rx_bytes": 0,
                 "rx_drop": 0,
@@ -3269,101 +1422,40 @@
                 "tx_errs": 0,
                 "tx_packets": 0
               },
+              "enp0s3": {
+                "bandwidth": 2978.94,
+                "rx_bytes": 391790215,
+                "rx_drop": 0,
+                "rx_errs": 0,
+                "rx_packets": 124903,
+                "tx_bytes": 11472544,
+                "tx_drop": 0,
+                "tx_errs": 0,
+                "tx_packets": 107316
+              },
               "lo": {
-                "bandwidth": 4265.32,
-                "rx_bytes": 1359847538,
+                "bandwidth": 1835.34,
+                "rx_bytes": 158683806,
                 "rx_drop": 0,
                 "rx_errs": 0,
-                "rx_packets": 3066386,
-                "tx_bytes": 1359847538,
+                "rx_packets": 34664,
+                "tx_bytes": 158683806,
                 "tx_drop": 0,
                 "tx_errs": 0,
-                "tx_packets": 3066386
-              },
-              "virbr0": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "virbr1": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "virbr2": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "ztklhw5udj": {
-                "bandwidth": 135.85,
-                "rx_bytes": 36223201,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 214730,
-                "tx_bytes": 192176195,
-                "tx_drop": 0,
-                "tx_errs": 0,
-                "tx_packets": 168117
+                "tx_packets": 34664
               }
             },
             "system_cpu_usage": {
-              "cpu": 1.59,
-              "cpu0": 9.0,
-              "cpu1": 4.0,
-              "cpu10": 2.0,
-              "cpu11": 2.0,
-              "cpu12": 1.0,
-              "cpu13": 5.05,
-              "cpu14": 1.01,
-              "cpu15": 2.94,
-              "cpu16": 1.98,
-              "cpu17": 5.05,
-              "cpu18": 0.0,
-              "cpu19": 0.0,
-              "cpu2": 1.01,
-              "cpu20": 0.99,
-              "cpu21": 0.0,
-              "cpu22": 0.0,
-              "cpu23": 0.0,
-              "cpu24": 0.0,
-              "cpu25": 0.0,
-              "cpu26": 0.99,
-              "cpu27": 0.0,
-              "cpu28": 0.0,
-              "cpu29": 0.99,
-              "cpu3": 2.02,
-              "cpu30": 0.0,
-              "cpu31": 0.0,
-              "cpu4": 1.98,
-              "cpu5": 2.94,
-              "cpu6": 0.0,
-              "cpu7": 1.01,
-              "cpu8": 5.05,
-              "cpu9": 3.03
+              "cpu": 0.25,
+              "cpu0": 0.0,
+              "cpu1": 0.0,
+              "cpu2": 0.99,
+              "cpu3": 0.0
             },
             "system_memory": {
-              "available": 99540640,
-              "total": 129446704,
-              "used": 29906064
+              "available": 4902612,
+              "total": 16387312,
+              "used": 11484700
             },
             "websocket_connections": 1
           }
@@ -3378,48 +1470,15 @@
         "method": "notify_proc_stat_update",
         "params": [
           {
-            "cpu_temp": 60.125,
+            "cpu_temp": null,
             "moonraker_stats": {
-              "cpu_usage": 0.21,
+              "cpu_usage": 0.15,
               "mem_units": "kB",
-              "memory": 62512,
-              "time": 1780403146.1592577
+              "memory": 52028,
+              "time": 1797058305.6812613
             },
             "network": {
-              "d22b8fca1687": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142850,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
               "docker0": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 128924,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "enp125s0f4u1": {
-                "bandwidth": 18973.0,
-                "rx_bytes": 52740258709,
-                "rx_drop": 612804,
-                "rx_errs": 0,
-                "rx_packets": 46304265,
-                "tx_bytes": 34740522591,
-                "tx_drop": 0,
-                "tx_errs": 0,
-                "tx_packets": 40990281
-              },
-              "enp14s0": {
                 "bandwidth": 0.0,
                 "rx_bytes": 0,
                 "rx_drop": 0,
@@ -3430,101 +1489,40 @@
                 "tx_errs": 0,
                 "tx_packets": 0
               },
+              "enp0s3": {
+                "bandwidth": 5639.21,
+                "rx_bytes": 391791482,
+                "rx_drop": 0,
+                "rx_errs": 0,
+                "rx_packets": 124918,
+                "tx_bytes": 11476919,
+                "tx_drop": 0,
+                "tx_errs": 0,
+                "tx_packets": 107346
+              },
               "lo": {
-                "bandwidth": 4580.1,
-                "rx_bytes": 1359849833,
+                "bandwidth": 2496.77,
+                "rx_bytes": 158685055,
                 "rx_drop": 0,
                 "rx_errs": 0,
-                "rx_packets": 3066391,
-                "tx_bytes": 1359849833,
+                "rx_packets": 34668,
+                "tx_bytes": 158685055,
                 "tx_drop": 0,
                 "tx_errs": 0,
-                "tx_packets": 3066391
-              },
-              "virbr0": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "virbr1": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "virbr2": {
-                "bandwidth": 0.0,
-                "rx_bytes": 0,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 0,
-                "tx_bytes": 0,
-                "tx_drop": 142914,
-                "tx_errs": 0,
-                "tx_packets": 0
-              },
-              "ztklhw5udj": {
-                "bandwidth": 0.0,
-                "rx_bytes": 36223201,
-                "rx_drop": 0,
-                "rx_errs": 0,
-                "rx_packets": 214730,
-                "tx_bytes": 192176195,
-                "tx_drop": 0,
-                "tx_errs": 0,
-                "tx_packets": 168117
+                "tx_packets": 34668
               }
             },
             "system_cpu_usage": {
-              "cpu": 1.62,
-              "cpu0": 8.0,
-              "cpu1": 7.92,
-              "cpu10": 5.88,
-              "cpu11": 0.0,
-              "cpu12": 2.0,
-              "cpu13": 4.04,
-              "cpu14": 1.0,
-              "cpu15": 0.0,
-              "cpu16": 0.0,
-              "cpu17": 0.0,
-              "cpu18": 0.0,
-              "cpu19": 0.0,
-              "cpu2": 3.96,
-              "cpu20": 0.0,
-              "cpu21": 0.0,
-              "cpu22": 0.0,
-              "cpu23": 0.0,
-              "cpu24": 0.0,
-              "cpu25": 0.0,
-              "cpu26": 0.0,
-              "cpu27": 0.0,
-              "cpu28": 0.0,
-              "cpu29": 0.0,
-              "cpu3": 2.02,
-              "cpu30": 0.0,
-              "cpu31": 0.0,
-              "cpu4": 1.0,
-              "cpu5": 1.01,
-              "cpu6": 1.98,
-              "cpu7": 1.98,
-              "cpu8": 4.0,
-              "cpu9": 3.92
+              "cpu": 0.25,
+              "cpu0": 0.0,
+              "cpu1": 0.0,
+              "cpu2": 0.0,
+              "cpu3": 0.99
             },
             "system_memory": {
-              "available": 99533004,
-              "total": 129446704,
-              "used": 29913700
+              "available": 4905864,
+              "total": 16387312,
+              "used": 11481448
             },
             "websocket_connections": 1
           }
