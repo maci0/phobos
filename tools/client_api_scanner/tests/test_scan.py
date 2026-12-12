@@ -2,6 +2,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import scan
 
@@ -56,22 +58,13 @@ def test_vue_script_block():
     assert out[0]["line"] >= 2
 
 
-def test_missing_grammar_fails_loudly_not_silently():
+def test_missing_grammar_fails_loudly_not_silently(monkeypatch: pytest.MonkeyPatch) -> None:
     # A broken/missing tree-sitter grammar (e.g. after a Dependabot pin bump
     # with an ABI mismatch) must abort the scan, not silently drop that
     # language and emit a partial artifact with exit 0.
-    orig = scan._lang
-
-    def boom(modname, attr="language"):
+    def boom(modname: str, attr: str = "language") -> scan.ts.Language:
         raise ImportError(f"fake missing grammar: {modname}:{attr}")
 
-    scan._lang = boom
-    try:
-        try:
-            scan._build_specs()
-        except ImportError:
-            pass
-        else:
-            raise AssertionError("_build_specs swallowed a grammar import failure")
-    finally:
-        scan._lang = orig
+    monkeypatch.setattr(scan, "_lang", boom)
+    with pytest.raises(ImportError):
+        scan._build_specs()
