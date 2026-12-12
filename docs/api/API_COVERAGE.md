@@ -100,7 +100,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/files/delete_file` | DELETE | WEBSOCKET | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/directory` | GET, POST, DELETE | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/list` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
-| `/server/files/metadata` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields and thumbnails. Filament names, types, colors and weights, referenced tools and printer profile strings are not extracted, so parsing_errors, which reports their size-limit failures, is always empty. |
+| `/server/files/metadata` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields, filament_weights (PrusaSlicer forks and Simplify3D) and thumbnails. Filament names, types and colors, referenced tools and printer profile strings are not extracted, so parsing_errors reports only the 100-entry filament_weights limit. |
 | `/server/files/metascan` | POST | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/move` | POST | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/roots` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
@@ -234,7 +234,7 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `server.files.delete_file` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.get_directory` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.list` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.metadata` |  | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields and thumbnails. Filament names, types, colors and weights, referenced tools and printer profile strings are not extracted, so parsing_errors, which reports their size-limit failures, is always empty. |
+| `server.files.metadata` |  | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields, filament_weights (PrusaSlicer forks and Simplify3D) and thumbnails. Filament names, types and colors, referenced tools and printer profile strings are not extracted, so parsing_errors reports only the 100-entry filament_weights limit. |
 | `server.files.metascan` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.move` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.post_directory` |  | file_manager | ✅ Full | No recorded behavior difference. |

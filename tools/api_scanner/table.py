@@ -111,7 +111,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "server.files.metadata": (
         S_PARTIAL,
-        "Extracts slicer, scalar print fields and thumbnails. Filament names, types, colors and weights, referenced tools and printer profile strings are not extracted, so parsing_errors, which reports their size-limit failures, is always empty.",
+        "Extracts slicer, scalar print fields, filament_weights (PrusaSlicer forks and Simplify3D) and thumbnails. Filament names, types and colors, referenced tools and printer profile strings are not extracted, so parsing_errors reports only the 100-entry filament_weights limit.",
     ),
     "component:analysis": (
         S_PARTIAL,

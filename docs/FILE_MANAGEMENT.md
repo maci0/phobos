@@ -35,9 +35,17 @@ Metadata parsing and image decoding use a per-file scratch arena backed by the
 stable file-manager allocator. Only result fields reach the request arena and
 metadata cache. Thumbnail bytes stay on disk rather than in cached JSON.
 
-`parsing_errors` is always an empty list: Moonraker fills it when a filament
-name, type, color, weight, tool or printer-profile field exceeds its 100-entry or
-10 KiB limit, and phobos does not extract those fields.
+`filament_weights` lists per-filament grams from `; filament used [g] =` up to
+`;` or the line end (PrusaSlicer forks except BambuStudio) or from Simplify3D's
+`;Filament weight = [...]`. Past 100 entries the field is omitted and
+`parsing_errors` gets `{field, message}` with Moonraker's text; a Simplify3D
+`filament_weight_total` fails with it, since Moonraker sums that list. Phobos
+extracts no filament name, type, color, tool or printer-profile field, so the
+10 KiB string limit never applies.
+
+`object_height` takes, in order, a header height declaration (`; max_z_height:`
+and similar), the largest `;LAYER_CHANGE` `;Z:` value, the largest
+`;BEFORE_LAYER_CHANGE` Z comment, then the largest `G1 Z` move.
 
 Print-time metadata reads standalone estimate comments in the G-code header or
 footer. This skips unresolved estimates in OrcaSlicer's embedded settings.

@@ -6,7 +6,7 @@
 //! Mirror of the logic in `vendor/moonraker/moonraker/components/file_manager/metadata.py`
 //! (BaseSlicer + subclasses), simplified to the subset phobos needs for
 //! faithful `buildMetadata` records: slicer identification, layer_count,
-//! estimated_time, filament_total, filament_weight_total, first-layer
+//! estimated_time, filament_total, filament_weight_total, filament_weights, first-layer
 //! temperatures, layer_height, object_height, nozzle_diameter, and embedded
 //! base64 thumbnails.
 
@@ -26,6 +26,9 @@ pub const GcodeMetadata = struct {
     layer_height: ?f64 = null,
     object_height: ?f64 = null,
     nozzle_diameter: ?f64 = null,
+    /// Text holding Moonraker's `filament_weights` numbers, borrowed from the
+    /// parsed text; read the values with `FloatTokens`.
+    filament_weights: ?[]const u8 = null,
     /// Thumbnail entries: {width, height, size, data (base64 string)}.
     thumbnails: []Thumbnail = &.{},
 };
@@ -45,10 +48,11 @@ pub const Thumbnail = struct {
 pub fn parse(alloc: std.mem.Allocator, text: []const u8) GcodeMetadata {
     var m: GcodeMetadata = .{};
 
-    if (detectSlicer(text)) |slicer| {
+    const family: SlicerFamily = if (detectSlicer(text)) |slicer| blk: {
         m.slicer = slicer.name;
         m.slicer_version = slicer.version;
-    }
+        break :blk slicer.family;
+    } else .other;
 
     // Parse values that are independent of slicer family.
     m.layer_count = parseLayerCount(text);
@@ -60,6 +64,7 @@ pub fn parse(alloc: std.mem.Allocator, text: []const u8) GcodeMetadata {
     m.layer_height = findLayerHeight(text);
     m.object_height = findObjectHeight(text);
     m.nozzle_diameter = findNozzleDiameter(text);
+    m.filament_weights = findFilamentWeights(text, family);
     m.thumbnails = parseThumbnails(alloc, text) catch &.{};
 
     dropNonFinite(&m);
@@ -95,12 +100,15 @@ pub fn parseFull(alloc: std.mem.Allocator, header: []const u8, footer: []const u
     var m = parse(alloc, header);
     if (footer.len == 0 or footer.ptr == header.ptr) return m;
 
+    var family: SlicerFamily = if (detectSlicer(header)) |s| s.family else .other;
     if (m.slicer == null) {
         if (detectSlicer(footer)) |s| {
             m.slicer = s.name;
             m.slicer_version = s.version;
+            family = s.family;
         }
     }
+    if (m.filament_weights == null) m.filament_weights = findFilamentWeights(footer, family);
     if (m.layer_count == null) m.layer_count = parseLayerCount(footer);
     if (m.estimated_time == null) m.estimated_time = findEstimatedTime(footer);
     if (m.filament_total == null) m.filament_total = findFilamentTotal(footer);
@@ -120,7 +128,10 @@ pub fn parseFull(alloc: std.mem.Allocator, header: []const u8, footer: []const u
 
 // --- Slicer-specific detection ---
 
-const SlicerInfo = struct { name: []const u8, version: []const u8 };
+/// Moonraker slicer classes whose `parse_filament_weights` differ.
+const SlicerFamily = enum { prusa, bambu, simplify3d, other };
+
+const SlicerInfo = struct { name: []const u8, version: []const u8, family: SlicerFamily = .other };
 
 /// The first slicer family that matches, tried in a fixed order.
 fn detectSlicer(text: []const u8) ?SlicerInfo {
@@ -143,9 +154,12 @@ fn detectPrusaSlicer(text: []const u8) ?SlicerInfo {
     const name_and_ver = rest[0..on_idx];
     // Version is the last space-separated word; name is everything before it.
     const last_space = std.mem.findScalarLast(u8, name_and_ver, ' ') orelse return null;
+    const name = name_and_ver[0..last_space];
     return SlicerInfo{
-        .name = name_and_ver[0..last_space],
+        .name = name,
         .version = name_and_ver[last_space + 1 ..],
+        // Moonraker's BambuStudio subclass reports no per-filament weights.
+        .family = if (std.ascii.eqlIgnoreCase(name, "BambuStudio")) .bambu else .prusa,
     };
 }
 
@@ -187,9 +201,9 @@ fn detectSimplify3D(text: []const u8) ?SlicerInfo {
     if (std.mem.find(u8, line, ver_prefix)) |vi| {
         const ver_start = vi + ver_prefix.len;
         const ver_end = std.mem.findAnyPos(u8, line, ver_start, &std.ascii.whitespace) orelse line.len;
-        return SlicerInfo{ .name = "Simplify3D", .version = line[ver_start..ver_end] };
+        return SlicerInfo{ .name = "Simplify3D", .version = line[ver_start..ver_end], .family = .simplify3d };
     }
-    return SlicerInfo{ .name = "Simplify3D", .version = "" };
+    return SlicerInfo{ .name = "Simplify3D", .version = "", .family = .simplify3d };
 }
 
 /// Match KISSlicer: `; KISSlicer` or `; KISSlicer <version>`
@@ -370,7 +384,7 @@ fn findFilamentWeightTotal(text: []const u8) ?f64 {
     if (findFloatAfterPrefix(text, "; total filament weight [g] :")) |v| return v;
     if (findFloatAfterPrefix(text, "; total filament weight [g] =")) |v| return v;
     // "; filament used [g] = <float1>,<float2>,..." (PrusaSlicer) — sum weights
-    if (findSumFloatsAfterPrefix(text, "; filament used [g] =")) |v| return v;
+    if (findFilamentWeights(text, .prusa)) |list| return sumFloatList(list);
     // "; filament mass_g = <float>" (some forks)
     if (findFloatAfterPrefix(text, "; filament mass_g =")) |v| return v;
     // "; filament weight [g] = <float>" (OrcaSlicer)
@@ -378,6 +392,64 @@ fn findFilamentWeightTotal(text: []const u8) ?f64 {
     // ";Filament weight = [<float1>, <float2>, ...]" (Simplify3D) — sum
     if (findBracketedSumFloats(text, ";Filament weight =")) |v| return v;
     return null;
+}
+
+/// Moonraker's `parse_filament_weights` source text. PrusaSlicer forks:
+/// `; filament used [g] = <list>` up to `;` or the line end (older releases
+/// continue the line with more fields). Simplify3D: the `[...]` body of
+/// `;Filament weight = [...]`. Null when the text holds no number.
+fn findFilamentWeights(text: []const u8, family: SlicerFamily) ?[]const u8 {
+    const list = switch (family) {
+        .prusa => blk: {
+            const prefix = "; filament used [g] = ";
+            const idx = std.mem.find(u8, text, prefix) orelse return null;
+            const start = idx + prefix.len;
+            const end = std.mem.findAnyPos(u8, text, start, ";\r\n") orelse text.len;
+            break :blk text[start..end];
+        },
+        .simplify3d => blk: {
+            const prefix = ";Filament weight = [";
+            const idx = std.mem.find(u8, text, prefix) orelse return null;
+            const start = idx + prefix.len;
+            const line = text[start..scanLineEnd(text, start)];
+            break :blk line[0 .. std.mem.findScalarLast(u8, line, ']') orelse return null];
+        },
+        .bambu, .other => return null,
+    };
+    var tokens: FloatTokens = .{ .text = list };
+    return if (tokens.next() != null) list else null;
+}
+
+/// Unsigned decimals in `text`, as Moonraker's `(%F)` = `[0-9]*\.?[0-9]+`
+/// finds them with `re.findall`.
+pub const FloatTokens = struct {
+    text: []const u8,
+    pos: usize = 0,
+
+    pub fn next(self: *FloatTokens) ?f64 {
+        while (self.pos < self.text.len) {
+            const start = self.pos;
+            const len = floatTokenLen(self.text[start..]);
+            if (len == 0) {
+                self.pos += 1;
+                continue;
+            }
+            self.pos = start + len;
+            return std.fmt.parseFloat(f64, self.text[start..self.pos]) catch unreachable;
+        }
+        return null;
+    }
+};
+
+/// Length of the `[0-9]*\.?[0-9]+` match at the start of `t`, 0 if none.
+fn floatTokenLen(t: []const u8) usize {
+    var i: usize = 0;
+    while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    if (i + 1 < t.len and t[i] == '.' and std.ascii.isDigit(t[i + 1])) {
+        i += 1;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    }
+    return i;
 }
 
 /// Scan for nozzle diameter.
@@ -465,8 +537,8 @@ fn findLayerHeight(text: []const u8) ?f64 {
 }
 
 /// Object height from max Z coordinate. Matches common slicer patterns:
-///   - PrusaSlicer:  max of `;BEFORE_LAYER_CHANGE\n;<Z>` values
-///   - Cura:         `; max_z_height: <float>`
+///   - PrusaSlicer:  max of `;LAYER_CHANGE\n;Z:<Z>`, else `;BEFORE_LAYER_CHANGE\n;<Z>` values
+///   - Cura, OrcaSlicer: `; max_z_height: <float>`
 ///   - Simplify3D:   `;MAXZ:<float>`
 ///   - Slic3r PE:    `;Bounding Box: X Y Z` (third float)
 ///   - BambuStudio:  `; print_height_mm : <float>`
@@ -499,11 +571,28 @@ fn findObjectHeight(text: []const u8) ?f64 {
         if (fi >= 3) return floats[2]; // Z is the third coordinate
     }
 
-    // PrusaSlicer: semicolon-prefixed Z values after BEFORE_LAYER_CHANGE.
+    // PrusaSlicer and forks: `;LAYER_CHANGE` followed by `;Z:<z>`, then the
+    // older semicolon-prefixed Z values after BEFORE_LAYER_CHANGE.
+    if (findMaxLayerChangeZ(text)) |v| return v;
     if (findMaxBeforeLayerChange(text)) |v| return v;
 
     // Fallback: scan for max G1/G0 Z value in the text.
     return findMaxG1Z(text);
+}
+
+/// Maximum `<z>` over `;LAYER_CHANGE\n;Z:<z>` pairs.
+fn findMaxLayerChangeZ(text: []const u8) ?f64 {
+    const tag = ";LAYER_CHANGE\n;Z:";
+    var max_z: ?f64 = null;
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, text, pos, tag)) |idx| {
+        pos = idx + tag.len;
+        const len = floatTokenLen(text[pos..]);
+        if (len == 0) continue;
+        const z = std.fmt.parseFloat(f64, text[pos .. pos + len]) catch unreachable;
+        if (max_z == null or z > max_z.?) max_z = z;
+    }
+    return max_z;
 }
 
 /// Scan `;BEFORE_LAYER_CHANGE\n;<Z>` blocks and return the maximum Z.
@@ -1227,6 +1316,45 @@ test "fuzz parseFull: arbitrary header/footer never crash" {
             smith.bytesWithHash(&hbuf, 0);
             smith.bytesWithHash(&fbuf, 1);
             _ = parseFull(a, &hbuf, &fbuf);
+        }
+    }.run, .{});
+}
+
+test "object height prefers ;LAYER_CHANGE ;Z: values over G1 Z moves" {
+    const footer = ";LAYER_CHANGE\n;Z:0.2\nG1 Z0.6 F720\n;LAYER_CHANGE\n;Z:12.6\nG1 Z13.2 F720\n";
+    try testing.expectEqual(@as(?f64, 12.6), findObjectHeight(footer));
+    // The value must follow `Z:` directly; otherwise the next pattern decides.
+    try testing.expectEqual(@as(?f64, 13.2), findObjectHeight(";LAYER_CHANGE\n;Z:x 99\nG1 Z13.2 F720\n"));
+}
+
+test "filament weights follow each slicer family's source" {
+    const prusa = "; filament used [g] = 1.5,2.25; filament used [cm3] = 9\n";
+    try testing.expectEqualStrings("1.5,2.25", findFilamentWeights(prusa, .prusa).?);
+    try testing.expectEqual(@as(?[]const u8, null), findFilamentWeights(prusa, .bambu));
+    try testing.expectEqual(@as(?[]const u8, null), findFilamentWeights(prusa, .other));
+    try testing.expectEqualStrings("3.1, 4", findFilamentWeights(";Filament weight = [3.1, 4]\n", .simplify3d).?);
+    try testing.expectEqual(@as(?[]const u8, null), findFilamentWeights("; filament used [g] = n/a\n", .prusa));
+    // The weight total sums the same list, stopping at `;`.
+    try testing.expectEqual(@as(?f64, 3.75), findFilamentWeightTotal(prusa));
+}
+
+test "FloatTokens matches Moonraker's float pattern" {
+    var tokens: FloatTokens = .{ .text = "a1.5, -2, .25 3. 1.2.3" };
+    for ([_]f64{ 1.5, 2, 0.25, 3, 1.2, 0.3 }) |want| try testing.expectEqual(@as(?f64, want), tokens.next());
+    try testing.expectEqual(@as(?f64, null), tokens.next());
+}
+
+test "fuzz FloatTokens yields only finite-or-inf non-negative values and terminates" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var buf: [256]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            var tokens: FloatTokens = .{ .text = buf[0..@as(usize, buf[0])] };
+            var n: usize = 0;
+            while (tokens.next()) |v| : (n += 1) {
+                try testing.expect(v >= 0);
+                try testing.expect(n < buf.len);
+            }
         }
     }.run, .{});
 }
