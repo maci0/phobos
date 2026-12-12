@@ -43,7 +43,7 @@ compare v0.2.3 with Moonraker in Forge-X printer probes and isolated KVM guests
 on 2026-10-23. They record metric directions, trial ranges and scheduling limits;
 they do not measure subsequent releases. Published-release captures remain archived.
 The latest release is
-[v0.7.0](docs/releases/v0.7.0.md).
+[v0.8.0](docs/releases/v0.8.0.md).
 
 ## Architecture
 
@@ -135,7 +135,7 @@ Native camera/parking/print-macro workflows retain the limits in the
 ### Download the AD5M binary
 
 For the FlashForge Adventurer 5M/5M Pro in either guide, use the Cortex-A7
-asset `phobos-v0.7.0-arm-linux-musleabihf`. Other Klipper hosts should select
+asset `phobos-v0.8.0-arm-linux-musleabihf`. Other Klipper hosts should select
 their architecture from the [build guide](docs/BUILDS.md). The binary includes
 SQLite and needs no Zig compiler or Python runtime on the printer. Native
 timelapse rendering needs an installed FFmpeg; see [timelapse](docs/TIMELAPSE.md).
@@ -146,11 +146,11 @@ small RAM filesystem on these printers.
 
 ```sh
 set -eu
-mkdir -p .scratch/install-v0.7.0
-cd .scratch/install-v0.7.0
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.7.0/phobos-v0.7.0-arm-linux-musleabihf
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.7.0/SHA256SUMS
-grep '  phobos-v0.7.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
+mkdir -p .scratch/install-v0.8.0
+cd .scratch/install-v0.8.0
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.8.0/phobos-v0.8.0-arm-linux-musleabihf
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.8.0/SHA256SUMS
+grep '  phobos-v0.8.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
 # On BSD/macOS (no GNU sha256sum), use: ... | shasum -a 256 --check -
 ```
 
@@ -160,7 +160,7 @@ available, also verify the build attestation for both files against the
 repository — that is the signature that ties them to the tagged CI build:
 
 ```sh
-gh attestation verify phobos-v0.7.0-arm-linux-musleabihf --repo maci0/phobos
+gh attestation verify phobos-v0.8.0-arm-linux-musleabihf --repo maci0/phobos
 gh attestation verify SHA256SUMS --repo maci0/phobos
 ```
 
@@ -176,8 +176,8 @@ address. If you installed the release ZIP in `/data/phobos`, use
 `/data/phobos/phobos` as the executable in the commands below.
 
 ```sh
-cat phobos-v0.7.0-arm-linux-musleabihf | ssh root@192.168.0.150 \
-  'test ! -e /data/phobos-v0.7.0 && cat > /data/phobos-v0.7.0.new && chmod 755 /data/phobos-v0.7.0.new && mv /data/phobos-v0.7.0.new /data/phobos-v0.7.0'
+cat phobos-v0.8.0-arm-linux-musleabihf | ssh root@192.168.0.150 \
+  'test ! -e /data/phobos-v0.8.0 && cat > /data/phobos-v0.8.0.new && chmod 755 /data/phobos-v0.8.0.new && mv /data/phobos-v0.8.0.new /data/phobos-v0.8.0'
 ```
 
 Wait until printing and calibration finish and heater targets are zero. Stop
@@ -198,7 +198,7 @@ contain credentials. Do not run two daemons against this database.
 Run phobos from an SSH session on the printer:
 
 ```sh
-chroot /data/.mod/.forge-x /data/phobos-v0.7.0 \
+chroot /data/.mod/.forge-x /data/phobos-v0.8.0 \
   --compat forge-x -d /root/printer_data
 ```
 
@@ -212,7 +212,7 @@ For the existing `/data/phobos-run.sh` installation, its launcher body is:
 
 ```sh
 #!/bin/sh
-exec /data/phobos-v0.7.0 --compat forge-x -d /root/printer_data >> /data/logFiles/phobos.log 2>&1
+exec /data/phobos-v0.8.0 --compat forge-x -d /root/printer_data >> /data/logFiles/phobos.log 2>&1
 ```
 
 Run that launcher with
@@ -236,7 +236,7 @@ Create the directory if needed. Back up any existing service script and set
 ```sh
 #!/bin/sh
 PID_FILE=/run/phobos.pid
-DAEMON=/data/phobos-v0.7.0
+DAEMON=/data/phobos-v0.8.0
 
 case "$1" in
   start)
@@ -302,10 +302,10 @@ From the directory containing that verified file, use this Z-Mod transfer
 command:
 
 ```sh
-cat phobos-v0.7.0-arm-linux-musleabihf | ssh root@192.168.0.150 '
+cat phobos-v0.8.0-arm-linux-musleabihf | ssh root@192.168.0.150 '
   set -eu
   case "$(uname -m)" in armv7l) ;; *) echo "AD5M ARMv7 required" >&2; exit 1 ;; esac
-  trial=/data/.mod/.zmod/root/phobos-trial-v0.7.0
+  trial=/data/.mod/.zmod/root/phobos-trial-v0.8.0
   test -x /data/.mod/.zmod/bin/sh
   test ! -e "$trial"
   mkdir -m 700 "$trial"
@@ -322,7 +322,7 @@ configuration and run the trial in the foreground:
 ```sh
 set -eu
 zmod_root=/data/.mod/.zmod
-trial=/root/phobos-trial-v0.7.0
+trial=/root/phobos-trial-v0.8.0
 cat > "$zmod_root$trial/probe.cfg" <<'CFG'
 [server]
 host: 127.0.0.1
@@ -336,7 +336,7 @@ file_system_observer: none
 trusted_clients: 127.0.0.1
 
 [database]
-path: /root/phobos-trial-v0.7.0/database/moonraker-sql.db
+path: /root/phobos-trial-v0.8.0/database/moonraker-sql.db
 CFG
 chroot "$zmod_root" "$trial/phobos" --compat moonraker \
   -c "$trial/probe.cfg" -d "$trial"
@@ -374,7 +374,7 @@ scripts/build-release.sh --output .scratch/ad5x-build ad5x-mipsel
 scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel
 ```
 
-The output is `.scratch/ad5x-build/phobos-v0.7.0-mipsel-linux-musleabihf`, with
+The output is `.scratch/ad5x-build/phobos-v0.8.0-mipsel-linux-musleabihf`, with
 `SHA256SUMS` and `profiles.tsv`. CI and release packaging include this profile,
 with both raw binary and Moonraker ZIP packages. See the [build guide](docs/BUILDS.md#ad5x-mips)
 for a direct Zig command and verification limits.

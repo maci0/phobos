@@ -3083,3 +3083,12 @@ warm build cache); `scripts/test.sh` Debug/ReleaseSafe/ReleaseFast each 2052
 passed, 1 skipped (real Klippy socket absent); `scripts/build-release.sh` (8
 profiles) and `--verify-only` passed; conformance replay against a fresh
 73e8d79 capture and against the committed golden: all 54 events equal.
+
+## 2026-12-12: v0.8.0 release
+
+Owner asked for a minor release after the cleanup pass. No other local or
+remote branches or worktrees existed, so nothing was merged. `build.zig.zon`
+moves 0.7.0 to 0.8.0; the README install examples and latest-release link,
+and the TODO release list, name v0.8.0; `docs/releases/v0.8.0.md` covers the
+13 commits since v0.7.0. Verified: `scripts/test.sh Debug` on f2b3fda 2052
+passed, 1 skipped (real Klippy socket absent); the Debug build reports 0.8.0.
