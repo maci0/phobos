@@ -904,20 +904,6 @@ fn nowSecondsInt(io: std.Io) i64 {
 // Login / user creation core
 // ---------------------------------------------------------------------------
 
-pub const AuthError = error{
-    InvalidParams,
-    InvalidPassword,
-    UserExists,
-    UnknownUser,
-    ReservedUser,
-    InvalidSource,
-    Unauthorized,
-    OutOfMemory,
-    Forbidden,
-    NotFound,
-    TooManyAttempts,
-};
-
 /// Failed-login throttle: once this many failures land inside the window,
 /// further attempts for that username/IP are refused until the oldest ages
 /// out. Generous enough for a human mistyping a password, far below an

@@ -603,11 +603,15 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     return .{ .object = obj };
 }
 
-/// Delete oldest backups beyond `max_backups` (newest kept), best-effort:
-/// a failed prune never fails the backup that just succeeded. Ordering is
-/// by file mtime, then name. A crash-interrupted `<name>.tmp` staging file
-/// is past its publish/abort window once the fresh backup exists, so the
-/// prune reclaims it too (see backupDatabase).
+/// Delete oldest backups beyond `max_backups` (newest kept). Best-effort:
+/// a failed prune never fails the backup that just succeeded, but the
+/// just-written file is always retained. Ordering is by file mtime, then
+/// name: default timestamped names sort chronologically, and the name
+/// tiebreak makes same-second bursts deterministic; explicitly named
+/// backups still bound total count. A crash-interrupted `<name>.tmp`
+/// staging file is past its publish/abort window once the fresh backup
+/// exists, so the prune reclaims it too (a later backup for the same
+/// name would overwrite it anyway; see backupDatabase).
 /// `retain` names the just-written backup and `protect` names the backup a
 /// pending restore is about to read: neither is ever pruned, even when its
 /// mtime ties with (or the filesystem reports it older than) seeded files

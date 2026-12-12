@@ -1202,10 +1202,8 @@ const Fixture = struct {
     allocator: std.heap.SafeAllocator = .init(std.heap.smp_allocator, .{}),
     tmp: std.testing.TmpDir,
     ctx: Timelapse,
-    rpc_calls: usize = 0,
     parked_releases: usize = 0,
     render_releases: usize = 0,
-    start_hyperlapse: usize = 0,
     fail_snapshot: bool = false,
     fail_encoder: bool = false,
     printing: bool = false,
@@ -1239,7 +1237,6 @@ const Fixture = struct {
     }
     fn rpc(raw: *anyopaque, a: Allocator, method: []const u8, args: Value) !Value {
         const self: *Fixture = @ptrCast(@alignCast(raw));
-        self.rpc_calls += 1;
         if (std.mem.eql(u8, method, "objects/query")) return json(a, .{ .status = .{
             .print_stats = .{ .state = if (self.printing) "printing" else "complete", .filename = "folder/part.gcode" },
             .virtual_sdcard = .{ .is_active = self.printing },
@@ -1250,7 +1247,6 @@ const Fixture = struct {
         const script = string(field(args, "script"));
         if (std.mem.find(u8, script, "MACRO=TIMELAPSE_TAKE_FRAME") != null) self.parked_releases += 1;
         if (std.mem.find(u8, script, "MACRO=TIMELAPSE_RENDER") != null) self.render_releases += 1;
-        if (std.mem.startsWith(u8, script, "HYPERLAPSE ACTION=START")) self.start_hyperlapse += 1;
         return .null;
     }
     fn snapshot(raw: ?*anyopaque, _: Allocator, io: Io, _: []const u8, file: Io.File) !void {

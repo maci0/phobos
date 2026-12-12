@@ -50,10 +50,6 @@ const print_start = @import("print_start.zig");
 const print_config_component = @import("print_config.zig");
 pub const PrintConfig = print_config_component.PrintConfig;
 
-/// The exact message Moonraker raises when a printer.* request is made while
-/// Klippy is not connected. Surfaced verbatim by both transports.
-pub const klippy_disconnected_message = "Klippy Host not connected";
-
 /// Holds an optional pointer to the Klippy connection; handlers proxy to Klippy
 /// when connected, else short-circuit with the disconnected error.
 pub const PrinterCtx = struct {
