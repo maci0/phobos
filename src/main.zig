@@ -166,12 +166,13 @@ const usage_text =
     \\  -h, --help               Show this help and exit
     \\
     \\Commands:
-    \\  schema [command]         Print the CLI Spec document, optionally for one command
+    \\  schema [command]         Print the CLI Spec document for schema, version, dump-api, or serve
     \\
     \\Examples:
     \\  phobos --data-path ~/printer_data
     \\  phobos --compat forge-x --data-path /root/printer_data
     \\  phobos --output json --version
+    \\  phobos schema serve
     \\
     \\Exit codes: 0 success (including --help and a one-shot output cut short
     \\by a closed pipe), 1 failure, 2 usage error. Full --help text goes to
@@ -267,10 +268,12 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
         if (name.len == cand.len and std.ascii.eqlIgnoreCase(name, cand) and !std.mem.eql(u8, name, cand)) return candidate;
     }
     // Exact match is not a near miss (e.g. `-- --help`): no suggestion.
+    // A bare word (`version`) or a boolean given a value (`--help=x`) does
+    // name a known flag in the wrong form, so suggest its canonical spelling.
     for (candidates) |candidate| {
         var cand0 = candidate;
         while (cand0.len > 0 and cand0[0] == '-') cand0 = cand0[1..];
-        if (std.mem.eql(u8, name, cand0)) return null;
+        if (std.mem.eql(u8, name, cand0)) return if (std.mem.eql(u8, input, candidate)) null else candidate;
     }
     for (candidates) |candidate| {
         var cand = candidate;
@@ -305,6 +308,16 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
 
 fn isFlagWord(word: []const u8) bool {
     return word.len > 1 and word[0] == '-';
+}
+
+/// Failure for a word that is not a known flag or (under `schema`) path.
+fn unknownArg(cli: *const Cli, a: []const u8, candidates: []const []const u8) Failure {
+    if (cli.schema and a.len == 0) {
+        return .{ .kind = .usage, .message = "unknown command path", .subject = a, .hint = "run 'phobos schema' to list commands" };
+    }
+    var f: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = a, .suggestion = suggestName(a, candidates) };
+    if (std.mem.eql(u8, a, "serve")) f.hint = "omit 'serve': it is the default command";
+    return f;
 }
 
 fn editDistance(a: []const u8, b: []const u8) usize {
@@ -347,7 +360,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
                 cli.filter_len += separator + a.len;
             } else {
                 const candidates: []const []const u8 = if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) &known_short_flags else if (cli.schema and !(a.len > 0 and a[0] == '-')) &known_schema_commands else &known_long_flags;
-                failure = failure orelse .{ .kind = .usage, .message = "unknown argument", .subject = a, .suggestion = suggestName(a, candidates) };
+                failure = failure orelse unknownArg(&cli, a, candidates);
             }
             continue;
         }
@@ -420,8 +433,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
             }
             // A silently dropped flag would look like it took effect.
             const candidates: []const []const u8 = if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) &known_short_flags else if (cli.schema and !(a.len > 0 and a[0] == '-')) &known_schema_commands else &known_long_flags;
-            const suggestion = suggestName(a, candidates);
-            failure = failure orelse .{ .kind = .usage, .message = "unknown argument", .subject = a, .suggestion = suggestion };
+            failure = failure orelse unknownArg(&cli, a, candidates);
         }
     }
     // --dump-api ignores --config by construction; refuse it instead of
@@ -550,7 +562,7 @@ fn specCmds() [4]SpecCmd {
             .name = "schema",
             .effects = "read_only",
             .description = "Print this CLI Spec document. schema <command> returns the same document filtered to that command.",
-            .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\",\"args\":[" ++ schema_filter_arg ++ "]",
+            .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\",\"args\":[" ++ schema_filter_arg ++ "," ++ help_arg ++ "]",
         },
         .{
             .name = "version",
@@ -1256,6 +1268,26 @@ test "parseArgs suggests the nearest known flag or command" {
     }).failure.?.suggestion == null);
 }
 
+test "parseArgs suggests canonical flags for wrong-form known names" {
+    // Bare words naming a flag, and booleans given `=value`, are wrong form,
+    // not strangers: suggest the flag instead of a bare hint.
+    try std.testing.expectEqualStrings("--version", parseArgs(&.{"version"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("--help", parseArgs(&.{"help"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("--help", parseArgs(&.{"--help=x"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("--version", parseArgs(&.{"--version=x"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("--dump-api", parseArgs(&.{"dump-api"}).failure.?.suggestion.?);
+    // The exact typed form stays suggestion-free (`-- --help`), and the
+    // default command's name points at omitting it.
+    try std.testing.expect(parseArgs(&.{ "--", "--help" }).failure.?.suggestion == null);
+    const serve = parseArgs(&.{"serve"});
+    try std.testing.expectEqualStrings("serve", serve.failure.?.subject.?);
+    try std.testing.expectEqualStrings("omit 'serve': it is the default command", serve.failure.?.hint);
+    // An empty schema filter is an unknown command path, not an argument.
+    const empty = parseArgs(&.{ "schema", "" });
+    try std.testing.expectEqualStrings("unknown command path", empty.failure.?.message);
+    try std.testing.expectEqualStrings("run 'phobos schema' to list commands", empty.failure.?.hint);
+}
+
 test "writeFailure renders text and the CLI Spec JSON envelope" {
     const usage: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = "--bo\"gus\n" };
     try expectFailureText(.auto, usage, "phobos: error: unknown argument: '--bo\"gus\n'\nrun 'phobos --help' for usage\n");
@@ -1331,8 +1363,8 @@ test "renderSchema is clispec 0.3 and filters" {
     try std.testing.expect(std.mem.find(u8, one, "\"name\":\"dump-api\"") == null);
     // Every invocable mode declares the flags it actually accepts, so a
     // consumer never has to guess: version/dump-api/serve take their
-    // boolean mode flag plus --help, schema takes its command filter,
-    // and dump-api is a bounded data document, not opaque bytes.
+    // boolean mode flag plus --help, schema takes its command filter
+    // plus --help, and dump-api is a bounded data document, not opaque bytes.
     try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--help\"") != null);
     try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--version\"") != null);
     try std.testing.expect(std.mem.find(u8, doc, "\"name\":\"--dump-api\"") != null);
