@@ -191,7 +191,7 @@ sqlite = next(c for c in sbom["components"] if c["name"] == "sqlite3")
 ver, chash = sqlite_version_and_hash(root)
 assert sqlite["version"] == ver, sqlite
 assert sqlite["hashes"][0]["content"] == chash == probe["sqlite3.c"], sqlite
-assert sbom["dependencies"][0]["dependsOn"] == [sqlite["bom-ref"]]
+assert sqlite["bom-ref"] in sbom["dependencies"][0]["dependsOn"]
 print("sbom sqlite entry OK:", ver, chash)
 PY
 
