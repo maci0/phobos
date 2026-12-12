@@ -170,6 +170,16 @@ pub const MachineCtx = struct {
     uname_machine: ?[]const u8 = null,
     uname_release: ?[]const u8 = null,
     euid: ?u32 = null,
+    /// Host filesystem seam for `system_info` host facts (/proc/cpuinfo,
+    /// /etc/os-release, ...). Null = live host paths via `io`. When set,
+    /// `buildSystemInfoValue` reads each fixed host file through this root
+    /// instead, so a simulator can point every read at a canned tree and
+    /// replay byte-for-byte. The existing uname/euid fields above still
+    /// win for the fields they cover; this seam covers the file-backed
+    /// remainder (cpu_count/desc, total_memory, distribution, sd_info,
+    /// virtualization, /etc/passwd user lookup). Test/sim only: production
+    /// wiring leaves it null.
+    host_root: ?[]const u8 = null,
     /// Optional reference to the live connection registry for websocket_connections count.
     conns: ?*@import("../server/connections.zig").Connections = null,
     /// Configured system `provider` string (Moonraker's `[machine] provider`),
@@ -689,6 +699,36 @@ fn readFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
     return fr.interface.allocRemaining(alloc, .limited(max_file_bytes)) catch null;
 }
 
+/// `readFile` through the host-root seam: when the simulator has set
+/// `ctx.host_root`, fixed host paths (`/proc/...`, `/sys/...`,
+/// `/etc/os-release`, `/etc/passwd`) resolve under that root so the
+/// canned tree replaces the live host. Null root keeps live-host
+/// behaviour byte-identical.
+fn readHostFile(ctx: *MachineCtx, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const io = ctx.io orelse return null;
+    if (ctx.host_root) |root| {
+        const joined = std.fs.path.join(alloc, &.{ root, path }) catch return null;
+        defer alloc.free(joined);
+        return readFile(io, alloc, joined);
+    }
+    return readFile(io, alloc, path);
+}
+
+/// Existence probe through the host-root seam (see `readHostFile`).
+fn hostFileExists(ctx: *MachineCtx, path: []const u8) bool {
+    const io = ctx.io orelse return false;
+    if (ctx.host_root) |root| {
+        var buf: [512]u8 = undefined;
+        const joined = std.fmt.bufPrint(&buf, "{s}{s}", .{ root, path }) catch return false;
+        const f = Dir.cwd().openFile(io, joined, .{}) catch return false;
+        f.close(io);
+        return true;
+    }
+    const f = Dir.cwd().openFile(io, path, .{}) catch return false;
+    f.close(io);
+    return true;
+}
+
 // ===========================================================================
 // CPU info parser (/proc/cpuinfo) + memory (/proc/meminfo)
 // ===========================================================================
@@ -773,11 +813,12 @@ fn buildCpuInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     var mem_units: []const u8 = "";
 
     if (ctx.io) |io| {
-        if (readFile(io, alloc, CPUINFO_PATH)) |txt| {
+        _ = io;
+        if (readHostFile(ctx, alloc, CPUINFO_PATH)) |txt| {
             cpu = parseCpuinfo(txt);
             cpu_count = parseCpuCount(txt);
         }
-        if (readFile(io, alloc, MEMINFO_PATH)) |txt| {
+        if (readHostFile(ctx, alloc, MEMINFO_PATH)) |txt| {
             const mem = parseMemTotal(txt);
             if (mem.total > 0) {
                 total_memory = mem.total;
@@ -872,9 +913,9 @@ pub fn parseOsRelease(text: []const u8) DistroParse {
 /// Build the `sd_info` object from /sys/block/mmcblk0/device/{cid,csd}.
 /// Returns an empty object when no SD card is detected (no cid file).
 fn buildSdInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
-    const io = ctx.io orelse return .{ .object = .empty };
-    const cid_raw = readFile(io, alloc, SD_CID_PATH) orelse return .{ .object = .empty };
-    return parseSdInfo(alloc, cid_raw, readFile(io, alloc, SD_CSD_PATH));
+    _ = ctx.io orelse return .{ .object = .empty };
+    const cid_raw = readHostFile(ctx, alloc, SD_CID_PATH) orelse return .{ .object = .empty };
+    return parseSdInfo(alloc, cid_raw, readHostFile(ctx, alloc, SD_CSD_PATH));
 }
 
 /// Pure parser for the SD CID and CSD register texts (Moonraker
@@ -961,8 +1002,8 @@ fn parseCsdCapacity(csd_text: []const u8) ?SdCapacity {
 /// kernel_version).
 fn buildDistribution(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     var d: DistroParse = .{};
-    if (ctx.io) |io| {
-        if (readFile(io, alloc, OS_RELEASE_PATH)) |txt| {
+    if (ctx.io) |_| {
+        if (readHostFile(ctx, alloc, OS_RELEASE_PATH)) |txt| {
             d = parseOsRelease(txt);
         }
     }
@@ -1177,18 +1218,15 @@ pub fn buildNetworkInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) NetInfo {
 fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     var v: VirtParse = .{};
     if (ctx.io) |io| {
-        if (readFile(io, alloc, CGROUP_PATH)) |txt| {
+        if (readHostFile(ctx, alloc, CGROUP_PATH)) |txt| {
             v = parseVirtualization(txt);
         }
         // cgroup inconclusive (e.g. cgroup v2): fall back to /proc/1/sched + /.dockerenv.
         if (std.mem.eql(u8, v.virt_type, "none")) {
-            if (readFile(io, alloc, "/proc/1/sched")) |sched| {
+            if (readHostFile(ctx, alloc, "/proc/1/sched")) |sched| {
                 const nl = std.mem.findScalar(u8, sched, '\n') orelse sched.len;
-                const has_dockerenv = blk: {
-                    const f = Dir.cwd().openFile(io, "/.dockerenv", .{}) catch break :blk false;
-                    f.close(io);
-                    break :blk true;
-                };
+                const has_dockerenv = hostFileExists(ctx, "/.dockerenv");
+                _ = io;
                 v = parseSchedContainer(sched[0..nl], has_dockerenv);
             }
         }
@@ -1999,7 +2037,8 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
 fn linuxUser(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
     const uid = ctx.euid orelse std.os.linux.geteuid();
     if (ctx.io) |io| {
-        if (readFile(io, alloc, "/etc/passwd")) |txt| {
+        _ = io;
+        if (readHostFile(ctx, alloc, "/etc/passwd")) |txt| {
             if (userForUid(txt, uid)) |name| return name;
         }
     }
@@ -4056,6 +4095,74 @@ test "host identity seam: injected uname/euid replay byte-for-byte" {
     try testing.expectEqualStrings("sim-arch", cpu.get("processor").?.string);
     try testing.expectEqualStrings("sim-kernel", readKernelVersion(&c, a));
     try testing.expectEqualStrings("4242", linuxUser(&c, a));
+}
+
+test "host root seam: canned tree replays system_info byte-for-byte (DST)" {
+    // The simulator's counterpart to the uname/euid seam above: every
+    // fixed-host-path read in buildSystemInfoValue resolves under
+    // `host_root`, so identical canned files must produce identical
+    // bytes on any host. Writes the whole tree the handlers can read,
+    // then asserts the parsed fields came from the canned files, not
+    // the live host (cpu_count=2 and MemTotal=42 would never match a
+    // real host), and that two builds are byte-identical.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "proc/1");
+    try tmp.dir.createDirPath(io, "sys/block/mmcblk0/device");
+    try tmp.dir.createDirPath(io, "etc");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proc/cpuinfo", .data = "processor\t: 0\nprocessor\t: 1\nmodel name\t: SimCPU 3000\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proc/meminfo", .data = "MemTotal:       42 kB\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proc/1/cgroup", .data = "0::/sim\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "proc/1/sched", .data = "systemd   (1, #threads: 1)\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/os-release", .data = "PRETTY_NAME=\"SimOS 1.0\"\nID=sim\nVERSION_ID=\"1.0\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/passwd", .data = "sim:x:4242:4242::/home/sim:/bin/false\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/block/mmcblk0/device/cid", .data = "035344534c303847801a2b3c4d017ac5\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/block/mmcblk0/device/csd", .data = "005e00325f5a83c4edb7bf9f96400089\n" });
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", aa);
+    var c = testCtx(aa);
+    c.io = io;
+    c.host_root = root;
+    c.uname_machine = "sim-arch";
+    c.uname_release = "sim-kernel";
+    c.euid = 4242;
+
+    const si = try handleSystemInfo(@ptrCast(&c), .null, aa);
+    const sys = si.object.get("system_info").?.object;
+    const cpu = sys.get("cpu_info").?.object;
+    try testing.expectEqual(@as(i64, 2), cpu.get("cpu_count").?.integer);
+    try testing.expectEqualStrings("SimCPU 3000", cpu.get("cpu_desc").?.string);
+    try testing.expectEqual(@as(i64, 42), cpu.get("total_memory").?.integer);
+    try testing.expectEqualStrings("kB", cpu.get("memory_units").?.string);
+    try testing.expectEqualStrings("sim-arch", cpu.get("processor").?.string);
+    const dist = sys.get("distribution").?.object;
+    try testing.expectEqualStrings("SimOS 1.0", dist.get("name").?.string);
+    try testing.expectEqualStrings("sim", dist.get("id").?.string);
+    try testing.expectEqualStrings("sim-kernel", dist.get("kernel_version").?.string);
+    const sd = sys.get("sd_info").?.object;
+    try testing.expectEqualStrings("Sandisk", sd.get("manufacturer").?.string);
+    try testing.expectEqual(@as(i64, 2023751680), sd.get("total_bytes").?.integer);
+    const virt = sys.get("virtualization").?.object;
+    try testing.expectEqualStrings("none", virt.get("virt_type").?.string);
+
+    // Byte-for-byte: a second build from the same canned tree serializes
+    // identically.
+    var arena2 = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena2.deinit();
+    const si2 = try handleSystemInfo(@ptrCast(&c), .null, arena2.allocator());
+    var buf1: std.Io.Writer.Allocating = .init(aa);
+    defer buf1.deinit();
+    try std.json.Stringify.value(si, .{}, &buf1.writer);
+    var buf2: std.Io.Writer.Allocating = .init(arena2.allocator());
+    defer buf2.deinit();
+    try std.json.Stringify.value(si2, .{}, &buf2.writer);
+    try testing.expectEqualSlices(u8, buf1.written(), buf2.written());
+    // And the canned passwd row resolves the injected euid's username.
+    try testing.expectEqualStrings("sim", linuxUser(&c, aa));
 }
 
 test "fuzz host identity seam: injected fields never crash" {
