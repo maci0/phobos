@@ -31,7 +31,7 @@ pub fn script(alloc: std.mem.Allocator, stage: []const u8, filename: []const u8,
     if (std.mem.eql(u8, stage, "close")) return alloc.dupe(u8, "RESPOND TYPE=command MSG=\"action:prompt_end Preparing G-code 3MF\"");
     var filename_buffer: [180]u8 = undefined;
     var detail_buffer: [180]u8 = undefined;
-    const name = safeText(&filename_buffer, std.fs.path.basename(filename));
+    const name = safeText(&filename_buffer, std.Io.Dir.path.basename(filename));
     const message = safeText(&detail_buffer, detail);
     const failed = std.mem.eql(u8, stage, "failed");
     if (!failed and !std.mem.eql(u8, stage, "stage")) return error.InvalidParams;

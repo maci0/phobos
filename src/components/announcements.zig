@@ -341,7 +341,7 @@ pub const AnnouncementsCtx = struct {
                 it = self.local_mtimes.iterator();
             }
         }
-        const folder = try std.fs.path.join(arena, &.{ data_path, "development", "announcements" });
+        const folder = try std.Io.Dir.path.join(arena, &.{ data_path, "development", "announcements" });
         try std.Io.Dir.cwd().createDirPath(io, folder);
         var index: ?EntryIndex = null;
         var changed = false;
@@ -351,7 +351,7 @@ pub const AnnouncementsCtx = struct {
             // request must not grow local_mtimes (see prune above).
             if (!self.hasFeed(name)) continue;
             const filename = try arena.print("{s}.xml", .{name});
-            const path = try std.fs.path.join(arena, &.{ folder, filename });
+            const path = try std.Io.Dir.path.join(arena, &.{ folder, filename });
             var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue;
             defer file.close(io);
             const stat = file.stat(io) catch continue;
@@ -1229,7 +1229,7 @@ test "handlePostFeed: stored feeds are capped" {
     defer ctx.deinit();
     const room = max_feeds - (ctx.stored.items.len + ctx.configured.items.len);
     for (0..room) |i| {
-        const body = try std.fmt.allocPrint(a, "{{\"name\":\"feed{d}\"}}", .{i});
+        const body = try a.print("{{\"name\":\"feed{d}\"}}", .{i});
         _ = try handlePostFeed(@ptrCast(&ctx), try mkParams(a, body), a);
     }
     try testing.expectError(error.ServiceUnavailable, handlePostFeed(@ptrCast(&ctx), try mkParams(a, "{\"name\":\"overflow\"}"), a));

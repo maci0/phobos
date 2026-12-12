@@ -74,7 +74,7 @@ pub const SqliteStore = struct {
 
     pub fn open(io: std.Io, path: [:0]const u8) Error!SqliteStore {
         if (std.mem.findScalar(u8, path, 0) != null) return Error.BackendError;
-        if (std.fs.path.dirname(path)) |parent| {
+        if (std.Io.Dir.path.dirname(path)) |parent| {
             var parent_dir = std.Io.Dir.cwd().createDirPathOpen(io, parent, .{}) catch return Error.BackendError;
             parent_dir.close(io);
         }
@@ -898,10 +898,10 @@ pub const SqliteStore = struct {
             synced.setPermissions(self.io, .fromMode(0o600)) catch return Error.BackendError;
             synced.sync(self.io) catch return Error.BackendError;
         }
-        const parent_path = std.fs.path.dirname(tmp_path) orelse ".";
+        const parent_path = std.Io.Dir.path.dirname(tmp_path) orelse ".";
         var parent_dir = std.Io.Dir.cwd().openDir(self.io, parent_path, .{}) catch return Error.BackendError;
         defer parent_dir.close(self.io);
-        parent_dir.rename(std.fs.path.basename(tmp_path), parent_dir, std.fs.path.basename(dest_slice), self.io) catch return Error.BackendError;
+        parent_dir.rename(std.Io.Dir.path.basename(tmp_path), parent_dir, std.Io.Dir.path.basename(dest_slice), self.io) catch return Error.BackendError;
         dir_sync.syncDir(parent_path, self.io) catch return Error.BackendError;
     }
 
@@ -1194,7 +1194,7 @@ pub const SqliteStore = struct {
     /// the caller's column check fail closed (restore refused) rather than
     /// accept a wrongly-shaped backup.
     fn parseCreateTableColumns(create_sql: []const u8) Error![][]const u8 {
-        const open_paren = std.mem.indexOfScalar(u8, create_sql, '(') orelse return &.{};
+        const open_paren = std.mem.findScalar(u8, create_sql, '(') orelse return &.{};
         var depth: usize = 0;
         var close: usize = create_sql.len;
         var i: usize = open_paren;
@@ -1243,11 +1243,11 @@ pub const SqliteStore = struct {
         if (entry.len == 0) return null;
         switch (entry[0]) {
             '"', '`' => {
-                const end_quote = std.mem.indexOfScalarPos(u8, entry, 1, entry[0]) orelse return null;
+                const end_quote = std.mem.findScalarPos(u8, entry, 1, entry[0]) orelse return null;
                 return entry[1..end_quote];
             },
             '[' => {
-                const end_bracket = std.mem.indexOfScalar(u8, entry, ']') orelse return null;
+                const end_bracket = std.mem.findScalar(u8, entry, ']') orelse return null;
                 return entry[1..end_bracket];
             },
             else => {
@@ -2733,8 +2733,8 @@ test "SqliteStore restore copies reordered job_history columns by name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const live_path = try std.fs.path.join(a, &.{ root, "live.db" });
-    const src_path = try std.fs.path.join(a, &.{ root, "src.db" });
+    const live_path = try std.Io.Dir.path.join(a, &.{ root, "live.db" });
+    const src_path = try std.Io.Dir.path.join(a, &.{ root, "src.db" });
     var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
     defer live.deinit();
     try createJobHistory(&live);
@@ -2766,8 +2766,8 @@ test "SqliteStore restore refuses backups missing read columns before mutation" 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const live_path = try std.fs.path.join(a, &.{ root, "live.db" });
-    const src_path = try std.fs.path.join(a, &.{ root, "src.db" });
+    const live_path = try std.Io.Dir.path.join(a, &.{ root, "live.db" });
+    const src_path = try std.Io.Dir.path.join(a, &.{ root, "src.db" });
     var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
     defer live.deinit();
     try createJobHistory(&live);
@@ -2799,8 +2799,8 @@ test "fuzz SqliteStore restore: missing NOT NULL no-default column refuses befor
             var tmp = testing.tmpDir(.{});
             defer tmp.cleanup();
             const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-            const live_path = try std.fs.path.joinZ(a, &.{ root, "live.db" });
-            const src_path = try std.fs.path.joinZ(a, &.{ root, "src.db" });
+            const live_path = try std.Io.Dir.path.joinZ(a, &.{ root, "live.db" });
+            const src_path = try std.Io.Dir.path.joinZ(a, &.{ root, "src.db" });
             var live = try SqliteStore.open(io, live_path);
             defer live.deinit();
             try createJobHistory(&live);
@@ -2836,8 +2836,8 @@ test "SqliteStore restore validates the attached backup, not the live schema" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const live_path = try std.fs.path.join(a, &.{ root, "live.db" });
-    const src_path = try std.fs.path.join(a, &.{ root, "src.db" });
+    const live_path = try std.Io.Dir.path.join(a, &.{ root, "live.db" });
+    const src_path = try std.Io.Dir.path.join(a, &.{ root, "src.db" });
     var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
     defer live.deinit();
     try live.insertItem(a, "demo", "k", .{ .integer = 7 });
@@ -2877,9 +2877,9 @@ test "fuzz SqliteStore restore: mutated backups never crash or mutate on error" 
             var tmp = testing.tmpDir(.{});
             defer tmp.cleanup();
             const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-            const live_path = try std.fs.path.join(a, &.{ root, "live.db" });
-            const src_path = try std.fs.path.join(a, &.{ root, "src.db" });
-            const crafted_path = try std.fs.path.join(a, &.{ root, "crafted.db" });
+            const live_path = try std.Io.Dir.path.join(a, &.{ root, "live.db" });
+            const src_path = try std.Io.Dir.path.join(a, &.{ root, "src.db" });
+            const crafted_path = try std.Io.Dir.path.join(a, &.{ root, "crafted.db" });
             var live = try SqliteStore.open(io, try a.dupeSentinel(u8, live_path, 0));
             defer live.deinit();
             try live.insertItem(a, "demo", "k", .{ .integer = 41 });

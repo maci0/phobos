@@ -556,7 +556,7 @@ pub const Timelapse = struct {
         const preview_name = try a.print("{s}.jpg", .{base});
         var video = try out.createFileAtomic(self.io, video_name, .{ .replace = true });
         defer video.deinit(self.io);
-        const video_path = try std.fs.path.join(a, &.{ self.output_path, &std.fmt.hex(video.file_basename_hex) });
+        const video_path = try std.Io.Dir.path.join(a, &.{ self.output_path, &std.fmt.hex(video.file_basename_hex) });
         const last = frames[frames.len - 1];
         if (frameNumber(last).? + @as(u32, @intCast(s.duplicatelastframe)) > max_frame_number) return error.FrameLimit;
         {
@@ -579,7 +579,7 @@ pub const Timelapse = struct {
         const framecount = frames.len + duplicates.items.len;
         const fps = if (s.variable_fps) std.math.clamp(@divTrunc(@as(i64, @intCast(framecount)), s.targetlength), s.variable_fps_min, s.variable_fps_max) else s.output_framerate;
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-r", try a.print("{d}", .{fps}), "-start_number", try a.print("{d}", .{frameNumber(frames[0]).?}), "-i", try std.fs.path.join(a, &.{ self.frame_path, "frame%06d.jpg" }) });
+        try argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-r", try a.print("{d}", .{fps}), "-start_number", try a.print("{d}", .{frameNumber(frames[0]).?}), "-i", try std.Io.Dir.path.join(a, &.{ self.frame_path, "frame%06d.jpg" }) });
         const filter = try videoFilter(a, s);
         if (filter.len != 0) try argv.appendSlice(a, &.{ "-vf", filter });
         try argv.appendSlice(a, &.{ "-threads", "1", "-preset", "ultrafast", "-g", "5", "-crf", try a.print("{d}", .{s.constant_rate_factor}), "-vcodec", "libx264", "-pix_fmt", s.pixelformat, "-an" });
@@ -606,10 +606,10 @@ pub const Timelapse = struct {
         try self.checkCandidate(out, &video);
         var preview = try out.createFileAtomic(self.io, preview_name, .{ .replace = true });
         defer preview.deinit(self.io);
-        const preview_path = try std.fs.path.join(a, &.{ self.output_path, &std.fmt.hex(preview.file_basename_hex) });
+        const preview_path = try std.Io.Dir.path.join(a, &.{ self.output_path, &std.fmt.hex(preview.file_basename_hex) });
         if (s.previewimage) {
             var preview_argv: std.ArrayList([]const u8) = .empty;
-            try preview_argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-i", try std.fs.path.join(a, &.{ self.frame_path, last }) });
+            try preview_argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-i", try std.Io.Dir.path.join(a, &.{ self.frame_path, last }) });
             if (filter.len != 0) try preview_argv.appendSlice(a, &.{ "-vf", filter });
             try preview_argv.appendSlice(a, &.{ "-frames:v", "1", "-update", "1", "-threads", "1", "-an", "-f", "image2", preview_path, "-y" });
             const thumbnail = try self.runCancelable(a, preview_argv.items);
@@ -857,7 +857,7 @@ pub const Timelapse = struct {
             defer self.mutex.unlock(self.io);
             break :blk try a.dupe(u8, if (self.finalizing and self.final_filename_len != 0) self.final_filename[0..self.final_filename_len] else string(field(field(status, "print_stats"), "filename")));
         };
-        const filename = std.fs.path.stem(std.fs.path.basename(printfile));
+        const filename = std.Io.Dir.path.stem(std.Io.Dir.path.basename(printfile));
         var safe: [128]u8 = undefined;
         const count = @min(filename.len, safe.len);
         for (filename[0..count], 0..) |byte, i| safe[i] = if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_') byte else '_';
@@ -889,8 +889,8 @@ fn boolWord(value: bool) []const u8 {
     return if (value) "True" else "False";
 }
 fn expandedPath(a: Allocator, path: []const u8, datadir: []const u8, home: []const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, path, "~/")) return std.fs.path.join(a, &.{ home, path[2..] });
-    return std.fs.path.resolveAlloc(a, &.{ datadir, path });
+    if (std.mem.startsWith(u8, path, "~/")) return std.Io.Dir.path.join(a, &.{ home, path[2..] });
+    return std.Io.Dir.path.resolveAlloc(a, &.{ datadir, path });
 }
 fn frameNumber(name: []const u8) ?u32 {
     if (name.len != "frame000001.jpg".len or !std.mem.startsWith(u8, name, "frame") or !std.mem.endsWith(u8, name, ".jpg")) return null;
@@ -1278,7 +1278,7 @@ test "timelapse captures, restores frame count, exports ZIP and renders collisio
     try std.testing.expect(!field(info, "busy").bool);
     const saved = try handleSave(&f.ctx, .null, a);
     try std.testing.expectEqualStrings("finished", string(field(saved, "status")));
-    const archive = try Io.Dir.cwd().openFile(f.ctx.io, try std.fs.path.join(a, &.{ f.ctx.output_path, string(field(saved, "zipfile")) }), .{});
+    const archive = try Io.Dir.cwd().openFile(f.ctx.io, try std.Io.Dir.path.join(a, &.{ f.ctx.output_path, string(field(saved, "zipfile")) }), .{});
     defer archive.close(f.ctx.io);
     var buffer: [4096]u8 = undefined;
     var reader = archive.reader(f.ctx.io, &buffer);
@@ -1581,7 +1581,7 @@ test "native FFmpeg renders a decodable video and transformed preview" {
     var arena_state = std.heap.ArenaAllocator.init(f.allocator.allocator());
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const image = try std.fs.path.join(a, &.{ f.ctx.frame_path, "frame000001.jpg" });
+    const image = try std.Io.Dir.path.join(a, &.{ f.ctx.frame_path, "frame000001.jpg" });
     const create = try process.run(a, f.ctx.io, .{
         .argv = &.{ ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1", "-threads", "1", image, "-y" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
@@ -1596,7 +1596,7 @@ test "native FFmpeg renders a decodable video and transformed preview" {
     f.ctx.settings.rotation = 90;
     const rendered = try handleRender(&f.ctx, .null, a);
     try std.testing.expectEqualStrings("success", string(field(rendered, "status")));
-    const video = try std.fs.path.join(a, &.{ f.ctx.output_path, string(field(rendered, "filename")) });
+    const video = try std.Io.Dir.path.join(a, &.{ f.ctx.output_path, string(field(rendered, "filename")) });
     const decoded = try process.run(a, f.ctx.io, .{
         .argv = &.{ ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-i", video, "-f", "null", "-" },
         .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },

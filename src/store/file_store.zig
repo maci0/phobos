@@ -314,7 +314,7 @@ pub const FileStore = struct {
         out.replace(self.io) catch return Error.BackendError;
         // fsync the destination directory so the published backup name
         // survives power loss (mirrors the SQLite backend).
-        if (std.fs.path.dirname(dest_path)) |parent| {
+        if (std.Io.Dir.path.dirname(dest_path)) |parent| {
             dir_sync.syncDir(parent, self.io) catch return Error.BackendError;
         }
     }
@@ -332,7 +332,7 @@ pub const FileStore = struct {
         var restored_names: std.ArrayList([]const u8) = .empty;
         defer restored_names.deinit(arena);
         while (rest.len > 0) {
-            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse return Error.BackendError;
+            const nl = std.mem.findScalar(u8, rest, '\n') orelse return Error.BackendError;
             const hdr = rest[0..nl];
             var parts = std.mem.splitScalar(u8, hdr, ' ');
             const ns_len_s = parts.next() orelse return Error.BackendError;
@@ -524,7 +524,7 @@ test "FileStore: a namespace cannot leave the database directory" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const dir = try std.fs.path.join(a, &.{ root, "db" });
+    const dir = try std.Io.Dir.path.join(a, &.{ root, "db" });
     var fs = try FileStore.open(io, dir);
     defer fs.deinit();
 
@@ -542,8 +542,8 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    const dir = try std.fs.path.join(a, &.{ root, "db" });
-    const dest = try std.fs.path.join(a, &.{ root, "snap" });
+    const dir = try std.Io.Dir.path.join(a, &.{ root, "db" });
+    const dest = try std.Io.Dir.path.join(a, &.{ root, "snap" });
     const dest_z = try a.dupeSentinel(u8, dest, 0);
     var fs = try FileStore.open(io, dir);
     defer fs.deinit();
@@ -565,7 +565,7 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     const rec = "4 8\nkeep{\"k\":1}";
     try dup.appendSlice(a, rec);
     try dup.appendSlice(a, rec);
-    const dup_path = try std.fs.path.join(a, &.{ root, "dup" });
+    const dup_path = try std.Io.Dir.path.join(a, &.{ root, "dup" });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dup_path, .data = dup.items });
     try testing.expectError(Error.BackendError, fs.restoreDatabase(a, try a.dupeSentinel(u8, dup_path, 0)));
     try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
@@ -660,8 +660,8 @@ test "fuzz FileStore restore: mutated archives never crash or mutate on error" {
             var tmp = testing.tmpDir(.{});
             defer tmp.cleanup();
             const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-            const dir = try std.fs.path.join(a, &.{ root, "db" });
-            const dest = try std.fs.path.join(a, &.{ root, "snap" });
+            const dir = try std.Io.Dir.path.join(a, &.{ root, "db" });
+            const dest = try std.Io.Dir.path.join(a, &.{ root, "snap" });
             const dest_z = try a.dupeSentinel(u8, dest, 0);
             var fs = try FileStore.open(io, dir);
             defer fs.deinit();
@@ -676,7 +676,7 @@ test "fuzz FileStore restore: mutated archives never crash or mutate on error" {
             smith.bytesWithHash(bytes[pos..][0..span], 2);
             const len = if (smith.value(bool)) smith.valueRangeAtMost(u16, 0, @intCast(bytes.len)) else @as(u16, @intCast(valid.len));
             const crafted = bytes[0..len];
-            const crafted_path = try std.fs.path.join(a, &.{ root, "crafted" });
+            const crafted_path = try std.Io.Dir.path.join(a, &.{ root, "crafted" });
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = crafted_path, .data = crafted });
             const src_z = try a.dupeSentinel(u8, crafted_path, 0);
             try fs.insertItem(a, "keep", "k", .{ .integer = 99 });
@@ -705,7 +705,7 @@ test "fuzz FileStore: arbitrary namespace/key stays inside the directory" {
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
             const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-            var fs = try FileStore.open(io, try std.fs.path.join(a, &.{ root, "db" }));
+            var fs = try FileStore.open(io, try std.Io.Dir.path.join(a, &.{ root, "db" }));
             defer fs.deinit();
             var nbuf: [16:0]u8 = @splat(0);
             const nn = smith.valueRangeAtMostWithHash(u32, 0, 16, 2);

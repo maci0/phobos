@@ -342,9 +342,9 @@ pub const ConfigParser = struct {
         base_file: []const u8,
         visited: *std.ArrayList(u64),
     ) ConfigError!void {
-        const dir_path = std.fs.path.dirname(base_file) orelse ".";
+        const dir_path = std.Io.Dir.path.dirname(base_file) orelse ".";
 
-        const base_path_owned: ?[]u8 = if (std.fs.path.isAbsolute(glob_pat)) null else std.fs.path.join(self.alloc, &.{ dir_path, glob_pat }) catch return ConfigError.OutOfMemory;
+        const base_path_owned: ?[]u8 = if (std.Io.Dir.path.isAbsolute(glob_pat)) null else std.Io.Dir.path.join(self.alloc, &.{ dir_path, glob_pat }) catch return ConfigError.OutOfMemory;
         defer if (base_path_owned) |p| self.alloc.free(p);
         const base_path: []const u8 = base_path_owned orelse glob_pat;
 
@@ -605,8 +605,8 @@ fn globExpandIo(
         result.deinit(alloc);
     }
 
-    const dir_part = std.fs.path.dirname(pattern) orelse ".";
-    const file_pat = std.fs.path.basename(pattern);
+    const dir_part = std.Io.Dir.path.dirname(pattern) orelse ".";
+    const file_pat = std.Io.Dir.path.basename(pattern);
     const has_wildcard = std.mem.findAny(u8, file_pat, "*?") != null;
 
     if (!has_wildcard) {
@@ -624,7 +624,7 @@ fn globExpandIo(
     while (try it.next(io)) |entry| {
         if (!globMatch(file_pat, entry.name)) continue;
         try result.ensureUnusedCapacity(alloc, 1);
-        result.appendAssumeCapacity(try std.fs.path.join(alloc, &.{ dir_part, entry.name }));
+        result.appendAssumeCapacity(try std.Io.Dir.path.join(alloc, &.{ dir_part, entry.name }));
     }
 
     std.mem.sort([]const u8, result.items, {}, struct {

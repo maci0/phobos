@@ -185,7 +185,7 @@ pub const FileCtx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const alloc = arena.allocator();
-        const abs = try std.fs.path.join(alloc, &.{ root.path, rel });
+        const abs = try std.Io.Dir.path.join(alloc, &.{ root.path, rel });
         const resolved: Resolved = .{ .root = root, .rel = rel, .abs = abs };
         // A file that vanished between the inotify event and this check
         // (rapid create+delete, or a rename race) never becomes a client
@@ -569,7 +569,7 @@ pub const Resolved = struct {
                             target[canonical_root.len + 1 ..]
                         else
                             return error.Forbidden;
-                        pending = try std.fs.path.join(a, &.{ relative, tail });
+                        pending = try std.Io.Dir.path.join(a, &.{ relative, tail });
                         if (pending.len > Dir.max_path_bytes) return error.Forbidden;
                         const restarted = try root_dir.openDir(io, ".", .{});
                         dir.close(io);
@@ -706,7 +706,7 @@ const RootWalker = struct {
             // filename/path type. Skip it in listings (list mode); copy
             // mode still moves names byte-for-byte.
             if (self.mode == .list and !std.unicode.utf8ValidateSlice(entry.name)) continue;
-            const path = try std.fs.path.join(self.alloc, &.{ top.prefix, entry.name });
+            const path = try std.Io.Dir.path.join(self.alloc, &.{ top.prefix, entry.name });
             errdefer self.alloc.free(path);
             const parent_dir = top.dir;
             // DT_UNKNOWN: ask the filesystem without following a link.
@@ -764,7 +764,7 @@ const RootWalker = struct {
                 }
             }
             self.last_path = path;
-            return .{ .path = path, .kind = kind, .dir = parent_dir, .basename = std.fs.path.basename(path) };
+            return .{ .path = path, .kind = kind, .dir = parent_dir, .basename = std.Io.Dir.path.basename(path) };
         }
         return null;
     }
@@ -831,7 +831,7 @@ pub fn resolveRequestPath(
     const abs = if (rel.len == 0)
         try alloc.dupe(u8, root.path)
     else
-        try std.fs.path.join(alloc, &.{ root.path, rel });
+        try std.Io.Dir.path.join(alloc, &.{ root.path, rel });
 
     return .{ .root = root, .rel = rel, .abs = abs };
 }
@@ -1179,9 +1179,9 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     }
     var target = dst;
     if (dst_kind == .dir) {
-        const base = std.fs.path.basename(src.abs);
-        target.rel = try std.fs.path.join(alloc, &.{ dst.rel, base });
-        target.abs = try std.fs.path.join(alloc, &.{ dst.abs, base });
+        const base = std.Io.Dir.path.basename(src.abs);
+        target.rel = try std.Io.Dir.path.join(alloc, &.{ dst.rel, base });
+        target.abs = try std.Io.Dir.path.join(alloc, &.{ dst.abs, base });
     }
     if (std.mem.eql(u8, src.abs, target.abs)) return error.InvalidParams;
     if (src_kind == .dir and std.mem.startsWith(u8, target.abs, src.abs) and
@@ -1233,7 +1233,7 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
     var target_buf: [Dir.max_path_bytes]u8 = undefined;
     const source_real = source_buf[0..try source_dir.realPath(io, &source_buf)];
     const parent_real = target_buf[0..try target.dir.realPath(io, &target_buf)];
-    const target_real = try std.fs.path.resolveAlloc(alloc, &.{ parent_real, target.name });
+    const target_real = try std.Io.Dir.path.resolveAlloc(alloc, &.{ parent_real, target.name });
     defer alloc.free(target_real);
     if (std.mem.eql(u8, source_real, target_real) or
         (std.mem.startsWith(u8, target_real, source_real) and target_real.len > source_real.len and target_real[source_real.len] == '/')) return error.InvalidParams;
@@ -1266,9 +1266,9 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
 }
 
 fn childResolved(alloc: std.mem.Allocator, base: Resolved, child: []const u8) !Resolved {
-    const rel = try std.fs.path.join(alloc, &.{ base.rel, child });
+    const rel = try std.Io.Dir.path.join(alloc, &.{ base.rel, child });
     errdefer alloc.free(rel);
-    return .{ .root = base.root, .rel = rel, .abs = try std.fs.path.join(alloc, &.{ base.abs, child }) };
+    return .{ .root = base.root, .rel = rel, .abs = try std.Io.Dir.path.join(alloc, &.{ base.abs, child }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,8 +1381,8 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
         const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
         const image = try alloc.alloc(u8, size);
         std.base64.standard.Decoder.decode(image, t.data) catch continue;
-        const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.png", .{ std.fs.path.stem(gcode.rel), t.width, t.height });
-        const image_rel = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(gcode.rel) orelse "", relative_path });
+        const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.png", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height });
+        const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
         const target: Resolved = .{ .root = gcode.root, .rel = image_rel, .abs = "" };
         var parent = try target.parent(io, alloc, .{ .make_path = true });
         defer parent.close(io);
@@ -1479,7 +1479,7 @@ pub fn handleThumbnails(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const thumbs = metadata.object.get("thumbnails").?;
     for (thumbs.array.items) |*thumb| {
         if (thumb.object.fetchOrderedRemove("relative_path")) |entry| {
-            const path = try std.fs.path.join(alloc, &.{ std.fs.path.dirname(filename) orelse "", entry.value.string });
+            const path = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(filename) orelse "", entry.value.string });
             try thumb.object.put(alloc, "thumbnail_path", .{ .string = path });
         }
     }
@@ -1548,7 +1548,7 @@ const ArchiveSources = struct {
         if (self.items.items.len >= zip_writer.Archive.max_entries or bytes > zip_writer.Archive.max_names_bytes - self.path_bytes) return error.ArchiveTooLarge;
         const canonical_owned = try alloc.dupe(u8, canonical);
         try self.canonical.put(alloc, canonical_owned, {});
-        const name = try std.fs.path.join(alloc, &.{ resolved.root.name, resolved.rel });
+        const name = try std.Io.Dir.path.join(alloc, &.{ resolved.root.name, resolved.rel });
         const owned: Resolved = .{ .root = resolved.root, .rel = try alloc.dupe(u8, resolved.rel), .abs = try alloc.dupe(u8, resolved.abs) };
         try self.items.append(alloc, .{ .resolved = owned, .name = name });
         self.path_bytes += bytes;
@@ -1667,7 +1667,7 @@ pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Reso
 pub fn finishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, staged: *std.Io.File.Atomic, initial: Resolved, root: []const u8, path: []const u8, filename: []const u8, plate_index: ?[]const u8) !Resolved {
     const io = try ctx.requireIo();
     const packaged = ctx.print_config.profile == .forge_x and std.mem.eql(u8, root, "gcodes") and gcode_3mf.isPackaged(filename);
-    const requested = try std.fs.path.join(alloc, &.{ root, path, filename });
+    const requested = try std.Io.Dir.path.join(alloc, &.{ root, path, filename });
     const destination = try resolveRequestPath(ctx, alloc, requested);
     if (!packaged and std.mem.eql(u8, initial.abs, destination.abs)) {
         if (ctx.bus) |bus| try bus.core.run(io, publishUpload, .{ ctx, alloc, staged, destination }) else try publishUpload(ctx, alloc, staged, destination);
@@ -1685,7 +1685,7 @@ pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.Fil
     const io = try ctx.requireIo();
     const packaged = ctx.print_config.profile == .forge_x and std.mem.eql(u8, root, "gcodes") and gcode_3mf.isPackaged(filename);
     const name = if (packaged) filename[0 .. filename.len - 4] else filename;
-    const requested = try std.fs.path.join(alloc, &.{ root, path, name });
+    const requested = try std.Io.Dir.path.join(alloc, &.{ root, path, name });
     const resolved = try resolveRequestPath(ctx, alloc, requested);
     if (!resolved.root.full_access or resolved.rel.len == 0) return error.Forbidden;
     if (packaged) ctx.promptUpload(alloc, "stage", filename, "Extracting G-code from archive...");
@@ -1776,9 +1776,9 @@ const TestRoots = struct {
         tr.base_path = try tr.tmp.dir.realPathFileAlloc(tr.io, ".", alloc);
 
         const dir = Dir.cwd();
-        const g = try std.fs.path.join(alloc, &.{ tr.base_path, "gcodes" });
-        const cfg = try std.fs.path.join(alloc, &.{ tr.base_path, "config" });
-        const lg = try std.fs.path.join(alloc, &.{ tr.base_path, "logs" });
+        const g = try std.Io.Dir.path.join(alloc, &.{ tr.base_path, "gcodes" });
+        const cfg = try std.Io.Dir.path.join(alloc, &.{ tr.base_path, "config" });
+        const lg = try std.Io.Dir.path.join(alloc, &.{ tr.base_path, "logs" });
         try dir.createDirPath(tr.io, g);
         try dir.createDirPath(tr.io, cfg);
         try dir.createDirPath(tr.io, lg);
@@ -1800,8 +1800,8 @@ const TestRoots = struct {
     }
 
     fn writeFile(self: *TestRoots, rel: []const u8, contents: []const u8) !void {
-        const abs = try std.fs.path.join(self.alloc, &.{ self.base_path, rel });
-        if (std.fs.path.dirname(abs)) |d| try Dir.cwd().createDirPath(self.io, d);
+        const abs = try std.Io.Dir.path.join(self.alloc, &.{ self.base_path, rel });
+        if (std.Io.Dir.path.dirname(abs)) |d| try Dir.cwd().createDirPath(self.io, d);
         try Dir.cwd().writeFile(self.io, .{ .sub_path = abs, .data = contents });
     }
 
@@ -1960,8 +1960,8 @@ test "file operations reject symlink escapes from their registered root" {
     var ctx = tr.ctx();
     defer ctx.deinit();
     try tr.writeFile("config/secret.gcode", "secret\n");
-    const target = try std.fs.path.join(alloc, &.{ tr.roots[1].path, "secret.gcode" });
-    const link = try std.fs.path.join(alloc, &.{ tr.roots[0].path, "escape.gcode" });
+    const target = try std.Io.Dir.path.join(alloc, &.{ tr.roots[1].path, "secret.gcode" });
+    const link = try std.Io.Dir.path.join(alloc, &.{ tr.roots[0].path, "escape.gcode" });
     try Dir.cwd().symLink(tr.io, target, link, .{});
     try testing.expectError(error.Forbidden, handleMetadata(@ptrCast(&ctx), try objParams(alloc, "{\"filename\":\"escape.gcode\"}"), alloc));
     try testing.expect(!ctx.fileExists("gcodes", "escape.gcode"));
@@ -1995,7 +1995,7 @@ test "root handles retain in-root aliases and reject link loops and recursive co
     defer ctx.deinit();
     try tr.writeFile("gcodes/real/file.gcode", "G1\n");
     try tr.tmp.dir.symLink(tr.io, "real", "gcodes/alias", .{});
-    const real = try std.fs.path.join(alloc, &.{ tr.roots[0].path, "real" });
+    const real = try std.Io.Dir.path.join(alloc, &.{ tr.roots[0].path, "real" });
     try tr.tmp.dir.symLink(tr.io, real, "gcodes/absolute", .{});
     for ([_][]const u8{ "alias/file.gcode", "absolute/file.gcode" }) |name| {
         const params = try alloc.print("{{\"filename\":\"{s}\"}}", .{name});
@@ -2023,7 +2023,7 @@ test "root handles retain in-root aliases and reject link loops and recursive co
     try testing.expectEqual(StatKind.missing, tr.exists("gcodes/real/copy"));
     const copied = try handleCopy(@ptrCast(&ctx), try objParams(alloc, "{\"source\":\"gcodes/real\",\"dest\":\"gcodes/copied\"}"), alloc);
     try testing.expectEqualStrings("create_dir", copied.object.get("action").?.string);
-    const file = try Dir.cwd().readFileAlloc(tr.io, try std.fs.path.join(alloc, &.{ tr.roots[0].path, "copied/file.gcode" }), alloc, .limited(32));
+    const file = try Dir.cwd().readFileAlloc(tr.io, try std.Io.Dir.path.join(alloc, &.{ tr.roots[0].path, "copied/file.gcode" }), alloc, .limited(32));
     try testing.expectEqualStrings("G1\n", file);
 }
 
@@ -2078,7 +2078,7 @@ test "listings follow in-root links and skip escaping or dangling ones" {
     @memset(&long_component, 'x');
     try tr.tmp.dir.symLink(tr.io, &long_component, "gcodes/too-long.gcode", .{});
     try tr.tmp.dir.symLink(tr.io, tr.roots[1].path, "gcodes/outside", .{});
-    const secret = try std.fs.path.join(alloc, &.{ tr.roots[1].path, "secret.gcode" });
+    const secret = try std.Io.Dir.path.join(alloc, &.{ tr.roots[1].path, "secret.gcode" });
     try tr.tmp.dir.symLink(tr.io, secret, "gcodes/escape.gcode", .{});
 
     const listing = try handleGetDirectory(@ptrCast(&ctx), try objParams(alloc, "{\"path\":\"gcodes\"}"), alloc);
@@ -2110,7 +2110,7 @@ test "listings follow in-root links and skip escaping or dangling ones" {
     }
 
     _ = try handleCopy(@ptrCast(&ctx), try objParams(alloc, "{\"source\":\"gcodes/real\",\"dest\":\"gcodes/copied\"}"), alloc);
-    const inner = try std.fs.path.join(alloc, &.{ tr.roots[0].path, "copied/inner.gcode" });
+    const inner = try std.Io.Dir.path.join(alloc, &.{ tr.roots[0].path, "copied/inner.gcode" });
     try testing.expectEqualStrings("G1\n", try Dir.cwd().readFileAlloc(tr.io, inner, alloc, .limited(16)));
 }
 
@@ -2157,9 +2157,9 @@ test "linked directories are listed once and copied with their contents" {
     const listed = list.array.items[0].object.get("path").?.string;
     try testing.expect(std.mem.eql(u8, listed, "source/alias/file.gcode") or std.mem.eql(u8, listed, "source/second/file.gcode") or std.mem.eql(u8, listed, "target/file.gcode"));
     _ = try handleCopy(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/source\",\"dest\":\"gcodes/copy\"}"), a);
-    const copied = try std.fs.path.join(a, &.{ tr.roots[0].path, "copy/alias/file.gcode" });
+    const copied = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "copy/alias/file.gcode" });
     try testing.expectEqualStrings("G28\n", try Dir.cwd().readFileAlloc(tr.io, copied, a, .limited(32)));
-    const second = try std.fs.path.join(a, &.{ tr.roots[0].path, "copy/second/file.gcode" });
+    const second = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "copy/second/file.gcode" });
     try testing.expectEqualStrings("G28\n", try Dir.cwd().readFileAlloc(tr.io, second, a, .limited(32)));
 }
 
@@ -2218,7 +2218,7 @@ test "fuzz root traversal: linked directories cannot escape or recurse forever" 
             const params = try objParams(a, "{\"source\":\"gcodes/source\",\"dest\":\"gcodes/copy\"}");
             if (handleCopy(@ptrCast(&ctx), params, a)) |_| {
                 try testing.expectEqualStrings("../target", target);
-                const path = try std.fs.path.join(a, &.{ tr.roots[0].path, "copy/alias/linked.gcode" });
+                const path = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "copy/alias/linked.gcode" });
                 try testing.expectEqualStrings("linked\n", try Dir.cwd().readFileAlloc(tr.io, path, a, .limited(32)));
             } else |err| switch (err) {
                 error.InvalidParams, error.NotFound, error.FileNotFound, error.Forbidden => {},
@@ -2348,7 +2348,7 @@ test "listings skip non-UTF8 filenames instead of emitting byte arrays" {
     var tr = try TestRoots.init(a);
     defer tr.deinit();
     try tr.writeFile("gcodes/good.gcode", "G28\n");
-    const bad = try std.fs.path.join(a, &.{ tr.roots[0].path, "\xff\xfecaf\xe9.gcode" });
+    const bad = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "\xff\xfecaf\xe9.gcode" });
     try Dir.cwd().writeFile(tr.io, .{ .sub_path = bad, .data = "G28\n" });
     var c = tr.ctx();
     defer c.deinit();
@@ -2368,7 +2368,7 @@ test "handleGetDirectory: dirs/files/disk_usage/root_info shape" {
     var tr = try TestRoots.init(a);
     defer tr.deinit();
     try tr.writeFile("gcodes/top.gcode", "G28\n");
-    try Dir.cwd().createDirPath(tr.io, try std.fs.path.join(a, &.{ tr.roots[0].path, "subdir" }));
+    try Dir.cwd().createDirPath(tr.io, try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "subdir" }));
     var c = tr.ctx();
 
     const result = try handleGetDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes\"}"), a);
@@ -2526,7 +2526,7 @@ test "handleDeleteDirectory: rmdir empty and force recursive" {
     const a = arena.allocator();
     var tr = try TestRoots.init(a);
     defer tr.deinit();
-    try Dir.cwd().createDirPath(tr.io, try std.fs.path.join(a, &.{ tr.roots[0].path, "empty" }));
+    try Dir.cwd().createDirPath(tr.io, try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "empty" }));
     try tr.writeFile("gcodes/full/inner.gcode", "G1\n");
     var c = tr.ctx();
 
@@ -2577,7 +2577,7 @@ test "handleCopy: copies file with create_file then modify_file" {
 
     const r1 = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\"}"), a);
     try testing.expectEqualStrings("create_file", r1.object.get("action").?.string);
-    const destination = try std.fs.path.join(a, &.{ tr.roots[0].path, "dst.gcode" });
+    const destination = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "dst.gcode" });
     try testing.expectEqualStrings("G28\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
     try tr.writeFile("gcodes/src.gcode", "G1 X1\n");
     const r2 = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\"}"), a);
@@ -2622,7 +2622,7 @@ test "handleCopy: source == destination is rejected (no self-truncation)" {
     try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/a.gcode\"}"), a));
     try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes\"}"), a));
     // The source file is untouched (still its original size, not truncated to 0).
-    const file = try Dir.cwd().openFile(tr.io, try std.fs.path.join(a, &.{ tr.roots[0].path, "a.gcode" }), .{});
+    const file = try Dir.cwd().openFile(tr.io, try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "a.gcode" }), .{});
     defer file.close(tr.io);
     const md = try buildMetadata(tr.io, testing.allocator, a, file, try file.stat(tr.io), .{ .root = tr.roots[0], .rel = "a.gcode", .abs = "" });
     try testing.expectEqual(@as(i64, @intCast(contents.len)), md.object.get("size").?.integer);
@@ -3017,7 +3017,7 @@ test "fuzz readFileHeader: reads a bounded prefix of any file size" {
             const content = try a.alloc(u8, size);
             @memset(content, 'G');
             try tr.writeFile("gcodes/prefix.gcode", content);
-            const abs = try std.fs.path.join(a, &.{ tr.roots[0].path, "prefix.gcode" });
+            const abs = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "prefix.gcode" });
             const file = try Dir.cwd().openFile(tr.io, abs, .{});
             defer file.close(tr.io);
             const header = try readFileHeader(tr.io, a, file, size);
@@ -3125,7 +3125,7 @@ test "fuzz thumbnail persistence validates dimensions and base64 before writing"
             for (value.array.items) |thumbnail| {
                 const rel = thumbnail.object.get("relative_path").?.string;
                 try testing.expect(std.mem.startsWith(u8, rel, ".thumbs/model-"));
-                const image = try tr.tmp.dir.readFileAlloc(tr.io, try std.fs.path.join(a, &.{ "gcodes", rel }), a, .limited(data.len));
+                const image = try tr.tmp.dir.readFileAlloc(tr.io, try std.Io.Dir.path.join(a, &.{ "gcodes", rel }), a, .limited(data.len));
                 try testing.expectEqual(@as(i64, @intCast(image.len)), thumbnail.object.get("size").?.integer);
                 const expected = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
                 try std.base64.standard.Decoder.decode(expected, encoded);

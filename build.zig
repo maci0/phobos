@@ -128,7 +128,7 @@ pub fn build(b: *std.Build) void {
                 "test $(grep -c 'main\\.test_0\\.\\.\\.' \"$out\") -lt $(grep -Ec '^[0-9]+/[0-9]+ ' \"$out\")",
             "sh",
         });
-        guard.addArtifactArg(unit);
+        guard.addArtifactArg2(unit, .{});
         b.step("test", "Run unit tests").dependOn(&guard.step);
     } else {
         b.step("test", "Run unit tests").dependOn(&run_unit.step);

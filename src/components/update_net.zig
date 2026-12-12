@@ -73,8 +73,8 @@ pub const forge_x_chroot = "/data/.mod/.forge-x";
 /// in both keeps the configured one.
 pub fn hostPath(alloc: Allocator, io: Io, path: []const u8, fallback: []const u8) ![]u8 {
     const resolved = Dir.cwd().realPathFileAlloc(io, path, alloc) catch |err| blk: {
-        if (fallback.len == 0 or !std.fs.path.isAbsolute(path) or std.mem.eql(u8, path, "/")) return err;
-        const joined = try std.fs.path.join(alloc, &.{ fallback, path });
+        if (fallback.len == 0 or !std.Io.Dir.path.isAbsolute(path) or std.mem.eql(u8, path, "/")) return err;
+        const joined = try std.Io.Dir.path.join(alloc, &.{ fallback, path });
         defer alloc.free(joined);
         break :blk Dir.cwd().realPathFileAlloc(io, joined, alloc) catch return err;
     };
@@ -88,10 +88,10 @@ pub const Target = struct {
     backup: []const u8,
 
     pub fn open(alloc: Allocator, io: Io, path: []const u8, environment: ?*const std.process.Environ.Map) !Target {
-        const expanded = if (std.mem.startsWith(u8, path, "~/")) try std.fs.path.join(alloc, &.{ if (environment) |env| env.get("HOME") orelse return error.InvalidPath else return error.InvalidPath, path[2..] }) else path;
+        const expanded = if (std.mem.startsWith(u8, path, "~/")) try std.Io.Dir.path.join(alloc, &.{ if (environment) |env| env.get("HOME") orelse return error.InvalidPath else return error.InvalidPath, path[2..] }) else path;
         const resolved = hostPath(alloc, io, expanded, forge_x_chroot) catch try Dir.cwd().realPathFileAlloc(io, expanded, alloc);
-        const name = std.fs.path.basename(resolved);
-        const parent_path = std.fs.path.dirname(resolved) orelse return error.InvalidPath;
+        const name = std.Io.Dir.path.basename(resolved);
+        const parent_path = std.Io.Dir.path.dirname(resolved) orelse return error.InvalidPath;
         if (!validRelative(name) or std.mem.eql(u8, resolved, "/")) return error.InvalidPath;
         const parent = try Dir.openDirAbsolute(io, parent_path, .{});
         errdefer parent.close(io);
@@ -241,7 +241,7 @@ pub fn extract(io: Io, archive: Io.File, dest: Dir) !void {
             try dest.createDirPath(io, name);
             continue;
         }
-        if (std.fs.path.dirname(name)) |parent| try dest.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(name)) |parent| try dest.createDirPath(io, parent);
         const permissions: Io.File.Permissions = .fromMode(if (mode & 0o777 != 0) mode & 0o777 else 0o644);
         const file = try dest.createFile(io, name, .{ .exclusive = true, .permissions = permissions });
         defer file.close(io);

@@ -461,7 +461,7 @@ pub fn handleParsed(
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {
         const reply = try jsonrpc.errorReply(err, params, alloc);
         jsonrpc.logFault(transport, path, err, reply, .{ .request_id = null, .connection_id = null });
-        const retry_after: ?[]const u8 = if (reply.retry_after) |secs| try std.fmt.allocPrint(alloc, "{d}", .{secs}) else null;
+        const retry_after: ?[]const u8 = if (reply.retry_after) |secs| try alloc.print("{d}", .{secs}) else null;
         if (reply.data) |data| return .{ .status = reply.status, .retry_after = retry_after, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(reply.status), .message = reply.message, .data = data } }, .{}) };
         var resp = try errorResponse(alloc, reply.status, reply.message);
         resp.retry_after = retry_after;
@@ -819,7 +819,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     var rbuf: [64 * 1024]u8 = undefined;
     var fr = f.reader(io, &rbuf);
     const file_headers = try alloc.dupe(std.http.Header, headers);
-    const extension = std.fs.path.extension(file_request.rel);
+    const extension = std.Io.Dir.path.extension(file_request.rel);
     const mime: []const u8 = if (std.ascii.eqlIgnoreCase(extension, ".png")) "image/png" else if (std.ascii.eqlIgnoreCase(extension, ".jpg") or std.ascii.eqlIgnoreCase(extension, ".jpeg")) "image/jpeg" else if (std.ascii.eqlIgnoreCase(extension, ".zip")) "application/zip" else "application/octet-stream";
     for (file_headers) |*header| {
         if (std.ascii.eqlIgnoreCase(header.name, "content-type")) header.value = mime;
@@ -1282,7 +1282,7 @@ fn handleUploadStreaming(
     if (octoprint) {
         // OctoPrint upload response (wrap_result=false): slicers ("Upload to
         // OctoPrint") expect { files: { local: { name, path, origin } }, done }.
-        const name = std.fs.path.basename(res.rel);
+        const name = std.Io.Dir.path.basename(res.rel);
         var local: std.json.ObjectMap = .empty;
         try local.put(alloc, "name", .{ .string = name });
         try local.put(alloc, "path", .{ .string = res.rel });
@@ -1742,7 +1742,7 @@ test "handleParsed: malformed JSON body is 400, not silently discarded" {
     try srv.reg.registerEndpoint(.{ .path = "/server/echo", .methods = &.{.POST} }, @ptrCast(&info), post_h);
     const garbage = try handleParsed(&srv, .HTTP, .POST, "/server/echo", "%zz", .{}, a);
     try std.testing.expectEqual(std.http.Status.bad_request, garbage.status);
-    try std.testing.expect(std.mem.indexOf(u8, garbage.body, "Invalid params") != null);
+    try std.testing.expect(std.mem.find(u8, garbage.body, "Invalid params") != null);
     const array_body = try handleParsed(&srv, .HTTP, .POST, "/server/echo", "[1,2]", .{}, a);
     try std.testing.expectEqual(std.http.Status.bad_request, array_body.status);
     const form_body = try handleParsed(&srv, .HTTP, .POST, "/server/echo?x=1", "foo=bar&baz=2", .{}, a);

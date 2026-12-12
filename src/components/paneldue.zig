@@ -294,7 +294,7 @@ pub const PanelDue = struct {
         if (std.mem.eql(u8, cmd, "M98")) {
             if (args.len == 0 or args[0].len < 2) return error.InvalidParams;
             const path = std.mem.trim(u8, args[0][1..], " \"\t\n");
-            const name = std.fs.path.basename(path);
+            const name = std.Io.Dir.path.basename(path);
             for (self.macros[0..self.macro_count]) |macro| {
                 if (!std.mem.eql(u8, macro.name, name)) continue;
                 if (!macro.confirmed) return macro.script;
@@ -529,7 +529,7 @@ pub const PanelDue = struct {
                 const kind = if (entry.kind == .unknown) (try dir.statFile(self.io.?, entry.name, .{ .follow_symlinks = false })).kind else entry.kind;
                 if (kind != .directory and kind != .file) continue;
                 if (kind == .file) {
-                    const ext = std.fs.path.extension(entry.name);
+                    const ext = std.Io.Dir.path.extension(entry.name);
                     const is_gcode = for (Files.valid_gcode_exts) |valid| {
                         if (std.ascii.eqlIgnoreCase(ext, valid)) break true;
                     } else false;
@@ -571,7 +571,7 @@ pub const PanelDue = struct {
         if (filename == null or filename.?.len == 0) {
             if (!self.sd_active or self.filename.len == 0) return self.respond(a, .{ .err = 1 });
             filename = self.filename.slice();
-            try response.put(a, "fileName", .{ .string = std.fs.path.basename(filename.?) });
+            try response.put(a, "fileName", .{ .string = std.Io.Dir.path.basename(filename.?) });
         }
         const md = self.metadata(a, filename.?) catch return self.respond(a, .{ .err = 1 });
         try response.put(a, "err", .{ .integer = 0 });
@@ -1004,10 +1004,10 @@ test "fuzz parseLine checksum framing: round-trip, tamper and token bounds" {
             const parts = try parseLine(wire, true, &out);
             try testing.expect(parts.len <= out.len);
             for (parts) |p| {
-                try testing.expect(std.mem.indexOf(u8, body, p) != null or std.mem.indexOf(u8, " \t\r\n", p) != null or p.len == 0);
+                try testing.expect(std.mem.find(u8, body, p) != null or std.mem.find(u8, " \t\r\n", p) != null or p.len == 0);
             }
             if (parts.len > 0 and !isFileCmd(parts[0])) {
-                for (parts[1..]) |p| try testing.expect(std.mem.indexOfScalar(u8, p, ' ') == null);
+                for (parts[1..]) |p| try testing.expect(std.mem.findScalar(u8, p, ' ') == null);
             }
             if (wire.len >= 2) {
                 const star = std.mem.findScalarLast(u8, wire, '*').?;
@@ -1021,7 +1021,7 @@ test "fuzz parseLine checksum framing: round-trip, tamper and token bounds" {
             }
             const naked = try parseLine(body, false, &out);
             try testing.expect(naked.len <= out.len);
-            for (naked) |p| try testing.expect(std.mem.indexOf(u8, body, p) != null or p.len == 0);
+            for (naked) |p| try testing.expect(std.mem.find(u8, body, p) != null or p.len == 0);
             var none: [0][]const u8 = .{};
             const empty_res = try parseLine(wire, true, &none);
             try testing.expectEqual(@as(usize, 0), empty_res.len);

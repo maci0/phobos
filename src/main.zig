@@ -311,7 +311,7 @@ const known_schema_commands = [_][]const u8{ "schema", "version", "dump-api", "s
 fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
     var name = input;
     while (name.len > 0 and name[0] == '-') name = name[1..];
-    if (std.mem.indexOfScalar(u8, name, '=')) |eq| name = name[0..eq];
+    if (std.mem.findScalar(u8, name, '=')) |eq| name = name[0..eq];
     if (name.len == 0 or name.len > 32) return null;
     // Flags are lower-case, but `--OUTPUT`/`--HELP` are one case flip from a
     // known flag, not a stranger: match them case-insensitively when the
@@ -578,7 +578,7 @@ fn fail(mode: OutputMode, f: Failure) noreturn {
 /// joined path is deliberately not freed.
 fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror) noreturn {
     const subject: ?[]const u8 = if (config_path) |path| path else if (data_path) |path| blk: {
-        const joined = std.fs.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch break :blk path;
+        const joined = std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch break :blk path;
         break :blk joined;
     } else null;
     fail(mode, .{
@@ -857,7 +857,7 @@ const StartupConfig = struct {
         result.path = if (explicit_path) |path|
             try alloc.dupe(u8, path)
         else if (data_path) |path|
-            try std.fs.path.join(alloc, &.{ path, "config", "moonraker.conf" })
+            try std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" })
         else
             return result;
         const cfg = try alloc.create(config.ConfigParser);
@@ -1709,7 +1709,7 @@ test "startup rejects unreadable and invalid config before database creation" {
     defer alloc.free(base);
     try std.testing.expectError(error.ParseError, StartupConfig.load(alloc, aio, null, base));
     try tmp.dir.createDirPath(aio, "config");
-    const path = try std.fs.path.join(alloc, &.{ base, "config", "moonraker.conf" });
+    const path = try std.Io.Dir.path.join(alloc, &.{ base, "config", "moonraker.conf" });
     defer alloc.free(path);
     try tmp.dir.writeFile(aio, .{ .sub_path = "config/moonraker.conf", .data = "[database]\nbackend: file\n[broken\n" });
     try std.testing.expectError(error.ParseError, StartupConfig.load(alloc, aio, path, base));

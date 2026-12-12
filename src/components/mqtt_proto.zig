@@ -955,8 +955,8 @@ test "fuzz topic validators: accepted names never contain wildcards or NUL and s
 
             if (name_ok != null) {
                 try testing.expect(topic.len > 0);
-                try testing.expect(std.mem.indexOfAny(u8, topic, "+#") == null);
-                try testing.expect(std.mem.indexOfScalar(u8, topic, 0) == null);
+                try testing.expect(std.mem.findAny(u8, topic, "+#") == null);
+                try testing.expect(std.mem.findScalar(u8, topic, 0) == null);
                 const pkt = try encodePublish(testing.allocator, .v311, topic, "", 0, false, 0);
                 defer testing.allocator.free(pkt);
                 var body: std.ArrayList(u8) = .empty;
@@ -967,14 +967,14 @@ test "fuzz topic validators: accepted names never contain wildcards or NUL and s
             }
             if (filter_ok != null) {
                 try testing.expect(topic.len > 0);
-                try testing.expect(std.mem.indexOfScalar(u8, topic, 0) == null);
+                try testing.expect(std.mem.findScalar(u8, topic, 0) == null);
                 var it = std.mem.splitScalar(u8, topic, '/');
                 while (it.next()) |level| {
-                    if (std.mem.indexOfScalar(u8, level, '#') != null) {
+                    if (std.mem.findScalar(u8, level, '#') != null) {
                         try testing.expectEqualStrings("#", level);
                         try testing.expect(it.peek() == null);
                     }
-                    if (std.mem.indexOfScalar(u8, level, '+') != null) {
+                    if (std.mem.findScalar(u8, level, '+') != null) {
                         try testing.expectEqualStrings("+", level);
                     }
                 }

@@ -241,7 +241,7 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
     // Build `files` array (matches Moonraker's `get_file_sections`).
     var files_arr: std.json.Array = .init(alloc);
     if (config_file_path) |path| {
-        const basename = std.fs.path.basename(path);
+        const basename = std.Io.Dir.path.basename(path);
         var fobj: std.json.ObjectMap = .empty;
         try fobj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, basename) });
         var sarr: std.json.Array = .init(alloc);

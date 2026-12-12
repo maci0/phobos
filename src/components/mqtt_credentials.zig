@@ -44,7 +44,7 @@ fn render(a: std.mem.Allocator, source: []const u8, globals: std.json.ObjectMap)
 
 fn expandPath(a: std.mem.Allocator, path: []const u8, home: ?[]const u8) ![]const u8 {
     if (std.mem.eql(u8, path, "~")) return try a.dupe(u8, home orelse return error.MissingHomeDirectory);
-    if (std.mem.startsWith(u8, path, "~/")) return try std.fs.path.join(a, &.{ home orelse return error.MissingHomeDirectory, path[2..] });
+    if (std.mem.startsWith(u8, path, "~/")) return try std.Io.Dir.path.join(a, &.{ home orelse return error.MissingHomeDirectory, path[2..] });
     if (std.mem.startsWith(u8, path, "~")) return error.UnsupportedHomeDirectory;
     return path;
 }
@@ -60,7 +60,7 @@ fn optionalFile(a: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const u8
 }
 
 fn loadSecrets(a: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]const u8, override: ?[]const u8) !std.json.Value {
-    const default_path = try std.fs.path.join(a, &.{ datadir, "moonraker.secrets" });
+    const default_path = try std.Io.Dir.path.join(a, &.{ datadir, "moonraker.secrets" });
     const bytes = (try optionalFile(a, io, default_path)) orelse if (override) |path|
         (try optionalFile(a, io, try expandPath(a, path, home))) orelse return .{ .object = .empty }
     else

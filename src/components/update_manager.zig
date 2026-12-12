@@ -298,7 +298,7 @@ pub fn gitRun(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv:
 
         // Forge-X packages Git, its HTTPS helper, and the CA bundle in the chroot.
         const root = net_update.forge_x_chroot;
-        const configured_path = if (std.fs.path.isAbsolute(repo_path)) repo_path else path;
+        const configured_path = if (std.Io.Dir.path.isAbsolute(repo_path)) repo_path else path;
         const inner_path = if (std.mem.startsWith(u8, configured_path, root ++ "/"))
             configured_path[root.len..]
         else
@@ -2182,7 +2182,7 @@ test "Git ignores inherited repository overrides and preserves connection enviro
     defer other.deinit();
     var environment = std.process.Environ.Map.init(testing.allocator);
     defer environment.deinit();
-    const other_git = try std.fs.path.join(testing.allocator, &.{ other.path, ".git" });
+    const other_git = try std.Io.Dir.path.join(testing.allocator, &.{ other.path, ".git" });
     defer testing.allocator.free(other_git);
     try environment.put("GIT_DIR", other_git);
     try environment.put("GIT_WORK_TREE", other.path);

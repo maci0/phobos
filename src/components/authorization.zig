@@ -111,11 +111,8 @@ fn validateStoredUsername(name: []const u8) error{InvalidParams}!void {
 
 fn validateUsername(name: []const u8) error{InvalidParams}!void {
     try validateStoredUsername(name);
-    var idx: usize = 0;
-    while (idx < name.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(name[idx]) catch return error.InvalidParams;
-        const c = std.unicode.utf8Decode(name[idx..][0..seq_len]) catch return error.InvalidParams;
-        idx += seq_len;
+    var it = std.unicode.Utf8View.initUnchecked(name).iterator();
+    while (it.nextCodepoint()) |c| {
         if (c >= 0x7f and c <= 0x9f) return error.InvalidParams;
         if (switch (c) {
             0x00AD, // soft hyphen (format)
@@ -902,7 +899,7 @@ pub const max_login_failure_entries: usize = 4096;
 /// collide with an IP). Null when the bounded buffer cannot hold it (such a
 /// key just is not throttled). Caller holds `mutex`; `buf` must outlive use.
 fn failureKey(tag: u8, src: []const u8, buf: []u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "{c}:{s}", .{ tag, src }) catch null;
+    return std.mem.print(buf, "{c}:{s}", .{ tag, src }) catch null;
 }
 
 /// Prune failure timestamps older than the window; true when either bucket
@@ -3142,7 +3139,7 @@ test "fuzz resolveClientAddr: forwarded headers never crash and keep proxy seman
             const use_x = (buf[1] & 1) == 0;
             const out = resolveClientAddr("10.0.0.8", real_ip, xff, use_x);
             const hop = lastForwardedHop(xff);
-            try testing.expect(out.client.len == 0 or std.mem.eql(u8, out.client, "10.0.0.8") or std.mem.indexOf(u8, xff, out.client) != null or std.mem.indexOf(u8, real_ip, out.client) != null);
+            try testing.expect(out.client.len == 0 or std.mem.eql(u8, out.client, "10.0.0.8") or std.mem.find(u8, xff, out.client) != null or std.mem.find(u8, real_ip, out.client) != null);
             if (use_x and !std.mem.eql(u8, out.client, "10.0.0.8")) {
                 try testing.expectEqualStrings("10.0.0.8", out.proxy.?);
             } else {
@@ -3198,7 +3195,7 @@ test "fuzz jwtKid: crafted headers yield only the encoded kid or null" {
             if (kid) |k| {
                 const first_dot = std.mem.findScalar(u8, token, '.').?;
                 const decoded = b64urlDecodeAlloc(a, token[0..first_dot]) catch unreachable;
-                try testing.expect(std.mem.indexOf(u8, decoded, k) != null);
+                try testing.expect(std.mem.find(u8, decoded, k) != null);
                 try testing.expectEqualStrings(k, jwtKid(a, token).?);
             }
         }

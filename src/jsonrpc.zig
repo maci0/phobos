@@ -287,8 +287,8 @@ pub const FaultContext = struct {
 pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
     return switch (id) {
         .null => "-",
-        .integer => |n| std.fmt.bufPrint(buf, "{d}", .{n}) catch buf[0..@min(buf.len, 1)],
-        .float => |f| std.fmt.bufPrint(buf, "{d}", .{f}) catch "-",
+        .integer => |n| std.mem.print(buf, "{d}", .{n}) catch buf[0..@min(buf.len, 1)],
+        .float => |f| std.mem.print(buf, "{d}", .{f}) catch "-",
         .string => |s| blk: {
             const n = @min(s.len, buf.len);
             @memcpy(buf[0..n], s[0..n]);
@@ -330,7 +330,7 @@ test "a 5xx handler fault is logged with method and error; a 4xx is not" {
     defer d.deinit();
     const boom = try d.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bang\",\"params\":{}}", a);
     defer a.free(boom);
-    try std.testing.expect(std.mem.indexOf(u8, boom, "\"code\":400") != null);
+    try std.testing.expect(std.mem.find(u8, boom, "\"code\":400") != null);
     logFault(.INTERNAL, "bang", error.InvalidParams, .{ .status = .bad_request, .rpc_code = 400, .message = "Invalid params" }, .{});
     logFault(.INTERNAL, "bang", error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "Internal Server Error" }, .{});
 }

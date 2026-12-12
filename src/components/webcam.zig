@@ -1202,7 +1202,7 @@ test "webcam POST create is capped at max_webcams" {
     var ctx = try WebcamCtx.init(ctx_alloc, std.testing.io, NullDS.dataStore(), &nb.bus);
     defer ctx.deinit();
     for (0..max_webcams) |i| {
-        const body = try std.fmt.allocPrint(a, "{{\"name\":\"cam{d}\",\"stream_url\":\"http://localhost/stream\"}}", .{i});
+        const body = try a.print("{{\"name\":\"cam{d}\",\"stream_url\":\"http://localhost/stream\"}}", .{i});
         _ = try handleWebcamPost(@ptrCast(&ctx), try mkParams(a, body), a);
     }
     try testing.expectEqual(max_webcams, ctx.cams.count());

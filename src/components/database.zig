@@ -427,7 +427,7 @@ extern "c" fn phobos_local_strftime(seconds: i64, buffer: [*]u8, capacity: usize
 fn backupDir(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
     if (c.backup_dir) |d| return d;
     if (c.data_path.len == 0) return error.BackendError;
-    return std.fs.path.join(alloc, &.{ c.data_path, "backup", "database" });
+    return std.Io.Dir.path.join(alloc, &.{ c.data_path, "backup", "database" });
 }
 
 fn ensureBackupDir(io: std.Io, dir: []const u8) !void {
@@ -473,7 +473,7 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
         if (kind != .file) continue;
         // Staging files from an interrupted backup publish are not backups.
         if (std.mem.endsWith(u8, entry.name, ".tmp")) continue;
-        if (std.mem.indexOfScalar(u8, entry.name, '/') != null) continue;
+        if (std.mem.findScalar(u8, entry.name, '/') != null) continue;
         try out.append(alloc, try alloc.dupe(u8, entry.name));
     }
     std.sort.pdq([]const u8, out.items, {}, struct {
@@ -566,12 +566,12 @@ fn defaultBackupFilename(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
 /// off it here.
 fn backupFilenameValid(filename: []const u8) bool {
     if (filename.len == 0) return false;
-    if (std.mem.indexOfScalar(u8, filename, '/') != null) return false;
-    if (std.mem.indexOfScalar(u8, filename, 0) != null) return false;
+    if (std.mem.findScalar(u8, filename, '/') != null) return false;
+    if (std.mem.findScalar(u8, filename, 0) != null) return false;
     // Backslash is not a separator on Linux today; refuse it so a name
     // stays one path segment if the backup dir is ever copied to a
     // host where it is.
-    if (std.mem.indexOfScalar(u8, filename, '\\') != null) return false;
+    if (std.mem.findScalar(u8, filename, '\\') != null) return false;
     if (std.mem.eql(u8, filename, ".") or std.mem.eql(u8, filename, "..")) return false;
     if (std.mem.endsWith(u8, filename, ".tmp")) return false;
     return true;
@@ -584,10 +584,10 @@ fn backupFilenameValid(filename: []const u8) bool {
 /// handleRestore), so neither operation can destroy or misread a
 /// restore point by accident.
 fn backupFileExists(io: std.Io, dir_path: []const u8, filename: []const u8, alloc: std.mem.Allocator) !bool {
-    const path = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     // `Dir.statFile` stats one leaf name in a directory; split the
     // joined path so it works for relative and absolute backup dirs.
-    const sep = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.InvalidPath;
+    const sep = std.mem.findScalarLast(u8, path, '/') orelse return error.InvalidPath;
     const parent = if (sep == 0) "/" else path[0..sep];
     const leaf = path[sep + 1 ..];
     if (leaf.len == 0) return error.InvalidPath;
@@ -627,7 +627,7 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     }
     // Moonraker appends source name only in its own listing confusion; we keep
     // filename verbatim so restore/delete address the same path.
-    const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const dest = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
     // Retention deletion is destructive: backup creation is open to any
@@ -770,7 +770,7 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u
     // restored with the state it was meant to undo.
     const stamp = std.Io.Clock.Timestamp.now(c.io orelse return error.BackendError, .awake).raw.nanoseconds;
     const filename = try alloc.print("pre-restore-{s}-{d}", .{ try defaultBackupFilename(c, alloc), stamp });
-    const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const dest = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
     pruneBackupsRetain(c, alloc, filename, protect);
@@ -784,7 +784,7 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
     const filename = try webreq.required([]const u8, params, "filename");
     if (!backupFilenameValid(filename)) return error.InvalidParams;
     const dir_path = try backupDir(c, alloc);
-    const path = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const io = c.io orelse return error.BackendError;
     std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
         error.FileNotFound => return error.NotFound,
@@ -814,7 +814,7 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // then fail. The snapshot/undo path is for a restore that runs.
     if (!(try backupExists(c, alloc, filename))) return error.NotFound;
     const dir_path = try backupDir(c, alloc);
-    const src = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    const src = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
     // Undoable restore: snapshot current state first and refuse to
     // overwrite it if the snapshot cannot be taken. The snapshot's
@@ -1096,7 +1096,7 @@ test "item handlers on a FileStore reject a namespace outside the database direc
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var fs = try @import("../store/file_store.zig").FileStore.open(io, try std.fs.path.join(a, &.{ root, "database" }));
+    var fs = try @import("../store/file_store.zig").FileStore.open(io, try std.Io.Dir.path.join(a, &.{ root, "database" }));
     defer fs.deinit();
     var ctx: DbCtx = .{ .store = fs.dataStore() };
 
@@ -1285,7 +1285,7 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    const bdir = try std.Io.Dir.path.join(a, &.{ root, "backup", "database" });
     var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
@@ -1308,7 +1308,7 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     try testing.expect(std.mem.startsWith(u8, pre.string, "pre-restore-"));
     // The snapshot captured the emptied state; restoring it removes k1,
     // proving the pre-restore copy is a usable backup, not a placeholder.
-    const undo_json = try std.fmt.allocPrint(a, "{{\"filename\":\"{s}\"}}", .{pre.string});
+    const undo_json = try a.print("{{\"filename\":\"{s}\"}}", .{pre.string});
     const undo = try handleRestore(@ptrCast(&ctx), try mkParams(a, undo_json), a);
     try testing.expect(undo.object.get("pre_restore_backup") != null);
     try testing.expect((try sqlite.getItem(a, "moonraker", "k1")) == null);
@@ -1334,7 +1334,7 @@ test "destructive backup lifecycle requires a privileged principal" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    const bdir = try std.Io.Dir.path.join(a, &.{ root, "backup", "database" });
     var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
@@ -1348,7 +1348,7 @@ test "destructive backup lifecycle requires a privileged principal" {
     var seed_dir = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
     defer seed_dir.close(testing.io);
     for (0..max_backups) |i| {
-        const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+        const name = try a.print("seed-{d:0>3}", .{i});
         var f = try seed_dir.createFile(testing.io, name, .{});
         defer f.close(testing.io);
         try f.writeStreamingAll(testing.io, "x");
@@ -1357,7 +1357,7 @@ test "destructive backup lifecycle requires a privileged principal" {
     {
         var present: usize = 0;
         for (0..max_backups) |i| {
-            const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+            const name = try a.print("seed-{d:0>3}", .{i});
             if (seed_dir.statFile(testing.io, name, .{ .follow_symlinks = false })) |_| {
                 present += 1;
             } else |err| switch (err) {
@@ -1408,7 +1408,7 @@ test "handleBackup: retention keeps newest backups and hides staging files" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    const bdir = try std.Io.Dir.path.join(a, &.{ root, "backup", "database" });
     var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 1 });
@@ -1419,7 +1419,7 @@ test "handleBackup: retention keeps newest backups and hides staging files" {
     defer bdir_handle.close(testing.io);
     const total = max_backups + 3;
     for (0..total) |i| {
-        const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+        const name = try a.print("seed-{d:0>3}", .{i});
         var f = try bdir_handle.createFile(testing.io, name, .{});
         defer f.close(testing.io);
         try f.writeStreamingAll(testing.io, "x");
@@ -1467,7 +1467,7 @@ test "handleRestore: pre-restore prune never deletes the backup being restored" 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    const bdir = try std.Io.Dir.path.join(a, &.{ root, "backup", "database" });
     var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 7 });
@@ -1480,7 +1480,7 @@ test "handleRestore: pre-restore prune never deletes the backup being restored" 
     var bdir_handle = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
     defer bdir_handle.close(testing.io);
     for (0..max_backups) |i| {
-        const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+        const name = try a.print("seed-{d:0>3}", .{i});
         var f = try bdir_handle.createFile(testing.io, name, .{});
         defer f.close(testing.io);
         try f.writeStreamingAll(testing.io, "x");
@@ -1520,7 +1520,7 @@ test "backup/restore/compact/delete: concurrent duplicate is refused, not interl
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    const bdir = try std.Io.Dir.path.join(a, &.{ root, "backup", "database" });
     var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 7 });
@@ -1788,7 +1788,7 @@ test "fuzz backup/restore/compact/debug handlers: arbitrary filenames never esca
             var tmp = testing.tmpDir(.{});
             defer tmp.cleanup();
             const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-            const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+            const bdir = try std.Io.Dir.path.join(a, &.{ root, "backup", "database" });
             var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
             defer sqlite.deinit();
             try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
@@ -1836,8 +1836,8 @@ test "fuzz backup/restore/compact/debug handlers: arbitrary filenames never esca
             const listed = try handleList(@ptrCast(&ctx), .null, a);
             for (listed.object.get("backups").?.array.items) |b| {
                 try testing.expect(backupFilenameValid(b.string));
-                try testing.expect(std.mem.indexOfScalar(u8, b.string, '/') == null);
-                const p = try std.fs.path.join(a, &.{ bdir, b.string });
+                try testing.expect(std.mem.findScalar(u8, b.string, '/') == null);
+                const p = try std.Io.Dir.path.join(a, &.{ bdir, b.string });
                 const st = try std.Io.Dir.cwd().statFile(testing.io, p, .{});
                 try testing.expectEqual(.file, st.kind);
             }

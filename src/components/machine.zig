@@ -271,7 +271,7 @@ pub const MachineCtx = struct {
     }
 
     /// Directory of Forge-X init scripts. A trailing slash is kept as given;
-    /// `std.fs.path.join` builds `<dir>/<service>`.
+    /// `std.Io.Dir.path.join` builds `<dir>/<service>`.
     pub fn setScriptPath(self: *MachineCtx, path: []const u8) !void {
         const dup = try self.gpa.dupe(u8, path);
         if (self.script_path_owned) self.gpa.free(self.script_path);
@@ -301,7 +301,7 @@ pub const MachineCtx = struct {
     }
 
     pub fn loadAllowedServices(self: *MachineCtx, io: std.Io, datadir: []const u8) !void {
-        const path = try std.fs.path.join(self.gpa, &.{ datadir, "moonraker.asvc" });
+        const path = try std.Io.Dir.path.join(self.gpa, &.{ datadir, "moonraker.asvc" });
         defer self.gpa.free(path);
         const contents = std.Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(max_service_list_bytes)) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -376,7 +376,7 @@ pub const MachineCtx = struct {
         defer self.service_mutex.unlock(self.clock_io);
         if (!self.serviceAllowed(name) or !self.listedService(name)) return error.ServiceNotAllowed;
         if (providerKind(self.provider_name) != .simple or self.script_path.len == 0) return error.ServiceUnavailable;
-        const path = try std.fs.path.join(alloc, &.{ self.script_path, name });
+        const path = try std.Io.Dir.path.join(alloc, &.{ self.script_path, name });
         defer alloc.free(path);
         try runDiscardingOutput(self, alloc, &.{ path, "verify" }, self.script_timeout_s);
     }
@@ -705,7 +705,7 @@ fn readFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
 fn readHostFile(ctx: *MachineCtx, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
     const io = ctx.io orelse return null;
     if (ctx.host_root) |root| {
-        const joined = std.fs.path.join(alloc, &.{ root, path }) catch return null;
+        const joined = std.Io.Dir.path.join(alloc, &.{ root, path }) catch return null;
         defer alloc.free(joined);
         return readFile(io, alloc, joined);
     }
@@ -717,7 +717,7 @@ fn hostFileExists(ctx: *MachineCtx, path: []const u8) bool {
     const io = ctx.io orelse return false;
     if (ctx.host_root) |root| {
         var buf: [512]u8 = undefined;
-        const joined = std.fmt.bufPrint(&buf, "{s}{s}", .{ root, path }) catch return false;
+        const joined = std.mem.print(&buf, "{s}{s}", .{ root, path }) catch return false;
         const f = Dir.cwd().openFile(io, joined, .{}) catch return false;
         f.close(io);
         return true;
@@ -1836,8 +1836,8 @@ fn trimCr(line: []const u8) []const u8 {
 /// blank-line separated records; accept CRLF ("\r\n\r\n") if present.
 fn svcSeparator(provider: Provider, stdout: []const u8) []const u8 {
     if (provider != .systemd) return "\n";
-    if (std.mem.indexOf(u8, stdout, "\n\n") != null) return "\n\n";
-    if (std.mem.indexOf(u8, stdout, "\r\n\r\n") != null) return "\r\n\r\n";
+    if (std.mem.find(u8, stdout, "\n\n") != null) return "\n\n";
+    if (std.mem.find(u8, stdout, "\r\n\r\n") != null) return "\r\n\r\n";
     return "\n\n";
 }
 
@@ -1919,7 +1919,7 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
             // Forge-X SimpleProvider: `<script_path>/<service> <action>`, no
             // shell. An empty script_path spawns nothing.
             if (ctx.script_path.len != 0) {
-                const script = try std.fs.path.join(alloc, &.{ ctx.script_path, name });
+                const script = try std.Io.Dir.path.join(alloc, &.{ ctx.script_path, name });
                 defer alloc.free(script);
                 try runDiscardingOutput(ctx, alloc, &.{ script, action_str }, ctx.script_timeout_s);
             }
@@ -2221,15 +2221,15 @@ pub fn handleUsb(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocato
 /// `_do_usb_detect`. Returns null when `base` is not a device folder or a
 /// required attribute is missing or malformed. The caller supplies a request arena.
 fn buildUsbDevice(io: std.Io, alloc: std.mem.Allocator, base: []const u8, ids_path: ?[]const u8) !?std.json.Value {
-    const class_text = sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ base, "bDeviceClass" })) orelse return null;
-    const subclass_text = sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ base, "bDeviceSubClass" })) orelse return null;
-    const protocol_text = sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ base, "bDeviceProtocol" })) orelse return null;
-    const devnum_text = sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ base, "devnum" })) orelse return null;
-    const busnum_text = sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ base, "busnum" })) orelse return null;
+    const class_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "bDeviceClass" })) orelse return null;
+    const subclass_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "bDeviceSubClass" })) orelse return null;
+    const protocol_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "bDeviceProtocol" })) orelse return null;
+    const devnum_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "devnum" })) orelse return null;
+    const busnum_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "busnum" })) orelse return null;
     const devnum = std.fmt.parseInt(i64, devnum_text, 10) catch return null;
     const busnum = std.fmt.parseInt(i64, busnum_text, 10) catch return null;
-    const vid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ base, "idVendor" })) orelse return null);
-    const pid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ base, "idProduct" })) orelse return null);
+    const vid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "idVendor" })) orelse return null);
+    const pid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "idProduct" })) orelse return null);
 
     const ids: usb_ids.Ids = .{
         .vendor = std.fmt.parseInt(u16, vid, 16) catch return null,
@@ -2282,14 +2282,14 @@ fn enumUsb(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array, ids_path:
         }
     }.lessThan);
     for (names.items) |name| {
-        const base = try std.fs.path.join(alloc, &.{ "/sys/bus/usb/devices", name });
+        const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/bus/usb/devices", name });
         if (try buildUsbDevice(io, alloc, base, ids_path)) |dev| try arr.append(dev);
     }
 }
 
 /// The sysfs attribute `base/name` as a string, else `default` or null.
 fn attrOrDefault(io: std.Io, alloc: std.mem.Allocator, base: []const u8, name: []const u8, default: ?[]const u8) std.json.Value {
-    const p = std.fs.path.join(alloc, &.{ base, name }) catch return .null;
+    const p = std.Io.Dir.path.join(alloc, &.{ base, name }) catch return .null;
     const v = sysAttr(io, alloc, p) orelse default orelse return .null;
     return .{ .string = v };
 }
@@ -2305,9 +2305,9 @@ fn sysAttr(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]const u8 {
 /// ancestor of the resolved `device_dir` that holds both files, else null.
 fn findUsbLocation(io: std.Io, alloc: std.mem.Allocator, device_dir: []const u8) ?[]const u8 {
     var path: []const u8 = Dir.cwd().realPathFileAlloc(io, device_dir, alloc) catch return null;
-    while (std.fs.path.dirname(path)) |parent| : (path = parent) {
-        const devnum = sysAttr(io, alloc, std.fs.path.join(alloc, &.{ path, "devnum" }) catch return null) orelse continue;
-        const busnum = sysAttr(io, alloc, std.fs.path.join(alloc, &.{ path, "busnum" }) catch return null) orelse continue;
+    while (std.Io.Dir.path.dirname(path)) |parent| : (path = parent) {
+        const devnum = sysAttr(io, alloc, std.Io.Dir.path.join(alloc, &.{ path, "devnum" }) catch return null) orelse continue;
+        const busnum = sysAttr(io, alloc, std.Io.Dir.path.join(alloc, &.{ path, "busnum" }) catch return null) orelse continue;
         const d = std.fmt.parseInt(u32, devnum, 10) catch return null;
         const b = std.fmt.parseInt(u32, busnum, 10) catch return null;
         return alloc.print("{d}:{d}", .{ b, d }) catch null;
@@ -2333,7 +2333,7 @@ fn readLinkBasename(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]c
     var buf: [512]u8 = undefined;
     const n = Dir.cwd().readLink(io, path, &buf) catch return null;
     if (n == 0) return null;
-    return alloc.dupe(u8, std.fs.path.basename(buf[0..n])) catch null;
+    return alloc.dupe(u8, std.Io.Dir.path.basename(buf[0..n])) catch null;
 }
 
 /// A /dev/{serial,v4l}/by-{id,path} symlink: its full path + the device basename it
@@ -2364,7 +2364,7 @@ fn collectDevLinks(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) [
         std.log.warn("device link directory {s} iteration failed: {s}; returning partial list", .{ dir_path, @errorName(err) });
         break :blk null;
     }) |entry| {
-        const link = std.fs.path.join(alloc, &.{ dir_path, entry.name }) catch |err| {
+        const link = std.Io.Dir.path.join(alloc, &.{ dir_path, entry.name }) catch |err| {
             std.log.warn("device link path for {s} allocation failed: {s}", .{ entry.name, @errorName(err) });
             continue;
         };
@@ -2403,15 +2403,15 @@ fn buildSerialDevice(
     by_id: []const DevLink,
     by_path: []const DevLink,
 ) !?std.json.Value {
-    const tty_dir = try std.fs.path.join(alloc, &.{ tty_root, dev_name });
-    const dev_dir = try std.fs.path.join(alloc, &.{ tty_dir, "device" });
+    const tty_dir = try std.Io.Dir.path.join(alloc, &.{ tty_root, dev_name });
+    const dev_dir = try std.Io.Dir.path.join(alloc, &.{ tty_dir, "device" });
     _ = Dir.cwd().statFile(io, dev_dir, .{}) catch return null;
-    const driver = readLinkBasename(io, alloc, try std.fs.path.join(alloc, &.{ dev_dir, "driver" })) orelse "";
+    const driver = readLinkBasename(io, alloc, try std.Io.Dir.path.join(alloc, &.{ dev_dir, "driver" })) orelse "";
 
     var device_type: []const u8 = "unknown";
     var usb_location: std.json.Value = .null;
-    const has_uartclk = if (Dir.cwd().access(io, try std.fs.path.join(alloc, &.{ tty_dir, "uartclk" }), .{})) true else |_| false;
-    const port = sysAttr(io, alloc, try std.fs.path.join(alloc, &.{ tty_dir, "port" }));
+    const has_uartclk = if (Dir.cwd().access(io, try std.Io.Dir.path.join(alloc, &.{ tty_dir, "uartclk" }), .{})) true else |_| false;
+    const port = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ tty_dir, "port" }));
     if (has_uartclk and port != null) {
         if (std.mem.eql(u8, driver, "serial8250")) {
             const digits = std.mem.cutPrefix(u8, port.?, "0x") orelse port.?;
@@ -2503,7 +2503,7 @@ fn enumLibcamera(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !vo
         }
     }.lessThan);
     for (names.items) |entry_name| {
-        const base = try std.fs.path.join(alloc, &.{ "/sys/class/video4linux", entry_name });
+        const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", entry_name });
         const alt = attrOrDefault(io, alloc, base, "name", null);
         if (alt == .null or alt.string.len == 0) continue;
         const dev_path = try alloc.print("/dev/{s}", .{entry_name});
@@ -2521,7 +2521,7 @@ fn enumLibcamera(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !vo
         try dev.put(alloc, "path_by_hardware", findDevLink(by_path, name));
         try dev.put(alloc, "path_by_id", findDevLink(by_id, name));
         try dev.put(alloc, "alt_name", alt);
-        const loc = findUsbLocation(io, alloc, try std.fs.path.join(alloc, &.{ base, "device" }));
+        const loc = findUsbLocation(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "device" }));
         try dev.put(alloc, "usb_location", if (loc) |l| .{ .string = l } else .null);
         try dev.put(alloc, "modes", .{ .array = .init(alloc) });
         try arr.append(.{ .object = dev });
@@ -2646,7 +2646,7 @@ fn enumVideo(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
         const dev_path = try alloc.print("/dev/{s}", .{entry.name});
         const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
         if (cap.caps & V4L2_CAP_VIDEO_CAPTURE == 0) continue;
-        const base = try std.fs.path.join(alloc, &.{ "/sys/class/video4linux", entry.name });
+        const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", entry.name });
         const name = try alloc.dupe(u8, entry.name);
         var dev: std.json.ObjectMap = .empty;
         try dev.put(alloc, "device_name", .{ .string = name });
@@ -2659,7 +2659,7 @@ fn enumVideo(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
         try dev.put(alloc, "path_by_hardware", findDevLink(by_path, name));
         try dev.put(alloc, "path_by_id", findDevLink(by_id, name));
         try dev.put(alloc, "alt_name", attrOrDefault(io, alloc, base, "name", null));
-        const loc = findUsbLocation(io, alloc, try std.fs.path.join(alloc, &.{ base, "device" }));
+        const loc = findUsbLocation(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "device" }));
         try dev.put(alloc, "usb_location", if (loc) |l| .{ .string = l } else .null);
         const video_file = Dir.cwd().openFile(io, dev_path, .{}) catch continue;
         const modes = video_modes.enumerate(io, video_file, alloc) catch |err| {
@@ -2979,16 +2979,16 @@ test "buildSerialDevice: device_type, port filter and usb_location from a sysfs 
     try tmp.dir.createDirPath(io, "tty/tty0");
     try tmp.dir.createDirPath(io, "by-id");
     try tmp.dir.symLink(io, "../tty/ttyACM0", "by-id/usb-Klipper_stm32-if00", .{});
-    const byid_dir = try std.fs.path.join(a, &.{ root, "by-id" });
+    const byid_dir = try std.Io.Dir.path.join(a, &.{ root, "by-id" });
     const by_id = collectDevLinks(io, a, byid_dir);
-    const tty_root = try std.fs.path.join(a, &.{ root, "tty" });
+    const tty_root = try std.Io.Dir.path.join(a, &.{ root, "tty" });
 
     const acm = (try buildSerialDevice(io, a, tty_root, "ttyACM0", by_id, &.{})).?.object;
     try testing.expectEqualStrings("/dev/ttyACM0", acm.get("device_path").?.string);
     try testing.expectEqualStrings("cdc_acm", acm.get("driver_name").?.string);
     try testing.expectEqualStrings("usb", acm.get("device_type").?.string);
     try testing.expectEqualStrings("1:5", acm.get("usb_location").?.string);
-    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ byid_dir, "usb-Klipper_stm32-if00" }), acm.get("path_by_id").?.string);
+    try testing.expectEqualStrings(try std.Io.Dir.path.join(a, &.{ byid_dir, "usb-Klipper_stm32-if00" }), acm.get("path_by_id").?.string);
     try testing.expectEqual(std.json.Value.null, acm.get("path_by_hardware").?);
 
     const uart = (try buildSerialDevice(io, a, tty_root, "ttyS0", &.{}, &.{})).?.object;
@@ -3026,7 +3026,7 @@ test "buildUsbDevice: ids, null class fields and built-in vendor names" {
     try tmp.dir.writeFile(io, .{ .sub_path = "1-1/manufacturer", .data = "Klipper\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "1-1/product", .data = "stm32f446xx\n" });
 
-    const o = (try buildUsbDevice(io, a, try std.fs.path.join(a, &.{ root, "1-1" }), null)).?.object;
+    const o = (try buildUsbDevice(io, a, try std.Io.Dir.path.join(a, &.{ root, "1-1" }), null)).?.object;
     try testing.expectEqual(@as(i64, 4), o.get("device_num").?.integer);
     try testing.expectEqual(@as(i64, 1), o.get("bus_num").?.integer);
     try testing.expectEqualStrings("1d50", o.get("vendor_id").?.string); // lower-cased
@@ -3038,15 +3038,15 @@ test "buildUsbDevice: ids, null class fields and built-in vendor names" {
     for ([_][]const u8{ "class", "subclass", "protocol" }) |k| try testing.expectEqual(std.json.Value.null, o.get(k).?);
     try testing.expectEqualStrings("OpenMoko, Inc Klipper 3d-Printer Firmware", o.get("description").?.string);
 
-    const k = (try buildUsbDevice(io, a, try std.fs.path.join(a, &.{ root, "1-2" }), null)).?.object;
+    const k = (try buildUsbDevice(io, a, try std.Io.Dir.path.join(a, &.{ root, "1-2" }), null)).?.object;
     try testing.expectEqualStrings("OpenMoko, Inc", k.get("manufacturer").?.string);
     try testing.expectEqualStrings("Katapult Bootloader (CDC_ACM)", k.get("product").?.string);
 
     // A non-device folder (no bDeviceClass) and a malformed devnum → null.
     try tmp.dir.createDirPath(io, "usb1");
-    try testing.expect((try buildUsbDevice(io, a, try std.fs.path.join(a, &.{ root, "usb1" }), null)) == null);
+    try testing.expect((try buildUsbDevice(io, a, try std.Io.Dir.path.join(a, &.{ root, "usb1" }), null)) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "1-2/devnum", .data = "x\n" });
-    try testing.expect((try buildUsbDevice(io, a, try std.fs.path.join(a, &.{ root, "1-2" }), null)) == null);
+    try testing.expect((try buildUsbDevice(io, a, try std.Io.Dir.path.join(a, &.{ root, "1-2" }), null)) == null);
 }
 
 test "video entries sort by device index, then name" {
@@ -4218,7 +4218,7 @@ test "fuzz host identity seam: injected fields never crash" {
             var cc = testCtx(ar.allocator());
             defer cc.deinit();
             var buf: [16]u8 = undefined;
-            const arch = std.fmt.bufPrint(&buf, "arch{d}", .{smith.valueRangeAtMostWithHash(u32, 0, 9999, 0)}) catch return;
+            const arch = std.mem.print(&buf, "arch{d}", .{smith.valueRangeAtMostWithHash(u32, 0, 9999, 0)}) catch return;
             cc.uname_machine = arch;
             cc.uname_release = arch;
             cc.euid = smith.valueRangeAtMostWithHash(u32, 0, 65534, 0);

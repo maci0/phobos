@@ -1082,7 +1082,7 @@ test "temperature store bounds tracked sensor and monitor names" {
     ctx.setIo(io);
     var buf: [32]u8 = undefined;
     for (0..max_tracked_sensors + 32) |i| {
-        const name = try std.fmt.bufPrint(&buf, "sensor {d}", .{i});
+        const name = try std.mem.print(&buf, "sensor {d}", .{i});
         ctx.pushTemp(io, name, 25.0, null, null, null);
         ctx.markTempMonitor(io, name);
     }

@@ -428,7 +428,7 @@ pub fn sanitizeString(alloc: std.mem.Allocator, text: []const u8) error{OutOfMem
         }
         const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
         const valid = seq_len != 0 and i + seq_len <= text.len and
-            (std.unicode.utf8Decode(text[i..][0..seq_len]) catch null) != null;
+            std.unicode.utf8ValidateSlice(text[i..][0..seq_len]);
         if (!valid) {
             try out.appendSlice(alloc, "\xef\xbf\xbd");
             i += 1;

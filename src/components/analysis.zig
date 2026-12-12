@@ -183,15 +183,15 @@ fn toolPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, name: []const u8)
     if (ctx.data_path.len == 0) return error.EstimatorNotAvailable;
     return .{
         .root = .{ .name = "analysis", .path = ctx.data_path, .full_access = true },
-        .rel = try std.fs.path.join(alloc, &.{ "tools/klipper_estimator", name }),
-        .abs = try std.fs.path.join(alloc, &.{ ctx.data_path, "tools/klipper_estimator", name }),
+        .rel = try std.Io.Dir.path.join(alloc, &.{ "tools/klipper_estimator", name }),
+        .abs = try std.Io.Dir.path.join(alloc, &.{ ctx.data_path, "tools/klipper_estimator", name }),
     };
 }
 
 fn usingDefault(ctx: *const AnalysisCtx) bool {
     if (ctx.estimator_config.len == 0) return true;
-    return std.mem.eql(u8, std.fs.path.basename(ctx.estimator_config), default_config_name) and
-        std.mem.eql(u8, std.fs.path.dirname(ctx.estimator_path) orelse "", std.fs.path.dirname(ctx.estimator_config) orelse "");
+    return std.mem.eql(u8, std.Io.Dir.path.basename(ctx.estimator_config), default_config_name) and
+        std.mem.eql(u8, std.Io.Dir.path.dirname(ctx.estimator_path) orelse "", std.Io.Dir.path.dirname(ctx.estimator_config) orelse "");
 }
 
 fn configPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, override: ?[]const u8) !file_manager.Resolved {
@@ -205,8 +205,8 @@ fn configPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, override: ?[]co
         return rootPath(ctx, alloc, "config", ctx.estimator_config[root.path.len + 1 ..]);
     }
     return .{
-        .root = .{ .name = "config", .path = std.fs.path.dirname(ctx.estimator_config) orelse ".", .full_access = true },
-        .rel = std.fs.path.basename(ctx.estimator_config),
+        .root = .{ .name = "config", .path = std.Io.Dir.path.dirname(ctx.estimator_config) orelse ".", .full_access = true },
+        .rel = std.Io.Dir.path.basename(ctx.estimator_config),
         .abs = ctx.estimator_config,
     };
 }
@@ -261,7 +261,7 @@ const Workspace = struct {
         errdefer base.deleteTree(io, &name) catch {};
         const dir = try base.openDir(io, &name, .{ .follow_symlinks = false });
         errdefer dir.close(io);
-        return .{ .base = base, .dir = dir, .name = name, .path = try std.fs.path.join(alloc, &.{ path, &name }) };
+        return .{ .base = base, .dir = dir, .name = name, .path = try std.Io.Dir.path.join(alloc, &.{ path, &name }) };
     }
 
     fn deinit(self: *Workspace, io: Io) void {
@@ -271,7 +271,7 @@ const Workspace = struct {
     }
 
     fn resolve(self: *const Workspace, alloc: std.mem.Allocator, name: []const u8) !file_manager.Resolved {
-        return .{ .root = .{ .name = "analysis", .path = self.path, .full_access = true }, .rel = name, .abs = try std.fs.path.join(alloc, &.{ self.path, name }) };
+        return .{ .root = .{ .name = "analysis", .path = self.path, .full_access = true }, .rel = name, .abs = try std.Io.Dir.path.join(alloc, &.{ self.path, name }) };
     }
 };
 
@@ -341,7 +341,7 @@ pub fn handleStatus(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloc
     if (aio) |io| try ctx.begin(io);
     defer if (aio) |io| ctx.end(io);
     if (aio) |io| _ = try ensureReady(ctx, io, alloc);
-    const exec: []const u8 = if (ctx.estimator_path.len == 0) "unknown" else std.fs.path.basename(ctx.estimator_path);
+    const exec: []const u8 = if (ctx.estimator_path.len == 0) "unknown" else std.Io.Dir.path.basename(ctx.estimator_path);
     const cfg_exists = if (aio) |io| exists: {
         const path = configPath(ctx, alloc, null) catch break :exists false;
         const file = path.openFile(io, alloc) catch break :exists false;
@@ -520,8 +520,8 @@ test "handleStatus: estimator is never ready; config existence is reported" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "custom.json", .data = "{}" });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
     ctx = .{
-        .estimator_path = try std.fs.path.join(a, &.{ root, "est" }),
-        .estimator_config = try std.fs.path.join(a, &.{ root, "custom.json" }),
+        .estimator_path = try std.Io.Dir.path.join(a, &.{ root, "est" }),
+        .estimator_config = try std.Io.Dir.path.join(a, &.{ root, "custom.json" }),
         .io = testing.io,
     };
     const present = try handleStatus(@ptrCast(&ctx), .null, a);
@@ -541,7 +541,7 @@ test "handleEstimate: filename resolves under the gcodes root" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "gcodes/job.gcode", .data = "G1 X1\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "outside.gcode", .data = "G1 X1\n" });
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const roots = [_]file_manager.Root{.{ .name = "gcodes", .path = try std.fs.path.join(a, &.{ base, "gcodes" }), .full_access = true }};
+    const roots = [_]file_manager.Root{.{ .name = "gcodes", .path = try std.Io.Dir.path.join(a, &.{ base, "gcodes" }), .full_access = true }};
     const files: file_manager.FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = testing.io };
     var ctx = AnalysisCtx{ .files = &files };
 

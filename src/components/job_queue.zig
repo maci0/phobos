@@ -1060,7 +1060,7 @@ test "post_job: rejects queue beyond bound without mutating it" {
     defer ctx.deinit();
     try ctx.jobs.ensureTotalCapacity(ctx.gpa, max_queued_jobs);
     for (0..max_queued_jobs) |i| {
-        ctx.jobs.appendAssumeCapacity(.{ .filename = try ctx.gpa.dupe(u8, "a.gcode"), .job_id = try std.fmt.allocPrint(ctx.gpa, "{d}", .{i}), .time_added = 0 });
+        ctx.jobs.appendAssumeCapacity(.{ .filename = try ctx.gpa.dupe(u8, "a.gcode"), .job_id = try ctx.gpa.print("{d}", .{i}), .time_added = 0 });
     }
     try testing.expectError(error.TooManyJobs, handlePostJob(&ctx, try mkParams(a, "{\"filenames\":[\"a.gcode\"]}"), a));
     try testing.expectEqual(max_queued_jobs, ctx.jobs.items.len);

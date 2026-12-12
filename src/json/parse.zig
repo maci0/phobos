@@ -362,9 +362,9 @@ test "fuzz raw document bytes match standard JSON values and errors" {
                 const n = smith.valueRangeAtMostWithHash(u16, 0, 1200, 4);
                 const owned = try alloc.alloc(u8, n);
                 for (owned, 0..) |*b, i| b.* = if (escaped and i % 2 == 1) 'n' else if (escaped) '\\' else 'a';
-                wire = try std.fmt.allocPrint(alloc, "{{\"k\":\"{s}\"{s}", .{ owned, text[0..len] });
+                wire = try alloc.print("{{\"k\":\"{s}\"{s}", .{ owned, text[0..len] });
             } else if (mode == 1) {
-                wire = try std.fmt.allocPrint(alloc, "\"{s}", .{text[0..len]});
+                wire = try alloc.print("\"{s}", .{text[0..len]});
             }
             try compare(a, wire);
         }

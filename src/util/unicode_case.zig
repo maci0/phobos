@@ -82,8 +82,9 @@ fn isIgnorable(cp: u21) bool {
 fn decodeAt(text: []const u8, offset: usize) ?struct { cp: u21, len: usize } {
     const len = std.unicode.utf8ByteSequenceLength(text[offset]) catch return null;
     if (offset + len > text.len) return null;
-    const cp = std.unicode.utf8Decode(text[offset..][0..len]) catch return null;
-    return .{ .cp = cp, .len = len };
+    const view = std.unicode.Utf8View.init(text[offset..][0..len]) catch return null;
+    var it = view.iterator();
+    return .{ .cp = it.nextCodepoint().?, .len = len };
 }
 
 fn prevCodepoint(text: []const u8, before: usize) ?struct { cp: u21, start: usize } {

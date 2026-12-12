@@ -1532,7 +1532,7 @@ test "files: downloads and uploads reject an escaping directory link" {
     const target = try outside.dir.realPathFileAlloc(ts.io, ".", alloc);
     defer alloc.free(target);
     const root = ts.app.file_ctx.findRoot("gcodes").?;
-    const link = try std.fs.path.join(alloc, &.{ root.path, "escape" });
+    const link = try std.Io.Dir.path.join(alloc, &.{ root.path, "escape" });
     defer alloc.free(link);
     try std.Io.Dir.cwd().symLink(ts.io, target, link, .{});
     const download = try ts.get(alloc, "/server/files/gcodes/escape/outside.gcode");

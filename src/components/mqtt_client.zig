@@ -1014,8 +1014,8 @@ test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
-    const cert = try std.fs.path.join(alloc, &.{ dir, "cert.pem" });
-    const key = try std.fs.path.join(alloc, &.{ dir, "key.pem" });
+    const cert = try std.Io.Dir.path.join(alloc, &.{ dir, "cert.pem" });
+    const key = try std.Io.Dir.path.join(alloc, &.{ dir, "key.pem" });
 
     const gen = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost" } }) catch |err| switch (err) {
         error.FileNotFound => {

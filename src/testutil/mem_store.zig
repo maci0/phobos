@@ -168,7 +168,7 @@ test "fuzz mem store insert/get/delete round-trip" {
             const n = smith.valueRangeAtMost(u8, 0, 8);
             for (0..n) |i| {
                 var kbuf: [16]u8 = undefined;
-                const key = try std.fmt.bufPrint(&kbuf, "k{d}", .{i});
+                const key = try std.mem.print(&kbuf, "k{d}", .{i});
                 try store.insertItem(a, "ns", key, .{ .integer = @intCast(i) });
                 const got = (try store.getItem(a, "ns", key)).?;
                 try std.testing.expectEqual(@as(i64, @intCast(i)), got.integer);

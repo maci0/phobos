@@ -14,7 +14,7 @@ const testing = std.testing;
 /// Shared by persistent-file validation here and archive handling in
 /// update_net.zig (which re-exports it).
 pub fn validRelative(path: []const u8) bool {
-    if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.findAny(u8, path, "\\\x00") != null) return false;
+    if (path.len == 0 or std.Io.Dir.path.isAbsolute(path) or std.mem.findAny(u8, path, "\\\x00") != null) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".git")) return false;
     return true;
@@ -330,9 +330,9 @@ test "fuzz validRelative: accepted paths are normalized relative paths" {
             const path = buf[0..len];
             if (!validRelative(path)) return;
             try testing.expect(path.len > 0);
-            try testing.expect(!std.fs.path.isAbsolute(path));
-            try testing.expect(std.mem.indexOfScalar(u8, path, 0) == null);
-            try testing.expect(std.mem.indexOfScalar(u8, path, '\\') == null);
+            try testing.expect(!std.Io.Dir.path.isAbsolute(path));
+            try testing.expect(std.mem.findScalar(u8, path, 0) == null);
+            try testing.expect(std.mem.findScalar(u8, path, '\\') == null);
             var parts = std.mem.splitScalar(u8, path, '/');
             while (parts.next()) |part| {
                 try testing.expect(part.len > 0);

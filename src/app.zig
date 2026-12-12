@@ -616,7 +616,7 @@ pub const App = struct {
         // allocation) so a rejection doesn't leak partially-built state. A
         // relative `-d` would resolve against an unpredictable cwd.
         if (data_path) |dp| {
-            if (!std.fs.path.isAbsolute(dp)) return error.InvalidDataPath;
+            if (!std.Io.Dir.path.isAbsolute(dp)) return error.InvalidDataPath;
         }
         const core = try alloc.create(Core);
         errdefer alloc.destroy(core);
@@ -678,8 +678,8 @@ pub const App = struct {
 
         // Build the DataStore behind the selected backend.
         const store_path = if (db_path) |p| try alloc.dupeSentinel(u8, p, 0) else switch (db_backend) {
-            .sqlite => try std.fs.path.joinZ(alloc, &.{ datadir, "database", "moonraker-sql.db" }),
-            .file => try std.fs.path.joinZ(alloc, &.{ datadir, "database" }),
+            .sqlite => try std.Io.Dir.path.joinZ(alloc, &.{ datadir, "database", "moonraker-sql.db" }),
+            .file => try std.Io.Dir.path.joinZ(alloc, &.{ datadir, "database" }),
         };
         defer alloc.free(store_path);
         const db_store: StoreHolder = switch (db_backend) {
@@ -819,7 +819,7 @@ pub const App = struct {
         var roots_initialized: usize = 0;
         errdefer for (file_roots[0..roots_initialized]) |r| alloc.free(r.path);
         for (root_specs, 0..) |spec, i| {
-            const p = try std.fs.path.join(alloc, &.{ datadir, spec.name });
+            const p = try std.Io.Dir.path.join(alloc, &.{ datadir, spec.name });
             errdefer alloc.free(p);
             var root_dir = try std.Io.Dir.cwd().createDirPathOpen(aio, p, .{});
             root_dir.close(aio);
@@ -1801,7 +1801,7 @@ pub const App = struct {
             self.webcam_ctx.instance_uuid = self.instance_uuid;
             return;
         }
-        const path = std.fs.path.join(self.alloc, &.{ self.datadir, ".moonraker.uuid" }) catch |err| {
+        const path = std.Io.Dir.path.join(self.alloc, &.{ self.datadir, ".moonraker.uuid" }) catch |err| {
             std.log.warn("instance uuid path allocation failed: {s}", .{@errorName(err)});
             return;
         };
@@ -1844,13 +1844,13 @@ pub const App = struct {
         // an existing file and no fsync at all meant a power loss
         // could leave a missing/empty uuid file and silently mint a
         // new uuid (and new webcam uids) on the next start.
-        const parent_path = std.fs.path.dirname(path) orelse ".";
+        const parent_path = std.Io.Dir.path.dirname(path) orelse ".";
         var parent_dir = std.Io.Dir.cwd().openDir(io, parent_path, .{}) catch |err| {
             std.log.warn("instance uuid file {s} open failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
             return;
         };
         defer parent_dir.close(io);
-        var pending = parent_dir.createFileAtomic(io, std.fs.path.basename(path), .{ .replace = true }) catch |err| {
+        var pending = parent_dir.createFileAtomic(io, std.Io.Dir.path.basename(path), .{ .replace = true }) catch |err| {
             std.log.warn("instance uuid file {s} create failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
             return;
         };
@@ -1934,7 +1934,7 @@ pub const App = struct {
     }
 
     fn addReadRoot(self: *App, io: std.Io, name: []const u8, parent: []const u8, child: []const u8) void {
-        const path = std.fs.path.join(self.alloc, &.{ parent, child }) catch return;
+        const path = std.Io.Dir.path.join(self.alloc, &.{ parent, child }) catch return;
         var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch {
             self.alloc.free(path);
             return;
@@ -2072,11 +2072,11 @@ pub const App = struct {
             else => return err,
         };
         if (seconds <= 0) return error.InvalidValue;
-        const bin_name = try std.fmt.allocPrint(self.alloc, "klipper_estimator_{s}", .{plat});
+        const bin_name = try self.alloc.print("klipper_estimator_{s}", .{plat});
         defer self.alloc.free(bin_name);
-        const bin = try std.fs.path.join(self.alloc, &.{ self.datadir, "tools", "klipper_estimator", bin_name });
+        const bin = try std.Io.Dir.path.join(self.alloc, &.{ self.datadir, "tools", "klipper_estimator", bin_name });
         errdefer self.alloc.free(bin);
-        var cfg_path = try std.fs.path.join(self.alloc, &.{ self.datadir, "tools", "klipper_estimator", "default_estimator_cfg.json" });
+        var cfg_path = try std.Io.Dir.path.join(self.alloc, &.{ self.datadir, "tools", "klipper_estimator", "default_estimator_cfg.json" });
         errdefer self.alloc.free(cfg_path);
         if (cfg.get("analysis", "estimator_config")) |rel| {
             const trimmed = std.mem.trim(u8, rel, " \t/");
@@ -3389,7 +3389,7 @@ test "canonicalPath follows a directory symlink" {
     const target = try tmp.dir.realPathFileAlloc(io, "real", alloc);
     defer alloc.free(target);
     try tmp.dir.symLink(io, target, "data", .{});
-    const joined = try std.fs.path.join(alloc, &.{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path, "data", "config" });
+    const joined = try std.Io.Dir.path.join(alloc, &.{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path, "data", "config" });
     const got = try canonicalPath(alloc, io, joined);
     defer alloc.free(got);
     try std.testing.expect(std.mem.endsWith(u8, got, "/real/config"));
@@ -3636,7 +3636,7 @@ test "initWithStore: nested absolute data_path is created (mkdir -p)" {
     // Parent does not exist yet — ensureDirPathRaw must create the whole chain,
     // and each gcodes/config/logs root under it (mkdirChecked). If any step
     // failed, initWithStore would return an error rather than reach here.
-    const dp = try std.fs.path.join(alloc, &.{ root, "a", "b", "c" });
+    const dp = try std.Io.Dir.path.join(alloc, &.{ root, "a", "b", "c" });
     defer alloc.free(dp);
     var app = try App.initWithStore(alloc, .sqlite, std.testing.io, null, dp);
     defer app.deinit(io);
@@ -3868,7 +3868,7 @@ test "Forge-X startup config registers native timelapse roots and behavior" {
     var instance = try App.init(alloc, aio, root);
     defer instance.deinit(aio);
     instance.setCompatibility(.forge_x);
-    const cfg_path = try std.fs.path.join(alloc, &.{ root, "moonraker.conf" });
+    const cfg_path = try std.Io.Dir.path.join(alloc, &.{ root, "moonraker.conf" });
     defer alloc.free(cfg_path);
     try instance.setConfig(aio, cfg_path);
     try std.testing.expect(instance.timelapse_ctx.enabled);
@@ -3971,13 +3971,13 @@ test "startup accepts symlinked file roots and database parents" {
     try tmp.dir.symLink(aio, "real", "config", .{ .is_directory = true });
     const root = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
     defer alloc.free(root);
-    const database = try std.fs.path.join(alloc, &.{ root, "config", "test.db" });
+    const database = try std.Io.Dir.path.join(alloc, &.{ root, "config", "test.db" });
     defer alloc.free(database);
     var app = try App.initWithStore(alloc, .sqlite, aio, database, root);
     defer app.deinit(aio);
     try std.testing.expect(std.mem.endsWith(u8, app.file_roots[0].path, "/real"));
     const FileStore = @import("store/file_store.zig").FileStore;
-    const path = try std.fs.path.join(alloc, &.{ root, "config" });
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "config" });
     defer alloc.free(path);
     var store = try FileStore.open(aio, path);
     defer store.deinit();
@@ -4534,7 +4534,7 @@ test "HTTP runtime merges MQTT selectors before Klippy starts and maps publish t
     const aio = std.testing.io;
     const cfg_path = try tmp.dir.realPathFileAlloc(aio, ".", std.testing.allocator);
     defer std.testing.allocator.free(cfg_path);
-    const config_path = try std.fs.path.join(std.testing.allocator, &.{ cfg_path, "moonraker.conf" });
+    const config_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ cfg_path, "moonraker.conf" });
     defer std.testing.allocator.free(config_path);
     try tmp.dir.writeFile(aio, .{ .sub_path = "moonraker.conf", .data = "[mqtt]\naddress: 127.0.0.1\nport: 1\nstatus_objects:\n temperature_sensor chamber = temperature\n" });
     const TestServer = @import("testutil/server.zig").TestServer;

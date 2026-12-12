@@ -204,7 +204,7 @@ pub const Ctx = struct {
     update_mutex: Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, data_path: []const u8, store: DataStore) !Ctx {
-        return .{ .gpa = gpa, .io = io, .path = try std.fs.path.join(gpa, &.{ data_path, "misc", "usb.ids" }), .store = store };
+        return .{ .gpa = gpa, .io = io, .path = try std.Io.Dir.path.join(gpa, &.{ data_path, "misc", "usb.ids" }), .store = store };
     }
 
     pub fn deinit(self: *Ctx) void {
@@ -321,9 +321,9 @@ pub const Ctx = struct {
                 }
             }
         }
-        var directory = try Dir.cwd().createDirPathOpen(self.io, std.fs.path.dirname(self.path).?, .{});
+        var directory = try Dir.cwd().createDirPathOpen(self.io, std.Io.Dir.path.dirname(self.path).?, .{});
         defer directory.close(self.io);
-        var pending = try directory.createFileAtomic(self.io, std.fs.path.basename(self.path), .{ .replace = true });
+        var pending = try directory.createFileAtomic(self.io, std.Io.Dir.path.basename(self.path), .{ .replace = true });
         defer pending.deinit(self.io);
         var write_buffer: [8192]u8 = undefined;
         var writer = pending.file.writer(self.io, &write_buffer);

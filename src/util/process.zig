@@ -155,13 +155,13 @@ test "process timeout kills the whole process group, not just the child" {
     defer tmp.cleanup();
     const marker = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(marker);
-    const script = try std.fmt.allocPrint(std.testing.allocator, "sleep 30 & echo $! > {s}/gc_pid; wait", .{marker});
+    const script = try std.testing.allocator.print("sleep 30 & echo $! > {s}/gc_pid; wait", .{marker});
     defer std.testing.allocator.free(script);
     try std.testing.expectError(error.Timeout, run(std.testing.allocator, io, .{
         .argv = &.{ "sh", "-c", script },
         .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(300), .clock = .awake }) },
     }));
-    const pid_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/gc_pid", .{marker});
+    const pid_path = try std.testing.allocator.print("{s}/gc_pid", .{marker});
     defer std.testing.allocator.free(pid_path);
     var alive = true;
     var tries: usize = 0;
