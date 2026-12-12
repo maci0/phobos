@@ -15,12 +15,14 @@ Git status starts from Moonraker's cached `update_manager` database record when
 one exists. Phobos never rewrites that record, so for a readable repository the
 branch, versions, hashes, dirty and detached state and the commits-behind list
 come from the repository on every status request, as do `repo_detected`,
-`is_valid` and `warnings`. A repo is detected only when the configured path is
-its work-tree top; otherwise status warns "No git repo detected at configured
-path". `is_valid` requires a detected repo with a known branch and upstream
-commit. Unlike Moonraker it ignores dirty, detached and diverged trees, which a
-phobos update resets. `rollback_version` and the remaining fields stay as
-cached.
+`is_valid`, `warnings` and `anomalies`. A repo is detected only when the
+configured path is its work-tree top; otherwise status warns "No git repo
+detected at configured path". As in Moonraker, `is_dirty` means tracked changes
+(`git describe --dirty`), and `is_valid` requires a detected repo with a known
+branch and upstream commit that is not dirty, detached or diverged (HEAD not an
+ancestor of the tracked remote branch). Dirty and detached trees add warnings;
+divergence and untracked `.py`/`.c`/`.cpp` files add anomalies and clear
+`pristine`. `rollback_version` and the remaining fields stay as cached.
 
 An absolute path that is missing on the host is read from the same path under
 `/data/.mod/.forge-x`. Forge-X names `/root/www` and `/root/guppyscreen` from

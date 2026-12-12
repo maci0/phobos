@@ -429,8 +429,12 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     var remote_hash: []const u8 = if (src.pinned_remote_hash.len > 0) src.pinned_remote_hash else "?";
     var is_dirty: bool = false;
     var detached: bool = false;
+    var diverged: bool = false;
+    // Unknown (oversized porcelain output) counts as not pristine.
+    var untracked_src_known_empty: bool = true;
     var repo_detected: bool = src.pinned_repo_detected;
     var warnings: std.json.Array = .init(alloc);
+    var anomalies: std.json.Array = .init(alloc);
     var commits_behind_count: i64 = src.pinned_behind;
     var commits_behind: std.json.Array = .init(alloc);
 
@@ -473,20 +477,53 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
             const at_top = prefix != null and prefix.?.len == 0;
             repo_detected = false;
 
-            // is_dirty: git status --porcelain has any output. Output past
-            // the cap is output too, so a large change set stays dirty.
+            // Moonraker's is_dirty is the `--dirty` suffix of git describe:
+            // tracked changes only, untracked files never count.
+            is_dirty = std.mem.endsWith(u8, version, "-dirty");
+            var modified: std.ArrayList(u8) = .empty;
+            var untracked: std.ArrayList(u8) = .empty;
             if (at_top) {
                 if (gitRun(live_io, alloc, src.repo_path, &.{ "status", "--porcelain" }, git_local_timeout_s, ctx)) |porcelain| {
                     defer alloc.free(porcelain.stdout);
                     defer alloc.free(porcelain.stderr);
                     repo_detected = porcelain.term == .exited and porcelain.term.exited == 0;
-                    is_dirty = repo_detected and porcelain.stdout.len > 0;
+                    if (repo_detected) {
+                        var lines = std.mem.splitScalar(u8, porcelain.stdout, '\n');
+                        while (lines.next()) |line| {
+                            const entry = porcelainEntry(line) orelse continue;
+                            if (std.mem.eql(u8, entry.prefix, "M")) {
+                                try appendPyListItem(alloc, &modified, entry.name);
+                            } else if (std.mem.eql(u8, entry.prefix, "??") and isSourceFile(entry.name)) {
+                                try appendPyListItem(alloc, &untracked, entry.name);
+                            }
+                        }
+                    }
                 } else |err| {
                     repo_detected = err == error.StreamTooLong;
-                    is_dirty = repo_detected;
+                    untracked_src_known_empty = !repo_detected;
                 }
             }
+            if (untracked.items.len > 0) untracked_src_known_empty = false;
+
+            // check_diverged: HEAD is not an ancestor of the tracked remote
+            // branch. Skipped while detached, as in Moonraker.
+            if (repo_detected and !detached and !std.mem.eql(u8, remote_hash, "?")) {
+                if (gitRun(live_io, alloc, src.repo_path, &.{ "merge-base", "--is-ancestor", "HEAD", remote_ref }, git_local_timeout_s, ctx)) |ancestor| {
+                    defer alloc.free(ancestor.stdout);
+                    defer alloc.free(ancestor.stderr);
+                    diverged = ancestor.term == .exited and ancestor.term.exited == 1;
+                } else |_| {}
+            }
+
+            // GitRepo._check_warnings order; debug mode is never on in
+            // phobos, so a detached HEAD is a warning, not an anomaly.
             if (!repo_detected) try warnings.append(.{ .string = "No git repo detected at configured path" });
+            if (untracked.items.len > 0)
+                try anomalies.append(.{ .string = try alloc.print("Repo has untracked source files: [{s}]", .{untracked.items}) });
+            if (diverged) try anomalies.append(.{ .string = "Repo has diverged from remote" });
+            if (detached) try warnings.append(.{ .string = "Detached HEAD detected" });
+            if (is_dirty)
+                try warnings.append(.{ .string = try alloc.print("Repo is dirty.  Detected the following modified files: [{s}]", .{modified.items}) });
 
             // commits_behind: git log HEAD..origin/<branch> with Moonraker's
             // format (unit separator \x1D between fields, record separator
@@ -544,20 +581,48 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     try obj.put(alloc, "commits_behind", .{ .array = commits_behind });
     try obj.put(alloc, "commits_behind_count", .{ .integer = commits_behind_count });
     try obj.put(alloc, "git_messages", .{ .array = .init(alloc) });
-    try obj.put(alloc, "pristine", .{ .bool = !is_dirty and !detached });
+    try obj.put(alloc, "pristine", .{ .bool = untracked_src_known_empty and !is_dirty });
     try obj.put(alloc, "corrupt", .{ .bool = false });
     try obj.put(alloc, "warnings", .{ .array = warnings });
-    try obj.put(alloc, "anomalies", .{ .array = .init(alloc) });
+    try obj.put(alloc, "anomalies", .{ .array = anomalies });
     try obj.put(alloc, "repo_detected", .{ .bool = repo_detected });
-    // Moonraker's is_valid: a detected repo with a known branch and upstream
-    // commit. Its dirty/detached/diverged terms are not applied (see the
-    // machine.update.status delta in tools/api_scanner/table.py).
+    // GitRepo.is_valid: a detected repo with a known branch and upstream
+    // commit and no recoverable error (dirty, detached or diverged).
     const branch_known = branch.len > 0 and !std.mem.eql(u8, branch, "?");
-    try obj.put(alloc, "is_valid", .{ .bool = repo_detected and branch_known and !std.mem.eql(u8, remote_hash, "?") });
+    try obj.put(alloc, "is_valid", .{ .bool = repo_detected and branch_known and !std.mem.eql(u8, remote_hash, "?") and
+        !is_dirty and !detached and !diverged });
 
     // GitDeploy appends `name` last.
     try obj.put(alloc, "name", .{ .string = src.name });
     return .{ .object = obj };
+}
+
+/// One `git status --porcelain` line split like GitRepo._update_repo_status:
+/// whitespace-separated status prefix, then the stripped file name.
+fn porcelainEntry(line: []const u8) ?struct { prefix: []const u8, name: []const u8 } {
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    const gap = std.mem.findAny(u8, trimmed, " \t") orelse return null;
+    const name = std.mem.trim(u8, trimmed[gap..], " \t");
+    if (name.len == 0) return null;
+    return .{ .prefix = trimmed[0..gap], .name = name };
+}
+
+/// GitRepo's SRC_EXTS: untracked files with these suffixes are anomalies.
+fn isSourceFile(name: []const u8) bool {
+    const ext = std.Io.Dir.path.extension(name);
+    for ([_][]const u8{ ".py", ".c", ".cpp" }) |src_ext| if (std.mem.eql(u8, ext, src_ext)) return true;
+    return false;
+}
+
+/// Append `name` to a Python list repr body (`'a', 'b'`), as Moonraker
+/// formats its file lists into warning text.
+/// shortcut: quotes are not escaped, so a name containing `'` differs from
+/// Python's repr; upgrade if such paths show up in practice.
+fn appendPyListItem(alloc: std.mem.Allocator, list: *std.ArrayList(u8), name: []const u8) !void {
+    if (list.items.len > 0) try list.appendSlice(alloc, ", ");
+    try list.append(alloc, '\'');
+    try list.appendSlice(alloc, name);
+    try list.append(alloc, '\'');
 }
 
 /// Build the system/package status shape (PackageDeploy.get_update_status).
@@ -658,7 +723,7 @@ fn buildCachedStatus(alloc: std.mem.Allocator, src: Source, cache: std.json.Valu
 const live_git_fields = [_][]const u8{
     "branch",   "full_version_string", "version",        "remote_version",       "current_hash", "remote_hash",
     "is_dirty", "detached",            "commits_behind", "commits_behind_count", "pristine",     "repo_detected",
-    "is_valid", "warnings",
+    "is_valid", "warnings",            "anomalies",
 };
 
 /// Replace `live_git_fields` in a cached status with the values from `live`
@@ -2135,6 +2200,60 @@ const TestRepo = struct {
     }
 };
 
+fn testCommit(path: []const u8, message: []const u8) !void {
+    try testing.expect(gitCheck(testing.io, testing.allocator, path, &.{ "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", message }, null));
+}
+
+fn expectOnlyString(arr: std.json.Value, expected: []const u8) !void {
+    try testing.expectEqual(@as(usize, 1), arr.array.items.len);
+    try testing.expectEqualStrings(expected, arr.array.items[0].string);
+}
+
+test "buildGitStatus marks dirty, detached and diverged repos invalid as Moonraker does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var repo = try TestRepo.init();
+    defer repo.deinit();
+    const src: Source = .{ .name = "fixture", .type = .git_repo, .owner = "o", .repo_name = "r", .branch = "main", .repo_path = repo.path };
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked.py", .data = "a\n" });
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "add", "tracked.py" }, null));
+    try testCommit(repo.path, "add tracked");
+    try testing.expect(gitFetch(testing.io, testing.allocator, repo.path, null));
+
+    // An untracked source file is an anomaly only: still valid and not dirty.
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "new.py", .data = "" });
+    const untracked = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(true, untracked.get("is_valid").?.bool);
+    try testing.expectEqual(false, untracked.get("is_dirty").?.bool);
+    try testing.expectEqual(false, untracked.get("pristine").?.bool);
+    try expectOnlyString(untracked.get("anomalies").?, "Repo has untracked source files: ['new.py']");
+    try repo.tmp.dir.deleteFile(testing.io, "new.py");
+
+    // A modified tracked file makes the repo dirty and invalid.
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked.py", .data = "b\n" });
+    const dirty = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(true, dirty.get("is_dirty").?.bool);
+    try testing.expectEqual(false, dirty.get("is_valid").?.bool);
+    try expectOnlyString(dirty.get("warnings").?, "Repo is dirty.  Detected the following modified files: ['tracked.py']");
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "checkout", "-q", "--", "tracked.py" }, null));
+
+    // A local commit the remote branch lacks: diverged, so invalid.
+    try testCommit(repo.path, "local only");
+    const diverged = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(false, diverged.get("is_valid").?.bool);
+    try expectOnlyString(diverged.get("anomalies").?, "Repo has diverged from remote");
+    try testing.expectEqual(@as(usize, 0), diverged.get("warnings").?.array.items.len);
+
+    // Detached HEAD: a warning and invalid; divergence is not checked.
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "checkout", "-q", "--detach" }, null));
+    const detached = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(true, detached.get("detached").?.bool);
+    try testing.expectEqual(false, detached.get("is_valid").?.bool);
+    try expectOnlyString(detached.get("warnings").?, "Detached HEAD detected");
+    try testing.expectEqual(@as(usize, 0), detached.get("anomalies").?.array.items.len);
+}
+
 test "buildGitStatus reports repo detection, validity and the missing-repo warning" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2897,7 +3016,7 @@ test "refresh with a name fetches only that source" {
     try testing.expect(!gitCheck(io, testing.allocator, first.path, &.{ "show-ref", "--verify", "refs/remotes/origin/main" }, null));
 }
 
-test "is_dirty: oversized status output still reads as dirty" {
+test "oversized status output keeps the repo detected and not pristine" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -2914,7 +3033,11 @@ test "is_dirty: oversized status output still reads as dirty" {
     defer arena.deinit();
     const src: Source = .{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main" };
     const status = try buildGitStatus(io, arena.allocator(), src, null);
-    try testing.expect(status.object.get("is_dirty").?.bool);
+    // Untracked files are not dirty (git describe --dirty), but an unread
+    // file list cannot prove the tree pristine.
+    try testing.expect(status.object.get("repo_detected").?.bool);
+    try testing.expect(!status.object.get("is_dirty").?.bool);
+    try testing.expect(!status.object.get("pristine").?.bool);
 }
 
 test "gitReset: returns false for empty repo_path" {

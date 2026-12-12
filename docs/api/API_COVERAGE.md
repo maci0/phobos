@@ -63,7 +63,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/machine/update/recover` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/refresh` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/rollback` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
-| `/machine/update/status` | GET | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git is_valid requires a detected repo with a known branch and upstream commit but, unlike Moonraker, is not cleared by a dirty, detached or diverged tree, because a phobos update resets those. |
+| `/machine/update/status` | GET | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git rollback_version, git_messages and corrupt come from the cached Moonraker record, never from the live repository. |
 | `/machine/update/system` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
 | `/machine/update/upgrade` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/wled/off` | POST | HTTP, WEBSOCKET, INTERNAL | wled | ✅ Full | No recorded behavior difference. |
@@ -191,7 +191,7 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `machine.update.recover` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.refresh` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.rollback` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.status` |  | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git is_valid requires a detected repo with a known branch and upstream commit but, unlike Moonraker, is not cleared by a dirty, detached or diverged tree, because a phobos update resets those. |
+| `machine.update.status` |  | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git rollback_version, git_messages and corrupt come from the cached Moonraker record, never from the live repository. |
 | `machine.update.system` |  | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
 | `machine.update.upgrade` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.wled.get_strip` |  | wled | ✅ Full | No recorded behavior difference. |
