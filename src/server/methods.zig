@@ -4,7 +4,8 @@
 //! `_handle_info_request` / `_handle_config_request`). `klippy_connected` /
 //! `klippy_state` are live fields the KlippyCtx updates on connection-state
 //! transitions; they default to the disconnected shape until Klippy connects. The
-//! reported component set is the full static list phobos registers (see `components`).
+//! reported component set is `components` plus the optional ones whose config
+//! section is present (`ServerInfo.addComponent`).
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -19,9 +20,9 @@ const jv = @import("../json/value.zig");
 pub const api_version = [3]i64{ 1, 5, 0 };
 pub const api_version_string = "1.5.0";
 
-/// Components considered "loaded" for the spine. Moonraker reports
-/// `list(self.components.keys())`; we expose the full set that phobos registers
-/// so the API surface matches exactly.
+/// Components Moonraker loads without a config section. Moonraker reports
+/// `list(self.components.keys())`; optional components join through
+/// `ServerInfo.addComponent` when their section is configured.
 pub const components = [_][]const u8{
     "application",
     "websockets",
@@ -46,9 +47,11 @@ pub const components = [_][]const u8{
     "template",
     "dbus_manager",
     "jsonrpc",
-    "update_manager",
-    "octoprint_compat",
 };
+
+/// Optional components phobos loads from config: update_manager,
+/// octoprint_compat, feather_updates and timelapse.
+const max_extra_components = 4;
 
 /// Server-wide context shared by the core handlers. Owns the bits of state the
 /// `server.info` payload needs (websocket count, warnings). Allocated and held
@@ -75,8 +78,9 @@ pub const ServerInfo = struct {
     /// Live io handle (set by App.httpServer). Needed to lock the
     /// Connections mutex for count queries.
     io: ?std.Io = null,
-    /// Extra component names loaded from config (for example `feather_updates`).
-    extra_components: []const []const u8 = &.{},
+    /// Optional component names whose config section is present, in load order.
+    extra_components: [max_extra_components][]const u8 = undefined,
+    extra_count: u8 = 0,
     /// Live file-manager root names. Empty means the default config/logs/gcodes
     /// list. Updated under `state_mutex` when Klippy registers more roots.
     directory_names: [8][]const u8 = .{ "", "", "", "", "", "", "", "" },
@@ -88,6 +92,17 @@ pub const ServerInfo = struct {
 
     pub fn ctx(self: *ServerInfo) *anyopaque {
         return @ptrCast(self);
+    }
+
+    /// Report an optional component as loaded. Called once per section during
+    /// config load; more than `max_extra_components` names is a programming error.
+    pub fn addComponent(self: *ServerInfo, name: []const u8) void {
+        self.extra_components[self.extra_count] = name;
+        self.extra_count += 1;
+    }
+
+    pub fn extraComponents(self: *const ServerInfo) []const []const u8 {
+        return self.extra_components[0..self.extra_count];
     }
 };
 
@@ -117,7 +132,7 @@ pub fn buildServerInfo(info: *const ServerInfo, raw: bool, alloc: std.mem.Alloca
 
     var comps: std.json.Array = .init(alloc);
     for (components) |c| try comps.append(.{ .string = c });
-    for (info.extra_components) |c| try comps.append(.{ .string = c });
+    for (info.extraComponents()) |c| try comps.append(.{ .string = c });
     try obj.put(alloc, "components", .{ .array = comps });
 
     try obj.put(alloc, "failed_components", .{ .array = .init(alloc) });
@@ -419,6 +434,7 @@ pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
         .cfg = info.cfg,
         .config_file_path = info.config_file_path,
         .extra_components = info.extra_components,
+        .extra_count = info.extra_count,
     };
     if (info.io) |io| {
         info.state_mutex.lockUncancelable(io);

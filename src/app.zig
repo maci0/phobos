@@ -62,10 +62,6 @@ const usb_ids_component = @import("components/usb_ids.zig");
 const serial_component = @import("components/serial.zig");
 const mqtt_proto = @import("components/mqtt_proto.zig");
 
-const feather_component_name = [_][]const u8{"feather_updates"};
-const timelapse_component_name = [_][]const u8{"timelapse"};
-const forge_components = feather_component_name ++ timelapse_component_name;
-
 fn timelapseRpc(ctx: *anyopaque, alloc: std.mem.Allocator, method: []const u8, params: std.json.Value) !std.json.Value {
     const app: *App = @ptrCast(@alignCast(ctx));
     return app.klippy_ctx.requestQuiet(method, params, alloc);
@@ -1240,6 +1236,7 @@ pub const App = struct {
         }
 
         if (cfg.hasSection("update_manager")) {
+            self.info.addComponent("update_manager");
             if (cfg.getBoolean("update_manager", "enable_auto_refresh")) |v| {
                 self.update_ctx.auto_refresh = v;
             } else |err| if (err != error.NoOption) return err;
@@ -1292,6 +1289,7 @@ pub const App = struct {
         }
 
         if (cfg.hasSection("octoprint_compat")) {
+            self.info.addComponent("octoprint_compat");
             if (cfg.getBoolean("octoprint_compat", "enable_ufp")) |v| {
                 self.octoprint_ctx.enable_ufp = v;
             } else |err| if (err != error.NoOption) return err;
@@ -1322,7 +1320,7 @@ pub const App = struct {
             if (cfg.get("feather_updates", "update_key")) |key| {
                 if (key.len > 0 and key.len <= 64) self.feather.update_key = key;
             }
-            self.info.extra_components = &feather_component_name;
+            self.info.addComponent("feather_updates");
         }
 
         // Wire job_queue transition gcode/delay + behaviour flags from the
@@ -1524,7 +1522,7 @@ pub const App = struct {
             self.timelapse_ctx.webcams = self.webcam_ctx;
             try self.timelapse_ctx.configure(cfg, self.datadir, self.mqtt_ctx.home_directory orelse self.datadir);
             try self.addTimelapseRoots();
-            self.info.extra_components = if (self.feather.enabled) &forge_components else &timelapse_component_name;
+            self.info.addComponent("timelapse");
         }
 
         // Register history auxiliary fields from [history_field <name>] sections.
@@ -2610,7 +2608,8 @@ test "setConfig loads trusted clients, update sources, and feather_updates" {
         if (std.mem.eql(u8, c.string, "feather_updates")) found_feather = true;
     }
     try std.testing.expect(found_update);
-    try std.testing.expect(found_octo);
+    // No [octoprint_compat] section: Moonraker does not load it, so it is not reported.
+    try std.testing.expect(!found_octo);
     try std.testing.expect(found_feather);
 
     const status = try feather_updates_component.statusResponse(&app.feather, arena.allocator(), 3);
@@ -2830,6 +2829,11 @@ test "setConfig [octoprint_compat] is what /api/settings returns" {
     try std.testing.expect(webcam.get("rotate90").?.bool);
     try std.testing.expect(!webcam.get("webcamEnabled").?.bool);
     try std.testing.expectEqualStrings("http://cam/stream", webcam.get("streamUrl").?.string);
+
+    const info = try methods.serverInfoHandler(app.info, .null, arena.allocator());
+    const reported = info.object.get("components").?.array.items;
+    try std.testing.expectEqualStrings("octoprint_compat", reported[reported.len - 1].string);
+    for (reported) |c| try std.testing.expect(!std.mem.eql(u8, c.string, "update_manager"));
 }
 
 test "setConfig loads [webcam name] cameras into the list" {
@@ -3879,7 +3883,7 @@ test "Forge-X startup config registers native timelapse roots and behavior" {
     try std.testing.expectEqualStrings("timelapse_frames", instance.file_ctx.roots[4].name);
     try std.testing.expect(!instance.file_ctx.roots[4].full_access);
     try std.testing.expect(instance.file_ctx.roots[3].full_access);
-    try std.testing.expectEqual(@as(usize, 2), instance.info.extra_components.len);
+    try std.testing.expectEqual(@as(usize, 2), instance.info.extra_count);
     try std.testing.expectEqual(.forge_x, instance.printer_ctx.print_config.profile);
     try std.testing.expectEqual(.forge_x, instance.file_ctx.print_config.profile);
     try std.testing.expectEqual(.forge_x, instance.job_queue_ctx.print_config.profile);
