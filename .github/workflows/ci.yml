@@ -128,6 +128,14 @@ jobs:
       - id: profiles
         run: |
           set -o pipefail
+          # Capture --list output first and fail on its exit status:
+          # process substitution inside `done < <(...)` hides the
+          # producer's failure from pipefail and set -e, so a broken
+          # or empty --list would emit "[]" and the build matrix
+          # would silently run zero profiles (a green job with no
+          # build work). An empty list is likewise an error, never
+          # a valid matrix.
+          list_output=$(scripts/build-release.sh --list)
           # Pure-bash JSON: profile names are fixed identifiers ([a-z0-9-])
           # from build-release.sh, so no jq — undeclared on this runner —
           # and no escaping needed. Output matches jq's compact form.
@@ -137,7 +145,8 @@ jobs:
             [[ -n "$profile" ]] || continue
             if (( first )); then first=0; else profiles_json+=','; fi
             profiles_json+="\"$profile\""
-          done < <(scripts/build-release.sh --list)
+          done <<< "$list_output"
+          test "$profiles_json" != '['
           printf 'profiles=%s]\n' "$profiles_json" >> "$GITHUB_OUTPUT"
 
   build:
@@ -163,6 +172,19 @@ jobs:
           test -s ".scratch/release-artifacts/$asset"
           zig build --seed=0 float-abi-probe -Dtarget="$target" -Dcpu="$cpu" -Dsoftfp="$softfp" -Doptimize=ReleaseFast --prefix .scratch/float-probe
           cp .scratch/float-probe/bin/float-abi-probe .scratch/release-artifacts/
+      # if: always(): a failed build must still upload its build log
+      # (profiles/<profile>/build.log, written by build-release.sh
+      # before it cats the log and exits non-zero). Without it the
+      # default success-only upload is skipped and the only copy of
+      # the compiler error is the ephemeral job log.
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.profile }}-buildlog
+          include-hidden-files: true
+          path: .scratch/release-artifacts/profiles/*/build.log
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.profile }}
@@ -264,16 +286,26 @@ jobs:
           cmp .scratch/bundle/profiles.tsv .scratch/published/profiles.tsv
           cmp .scratch/bundle/sbom.cdx.json .scratch/published/sbom.cdx.json
           cmp .scratch/bundle/buildinfo.txt .scratch/published/buildinfo.txt
-          gh release edit "$TAG" --draft=false --latest
-      # GitHub-native SLSA provenance for the published assets; a draft
-      # that never published leaves nothing attested. Verify with:
+      # GitHub-native SLSA provenance for the bundle assets, generated
+      # BEFORE the draft is published: an attest failure then leaves
+      # an unpublished draft (delete it and rerun), never a live
+      # release with no provenance and no rerun path — create fails
+      # on an existing release, so a post-publish attest failure
+      # could not be retried without manually deleting a published
+      # release. Verify with:
       # gh attestation verify <asset> --repo $GITHUB_REPOSITORY
-      # SHA256SUMS and the SBOM are attested too: a checksum list from the
-      # same release origin as the binary proves nothing on its own, so
-      # the list that pins the binaries must be attested alongside them.
+      # SHA256SUMS and the SBOM are attested too: a checksum list from
+      # the same release origin as the binary proves nothing on its
+      # own, so the list that pins the binaries must be attested
+      # alongside them.
       - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
         with:
           subject-path: |
             .scratch/bundle/phobos-*
             .scratch/bundle/SHA256SUMS
             .scratch/bundle/sbom.cdx.json
+      - name: Publish verified draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --draft=false --latest

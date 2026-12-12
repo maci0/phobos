@@ -82,10 +82,11 @@ and compares `SHA256SUMS`, `profiles.tsv` and the SBOM before publishing the dra
 failure leaves the release unpublished. An existing release causes creation to
 fail; the workflow has no clobber path. Inspect a failed draft before removing
 it and rerunning the job. Stable `major.minor.patch` versions are supported.
-After publishing, the job adds GitHub SLSA build provenance
+Before publishing the draft, the job adds GitHub SLSA build provenance
 (`actions/attest-build-provenance`, permissions `id-token: write` and
 `attestations: write`) over the `phobos-*` assets plus `SHA256SUMS` and
-`sbom.cdx.json`; verify a download with
+`sbom.cdx.json`, so an attestation failure leaves an unpublished draft
+instead of a live release with no rerun path; verify a download with
 `gh attestation verify <asset> --repo maci0/phobos`.
 
 Repository rules or branch protections are managed separately. A green workflow
