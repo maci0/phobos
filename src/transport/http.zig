@@ -537,6 +537,24 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             .other, .none => {},
         }
 
+        // CSRF guard for ambient (trusted-IP) auth: a cross-origin browser
+        // "simple" request (e.g. text/plain POST, no preflight) carries the
+        // victim's source IP, which trusted_clients may authenticate. When
+        // an Origin is present on a state-changing method, it must pass the
+        // same check as WebSocket upgrades. No Origin (non-browser clients)
+        // passes; safe methods and preflight are unaffected.
+        switch (req.head.method) {
+            .POST, .PUT, .DELETE, .PATCH => {
+                if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth)) {
+                    req.head.expect = null;
+                    const eb = try errorBody(alloc, 403, "Cross origin requests not allowed");
+                    req.respond(eb, .{ .status = .forbidden, .extra_headers = headers, .keep_alive = false }) catch {};
+                    return;
+                }
+            },
+            else => {},
+        }
+
         // Streaming upload: handle POST /server/files/upload before reading the
         // body, so a large gcode streams to disk in constant memory instead of
         // buffering the whole multipart blob in the request arena.
@@ -2147,6 +2165,31 @@ test "WebSocket upgrades check the origin and the bridge requires auth" {
     const same = try std.mem.print(&req_buf, "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\n" ++ upgrade ++ "\r\n", .{ ts.port(), ts.port() });
     try std.testing.expectEqualStrings("HTTP/1.1 101 Switching Protocols", try rawStatusLine(ts.io, ts.port(), same, &buf));
     try std.testing.expectEqualStrings("HTTP/1.1 401 Unauthorized", try rawStatusLine(ts.io, ts.port(), "GET /klippysocket HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++ upgrade ++ "\r\n", &buf));
+}
+
+test "cross-origin state-changing HTTP requests are refused (CSRF guard)" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ts = try untrustedServer(alloc, threaded.io(), &tmp);
+    defer ts.stop();
+    var buf: [1024]u8 = undefined;
+    const body = "{\"jsonrpc\":\"2.0\",\"method\":\"server.info\",\"id\":1}";
+    var req_buf: [1024]u8 = undefined;
+    // Cross-origin simple POST (text/plain: no preflight in a browser): 403
+    // before auth/dispatch, even though the source IP could be trusted.
+    const evil = try std.mem.print(&req_buf, "POST /server/jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://evil.example\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\n\r\n{s}", .{ ts.port(), body.len, body });
+    try std.testing.expectEqualStrings("HTTP/1.1 403 Forbidden", try rawStatusLine(ts.io, ts.port(), evil, &buf));
+    // Same-origin POST passes the guard and dispatches (server.info is open).
+    const same = try std.mem.print(&req_buf, "POST /server/jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ ts.port(), ts.port(), body.len, body });
+    try std.testing.expectEqualStrings("HTTP/1.1 200 OK", try rawStatusLine(ts.io, ts.port(), same, &buf));
+    // No Origin (non-browser client) also passes the guard.
+    const none = try std.mem.print(&req_buf, "POST /server/jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ ts.port(), body.len, body });
+    try std.testing.expectEqualStrings("HTTP/1.1 200 OK", try rawStatusLine(ts.io, ts.port(), none, &buf));
+    // Safe methods are not gated.
+    try std.testing.expect(!std.mem.startsWith(u8, try rawStatusLine(ts.io, ts.port(), "GET /access/info HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n\r\n", &buf), "HTTP/1.1 403"));
 }
 
 test "originAllowed matches the Host header or cors_domains" {

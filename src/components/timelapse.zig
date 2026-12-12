@@ -1045,12 +1045,61 @@ fn validateExtraArguments(args: []const []const u8) !void {
     }
 }
 
+/// API-origin filtergraphs may use only pure transform filters. A denylist
+/// misses file-access filters whose option names vary (`subtitles=`,
+/// `lut3d=`, `psnr=stats_file=`, `sendcmd=f=`, `haldclut=`, ...), so parse
+/// each filter name and allowlist instead. Commas/semicolons inside
+/// expressions or quotes do not split chains.
 fn unsafeFilterValue(value: []const u8) bool {
-    for ([_][]const u8{ "movie=", "amovie=", "textfile", "fontfile", "loadfile" }) |needle| {
-        if (std.mem.find(u8, value, needle) != null) return true;
+    const allowed = [_][]const u8{ "scale", "crop", "pad", "fps", "format", "setsar", "setdar", "transpose", "hflip", "vflip", "rotate", "null", "copy", "trim", "setpts", "settb", "eq", "hue", "negate", "fade", "unsharp", "gblur", "boxblur", "yadif", "deinterlace" };
+    var depth: usize = 0;
+    var quoted = false;
+    var escaped = false;
+    var segment_start: usize = 0;
+    var i: usize = 0;
+    while (i <= value.len) : (i += 1) {
+        const end_of_chain = i == value.len;
+        const c = if (end_of_chain) 0 else value[i];
+        if (!end_of_chain) {
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (c == '\'') {
+                quoted = !quoted;
+                continue;
+            }
+            if (quoted) continue;
+            if (c == '(') depth += 1;
+            if (c == ')') depth -|= 1;
+            if (depth != 0 or (c != ',' and c != ';')) continue;
+        }
+        if (depth == 0 and (end_of_chain or c == ',' or c == ';')) {
+            if (!filterAllowed(allowed[0..], value[segment_start..i])) return true;
+            segment_start = i + 1;
+        }
     }
-    for ([_][]const u8{ ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".mp3", ".wav", ".flac", ".ogg" }) |ext| {
-        if (value.len >= ext.len and std.ascii.eqlIgnoreCase(value[value.len - ext.len ..], ext)) return true;
+    return quoted or depth != 0;
+}
+
+fn filterAllowed(allowed: []const []const u8, segment: []const u8) bool {
+    var s = std.mem.trim(u8, segment, " \t");
+    if (s.len == 0) return false;
+    if (s[0] == '[') {
+        const close = std.mem.findScalar(u8, s, ']') orelse return false;
+        s = std.mem.trim(u8, s[close + 1 ..], " \t");
+        if (s.len == 0) return false;
+    }
+    var name_end: usize = 0;
+    while (name_end < s.len and (std.ascii.isAlphanumeric(s[name_end]) or s[name_end] == '_')) name_end += 1;
+    if (name_end == 0) return false;
+    const name = s[0..name_end];
+    for (allowed) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
     }
     return false;
 }
@@ -1469,6 +1518,14 @@ test "timelapse frame names, encoder arguments and filters reject malformed inpu
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-i /etc/passwd")));
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "/tmp/out.mp4")));
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf movie=/etc/passwd")));
+    // File-access filters with innocent option names: a denylist misses these.
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf subtitles=moonraker.conf")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf lut3d=table.3dl")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf psnr=stats_file=out")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf scale=640:480,drawtext=textfile=secret")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf sendcmd=f=cmds")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf scale=640:480;movie=evil")));
+    try validateExtraArguments(try extraArguments(a, "-vf scale=640:480,fps=fps=24,eq=brightness=0.1"));
     try std.testing.expectError(error.InvalidParams, validate(.{ .pixelformat = "-i" }));
     try std.testing.expectError(error.InvalidParams, validate(.{ .pixelformat = "yuv440p10le" }));
 }
