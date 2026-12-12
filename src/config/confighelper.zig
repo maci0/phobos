@@ -197,7 +197,7 @@ pub const ConfigParser = struct {
             defer if (tab_heap) |h| self.alloc.free(h);
             const line_exp = expandTabs(raw_line, tab_heap orelse &tab_stack, 4);
 
-            const trimmed = std.mem.trim(u8, line_exp, &std.ascii.whitespace);
+            const trimmed = unicode_case.trim(line_exp);
             if (trimmed.len == 0) continue;
             if (trimmed[0] == '#' or trimmed[0] == ';') continue;
 
@@ -214,7 +214,7 @@ pub const ConfigParser = struct {
 
             // Multi-line continuation: more indented than the key line.
             if (current_key != null and line_indent > current_indent) {
-                const cont = std.mem.trim(u8, processed, &std.ascii.whitespace);
+                const cont = unicode_case.trim(processed);
                 const duped = self.alloc.dupe(u8, cont) catch return ConfigError.OutOfMemory;
                 value_parts.append(self.alloc, duped) catch {
                     self.alloc.free(duped);
@@ -231,18 +231,18 @@ pub const ConfigParser = struct {
                 value_parts.clearRetainingCapacity();
             }
 
-            const stripped = std.mem.trimStart(u8, processed, &std.ascii.whitespace);
+            const stripped = unicode_case.trim(processed);
             if (stripped.len == 0) continue;
 
             // Section header?
             if (stripped[0] == '[') {
                 const close = std.mem.findScalar(u8, stripped, ']') orelse
                     return ConfigError.ParseError;
-                const sec_name = std.mem.trim(u8, stripped[1..close], &std.ascii.whitespace);
+                const sec_name = unicode_case.trim(stripped[1..close]);
 
                 // Include directive?
                 if (self.process_includes and std.mem.startsWith(u8, sec_name, "include ")) {
-                    const glob_pat = std.mem.trim(u8, sec_name[8..], &std.ascii.whitespace);
+                    const glob_pat = unicode_case.trim(sec_name[8..]);
                     if (glob_pat.len == 0) return ConfigError.ParseError;
                     if (io_opt) |io| {
                         if (base_file) |bf| {
@@ -273,9 +273,9 @@ pub const ConfigParser = struct {
             // ParsingError for a line without a separator.
             if (current_section == null) return ConfigError.ParseError;
             const sep_idx = findSeparator(stripped) orelse return ConfigError.ParseError;
-            const key = std.mem.trim(u8, stripped[0..sep_idx], &std.ascii.whitespace);
+            const key = unicode_case.trim(stripped[0..sep_idx]);
             if (key.len == 0) return ConfigError.ParseError;
-            const val = std.mem.trim(u8, stripped[sep_idx + 1 ..], &std.ascii.whitespace);
+            const val = unicode_case.trim(stripped[sep_idx + 1 ..]);
 
             const owned_key = unicode_case.lower(self.alloc, key) catch return ConfigError.OutOfMemory;
             current_key = owned_key;
@@ -471,7 +471,7 @@ pub fn dupeLines(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}!
     }
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
+        const line = unicode_case.trim(raw);
         if (line.len == 0) continue;
         const name = try alloc.dupe(u8, line);
         errdefer alloc.free(name);
@@ -1375,6 +1375,16 @@ test "getInt/getFloat: Unicode whitespace around value accepted like Python" {
     try parser.parseString("[s]\na: \u{a0}12\u{a0}\nb: \u{3000}1.5\u{a0}\n", "test");
     try std.testing.expectEqual(@as(i64, 12), try parser.getInt("s", "a"));
     try std.testing.expectApproxEqAbs(@as(f64, 1.5), try parser.getFloat("s", "b"), 1e-9);
+}
+
+test "parse: Unicode whitespace around section and key names is trimmed like Python" {
+    var parser = ConfigParser.init(std.testing.allocator);
+    defer parser.deinit();
+    try parser.parseString("[\u{a0}s\u{a0}]\n\u{a0}host\u{a0}: example.local\n", "test");
+    try std.testing.expectEqualStrings("example.local", parser.get("s", "host").?);
+    // Lookup does not strip (Python configparser parity): padded names miss.
+    try std.testing.expect(parser.get("\u{a0}s\u{a0}", "host") == null);
+    try std.testing.expect(parser.get("s", "\u{a0}host\u{a0}") == null);
 }
 
 test "float options reject non-finite values" {

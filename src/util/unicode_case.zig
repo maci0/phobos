@@ -253,10 +253,12 @@ pub fn lastCodepointLen(text: []const u8) usize {
 
 /// True for code points Python `str.strip()`/`str.split()` (and `float()` /
 /// `int()` parsing) treat as whitespace: the Unicode White_Space property
-/// plus U+FEFF (which Python's `str.isspace` also accepts).
+/// plus U+FEFF (which Python's `str.isspace` also accepts) and the C0
+/// separators U+001C..U+001F (Python's `str.isspace` includes them even
+/// though Unicode White_Space does not; `"\x1ctrue\x1c".strip()` is "true").
 pub fn isWhitespace(cp: u21) bool {
     return switch (cp) {
-        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C...0x1F, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
         else => false,
     };
 }
@@ -363,6 +365,10 @@ test "trim strips Unicode whitespace, not only ASCII" {
     try std.testing.expectEqualStrings("\xffx", trim("\xffx"));
     try std.testing.expect(isWhitespace(0x0B));
     try std.testing.expect(!isWhitespace(0x200B)); // zero-width space is not Python whitespace
+    // Python `str.strip()` also treats the C0 separators as whitespace.
+    try std.testing.expect(isWhitespace(0x1C));
+    try std.testing.expect(isWhitespace(0x1F));
+    try std.testing.expectEqualStrings("x", trim("\u{1c}x\u{1f}"));
 }
 
 test "fuzz unicode case mapping never crashes on arbitrary bytes" {
