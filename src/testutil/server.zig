@@ -1663,7 +1663,15 @@ test "machine: GET /machine/system_info returns full system_info shape with real
     // cpu_info has a real cpu_count (>=1) from /proc/cpuinfo.
     const cpu = si.get("cpu_info").?.object;
     try std.testing.expect(cpu.get("cpu_count").?.integer >= 1);
-    try std.testing.expect(cpu.get("cpu_desc").?.string.len > 0);
+    // cpu_desc comes from "model name", which aarch64 /proc/cpuinfo lacks;
+    // Moonraker reports "" there too.
+    const cpuinfo_file = try std.Io.Dir.cwd().openFile(ts.io, "/proc/cpuinfo", .{});
+    defer cpuinfo_file.close(ts.io);
+    var cpuinfo_buf: [4096]u8 = undefined;
+    var cpuinfo_reader = cpuinfo_file.readerStreaming(ts.io, &cpuinfo_buf);
+    const cpuinfo = try cpuinfo_reader.interface.allocRemaining(alloc, .limited(1 << 20));
+    defer alloc.free(cpuinfo);
+    try std.testing.expectEqual(std.mem.find(u8, cpuinfo, "model name") != null, cpu.get("cpu_desc").?.string.len > 0);
     // distribution has a name from /etc/os-release on a real Linux host.
     const distro = si.get("distribution").?.object;
     try std.testing.expect(distro.get("name").?.string.len > 0);
