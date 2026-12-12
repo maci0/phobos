@@ -226,7 +226,7 @@ if missing:
 print(f"python collected check OK: {len(on_disk)} files, "
       f"{sum(1 for l in out.stdout.splitlines() if '::' in l)} tests")
 imp = re.compile(r'@import\("([^"]+)"\)')
-files = sorted(root.rglob("src/**/*.zig"))
+files = sorted((root / "src").rglob("*.zig"))
 allset = {str(p) for p in files}
 graph = {}
 for fp in files:
