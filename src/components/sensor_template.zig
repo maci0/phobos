@@ -18,6 +18,7 @@
 const std = @import("std");
 const jv = @import("../json/value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const rounding = @import("../util/rounding.zig");
 const Value = std.json.Value;
 
 pub const RenderError = error{ ParseError, EvalError, OutOfMemory };
@@ -883,15 +884,39 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
     } else if (std.mem.eql(u8, name, "abs")) {
         return absValue(v);
     } else if (std.mem.eql(u8, name, "round")) {
-        const f = toFloat(v) orelse return error.EvalError;
-        const nd: f64 = if (arg) |a| @floatFromInt(toInt(a) orelse 0) else 0;
-        const scale = std.math.pow(f64, 10, nd);
-        return .{ .float = @round(f * scale) / scale };
-    } else if (std.mem.eql(u8, name, "default") or std.mem.eql(u8, name, "d")) {
-        return switch (v) {
-            .null => arg orelse v,
-            else => v,
+        // Jinja `round(value, precision=0, method='common')`: only numbers
+        // round (strings raise TypeError in Jinja), 'common' is Python's
+        // half-even, 'ceil'/'floor' scale then ceil/floor, anything else
+        // is a FilterArgumentError. Precision truncates via int().
+        const f = switch (v) {
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            .float => |x| x,
+            else => return error.EvalError,
         };
+        if (!std.math.isFinite(f)) return error.EvalError;
+        const nd: i64 = if (arg) |a| toInt(a) orelse return error.EvalError else 0;
+        const method: []const u8 = if (arg2) |m| try toString(arena, m) else "common";
+        if (std.mem.eql(u8, method, "common")) {
+            return .{ .float = rounding.roundHalfEven(f, nd) };
+        } else if (std.mem.eql(u8, method, "ceil") or std.mem.eql(u8, method, "floor")) {
+            // nd is an int() already; scale by 10^nd (bounded: roundHalfEven
+            // domain) and saturate non-finite results to an error.
+            if (nd > 308 or nd < -308) return error.EvalError;
+            const scale = std.math.pow(f64, 10, @floatFromInt(nd));
+            const scaled = f * scale;
+            if (!std.math.isFinite(scaled)) return error.EvalError;
+            const r = if (std.mem.eql(u8, method, "ceil")) @ceil(scaled) else @floor(scaled);
+            const result = r / scale;
+            if (!std.math.isFinite(result)) return error.EvalError;
+            return .{ .float = result };
+        }
+        return error.EvalError;
+    } else if (std.mem.eql(u8, name, "default") or std.mem.eql(u8, name, "d")) {
+        // Jinja `default(value, default_value='', boolean=False)`: the
+        // second argument, when true, also substitutes falsy values.
+        const use_boolean = if (arg2) |b| truthy(b) else false;
+        if (v == .null or (use_boolean and !truthy(v))) return arg orelse .{ .string = "" };
+        return v;
     } else if (std.mem.eql(u8, name, "string")) {
         return .{ .string = try toString(arena, v) };
     } else if (std.mem.eql(u8, name, "upper")) {
@@ -899,7 +924,14 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
     } else if (std.mem.eql(u8, name, "lower")) {
         return .{ .string = try unicode_case.lower(arena, try toString(arena, v)) };
     } else if (std.mem.eql(u8, name, "trim")) {
-        return .{ .string = unicode_case.trim(try toString(arena, v)) };
+        const s = try toString(arena, v);
+        // Jinja trim(value, chars=None): with chars, strip those code
+        // points (Python str.strip(chars)); without, Unicode whitespace.
+        if (arg) |a| {
+            const chars = try toString(arena, a);
+            return .{ .string = trimChars(s, chars) };
+        }
+        return .{ .string = unicode_case.trim(s) };
     } else if (std.mem.eql(u8, name, "capitalize")) {
         return .{ .string = try capitalize(arena, try toString(arena, v)) };
     } else if (std.mem.eql(u8, name, "title")) {
@@ -942,7 +974,24 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         const sep = if (arg) |a| try toString(arena, a) else "";
         return .{ .string = try joinArray(arena, v, sep) };
     } else if (std.mem.eql(u8, name, "list")) {
-        return v; // already iterable in our model
+        // Jinja list(): arrays pass through, objects list their keys,
+        // strings list their code points, undefined lists empty; other
+        // scalars error (not iterable).
+        return switch (v) {
+            .array, .object => v,
+            .null => .{ .array = .init(arena) },
+            .string, .number_string => |s| blk: {
+                var arr: std.json.Array = .init(arena);
+                var pos: usize = 0;
+                while (pos < s.len) {
+                    const len_bytes = unicode_case.firstCodepointLen(s[pos..]);
+                    try arr.append(.{ .string = s[pos .. pos + len_bytes] });
+                    pos += len_bytes;
+                }
+                break :blk .{ .array = arr };
+            },
+            else => error.EvalError,
+        };
     }
     return error.EvalError;
 }
@@ -1191,9 +1240,66 @@ fn titleCase(arena: std.mem.Allocator, s: []const u8) RenderError![]u8 {
     return unicode_case.title(arena, s) catch error.OutOfMemory;
 }
 
+/// Python `str.strip(chars)`: strip leading/trailing code points in chars.
+fn trimChars(s: []const u8, chars: []const u8) []const u8 {
+    if (chars.len == 0) return s;
+    var start: usize = 0;
+    while (start < s.len) {
+        const len_bytes = unicode_case.firstCodepointLen(s[start..]);
+        const cp_bytes = s[start .. start + len_bytes];
+        if (std.mem.find(u8, chars, cp_bytes) == null and !codePointIn(cp_bytes, chars)) break;
+        start += len_bytes;
+    }
+    var end = s.len;
+    while (end > start) {
+        const len_bytes = unicode_case.lastCodepointLen(s[start..end]);
+        const cp_bytes = s[end - len_bytes .. end];
+        if (std.mem.find(u8, chars, cp_bytes) == null and !codePointIn(cp_bytes, chars)) break;
+        end -= len_bytes;
+    }
+    return s[start..end];
+}
+
+fn codePointIn(cp_bytes: []const u8, chars: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < chars.len) {
+        const len_bytes = unicode_case.firstCodepointLen(chars[pos..]);
+        if (std.mem.eql(u8, chars[pos .. pos + len_bytes], cp_bytes)) return true;
+        pos += len_bytes;
+    }
+    return false;
+}
+
 fn joinArray(arena: std.mem.Allocator, v: Value, sep: []const u8) RenderError![]const u8 {
     const a = switch (v) {
         .array => |arr| arr.items,
+        // Jinja join over a string joins its code points ("ab"|join("-")
+        // is "a-b"); over an object it joins keys (insertion order here,
+        // matching the ObjectMap iteration Jinja sees for our values).
+        .string, .number_string => |s| {
+            var buf: std.ArrayList(u8) = .empty;
+            var pos: usize = 0;
+            var first = true;
+            while (pos < s.len) {
+                const len_bytes = unicode_case.firstCodepointLen(s[pos..]);
+                if (!first) buf.appendSlice(arena, sep) catch return error.OutOfMemory;
+                first = false;
+                buf.appendSlice(arena, s[pos .. pos + len_bytes]) catch return error.OutOfMemory;
+                pos += len_bytes;
+            }
+            return buf.toOwnedSlice(arena) catch error.OutOfMemory;
+        },
+        .object => |o| {
+            var buf: std.ArrayList(u8) = .empty;
+            var it = o.iterator();
+            var first = true;
+            while (it.next()) |kv| {
+                if (!first) buf.appendSlice(arena, sep) catch return error.OutOfMemory;
+                first = false;
+                buf.appendSlice(arena, kv.key_ptr.*) catch return error.OutOfMemory;
+            }
+            return buf.toOwnedSlice(arena) catch error.OutOfMemory;
+        },
         else => return error.EvalError,
     };
     var buf: std.ArrayList(u8) = .empty;
@@ -1561,7 +1667,25 @@ test "filters: replace, length, join, round, default, capitalize, comment" {
     try testing.expectEqualStrings("heLLo", try renderTextForTest(a, "{ s|replace(\"l\",\"L\") }", &.{.{ "s", .{ .string = "hello" } }}));
     try testing.expectEqualStrings("3.14", try renderTextForTest(a, "{ x|round(2) }", &.{.{ "x", .{ .float = 3.14159 } }}));
     try testing.expectEqualStrings("fallback", try renderTextForTest(a, "{ missing|default(\"fallback\") }", &.{}));
+    // Jinja round is Python round: half-even, not half-away; ceil/floor
+    // methods scale first; a string input errors (no __round__).
+    try testing.expectEqualStrings("2.0", try renderTextForTest(a, "{ 2.5|round }", &.{}));
+    try testing.expectEqualStrings("4.0", try renderTextForTest(a, "{ 3.5|round }", &.{}));
+    try testing.expectEqualStrings("2.67", try renderTextForTest(a, "{ 2.675|round(2) }", &.{}));
+    try testing.expectEqualStrings("2.68", try renderTextForTest(a, "{ 2.675|round(2, \"ceil\") }", &.{}));
+    try testing.expectEqualStrings("-2.68", try renderTextForTest(a, "{ -2.671|round(2, \"floor\") }", &.{}));
+    // Jinja default(..., true) also substitutes falsy values (0, "").
+    try testing.expectEqualStrings("5", try renderTextForTest(a, "{ 0|default(5, true) }", &.{}));
+    try testing.expectEqualStrings("5", try renderTextForTest(a, "{ \"\"|default(5, true) }", &.{}));
+    try testing.expectEqualStrings("0", try renderTextForTest(a, "{ 0|default(5, false) }", &.{}));
+    try testing.expectEqualStrings("", try renderTextForTest(a, "{ missing|default }", &.{}));
     try testing.expectEqualStrings("Hello", try renderTextForTest(a, "{ s|capitalize }", &.{.{ "s", .{ .string = "hello" } }}));
+    // Jinja trim(chars) strips those code points; join/list over strings
+    // iterate code points; list over an object lists keys.
+    try testing.expectEqualStrings("hi", try renderTextForTest(a, "{ \"xxhixx\"|trim(\"x\") }", &.{}));
+    try testing.expectEqualStrings(" hi ", try renderTextForTest(a, "{ \" hi \"|trim(\"\") }", &.{}));
+    try testing.expectEqualStrings("a-b", try renderTextForTest(a, "{ \"ab\"|join(\"-\") }", &.{}));
+    try testing.expectEqualStrings("a-b-c", try renderTextForTest(a, "{ \"abc\"|list|join(\"-\") }", &.{}));
     try testing.expectEqualStrings("ab", try renderTextForTest(a, "a{# this is a comment #}b", &.{}));
 }
 
