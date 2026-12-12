@@ -1832,6 +1832,51 @@ test "resolveHost resolves localhost with native DNS and rejects invalid names" 
     try testing.expect(!isLoopback(try std.Io.net.IpAddress.parse("2001:db8::1", 0)));
 }
 
+test "fuzz canonicalInstanceHex: accepted UUIDs round-trip to 32 lowercase hex" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var bytes: [80]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const len = smith.valueRangeAtMostWithHash(u16, 0, bytes.len, 1);
+            const text = bytes[0..len];
+            var buf: [80]u8 = undefined;
+            var input: []const u8 = text;
+            if (len >= 32 and bytes[0] & 1 == 0) {
+                const hexdigits = "0123456789abcdef";
+                var h: [32]u8 = undefined;
+                for (&h, 0..) |*c, i| c.* = hexdigits[bytes[i + 1] % 16];
+                if (len >= 36 and (bytes[1] & 2) != 0) {
+                    const dashed = try std.mem.print(&buf, "{s}-{s}-{s}-{s}-{s}", .{ h[0..8], h[8..12], h[12..16], h[16..20], h[20..32] });
+                    @memcpy(buf[0..dashed.len], dashed);
+                    if (dashed.len > 4) buf[4 + bytes[2] % 4] ^= @as(u8, 1) << @intCast(bytes[3] % 8);
+                    input = buf[0..dashed.len];
+                } else {
+                    @memcpy(buf[0..32], &h);
+                    if (bytes[2] % 4 != 0) buf[bytes[2] % 32] = hexdigits[bytes[3] % 16];
+                    input = buf[0..32];
+                }
+            }
+            var out: [32]u8 = undefined;
+            const ok = canonicalInstanceHex(input, &out);
+            if (ok) {
+                for (out) |c| {
+                    try testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+                }
+                var again: [32]u8 = undefined;
+                try testing.expect(canonicalInstanceHex(&out, &again));
+                try testing.expectEqualStrings(&out, &again);
+                var bytes16: [16]u8 = undefined;
+                _ = std.fmt.hexToBytes(&bytes16, &out) catch unreachable;
+                const rehex = std.fmt.bytesToHex(bytes16, .lower);
+                try testing.expectEqualStrings(&out, &rehex);
+            } else {
+                var out2: [32]u8 = undefined;
+                try testing.expect(!canonicalInstanceHex(input, &out2));
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz webcam listener and local URL conversion parsers" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) anyerror!void {

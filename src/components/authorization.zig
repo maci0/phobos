@@ -3120,6 +3120,83 @@ test "fuzz auth handlers: arbitrary params never crash and replies stay serializ
     }.run, .{});
 }
 
+test "fuzz resolveClientAddr: forwarded headers never crash and keep proxy semantics" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [128]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const alphabet = "0123456789abcdef.:, \t\x00\xff";
+            var fbuf: [129]u8 = undefined;
+            for (buf, 0..) |b, i| fbuf[i] = alphabet[b % alphabet.len];
+            const n = buf[0] % fbuf.len;
+            const xff = fbuf[0..n];
+            const real_ip = fbuf[n..];
+            const use_x = (buf[1] & 1) == 0;
+            const out = resolveClientAddr("10.0.0.8", real_ip, xff, use_x);
+            const hop = lastForwardedHop(xff);
+            try testing.expect(out.client.len == 0 or std.mem.eql(u8, out.client, "10.0.0.8") or std.mem.indexOf(u8, xff, out.client) != null or std.mem.indexOf(u8, real_ip, out.client) != null);
+            if (use_x and !std.mem.eql(u8, out.client, "10.0.0.8")) {
+                try testing.expectEqualStrings("10.0.0.8", out.proxy.?);
+            } else {
+                try testing.expect(out.proxy == null);
+            }
+            try testing.expect(std.mem.findScalar(u8, hop, ',') == null);
+            try testing.expect(hop.len == 0 or (hop[0] != ' ' and hop[0] != '\t' and hop[hop.len - 1] != ' ' and hop[hop.len - 1] != '\t'));
+            const stripped = stripBearer(xff);
+            try testing.expect(std.mem.eql(u8, stripped, xff) or (std.mem.startsWith(u8, xff, "Bearer ") and std.mem.eql(u8, stripped, xff["Bearer ".len..])));
+        }
+    }.run, .{});
+}
+
+test "fuzz jwtKid: crafted headers yield only the encoded kid or null" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var buf: [96]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const n = buf[0] % buf.len;
+            var token_buf: [288]u8 = undefined;
+            var token: []const u8 = undefined;
+            if (buf[1] & 1 == 0) {
+                var hdr: [176]u8 = undefined;
+                const hdr_len = @min(n, hdr.len - 16);
+                const prefix = "{\"kid\":\"";
+                const hex_len = hdr_len / 2 * 2;
+                if (prefix.len + hex_len + 2 > hdr.len) return;
+                @memcpy(hdr[0..prefix.len], prefix);
+                const hexdigits = "0123456789abcdef";
+                for (buf[2..][0 .. hex_len / 2], 0..) |b, i| {
+                    hdr[prefix.len + i * 2] = hexdigits[b >> 4];
+                    hdr[prefix.len + i * 2 + 1] = hexdigits[b & 15];
+                }
+                hdr[prefix.len + hex_len] = '"';
+                hdr[prefix.len + hex_len + 1] = '}';
+                const header_json = hdr[0 .. prefix.len + hex_len + 2];
+                const enc_len = b64url.Encoder.calcSize(header_json.len);
+                if (enc_len + 2 > token_buf.len) return;
+                _ = b64url.Encoder.encode(token_buf[0..enc_len], header_json);
+                token_buf[enc_len] = '.';
+                token_buf[enc_len + 1] = 'x';
+                token = token_buf[0 .. enc_len + 2];
+            } else {
+                const alphabet = "ABCdef012._-+/= \x00\xff";
+                var tbuf: [97]u8 = undefined;
+                for (buf, 0..) |b, i| tbuf[i] = alphabet[b % alphabet.len];
+                token = tbuf[0..n];
+            }
+            const kid = jwtKid(a, token);
+            if (kid) |k| {
+                const first_dot = std.mem.findScalar(u8, token, '.').?;
+                const decoded = b64urlDecodeAlloc(a, token[0..first_dot]) catch unreachable;
+                try testing.expect(std.mem.indexOf(u8, decoded, k) != null);
+                try testing.expectEqualStrings(k, jwtKid(a, token).?);
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz base32Encode: never overruns; only alphabet chars" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
