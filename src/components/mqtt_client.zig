@@ -28,6 +28,38 @@ pub const PublishHandler = *const fn (ctx: *anyopaque, topic: []const u8, payloa
 pub const max_packet_len = proto.max_packet_length;
 pub const max_pending = proto.receive_maximum;
 
+/// TCP connect to `host:port` bounded by `deadline`. The connect runs as a
+/// concurrent task raced against the deadline; on expiry it is canceled and
+/// a stream it still produced is closed. `.none` connects unbounded.
+/// Zig 0.17.1 Io.Threaded panics on a non-.none `ConnectOptions.timeout`,
+/// hence the race.
+fn connectTcp(io: Io, deadline: Io.Timeout, host: []const u8, port: u16) !net.Stream {
+    if (deadline == .none) return connectTcpUnbounded(io, host, port);
+    const Outcome = union(enum) { connected: anyerror!net.Stream, expired: Io.Cancelable!void };
+    var outcomes: [2]Outcome = undefined;
+    var select: Io.Select(Outcome) = .init(io, &outcomes);
+    defer while (select.cancel()) |outcome| switch (outcome) {
+        .connected => |result| if (result) |stream| stream.close(io) else |_| {},
+        .expired => {},
+    };
+    try select.concurrent(.connected, connectTcpUnbounded, .{ io, host, port });
+    try select.concurrent(.expired, Io.Timeout.sleep, .{ deadline, io });
+    return switch (try select.await()) {
+        .connected => |result| result,
+        .expired => |result| blk: {
+            try result;
+            break :blk error.ConnectTimeout;
+        },
+    };
+}
+
+fn connectTcpUnbounded(io: Io, host: []const u8, port: u16) !net.Stream {
+    return if (net.IpAddress.parse(host, port)) |ip|
+        ip.connect(io, .{ .mode = .stream })
+    else |_|
+        (try net.HostName.init(host)).connect(io, port, .{ .mode = .stream });
+}
+
 pub const MqttClient = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -130,13 +162,9 @@ pub const MqttClient = struct {
         opts: proto.ConnectOptions,
         tls_opts: ?TlsOpts,
     ) !MqttClient {
-        // shortcut: Zig 0.17.1 Io.Threaded panics on a non-.none
-        // ConnectOptions.timeout, so the TCP connect is unbounded; pass
-        // `timeout` here once std implements it.
-        const stream = if (net.IpAddress.parse(host, port)) |ip|
-            try ip.connect(io, .{ .mode = .stream })
-        else |_|
-            try (try net.HostName.init(host)).connect(io, port, .{ .mode = .stream });
+        // One deadline covers the TCP connect and the handshake.
+        const deadline = timeout.toDeadline(io);
+        const stream = try connectTcp(io, deadline, host, port);
         errdefer stream.close(io);
 
         const reader_buf = try gpa.alloc(u8, 4096);
@@ -144,8 +172,8 @@ pub const MqttClient = struct {
 
         // The handshake reads and writes through this stack-local adapter;
         // the client is rebound to `io` before it is returned.
-        var deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = timeout };
-        const handshake_io = deadline.io();
+        var handshake_deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = deadline };
+        const handshake_io = handshake_deadline.io();
         var self: MqttClient = .{
             .gpa = gpa,
             .io = handshake_io,
@@ -161,7 +189,7 @@ pub const MqttClient = struct {
 
         // Optional TLS handshake before MQTT CONNECT.
         if (tls_opts) |to| {
-            const tls_state = try tls_transport.connect(gpa, io, stream, to, timeout);
+            const tls_state = try tls_transport.connect(gpa, io, stream, to, deadline);
             tls_transport.rebindIo(tls_state, handshake_io);
             self.tls = tls_state;
         }
@@ -581,6 +609,22 @@ const AckBroker = struct {
 
 fn drainClient(client: *MqttClient) void {
     while (true) _ = client.readOne() catch return;
+}
+
+test "connectBounded bounds a TCP connect the listener never completes" {
+    const io = testing.io;
+    // With no accept and a backlog of 0, Linux completes at most one
+    // handshake; later SYNs are dropped, so the next connect hangs.
+    var server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .kernel_backlog = 0 });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    var filler: [2]?net.Stream = @splat(null);
+    defer for (filler) |f| if (f) |stream| stream.close(io);
+    for (&filler) |*f| f.* = connectTcp(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }, "127.0.0.1", port) catch null;
+    const started = Io.Clock.awake.now(io);
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
+    try testing.expectError(error.ConnectTimeout, MqttClient.connectBounded(testing.allocator, io, timeout, "127.0.0.1", port, .{ .client_id = "syn-dropped" }));
+    try testing.expect(started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
 }
 
 test "connectBounded fails at its deadline when the broker never sends CONNACK" {

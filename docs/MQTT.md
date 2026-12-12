@@ -5,7 +5,9 @@
 component with a startup warning. MQTT 3.1 requires an alphanumeric client ID
 of 1 to 23 bytes; an omitted or empty `client_id` gets a generated 22-byte ID.
 The ID remains stable across reconnects in that process. TLS uses the system
-certificate bundle and verifies the broker host name.
+certificate bundle and verifies the broker host name. One 5-second deadline
+covers the TCP connect, the TLS handshake and CONNACK; an expired connect
+retries like any other connection failure.
 
 `server.mqtt.publish` waits for PUBACK at QoS 1 and PUBCOMP at QoS 2. An omitted
 `timeout` waits until completion or disconnect. A nonpositive timeout expires
