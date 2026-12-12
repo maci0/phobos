@@ -117,13 +117,19 @@ pub const UpdateCtx = struct {
     response_ctx: ?*anyopaque = null,
     git_failure: ?[]u8 = null,
     failure_mutex: std.Io.Mutex = .init,
-    operation_proc_id: i64 = 0,
+    /// Monotonic proc-id of the in-flight mutation. Atomic: `notifyLine` with
+    /// proc_id 0 (restart/verify sub-steps) reads it while another off-Core
+    /// mutation may be storing a new id.
+    operation_proc_id: std.atomic.Value(i64) = .init(0),
     github_api_base: []const u8 = "https://api.github.com",
     /// GitHub rate-limit headers from the last release-metadata fetch.
     /// Written by refresh/update paths; read when building the status payload.
+    /// `rate_mutex` guards the triple so a status read never sees fields torn
+    /// across two fetches; leaf lock, never held across I/O or other locks.
     github_rate_limit: ?i64 = null,
     github_requests_remaining: ?i64 = null,
     github_limit_reset_time: ?i64 = null,
+    rate_mutex: std.Io.Mutex = .init,
     /// `[update_manager] enable_auto_refresh`. False does not start a timer
     /// and `tickAutoRefresh` does not refresh. The printer sets this false.
     auto_refresh: bool = false,
@@ -650,9 +656,19 @@ fn rateValue(value: ?i64) std.json.Value {
 }
 
 fn storeRateLimit(ctx: *UpdateCtx, rate: http_get.RateLimit) void {
+    // Leaf `rate_mutex`: safe whether or not the caller holds `commands`
+    // (refresh/status hold it across fetches; `updateSource` holds it too).
+    ctx.rate_mutex.lockUncancelable(ctx.clock_io);
+    defer ctx.rate_mutex.unlock(ctx.clock_io);
     ctx.github_rate_limit = rate.limit;
     ctx.github_requests_remaining = rate.remaining;
     ctx.github_limit_reset_time = rate.reset;
+}
+
+fn loadRateLimit(ctx: *UpdateCtx) struct { limit: ?i64, remaining: ?i64, reset: ?i64 } {
+    ctx.rate_mutex.lockUncancelable(ctx.clock_io);
+    defer ctx.rate_mutex.unlock(ctx.clock_io);
+    return .{ .limit = ctx.github_rate_limit, .remaining = ctx.github_requests_remaining, .reset = ctx.github_limit_reset_time };
 }
 
 /// Build the full status payload Moonraker returns from `_handle_status_request`
@@ -703,9 +719,10 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
     }
 
     var out: std.json.ObjectMap = .empty;
-    try out.put(alloc, "github_rate_limit", rateValue(ctx.github_rate_limit));
-    try out.put(alloc, "github_requests_remaining", rateValue(ctx.github_requests_remaining));
-    try out.put(alloc, "github_limit_reset_time", rateValue(ctx.github_limit_reset_time));
+    const rate = loadRateLimit(ctx);
+    try out.put(alloc, "github_rate_limit", rateValue(rate.limit));
+    try out.put(alloc, "github_requests_remaining", rateValue(rate.remaining));
+    try out.put(alloc, "github_limit_reset_time", rateValue(rate.reset));
     try out.put(alloc, "version_info", .{ .object = version_info });
     try out.put(alloc, "busy", .{ .bool = ctx.busy.load(.monotonic) });
     return .{ .object = out };
@@ -940,9 +957,9 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const a = scratch.allocator();
-    if (proc_id != 0) ctx.operation_proc_id = proc_id;
+    if (proc_id != 0) ctx.operation_proc_id.store(proc_id, .release);
     const msg = a.print(fmt, args) catch return;
-    emitResponse(ctx, a, buildResponseNotification(a, app, ctx.operation_proc_id, msg, complete) catch return);
+    emitResponse(ctx, a, buildResponseNotification(a, app, ctx.operation_proc_id.load(.acquire), msg, complete) catch return);
 }
 
 /// Run a single-target update for `app`. With io and a repo_path, a git_repo
@@ -1764,6 +1781,41 @@ test "buildStatusPayload: version_info has all sources + rate-limit keys" {
 }
 
 // ---- handleStatus ----
+
+test "storeRateLimit/loadRateLimit: concurrent stores never tear the triple" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ctx = testCtx();
+    ctx.clock_io = io;
+    defer ctx.deinit();
+    const Worker = struct {
+        ctx: *UpdateCtx,
+        base: i64,
+        count: usize,
+        torn: *std.atomic.Value(bool),
+        fn run(self: *@This()) void {
+            var i: usize = 0;
+            while (i < self.count) : (i += 1) {
+                const limit = self.base + @as(i64, @intCast(i));
+                storeRateLimit(self.ctx, .{ .limit = limit, .remaining = limit - 18, .reset = limit + 1000 });
+                const loaded = loadRateLimit(self.ctx);
+                if (loaded.limit) |l| {
+                    if (loaded.remaining != l - 18 or loaded.reset != l + 1000) self.torn.store(true, .release);
+                }
+            }
+        }
+    };
+    var torn = std.atomic.Value(bool).init(false);
+    const workers = 4;
+    const per_worker = 250;
+    var ws: [workers]Worker = undefined;
+    for (&ws, 0..) |*w, idx| w.* = .{ .ctx = &ctx, .base = @as(i64, @intCast(idx * per_worker)), .count = per_worker, .torn = &torn };
+    var futs: [workers]@TypeOf(io.async(Worker.run, .{&ws[0]})) = undefined;
+    for (&futs, 0..) |*f, idx| f.* = io.async(Worker.run, .{&ws[idx]});
+    for (&futs) |*f| f.await(io);
+    try testing.expect(!torn.load(.acquire));
+}
 
 test "handleStatus: returns payload, refresh=false no error" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
