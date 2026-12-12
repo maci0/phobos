@@ -10,7 +10,7 @@ while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
 done
 cd -- "$BUILD_ROOT"
 # Preflight: name the problem instead of failing mid-compile (see CONTRIBUTING.md).
-command -v "${ZIG:-zig}" >/dev/null 2>&1 || { echo 'test.sh: zig not found. Install Zig 0.17.1 (see DEVELOPMENT.md section 1).' >&2; exit 1; }
+command -v "${ZIG:-zig}" >/dev/null 2>&1 || { echo "test.sh: zig not found. Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"." >&2; exit 1; }
 zig_version=$("${ZIG:-zig}" version)
 [[ "$zig_version" == 0.17.1 ]] || { echo "test.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
 # External-tool tests skip (SkipZigTest) when their peer is absent, and the

@@ -1699,8 +1699,8 @@ test "fuzz backup/restore/compact/debug handlers: arbitrary filenames never esca
             const v: std.json.Value = .{ .object = params };
 
             const handlers = [_]*const fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value{
-                handleBackup, handleRestore, handleCompact,
-                handleListDebug, handleGetItemDebug, handlePostItemDebug,
+                handleBackup,          handleRestore,      handleCompact,
+                handleListDebug,       handleGetItemDebug, handlePostItemDebug,
                 handleDeleteItemDebug, handleTableDebug,
             };
             for (handlers) |h| {

@@ -31,11 +31,11 @@ verified archive CI uses, no global install) and put it on `PATH` for the
 session:
 
 ```sh
-export PATH="$PWD/$(scripts/setup-ci-zig.sh):$PATH"
+export PATH="$(scripts/setup-ci-zig.sh):$PATH"
 zig version   # 0.17.1
 ```
 
-Export `ZIG="$PWD/$(scripts/setup-ci-zig.sh)/zig"` instead to point
+Export `ZIG="$(scripts/setup-ci-zig.sh)/zig"` instead to point
 `scripts/test.sh`, `scripts/check.sh`, `tools/coverage.sh` and
 `scripts/build-release.sh` at it without touching `PATH`
 (`scripts/check.sh` and `tools/coverage.sh` honor `ZIG` like the others).
@@ -73,6 +73,14 @@ zig test -target x86_64-linux-musl --test-filter "parseBool: true" src/config/ba
 
 # API coverage gate (must stay at 100%)
 tools/coverage.sh
+```
+
+Single Python test while editing (scanner, release and perf-harness tools
+live under `tools/*/tests/`; pass `--basetemp` under `.scratch/`):
+
+```sh
+uv run --locked python -m pytest tools/api_scanner/tests/test_cli.py -q --basetemp=.scratch/local-pytest
+uv run --locked python -m pytest tools/api_scanner/tests/test_cli.py -k <text> -q --basetemp=.scratch/local-pytest
 ```
 
 Files under `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`, use `../`

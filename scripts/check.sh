@@ -69,7 +69,7 @@ print_step_times() {
 trap print_step_times EXIT
 
 ZIG=${ZIG:-zig}
-command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$PWD/\$(scripts/setup-ci-zig.sh):\$PATH\""
+command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\""
 # Export so `zig` calls below and child scripts resolve the same compiler.
 zig_bin_dir="$(dirname "$(command -v "${ZIG}")")"
 export PATH="${zig_bin_dir}:$PATH"

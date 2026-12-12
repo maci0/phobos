@@ -139,9 +139,10 @@ pub fn build(b: *std.Build) void {
     // to grep scripts. `fmt` is check-only (CI rejects unformatted code,
     // formatting stays an explicit edit); `check` shells out to the
     // same script CI runs rather than duplicating its steps here.
-    const fmt_step = b.addSystemCommand(&.{ "zig", "fmt", "--check", "build.zig", "build.zig.zon", "src", "tests/fixtures/float_abi_probe.zig" });
+    const fmt_step = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "build.zig", "build.zig.zon", "src", "tests" });
     b.step("fmt", "Check formatting (same file set as scripts/check.sh)").dependOn(&fmt_step.step);
-    const check_step = b.addSystemCommand(&.{ "sh", "scripts/check.sh" });
+    const check_step = b.addSystemCommand(&.{ "bash", "scripts/check.sh" });
+    check_step.setEnvironmentVariable("ZIG", b.graph.zig_exe);
     b.step("check", "Run the full local CI gate (scripts/check.sh)").dependOn(&check_step.step);
 }
 

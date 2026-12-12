@@ -3108,9 +3108,9 @@ test "fuzz auth handlers: arbitrary params never crash and replies stay serializ
             const v: std.json.Value = .{ .object = params };
 
             const handlers = [_]*const fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value{
-                handleLogin,         handleLogout,      handleRefreshJwt,  handleInfo,
-                handleUserGet,       handleUserPost,    handleUserDelete,  handleUsersList,
-                handlePasswordReset, handleGetApiKey,   handlePostApiKey,  handleOneshot,
+                handleLogin,          handleLogout,    handleRefreshJwt, handleInfo,
+                handleUserGet,        handleUserPost,  handleUserDelete, handleUsersList,
+                handlePasswordReset,  handleGetApiKey, handlePostApiKey, handleOneshot,
                 handleApiKeyDispatch,
             };
             for (handlers) |h| {

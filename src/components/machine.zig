@@ -2439,7 +2439,6 @@ pub fn handleVideo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloca
     return .{ .object = obj };
 }
 
-
 /// Libcamera captures appear in /sys/class/video4linux as V4L2 nodes whose
 /// sysfs `name` attribute differs from the QUERYCAP card name: libcamera
 /// pipeline nodes report the pipeline name in `name`, USB nodes report the
