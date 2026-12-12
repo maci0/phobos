@@ -72,18 +72,17 @@ pub const State = enum {
     shutdown,
 };
 
-/// Klippy `state` strings (`info` results and `webhooks.state`). Every
-/// `State` variant is listed: `disconnected` is phobos-internal (set on
-/// socket loss, never seen on the wire), but mapping it keeps the set
-/// closed — a peer or fixture reporting it parses instead of being
-/// silently dropped as unknown.
-const klippy_state_map = std.StaticStringMap(State).initComptime(.{
-    .{ "disconnected", .disconnected },
-    .{ "startup", .startup },
-    .{ "ready", .ready },
-    .{ "error", .@"error" },
-    .{ "shutdown", .shutdown },
-});
+/// Klippy `state` strings (`info` results and `webhooks.state`). Derived
+/// from the `State` tags at comptime so the map stays closed under the
+/// enum: every variant parses, including `disconnected` (phobos-internal,
+/// set on socket loss and never seen on the wire), instead of a hand-listed
+/// entry being forgotten when a variant is added.
+const klippy_state_map = blk: {
+    const tags = std.meta.tags(State);
+    var kvs: [tags.len]struct { []const u8, State } = undefined;
+    for (tags, 0..) |tag, i| kvs[i] = .{ @tagName(tag), tag };
+    break :blk std.StaticStringMap(State).initComptime(kvs);
+};
 
 /// Request params sent during the handshake.
 const identify_params = "{\"client_info\":{\"program\":\"phobos\",\"version\":\"1.0.0\"}}";

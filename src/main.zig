@@ -799,7 +799,7 @@ const StartupConfig = struct {
         try cfg.parseFile(aio, result.path.?);
         result.host, result.port = try extractBindAddr(cfg, result.host, result.port);
         if (cfg.get("database", "backend")) |backend| {
-            result.backend = if (std.mem.eql(u8, backend, "file")) .file else if (std.mem.eql(u8, backend, "sqlite")) .sqlite else return error.InvalidDatabaseBackend;
+            result.backend = app.StoreBackend.parse(backend) orelse return error.InvalidDatabaseBackend;
         }
         if (cfg.get("database", "path")) |path| {
             if (path.len > 0) result.db_path = path;

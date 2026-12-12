@@ -474,7 +474,21 @@ fn clampInt(comptime T: type, raw: i64, default: T) T {
 }
 
 /// SQLite is Moonraker database-compatible; file uses atomic-rename JSON.
-pub const StoreBackend = enum { sqlite, file };
+pub const StoreBackend = enum {
+    sqlite,
+    file,
+
+    /// `[database] backend` config string → kind, null if unknown. Derived
+    /// from the tags so a future backend cannot be added to the enum
+    /// without the startup parser accepting it.
+    pub fn parse(value: []const u8) ?StoreBackend {
+        return std.meta.stringToEnum(StoreBackend, value);
+    }
+
+    pub fn name(self: StoreBackend) []const u8 {
+        return @tagName(self);
+    }
+};
 
 /// Owns the concrete store backend behind the DataStore vtable, so App can hold
 /// either without a comptime-fixed type. Dispatches dataStore()/deinit.
