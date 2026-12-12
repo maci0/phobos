@@ -320,11 +320,12 @@ uv run --locked ty check "${PYTHON_TY_FILES[@]}"
 step_start "Ruff (proven-clean categories on the ty-only tree)"
 # A, PIE, PLC (minus PLC0415: deferred imports in conformance/replay.py
 # retry loops), W, RET, LOG, G, FA, PGH, PLE, PLW, PYI, TC, TRY004,
-# TRY201, ARG, DTZ, ERA, FIX, FLY, Q, TID, AIR, NPY, T10, YTT and EXE
-# are proven clean on the full Python tree; enforce them there so the
+# TRY201, ARG, DTZ, ERA, FIX, FLY, Q, TID, AIR, NPY, T10, YTT, EXE, B
+# (bugbear, incl. B039/B904/B905), TRY301, TRY401 and RUF012 are proven
+# clean on the full Python tree; enforce them there so the
 # scanner/conformance tree cannot regress on those categories while
 # its remaining ruff/black debt is worked off category by category.
-uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,NPY,T10,YTT,EXE --ignore PLC0415 "${PYTHON_TY_FILES[@]}"
+uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,TRY301,TRY401,B,B039,RUF012,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,NPY,T10,YTT,EXE --ignore PLC0415 "${PYTHON_TY_FILES[@]}"
 
 step_start "every Python file is linted, typed or named uncovered"
 # PYTHON_LINT_FILES / PYTHON_TY_FILES above are hand-kept root lists: a

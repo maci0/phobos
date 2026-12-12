@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
             const prefix_map = bb.allocator.print("-ffile-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
             const debug_prefix_map = bb.allocator.print("-fdebug-prefix-map={s}=/build", .{build_root}) catch @panic("OOM");
             addVendoredSqlite(bb, m, c_softfp, prefix_map, debug_prefix_map);
-            const c_flags: []const []const u8 = if (c_softfp) &.{ "-std=c11", "-mfloat-abi=softfp", prefix_map, debug_prefix_map } else &.{ "-std=c11", prefix_map, debug_prefix_map };
+            const c_flags: []const []const u8 = if (c_softfp) &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-mfloat-abi=softfp", prefix_map, debug_prefix_map } else &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", prefix_map, debug_prefix_map };
             m.addCSourceFile(.{ .file = bb.path("src/disk_usage.c"), .flags = c_flags });
             m.addCSourceFile(.{ .file = bb.path("src/local_time.c"), .flags = c_flags });
             m.addOptions("build_options", opts);
@@ -96,7 +96,7 @@ pub fn build(b: *std.Build) void {
     });
     float_probe_module.addCSourceFile(.{
         .file = b.path("tests/fixtures/float_abi_probe.c"),
-        .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", probe_prefix_map, probe_debug_prefix_map },
+        .flags = if (softfp) &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", probe_prefix_map, probe_debug_prefix_map },
     });
     const float_probe = b.addExecutable(.{ .name = "float-abi-probe", .root_module = float_probe_module });
     float_probe.pie = true;
@@ -106,7 +106,7 @@ pub fn build(b: *std.Build) void {
     // `zig build test --fuzz` runs the std.testing.fuzz harnesses in this
     // artifact with coverage-guided input.
     const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true, .stack_protector = hasStackProtector(target.result) });
-    timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", probe_prefix_map, probe_debug_prefix_map } });
+    timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", probe_prefix_map, probe_debug_prefix_map } });
     const timezone_probe = b.addExecutable(.{ .name = "local-time-probe", .root_module = timezone_probe_module });
     const test_opts = b.addOptions();
     test_opts.addOption([]const u8, "moonraker_version", moonraker_version);

@@ -226,10 +226,6 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         // surfaces as a 500 there too. Pinned explicitly, not fallthrough.
         error.DiskUsageUnavailable => .{ .internal_server_error, "Internal Server Error" },
         error.BackendError => .{ .internal_server_error, "Internal Server Error" },
-        // Notifier configured but the apprise backend is absent from this
-        // build (restored mapping dropped in a later refactor; the
-        // notifier remote-action test pins 400).
-        error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
         // Job-queue bound (post_job past max_queued_jobs): full queue is a
         // client-visible limit, not an internal error.
         error.TooManyJobs => .{ .too_many_requests, "Too Many Jobs" },

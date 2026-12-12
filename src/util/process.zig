@@ -181,7 +181,7 @@ fn grandchildAlive(pid_path: []const u8) bool {
     const text = reader.interface.takeDelimiterExclusive('\n') catch return false;
     const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n\r\t"), 10) catch return false;
     if (pid <= 0) return false;
-    return std.os.linux.kill(pid, @enumFromInt(0)) == 0;
+    return std.os.linux.kill(pid, @fromBackingInt(@intCast(0))) == 0;
 }
 
 test "fuzz process output limits preserve bounded arguments" {
