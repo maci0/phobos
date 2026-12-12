@@ -205,9 +205,14 @@ import os, pathlib, re, subprocess, sys
 root = pathlib.Path(".")
 py_dirs = ["tools/api_scanner/tests", "tools/client_api_scanner/tests",
            "tools/perf_harness/tests", "tools/release/tests"]
-on_disk = sorted(str(p) for p in root.rglob("test_*.py")
-                 if "vendor" not in p.parts and ".venv" not in p.parts
-                 and "__pycache__" not in p.parts)
+# Tracked plus untracked-but-not-ignored files: gitignored trees (.scratch/,
+# .testenv/, vendor clones) hold copies and third-party tests, not ours.
+listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others",
+                         "--exclude-standard", "--", "*test_*.py"],
+                        capture_output=True, text=True, check=True).stdout
+on_disk = sorted(p for p in listed.split("\0")
+                 if p and pathlib.PurePath(p).name.startswith("test_")
+                 and "vendor" not in pathlib.PurePath(p).parts)
 orphans = [p for p in on_disk if not any(p.startswith(d + "/") for d in py_dirs)]
 if orphans:
     print("python test files in no pytest directory:", orphans, file=sys.stderr)
