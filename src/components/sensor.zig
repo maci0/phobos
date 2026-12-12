@@ -510,8 +510,14 @@ pub const SensorCtx = struct {
     }
 
     fn setSensorError(self: *SensorCtx, s: *Sensor, msg: []const u8) void {
+        const owned = self.gpa.dupe(u8, msg) catch |err| {
+            // Keep the previous error visible rather than silently clearing
+            // it on allocation failure.
+            std.log.warn("sensor '{s}' error-state allocation failed: {s}", .{ s.id, @errorName(err) });
+            return;
+        };
         if (s.error_state) |e| self.gpa.free(e);
-        s.error_state = self.gpa.dupe(u8, msg) catch null;
+        s.error_state = owned;
     }
 
     pub fn emitSensorUpdate(self: *SensorCtx, a: std.mem.Allocator) void {
@@ -1286,6 +1292,23 @@ test "ingestMqttMessage: invalid JSON sets error_state" {
 
     ctx.ingestMqttMessage("t", "not json{", arena.allocator());
     try std.testing.expect(ctx.findSensor("c").?.error_state != null);
+}
+
+test "setSensorError: allocation failure keeps previous error visible" {
+    var ctx = testCtx(std.testing.allocator);
+    defer ctx.deinit();
+    _ = try ctx.addSensor("c", .{ .type = "mqtt", .state_topic = "t" });
+    const s = ctx.findSensor("c").?;
+    ctx.setSensorError(s, "sensor: invalid JSON payload");
+    try std.testing.expectEqualStrings("sensor: invalid JSON payload", s.error_state.?);
+    const stable = ctx.gpa;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    ctx.gpa = failing.allocator();
+    ctx.setSensorError(s, "sensor: template render error");
+    try std.testing.expectEqualStrings("sensor: invalid JSON payload", s.error_state.?);
+    ctx.gpa = stable;
+    ctx.setSensorError(s, "sensor: template render error");
+    try std.testing.expectEqualStrings("sensor: template render error", s.error_state.?);
 }
 
 test "fuzz ingestMqttMessage: arbitrary payloads never crash" {

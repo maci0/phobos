@@ -746,7 +746,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     try server_app.sensor_ctx.startSampler();
     try server_app.file_ctx.startObserver();
     try server_app.announcements_ctx.startWorkers();
-    server_app.update_ctx.startAutoRefresh();
+    try server_app.update_ctx.startAutoRefresh();
     // Moonraker fetches announcements at startup; the refresh worker first
     // waits its interval. Fetch in the background so the listener starts now.
     var startup_announcements = try aio.concurrent(refreshAnnouncements, .{ &server_app, aio });

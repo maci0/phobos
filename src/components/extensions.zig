@@ -110,7 +110,12 @@ pub const ExtensionsCtx = struct {
         defer self.pending_mutex.unlock(io);
         const waiter = self.pending.get(@intCast(id.integer)) orelse return;
         if (waiter.connection_id != conn.id or waiter.payload != null or waiter.failed) return;
-        waiter.payload = std.json.Stringify.valueAlloc(self.alloc, root, .{}) catch null;
+        waiter.payload = std.json.Stringify.valueAlloc(self.alloc, root, .{}) catch {
+            // Wake the waiter so it fails visibly rather than timing out.
+            waiter.failed = true;
+            waiter.ready.post(io);
+            return;
+        };
         waiter.ready.post(io);
     }
 

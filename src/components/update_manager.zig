@@ -177,10 +177,13 @@ pub const UpdateCtx = struct {
         return true;
     }
 
-    pub fn startAutoRefresh(self: *UpdateCtx) void {
+    pub fn startAutoRefresh(self: *UpdateCtx) !void {
         if (!self.auto_refresh or self.refresh_thread != null) return;
         self.refresh_stop.reset();
-        self.refresh_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, autoRefreshThread, .{self}) catch null;
+        self.refresh_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, autoRefreshThread, .{self}) catch |err| {
+            std.log.warn("update auto-refresh worker spawn failed: {s}", .{@errorName(err)});
+            return err;
+        };
     }
 
     pub fn stopAutoRefresh(self: *UpdateCtx) void {

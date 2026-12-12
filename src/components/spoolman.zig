@@ -340,7 +340,10 @@ pub const SpoolmanCtx = struct {
             while (!self.ws_stop.isSet()) {
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
                 defer arena.deinit();
-                const msg = w.readMessage(arena.allocator()) catch break;
+                const msg = w.readMessage(arena.allocator()) catch |err| {
+                    if (!self.ws_stop.isSet()) std.debug.print("phobos: warning: Spoolman websocket read failed, will reconnect: {}\n", .{err});
+                    break;
+                };
                 if (msg.opcode == .text) self.handleWsMessage(msg.data);
             }
 

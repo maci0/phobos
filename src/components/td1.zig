@@ -560,8 +560,15 @@ pub const Td1Ctx = struct {
                 existing.stopAndJoin();
                 existing.release();
             } else core.unlock(io);
-            const reader = DeviceReader.create(self, io, core, device) catch continue;
-            const added = core.run(io, addReader, .{ self, reader }) catch false;
+            const reader = DeviceReader.create(self, io, core, device) catch |err| {
+                std.debug.print("phobos: warning: TD1 reader for {s} ({s}) not created: {}\n", .{ device.serial, device.path, err });
+                continue;
+            };
+            const added = core.run(io, addReader, .{ self, reader }) catch |err| {
+                std.debug.print("phobos: warning: TD1 reader for {s} not registered: {}\n", .{ device.serial, err });
+                reader.release();
+                continue;
+            };
             if (!added) {
                 reader.release();
                 continue;

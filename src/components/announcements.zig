@@ -319,7 +319,10 @@ pub const AnnouncementsCtx = struct {
             if (resp.not_modified or resp.status != 200 or !self.hasFeed(d.name)) continue;
             self.storeEtag(arena, d.name, resp.etag);
             if (index == null) index = try EntryIndex.load(self, arena);
-            changed = (self.applyFeed(arena, &index.?, d.name, resp.body) catch false) or changed;
+            changed = (self.applyFeed(arena, &index.?, d.name, resp.body) catch |err| blk: {
+                std.debug.print("phobos: warning: failed to apply announcement feed '{s}': {}\n", .{ d.name, err });
+                break :blk false;
+            }) or changed;
         }
         return changed;
     }
@@ -367,7 +370,10 @@ pub const AnnouncementsCtx = struct {
                 if (try self.local_mtimes.fetchPut(self.gpa, key, mtime)) |_| self.gpa.free(key);
             }
             if (index == null) index = try EntryIndex.load(self, arena);
-            changed = (self.applyFeed(arena, &index.?, name, body) catch false) or changed;
+            changed = (self.applyFeed(arena, &index.?, name, body) catch |err| blk: {
+                std.debug.print("phobos: warning: failed to apply announcement feed '{s}': {}\n", .{ name, err });
+                break :blk false;
+            }) or changed;
         }
         return changed;
     }

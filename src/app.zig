@@ -2145,7 +2145,8 @@ pub const App = struct {
         self.klippy_ctx.on_klipper_path_ctx = self;
         // Wire io into the machine component for /proc & /sys reads.
         self.machine_ctx.core = self.core;
-        self.machine_ctx.setIo(io);
+        self.machine_ctx.setIo(io) catch |err|
+            std.debug.print("phobos: warning: machine proc_stat worker not started: {}\n", .{err});
         // Wire io into the update manager so it can emit notify_update_response /
         // notify_update_refreshed to connected WebSocket clients.
         self.update_ctx.setIo(io);
@@ -4600,7 +4601,7 @@ test "daemon power initial states validate services off Core and execute actions
     instance.bindFeather();
     instance.machine_ctx.no_proc_stat_timer = true;
     instance.machine_ctx.core = instance.core;
-    instance.machine_ctx.setIo(aio);
+    try instance.machine_ctx.setIo(aio);
     instance.power_ctx.core = instance.core;
     instance.power_ctx.setIo(aio);
     var commands: Commands = .{ .app = &instance };

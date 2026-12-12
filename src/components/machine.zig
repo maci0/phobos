@@ -338,12 +338,15 @@ pub const MachineCtx = struct {
         self.allowed_services = owned;
     }
 
-    pub fn setIo(self: *MachineCtx, io: std.Io) void {
+    pub fn setIo(self: *MachineCtx, io: std.Io) !void {
         self.io = io;
         // Start the periodic proc_stat emission if a bus is wired.
         if (self.bus != null and !self.no_proc_stat_timer and self.proc_stat_thread == null) {
             self.proc_stat_stop.reset();
-            self.proc_stat_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, procStatTimerThread, .{self}) catch null;
+            self.proc_stat_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, procStatTimerThread, .{self}) catch |err| {
+                std.log.warn("machine proc_stat worker spawn failed: {s}", .{@errorName(err)});
+                return err;
+            };
         }
     }
 
