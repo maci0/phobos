@@ -333,8 +333,9 @@ Configuration text, including every included file, must be valid UTF-8.
 
 HTTP request heads have a fresh absolute deadline per request: 60 seconds by
 default (`[server] http_header_timeout`, valid range 1 to 3600 seconds;
-out-of-range values fall back to 60). Tornado's 3600-second idle default is
-the maximum, not the default, so a slow-loris client cannot pin a connection
+a present-but-out-of-range value fails startup). Tornado's 3600-second
+idle default is the maximum, not the default, so a slow-loris client
+cannot pin a connection
 slot for an hour per trickle. Bodies and upgraded sockets use their own I/O
 policy. CORS falls back to trusted IPv4 Origin hosts only when
 `cors_domains` is nonempty.

@@ -403,9 +403,7 @@ Precedence is file (including `[include ...]`, later writes win) over
 built-in defaults. A present-but-invalid value for a validated key (for
 example `[server] port`, `[authorization] force_logins`/`enable_api_key`/
 `login_timeout`, `[database] backend`) fails startup; an absent key keeps
-its documented default. One exception: out-of-range
-`[server] http_header_timeout` values fall back to the 60-second default.
-Unknown keys are ignored (Moonraker parity), so
+its documented default. Unknown keys are ignored (Moonraker parity), so
 check spelling. Defaults bind loopback `127.0.0.1:7125` with no CORS
 origins; see [`examples/moonraker.conf.example`](examples/moonraker.conf.example)
 for every common key and its default, and keep secrets in the separate

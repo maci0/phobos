@@ -963,7 +963,8 @@ pub fn registerAnnouncements(reg: *Registry, ctx: *AnnouncementsCtx) !void {
 
 /// Multi-verb dispatch for /server/announcements/feed.
 /// Both HTTP and JSON-RPC transports inject `_method` into params
-/// (HTTP: line 338 of transport/http.zig; JSON-RPC: line 120 of jsonrpc.zig)
+/// (HTTP calls `jsonrpc.requestParams` in `transport/http.zig`; JSON-RPC
+/// does likewise in `jsonrpc.zig`)
 /// so we can branch on the verb, matching Moonraker's `_handle_feed_request`
 /// which checks `web_request.get_request_type()`.
 fn handleFeedDispatchMulti(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {

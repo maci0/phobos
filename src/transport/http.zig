@@ -46,7 +46,8 @@ pub const default_max_websocket_connections = 50;
 /// client pin one of the bounded connection slots for an hour per byte-trickle;
 /// 60 s is the conventional head deadline (nginx `client_header_timeout`
 /// default) and far above any real client's head time. Operators may raise it
-/// via `[server] http_header_timeout` (seconds, clamped to 1..3600).
+/// via `[server] http_header_timeout` (seconds, 1..3600; a present-but-
+/// out-of-range value fails startup — see `App.setParsedConfig`).
 pub const default_http_header_timeout: Io.Duration = .fromSeconds(60);
 
 fn routeHasTransport(route: *const Route, kind: TransportType) bool {
