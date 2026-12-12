@@ -541,20 +541,35 @@ pub const SensorCtx = struct {
             var svals: std.json.ObjectMap = .empty;
             var params: std.ArrayList([]const u8) = .empty;
             defer params.deinit(a);
+            var collect_failed = false;
             {
                 var mit = s.last_measurements.keyIterator();
-                while (mit.next()) |pk| params.append(a, pk.*) catch continue;
+                while (mit.next()) |pk| params.append(a, pk.*) catch |err| {
+                    std.log.warn("sensor '{s}' param collection failed: {s}", .{ id, @errorName(err) });
+                    collect_failed = true;
+                    break;
+                };
             }
+            if (collect_failed) continue;
             std.mem.sort([]const u8, params.items, {}, struct {
                 fn lessThan(_: void, x: []const u8, y: []const u8) bool {
                     return std.mem.lessThan(u8, x, y);
                 }
             }.lessThan);
+            var put_failed = false;
             for (params.items) |pname| {
                 const v = s.last_measurements.get(pname) orelse continue;
-                svals.put(a, pname, .{ .float = v }) catch continue;
+                svals.put(a, pname, .{ .float = v }) catch |err| {
+                    std.log.warn("sensor '{s}' param '{s}' assembly failed: {s}", .{ id, pname, @errorName(err) });
+                    put_failed = true;
+                    break;
+                };
             }
-            payload.put(a, id, .{ .object = svals }) catch continue;
+            if (put_failed) continue;
+            payload.put(a, id, .{ .object = svals }) catch |err| {
+                std.log.warn("sensor_update payload assembly failed for '{s}': {s}", .{ id, @errorName(err) });
+                continue;
+            };
             // Snapshot into the STABLE ctx allocator, not `a`: `last_value`
             // outlives this call (the timer passes a temporary arena freed on
             // return). Keys must be gpa-owned to match
@@ -966,6 +981,30 @@ test "emitSensorUpdate: snapshots without notification I/O" {
     try s.sampleHistory(a);
     ctx.emitSensorUpdate(a);
     try testing.expect(!s.hasChanges());
+}
+
+test "emitSensorUpdate: assembly failure leaves changes pending for retry" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Sweep the allocation points in payload assembly (id list, param list,
+    // svals/payload puts): a failure at any of them must leave the change
+    // unsnapshotted so a later tick retries instead of dropping it.
+    var pending_retries: usize = 0;
+    for (0..12) |index| {
+        var ctx = testCtx(a);
+        defer ctx.deinit();
+        const s = try ctx.addSensor("s1", .{ .type = "test" });
+        try s.setMeasurement(a, "temp", 25.0);
+        try s.sampleHistory(a);
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        ctx.emitSensorUpdate(failing.allocator());
+        if (!s.hasChanges()) continue; // this index hit no assembly allocation
+        pending_retries += 1;
+        ctx.emitSensorUpdate(a);
+        try testing.expect(!s.hasChanges());
+    }
+    try testing.expect(pending_retries >= 3);
 }
 
 test "ingestMqttMessage: notify_sensor_update params is [{id: {param: value}}], only on change" {

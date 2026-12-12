@@ -1245,8 +1245,10 @@ fn handleUploadStreaming(
         fctx.promptUpload(alloc, "close", filename, "");
     }
     // notify_filelist_changed + result build run under Core (emitLocked assumes it).
-    const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch
+    const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch |err| {
+        std.debug.print("phobos: warning: upload '{s}' post-write failed: {}\n", .{ filename, err });
         return bad(req, alloc, headers, "Write error");
+    };
     if (packaged and print_requested and !result.object.get("print_started").?.bool and !result.object.get("print_queued").?.bool)
         fctx.promptUpload(alloc, "failed", filename, "Print did not start. The file was saved.");
     if (octoprint) {

@@ -437,12 +437,18 @@ pub const PowerCtx = struct {
                 dev.shutdown_off_at = null;
             }
             const restart = if (dev.restart_at) |at| at <= now_seconds else false;
-            if (restart) dev.restart_at = null;
             if (off or queued) _ = self.processDevice(name, if (off) "off" else "on", false, alloc) catch |err| {
                 std.debug.print("phobos: warning: power device '{s}' scheduled request failed: {}\n", .{ name, err });
+                // Keep the scheduled actions pending so they retry next tick
+                // instead of being silently dropped.
                 continue;
             };
-            if (restart) if (self.firmware_restart) |run| try run(self.action_ctx orelse return error.NotReady, alloc);
+            // Clear only after the device action above succeeded: a failed
+            // firmware restart must likewise retry, not vanish.
+            if (restart) if (self.firmware_restart) |run| {
+                try run(self.action_ctx orelse return error.NotReady, alloc);
+                dev.restart_at = null;
+            };
         }
     }
 
@@ -2170,6 +2176,26 @@ test "power schedules queue, shutdown, services, firmware restart and automatic 
     try ctx.tick(22, a);
     try testing.expectEqualStrings("off", ctx.findDevice("psu").?.state);
     try testing.expectEqual(@as(usize, 2), actions.stops);
+    // A failed scheduled firmware restart stays pending and retries next tick.
+    {
+        const Flaky = struct {
+            attempts: usize = 0,
+            fn restart(raw: *anyopaque, _: std.mem.Allocator) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.attempts += 1;
+                if (self.attempts == 1) return error.RestartFailed;
+            }
+        };
+        var flaky: Flaky = .{};
+        ctx.action_ctx = &flaky;
+        ctx.firmware_restart = Flaky.restart;
+        ctx.findDevice("psu").?.restart_at = 21;
+        try testing.expectError(error.RestartFailed, ctx.tick(21, a));
+        try testing.expect(ctx.findDevice("psu").?.restart_at != null);
+        try ctx.tick(21, a);
+        try testing.expectEqual(@as(usize, 2), flaky.attempts);
+        try testing.expect(ctx.findDevice("psu").?.restart_at == null);
+    }
 }
 
 test "remote power force bypasses the printing lock only on the internal method" {

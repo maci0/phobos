@@ -576,9 +576,15 @@ pub const SpoolmanCtx = struct {
         // Emit notification only when a live event loop is available.
         const io = self.io orelse return;
         var obj: std.json.ObjectMap = .empty;
-        obj.put(a, "spool_id", val) catch return;
+        obj.put(a, "spool_id", val) catch |err| {
+            std.log.warn("active spool notification assembly failed: {s}", .{@errorName(err)});
+            return;
+        };
         var arr: std.json.Array = .init(a);
-        arr.append(.{ .object = obj }) catch return;
+        arr.append(.{ .object = obj }) catch |err| {
+            std.log.warn("active spool notification assembly failed: {s}", .{@errorName(err)});
+            return;
+        };
         // setSpoolId is reached from the POST /server/spoolman/spool_id handler,
         // which runs under the held Core lock (Core.run). Re-acquiring via emit
         // would deadlock the non-reentrant mutex; use emitLocked.

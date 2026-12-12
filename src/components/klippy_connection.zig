@@ -690,7 +690,10 @@ pub const KlippyCtx = struct {
     fn seedSubscribedStatus(self: *KlippyCtx, io: std.Io, payload: []const u8) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        const result = parseKlippyResult(arena.allocator(), payload) catch return;
+        const result = parseKlippyResult(arena.allocator(), payload) catch |err| {
+            std.log.warn("failed to seed subscribed Klippy status: {s}", .{@errorName(err)});
+            return;
+        };
         self.bus.core.run(io, seedSubscribedStatusLocked, .{ self, io, result });
     }
 

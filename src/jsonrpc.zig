@@ -179,10 +179,7 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.InvalidSource => .{ .bad_request, "Invalid source" },
         error.ReservedUser => .{ .bad_request, "Username is reserved" },
         error.UserExists => .{ .bad_request, "User already exists" },
-        // error.AppriseNotAvailable deliberately unmapped: a configured
-        // notifier whose transport phobos does not link is a server
-        // capability gap (500), not a client error. The notifier
-        // component test pins this.
+        error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
         error.AgentCapacity => .{ .service_unavailable, "Too many pending agent requests" },
         error.EstimatorNotAvailable => .{ .bad_request, "Estimator not available" },
         error.EstimatorConfigNotFound => .{ .bad_request, "Estimator config file does not exist" },

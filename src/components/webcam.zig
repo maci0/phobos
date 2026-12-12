@@ -369,7 +369,10 @@ pub const WebcamCtx = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const db_val = toDbValue(a, cam) catch return;
+        const db_val = toDbValue(a, cam) catch |err| {
+            std.debug.print("phobos: warning: failed to persist webcam '{s}': {} — change will be lost on restart\n", .{ cam.uid, err });
+            return;
+        };
         self.store.insertItem(a, ns, cam.uid, db_val) catch |err| {
             std.debug.print("phobos: warning: failed to persist webcam '{s}': {} — change will be lost on restart\n", .{ cam.uid, err });
         };

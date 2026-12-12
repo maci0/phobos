@@ -416,7 +416,10 @@ fn runRemoteCall(app: *App, _: std.Io, req: []u8) void {
             std.debug.print("phobos: warning: Klipper remote method {s} failed: {}\n", .{ method, err });
         return;
     }
-    const out = app.dispatcher.handleParsedRoot(.{ .transport = .INTERNAL }, root, a) catch return;
+    const out = app.dispatcher.handleParsedRoot(.{ .transport = .INTERNAL }, root, a) catch |err| {
+        std.debug.print("phobos: warning: Klipper remote method failed: {s}: {}\n", .{ method, err });
+        return;
+    };
     if (std.mem.find(u8, out, "\"error\"") != null) std.debug.print("phobos: warning: Klipper remote method failed: {s}\n", .{out});
 }
 

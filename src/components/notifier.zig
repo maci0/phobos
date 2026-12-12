@@ -321,9 +321,12 @@ test "notifier remote action resolves configured names and reports unavailable t
         const request = try std.json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .method = "notify", .params = .{ .name = name, .message = "done" }, .id = 1 }, .{});
         const response = try dispatcher.handle(request, a);
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, response, .{});
-        // Configured name → AppriseNotAvailable maps to 500 (jsonrpc.zig
-        // deliberately leaves it unmapped); missing name → NotFound -32601.
-        try testing.expectEqual(@as(i64, if (std.mem.eql(u8, name, "missing")) -32601 else 500), parsed.object.get("error").?.object.get("code").?.integer);
+        // Configured name → AppriseNotAvailable maps to 400 (jsonrpc.zig
+        // "Apprise not available"); missing name → NotFound -32601.
+        const code = parsed.object.get("error").?.object.get("code").?.integer;
+        try testing.expectEqual(@as(i64, if (std.mem.eql(u8, name, "missing")) -32601 else 400), code);
+        if (!std.mem.eql(u8, name, "missing"))
+            try testing.expect(std.mem.find(u8, response, "Apprise not available") != null);
     }
 }
 
