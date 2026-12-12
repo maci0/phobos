@@ -3023,3 +3023,63 @@ untagged); local `scripts/check.sh` passed with pinned uv 0.13.14 and vegeta
 12.13.0 in `.scratch/toolchains/` (sha256 checked); `scripts/test.sh`
 Debug/ReleaseSafe/ReleaseFast 2040 passed, 1 skipped (real Klippy socket
 absent); `scripts/build-release.sh` and `--verify-only` passed.
+
+## 2026-12-12: v0.7.0 deferred items, Forge-X main, VM verification
+
+Owner asked to close the items v0.7.0 deferred, port the dirty/detached/diverged
+`is_valid` terms and the metadata object-height and filament-weight patterns,
+report `update_manager`/`octoprint_compat` only when configured, bring Forge-X
+compatibility up to date, and verify on a sortie VM rather than the host. The
+owner chose plain sortie VMs over the `ghrunner` profile because the repository
+is public.
+
+- 3da6e86 `buildGitStatus`: `is_valid` also requires not dirty
+  (`git describe --dirty`), not detached and not diverged
+  (`git merge-base --is-ancestor HEAD origin/<branch>`), with Moonraker's
+  warnings and anomalies (`git_deploy.py` at 73e8d79).
+- 365e206 `gcode_metadata.zig`/`file_manager.zig`: `;LAYER_CHANGE`/`;Z:`
+  object height, `filament_weights`, and the 100-entry `parsing_errors` limit
+  (`metadata.py` at 73e8d79).
+- f29c9d2 `transport/http.zig`: Moonraker's access-log line for non-success
+  statuses.
+- 08df95e `mqtt_client.zig`: one 5 s deadline covers TCP connect, TLS and
+  CONNACK; the TCP connect was unbounded.
+- 280999d tests: `testutil/tmp_path.zig` replaces the deprecated
+  `TmpDir.parent_dir_path`.
+- 535ac02 `server.config` reports `announcements.enable_moonlight` and
+  `server.use_xheaders` (73e8d79 defaults).
+- 2cd86ba capture harness and scanner text name moonraker 73e8d79.
+- 70bea52 `scripts/setup-ci-zig.sh` sends sha256sum's `OK` line to stderr. On a
+  fresh checkout `$(scripts/setup-ci-zig.sh)` captured two lines and every
+  build step on the VM failed with "zig not found".
+- ea42a97 `conformance/capture.py` waits for the reply id on a websocket
+  request. A `notify_proc_stat_update` arriving first was recorded as the
+  `server.info` golden; `replay.py` already skipped notifications.
+- 98cb272 `conformance/golden/capture.json` recaptured on the VM against
+  73e8d79. It holds only loopback addresses and VM paths, and drops the old
+  capture's LAN address and MAC.
+- ecf1cc8 `server.info` lists `update_manager` and `octoprint_compat` only
+  when their sections exist, as Moonraker loads them. This was the only
+  conformance replay difference (events 1, 26, 49), present against the old
+  golden too.
+- cd4a67b Forge-X: the `1.4.2` release tag `daa334b` has the same
+  `.root/moonraker` as the tracked branch head `3e379e2`. Unreleased `main`
+  `0a37a1a` (archive SHA256 `ef7bc4d1...ce97`) adds ZIP recovery (`d8c38d6`),
+  ported for `--compat forge-x` (`recoverNet`, `net_update.install` `recover`).
+  `api_scanner diff` against `api/forge_x_surface.json`: no drift. The other
+  `main` commits change Feather screen plugins and macros, not Moonraker.
+
+Verified at 70bea52 on sortie VM 20261212-060158 (Ubuntu noble, 4 CPU): CI run
+48939722408 all jobs success; `scripts/check.sh`, `scripts/test.sh`
+Debug/ReleaseSafe/ReleaseFast, `scripts/build-release.sh` (8 profiles) and
+`--verify-only` passed. With socat installed at ea42a97, each test mode reported
+2050 passed, 1 skipped (real Klippy socket absent). Conformance replay at
+ea42a97 failed only the 3 `server.info` events that ecf1cc8 addresses. Locally:
+Debug `-Dtest-filter=update` 161 passed, `setConfig` 27, `Forge-X` 11.
+
+Verified at cd4a67b: CI run 48946470656 all jobs success (publish skipped,
+untagged). On the same VM with socat: `scripts/check.sh` passed (every stage,
+warm build cache); `scripts/test.sh` Debug/ReleaseSafe/ReleaseFast each 2052
+passed, 1 skipped (real Klippy socket absent); `scripts/build-release.sh` (8
+profiles) and `--verify-only` passed; conformance replay against a fresh
+73e8d79 capture and against the committed golden: all 54 events equal.
