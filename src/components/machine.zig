@@ -50,6 +50,7 @@ const process = @import("../util/process.zig");
 const Core = @import("../server/core.zig").Core;
 const video_modes = @import("video_modes.zig");
 const canbus = @import("canbus.zig");
+const authorization = @import("authorization.zig");
 
 const Registry = registry.Registry;
 const NotifyBus = notify.NotifyBus;
@@ -2058,6 +2059,16 @@ pub fn userForUid(text: []const u8, uid: u32) ?[]const u8 {
 /// Stores the supplied password and validates it via `sudo -S -l`.
 /// If the password is invalid, clears storage and returns an error.
 pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    // Setting (or probing) the host sudo credential is a privileged
+    // action: only the API-key / trusted principals may do it. Any other
+    // authenticated user is refused before the password is stored or
+    // validated against `sudo -S -l` — otherwise a low-privilege account
+    // could overwrite the stored credential and use the daemon to
+    // oracle-test host passwords. Internal callers carry no
+    // `_current_user` and are trusted (see database.zig backup gate).
+    if (authorization.currentUser(params)) |cur| {
+        if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
+    }
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
     const pwd = try webreq.required([]const u8, params, "password");
 
@@ -4190,6 +4201,18 @@ test "handleSudoPassword: stores password and acks" {
     // overwrite works without leaking (checked by allocator)
     _ = try handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"new\"}"), a);
     try testing.expectEqualStrings("new", c.sudo_password.?);
+}
+
+test "handleSudoPassword: non-privileged user is refused before storing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = testCtx(a);
+    defer c.deinit();
+    try testing.expectError(error.Forbidden, handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"hunter2\",\"_current_user\":\"alice\"}"), a));
+    try testing.expect(c.sudo_password == null);
+    _ = try handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"hunter2\",\"_current_user\":\"_TRUSTED_USER_\"}"), a);
+    try testing.expectEqualStrings("hunter2", c.sudo_password.?);
 }
 
 test "handleSudoPassword: missing param errors" {

@@ -865,7 +865,7 @@ pub const AuthCtx = struct {
         var i: usize = 0;
         while (i < self.oneshot.items.len) : (i += 1) {
             const t = &self.oneshot.items[i];
-            if (std.mem.eql(u8, &t.token, token)) {
+            if (constEql(32, token, &t.token)) {
                 const matches = addrEql(t.ip, ip);
                 const uname = t.username; // gpa-owned by the oneshot entry
                 _ = self.oneshot.swapRemove(i);
@@ -1498,19 +1498,34 @@ fn lastForwardedHop(xff: []const u8) []const u8 {
 
 /// `use_xheaders` false keeps the socket peer. True matches Tornado: the last
 /// `X-Forwarded-For` hop wins, then `X-Real-Ip` overwrites it. The socket peer
-/// is reported as the proxy only when the client address actually changed.
+/// is reported as the proxy whenever a forwarded header was present, even
+/// when the claimed client equals the socket peer. `authenticateRequest`
+/// only enforces the trusted-proxy check when `proxy_ip` is set, so
+/// suppressing it on an exact string match would let any client that can
+/// make its claimed forwarded address byte-equal its socket peer skip
+/// that check entirely (e.g. IPv6 forms that parse to the same address
+/// but compare unequal as strings, or a proxy that echoes the peer).
+/// Reporting the proxy whenever forwarded headers are present forces the
+/// check against the real socket peer in every proxied-shape request.
 pub fn resolveClientAddr(socket_peer: []const u8, x_real_ip: ?[]const u8, x_forwarded_for: ?[]const u8, use_xheaders: bool) ClientAddr {
     if (!use_xheaders) return .{ .client = socket_peer };
     var client = socket_peer;
+    var forwarded_present = false;
     if (x_forwarded_for) |xff| {
         const hop = lastForwardedHop(xff);
-        if (hop.len > 0) client = hop;
+        if (hop.len > 0) {
+            client = hop;
+            forwarded_present = true;
+        }
     }
     if (x_real_ip) |rip| {
         const trimmed = std.mem.trim(u8, rip, " \t");
-        if (trimmed.len > 0) client = trimmed;
+        if (trimmed.len > 0) {
+            client = trimmed;
+            forwarded_present = true;
+        }
     }
-    if (std.mem.eql(u8, client, socket_peer)) return .{ .client = socket_peer };
+    if (!forwarded_present) return .{ .client = socket_peer };
     return .{ .client = client, .proxy = socket_peer };
 }
 
