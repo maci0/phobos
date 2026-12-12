@@ -3,7 +3,8 @@
 //! The peer end is a plain `std.Io.File` (not `components/serial.Serial`):
 //! testutil must not depend on production components, and peer tests only
 //! need bounded read/write with timeouts — implemented here via the same
-//! Io.Select pattern as Serial, without termios configuration.
+//! Io.Select pattern as Serial. Init puts the line discipline in raw mode
+//! (no echo, no canonical line buffering) so bytes pass through unchanged.
 const std = @import("std");
 
 pub const Pty = struct {
@@ -21,6 +22,12 @@ pub const Pty = struct {
         var number: c_uint = undefined;
         if ((try io.operate(.{ .device_io_control = .{ .file = master, .code = std.os.linux.T.IOCGPTN, .arg = &number } })).device_io_control != 0)
             return error.PtyNumber;
+        // Master and slave share one termios on Linux.
+        var t = try std.posix.tcgetattr(master.handle);
+        t.iflag = .{};
+        t.oflag = .{};
+        t.lflag = .{};
+        try std.posix.tcsetattr(master.handle, .NOW, t);
         var self: Pty = .{ .io = io, .master_file = master, .path_buf = undefined, .path_len = 0 };
         self.path_len = (try std.mem.print(&self.path_buf, "/dev/pts/{d}", .{number})).len;
         return self;
