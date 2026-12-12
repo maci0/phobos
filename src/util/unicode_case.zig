@@ -281,12 +281,21 @@ pub fn trim(text: []const u8) []const u8 {
 }
 
 /// Longest prefix of `text` fitting in `max_bytes` without splitting a
-/// multi-byte UTF-8 sequence (cut back to the sequence start).
+/// multi-byte UTF-8 sequence (cut back to the sequence start). The prefix
+/// must itself validate: walking back from a continuation byte alone
+/// leaves an invalid byte already inside the prefix in place (e.g.
+/// `"a\xffb"` cut at 2 yielded `"a\xff"`), and callers store the result
+/// as text. Invalid interior bytes are cut off at their position.
 pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
-    if (text.len <= max_bytes) return text;
-    var end = max_bytes;
-    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
-    return text[0..end];
+    const end = @min(text.len, max_bytes);
+    var boundary: usize = 0;
+    var i: usize = 0;
+    while (i < end) {
+        const decoded = decodeAt(text, i) orelse return text[0..i];
+        i += decoded.len;
+        if (i <= end) boundary = i;
+    }
+    return text[0..boundary];
 }
 
 test "unicode case mapping matches Python str operations" {
@@ -336,6 +345,11 @@ test "codepoint helpers count and slice by code points" {
     try std.testing.expectEqualStrings("aaa\u{20ac}", truncateUtf8("aaa\u{20ac}b", 6));
     try std.testing.expectEqualStrings("aaa\u{20ac}bbb", truncateUtf8("aaa\u{20ac}bbb", 99));
     try std.testing.expectEqualStrings("", truncateUtf8("\u{20ac}", 2));
+    // Invalid bytes inside the window are cut off, not kept in the prefix.
+    try std.testing.expectEqualStrings("a", truncateUtf8("a\xffb", 2));
+    try std.testing.expectEqualStrings("", truncateUtf8("\xff\xfeabc", 10));
+    try std.testing.expectEqualStrings("ab", truncateUtf8("ab\xc3", 3));
+    try std.testing.expectEqualStrings("ab", truncateUtf8("ab\x80cd", 99));
 }
 
 test "trim strips Unicode whitespace, not only ASCII" {
@@ -370,6 +384,7 @@ test "fuzz unicode case mapping never crashes on arbitrary bytes" {
             _ = lastCodepointLen(&text);
             const cut = truncateUtf8(&text, 17);
             try std.testing.expect(cut.len <= 17);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
         }
     }.run, .{});
 }

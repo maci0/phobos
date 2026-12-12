@@ -22,6 +22,7 @@ const Serial = @import("serial.zig").Serial;
 const clock = @import("../util/clock.zig");
 const webreq = @import("../json/params.zig");
 const rounding = @import("../util/rounding.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 pub const max_line = 4096;
 const queue_capacity = 32;
@@ -45,10 +46,10 @@ fn Text(comptime capacity: usize) type {
         bytes: [capacity]u8 = undefined,
         len: usize = 0,
         fn set(self: *@This(), text: []const u8) void {
-            self.len = @min(text.len, capacity);
-            if (self.len < text.len) while (self.len > 0 and text[self.len] & 0xc0 == 0x80) {
-                self.len -= 1;
-            };
+            // Validated prefix: callers put slice() into JSON responses and
+            // treat it as a status path, so a cut sequence or an invalid
+            // interior byte must not survive (see unicode_case.truncateUtf8).
+            self.len = unicode_case.truncateUtf8(text, capacity).len;
             @memcpy(self.bytes[0..self.len], text[0..self.len]);
         }
         fn slice(self: *const @This()) []const u8 {
@@ -1405,6 +1406,8 @@ test "PanelDue config rejects missing serial and bad baud and permits an empty m
     var text: Text(3) = .{};
     text.set("aaé");
     try testing.expectEqualStrings("aa", text.slice());
+    text.set("a\xffb");
+    try testing.expectEqualStrings("a", text.slice());
     try testing.expectEqual(@as(f64, 50.5), rounded(50.55, 1));
     try testing.expectEqual(@as(f64, 2.67), rounded(2.675, 2));
     try testing.expectEqual(@as(f64, 2), rounded(2.5, 0));

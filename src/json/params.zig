@@ -10,11 +10,11 @@
 //!
 //! - `bool`: a JSON bool, or "true"/"false" in any case.
 //! - `i64`: Python `int()`: an integer, a bool (0 or 1), a float truncated
-//!   toward zero, or a base-10 string with an optional sign, surrounding ASCII
-//!   whitespace and single `_` separators between digits. "5.0" fails. Values
+//!   toward zero, or a base-10 string with an optional sign, surrounding
+//!   Unicode whitespace and single `_` separators between digits. "5.0" fails. Values
 //!   outside the i64 range fail.
 //! - `f64`: Python `float()`: a number, a bool, or a decimal string with
-//!   optional exponent, "inf", "infinity" or "nan", and surrounding ASCII
+//!   optional exponent, "inf", "infinity" or "nan", and surrounding Unicode
 //!   whitespace. Hexadecimal strings fail.
 //! - `[]const u8`: a JSON string only. Moonraker `str()`-converts any value,
 //!   but every phobos caller needs text, and `str()` of the other JSON types
@@ -25,6 +25,7 @@
 //!   string split on ',' with each item trimmed and empty items dropped.
 const std = @import("std");
 const jv = @import("value.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 pub const Error = error{InvalidParams};
 
@@ -79,7 +80,7 @@ pub fn optionalList(alloc: std.mem.Allocator, params: std.json.Value, key: []con
         .string => |s| {
             var it = std.mem.splitScalar(u8, s, ',');
             while (it.next()) |part| {
-                const trimmed = std.mem.trim(u8, part, &std.ascii.whitespace);
+                const trimmed = unicode_case.trim(part);
                 if (trimmed.len > 0) try items.append(alloc, trimmed);
             }
         },
@@ -93,13 +94,13 @@ fn lookup(params: std.json.Value, key: []const u8) ?std.json.Value {
 }
 
 fn parseInt(s: []const u8) Error!i64 {
-    const t = std.mem.trim(u8, s, &std.ascii.whitespace);
+    const t = unicode_case.trim(s);
     try validateSeparators(t);
     return std.fmt.parseInt(i64, t, 10) catch error.InvalidParams;
 }
 
 fn parseFloat(s: []const u8) Error!f64 {
-    const t = std.mem.trim(u8, s, &std.ascii.whitespace);
+    const t = unicode_case.trim(s);
     try validateSeparators(t);
     if (std.mem.findAny(u8, t, "xX") != null) return error.InvalidParams;
     return std.fmt.parseFloat(f64, t) catch error.InvalidParams;
@@ -221,6 +222,23 @@ test "optionalList: arrays of strings and comma-separated strings" {
     try testing.expectEqual(0, (try optionalList(a, p.value, "ea")).?.len);
     for ([_][]const u8{ "mixed", "num", "n" }) |k|
         try testing.expectError(error.InvalidParams, optionalList(a, p.value, k));
+}
+
+test "numeric and list strings trim Unicode whitespace like Python" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fields: std.json.ObjectMap = .empty;
+    try fields.put(a, "int", .{ .string = "\u{a0}\u{3000}12\u{a0}" });
+    try fields.put(a, "float", .{ .string = "\u{2003}1.5\u{202f}" });
+    try fields.put(a, "list", .{ .string = "\u{a0}a.gcode\u{3000}, b\u{a0}" });
+    const params: std.json.Value = .{ .object = fields };
+    try testing.expectEqual(12, try required(i64, params, "int"));
+    try testing.expectEqual(1.5, try required(f64, params, "float"));
+    const items = (try optionalList(a, params, "list")).?;
+    try testing.expectEqual(2, items.len);
+    try testing.expectEqualStrings("a.gcode", items[0]);
+    try testing.expectEqualStrings("b", items[1]);
 }
 
 test "optionalList releases its slice on allocation failure" {

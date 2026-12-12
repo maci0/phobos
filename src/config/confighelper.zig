@@ -439,14 +439,14 @@ pub const ConfigParser = struct {
 
     pub fn getInt(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!i64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        const t = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        const t = unicode_case.trim(raw);
         if (!validSeparators(t)) return ConfigError.InvalidValue;
         return std.fmt.parseInt(i64, t, 10) catch ConfigError.InvalidValue;
     }
 
     pub fn getFloat(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!f64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        const t = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        const t = unicode_case.trim(raw);
         if (!validSeparators(t)) return ConfigError.InvalidValue;
         if (isHexFloat(t)) return ConfigError.InvalidValue;
         const value = std.fmt.parseFloat(f64, t) catch return ConfigError.InvalidValue;
@@ -1381,6 +1381,14 @@ test "getInt/getFloat: Python-invalid underscore and hex forms rejected" {
     try parser.parseString("[s]\na: 1_0\nb: 1_0.5\n", "test");
     try std.testing.expectEqual(@as(i64, 10), try parser.getInt("s", "a"));
     try std.testing.expectEqual(@as(f64, 10.5), try parser.getFloat("s", "b"));
+}
+
+test "getInt/getFloat: Unicode whitespace around value accepted like Python" {
+    var parser = ConfigParser.init(std.testing.allocator);
+    defer parser.deinit();
+    try parser.parseString("[s]\na: \u{a0}12\u{a0}\nb: \u{3000}1.5\u{a0}\n", "test");
+    try std.testing.expectEqual(@as(i64, 12), try parser.getInt("s", "a"));
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), try parser.getFloat("s", "b"), 1e-9);
 }
 
 test "float options reject non-finite values" {
