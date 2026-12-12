@@ -27,7 +27,7 @@ open work; this file covers how to work in the codebase.
 - Vendored Moonraker source is gitignored. Restore it:
   ```sh
   git clone https://github.com/Arksine/moonraker vendor/moonraker
-  git -C vendor/moonraker checkout 900848584374
+  git -C vendor/moonraker checkout 73e8d797660c
   ```
 - `vendor/sqlite/` contains the pinned amalgamation compiled by the default
   build, currently SQLite 3.54.1. Its manifest records the upstream version,

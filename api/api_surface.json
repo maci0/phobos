@@ -16,7 +16,7 @@
         "GET",
         "POST"
       ],
-      "source": "components/authorization.py:257",
+      "source": "components/authorization.py:262",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -37,7 +37,7 @@
       "request_types": [
         "GET"
       ],
-      "source": "components/authorization.py:266",
+      "source": "components/authorization.py:271",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -58,7 +58,7 @@
       "request_types": [
         "POST"
       ],
-      "source": "components/authorization.py:231",
+      "source": "components/authorization.py:236",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -79,7 +79,7 @@
       "request_types": [
         "POST"
       ],
-      "source": "components/authorization.py:236",
+      "source": "components/authorization.py:241",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -100,7 +100,7 @@
       "request_types": [
         "GET"
       ],
-      "source": "components/authorization.py:262",
+      "source": "components/authorization.py:267",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -121,7 +121,7 @@
       "request_types": [
         "POST"
       ],
-      "source": "components/authorization.py:240",
+      "source": "components/authorization.py:245",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -146,7 +146,7 @@
         "POST",
         "DELETE"
       ],
-      "source": "components/authorization.py:245",
+      "source": "components/authorization.py:250",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -167,7 +167,7 @@
       "request_types": [
         "POST"
       ],
-      "source": "components/authorization.py:253",
+      "source": "components/authorization.py:258",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -188,7 +188,7 @@
       "request_types": [
         "GET"
       ],
-      "source": "components/authorization.py:249",
+      "source": "components/authorization.py:254",
       "transports": [
         "HTTP",
         "WEBSOCKET"
@@ -1537,7 +1537,7 @@
       "request_types": [
         "POST"
       ],
-      "source": "components/announcements.py:64",
+      "source": "components/announcements.py:68",
       "transports": [
         "HTTP",
         "WEBSOCKET",
@@ -1561,7 +1561,7 @@
         "POST",
         "DELETE"
       ],
-      "source": "components/announcements.py:72",
+      "source": "components/announcements.py:76",
       "transports": [
         "HTTP",
         "WEBSOCKET",
@@ -1583,7 +1583,7 @@
       "request_types": [
         "GET"
       ],
-      "source": "components/announcements.py:76",
+      "source": "components/announcements.py:80",
       "transports": [
         "HTTP",
         "WEBSOCKET",
@@ -1605,7 +1605,7 @@
       "request_types": [
         "GET"
       ],
-      "source": "components/announcements.py:60",
+      "source": "components/announcements.py:64",
       "transports": [
         "HTTP",
         "WEBSOCKET",
@@ -1627,7 +1627,7 @@
       "request_types": [
         "POST"
       ],
-      "source": "components/announcements.py:68",
+      "source": "components/announcements.py:72",
       "transports": [
         "HTTP",
         "WEBSOCKET",
@@ -2689,7 +2689,7 @@
       "request_types": [
         "<dynamic>"
       ],
-      "source": "components/application.py:435",
+      "source": "components/application.py:448",
       "transports": [
         "<dynamic>"
       ],
@@ -2726,7 +2726,7 @@
       "is_remote": false,
       "method": "access.delete_user",
       "path": "/access/user",
-      "source": "components/authorization.py:245"
+      "source": "components/authorization.py:250"
     },
     {
       "component": "authorization",
@@ -2734,7 +2734,7 @@
       "is_remote": false,
       "method": "access.get_api_key",
       "path": "/access/api_key",
-      "source": "components/authorization.py:257"
+      "source": "components/authorization.py:262"
     },
     {
       "component": "authorization",
@@ -2742,7 +2742,7 @@
       "is_remote": false,
       "method": "access.get_user",
       "path": "/access/user",
-      "source": "components/authorization.py:245"
+      "source": "components/authorization.py:250"
     },
     {
       "component": "authorization",
@@ -2750,7 +2750,7 @@
       "is_remote": false,
       "method": "access.info",
       "path": "/access/info",
-      "source": "components/authorization.py:266"
+      "source": "components/authorization.py:271"
     },
     {
       "component": "authorization",
@@ -2758,7 +2758,7 @@
       "is_remote": false,
       "method": "access.login",
       "path": "/access/login",
-      "source": "components/authorization.py:231"
+      "source": "components/authorization.py:236"
     },
     {
       "component": "authorization",
@@ -2766,7 +2766,7 @@
       "is_remote": false,
       "method": "access.logout",
       "path": "/access/logout",
-      "source": "components/authorization.py:236"
+      "source": "components/authorization.py:241"
     },
     {
       "component": "authorization",
@@ -2774,7 +2774,7 @@
       "is_remote": false,
       "method": "access.oneshot_token",
       "path": "/access/oneshot_token",
-      "source": "components/authorization.py:262"
+      "source": "components/authorization.py:267"
     },
     {
       "component": "authorization",
@@ -2782,7 +2782,7 @@
       "is_remote": false,
       "method": "access.post_api_key",
       "path": "/access/api_key",
-      "source": "components/authorization.py:257"
+      "source": "components/authorization.py:262"
     },
     {
       "component": "authorization",
@@ -2790,7 +2790,7 @@
       "is_remote": false,
       "method": "access.post_user",
       "path": "/access/user",
-      "source": "components/authorization.py:245"
+      "source": "components/authorization.py:250"
     },
     {
       "component": "authorization",
@@ -2798,7 +2798,7 @@
       "is_remote": false,
       "method": "access.refresh_jwt",
       "path": "/access/refresh_jwt",
-      "source": "components/authorization.py:240"
+      "source": "components/authorization.py:245"
     },
     {
       "component": "authorization",
@@ -2806,7 +2806,7 @@
       "is_remote": false,
       "method": "access.user.password",
       "path": "/access/user/password",
-      "source": "components/authorization.py:253"
+      "source": "components/authorization.py:258"
     },
     {
       "component": "authorization",
@@ -2814,7 +2814,7 @@
       "is_remote": false,
       "method": "access.users.list",
       "path": "/access/users/list",
-      "source": "components/authorization.py:249"
+      "source": "components/authorization.py:254"
     },
     {
       "component": "extensions",
@@ -3270,7 +3270,7 @@
       "is_remote": false,
       "method": "server.announcements.delete_feed",
       "path": "/server/announcements/feed",
-      "source": "components/announcements.py:72"
+      "source": "components/announcements.py:76"
     },
     {
       "component": "announcements",
@@ -3278,7 +3278,7 @@
       "is_remote": false,
       "method": "server.announcements.dismiss",
       "path": "/server/announcements/dismiss",
-      "source": "components/announcements.py:64"
+      "source": "components/announcements.py:68"
     },
     {
       "component": "announcements",
@@ -3286,7 +3286,7 @@
       "is_remote": false,
       "method": "server.announcements.feeds",
       "path": "/server/announcements/feeds",
-      "source": "components/announcements.py:76"
+      "source": "components/announcements.py:80"
     },
     {
       "component": "announcements",
@@ -3294,7 +3294,7 @@
       "is_remote": false,
       "method": "server.announcements.list",
       "path": "/server/announcements/list",
-      "source": "components/announcements.py:60"
+      "source": "components/announcements.py:64"
     },
     {
       "component": "announcements",
@@ -3302,7 +3302,7 @@
       "is_remote": false,
       "method": "server.announcements.post_feed",
       "path": "/server/announcements/feed",
-      "source": "components/announcements.py:72"
+      "source": "components/announcements.py:76"
     },
     {
       "component": "announcements",
@@ -3310,7 +3310,7 @@
       "is_remote": false,
       "method": "server.announcements.update",
       "path": "/server/announcements/update",
-      "source": "components/announcements.py:68"
+      "source": "components/announcements.py:72"
     },
     {
       "component": "server",
@@ -3778,19 +3778,19 @@
       "component": "announcements",
       "event_name": "announcements:dismissed",
       "name": "notify_announcement_dismissed",
-      "source": "components/announcements.py:80"
+      "source": "components/announcements.py:84"
     },
     {
       "component": "announcements",
       "event_name": "announcements:entries_updated",
       "name": "notify_announcement_update",
-      "source": "components/announcements.py:83"
+      "source": "components/announcements.py:87"
     },
     {
       "component": "announcements",
       "event_name": "announcements:dismiss_wake",
       "name": "notify_announcement_wake",
-      "source": "components/announcements.py:86"
+      "source": "components/announcements.py:90"
     },
     {
       "component": "button",
@@ -3880,7 +3880,7 @@
       "component": "common",
       "event_name": null,
       "name": "notify_status_update",
-      "source": "common.py:473"
+      "source": "common.py:475"
     },
     {
       "component": "machine",
@@ -3904,19 +3904,19 @@
       "component": "authorization",
       "event_name": "authorization:user_created",
       "name": "notify_user_created",
-      "source": "components/authorization.py:272"
+      "source": "components/authorization.py:277"
     },
     {
       "component": "authorization",
       "event_name": "authorization:user_deleted",
       "name": "notify_user_deleted",
-      "source": "components/authorization.py:273"
+      "source": "components/authorization.py:278"
     },
     {
       "component": "authorization",
       "event_name": "authorization:user_logged_out",
       "name": "notify_user_logged_out",
-      "source": "components/authorization.py:276"
+      "source": "components/authorization.py:281"
     },
     {
       "component": "webcam",
@@ -4003,21 +4003,21 @@
       "handler": "RPCHandler",
       "kind": "router_route",
       "path": "/server/jsonrpc",
-      "source": "components/application.py:241"
+      "source": "components/application.py:253"
     },
     {
       "component": "application",
       "handler": "RedirectHandler",
       "kind": "router_route",
       "path": "/server/redirect",
-      "source": "components/application.py:241"
+      "source": "components/application.py:253"
     },
     {
       "component": "application",
       "handler": "WelcomeHandler",
       "kind": "router_route",
       "path": "<dynamic>",
-      "source": "components/application.py:241"
+      "source": "components/application.py:253"
     },
     {
       "component": "websockets",
@@ -4045,7 +4045,7 @@
       "component": "application",
       "kind": "static",
       "pattern": "klippy.log",
-      "source": "components/application.py:248"
+      "source": "components/application.py:260"
     },
     {
       "component": "file_manager",
@@ -4057,7 +4057,7 @@
       "component": "application",
       "kind": "static",
       "pattern": "moonraker.log",
-      "source": "components/application.py:246"
+      "source": "components/application.py:258"
     },
     {
       "component": "octoprint_compat",
@@ -4069,15 +4069,15 @@
       "component": "application",
       "kind": "upload",
       "pattern": "/server/files/upload",
-      "source": "components/application.py:250"
+      "source": "components/application.py:262"
     }
   ],
   "summary": {
     "endpoint_count": 125,
     "http_endpoint_count": 117,
     "jsonrpc_method_count": 130,
-    "moonraker_commit": "9008485843740c93e0154ccbdac1fc2b02b03aaa",
-    "moonraker_version": "0.10.1.dev20+g9008485",
+    "moonraker_commit": "73e8d797660c157ba5740820bef4238c5537e731",
+    "moonraker_version": "0.11.1.dev11+g73e8d79",
     "notification_count": 27,
     "remote_method_count": 14,
     "router_route_count": 5,

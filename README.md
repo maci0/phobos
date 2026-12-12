@@ -20,7 +20,7 @@ with bounded buffers, sized for a Cortex-A7.
 ## Status
 
 The coverage gate checks registered endpoint paths, JSON-RPC method names and
-notification names against Moonraker `900848584374`. It does not prove behavioral
+notification names against Moonraker `73e8d797660c`. It does not prove behavioral
 parity. The [per-call API table](docs/api/API_COVERAGE.md) records implemented,
 partial and missing behavior; [TODO.md](TODO.md) records completed work and
 remaining limits.
@@ -384,12 +384,12 @@ boot service and live database unchanged until an isolated hardware trial passes
 
 ## Tracking Moonraker
 
-phobos tracks Moonraker 9008485, checked out in `vendor/moonraker` (gitignored). After
+phobos tracks Moonraker 73e8d79 (v0.11.0-11), checked out in `vendor/moonraker` (gitignored). After
 bumping that checkout, the drift check exits 1 if the API changed:
 
 ```sh
 git clone https://github.com/Arksine/moonraker vendor/moonraker
-git -C vendor/moonraker checkout 900848584374
+git -C vendor/moonraker checkout 73e8d797660c
 PYTHONPATH=tools uv run --locked \
   python -m api_scanner diff --source vendor/moonraker/moonraker --baseline api/api_surface.json
 ```

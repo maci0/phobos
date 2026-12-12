@@ -54,7 +54,7 @@ only for the drift/coverage tooling, not for building or testing phobos:
 
 ```sh
 git clone https://github.com/Arksine/moonraker vendor/moonraker
-git -C vendor/moonraker checkout 900848584374
+git -C vendor/moonraker checkout 73e8d797660c
 ```
 
 ## 3. Build and test

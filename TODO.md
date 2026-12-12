@@ -7,7 +7,7 @@ phobos is a Zig 0.17 Moonraker reimplementation for a static musl binary on
 ## What the checks prove
 
 `tools/coverage.sh` compares registered endpoint, JSON-RPC method and notification
-names with `api/api_surface.json`, pinned to Moonraker `900848584374`. The gate
+names with `api/api_surface.json`, pinned to Moonraker `73e8d797660c`. The gate
 requires full name coverage; a registered name can still have partial behavior.
 The generated [per-call table](docs/api/API_COVERAGE.md) records those differences.
 No implementation-completeness percentage is assigned.

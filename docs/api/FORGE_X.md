@@ -15,9 +15,17 @@ behavior requires `--compat forge-x` where noted.
 
 | Source | Revision | Scope |
 | --- | --- | --- |
-| Upstream Moonraker | [`9008485843740c93e0154ccbdac1fc2b02b03aaa`](https://github.com/Arksine/moonraker/tree/9008485843740c93e0154ccbdac1fc2b02b03aaa/moonraker) | Phobos's existing vendor pin, API 1.5.0. |
+| Upstream Moonraker | [`9008485843740c93e0154ccbdac1fc2b02b03aaa`](https://github.com/Arksine/moonraker/tree/9008485843740c93e0154ccbdac1fc2b02b03aaa/moonraker) | Phobos's vendor pin at that comparison, API 1.5.0. |
 | Forge-X | [`f2c3f272d6e27400818a514d9d31d754eeb1b5e3`](https://github.com/DrA1ex/ff5m/tree/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker) | The `1.4.2` branch, `.root/moonraker`, API 1.4.0. `main` is a different release line. |
 | Historical upstream reference | [`d4d2074466c834532b46c965beb233f6341e493a`](https://github.com/Arksine/moonraker/tree/d4d2074466c834532b46c965beb233f6341e493a/moonraker) | Upstream at 2025-01-24, the date Forge-X first tracked `.root/moonraker/server.py`. This is a dated reference, not a proven fork point. |
+
+Recheck 2026-12-12: Forge-X `1.4.2` at
+[`3e379e2aeba306d73ec208999a9a660f47a26eb0`](https://github.com/DrA1ex/ff5m/tree/3e379e2aeba306d73ec208999a9a660f47a26eb0/.root/moonraker)
+(archive SHA256 `6134119e29b004586cf7928b576ce1cd846ab4230c8120c7ba66ad1e8a46236b`)
+changes one `.root/moonraker` file since `f2c3f27`: `metadata.py` anchors the
+estimated-printing-time match to a line start, which phobos already does.
+`api_scanner diff` against `api/forge_x_surface.json` reports no drift, so that
+baseline keeps `f2c3f27`. Phobos now vendors upstream `73e8d797660c`.
 
 The Forge-X source archive SHA256 is
 `9816949151eac0b7ae69843a8000dc3ea73950337bde6e7d58747fdaf828f75a`.
