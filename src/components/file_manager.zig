@@ -1368,6 +1368,10 @@ fn buildMetadata(io: std.Io, gpa: std.mem.Allocator, response_alloc: std.mem.All
     if (meta.object_height) |oh| try obj.put(alloc, "object_height", .{ .float = oh });
     if (meta.nozzle_diameter) |nd| try obj.put(alloc, "nozzle_diameter", .{ .float = nd });
     try obj.put(alloc, "thumbnails", try thumbnailsJson(io, alloc, resolved, meta.thumbnails));
+    // Moonraker records fields whose parser raised here. Its count and length
+    // limits cover list and string fields this parser does not extract, so
+    // the list stays empty.
+    try obj.put(alloc, "parsing_errors", .{ .array = .init(alloc) });
 
     return jv.deepCopy(response_alloc, .{ .object = obj });
 }
@@ -2968,6 +2972,7 @@ test "handleMetadata: gcode header parsing extracts slicer and stats" {
     const thumbs = o.get("thumbnails").?.array;
     try testing.expectEqual(@as(usize, 1), thumbs.items.len);
     try testing.expectEqual(@as(i64, 16), thumbs.items[0].object.get("width").?.integer);
+    try testing.expectEqual(@as(usize, 0), o.get("parsing_errors").?.array.items.len);
 }
 
 test "handleMetadata: non-gcode files have no metadata; unknown slicers are Unknown" {
@@ -2982,6 +2987,7 @@ test "handleMetadata: non-gcode files have no metadata; unknown slicers are Unkn
     try tr.writeFile("gcodes/plain.gcode", "G28\n");
     const result = try handleMetadata(@ptrCast(&c), try objParams(a, "{\"filename\":\"plain.gcode\"}"), a);
     try testing.expectEqualStrings("Unknown", result.object.get("slicer").?.string);
+    try testing.expect(result.object.get("parsing_errors").? == .array);
 }
 
 test "handleMetadata: large gcodes parse bounded header and footer" {

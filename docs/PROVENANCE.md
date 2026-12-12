@@ -2950,3 +2950,42 @@ upgrade on `/websocket` returns 101; Fluidd's page returns 200;
 `/data/phobos/phobos -o json --version` reports 0.6.1. The announcements
 `NameServerFailure` log lines predate this release (45 earlier occurrences).
 Rollback: stop `S90phobos`, copy the backup files back, start `S90phobos`.
+
+## 2026-12-12: Moonraker pin 9008485 to 73e8d79
+
+Requested by the owner: port the upstream behavior changes before v0.7.0.
+`vendor/moonraker` moves to `73e8d797660c157ba5740820bef4238c5537e731`
+(`v0.11.0-11-g73e8d79`, generated `__version__.py` `0.11.1.dev11+g73e8d79`,
+the pdm-backend SCM form the previous `0.10.1.dev20+g9008485` used).
+`api_scanner diff` reported no registered-name drift; `api_scanner baseline`
+rewrote only the commit, version and `source` line numbers in
+`api/api_surface.json`.
+
+Ported, from `diff -ru` of the two `moonraker/` trees:
+
+- `git_deploy.py` `get_repo_status` `repo_detected`, its "No git repo detected
+  at configured path" warning, and the `is_valid` known branch/remote/upstream
+  commit terms (`buildGitStatus`). Detection uses `git rev-parse --show-prefix`
+  being empty, matching `_detect_git_dir`'s `.git` entry at the configured path.
+  The dirty/detached/diverged `is_valid` terms stay unported (recorded on
+  `machine.update.status`).
+- `net_deploy.py` `remote_version` from the release `tag_name`, else `name`
+  (`update_net.parseRelease`).
+- `metadata.py` `parsing_errors`: always an empty list, because the 100-entry
+  and 10 KiB limits apply to fields phobos does not extract (recorded on
+  `server.files.metadata`). The 5 MiB record cap needs no code: phobos records
+  hold thumbnail paths, not image data.
+
+Already present before this entry: `enable_moonlight`, `use_xheaders`, proxy
+trust checks, constant-time credential comparison, the PanelDue script trim and
+the Spoolman E-position initialization. Not applicable: the `(no branch)`
+detached-HEAD parse (phobos reads `git symbolic-ref`). Not ported: access-log
+format, the `metadata.py` object-height and filament-weight regex changes
+(phobos parses those fields with its own scanners) and internal refactors.
+
+`conformance/golden/capture.json` stays the 9008485 capture it records; none
+of its captured calls is an update-status or metadata response.
+
+Verified: Debug `-Dtest-filter=update` (158 passed) and `metadata` (94 passed);
+`api_scanner coverage` 100%; `api_scanner table` regenerated
+`docs/api/API_COVERAGE.md`.

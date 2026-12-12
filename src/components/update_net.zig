@@ -149,7 +149,8 @@ pub fn parseRelease(alloc: Allocator, body: []const u8, asset_name: []const u8) 
         if (value.array.items.len == 0) return error.InvalidRelease;
         value = value.array.items[0];
     }
-    const version = try text(value, "name");
+    // Moonraker reads the release tag_name, falling back to its name.
+    const version = try text(value, if (value == .object and value.object.contains("tag_name")) "tag_name" else "name");
     const assets = if (value == .object) value.object.get("assets") orelse return error.InvalidRelease else return error.InvalidRelease;
     if (assets != .array or assets.array.items.len > 128) return error.InvalidRelease;
     for (assets.array.items) |asset| {
@@ -965,6 +966,10 @@ test "release metadata selects the named ZIP and reads a Moonraker download cach
     try testing.expectEqual(@as(u64, 42), release.size);
     try testing.expectEqualStrings("http://127.0.0.1/client.zip", release.url);
     try testing.expectError(error.ReleaseAssetMissing, parseRelease(alloc, body, "missing.zip"));
+    const tagged = "{\"tag_name\":\"v2.1.0\",\"name\":\"Release 2.1\",\"assets\":[{\"name\":\"client.zip\",\"browser_download_url\":\"http://127.0.0.1/client.zip\",\"size\":42}]}";
+    try testing.expectEqualStrings("v2.1.0", (try parseRelease(alloc, tagged, "client.zip")).version);
+    const empty_tag = "{\"tag_name\":\"\",\"name\":\"2.1\",\"assets\":[{\"name\":\"client.zip\",\"browser_download_url\":\"http://127.0.0.1/client.zip\",\"size\":42}]}";
+    try testing.expectError(error.InvalidRelease, parseRelease(alloc, empty_tag, "client.zip"));
     const cache = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"remote_version\":\"2.0\",\"dl_info\":[\"http://127.0.0.1/a.zip\",\"application/zip\",42]}", .{});
     try testing.expectEqual(@as(u64, 42), cachedRelease(cache).?.size);
     try testing.expect(cachedRelease(.null) == null);

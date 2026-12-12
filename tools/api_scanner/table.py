@@ -107,7 +107,11 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "machine.update.status": (
         S_PARTIAL,
-        "Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs.",
+        "Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git is_valid requires a detected repo with a known branch and upstream commit but, unlike Moonraker, is not cleared by a dirty, detached or diverged tree, because a phobos update resets those.",
+    ),
+    "server.files.metadata": (
+        S_PARTIAL,
+        "Extracts slicer, scalar print fields and thumbnails. Filament names, types, colors and weights, referenced tools and printer profile strings are not extracted, so parsing_errors, which reports their size-limit failures, is always empty.",
     ),
     "component:analysis": (
         S_PARTIAL,

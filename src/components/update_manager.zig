@@ -402,12 +402,15 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     try obj.put(alloc, "channel", .{ .string = channel });
     try obj.put(alloc, "debug_enabled", .{ .bool = false });
     try obj.put(alloc, "channel_invalid", .{ .bool = false });
-    try obj.put(alloc, "is_valid", .{ .bool = true });
+    // is_valid and repo_detected are set below; putting them now keeps
+    // Moonraker's key order.
+    try obj.put(alloc, "is_valid", .{ .bool = false });
     try obj.put(alloc, "configured_type", .{ .string = src.type.name() });
     try obj.put(alloc, "info_tags", .{ .array = .init(alloc) });
 
     // --- GitDeploy.get_repo_status keys ---
     try obj.put(alloc, "detected_type", .{ .string = "git_repo" });
+    try obj.put(alloc, "repo_detected", .{ .bool = false });
     try obj.put(alloc, "remote_alias", .{ .string = "origin" });
 
     const remote_url = if (src.origin.len > 0)
@@ -426,6 +429,8 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     var remote_hash: []const u8 = if (src.pinned_remote_hash.len > 0) src.pinned_remote_hash else "?";
     var is_dirty: bool = false;
     var detached: bool = false;
+    var repo_detected: bool = src.pinned_repo_detected;
+    var warnings: std.json.Array = .init(alloc);
     var commits_behind_count: i64 = src.pinned_behind;
     var commits_behind: std.json.Array = .init(alloc);
 
@@ -461,15 +466,27 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
                 remote_hash = rh;
             }
 
+            // Moonraker detects a repo only by the `.git` entry at the
+            // configured path itself: an empty prefix means it is the work
+            // tree top, not a directory inside some parent repository.
+            const prefix = gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "--show-prefix" }, ctx);
+            const at_top = prefix != null and prefix.?.len == 0;
+            repo_detected = false;
+
             // is_dirty: git status --porcelain has any output. Output past
             // the cap is output too, so a large change set stays dirty.
-            if (gitRun(live_io, alloc, src.repo_path, &.{ "status", "--porcelain" }, git_local_timeout_s, ctx)) |porcelain| {
-                defer alloc.free(porcelain.stdout);
-                defer alloc.free(porcelain.stderr);
-                is_dirty = porcelain.term == .exited and porcelain.term.exited == 0 and porcelain.stdout.len > 0;
-            } else |err| {
-                is_dirty = err == error.StreamTooLong;
+            if (at_top) {
+                if (gitRun(live_io, alloc, src.repo_path, &.{ "status", "--porcelain" }, git_local_timeout_s, ctx)) |porcelain| {
+                    defer alloc.free(porcelain.stdout);
+                    defer alloc.free(porcelain.stderr);
+                    repo_detected = porcelain.term == .exited and porcelain.term.exited == 0;
+                    is_dirty = repo_detected and porcelain.stdout.len > 0;
+                } else |err| {
+                    repo_detected = err == error.StreamTooLong;
+                    is_dirty = repo_detected;
+                }
             }
+            if (!repo_detected) try warnings.append(.{ .string = "No git repo detected at configured path" });
 
             // commits_behind: git log HEAD..origin/<branch> with Moonraker's
             // format (unit separator \x1D between fields, record separator
@@ -529,8 +546,14 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     try obj.put(alloc, "git_messages", .{ .array = .init(alloc) });
     try obj.put(alloc, "pristine", .{ .bool = !is_dirty and !detached });
     try obj.put(alloc, "corrupt", .{ .bool = false });
-    try obj.put(alloc, "warnings", .{ .array = .init(alloc) });
+    try obj.put(alloc, "warnings", .{ .array = warnings });
     try obj.put(alloc, "anomalies", .{ .array = .init(alloc) });
+    try obj.put(alloc, "repo_detected", .{ .bool = repo_detected });
+    // Moonraker's is_valid: a detected repo with a known branch and upstream
+    // commit. Its dirty/detached/diverged terms are not applied (see the
+    // machine.update.status delta in tools/api_scanner/table.py).
+    const branch_known = branch.len > 0 and !std.mem.eql(u8, branch, "?");
+    try obj.put(alloc, "is_valid", .{ .bool = repo_detected and branch_known and !std.mem.eql(u8, remote_hash, "?") });
 
     // GitDeploy appends `name` last.
     try obj.put(alloc, "name", .{ .string = src.name });
@@ -606,6 +629,7 @@ fn buildCachedStatus(alloc: std.mem.Allocator, src: Source, cache: std.json.Valu
         .{ "full_version_string", "current_version" }, .{ "full_version_string", "full_version_string" },
         .{ "version", "current_version" },             .{ "version", "full_version_string" },
         .{ "remote_version", "upstream_version" },     .{ "rollback_version", "rollback_version" },
+        .{ "repo_detected", "repo_valid" },
     } else &[_][2][]const u8{
         .{ "is_valid", "is_valid" },             .{ "version", "version" },
         .{ "remote_version", "remote_version" }, .{ "rollback_version", "rollback_version" },
@@ -633,7 +657,8 @@ fn buildCachedStatus(alloc: std.mem.Allocator, src: Source, cache: std.json.Valu
 /// rewrites the cached record after a fetch or update, so it goes stale.
 const live_git_fields = [_][]const u8{
     "branch",   "full_version_string", "version",        "remote_version",       "current_hash", "remote_hash",
-    "is_dirty", "detached",            "commits_behind", "commits_behind_count", "pristine",
+    "is_dirty", "detached",            "commits_behind", "commits_behind_count", "pristine",     "repo_detected",
+    "is_valid", "warnings",
 };
 
 /// Replace `live_git_fields` in a cached status with the values from `live`
@@ -1520,7 +1545,7 @@ test "status reads persistent git and web versions without refreshing" {
     try testing.expectEqualStrings("1.4.2-beta-4-16", git.get("remote_version").?.string);
     try testing.expectEqualStrings("1.4.2-beta-4-0", git.get("rollback_version").?.string);
     try testing.expectEqualStrings("69663338", git.get("current_hash").?.string);
-    try testing.expect(git.get("repo_detected") == null);
+    try testing.expectEqual(false, git.get("repo_detected").?.bool);
     const web = info.get("fluidd").?.object;
     try testing.expectEqualStrings("v1.37.7", web.get("version").?.string);
     try testing.expectEqualStrings("1.37.7", web.get("remote_version").?.string);
@@ -1687,14 +1712,14 @@ test "buildGitStatus: full git_repo key set present" {
     const v = try buildGitStatus(null, a, default_sources[1], null); // moonraker
     const o = v.object;
     for ([_][]const u8{
-        "channel",         "debug_enabled",        "channel_invalid", "is_valid",
-        "configured_type", "info_tags",            "detected_type",   "remote_alias",
-        "branch",          "owner",                "repo_name",       "remote_url",
-        "recovery_url",    "version",              "remote_version",  "rollback_version",
-        "current_hash",    "remote_hash",          "is_dirty",        "detached",
-        "commits_behind",  "commits_behind_count", "git_messages",    "full_version_string",
-        "pristine",        "corrupt",              "warnings",        "anomalies",
-        "name",
+        "channel",             "debug_enabled",  "channel_invalid",      "is_valid",
+        "configured_type",     "info_tags",      "detected_type",        "repo_detected",
+        "remote_alias",        "branch",         "owner",                "repo_name",
+        "remote_url",          "recovery_url",   "version",              "remote_version",
+        "rollback_version",    "current_hash",   "remote_hash",          "is_dirty",
+        "detached",            "commits_behind", "commits_behind_count", "git_messages",
+        "full_version_string", "pristine",       "corrupt",              "warnings",
+        "anomalies",           "name",
     }) |k| {
         try testing.expect(o.get(k) != null);
     }
@@ -2023,7 +2048,8 @@ test "buildGitStatus: empty repo_path with null io returns defaults" {
     try testing.expectEqualStrings("?", o.get("current_hash").?.string);
     try testing.expectEqual(false, o.get("is_dirty").?.bool);
     try testing.expectEqual(false, o.get("detached").?.bool);
-    try testing.expect(o.get("repo_detected") == null);
+    try testing.expectEqual(false, o.get("repo_detected").?.bool);
+    try testing.expectEqual(false, o.get("is_valid").?.bool);
 }
 
 test "buildGitStatus: empty repo_path with non-null io still returns defaults" {
@@ -2045,7 +2071,8 @@ test "buildGitStatus: empty repo_path with non-null io still returns defaults" {
     try testing.expectEqualStrings("?", o.get("version").?.string);
     try testing.expectEqualStrings("?", o.get("current_hash").?.string);
     try testing.expectEqual(false, o.get("is_dirty").?.bool);
-    try testing.expect(o.get("repo_detected") == null);
+    try testing.expectEqual(false, o.get("repo_detected").?.bool);
+    try testing.expectEqual(false, o.get("is_valid").?.bool);
 }
 
 test "buildGitStatus: with repo_path set honors defaults when io is null" {
@@ -2066,7 +2093,8 @@ test "buildGitStatus: with repo_path set honors defaults when io is null" {
     try testing.expectEqualStrings("?", o.get("version").?.string);
     try testing.expectEqualStrings("?", o.get("current_hash").?.string);
     try testing.expectEqual(false, o.get("is_dirty").?.bool);
-    try testing.expect(o.get("repo_detected") == null);
+    try testing.expectEqual(false, o.get("repo_detected").?.bool);
+    try testing.expectEqual(false, o.get("is_valid").?.bool);
 }
 
 // ---- gitFetch ----
@@ -2106,6 +2134,43 @@ const TestRepo = struct {
         testing.allocator.free(self.path);
     }
 };
+
+test "buildGitStatus reports repo detection, validity and the missing-repo warning" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var repo = try TestRepo.init();
+    defer repo.deinit();
+    const src: Source = .{ .name = "fixture", .type = .git_repo, .owner = "o", .repo_name = "r", .branch = "main", .repo_path = repo.path };
+
+    // Detected, but origin/main is unknown before the first fetch.
+    const unfetched = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(true, unfetched.get("repo_detected").?.bool);
+    try testing.expectEqual(false, unfetched.get("is_valid").?.bool);
+    try testing.expectEqual(@as(usize, 0), unfetched.get("warnings").?.array.items.len);
+
+    try testing.expect(gitFetch(testing.io, testing.allocator, repo.path, null));
+    const fetched = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(true, fetched.get("repo_detected").?.bool);
+    try testing.expectEqual(true, fetched.get("is_valid").?.bool);
+    // Moonraker's get_repo_status order: detected_type, repo_detected, remote_alias.
+    const keys = fetched.keys();
+    const at = for (keys, 0..) |key, i| {
+        if (std.mem.eql(u8, key, "repo_detected")) break i;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("detected_type", keys[at - 1]);
+    try testing.expectEqualStrings("remote_alias", keys[at + 1]);
+
+    var plain = testing.tmpDir(.{});
+    defer plain.cleanup();
+    const plain_path = try plain.dir.realPathFileAlloc(testing.io, ".", a);
+    var missing = src;
+    missing.repo_path = plain_path;
+    const absent = (try buildGitStatus(testing.io, a, missing, null)).object;
+    try testing.expectEqual(false, absent.get("repo_detected").?.bool);
+    try testing.expectEqual(false, absent.get("is_valid").?.bool);
+    try testing.expectEqualStrings("No git repo detected at configured path", absent.get("warnings").?.array.items[0].string);
+}
 
 test "gitFetch: fetches only the local fixture origin" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});

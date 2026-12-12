@@ -14,8 +14,13 @@ does not restart services. Provider failures reach the update caller.
 Git status starts from Moonraker's cached `update_manager` database record when
 one exists. Phobos never rewrites that record, so for a readable repository the
 branch, versions, hashes, dirty and detached state and the commits-behind list
-come from the repository on every status request. `rollback_version` and the
-remaining fields stay as cached.
+come from the repository on every status request, as do `repo_detected`,
+`is_valid` and `warnings`. A repo is detected only when the configured path is
+its work-tree top; otherwise status warns "No git repo detected at configured
+path". `is_valid` requires a detected repo with a known branch and upstream
+commit. Unlike Moonraker it ignores dirty, detached and diverged trees, which a
+phobos update resets. `rollback_version` and the remaining fields stay as
+cached.
 
 An absolute path that is missing on the host is read from the same path under
 `/data/.mod/.forge-x`. Forge-X names `/root/www` and `/root/guppyscreen` from
@@ -48,7 +53,8 @@ launcher before retrying the update. See the [Forge-X installation guide](../REA
 Web and ZIP sources read their installed `release_info.json`. Fluidd and Mainsail
 web installs can instead use `.version` with their manifest. The configured repo
 must match the bundle identity. Refresh selects a GitHub release ZIP, respecting
-the installed `asset_name` when present. Updates first use Moonraker's cached
+the installed `asset_name` when present; `remote_version` is the release
+`tag_name`, or its `name` when the tag field is absent. Updates first use Moonraker's cached
 `remote_version` and `dl_info`, so an existing cached asset needs no API refresh.
 New client records use the `phobos_update_cache` database namespace with hex
 source-name keys. This keeps `foo.bar` separate from `foo` despite the database's

@@ -35,6 +35,10 @@ Metadata parsing and image decoding use a per-file scratch arena backed by the
 stable file-manager allocator. Only result fields reach the request arena and
 metadata cache. Thumbnail bytes stay on disk rather than in cached JSON.
 
+`parsing_errors` is always an empty list: Moonraker fills it when a filament
+name, type, color, weight, tool or printer-profile field exceeds its 100-entry or
+10 KiB limit, and phobos does not extract those fields.
+
 Print-time metadata reads standalone estimate comments in the G-code header or
 footer. This skips unresolved estimates in OrcaSlicer's embedded settings.
 

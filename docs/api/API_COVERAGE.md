@@ -63,7 +63,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/machine/update/recover` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/refresh` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/rollback` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
-| `/machine/update/status` | GET | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. |
+| `/machine/update/status` | GET | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git is_valid requires a detected repo with a known branch and upstream commit but, unlike Moonraker, is not cleared by a dirty, detached or diverged tree, because a phobos update resets those. |
 | `/machine/update/system` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
 | `/machine/update/upgrade` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/wled/off` | POST | HTTP, WEBSOCKET, INTERNAL | wled | ✅ Full | No recorded behavior difference. |
@@ -100,7 +100,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/files/delete_file` | DELETE | WEBSOCKET | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/directory` | GET, POST, DELETE | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/list` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
-| `/server/files/metadata` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
+| `/server/files/metadata` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields and thumbnails. Filament names, types, colors and weights, referenced tools and printer profile strings are not extracted, so parsing_errors, which reports their size-limit failures, is always empty. |
 | `/server/files/metascan` | POST | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/move` | POST | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/roots` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
@@ -137,7 +137,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `<dynamic>` | <dynamic> | <dynamic> | application | ✅ Full | Dynamic endpoint registration: Klipper-registered endpoints are proxied via the is_remote path, not a fixed route. |
 | `<dynamic>` | GET, POST | HTTP, WEBSOCKET, INTERNAL | klippy_connection | ✅ Full | Dynamic endpoint registration: Klipper-registered endpoints are proxied via the is_remote path, not a fixed route. |
 
-_Endpoints: 89 full, 34 partial, 2 no-op, 0 missing._
+_Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 
 ## JSON-RPC methods
 
@@ -191,7 +191,7 @@ _Endpoints: 89 full, 34 partial, 2 no-op, 0 missing._
 | `machine.update.recover` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.refresh` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.rollback` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.status` |  | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. |
+| `machine.update.status` |  | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git is_valid requires a detected repo with a known branch and upstream commit but, unlike Moonraker, is not cleared by a dirty, detached or diverged tree, because a phobos update resets those. |
 | `machine.update.system` |  | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
 | `machine.update.upgrade` |  | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.wled.get_strip` |  | wled | ✅ Full | No recorded behavior difference. |
@@ -234,7 +234,7 @@ _Endpoints: 89 full, 34 partial, 2 no-op, 0 missing._
 | `server.files.delete_file` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.get_directory` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.list` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.metadata` |  | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.metadata` |  | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields and thumbnails. Filament names, types, colors and weights, referenced tools and printer profile strings are not extracted, so parsing_errors, which reports their size-limit failures, is always empty. |
 | `server.files.metascan` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.move` |  | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.post_directory` |  | file_manager | ✅ Full | No recorded behavior difference. |

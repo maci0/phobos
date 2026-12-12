@@ -666,6 +666,7 @@ test "dispatchRemoteMethod: update calls machine.update.client before complete" 
         .pinned_hash = "aaa",
         .pinned_remote_hash = "bbb",
         .pinned_behind = 2,
+        .pinned_repo_detected = true,
     }};
     var updates = update_manager.UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = &sources, .bus = null, .io = null };
     var feather = FeatherCtx{
