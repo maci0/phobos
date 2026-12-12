@@ -5,6 +5,7 @@ const Source = update_source.Source;
 const http_get = @import("http_get.zig");
 const power = @import("power.zig");
 const jv = @import("../json/value.zig");
+const dir_sync = @import("../util/dir_sync.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -403,6 +404,19 @@ fn publish(io: Io, target: Target, stage: Dir, has_backup: bool, cleanup: *bool)
         };
         return err;
     };
+    // The extracted files were fsynced before the swaps, but the directory
+    // entries themselves were not: without fsyncing both directories a
+    // power loss can drop the rename that published the new tree (and the
+    // rollback copy) and resurrect the previous layout. Syncing both
+    // makes the completed publish/rollback durable.
+    dir_sync.syncHandle(target.parent, io) catch |err| {
+        std.log.warn("update publish: parent directory sync failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    dir_sync.syncHandle(stage, io) catch |err| {
+        std.log.warn("update publish: staging directory sync failed: {s}", .{@errorName(err)});
+        return err;
+    };
 }
 
 pub fn rollback(alloc: Allocator, io: Io, target: Target, src: Source) !void {
@@ -434,6 +448,17 @@ pub fn rollback(alloc: Allocator, io: Io, target: Target, src: Source) !void {
             cleanup = false;
             return error.RestoreFailed;
         };
+        return err;
+    };
+    // Same durability contract as publish(): fsync both directories so the
+    // rollback swaps survive a power loss instead of leaving the new tree
+    // live again after a crash.
+    dir_sync.syncHandle(target.parent, io) catch |err| {
+        std.log.warn("update rollback: parent directory sync failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    dir_sync.syncHandle(stage, io) catch |err| {
+        std.log.warn("update rollback: staging directory sync failed: {s}", .{@errorName(err)});
         return err;
     };
 }

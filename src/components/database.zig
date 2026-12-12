@@ -489,11 +489,17 @@ fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, 
 /// authentication before dispatch and inject identity for these methods;
 /// direct in-process/unit callers carry none) and stays allowed, matching
 /// the account-admin handlers. Backup *creation* stays open to any
-/// authenticated caller: it only reads.
+/// authenticated caller: it only reads, and its retention prune runs only
+/// for privileged callers (see handlePostBackup).
 fn requirePrivilegedForDestructive(params: std.json.Value) !void {
     if (authorization.currentUser(params)) |cur| {
         if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
     }
+}
+
+fn mayPruneBackups(params: std.json.Value) bool {
+    const cur = authorization.currentUser(params) orelse return true;
+    return authorization.isPrivilegedUser(cur);
 }
 
 pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -607,7 +613,12 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    pruneBackupsRetain(c, alloc, filename, null);
+    // Retention deletion is destructive: backup creation is open to any
+    // authenticated caller (read-only), so an unprivileged caller must not
+    // drive the prune that deletes older backups. Their backup still lands
+    // (and may push the directory past the cap); a privileged backup, a
+    // pre-restore snapshot, or an explicit delete reclaims the excess.
+    if (mayPruneBackups(params)) pruneBackupsRetain(c, alloc, filename, null);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
@@ -1311,8 +1322,34 @@ test "destructive backup lifecycle requires a privileged principal" {
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
-    // Backup creation stays open to any authenticated user (read-only).
+    // Backup creation stays open to any authenticated user (read-only),
+    // including its directory growth, but retention deletion is
+    // privileged-only: an unprivileged backup must not prune older
+    // backups. Seed past the cap first, then let alice's backup land
+    // without reclaiming anything.
+    try ensureBackupDir(testing.io, bdir);
+    var seed_dir = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
+    defer seed_dir.close(testing.io);
+    for (0..max_backups) |i| {
+        const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+        var f = try seed_dir.createFile(testing.io, name, .{});
+        defer f.close(testing.io);
+        try f.writeStreamingAll(testing.io, "x");
+    }
     _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\",\"_current_user\":\"alice\"}"), a);
+    {
+        var present: usize = 0;
+        for (0..max_backups) |i| {
+            const name = try std.fmt.allocPrint(a, "seed-{d:0>3}", .{i});
+            if (seed_dir.statFile(testing.io, name, .{ .follow_symlinks = false })) |_| {
+                present += 1;
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
+        try testing.expectEqual(@as(usize, max_backups), present);
+    }
     // A regular user cannot delete backups, restore over the live store,
     // or compact: refusal must precede any mutation.
     try testing.expectError(error.Forbidden, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\",\"_current_user\":\"alice\"}"), a));
@@ -1320,7 +1357,9 @@ test "destructive backup lifecycle requires a privileged principal" {
     try testing.expectError(error.Forbidden, handleCompact(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"alice\"}"), a));
     try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
     const listed = try handleList(@ptrCast(&ctx), .null, a);
-    try testing.expectEqual(@as(usize, 1), listed.object.get("backups").?.array.items.len);
+    // alice's own backup plus every seed survived her refused deletes;
+    // her create did not prune.
+    try testing.expectEqual(@as(usize, max_backups + 1), listed.object.get("backups").?.array.items.len);
     // Reserved principals may do all three.
     _ = try handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_current_user\":\"_API_KEY_USER_\"}"), a);
     _ = try handleCompact(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_TRUSTED_USER_\"}"), a);
