@@ -1571,114 +1571,7 @@ test "history auxiliary allocation failures preserve complete totals" {
 
 // ---- In-memory store for tests ----
 
-const MemNamespace = struct {
-    name: []const u8,
-    data: std.StringHashMap(std.json.Value),
-
-    fn init(alloc: std.mem.Allocator, name: []const u8) MemNamespace {
-        return .{ .name = name, .data = std.StringHashMap(std.json.Value).init(alloc) };
-    }
-
-    fn deinit(self: *MemNamespace) void {
-        self.data.deinit();
-    }
-};
-
-const MemStore = struct {
-    alloc: std.mem.Allocator,
-    namespaces: std.ArrayList(MemNamespace),
-
-    fn init(alloc: std.mem.Allocator) MemStore {
-        return .{ .alloc = alloc, .namespaces = .empty };
-    }
-
-    fn deinit(self: *MemStore) void {
-        for (self.namespaces.items) |*n| n.deinit();
-        self.namespaces.deinit(self.alloc);
-    }
-
-    fn getNs(self: *MemStore, name: []const u8) ?*MemNamespace {
-        for (self.namespaces.items) |*n| if (std.mem.eql(u8, n.name, name)) return n;
-        return null;
-    }
-
-    fn getOrCreate(self: *MemStore, name: []const u8) !*MemNamespace {
-        if (self.getNs(name)) |n| return n;
-        try self.namespaces.append(self.alloc, .init(self.alloc, name));
-        return &self.namespaces.items[self.namespaces.items.len - 1];
-    }
-
-    fn vtGetItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key) ds.Error!?std.json.Value {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        const n = self.getNs(ns) orelse return null;
-        return n.data.get(key);
-    }
-
-    fn vtInsertItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        const n = self.getOrCreate(ns) catch return ds.Error.OutOfMemory;
-        // Deep-copy the key so the HashMap owns stable memory even when the
-        // caller's buffer goes out of scope (e.g. addJob stack buffer).
-        const owned_key = self.alloc.dupe(u8, key) catch return ds.Error.OutOfMemory;
-        // Clone the value by serializing to JSON and re-parsing into MemStore-owned
-        // memory, so that ObjectMap keys and string values outlive the caller's arena.
-        const owned_value = cloneValue(self.alloc, value) catch return ds.Error.OutOfMemory;
-        n.data.put(owned_key, owned_value) catch return ds.Error.OutOfMemory;
-    }
-
-    fn vtUpdateItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        const n = self.getNs(ns) orelse return ds.Error.NamespaceNotFound;
-        if (!n.data.contains(key)) return ds.Error.KeyNotFound;
-        const owned_value = cloneValue(self.alloc, value) catch return ds.Error.OutOfMemory;
-        n.data.put(key, owned_value) catch return ds.Error.OutOfMemory;
-    }
-
-    fn vtDeleteItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key) ds.Error!std.json.Value {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        const n = self.getNs(ns) orelse return ds.Error.KeyNotFound;
-        const v = n.data.get(key) orelse return ds.Error.KeyNotFound;
-        _ = n.data.remove(key);
-        return v;
-    }
-
-    fn vtListNamespaces(ctx: *anyopaque, arena: std.mem.Allocator) ds.Error![][]const u8 {
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        var out: std.ArrayList([]const u8) = .empty;
-        for (self.namespaces.items) |*n| out.append(arena, n.name) catch return ds.Error.OutOfMemory;
-        return out.toOwnedSlice(arena) catch return ds.Error.OutOfMemory;
-    }
-
-    fn vtGetNamespace(ctx: *anyopaque, arena: std.mem.Allocator, ns: [:0]const u8) ds.Error!std.json.Value {
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        const n = self.getNs(ns) orelse return .{ .object = .empty };
-        var obj: std.json.ObjectMap = .empty;
-        var it = n.data.iterator();
-        while (it.next()) |e| {
-            obj.put(arena, e.key_ptr.*, e.value_ptr.*) catch return ds.Error.OutOfMemory;
-        }
-        return .{ .object = obj };
-    }
-
-    const vtable: ds.VTable = .{
-        .getItem = vtGetItem,
-        .insertItem = vtInsertItem,
-        .updateItem = vtUpdateItem,
-        .deleteItem = vtDeleteItem,
-        .listNamespaces = vtListNamespaces,
-        .getNamespace = vtGetNamespace,
-    };
-
-    fn dataStore(self: *MemStore) DataStore {
-        return .{ .ctx = self, .vtable = &vtable };
-    }
-};
-
-const cloneValue = jv.deepCopy;
+const MemStore = @import("../testutil/mem_store.zig").MemStore;
 
 // Null NotifyBus stub for tests (no connections needed).
 const NullCore = @import("../server/core.zig").Core;
@@ -1688,8 +1581,8 @@ const mkParams = jv.parseParams;
 
 fn insertJob(mem: *MemStore, alloc: std.mem.Allocator, key: []const u8, job_json: []const u8) !void {
     const v = try std.json.parseFromSlice(std.json.Value, alloc, job_json, .{});
-    const ns = try mem.getOrCreate(ns_history);
-    try ns.data.put(key, v.value);
+    const ns = try mem.getOrCreateNs(ns_history);
+    try ns.data.put(mem.alloc, try mem.alloc.dupe(u8, key), v.value);
 }
 
 // ---------------------------------------------------------------------------

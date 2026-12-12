@@ -255,8 +255,7 @@ pub const SpoolmanCtx = struct {
         const secure = std.mem.eql(u8, uri.scheme, "https");
         if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidUrl;
         var buf: [512]u8 = undefined;
-        var host = try (uri.host orelse return error.InvalidUrl).toRaw(&buf);
-        if (std.mem.startsWith(u8, host, "[") and std.mem.endsWith(u8, host, "]")) host = host[1 .. host.len - 1];
+        const host = @import("../util/host.zig").unbracket(try (uri.host orelse return error.InvalidUrl).toRaw(&buf));
         const port = uri.port orelse if (secure) @as(u16, 443) else @as(u16, 80);
         if (std.Io.net.IpAddress.parse(host, port)) |_| {} else |_| {
             _ = try std.Io.net.HostName.init(host);

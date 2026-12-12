@@ -120,7 +120,7 @@ fn urlAllowed(url: []const u8) bool {
     // attacker must not be able to serve it unauthenticated.
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = uri.host.?.toRaw(&buf) catch return false;
-    const bare = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    const bare = @import("../util/host.zig").unbracket(host);
     const ip = std.Io.net.IpAddress.parse(bare, 0) catch return false;
     return switch (ip) {
         .ip4 => |v| v.bytes[0] == 127,

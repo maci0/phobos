@@ -814,7 +814,7 @@ fn resolveUrl(alloc: std.mem.Allocator, url: []const u8, env: UrlEnvironment, co
     const host_component = uri.host orelse return resolved;
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = host_component.toRaw(&host_buf) catch return resolved;
-    const bare_host = if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') host[1 .. host.len - 1] else host;
+    const bare_host = @import("../util/host.zig").unbracket(host);
     const ip = std.Io.net.IpAddress.parse(bare_host, 0) catch if (env.io) |aio| resolveHost(aio, bare_host, port) orelse return resolved else return resolved;
     if (isLoopback(ip) or !isLocalAddress(env.network, ip)) return resolved;
     const loopback = if (hasWildcardListener(env.tcp4, port, false)) "127.0.0.1" else if (hasWildcardListener(env.tcp6, port, true)) "[::1]" else return resolved;
