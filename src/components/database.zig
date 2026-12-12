@@ -96,6 +96,26 @@ pub const DbCtx = struct {
     /// credential material the public API forbids. Set from config before
     /// serving; registration stays unconditional for API reflection.
     enable_database_debug: bool = false,
+    /// Serialize backup/compact/restore/delete-backup. These run off Core, so
+    /// without this a retry or double-click races the first call: a duplicate
+    /// restore's prune can delete the backup another restore is reading, or a
+    /// delete removes it mid-restore. Held via tryLock (see lockMaintenance):
+    /// a concurrent duplicate refuses with Conflict and may retry after the
+    /// first operation finishes, instead of interleaving steps.
+    maintenance_mutex: std.Io.Mutex = .init,
+
+    /// Claim the maintenance slot, or refuse as a concurrent duplicate.
+    /// Returns the io to unlock with, or null when io is unwired (unit tests
+    /// without a store io that still exercise the handlers sync-lock free).
+    fn lockMaintenance(self: *DbCtx) error{Conflict}!?std.Io {
+        const io = self.io orelse return null;
+        if (!self.maintenance_mutex.tryLock()) return error.Conflict;
+        return io;
+    }
+
+    fn unlockMaintenance(self: *DbCtx, io: ?std.Io) void {
+        if (io) |handle| self.maintenance_mutex.unlock(handle);
+    }
 
     pub fn isPrinting(self: *DbCtx) bool {
         const f = self.printing_check orelse return false;
@@ -466,6 +486,8 @@ fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, 
 
 pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    const maint_io = try c.lockMaintenance();
+    defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot compact database while printing");
     const res = (try c.store.compactDatabase(alloc)) orelse return error.BackendError;
     var obj: std.json.ObjectMap = .empty;
@@ -517,6 +539,8 @@ fn backupFilenameValid(filename: []const u8) bool {
 }
 
 fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const maint_io = try c.lockMaintenance();
+    defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot backup database while printing");
     const dir_path = try backupDir(c, alloc);
     try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
@@ -674,6 +698,8 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u
 }
 
 fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const maint_io = try c.lockMaintenance();
+    defer c.unlockMaintenance(maint_io);
     const filename = try webreq.required([]const u8, params, "filename");
     if (!backupFilenameValid(filename)) return error.InvalidParams;
     const dir_path = try backupDir(c, alloc);
@@ -698,6 +724,8 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
 
 pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
+    const maint_io = try c.lockMaintenance();
+    defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot restore database while printing");
     const filename = try webreq.required([]const u8, params, "filename");
     if (!backupFilenameValid(filename)) return error.InvalidParams;
@@ -1327,6 +1355,37 @@ test "handleCompact/backup/restore: refused while printing" {
     ctx.printing_ctx = @ptrCast(&ctx);
     try testing.expectError(error.PrinterBusy, handleCompact(@ptrCast(&ctx), .null, a));
     try testing.expectError(error.PrinterBusy, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"x\"}"), a));
+}
+
+test "backup/restore/compact/delete: concurrent duplicate is refused, not interleaved" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const bdir = try std.fs.path.join(a, &.{ root, "backup", "database" });
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 7 });
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\"}"), a);
+    // Simulate an in-flight operation (a retry/double-click racing the first
+    // call): the operation mutex is held, so every duplicate must refuse
+    // with Conflict instead of interleaving prune/delete/restore steps.
+    if (!ctx.maintenance_mutex.tryLock()) return error.SkipZigTest;
+    defer ctx.maintenance_mutex.unlock(testing.io);
+    try testing.expectError(error.Conflict, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\"}"), a));
+    try testing.expectError(error.Conflict, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak2\",\"_method\":\"POST\"}"), a));
+    try testing.expectError(error.Conflict, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a));
+    try testing.expectError(error.Conflict, handleCompact(@ptrCast(&ctx), .null, a));
+    // The refused duplicate deleted nothing: the backup survives intact.
+    const listed = try handleList(@ptrCast(&ctx), .null, a);
+    var has_bak1 = false;
+    for (listed.object.get("backups").?.array.items) |b| {
+        if (std.mem.eql(u8, b.string, "bak1")) has_bak1 = true;
+    }
+    try testing.expect(has_bak1);
 }
 
 test "handleTableDebug: stub returns table_name + empty rows" {
