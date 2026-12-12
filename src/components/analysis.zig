@@ -784,7 +784,7 @@ test "analysis validates runner JSON before returning or replacing a config" {
         output: []const u8,
         fn run(ptr: *anyopaque, _: Io, alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            try testing.expectEqual(std.heap.smp_allocator.ptr, alloc.ptr);
+            try testing.expectEqual(std.heap.smp_allocator.vtable, alloc.vtable);
             return alloc.dupe(u8, if (std.mem.eql(u8, argv[1], "--version")) "klipper_estimator v1.0" else self.output);
         }
     };
