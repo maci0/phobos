@@ -188,24 +188,23 @@ pub const SqliteStore = struct {
         return self;
     }
 
+    fn allStmtSlots(self: *SqliteStore) [17]*?*c.sqlite3_stmt {
+        return .{ &self.namespace_list_stmt, &self.table_exists_stmt, &self.record_get_stmt, &self.record_put_stmt, &self.record_del_stmt, &self.history_kv_keys_stmt, &self.history_keys_asc_stmt, &self.history_keys_desc_stmt, &self.history_ids_stmt, &self.history_max_keys_stmt, &self.history_job_get_stmt, &self.namespace_rows_stmt, &self.job_history_all_stmt, &self.job_history_get_stmt, &self.job_history_delete_stmt, &self.job_totals_stmt, &self.job_history_max_stmt };
+    }
+
+    /// Finalize and clear every cached statement. Caller holds rmw_lock
+    /// (except deinit, where the store is unreachable).
+    fn finalizeAllStmts(self: *SqliteStore) void {
+        for (self.allStmtSlots()) |slot| {
+            if (slot.*) |stmt| {
+                _ = c.sqlite3_finalize(stmt);
+                slot.* = null;
+            }
+        }
+    }
+
     pub fn deinit(self: *SqliteStore) void {
-        if (self.namespace_list_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.table_exists_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.record_get_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.record_put_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.record_del_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.history_kv_keys_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.history_keys_asc_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.history_keys_desc_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.history_ids_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.history_max_keys_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.history_job_get_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.namespace_rows_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.job_history_all_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.job_history_get_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.job_history_delete_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.job_totals_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
-        if (self.job_history_max_stmt) |stmt| _ = c.sqlite3_finalize(stmt);
+        self.finalizeAllStmts();
         _ = c.sqlite3_close(self.db);
     }
 
@@ -757,32 +756,7 @@ pub const SqliteStore = struct {
         _ = arena;
         self.lockRmw();
         defer self.unlockRmw();
-        if (self.namespace_list_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.namespace_list_stmt = null;
-        }
-        if (self.table_exists_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.table_exists_stmt = null;
-        }
-        if (self.record_get_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.record_get_stmt = null;
-        }
-        if (self.record_put_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.record_put_stmt = null;
-        }
-        if (self.record_del_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.record_del_stmt = null;
-        }
-        inline for (.{ &self.history_kv_keys_stmt, &self.history_keys_asc_stmt, &self.history_keys_desc_stmt, &self.history_ids_stmt, &self.history_max_keys_stmt, &self.history_job_get_stmt, &self.namespace_rows_stmt, &self.job_history_all_stmt, &self.job_history_get_stmt, &self.job_history_delete_stmt, &self.job_totals_stmt, &self.job_history_max_stmt }) |slot| {
-            if (slot.*) |st| {
-                _ = c.sqlite3_finalize(st);
-                slot.* = null;
-            }
-        }
+        self.finalizeAllStmts();
         const previous = self.fileSizeLocked() catch 0;
         try self.execSql("VACUUM;");
         const new_size = self.fileSizeLocked() catch previous;
@@ -919,26 +893,7 @@ pub const SqliteStore = struct {
     pub fn restoreDatabase(self: *SqliteStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
         self.lockRmw();
         defer self.unlockRmw();
-        if (self.namespace_list_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.namespace_list_stmt = null;
-        }
-        if (self.table_exists_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.table_exists_stmt = null;
-        }
-        if (self.record_get_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.record_get_stmt = null;
-        }
-        if (self.record_put_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.record_put_stmt = null;
-        }
-        if (self.record_del_stmt) |s| {
-            _ = c.sqlite3_finalize(s);
-            self.record_del_stmt = null;
-        }
+        self.finalizeAllStmts();
         {
             const attach = try self.prepare("ATTACH DATABASE ?1 AS backup");
             defer _ = c.sqlite3_finalize(attach);

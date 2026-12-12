@@ -47,9 +47,7 @@ const Registry = registry.Registry;
 const DataStore = ds.DataStore;
 const NotifyBus = notify.NotifyBus;
 
-// ---------------------------------------------------------------------------
-// Persistence constants (matches spoolman.py)
-// ---------------------------------------------------------------------------
+// --- Persistence constants (matches spoolman.py) ---
 
 const db_namespace: [:0]const u8 = "moonraker";
 const active_spool_key = "spoolman.spool_id";
@@ -106,9 +104,7 @@ const proxy_methods = std.StaticStringMap(std.http.Method).initComptime(.{
     .{ "DELETE", .DELETE },
 });
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const SpoolmanCtx = struct {
     store: DataStore,
@@ -655,9 +651,7 @@ pub const SpoolmanCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/spoolman/status → spoolman connection status
 /// Shape: spoolman_connected, pending_reports ({spool_id, filament_used}), spool_id.
@@ -910,9 +904,7 @@ fn proxyRoundTrip(
     return .{ .status = @backingInt(response.head.status), .reason = reason, .headers = headers_out, .body = body };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 //
 // spoolman.py registers spool_id with RequestType.GET | RequestType.POST
 // which in the baseline scanner produces multi_verb names:
@@ -978,9 +970,7 @@ pub fn handleSetActiveSpool(ctx_ptr: *anyopaque, params: std.json.Value, _: std.
     return .null;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 const ds_mod = @import("../store/datastore.zig");

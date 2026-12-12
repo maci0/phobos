@@ -326,9 +326,7 @@ pub fn handleEmergencyStop(ctx: *anyopaque, params: std.json.Value, alloc: std.m
     return klippyRequest(ctx, params, alloc, "emergency_stop", null);
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerPrinter(reg: *Registry, ctx: *PrinterCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -382,9 +380,7 @@ pub fn registerPrinter(reg: *Registry, ctx: *PrinterCtx) !void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

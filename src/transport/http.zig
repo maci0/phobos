@@ -990,9 +990,7 @@ fn readBody(req: *std.http.Server.Request, alloc: std.mem.Allocator) ![]const u8
     return reader.allocRemaining(alloc, .limited(max_request_body));
 }
 
-// ---------------------------------------------------------------------------
-// File manager upload / download / delete wiring
-// ---------------------------------------------------------------------------
+// --- File manager upload / download / delete wiring ---
 
 /// The reserved named sub-routes under /server/files/ that are handled by the
 /// registry, NOT by the dynamic file-serve handler.

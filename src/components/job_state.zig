@@ -11,9 +11,7 @@
 const std = @import("std");
 const jv = @import("../json/value.zig");
 
-// ---------------------------------------------------------------------------
-// JobEvent — mirrors Moonraker common.JobEvent
-// ---------------------------------------------------------------------------
+// --- JobEvent — mirrors Moonraker common.JobEvent ---
 
 pub const JobEvent = enum(u3) {
     standby = 1,
@@ -41,9 +39,7 @@ pub const JobEvent = enum(u3) {
     }
 };
 
-// ---------------------------------------------------------------------------
-// JobStateCtx
-// ---------------------------------------------------------------------------
+// --- JobStateCtx ---
 
 pub const JobStateCtx = struct {
     gpa: std.mem.Allocator,
@@ -232,9 +228,7 @@ pub const JobStateCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// State machine helpers (package-private)
-// ---------------------------------------------------------------------------
+// --- State machine helpers (package-private) ---
 
 fn checkResumed(prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) bool {
     const prev_state = prev_ps.get("state") orelse return false;
@@ -268,9 +262,7 @@ fn checkIdle(state: []const u8) bool {
         std.mem.eql(u8, state, "error");
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 
@@ -697,9 +689,7 @@ test "handleDisconnect: no state field no-op" {
     try testing.expectEqual(JobEvent.standby, js.last_event);
 }
 
-// ---------------------------------------------------------------------------
-// Fuzz tests
-// ---------------------------------------------------------------------------
+// --- Fuzz tests ---
 
 test "fuzz job_state statusUpdate" {
     var js = JobStateCtx.init(testing.allocator);

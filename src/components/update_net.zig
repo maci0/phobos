@@ -184,43 +184,21 @@ pub fn refreshRate(alloc: Allocator, io: Io, src: Source, current: Installed, ap
     return parseRelease(alloc, body, current.asset_name);
 }
 
-fn downloadRequest(client: *std.http.Client, url: []const u8, file: Io.File) !u64 {
-    var req = try client.request(.GET, try std.Uri.parse(url), .{ .headers = http_get.identity_headers, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
-    defer req.deinit();
-    req.accept_encoding = http_get.identity_only;
-    try req.sendBodiless();
-    var head: [8192]u8 = undefined;
-    var response = try req.receiveHead(&head);
-    if (response.head.status.class() != .success) return error.HttpStatus;
-    var transfer: [16384]u8 = undefined;
-    const reader = response.reader(&transfer);
-    var limited = reader.limited(.limited(max_archive), &.{});
-    var output: [32768]u8 = undefined;
-    var writer = file.writer(client.io, &output);
-    const count = limited.interface.streamRemaining(&writer.interface) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+fn downloadRequest(alloc: Allocator, io: Io, url: []const u8, file: Io.File) !u64 {
+    const size = http_get.downloadToFile(io, alloc, url, max_archive, file, false) catch |err| switch (err) {
+        error.TooLarge => return error.ReleaseTooLarge,
         else => return err,
     };
-    _ = reader.takeByte() catch |err| switch (err) {
-        error.EndOfStream => {
-            try writer.end();
-            try file.sync(client.io);
-            return count;
-        },
-        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
-    };
-    return error.ReleaseTooLarge;
+    return @intCast(size);
 }
 
 fn download(alloc: Allocator, io: Io, release: Release, file: Io.File) !void {
     if (!urlAllowed(release.url) or release.size > max_archive) return error.InvalidRelease;
-    var client: std.http.Client = .{ .allocator = alloc, .io = io };
-    defer client.deinit();
     const Outcome = union(enum) { downloaded: @typeInfo(@TypeOf(downloadRequest)).@"fn".return_type.?, expired: Io.Cancelable!void };
     var outcomes: [2]Outcome = undefined;
     var select: Io.Select(Outcome) = .init(io, &outcomes);
     defer select.cancelDiscard();
-    try select.concurrent(.downloaded, downloadRequest, .{ &client, release.url, file });
+    try select.concurrent(.downloaded, downloadRequest, .{ alloc, io, release.url, file });
     try select.concurrent(.expired, Io.sleep, .{ io, Io.Duration.fromSeconds(120), .awake });
     switch (try select.await()) {
         .expired => |result| {
@@ -924,9 +902,7 @@ test "fuzz release HTTP URLs reject unsupported schemes before making a connecti
             var bytes: [64]u8 = undefined;
             @memcpy(bytes[0.."unsupported:".len], "unsupported:");
             smith.bytesWithHash(bytes["unsupported:".len..], 0);
-            var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
-            defer client.deinit();
-            if (downloadRequest(&client, &bytes, file)) |_| return error.TestUnexpectedResult else |_| {}
+            if (downloadRequest(testing.allocator, testing.io, &bytes, file)) |_| return error.TestUnexpectedResult else |_| {}
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             var bad = fixture_source;

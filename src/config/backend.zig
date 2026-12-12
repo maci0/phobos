@@ -30,9 +30,7 @@ pub fn parseBool(raw: []const u8) ?bool {
     return null;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 test "parseBool: true spellings" {
     for (&[_][]const u8{ "true", "True", "TRUE", "yes", "YES", "Yes", "1", "on", "ON", "On" }) |s| {

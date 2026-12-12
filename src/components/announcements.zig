@@ -73,9 +73,7 @@ const PendingNotification = struct {
     params: std.json.Value,
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const AnnouncementsCtx = struct {
     clock_io: std.Io,
@@ -634,9 +632,7 @@ fn floatMember(v: std.json.Value, key: []const u8) ?f64 {
     };
 }
 
-// ---------------------------------------------------------------------------
-// Background refresh timer
-// ---------------------------------------------------------------------------
+// --- Background refresh timer ---
 
 /// True if a stored entry is dismissed with a `dismiss_wake` time at/<= `now`.
 /// Pure; the unit of wake detection.
@@ -751,17 +747,13 @@ fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Namespace constants
-// ---------------------------------------------------------------------------
+// --- Namespace constants ---
 
 pub const ns_entries: [:0]const u8 = "announcements";
 const ns_moonraker: [:0]const u8 = "moonraker";
 const stored_feeds_key = "announcements.stored_feeds";
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/announcements/list
 pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -833,9 +825,7 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     return .{ .object = result };
 }
 
-// ---------------------------------------------------------------------------
-// Notification emission
-// ---------------------------------------------------------------------------
+// --- Notification emission ---
 
 /// Emit `notify_announcement_dismissed` for a single entry.
 fn emitAnnouncementDismissed(ctx: *AnnouncementsCtx, alloc: std.mem.Allocator, entry_id: []const u8) void {
@@ -922,9 +912,7 @@ fn pruneEntriesByFeed(c: *AnnouncementsCtx, alloc: std.mem.Allocator, feed_name:
     return removed;
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 //
 // Endpoint mapping (from announcements.py):
 //   /server/announcements/list    GET       → "server.announcements.list"
@@ -987,9 +975,7 @@ fn handleFeedDispatchMulti(ctx: *anyopaque, params: std.json.Value, alloc: std.m
     return handlePostFeed(ctx, params, alloc);
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 
@@ -1044,9 +1030,7 @@ fn insertEntry(mem: *MemStore, alloc: std.mem.Allocator, key: []const u8, entry_
     try ns.data.put(mem.alloc, try mem.alloc.dupe(u8, key), v.value);
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
+// --- Unit tests ---
 
 test "handleListFeeds: returns built-in feeds" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1463,9 +1447,7 @@ test "registerAnnouncements: wires expected routes and JSON-RPC methods" {
     try testing.expect(d.methods.get("server.announcements.feeds") != null);
 }
 
-// ---------------------------------------------------------------------------
-// Background refresh timer tests
-// ---------------------------------------------------------------------------
+// --- Background refresh timer tests ---
 
 test "deinit: without a refresh worker it still marks the context stopped" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1545,9 +1527,7 @@ test "announcementsRefreshTimerThread: returns at once when stopped or without i
     try testing.expect(entry.object.get("dismissed").?.bool);
 }
 
-// ---------------------------------------------------------------------------
-// Fuzz tests
-// ---------------------------------------------------------------------------
+// --- Fuzz tests ---
 
 test "fuzz handleList: never panics on arbitrary params" {
     try testing.fuzz({}, struct {
@@ -1861,9 +1841,7 @@ test "fuzz handleFeedDispatchMulti: never panics" {
         }
     }.run, .{});
 }
-// ---------------------------------------------------------------------------
-// Feed refresh, notification payloads and wake timers
-// ---------------------------------------------------------------------------
+// --- Feed refresh, notification payloads and wake timers ---
 
 /// A store, a bus with one recorded connection, and a context with io wired
 /// and Moonlight fetches off. Initialise in place: members point at each other.

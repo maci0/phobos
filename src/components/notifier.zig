@@ -19,9 +19,7 @@ const jv = @import("../json/value.zig");
 
 const Registry = registry.Registry;
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// One `[notifier <name>]` section as read from the config. Slices are borrowed.
 pub const Config = struct {
@@ -96,9 +94,7 @@ fn optString(s: ?[]const u8) std.json.Value {
     return if (s) |v| .{ .string = v } else .null;
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/notifiers/list → {"notifiers": [...]}
 pub fn handleNotifierList(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -143,9 +139,7 @@ pub fn handleNotifierTest(ctx_ptr: *anyopaque, params: std.json.Value, _: std.me
     return error.NotFound;
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerNotifier(reg: *Registry, ctx: *NotifierCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -166,9 +160,7 @@ pub fn registerNotifier(reg: *Registry, ctx: *NotifierCtx) !void {
     try reg.dispatcher.register("notify", c, handleNotifierTest);
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

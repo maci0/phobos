@@ -332,9 +332,7 @@ fn hasDotDot(path: []const u8) bool {
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/analysis/status
 pub fn handleStatus(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -487,9 +485,7 @@ pub fn handleDumpConfig(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     return .{ .object = result };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerAnalysis(reg: *Registry, ctx: *AnalysisCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -499,9 +495,7 @@ pub fn registerAnalysis(reg: *Registry, ctx: *AnalysisCtx) !void {
     try reg.registerEndpoint(.{ .path = "/server/analysis/dump_config", .methods = &.{.POST} }, c, handleDumpConfig);
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

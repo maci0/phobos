@@ -49,9 +49,7 @@ pub const Feed = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Tokeniser
-// ---------------------------------------------------------------------------
+// --- Tokeniser ---
 
 const TokenType = enum {
     start_tag, // <tag>
@@ -128,9 +126,7 @@ const Tokenizer = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// RSS 2.0 parser
-// ---------------------------------------------------------------------------
+// --- RSS 2.0 parser ---
 
 /// Recognised element names inside <item>. Names match `RssItem` fields
 /// except `pubdate`, which becomes `RssItem.date`.
@@ -258,9 +254,7 @@ fn decodeEntity(name: []const u8, buf: *[4]u8) ?[]const u8 {
     return buf[0..n];
 }
 
-// ---------------------------------------------------------------------------
-// RFC 2822 date parser
-// ---------------------------------------------------------------------------
+// --- RFC 2822 date parser ---
 
 const epoch = std.time.epoch;
 const DAY_NAMES = [_][]const u8{ "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
@@ -373,9 +367,7 @@ fn unixFromFields(year: epoch.Year, month: epoch.Month, day: u32, hour: u32, min
     return @floatFromInt(days * epoch.secs_per_day + hour * 3600 + min * 60 + sec);
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

@@ -43,9 +43,7 @@ const Registry = registry.Registry;
 const DataStore = ds.DataStore;
 const NotifyBus = notify.NotifyBus;
 
-// ---------------------------------------------------------------------------
-// Base totals (mirrors history.py BASE_TOTALS)
-// ---------------------------------------------------------------------------
+// --- Base totals (mirrors history.py BASE_TOTALS) ---
 
 pub const base_totals_keys = [_][]const u8{
     "total_jobs",
@@ -56,9 +54,7 @@ pub const base_totals_keys = [_][]const u8{
     "longest_print",
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// Reporting strategy for an auxiliary history field (Moonraker HistoryFieldData).
 pub const AuxStrategy = enum {
@@ -821,17 +817,13 @@ pub const HistoryCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Namespace constants
-// ---------------------------------------------------------------------------
+// --- Namespace constants ---
 
 pub const ns_history: [:0]const u8 = "history";
 pub const ns_totals: [:0]const u8 = "history_totals";
 pub const totals_key = "totals";
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+// --- Helpers ---
 
 /// Build a base-totals JSON object (zero-valued).
 fn buildBaseTotals(alloc: std.mem.Allocator) !std.json.Value {
@@ -919,9 +911,7 @@ fn prepJob(c: *const HistoryCtx, alloc: std.mem.Allocator, job_val: std.json.Val
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/history/list
 pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -1121,9 +1111,7 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// Notification emission
-// ---------------------------------------------------------------------------
+// --- Notification emission ---
 
 /// Emit `notify_history_changed` with the given action and job payload.
 /// Uses emitLocked — handlers run under the held Core lock.
@@ -1148,9 +1136,7 @@ fn emitHistoryChanged(ctx: *HistoryCtx, alloc: std.mem.Allocator, action: []cons
         std.log.warn("history_changed notification failed ({s}): {s}", .{ action, @errorName(err) });
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 //
 // Endpoint mapping:
 //   /server/history/list        GET only      → "server.history.list"
@@ -1187,9 +1173,7 @@ pub fn registerHistory(reg: *Registry, ctx: *HistoryCtx) !void {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 
@@ -1585,9 +1569,7 @@ fn insertJob(mem: *MemStore, alloc: std.mem.Allocator, key: []const u8, job_json
     try ns.data.put(mem.alloc, try mem.alloc.dupe(u8, key), v.value);
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
+// --- Unit tests ---
 
 test "history pages retain only requested job metadata" {
     var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
@@ -1935,9 +1917,7 @@ test "registerHistory: wires expected routes and JSON-RPC methods" {
     try testing.expect(d.methods.get("server.history.delete_job") != null);
 }
 
-// ---------------------------------------------------------------------------
-// Live job tracking tests (onJobStateChanged → addJob / finishJob)
-// ---------------------------------------------------------------------------
+// --- Live job tracking tests (onJobStateChanged → addJob / finishJob) ---
 
 const JobEvent = enum {
     standby,
@@ -2682,9 +2662,7 @@ test "fuzz onJobStateChanged: never panics on arbitrary state transitions" {
     }.run, .{});
 }
 
-// ---------------------------------------------------------------------------
-// Fuzz tests (handlers)
-// ---------------------------------------------------------------------------
+// --- Fuzz tests (handlers) ---
 
 test "fuzz handleList: never panics on arbitrary params" {
     try testing.fuzz({}, struct {

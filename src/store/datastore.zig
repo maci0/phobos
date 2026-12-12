@@ -287,9 +287,7 @@ pub fn deletePath(
     }
 }
 
-// ---------------------------------------------------------------------------
-// DataStore interface (vtable)
-// ---------------------------------------------------------------------------
+// --- DataStore interface (vtable) ---
 
 /// A DataStore is a backend-agnostic handle to a namespaced JSON store. Each
 /// backend (SQLite / file) provides one via `dataStore()`. All ops allocate
@@ -390,9 +388,7 @@ pub const DataStore = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

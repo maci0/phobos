@@ -1114,31 +1114,12 @@ fn delayedSnapshot(self: *Timelapse, a: Allocator, s: Settings, output: Io.File)
     try self.snapshot(self.snapshot_ctx, a, self.io, s.snapshoturl, output);
 }
 fn downloadSnapshot(_: ?*anyopaque, a: Allocator, io: Io, url: []const u8, output: Io.File) !void {
-    var client: std.http.Client = .{ .allocator = a, .io = io };
-    defer client.deinit();
-    var req = try client.request(.GET, try std.Uri.parse(url), .{ .headers = http_get.identity_headers, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
-    defer req.deinit();
-    req.accept_encoding = http_get.identity_only;
-    try req.sendBodiless();
-    var head: [8192]u8 = undefined;
-    var response = try req.receiveHead(&head);
-    if (response.head.status.class() != .success) return error.HttpStatus;
-    var transfer: [16384]u8 = undefined;
-    const reader = response.reader(&transfer);
-    var limited = reader.limited(.limited(max_snapshot_bytes), &.{});
-    var output_buffer: [32768]u8 = undefined;
-    var writer = output.writer(io, &output_buffer);
-    const size = try limited.interface.streamRemaining(&writer.interface);
-    if (size == 0) return error.InvalidSnapshot;
-    _ = reader.takeByte() catch |err| switch (err) {
-        error.EndOfStream => {
-            try writer.end();
-            try output.sync(io);
-            return;
-        },
-        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+    _ = http_get.downloadToFile(io, a, url, max_snapshot_bytes, output, true) catch |err| switch (err) {
+        error.HttpStatus => return error.HttpStatus,
+        error.Empty => return error.InvalidSnapshot,
+        error.TooLarge => return error.SnapshotTooLarge,
+        else => return err,
     };
-    return error.SnapshotTooLarge;
 }
 extern "c" fn phobos_local_strftime(seconds: i64, buffer: [*]u8, capacity: usize, format: [*:0]const u8) usize;
 

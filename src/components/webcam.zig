@@ -55,9 +55,7 @@ const Registry = registry.Registry;
 const DataStore = ds.DataStore;
 const NotifyBus = notify.NotifyBus;
 
-// ---------------------------------------------------------------------------
-// Webcam record (mirrors WebCam fields)
-// ---------------------------------------------------------------------------
+// --- Webcam record (mirrors WebCam fields) ---
 
 pub const Webcam = struct {
     // API field names (as returned by as_dict)
@@ -143,9 +141,7 @@ pub const Webcam = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// CAM_FIELDS mapping (API field → DB field, from webcam.py)
-// ---------------------------------------------------------------------------
+// --- CAM_FIELDS mapping (API field → DB field, from webcam.py) ---
 
 // Maps API field name → DB (camelCase) field name for persistence.
 // Extra fields (location, rotation, extra_data) stored directly.
@@ -168,9 +164,7 @@ const cam_fields = [_]CamFieldMapping{
     .{ .api = "icon", .db = "icon" },
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// Moonraker `uuid.uuid5(instance_uuid, "moonraker.webcam.<name>")`.
 /// `instance_uuid` is 32 hex chars or a dashed UUID. The result is the
@@ -492,9 +486,7 @@ pub const WebcamCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// DB serialization helpers (CAM_FIELDS mapping)
-// ---------------------------------------------------------------------------
+// --- DB serialization helpers (CAM_FIELDS mapping) ---
 
 /// Convert a Webcam to its DB representation (camelCase keys, matches _save_cam).
 fn toDbValue(alloc: std.mem.Allocator, cam: *const Webcam) !std.json.Value {
@@ -587,9 +579,7 @@ fn freeWebcam(alloc: std.mem.Allocator, cam: *Webcam) void {
     jv.free(alloc, .{ .object = cam.extra_data });
 }
 
-// ---------------------------------------------------------------------------
-// Parameter helpers
-// ---------------------------------------------------------------------------
+// --- Parameter helpers ---
 
 /// `extra_data`: Moonraker `get("extra_data", {})`. Phobos stores an object,
 /// so another type is rejected. Absent → empty.
@@ -598,9 +588,7 @@ fn getOptObj(params: std.json.Value, field: []const u8) error{InvalidParams}!std
     return if (v == .object) v.object else error.InvalidParams;
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/webcams/list → {"webcams": [...]}
 pub fn handleWebcamList(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -895,9 +883,7 @@ pub fn handleWebcamTest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     return .{ .object = result };
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
+// --- Internal helpers ---
 
 /// Moonraker `_lookup_camera`: a `uid` param must name an existing webcam
 /// (else 404); otherwise `name` selects one (null when absent from the table).
@@ -959,9 +945,7 @@ fn updateCamFromParams(c: *WebcamCtx, cam: *Webcam, params: std.json.Value) !voi
     }
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerWebcam(reg: *Registry, ctx: *WebcamCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -1000,9 +984,7 @@ pub fn registerWebcam(reg: *Registry, ctx: *WebcamCtx) !void {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 const ds_mod = @import("../store/datastore.zig");

@@ -110,9 +110,7 @@ pub const OctoPrintCtx = struct {
 /// print_stats states with an OctoPrint mapping; anything else is `other`.
 const PrintState = enum { standby, printing, paused, complete, other };
 
-// ---------------------------------------------------------------------------
-// Handlers (wrap_result = false: raw object is the body)
-// ---------------------------------------------------------------------------
+// --- Handlers (wrap_result = false: raw object is the body) ---
 
 /// GET /api/version → {server, api, text}
 pub fn handleVersion(_: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -376,9 +374,7 @@ pub fn handleSelectFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     return .null;
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerOctoPrint(reg: *Registry, ctx: *OctoPrintCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -416,9 +412,7 @@ pub fn registerOctoPrint(reg: *Registry, ctx: *OctoPrintCtx) !void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

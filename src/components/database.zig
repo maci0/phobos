@@ -46,9 +46,7 @@ const clock_util = @import("../util/clock.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const authorization = @import("authorization.zig");
 
-// ---------------------------------------------------------------------------
-// Namespace access policy (mirrors database.py defaults)
-// ---------------------------------------------------------------------------
+// --- Namespace access policy (mirrors database.py defaults) ---
 
 /// Namespaces with NO API access whatsoever (read or write). Not configurable
 /// through the public API. Mirrors database.py `forbidden_namespaces`.
@@ -72,9 +70,7 @@ pub fn isProtected(namespace: []const u8) bool {
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Context passed to every handler
-// ---------------------------------------------------------------------------
+// --- Context passed to every handler ---
 
 pub const DbCtx = struct {
     store: DataStore,
@@ -124,6 +120,16 @@ pub const DbCtx = struct {
     }
 };
 
+/// Credential namespaces refuse every route; on public routes forbidden
+/// (and, for writes, protected) namespaces refuse too. Debug routes skip
+/// the second check only.
+fn requireNamespaceAccess(c: *DbCtx, alloc: std.mem.Allocator, namespace: []const u8, is_debug: bool, check_protected: bool) !void {
+    if (isCredentialNamespace(namespace)) return error.Forbidden;
+    if (is_debug) return;
+    if (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace)) return error.Forbidden;
+    if (check_protected and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace))) return error.Forbidden;
+}
+
 fn namespaceListed(c: *DbCtx, alloc: std.mem.Allocator, policy: []const u8, namespace: []const u8) !bool {
     const names = (try c.store.getItem(alloc, "database", policy)) orelse return false;
     if (names != .array) return false;
@@ -133,9 +139,7 @@ fn namespaceListed(c: *DbCtx, alloc: std.mem.Allocator, policy: []const u8, name
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Response builders
-// ---------------------------------------------------------------------------
+// --- Response builders ---
 
 fn buildListResponse(
     alloc: std.mem.Allocator,
@@ -168,9 +172,7 @@ fn buildItemResponse(
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// /server/database/list (GET)
-// ---------------------------------------------------------------------------
+// --- /server/database/list (GET) ---
 
 pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
@@ -261,8 +263,7 @@ fn handleItemGet(
     is_debug: bool,
 ) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
-    if (isCredentialNamespace(namespace)) return error.Forbidden;
-    if (!is_debug and (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace))) return error.Forbidden;
+    try requireNamespaceAccess(c, alloc, namespace, is_debug, false);
 
     const key = (try webreq.optional(std.json.Value, params, "key")) orelse .null;
     const ns_z = try alloc.dupeSentinel(u8, namespace, 0);
@@ -314,9 +315,7 @@ fn handleItemPost(
     is_debug: bool,
 ) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
-    if (isCredentialNamespace(namespace)) return error.Forbidden;
-    if (!is_debug and (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace))) return error.Forbidden;
-    if (!is_debug and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace))) return error.Forbidden;
+    try requireNamespaceAccess(c, alloc, namespace, is_debug, true);
 
     const key = try webreq.required(std.json.Value, params, "key");
     var segments: [ds.max_key_segments][]const u8 = undefined;
@@ -355,9 +354,7 @@ fn handleItemDelete(
     is_debug: bool,
 ) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
-    if (isCredentialNamespace(namespace)) return error.Forbidden;
-    if (!is_debug and (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace))) return error.Forbidden;
-    if (!is_debug and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace))) return error.Forbidden;
+    try requireNamespaceAccess(c, alloc, namespace, is_debug, true);
 
     const key = try webreq.required(std.json.Value, params, "key");
     var segments: [ds.max_key_segments][]const u8 = undefined;
@@ -396,9 +393,7 @@ fn requestKey(value: std.json.Value, segments: *[ds.max_key_segments][]const u8)
     return key;
 }
 
-// ---------------------------------------------------------------------------
-// /debug/database/table (GET)
-// ---------------------------------------------------------------------------
+// --- /debug/database/table (GET) ---
 
 pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
@@ -481,9 +476,7 @@ fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, 
     return error.PrinterBusy;
 }
 
-// ---------------------------------------------------------------------------
-// /server/database/compact (POST)
-// ---------------------------------------------------------------------------
+// --- /server/database/compact (POST) ---
 
 /// Destructive database-lifecycle operations (delete backup, restore,
 /// compact) require a privileged principal (shared API key or trusted-IP
@@ -516,9 +509,7 @@ pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// /server/database/backup (POST + DELETE)
-// ---------------------------------------------------------------------------
+// --- /server/database/backup (POST + DELETE) ---
 
 pub fn handleBackup(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
@@ -780,9 +771,7 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// /server/database/restore (POST)
-// ---------------------------------------------------------------------------
+// --- /server/database/restore (POST) ---
 
 pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
@@ -813,9 +802,7 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 //
 // JSON-RPC naming strategy for /server/database/item:
 //
@@ -920,9 +907,7 @@ pub fn registerDatabase(reg: *Registry, ctx: *DbCtx) !void {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

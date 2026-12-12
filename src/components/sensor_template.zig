@@ -1033,9 +1033,7 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
     return error.EvalError;
 }
 
-// ---------------------------------------------------------------------------
-// Operators
-// ---------------------------------------------------------------------------
+// --- Operators ---
 
 /// Jinja/Python `**`. Exact i64 for non-negative integer exponents that
 /// fit; float otherwise (negative exponent, float operands). A negative
@@ -1168,9 +1166,7 @@ fn truthy(v: Value) bool {
     };
 }
 
-// ---------------------------------------------------------------------------
-// Value helpers
-// ---------------------------------------------------------------------------
+// --- Value helpers ---
 
 fn member(v: Value, name: []const u8) RenderError!Value {
     return switch (v) {

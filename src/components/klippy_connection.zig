@@ -59,9 +59,7 @@ pub fn klippyErrorMessage(response: std.json.Value) []const u8 {
     return if (raw.len == 0) "Malformed Klippy Response" else raw;
 }
 
-// ---------------------------------------------------------------------------
-// Klippy connection state
-// ---------------------------------------------------------------------------
+// --- Klippy connection state ---
 
 /// Moonraker's `KlippyState`, reported as `server.info` `klippy_state`.
 pub const State = enum {
@@ -265,9 +263,7 @@ const Bridge = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// Feather and other components handle Klippy remote methods through this.
 pub const RemoteHandler = *const fn (*anyopaque, std.mem.Allocator, []const u8, std.json.Value) anyerror!void;
@@ -474,9 +470,7 @@ pub const KlippyCtx = struct {
         klippy_side.cancel(io);
     }
 
-    // -----------------------------------------------------------------------
-    // Background task: connect, handshake, read, reconnect
-    // -----------------------------------------------------------------------
+    // --- Background task: connect, handshake, read, reconnect ---
 
     fn klippyTask(self: *KlippyCtx) void {
         const io = self.io.?;
@@ -525,9 +519,7 @@ pub const KlippyCtx = struct {
         if (s) |sock| sock.close(io);
     }
 
-    // -----------------------------------------------------------------------
-    // Handshake
-    // -----------------------------------------------------------------------
+    // --- Handshake ---
 
     /// Klippy handshake after the socket opens (Moonraker `_check_ready`):
     ///   1. `info` with `client_info` identifies phobos; poll `info` while
@@ -726,9 +718,7 @@ pub const KlippyCtx = struct {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Read loop and dispatch
-    // -----------------------------------------------------------------------
+    // --- Read loop and dispatch ---
 
     /// Handle one frame from Klippy. Method frames (status and gcode pushes,
     /// `call_remote_method`) run under Core; Moonraker sends no reply to them.
@@ -867,9 +857,7 @@ pub const KlippyCtx = struct {
         try self.bus.emitLocked(io, notify.names.gcode_response, .{ .array = arr });
     }
 
-    // -----------------------------------------------------------------------
-    // I/O primitives
-    // -----------------------------------------------------------------------
+    // --- I/O primitives ---
 
     /// Write a framed message to the Klippy socket.
     fn writeFrame(self: *KlippyCtx, io: std.Io, payload: []const u8) !void {
@@ -1143,9 +1131,7 @@ pub const KlippyCtx = struct {
         return changed;
     }
 
-    // -----------------------------------------------------------------------
-    // Moonraker server events (Core held)
-    // -----------------------------------------------------------------------
+    // --- Moonraker server events (Core held) ---
 
     /// `server:klippy_disconnect`: notify clients, mark the active job errored
     /// and finish it as `klippy_disconnect`.

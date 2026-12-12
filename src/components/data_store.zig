@@ -30,9 +30,7 @@ const registry = @import("../server/registry.zig");
 
 const Registry = registry.Registry;
 
-// ---------------------------------------------------------------------------
-// Gcode Store entry (matches data_store.py GCodeStore deque element)
-// ---------------------------------------------------------------------------
+// --- Gcode Store entry (matches data_store.py GCodeStore deque element) ---
 
 /// Hard ceiling for `[data_store] gcode_store_size` / `temperature_store_size`.
 /// Config is operator-trusted, but a typo'd huge value (or a cast that lands
@@ -53,9 +51,7 @@ pub const GcodeEntry = struct {
     type: GcodeEntryType,
 };
 
-// ---------------------------------------------------------------------------
-// Bounded ring-buffer for gcode entries
-// ---------------------------------------------------------------------------
+// --- Bounded ring-buffer for gcode entries ---
 
 /// Bounded ring-buffer of GcodeEntry. Entries are heap-allocated (message
 /// strings duplicated). Evicts oldest when full, matching Python's deque(maxlen=N).
@@ -96,9 +92,7 @@ pub const GcodeRingBuffer = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// Capacity of each per-field temperature store (about 20 minutes at 1 Hz).
 pub const temp_store_size = 1200;
@@ -357,9 +351,7 @@ pub const DataStoreCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/gcode_store → {"gcode_store": [...]}
 pub fn handleGcodeStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -450,9 +442,7 @@ fn putRing(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, 
     try obj.put(alloc, key, .{ .array = arr });
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerDataStore(reg: *Registry, ctx: *DataStoreCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -469,9 +459,7 @@ pub fn registerDataStore(reg: *Registry, ctx: *DataStoreCtx) !void {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

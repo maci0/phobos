@@ -52,9 +52,7 @@ pub const max_parameters: usize = 64;
 /// pre-allocate gigabytes (same bound as `[data_store]` sizes).
 pub const max_store_size: usize = 1_000_000;
 
-// ---------------------------------------------------------------------------
-// Sensor state
-// ---------------------------------------------------------------------------
+// --- Sensor state ---
 
 /// `[sensor <id>]` options. Strings are borrowed for the `addSensor` call.
 pub const SensorConfig = struct {
@@ -313,9 +311,7 @@ pub const Sensor = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const SensorCtx = struct {
     gpa: std.mem.Allocator,
@@ -601,9 +597,7 @@ pub const SensorCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/sensors/list → {"sensors": {<id>: {sensor_info}, ...}}
 pub fn handleSensorList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -673,9 +667,7 @@ pub fn handleSensorMeasurements(ctx_ptr: *anyopaque, params: std.json.Value, all
     return .{ .object = out };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerSensor(reg: *Registry, ctx: *SensorCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -697,9 +689,7 @@ pub fn registerSensor(reg: *Registry, ctx: *SensorCtx) !void {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

@@ -70,9 +70,7 @@ const clock = @import("../util/clock.zig");
 const Registry = registry.Registry;
 const Dir = std.Io.Dir;
 
-// ---------------------------------------------------------------------------
-// Roots
-// ---------------------------------------------------------------------------
+// --- Roots ---
 
 pub const Root = file_roots.Root;
 pub const pathExcluded = file_roots.pathExcluded;
@@ -91,9 +89,7 @@ fn isGcodeExt(name: []const u8) bool {
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// Cached parsed gcode metadata, validated by (size, mtime). Each entry owns an
 /// arena holding its deep-copied value, so eviction is a single arena.deinit().
@@ -486,9 +482,7 @@ pub const FileCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Path resolution (SECURITY CRITICAL)
-// ---------------------------------------------------------------------------
+// --- Path resolution (SECURITY CRITICAL) ---
 
 pub const ResolveError = error{
     InvalidParams,
@@ -842,9 +836,7 @@ pub fn resolveRequestPath(
     return .{ .root = root, .rel = rel, .abs = abs };
 }
 
-// ---------------------------------------------------------------------------
-// stat helpers
-// ---------------------------------------------------------------------------
+// --- stat helpers ---
 
 /// mtime in fractional seconds (Moonraker reports st_mtime as a float).
 fn mtimeSecs(st: std.Io.File.Stat) f64 {
@@ -870,9 +862,7 @@ fn buildPathInfo(alloc: std.mem.Allocator, st: ?std.Io.File.Stat, permissions: [
 
 const StatKind = enum { file, dir, other, missing };
 
-// ---------------------------------------------------------------------------
-// notify_filelist_changed emission
-// ---------------------------------------------------------------------------
+// --- notify_filelist_changed emission ---
 
 pub const SourceItem = file_roots.SourceItem;
 
@@ -923,9 +913,7 @@ fn emitFilelistChanged(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, noti
         std.log.warn("filelist_changed notification failed: {s}", .{@errorName(err)});
 }
 
-// ---------------------------------------------------------------------------
-// GET /server/files/roots → server.files.roots
-// ---------------------------------------------------------------------------
+// --- GET /server/files/roots → server.files.roots ---
 
 pub fn handleRoots(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
@@ -940,9 +928,7 @@ pub fn handleRoots(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloca
     return .{ .array = arr };
 }
 
-// ---------------------------------------------------------------------------
-// GET /server/files/list → server.files.list
-// ---------------------------------------------------------------------------
+// --- GET /server/files/list → server.files.list ---
 // Flat recursive file list for a root. Each entry:
 //   { "path": <rel>, "modified": <mtime>, "size": <bytes>, "permissions": <p> }
 
@@ -1112,9 +1098,7 @@ pub fn availableBytes(dir: Dir) !u64 {
     return available;
 }
 
-// ---------------------------------------------------------------------------
-// POST /server/files/directory (mkdir)
-// ---------------------------------------------------------------------------
+// --- POST /server/files/directory (mkdir) ---
 
 pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
@@ -1139,9 +1123,7 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     return info;
 }
 
-// ---------------------------------------------------------------------------
-// DELETE /server/files/directory (rmdir, optional recursive force)
-// ---------------------------------------------------------------------------
+// --- DELETE /server/files/directory (rmdir, optional recursive force) ---
 
 pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
@@ -1168,9 +1150,7 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     return info;
 }
 
-// ---------------------------------------------------------------------------
-// POST /server/files/move  and  POST /server/files/copy
-// ---------------------------------------------------------------------------
+// --- POST /server/files/move  and  POST /server/files/copy ---
 
 pub fn handleMove(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     return moveOrCopy(ctx_ptr, params, alloc, true);
@@ -1318,9 +1298,7 @@ pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8)
     return info;
 }
 
-// ---------------------------------------------------------------------------
-// GET /server/files/metadata → server.files.metadata
-// ---------------------------------------------------------------------------
+// --- GET /server/files/metadata → server.files.metadata ---
 // Returns cached stat-derived and parsed gcode metadata.
 
 pub fn handleMetadata(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -1466,9 +1444,7 @@ fn stableUuid(alloc: std.mem.Allocator, seed: []const u8) ![]const u8 {
     });
 }
 
-// ---------------------------------------------------------------------------
-// POST /server/files/metascan → server.files.metascan
-// ---------------------------------------------------------------------------
+// --- POST /server/files/metascan → server.files.metascan ---
 // Rebuild the metadata record from the file without consulting the cache
 // (after validating the file exists and is a gcode file).
 
@@ -1487,9 +1463,7 @@ pub fn handleMetascan(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     return value;
 }
 
-// ---------------------------------------------------------------------------
-// GET /server/files/thumbnails → server.files.thumbnails
-// ---------------------------------------------------------------------------
+// --- GET /server/files/thumbnails → server.files.thumbnails ---
 // Returns persisted thumbnail paths relative to the gcodes root.
 
 pub fn handleThumbnails(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -1512,9 +1486,7 @@ pub fn handleThumbnails(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     return thumbs;
 }
 
-// ---------------------------------------------------------------------------
-// POST /server/files/zip → server.files.zip
-// ---------------------------------------------------------------------------
+// --- POST /server/files/zip → server.files.zip ---
 // Archive creation uses a bounded source list and streaming native DEFLATE.
 // Like the pinned file_manager, selected directories include immediate files.
 
@@ -1671,9 +1643,7 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
     return .{ .object = out };
 }
 
-// ---------------------------------------------------------------------------
-// Upload result (used by transport/http upload wiring)
-// ---------------------------------------------------------------------------
+// --- Upload result (used by transport/http upload wiring) ---
 
 /// Build the upload response and emit notify_filelist_changed (create_file).
 /// Response shape mirrors Moonraker's `_finish_*_upload`:
@@ -1749,9 +1719,7 @@ fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.A
     }
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 //
 // JSON-RPC naming: /server/files/directory is registered RequestType.all() in
 // Moonraker which the baseline classifies as multi_verb=false → single method

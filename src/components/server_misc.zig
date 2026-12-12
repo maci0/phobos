@@ -20,15 +20,11 @@ const jv = @import("../json/value.zig");
 
 const Registry = registry.Registry;
 
-// ---------------------------------------------------------------------------
-// Context (stateless — both handlers are stubs)
-// ---------------------------------------------------------------------------
+// --- Context (stateless — both handlers are stubs) ---
 
 pub const ServerMiscCtx = struct {};
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// POST /server/restart → "ok"
 /// Moonraker returns the bare string "ok" (not an object), matching Python
@@ -67,9 +63,7 @@ pub fn handleLogsRollover(_: *anyopaque, params: std.json.Value, alloc: std.mem.
     return .{ .object = result };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerServerMisc(reg: *Registry, ctx: *ServerMiscCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -89,9 +83,7 @@ pub fn registerServerMisc(reg: *Registry, ctx: *ServerMiscCtx) !void {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

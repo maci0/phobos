@@ -174,9 +174,7 @@ pub const Config = struct {
     timeout: std.Io.Duration = default_timeout,
 };
 
-// ---------------------------------------------------------------------------
-// Strip state
-// ---------------------------------------------------------------------------
+// --- Strip state ---
 
 pub const Strip = struct {
     /// RGBW color size in bytes (matches Python _COLORSIZE = 4).
@@ -314,9 +312,7 @@ fn transmit(gpa: std.mem.Allocator, io: std.Io, transport: Transport, link: ?*Se
     }
 }
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const WledCtx = struct {
     gpa: std.mem.Allocator,
@@ -601,9 +597,7 @@ pub const WledCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Strip info shape
-// ---------------------------------------------------------------------------
+// --- Strip info shape ---
 
 /// Build the per-strip info object matching Strip.get_strip_info():
 ///   { strip, status, chain_count, preset, brightness, intensity, speed, error }
@@ -621,9 +615,7 @@ pub fn buildStripInfo(alloc: std.mem.Allocator, s: *const Strip) !std.json.Value
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// Action helpers
-// ---------------------------------------------------------------------------
+// --- Action helpers ---
 
 /// Moonraker _process_request: apply "status" | "on" | "off" | "toggle" |
 /// "control" to strip `name` (not borrowed from a strip).
@@ -647,9 +639,7 @@ fn processRequest(
     if (brightness != -1 or intensity != -1 or speed != -1) try ctx.wledControl(alloc, name, brightness, intensity, speed);
 }
 
-// ---------------------------------------------------------------------------
-// GET /machine/wled/strips → machine.wled.strips
-// ---------------------------------------------------------------------------
+// --- GET /machine/wled/strips → machine.wled.strips ---
 
 /// Returns `{ "strips": { "<name>": { strip_info }, ... } }`.
 /// Without configured strips, the inner map is empty.
@@ -722,9 +712,7 @@ pub fn handleSingleStrip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std
     return .{ .object = out };
 }
 
-// ---------------------------------------------------------------------------
-// Batch handlers
-// ---------------------------------------------------------------------------
+// --- Batch handlers ---
 
 fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, action: []const u8) anyerror!std.json.Value {
     const ctx: *WledCtx = @ptrCast(@alignCast(ctx_ptr));
@@ -771,9 +759,7 @@ pub fn handleBatchToggle(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std
     return handleBatch(ctx_ptr, params, alloc, "toggle");
 }
 
-// ---------------------------------------------------------------------------
-// Remote methods (JSON-RPC only, called from GCode macros)
-// ---------------------------------------------------------------------------
+// --- Remote methods (JSON-RPC only, called from GCode macros) ---
 
 /// Moonraker: set_wled_state(strip, state, preset, brightness, intensity, speed).
 /// Full control of WLED strip from GCode macros (SET_WLED_STATE).
@@ -839,9 +825,7 @@ pub fn handleSetWled(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     return .{ .object = out };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerWled(reg: *Registry, ctx: *WledCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);

@@ -76,9 +76,7 @@ fn localHour(seconds: i64) !i64 {
     return hour;
 }
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const UpdateCtx = struct {
     compatibility: @import("../compat.zig").Profile = .moonraker,
@@ -270,9 +268,7 @@ fn autoRefreshThread(ctx: *UpdateCtx) void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Git child-process helper
-// ---------------------------------------------------------------------------
+// --- Git child-process helper ---
 
 /// Kill bound for a local git command, in seconds (Moonraker `_run_git_cmd`).
 const git_local_timeout_s = 20;
@@ -391,9 +387,7 @@ fn gitReset(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ref: []
     return gitCheck(io, alloc, repo_path, &.{ "reset", "--hard", ref }, ctx);
 }
 
-// ---------------------------------------------------------------------------
-// Per-source status shape (get_update_status)
-// ---------------------------------------------------------------------------
+// --- Per-source status shape (get_update_status) ---
 
 /// Build the git_repo status shape: AppDeploy.get_update_status merged with
 /// GitDeploy.repo.get_repo_status. Every key Moonraker emits is present. When
@@ -731,9 +725,7 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
     return .{ .object = out };
 }
 
-// ---------------------------------------------------------------------------
-// Notification emission
-// ---------------------------------------------------------------------------
+// --- Notification emission ---
 
 /// Emit `notify_update_refreshed` with `[status_payload]` params. No-op when the
 /// bus or io is unavailable (unit tests). Takes Core: the status and refresh
@@ -794,9 +786,7 @@ fn nextProcId() i64 {
     return proc_counter.fetchAdd(1, .monotonic);
 }
 
-// ---------------------------------------------------------------------------
-// GET /machine/update/status → machine.update.status
-// ---------------------------------------------------------------------------
+// --- GET /machine/update/status → machine.update.status ---
 
 /// Returns the full version_info status payload. When `refresh` is true, runs
 /// `git fetch origin --prune` for each git_repo source with a live repo_path
@@ -825,9 +815,7 @@ pub fn handleStatus(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.
     return payload;
 }
 
-// ---------------------------------------------------------------------------
-// POST /machine/update/refresh → machine.update.refresh
-// ---------------------------------------------------------------------------
+// --- POST /machine/update/refresh → machine.update.refresh ---
 
 /// Refresh one source (when `name` is given) or all sources, then return the
 /// status payload and emit `notify_update_refreshed`. For git_repo sources with
@@ -950,9 +938,7 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
     return payload;
 }
 
-// ---------------------------------------------------------------------------
-// Update handlers
-// ---------------------------------------------------------------------------
+// --- Update handlers ---
 
 /// Send one `notify_update_response` line. Allocation failure drops the line;
 /// the handler's own result still reaches the client.
@@ -1260,9 +1246,7 @@ pub fn handleFull(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocat
     return runFullUpdate(ctx, alloc);
 }
 
-// ---------------------------------------------------------------------------
-// POST /machine/update/recover → machine.update.recover
-// ---------------------------------------------------------------------------
+// --- POST /machine/update/recover → machine.update.recover ---
 
 /// Recover a git source (`_handle_repo_recovery`). With io and a repo_path,
 /// a hard recover runs `git reset --hard HEAD` and `git clean -fd`; a soft one
@@ -1314,9 +1298,7 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
     try restartServices(ctx, alloc, src);
 }
 
-// ---------------------------------------------------------------------------
-// POST /machine/update/rollback → machine.update.rollback
-// ---------------------------------------------------------------------------
+// --- POST /machine/update/rollback → machine.update.rollback ---
 
 /// Roll a git source back (`_handle_rollback`): with io and a repo_path,
 /// `git reset --hard <rollback_ref>`. An empty `rollback_ref` runs nothing and
@@ -1382,9 +1364,7 @@ fn rollbackNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     try restartServices(ctx, alloc, src);
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 //
 // Every path is registered POST-only (except status which is GET-only), so each
 // derives a single dotted JSON-RPC method name matching Moonraker:

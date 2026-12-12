@@ -167,9 +167,7 @@ pub fn findTd1Devices(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8
     };
 }
 
-// ---------------------------------------------------------------------------
-// Connection
-// ---------------------------------------------------------------------------
+// --- Connection ---
 
 pub const Td1Connection = struct {
     serial_number: []const u8,
@@ -384,9 +382,7 @@ const DeviceReader = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const Td1Ctx = struct {
     clock_io: std.Io,
@@ -608,9 +604,7 @@ pub const Td1Ctx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// GET /machine/td1/data → machine.td1.data
-// ---------------------------------------------------------------------------
+// --- GET /machine/td1/data → machine.td1.data ---
 
 /// Returns the TD-1 device data map by iterating all tracked connections and
 /// calling getData() on each. Devices that haven't finished initializing
@@ -644,9 +638,7 @@ pub fn handleGetData(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     return .{ .object = out };
 }
 
-// ---------------------------------------------------------------------------
-// POST /machine/td1/reboot → machine.td1.reboot
-// ---------------------------------------------------------------------------
+// --- POST /machine/td1/reboot → machine.td1.reboot ---
 
 /// Ask the device's owned reader to complete its settings reboot handshake.
 /// Core is released while waiting. No board or host command is executed.
@@ -674,9 +666,7 @@ pub fn handleReboot(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.
     return .{ .object = out };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerTd1(reg: *Registry, ctx: *Td1Ctx) !void {
     const c: *anyopaque = @ptrCast(ctx);

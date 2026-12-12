@@ -681,9 +681,7 @@ test "fuzz_testserver: arbitrary paths never crash the server, always JSON back"
     }.run, .{});
 }
 
-// ---------------------------------------------------------------------------
-// Database component integration tests
-// ---------------------------------------------------------------------------
+// --- Database component integration tests ---
 
 test "database: GET /server/database/list returns namespaces and backups" {
     const alloc = std.testing.allocator;
@@ -842,9 +840,7 @@ test "database: POST /server/database/compact returns previous_size and new_size
     try std.testing.expect(result.get("old_size") == null);
 }
 
-// ---------------------------------------------------------------------------
-// Data store component integration tests
-// ---------------------------------------------------------------------------
+// --- Data store component integration tests ---
 
 test "data_store: GET /server/gcode_store returns gcode_store array" {
     const alloc = std.testing.allocator;
@@ -904,9 +900,7 @@ test "REST and JSON-RPC preserve public missing-argument and namespace messages"
     }
 }
 
-// ---------------------------------------------------------------------------
-// Server misc integration tests
-// ---------------------------------------------------------------------------
+// --- Server misc integration tests ---
 
 test "server_misc: POST /server/restart returns ok" {
     const alloc = std.testing.allocator;
@@ -939,9 +933,7 @@ test "server_misc: POST /server/logs/rollover returns rolled_over and failed" {
     try std.testing.expectEqualStrings("Unable to detect Klipper Service, cannot perform manual rollover", failed.get("klipper").?.string);
 }
 
-// ---------------------------------------------------------------------------
-// Notifier integration tests
-// ---------------------------------------------------------------------------
+// --- Notifier integration tests ---
 
 test "notifier: GET /server/notifiers/list returns empty notifiers array" {
     const alloc = std.testing.allocator;
@@ -957,9 +949,7 @@ test "notifier: GET /server/notifiers/list returns empty notifiers array" {
     try std.testing.expectEqual(@as(usize, 0), result.get("notifiers").?.array.items.len);
 }
 
-// ---------------------------------------------------------------------------
-// Webcam integration tests
-// ---------------------------------------------------------------------------
+// --- Webcam integration tests ---
 
 test "webcam: GET /server/webcams/list returns empty webcams array" {
     const alloc = std.testing.allocator;
@@ -993,9 +983,7 @@ test "webcam: POST /server/webcams/item creates webcam (HTTP)" {
     try std.testing.expectEqualStrings("http://localhost/stream", webcam.get("stream_url").?.string);
 }
 
-// ---------------------------------------------------------------------------
-// Sensor integration tests
-// ---------------------------------------------------------------------------
+// --- Sensor integration tests ---
 
 test "sensor: GET /server/sensors/list returns empty sensors object" {
     const alloc = std.testing.allocator;
@@ -1040,9 +1028,7 @@ test "sensor: GET /server/sensors/measurements returns empty object (no sensors)
     try std.testing.expect(result == .object);
 }
 
-// ---------------------------------------------------------------------------
-// Authorization (access.*) integration tests — full socket → auth path
-// ---------------------------------------------------------------------------
+// --- Authorization (access.*) integration tests — full socket → auth path ---
 
 test "access: GET /access/info is reachable without auth and has the shape" {
     const alloc = std.testing.allocator;
@@ -1657,9 +1643,7 @@ test "files: path escape attempt is rejected (403/400 error envelope)" {
     try std.testing.expect(std.mem.find(u8, body, "root:") == null);
 }
 
-// ---------------------------------------------------------------------------
-// Machine (machine.* + machine.proc_stats) integration tests — full socket path.
-// ---------------------------------------------------------------------------
+// --- Machine (machine.* + machine.proc_stats) integration tests — full socket path. ---
 
 test "machine: GET /machine/system_info returns full system_info shape with real cpu/distro" {
     const alloc = std.testing.allocator;
@@ -1817,9 +1801,7 @@ test "machine: GET /machine/peripherals/* return correct list shapes" {
     try std.testing.expect(cp.value.object.get("result").?.object.get("can_uuids").? == .array);
 }
 
-// ---------------------------------------------------------------------------
-// Update manager (machine.update.*) integration tests — full socket path.
-// ---------------------------------------------------------------------------
+// --- Update manager (machine.update.*) integration tests — full socket path. ---
 
 test "update: GET /machine/update/status returns version_info with configured sources" {
     const alloc = std.testing.allocator;
@@ -1960,9 +1942,7 @@ test "update: recover (git source) and rollback ack ok; recover non-git errors" 
     try std.testing.expect(std.mem.find(u8, bad, "\"error\"") != null);
 }
 
-// ---------------------------------------------------------------------------
-// Power device (machine.device_power.*) integration tests
-// ---------------------------------------------------------------------------
+// --- Power device (machine.device_power.*) integration tests ---
 
 test "power: GET /machine/device_power/devices returns empty list (no configured devices)" {
     const alloc = std.testing.allocator;
@@ -2069,9 +2049,7 @@ test "power: POST device action=on/toggle toggles state and emits notify_power_c
     try std.testing.expectEqualStrings("off", tr.object.get("test_psu").?.string);
 }
 
-// ---------------------------------------------------------------------------
-// WLED (machine.wled.*) integration tests
-// ---------------------------------------------------------------------------
+// --- WLED (machine.wled.*) integration tests ---
 
 test "wled: GET /machine/wled/strips returns empty strips map (no configured strips)" {
     const alloc = std.testing.allocator;
@@ -2159,9 +2137,7 @@ test "wled: on/off/toggle batch and single strip endpoints work correctly" {
     try std.testing.expectEqualStrings("on", tp.value.object.get("result").?.object.get("test_strip").?.object.get("status").?.string);
 }
 
-// ---------------------------------------------------------------------------
-// TD-1 (machine.td1.*) integration tests
-// ---------------------------------------------------------------------------
+// --- TD-1 (machine.td1.*) integration tests ---
 
 test "td1: GET /machine/td1/data returns status=ok and empty devices (no hardware)" {
     const alloc = std.testing.allocator;
@@ -2255,9 +2231,7 @@ test "printer: JSON-RPC printer.print.start returns code 503 with exact message"
     try std.testing.expectEqual(@as(i64, 9), p.value.object.get("id").?.integer);
 }
 
-// ---------------------------------------------------------------------------
-// Printer (printer.*) tests with Klippy simulator connected.
-// ---------------------------------------------------------------------------
+// --- Printer (printer.*) tests with Klippy simulator connected. ---
 
 /// Poll until the Klippy bridge reports connected, giving the background
 /// task time to complete the handshake. Returns true if connected within
@@ -2559,9 +2533,7 @@ test "printer: real Klippy proxies info/objects.list/objects.query" {
     }
 }
 
-// ---------------------------------------------------------------------------
-// /server/redirect (CORS redirect router route) integration tests.
-// ---------------------------------------------------------------------------
+// --- /server/redirect (CORS redirect router route) integration tests. ---
 
 test "redirect: no url argument returns 400 'No url argument provided'" {
     const alloc = std.testing.allocator;
@@ -2591,9 +2563,7 @@ test "redirect: url present is rejected (no CORS configured)" {
     try std.testing.expect(std.mem.find(u8, err.get("message").?.string, "Unauthorized URL redirect") != null);
 }
 
-// ---------------------------------------------------------------------------
-// OctoPrint compatibility (/api/*) integration tests.
-// ---------------------------------------------------------------------------
+// --- OctoPrint compatibility (/api/*) integration tests. ---
 
 test "octoprint: GET /api/version returns server/api/text (unwrapped)" {
     const alloc = std.testing.allocator;
@@ -2637,9 +2607,7 @@ test "octoprint: POST /api/login returns the _api user" {
     try std.testing.expectEqualStrings("_api", p.value.object.get("name").?.string);
 }
 
-// ---------------------------------------------------------------------------
-// Zeroconf SSDP integration test.
-// ---------------------------------------------------------------------------
+// --- Zeroconf SSDP integration test. ---
 
 test "zeroconf: GET /server/zeroconf/ssdp returns 404 (device not registered)" {
     const alloc = std.testing.allocator;

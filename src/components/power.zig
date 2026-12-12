@@ -141,9 +141,7 @@ fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http
     }
 }
 
-// ---------------------------------------------------------------------------
-// Device types (matches power.py dev_types)
-// ---------------------------------------------------------------------------
+// --- Device types (matches power.py dev_types) ---
 
 /// The only states a power device may report (see Device.state).
 fn validState(state: []const u8) bool {
@@ -223,9 +221,7 @@ pub const Device = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const PowerCtx = struct {
     gpa: std.mem.Allocator,
@@ -805,9 +801,7 @@ fn configFloat(cfg: *const Config, section: []const u8, option: []const u8, defa
     return value;
 }
 
-// ---------------------------------------------------------------------------
-// Device info shape
-// ---------------------------------------------------------------------------
+// --- Device info shape ---
 
 /// Build the per-device info object matching PowerDevice.get_device_info():
 ///   { device, status, locked_while_printing, type }
@@ -824,9 +818,7 @@ pub fn buildDeviceInfo(alloc: std.mem.Allocator, dev: *const Device) !std.json.V
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// Notification
-// ---------------------------------------------------------------------------
+// --- Notification ---
 
 /// Emit `notify_power_changed` with the device info payload.
 /// Uses emitLocked — handlers run under the held Core lock.
@@ -846,9 +838,7 @@ fn emitPowerChanged(ctx: *PowerCtx, alloc: std.mem.Allocator, dev: *const Device
         std.log.warn("power change notification failed for device '{s}': {s}", .{ dev.name, @errorName(err) });
 }
 
-// ---------------------------------------------------------------------------
-// Protocol helpers
-// ---------------------------------------------------------------------------
+// --- Protocol helpers ---
 
 /// on/off/status URLs for a protocol-specific HTTP power device. Strings are
 /// allocated in `alloc` (caller owns all three).
@@ -910,9 +900,7 @@ pub fn parseStatus(alloc: std.mem.Allocator, type_str: []const u8, body: []const
     return has_on;
 }
 
-// ---------------------------------------------------------------------------
-// State machine
-// ---------------------------------------------------------------------------
+// --- State machine ---
 
 /// Apply a power request ("on" | "off" | "toggle" | "status") to a device and
 /// return the resulting state (ctx-owned or a literal; caller must not free).
@@ -958,9 +946,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
     return (ctx.findDevice(name) orelse return error.NotFound).state;
 }
 
-// ---------------------------------------------------------------------------
-// GET /machine/device_power/devices → machine.device_power.devices
-// ---------------------------------------------------------------------------
+// --- GET /machine/device_power/devices → machine.device_power.devices ---
 
 /// Returns `{ "devices": [ { device, status, locked_while_printing, type, is_shutdown }, ... ] }`.
 /// Without configured devices the list is empty, matching Moonraker when no
@@ -1077,9 +1063,7 @@ pub fn handleOff(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
     return handleBatch(ctx_ptr, params, alloc, "off");
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerPower(reg: *Registry, ctx: *PowerCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);

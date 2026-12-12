@@ -118,9 +118,7 @@ pub fn parseFull(alloc: std.mem.Allocator, header: []const u8, footer: []const u
     return m;
 }
 
-// ---------------------------------------------------------------------------
-// Slicer-specific detection
-// ---------------------------------------------------------------------------
+// --- Slicer-specific detection ---
 
 const SlicerInfo = struct { name: []const u8, version: []const u8 };
 
@@ -226,9 +224,7 @@ fn detectIdeaMaker(text: []const u8) ?SlicerInfo {
     return SlicerInfo{ .name = "ideaMaker", .version = rest };
 }
 
-// ---------------------------------------------------------------------------
-// Value parsers
-// ---------------------------------------------------------------------------
+// --- Value parsers ---
 
 /// Scan for `;LAYER_COUNT:<int>` (Cura) or `; layer_count: <int>` (IceSL)
 /// or count `;LAYER_CHANGE` occurrences.
@@ -566,9 +562,7 @@ fn findMaxG1Z(text: []const u8) ?f64 {
     return max_z;
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+// --- Helpers ---
 
 fn scanLineEnd(text: []const u8, start: usize) usize {
     return std.mem.findAnyPos(u8, text, start, "\r\n") orelse text.len;
@@ -595,9 +589,7 @@ fn findFloatAfterPrefix(text: []const u8, prefix: []const u8) ?f64 {
     return std.fmt.parseFloat(f64, n) catch null;
 }
 
-// ---------------------------------------------------------------------------
-// Thumbnail parser
-// ---------------------------------------------------------------------------
+// --- Thumbnail parser ---
 
 /// Parse embedded base64 thumbnails from the standard Moonraker format:
 ///   ; thumbnail begin <W>x<H> <len>
@@ -1239,9 +1231,7 @@ test "fuzz parseFull: arbitrary header/footer never crash" {
     }.run, .{});
 }
 
-// ---------------------------------------------------------------------------
-// Fuzz tests
-// ---------------------------------------------------------------------------
+// --- Fuzz tests ---
 
 test "fuzz_parse: never crashes on arbitrary bytes" {
     try std.testing.fuzz({}, struct {

@@ -55,9 +55,7 @@ const Registry = registry.Registry;
 const NotifyBus = notify.NotifyBus;
 const Dir = std.Io.Dir;
 
-// ---------------------------------------------------------------------------
-// File paths (mirrors machine.py / proc_stats.py constants)
-// ---------------------------------------------------------------------------
+// --- File paths (mirrors machine.py / proc_stats.py constants) ---
 
 const CPUINFO_PATH = "/proc/cpuinfo";
 const MEMINFO_PATH = "/proc/meminfo";
@@ -131,9 +129,7 @@ const state_intern_map = blk: {
     break :blk std.StaticStringMap([]const u8).initComptime(kvs);
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// machine.* state. Mostly stateless; holds the sudo password (set via
 /// machine.sudo.password) and the live io used for reading /proc & /sys. io is
@@ -503,9 +499,7 @@ pub const MachineCtx = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Proc stat timer — periodic notify_proc_stat_update emission
-// ---------------------------------------------------------------------------
+// --- Proc stat timer — periodic notify_proc_stat_update emission ---
 
 /// Background thread spawned via std.Thread.spawn. Emits `notify_proc_stat_update`
 /// every second until `proc_stat_stop` is set.  First emission is immediate
@@ -686,9 +680,7 @@ fn buildMoonrakerStats(self: *MachineCtx, alloc: std.mem.Allocator, io: ?std.Io)
     return .{ .array = arr };
 }
 
-// ---------------------------------------------------------------------------
-// File reading helper
-// ---------------------------------------------------------------------------
+// --- File reading helper ---
 
 const max_file_bytes = 4 * 1024 * 1024;
 
@@ -1262,18 +1254,24 @@ pub fn buildAvailableServices(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.j
     ctx.lockServices();
     defer ctx.service_mutex.unlock(ctx.clock_io);
     try discoverServices(ctx, alloc);
-    // `services` is insertion-ordered (ArrayHashMap): replay must not depend
-    // on discovery order, so emit sorted names (DST).
+    const names = try sortedServiceNames(ctx, alloc);
+    defer alloc.free(names);
+    for (names) |name| try arr.append(.{ .string = try alloc.dupe(u8, name) });
+    return .{ .array = arr };
+}
+
+/// Sorted service names: insertion-ordered map would leak discovery
+/// order (DST). Caller holds the service lock.
+fn sortedServiceNames(ctx: *MachineCtx, alloc: std.mem.Allocator) ![][]const u8 {
     var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(alloc);
+    errdefer names.deinit(alloc);
     for (ctx.services.keys()) |name| try names.append(alloc, name);
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lessThan(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }
     }.lessThan);
-    for (names.items) |name| try arr.append(.{ .string = try alloc.dupe(u8, name) });
-    return .{ .array = arr };
+    return names.toOwnedSlice(alloc);
 }
 
 /// `service_state`: { name: { active_state, sub_state } } for every discovered
@@ -1286,16 +1284,9 @@ pub fn buildServiceState(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.V
     defer ctx.service_mutex.unlock(ctx.clock_io);
     try discoverServices(ctx, alloc);
     try refreshServiceStates(ctx, alloc, false);
-    // Sorted names: insertion-ordered map would leak discovery order (DST).
-    var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(alloc);
-    for (ctx.services.keys()) |name| try names.append(alloc, name);
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
-    for (names.items) |name| {
+    const names = try sortedServiceNames(ctx, alloc);
+    defer alloc.free(names);
+    for (names) |name| {
         const e = ctx.services.getPtr(name).?;
         var entry: std.json.ObjectMap = .empty;
         try entry.put(alloc, "active_state", .{ .string = e.active_state });

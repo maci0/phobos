@@ -52,6 +52,37 @@ pub fn requestToWriter(client: *http.Client, method: http.Method, url: []const u
     return requestToWriterRate(client, method, url, payload, headers, writer, null);
 }
 
+/// Stream a bounded GET body to `output` with identity encoding.
+/// Errors: HttpStatus on non-2xx, TooLarge past `max_bytes`, Empty on a
+/// zero-length body when `require_nonempty`.
+pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, max_bytes: usize, output: Io.File, require_nonempty: bool) !usize {
+    var client: http.Client = .{ .allocator = alloc, .io = io };
+    defer client.deinit();
+    var req = try client.request(.GET, try std.Uri.parse(url), .{ .headers = identity_headers, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
+    defer req.deinit();
+    req.accept_encoding = identity_only;
+    try req.sendBodiless();
+    var head: [8192]u8 = undefined;
+    var response = try req.receiveHead(&head);
+    if (response.head.status.class() != .success) return error.HttpStatus;
+    var transfer: [16384]u8 = undefined;
+    const reader = response.reader(&transfer);
+    var limited = reader.limited(.limited(max_bytes), &.{});
+    var output_buffer: [32768]u8 = undefined;
+    var writer = output.writer(io, &output_buffer);
+    const size = try limited.interface.streamRemaining(&writer.interface);
+    if (require_nonempty and size == 0) return error.Empty;
+    _ = reader.takeByte() catch |err| switch (err) {
+        error.EndOfStream => {
+            try writer.end();
+            try output.sync(io);
+            return size;
+        },
+        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+    };
+    return error.TooLarge;
+}
+
 /// `requestToWriter` plus GitHub rate-limit capture from the response head.
 pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []const u8, payload: ?[]const u8, headers: []const http.Header, writer: *Io.Writer, rate_out: ?*RateLimit) !http.Status {
     var req = try client.request(method, try std.Uri.parse(url), .{

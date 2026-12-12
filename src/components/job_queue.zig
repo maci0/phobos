@@ -47,9 +47,7 @@ const Registry = registry.Registry;
 const DataStore = ds.DataStore;
 const NotifyBus = notify.NotifyBus;
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 /// Function signature for dispatching a gcode request to Klippy.
 /// Set by app.zig after both JobQueueCtx and KlippyCtx are created.
@@ -471,16 +469,12 @@ fn transitionDelayCallback(self: *JobQueueCtx, reason: DispatchReason) void {
     self.dispatchNextJob(reason == .transition);
 }
 
-// ---------------------------------------------------------------------------
-// Namespace constants
-// ---------------------------------------------------------------------------
+// --- Namespace constants ---
 
 pub const ns_queue: [:0]const u8 = "job_queue";
 pub const queue_key = "queue";
 
-// ---------------------------------------------------------------------------
-// QueuedJob
-// ---------------------------------------------------------------------------
+// --- QueuedJob ---
 
 pub const QueuedJob = struct {
     filename: []u8,
@@ -517,9 +511,7 @@ fn genJobId(io: std.Io, alloc: std.mem.Allocator, seq: u32) ![]u8 {
     return alloc.dupe(u8, s);
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+// --- Helpers ---
 
 fn buildQueueObj(alloc: std.mem.Allocator, jobs_arr: std.json.Value, state: []const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
@@ -597,9 +589,7 @@ fn emitQueueChanged(c: *JobQueueCtx, alloc: std.mem.Allocator, action: []const u
         std.log.warn("job_queue_changed notification failed: {s}", .{@errorName(err)});
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// GET /server/job_queue/status
 pub fn handleStatus(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -871,9 +861,7 @@ pub fn handleJump(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     return buildResponse(c, alloc);
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 //
 // Endpoint mapping (from job_queue.py):
 //   /server/job_queue/status   GET       → "server.job_queue.status"
@@ -922,9 +910,7 @@ pub fn registerJobQueue(reg: *Registry, ctx: *JobQueueCtx) !void {
     try reg.dispatcher.register("start_job_queue", c, handleStart);
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 
@@ -1626,9 +1612,7 @@ test "stress: concurrent handlers + reader callback don't corrupt the queue" {
     try testing.expectEqualStrings("paused", ctx.queue_state);
 }
 
-// ---------------------------------------------------------------------------
-// Transition delay timer tests
-// ---------------------------------------------------------------------------
+// --- Transition delay timer tests ---
 
 test "setTransitionConfig: stores delay and gcode" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2019,9 +2003,7 @@ test "deinit: cancels delay timer gracefully" {
     try testing.expect(!cap.called);
 }
 
-// ---------------------------------------------------------------------------
-// Dispatch tests (Klippy gcode bridge)
-// ---------------------------------------------------------------------------
+// --- Dispatch tests (Klippy gcode bridge) ---
 
 /// Test dispatcher that captures dispatch calls for verification.
 const TestDispatchCapture = struct {
@@ -2442,9 +2424,7 @@ const JobEvent = enum {
     cancelled,
 };
 
-// ---------------------------------------------------------------------------
-// Fuzz tests
-// ---------------------------------------------------------------------------
+// --- Fuzz tests ---
 
 test "fuzz dispatchNextJob/setKlippyDispatch/onJobStateChanged: never panics" {
     try testing.fuzz({}, struct {

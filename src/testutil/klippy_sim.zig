@@ -133,9 +133,7 @@ pub const KlippySim = struct {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Internal: concurrent task
-    // -----------------------------------------------------------------------
+    // --- Internal: concurrent task ---
 
     fn runTask(self: *Self) void {
         defer self.running.store(false, .release);
@@ -163,9 +161,7 @@ pub const KlippySim = struct {
         self.readLoop(io, stream, alloc);
     }
 
-    // -----------------------------------------------------------------------
-    // Handshake
-    // -----------------------------------------------------------------------
+    // --- Handshake ---
 
     fn doHandshake(self: *Self, io: Io, stream: net.Stream, alloc: std.mem.Allocator) bool {
         var poll_count: u32 = 0;
@@ -246,9 +242,7 @@ pub const KlippySim = struct {
         return false;
     }
 
-    // -----------------------------------------------------------------------
-    // Read/respond loop (post-handshake)
-    // -----------------------------------------------------------------------
+    // --- Read/respond loop (post-handshake) ---
 
     fn readLoop(self: *Self, io: Io, stream: net.Stream, alloc: std.mem.Allocator) void {
         var resp_id: u32 = 1000;
@@ -355,9 +349,7 @@ pub const KlippySim = struct {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Wire helpers
-    // -----------------------------------------------------------------------
+    // --- Wire helpers ---
 
     fn readFrame(self: *Self, alloc: std.mem.Allocator) ![]const u8 {
         if (self.stop_flag.load(.acquire)) return error.SimulatorStopped;
@@ -380,9 +372,7 @@ pub const KlippySim = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 

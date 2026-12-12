@@ -39,9 +39,7 @@ const parseBool = backend.parseBool;
 /// largest existing config cap in the tree (printer.cfg, 4 MiB).
 pub const max_config_file_bytes: usize = 4 * 1024 * 1024;
 
-// ---------------------------------------------------------------------------
-// Internal data model
-// ---------------------------------------------------------------------------
+// --- Internal data model ---
 
 const Section = struct {
     name: []const u8, // owned by alloc
@@ -49,9 +47,7 @@ const Section = struct {
     option_order: std.ArrayList([]const u8) = .empty, // borrows map keys
 };
 
-// ---------------------------------------------------------------------------
-// ConfigParser
-// ---------------------------------------------------------------------------
+// --- ConfigParser ---
 
 /// True when the text contains x/X: std.fmt.parseFloat would read a
 /// hexadecimal float Python float() rejects.
@@ -107,9 +103,7 @@ pub const ConfigParser = struct {
         self.section_order.deinit(self.alloc);
     }
 
-    // -----------------------------------------------------------------------
-    // Public entry points
-    // -----------------------------------------------------------------------
+    // --- Public entry points ---
 
     /// Parse an INI string.  Include directives are silently ignored because
     /// there is no file-system context.
@@ -142,9 +136,7 @@ pub const ConfigParser = struct {
         try self.parseInner(io, data, file_path, file_path, &visited);
     }
 
-    // -----------------------------------------------------------------------
-    // Core parser
-    // -----------------------------------------------------------------------
+    // --- Core parser ---
 
     /// `io_opt`: null when parsing a bare string (no include support).
     /// `base_file`: if non-null, the file path used for include resolution.
@@ -394,9 +386,7 @@ pub const ConfigParser = struct {
         };
     }
 
-    // -----------------------------------------------------------------------
-    // Accessors
-    // -----------------------------------------------------------------------
+    // --- Accessors ---
 
     /// Option names match case-insensitively (configparser
     /// `optionxform` = Unicode `str.lower`, so "CAFÉ" matches "café").
@@ -495,9 +485,7 @@ pub fn freeLines(alloc: std.mem.Allocator, lines: [][]const u8) void {
     alloc.free(lines);
 }
 
-// ---------------------------------------------------------------------------
-// Private helpers
-// ---------------------------------------------------------------------------
+// --- Private helpers ---
 
 /// Longest option name `get` lowercases on the stack.
 const max_lookup_option = 128;
@@ -671,9 +659,7 @@ fn globMatch(pattern: []const u8, name: []const u8) bool {
     return std.mem.trimStart(u8, pattern[p..], "*").len == 0;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 test "parse: basic key:value and key=value" {
     var p = ConfigParser.init(std.testing.allocator);

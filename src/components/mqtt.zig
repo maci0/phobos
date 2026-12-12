@@ -772,9 +772,7 @@ fn timestampDigest(value: std.json.Value) [32]u8 {
     return hash.finalResult();
 }
 
-// ---------------------------------------------------------------------------
-// Parameter helpers
-// ---------------------------------------------------------------------------
+// --- Parameter helpers ---
 
 /// Validate a QoS value: 0, 1 or 2 (mqtt.py raises otherwise).
 fn qosValue(qos: i64) error{InvalidParams}!u2 {
@@ -852,9 +850,7 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
     try ctx.publishAwait(topic, aw.written(), qos, retain, if (timeout) |seconds| .fromNanoseconds(std.math.lossyCast(i96, @min(seconds, timeout_s_max) * std.time.ns_per_s)) else null);
 }
 
-// ---------------------------------------------------------------------------
-// Handlers
-// ---------------------------------------------------------------------------
+// --- Handlers ---
 
 /// POST /server/mqtt/publish → {"topic": <topic>}. Runs off the Core lock.
 /// QoS 1 and 2 wait for PUBACK/PUBCOMP within the optional timeout.
@@ -928,9 +924,7 @@ pub fn handlePublishPrefixed(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerMqtt(reg: *Registry, ctx: *MqttCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
@@ -941,9 +935,7 @@ pub fn registerMqtt(reg: *Registry, ctx: *MqttCtx) !void {
     try reg.dispatcher.registerEntry("server.mqtt.publish_mqtt_topic", .{ .ctx = c, .handler = handlePublishPrefixed, .transports = &local_transports, .off_core = true });
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+// --- Tests ---
 
 const testing = std.testing;
 
@@ -1513,9 +1505,7 @@ test "registerMqtt wires off-Core routes and the JSON-RPC method" {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Live broker (mqtt_client.TestBroker over loopback TCP).
-// ---------------------------------------------------------------------------
+// --- Live broker (mqtt_client.TestBroker over loopback TCP). ---
 
 fn waitConnected(ctx: *MqttCtx, io: Io) !void {
     for (0..400) |_| {

@@ -69,9 +69,7 @@ fn parseIp(text: []const u8) !IpAddress {
     return IpAddress.parse(text, 0);
 }
 
-// ---------------------------------------------------------------------------
-// Constants (mirror authorization.py)
-// ---------------------------------------------------------------------------
+// --- Constants (mirror authorization.py) ---
 
 pub const user_namespace: [:0]const u8 = "authorized_users";
 pub const hash_iter: u32 = 100000;
@@ -146,9 +144,7 @@ fn validateUsername(name: []const u8) error{InvalidParams}!void {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Crypto helpers
-// ---------------------------------------------------------------------------
+// --- Crypto helpers ---
 
 /// PBKDF2-HMAC-SHA256 hex digest of `password` with `salt` (raw bytes) over
 /// `hash_iter` rounds, as 64 lowercase hex chars. Matches authorization.py.
@@ -190,9 +186,7 @@ fn base32Encode(out: []u8, data: []const u8) []const u8 {
     return out[0..oi];
 }
 
-// ---------------------------------------------------------------------------
-// JWT
-// ---------------------------------------------------------------------------
+// --- JWT ---
 
 pub const JwtError = error{
     Malformed,
@@ -399,9 +393,7 @@ fn jsonInt(v: std.json.Value, key: []const u8) ?i64 {
     };
 }
 
-// ---------------------------------------------------------------------------
-// User model
-// ---------------------------------------------------------------------------
+// --- User model ---
 
 pub const User = struct {
     username: []const u8,
@@ -516,9 +508,7 @@ pub const User = struct {
     }
 };
 
-// ---------------------------------------------------------------------------
-// Trusted clients config
-// ---------------------------------------------------------------------------
+// --- Trusted clients config ---
 
 pub const TrustedConfig = struct {
     /// Exact IPs (v4/v6) that are trusted. Defaults to loopback v4,
@@ -633,9 +623,7 @@ pub fn parseTrustedEntry(val: []const u8) !TrustedEntry {
     return .{ .domain = {} };
 }
 
-// ---------------------------------------------------------------------------
-// Oneshot tokens
-// ---------------------------------------------------------------------------
+// --- Oneshot tokens ---
 
 const OneshotToken = struct {
     token: [32]u8,
@@ -644,9 +632,7 @@ const OneshotToken = struct {
     expires_at: i64,
 };
 
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
+// --- Context ---
 
 pub const AuthCtx = struct {
     gpa: std.mem.Allocator,
@@ -900,9 +886,7 @@ fn nowSecondsInt(io: std.Io) i64 {
     return clock.wallSecondsInt(io);
 }
 
-// ---------------------------------------------------------------------------
-// Login / user creation core
-// ---------------------------------------------------------------------------
+// --- Login / user creation core ---
 
 /// Failed-login throttle: once this many failures land inside the window,
 /// further attempts for that username/IP are refused until the oldest ages
@@ -1139,9 +1123,7 @@ fn issueTokens(
     return .{ .object = obj };
 }
 
-// ---------------------------------------------------------------------------
-// Handlers — opaque-ctx entry points (registry signature)
-// ---------------------------------------------------------------------------
+// --- Handlers — opaque-ctx entry points (registry signature) ---
 
 fn ctxOf(ptr: *anyopaque) *AuthCtx {
     return @ptrCast(@alignCast(ptr));
@@ -1471,9 +1453,7 @@ fn jwtKid(alloc: std.mem.Allocator, token: []const u8) ?[]const u8 {
     return jsonStr(header.value, "kid");
 }
 
-// ---------------------------------------------------------------------------
-// authenticateRequest — backs the transport auth hook
-// ---------------------------------------------------------------------------
+// --- authenticateRequest — backs the transport auth hook ---
 
 pub const AuthOutcome = union(enum) {
     /// Authenticated as this username (static, or in the request allocator).
@@ -1640,9 +1620,7 @@ fn stripBearer(raw: []const u8) []const u8 {
     return raw;
 }
 
-// ---------------------------------------------------------------------------
-// Registration
-// ---------------------------------------------------------------------------
+// --- Registration ---
 
 pub fn registerAuthorization(reg: *Registry, ctx: *AuthCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
