@@ -11,8 +11,10 @@ Everything phobos writes lives under one data directory (`-d`, default
 
 | State | Location | Durability |
 | --- | --- | --- |
-| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
+| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
 | Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
+| MQTT secrets | `<datadir>/moonraker.secrets` (default; `[secrets] secrets_path` overrides, `~/` expands to `$HOME`) | Plain file holding the broker credentials templates render. Secret-bearing like a backup: **not** covered by database backup. Copy it with `config/`, or a bare-metal restore starts with empty MQTT credentials until it is recreated — nothing regenerates it. |
+| Allowed services | `<datadir>/moonraker.asvc` | Plain file listing the services `/machine/services` may restart. **Not** covered by database backup; recopy it or recreate the list after a bare-metal restore. |
 | G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files. Uploads publish atomically (file fsync + rename + directory fsync) via the file API; moves, copies, creates and deletes fsync the affected directories, so a published entry survives power loss. Files written by other tools on the host get only their own durability. **Not** covered by database backup. |
 | Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced, so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Neither is covered by database backup. |
 | USB device IDs cache | `misc/usb.ids` under the data directory | Downloaded snapshot published by atomic rename + file/directory fsync; re-downloadable from linux-usb.org, so loss is recoverable. **Not** covered by database backup. |
@@ -67,7 +69,11 @@ silently deleted. Choose any other name.
 and its directory, then atomically renames it into place. A power loss
 mid-backup leaves the previous backup intact, never a truncated file
 presented as good. A backup that cannot be verified or synced is
-rejected with an error and no file is published.
+rejected with an error and no file is published. Repeating a
+`filename` that already exists is refused (`InvalidParams`) rather
+than silently overwriting that restore point — pick a new name or
+delete the old backup first; a deliberate rotation must name a new
+file.
 
 The file backend writes its JSON archive the same way (atomic publish +
 file and directory fsync) and verifies every record on restore before
@@ -97,7 +103,10 @@ snapshot of an emptied store is how an accidental restore is undone.)
 POST /server/database/restore  {"filename": "<backup name>"}
 ```
 
-Refused while printing. Before overwriting anything, phobos snapshots
+Refused while printing. Refused with `NotFound` before anything is
+snapshotted if `filename` does not name an existing backup file, so a
+mistyped restore mints no snapshot and prunes nothing. Before
+overwriting anything, phobos snapshots
 the current database to `pre-restore-<timestamp>` in the same backup
 directory and returns its name as `pre_restore_backup`; if that
 snapshot cannot be taken, the restore does not proceed. That snapshot
@@ -147,6 +156,11 @@ configuration files or uploaded files.
    daemon is stopped (see step 2).
 4. Start phobos. Confirm `klippy_state: "ready"` via `/server/info`,
    then check users, temperatures and files in the UI.
+5. Recopy `<datadir>/config/`, any uploaded file roots you keep
+   (`gcodes/`, `logs/`, …), `<datadir>/moonraker.secrets` and
+   `<datadir>/moonraker.asvc` if they were not restored with the
+   database — none of them is inside a database backup, and nothing
+   regenerates `moonraker.secrets`.
 
 Restoring only the `.db` file while a stale `-wal` from the broken
 database remains can resurrect unwanted state or corrupt the restore;

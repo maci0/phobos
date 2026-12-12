@@ -478,10 +478,55 @@ con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)"
 con.execute("CREATE TABLE job_history (job_id INTEGER PRIMARY KEY, filename TEXT)")
 con.commit()
 con.close()
+# SQLite backup carrying every read-path column but missing the live
+# tables' NOT NULL instance_id: tableCanCopyByName refuses this too,
+# so the verifier must refuse it (its by-name sample copy names the
+# column and fails).
+con = sqlite3.connect(os.path.join(out, "no-instance-backup"))
+con.execute(
+    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)",
+            (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.execute(
+    "CREATE TABLE job_history (job_id INTEGER PRIMARY KEY, user TEXT NOT NULL,"
+    " filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL,"
+    " end_time REAL, print_duration REAL NOT NULL, total_duration REAL NOT NULL,"
+    " filament_used REAL NOT NULL, metadata pyjson, auxiliary_data pyjson NOT NULL)")
+con.execute(
+    "INSERT INTO job_history VALUES (1, 'me', 'a.gcode', 'completed', 100.0,"
+    " 200.0, 90.0, 100.0, 42.5, '{\"layers\":3}', '[]')")
+con.commit()
+con.close()
+# Well-formed SQLite backup with full history tables: the verifier's
+# sample by-name copy must accept it (positive control for the guards).
+con = sqlite3.connect(os.path.join(out, "sqlite-history-backup"))
+con.execute(
+    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)",
+            (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.execute(
+    "CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,"
+    " filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,"
+    " print_duration REAL NOT NULL, total_duration REAL NOT NULL,"
+    " filament_used REAL NOT NULL, metadata pyjson, auxiliary_data pyjson NOT NULL,"
+    " instance_id TEXT NOT NULL)")
+con.execute(
+    "INSERT INTO job_history VALUES (1, 'me', 'a.gcode', 'completed', 100.0,"
+    " 200.0, 90.0, 100.0, 42.5, '{\"layers\":3}', '[]', 'default')")
+con.execute(
+    "CREATE TABLE job_totals (provider TEXT NOT NULL, field TEXT NOT NULL, maximum REAL,"
+    " total REAL, instance_id TEXT NOT NULL, PRIMARY KEY (provider, field, instance_id))")
+con.execute(
+    "INSERT INTO job_totals VALUES ('history', 'total_jobs', NULL, 1.0, 'default')")
+con.commit()
+con.close()
 print("fabricated backup fixtures OK")
 PY
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" moonraker authorized_users
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/file-backup" moonraker history
+scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-history-backup" moonraker
 if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-backup" >/dev/null 2>&1; then
     echo "check.sh: verify-backup-restore accepted a zero-byte backup" >&2
     exit 1
@@ -500,6 +545,10 @@ if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-archiv
 fi
 if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/bad-history-backup" >/dev/null 2>&1; then
     echo "check.sh: verify-backup-restore accepted a backup missing live job_history columns" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/no-instance-backup" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a backup missing the live job_history instance_id column" >&2
     exit 1
 fi
 

@@ -534,8 +534,45 @@ fn backupFilenameValid(filename: []const u8) bool {
     if (filename.len == 0) return false;
     if (std.mem.indexOfScalar(u8, filename, '/') != null) return false;
     if (std.mem.indexOfScalar(u8, filename, 0) != null) return false;
+    // Backslash is not a separator on Linux today; refuse it so a name
+    // stays one path segment if the backup dir is ever copied to a
+    // host where it is.
+    if (std.mem.indexOfScalar(u8, filename, '\\') != null) return false;
+    if (std.mem.eql(u8, filename, ".") or std.mem.eql(u8, filename, "..")) return false;
     if (std.mem.endsWith(u8, filename, ".tmp")) return false;
     return true;
+}
+
+/// True when `dir_path/filename` names an existing regular file (not
+/// a directory, symlink, FIFO, ...). Backup creation refuses to
+/// overwrite an existing name (see handlePostBackup) and restore
+/// refuses a missing/non-file source before snapshotting (see
+/// handleRestore), so neither operation can destroy or misread a
+/// restore point by accident.
+fn backupFileExists(io: std.Io, dir_path: []const u8, filename: []const u8, alloc: std.mem.Allocator) !bool {
+    const path = try std.fs.path.join(alloc, &.{ dir_path, filename });
+    // `Dir.statFile` stats one leaf name in a directory; split the
+    // joined path so it works for relative and absolute backup dirs.
+    const sep = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.InvalidPath;
+    const parent = if (sep == 0) "/" else path[0..sep];
+    const leaf = path[sep + 1 ..];
+    if (leaf.len == 0) return error.InvalidPath;
+    var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer dir.close(io);
+    const st = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return st.kind == .file;
+}
+
+fn backupExists(c: *DbCtx, alloc: std.mem.Allocator, filename: []const u8) !bool {
+    const io = c.io orelse return error.BackendError;
+    const dir_path = try backupDir(c, alloc);
+    return backupFileExists(io, dir_path, filename, alloc);
 }
 
 fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -546,6 +583,14 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
     const filename = (try webreq.optional([]const u8, params, "filename")) orelse try defaultBackupFilename(c, alloc);
     if (!backupFilenameValid(filename)) return error.InvalidParams;
+    // Refuse to overwrite an existing backup by name: both backends
+    // publish by atomic replace, so a repeated name (double-clicked
+    // scheduled backup, client retry, fat-fingered `filename`) would
+    // silently destroy the only copy of that restore point. A
+    // deliberate rotation must name a new file or delete the old one.
+    if (try backupFileExists(c.io orelse return error.BackendError, dir_path, filename, alloc)) {
+        return error.InvalidParams;
+    }
     // Moonraker appends source name only in its own listing confusion; we keep
     // filename verbatim so restore/delete address the same path.
     const dest = try std.fs.path.join(alloc, &.{ dir_path, filename });
@@ -721,6 +766,10 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     try printingRefusal(c, alloc, params, "Cannot restore database while printing");
     const filename = try webreq.required([]const u8, params, "filename");
     if (!backupFilenameValid(filename)) return error.InvalidParams;
+    // Refuse before snapshotting: restoring a missing name must not
+    // mint a pre-restore snapshot (which also prunes retention) and
+    // then fail. The snapshot/undo path is for a restore that runs.
+    if (!(try backupExists(c, alloc, filename))) return error.NotFound;
     const dir_path = try backupDir(c, alloc);
     const src = try std.fs.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
@@ -1205,6 +1254,10 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     const bk = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\"}"), a);
     try testing.expectEqualStrings("bak1", bk.object.get("filename").?.string);
     try testing.expect(std.mem.endsWith(u8, bk.object.get("backup_path").?.string, "bak1"));
+    // Repeating the same name must fail loudly instead of silently
+    // overwriting the only copy of that restore point (and the first
+    // backup's contents must survive the attempt untouched).
+    try testing.expectError(error.InvalidParams, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\"}"), a));
     const listed = try handleList(@ptrCast(&ctx), .null, a);
     try testing.expectEqual(@as(usize, 1), listed.object.get("backups").?.array.items.len);
     _ = try sqlite.deleteItem(a, "moonraker", "k1");
@@ -1223,12 +1276,24 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     const del = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a);
     try testing.expectEqualStrings("bak1", del.object.get("filename").?.string);
     try testing.expectError(error.NotFound, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a));
-    try testing.expectError(error.BackendError, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"missing\"}"), a));
+    // Missing restore source: NotFound, and no pre-restore snapshot is
+    // minted for a restore that cannot run (the prune side effect would
+    // otherwise evict the oldest real backup).
+    try testing.expectError(error.NotFound, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"missing\"}"), a));
+    const listed2 = try handleList(@ptrCast(&ctx), .null, a);
+    var pre_count: usize = 0;
+    for (listed2.object.get("backups").?.array.items) |b| {
+        if (std.mem.startsWith(u8, b.string, "pre-restore-")) pre_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), pre_count);
 }
 
 test "backup filename validation rejects staging-suffixed and path names" {
     try testing.expect(!backupFilenameValid(""));
     try testing.expect(!backupFilenameValid("a/b"));
+    try testing.expect(!backupFilenameValid("a\\b"));
+    try testing.expect(!backupFilenameValid("."));
+    try testing.expect(!backupFilenameValid(".."));
     // A staging-suffixed name would be hidden from listBackups and
     // reclaimed by the retention prune: acknowledging it would
     // silently lose the only copy of that backup.

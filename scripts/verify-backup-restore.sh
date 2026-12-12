@@ -157,12 +157,19 @@ else:
     # Mirror SqliteStore.restoreDatabase's column guards: if the backup
     # carries the migrated history tables, it must carry every column
     # the live read path names, or the daemon refuses the restore —
-    # a verifier that passes such a backup gives false confidence.
+    # a verifier that passes such a backup gives false confidence. The
+    # daemon then refuses too when a live NOT NULL column without a
+    # default (incl. the tables' instance_id) is absent from the
+    # backup or a generated column is required, because its by-name
+    # copy could not supply them. The verifier has no live schema to
+    # probe, so it names those known-required columns directly: a
+    # backup the daemon would refuse must not verify clean.
     for table, required in (
         ("job_history", {"job_id", "user", "filename", "status", "start_time",
                          "end_time", "print_duration", "total_duration",
-                         "filament_used", "metadata", "auxiliary_data"}),
-        ("job_totals", {"provider", "field", "maximum", "total"}),
+                         "filament_used", "metadata", "auxiliary_data",
+                         "instance_id"}),
+        ("job_totals", {"provider", "field", "maximum", "total", "instance_id"}),
     ):
         present = src.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -185,12 +192,55 @@ else:
     # whole database in RAM at once.
     try:
         with tempfile.TemporaryDirectory(prefix="phobos-verify-") as td:
-            scratch = sqlite3.connect(os.path.join(td, "scratch.db"))
+            # isolation_level=None: autocommit, so the INSERTs above do
+            # not leave an implicit transaction open that the explicit
+            # BEGIN for the namespace swap would collide with.
+            scratch = sqlite3.connect(os.path.join(td, "scratch.db"),
+                                      isolation_level=None)
             try:
                 scratch.execute(
                     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
                     " value record NOT NULL, PRIMARY KEY (namespace, key))")
                 scratch.execute("ATTACH DATABASE ? AS backup", (uri,))
+                # Mirror the daemon's history-table guards + by-name copy
+                # (restoreDatabase), not just the namespace swap: a backup
+                # whose job tables the daemon would refuse (or whose
+                # by-name copy fails) must fail here, during verification,
+                # not during the incident. Live tables here carry only the
+                # known-required columns, all nullable, so the copy proves
+                # every required column is readable from the backup.
+                for table, required in (
+                    ("job_history", ("job_id", "user", "filename", "status",
+                                     "start_time", "end_time", "print_duration",
+                                     "total_duration", "filament_used", "metadata",
+                                     "auxiliary_data", "instance_id")),
+                    ("job_totals", ("provider", "field", "maximum", "total",
+                                     "instance_id")),
+                ):
+                    in_backup = src.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (table,)).fetchone()
+                    if not in_backup:
+                        continue
+                    have = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
+                    missing_cols = sorted(set(required) - have)
+                    if missing_cols:
+                        fail(f"{table} in backup is missing column(s) {missing_cols}; "
+                             "current phobos would refuse this restore")
+                    cols = ", ".join(f'"{c}"' for c in required)
+                    scratch.execute(
+                        f'CREATE TABLE "{table}" ('
+                        + ", ".join(f'"{c}" BLOB' for c in required) + ")")
+                    scratch.execute(
+                        f'INSERT INTO "{table}" ({cols})'
+                        f' SELECT {cols} FROM backup."{table}"')
+                    copied = scratch.execute(
+                        f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                    src_count = src.execute(
+                        f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+                    if copied != src_count:
+                        fail(f"{table} sample copy row count mismatch "
+                             f"(got {copied}, expected {src_count})")
                 scratch.execute("BEGIN")
                 scratch.execute(
                     "INSERT INTO namespace_store (namespace, key, value)"
