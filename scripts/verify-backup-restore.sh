@@ -200,9 +200,13 @@ else:
         with tempfile.TemporaryDirectory(prefix="phobos-verify-") as td:
             # isolation_level=None: autocommit, so the INSERTs above do
             # not leave an implicit transaction open that the explicit
-            # BEGIN for the namespace swap would collide with.
-            scratch = sqlite3.connect(os.path.join(td, "scratch.db"),
-                                      isolation_level=None)
+            # BEGIN for the namespace swap would collide with. uri=True:
+            # ATTACH of the file: URI below only parses it as a URI when
+            # the main connection was opened with SQLITE_OPEN_URI, unless
+            # the library was built with SQLITE_USE_URI.
+            scratch = sqlite3.connect(
+                "file:" + urllib.parse.quote(os.path.join(td, "scratch.db")),
+                uri=True, isolation_level=None)
             try:
                 scratch.execute(
                     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
