@@ -573,7 +573,7 @@ pub const Timelapse = struct {
             if (!self.validGeneration(generation)) return error.Canceled;
             const name = try frameName(a, frameNumber(last).? + @as(u32, @intCast(index)) + 1);
             // Exclusive creation protects recovered frames and another writer.
-            try self.copyFrame(a, dir, last, dir, name);
+            try self.copyFrame(dir, last, dir, name);
             try duplicates.append(a, name);
         }
         const framecount = frames.len + duplicates.items.len;
@@ -655,8 +655,7 @@ pub const Timelapse = struct {
         if (stat.kind != .file or stat.size == 0 or stat.inode != (try candidate.file.stat(self.io)).inode) return error.InvalidOutput;
         try file.sync(self.io);
     }
-    fn copyFrame(self: *Timelapse, a: Allocator, source_dir: Io.Dir, source: []const u8, dest_dir: Io.Dir, dest: []const u8) !void {
-        _ = a;
+    fn copyFrame(self: *Timelapse, source_dir: Io.Dir, source: []const u8, dest_dir: Io.Dir, dest: []const u8) !void {
         const input = try source_dir.openFile(self.io, source, .{ .allow_directory = false, .follow_symlinks = false });
         defer input.close(self.io);
         var output = try dest_dir.createFileAtomic(self.io, dest, .{ .replace = true });

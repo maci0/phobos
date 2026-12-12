@@ -373,7 +373,7 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             std.debug.print("phobos: warning: cannot coerce '{s}' to integer: {} — keeping string\n", .{ s, e });
             return .{ .string = try alloc.dupe(u8, s) };
         } },
-        .float => .{ .float = if (!config_mod.validSeparators(s) or std.mem.findAny(u8, s, "xX") != null) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseFloat(f64, s) catch |e| {
+        .float => .{ .float = if (!config_mod.validSeparators(s) or config_mod.isHexFloat(s)) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseFloat(f64, s) catch |e| {
             std.debug.print("phobos: warning: cannot coerce '{s}' to float: {} — keeping string\n", .{ s, e });
             return .{ .string = try alloc.dupe(u8, s) };
         } },

@@ -53,6 +53,12 @@ const Section = struct {
 // ConfigParser
 // ---------------------------------------------------------------------------
 
+/// True when the text contains x/X: std.fmt.parseFloat would read a
+/// hexadecimal float Python float() rejects.
+pub fn isHexFloat(text: []const u8) bool {
+    return std.mem.findAny(u8, text, "xX") != null;
+}
+
 /// Python permits underscores only between decimal digits (int()/float());
 /// std.fmt.parseInt otherwise accepts runs like "1__0".
 pub fn validSeparators(text: []const u8) bool {
@@ -442,8 +448,7 @@ pub const ConfigParser = struct {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
         const t = std.mem.trim(u8, raw, &std.ascii.whitespace);
         if (!validSeparators(t)) return ConfigError.InvalidValue;
-        // std.fmt.parseFloat also reads hexadecimal floats; Python float() does not.
-        if (std.mem.findAny(u8, t, "xX") != null) return ConfigError.InvalidValue;
+        if (isHexFloat(t)) return ConfigError.InvalidValue;
         const value = std.fmt.parseFloat(f64, t) catch return ConfigError.InvalidValue;
         if (!std.math.isFinite(value)) return ConfigError.InvalidValue;
         return value;

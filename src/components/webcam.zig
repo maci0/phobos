@@ -1182,7 +1182,6 @@ test "webcam CRUD: create, get, update, delete round-trip" {
     var ctx = try WebcamCtx.init(ctx_alloc, std.testing.io, NullDS.dataStore(), &nb.bus);
     defer ctx.deinit();
 
-    // Create via POST
     const post_params = try mkParams(a, "{\"name\":\"cam1\",\"stream_url\":\"http://localhost/stream\"}");
     const post_result = try handleWebcamPost(@ptrCast(&ctx), post_params, a);
     const cam_json = post_result.object.get("webcam").?.object;
@@ -1195,12 +1194,10 @@ test "webcam CRUD: create, get, update, delete round-trip" {
     const list_result = try handleWebcamList(@ptrCast(&ctx), .null, a);
     try testing.expectEqual(@as(usize, 1), list_result.object.get("webcams").?.array.items.len);
 
-    // Get by name
     const get_params = try mkParams(a, "{\"name\":\"cam1\"}");
     const get_result = try handleWebcamGet(@ptrCast(&ctx), get_params, a);
     try testing.expectEqualStrings("cam1", get_result.object.get("webcam").?.object.get("name").?.string);
 
-    // Delete by name
     const del_params = try mkParams(a, "{\"name\":\"cam1\"}");
     const del_result = try handleWebcamDelete(@ptrCast(&ctx), del_params, a);
     try testing.expectEqualStrings("cam1", del_result.object.get("webcam").?.object.get("name").?.string);

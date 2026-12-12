@@ -1494,7 +1494,6 @@ test "deinit: sets refresh_stop and nulls io" {
     var ctx = try AnnouncementsCtx.init(std.heap.smp_allocator, std.testing.io, mem.dataStore(), &bus);
     ctx.io = io;
 
-    // Spawn the timer thread.
     ctx.refresh_thread = io.concurrent(announcementsRefreshTimerThread, .{&ctx}) catch null;
 
     // deinit must set the stop flag, null io, and join the thread.

@@ -1311,7 +1311,6 @@ test "handleSetActiveSpool: remote method sets/clears the active spool" {
     var nb = NullBus.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
-    // Set via the remote method.
     _ = try handleSetActiveSpool(@ptrCast(&ctx), try mkParams(a, "{\"spool_id\": 7}"), a);
     try testing.expectEqual(@as(i64, 7), (try handleSpoolId(@ptrCast(&ctx), .null, a)).object.get("spool_id").?.integer);
 
@@ -1353,7 +1352,6 @@ test "handleSpoolId POST: invalid values preserve spool, absent field clears" {
     var nb = NullBus.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
-    // Set first
     const set_params = try mkParams(a, "{\"spool_id\": 5, \"_method\": \"POST\"}");
     _ = try handleSpoolId(@ptrCast(&ctx), set_params, a);
 
@@ -1436,7 +1434,6 @@ test "spoolman active-spool persistence round-trip: set then reload" {
     var nb = NullBus.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
-    // Set spool ID
     try ctx.setSpoolId(77);
 
     // Create a new context from the same datastore (simulates restart)

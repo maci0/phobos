@@ -1447,8 +1447,6 @@ test "fuzz_dumpApi: output is always valid JSON" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var b: [4]u8 = undefined;
             smith.bytesWithHash(&b, 0);
-            const _unused = b[0];
-            _ = _unused;
 
             var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
             defer threaded.deinit();

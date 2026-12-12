@@ -1979,11 +1979,9 @@ test "transition_delay: timer completes and dispatches" {
         .time_added = 100.0,
     }) catch unreachable;
 
-    // Spawn the delay timer thread.
     ctx.queue_state = "loading";
     _ = ctx.scheduleNextJobDispatch(.transition);
 
-    // Wait for the timer thread to complete.
     if (ctx.delay_thread) |*th| {
         th.await(ctx.clock_io);
         ctx.delay_thread = null;

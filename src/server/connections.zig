@@ -116,8 +116,7 @@ pub const Connections = struct {
     /// Attach the live transport writer to a connection for the duration of its
     /// session. Held under the connection's own write mutex so an in-flight
     /// notification observes a consistent (ctx, fn) pair.
-    pub fn attachWriter(self: *Connections, io: Io, conn: *Connection, ctx: *anyopaque, write_fn: WriteFn) void {
-        _ = self;
+    pub fn attachWriter(_: *Connections, io: Io, conn: *Connection, ctx: *anyopaque, write_fn: WriteFn) void {
         conn.write_mutex.lockUncancelable(io);
         defer conn.write_mutex.unlock(io);
         conn.write_ctx = ctx;
@@ -126,8 +125,7 @@ pub const Connections = struct {
 
     /// Detach the transport writer (session ending). Subsequent `writeFrame`
     /// calls become no-ops.
-    pub fn detachWriter(self: *Connections, io: Io, conn: *Connection) void {
-        _ = self;
+    pub fn detachWriter(_: *Connections, io: Io, conn: *Connection) void {
         conn.write_mutex.lockUncancelable(io);
         defer conn.write_mutex.unlock(io);
         conn.write_ctx = null;
@@ -138,8 +136,7 @@ pub const Connections = struct {
     /// mutex so responses and notifications never interleave. On write failure
     /// the connection is flagged `dead` and the error is returned. A no-op (no
     /// error) when no writer is attached. Thread-safe; never blocks reads.
-    pub fn writeFrame(self: *Connections, io: Io, conn: *Connection, bytes: []const u8) !void {
-        _ = self;
+    pub fn writeFrame(_: *Connections, io: Io, conn: *Connection, bytes: []const u8) !void {
         conn.write_mutex.lockUncancelable(io);
         defer conn.write_mutex.unlock(io);
         if (conn.dead) return error.ConnectionDead;
