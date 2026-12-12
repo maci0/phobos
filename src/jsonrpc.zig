@@ -84,6 +84,9 @@ pub const ErrorReply = struct {
     /// its status. -32602 "Invalid params:" is only for non-object params.
     rpc_code: i64,
     data: ?std.json.Value = null,
+    /// `Retry-After` seconds for a 429 (login throttle window). Null when no
+    /// honest delay exists (job-queue full: depends on print progress).
+    retry_after: ?u64 = null,
 };
 
 /// Map a handler error to its HTTP status, JSON-RPC code and message. The
@@ -199,6 +202,34 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         // Login throttle (authorization login path): floods of failed
         // passwords answer 429 once the window budget is spent.
         error.TooManyAttempts => .{ .too_many_requests, "Too Many Attempts" },
+        // Bad client input arriving inside a component parser (invalid UTF-8
+        // in a proxy/subscription body, oversized MQTT subscription names):
+        // the same 400 as InvalidParams, not a 500.
+        error.InvalidStatusObjects, error.InvalidTopic, error.InvalidUtf8 => .{ .bad_request, "Invalid params" },
+        // Update preflight (service verification) refused before any git ran:
+        // the request conflicts with current server state, like
+        // UpdateRefusedPrinting.
+        error.PreflightRejected => .{ .conflict, "Update preflight rejected" },
+        // Oversized snapshot download in timelapse, like ArchiveTooLarge.
+        error.SnapshotTooLarge => .{ .payload_too_large, "Snapshot too large" },
+        // Upstream subprocess/device failures, like KlippyRequestFailed.
+        error.GitFailed => .{ .bad_gateway, "Git operation failed" },
+        error.Td1RebootFailed => .{ .bad_gateway, "Device reboot failed" },
+        // Component not wired on this server (no io handle): not ready,
+        // like ServiceUnavailable, not an internal fault.
+        error.IoUnavailable => .{ .service_unavailable, "Service Unavailable" },
+        // Upstream proxy timeout (spoolman), like MqttTimeout.
+        error.Timeout => .{ .gateway_timeout, "Gateway Timeout" },
+        // No room to store (timelapse render/save space reserve).
+        error.InsufficientSpace => .{ .insufficient_storage, "Insufficient Storage" },
+        // statvfs failure has no client remedy; Moonraker's shutil raise
+        // surfaces as a 500 there too. Pinned explicitly, not fallthrough.
+        error.DiskUsageUnavailable => .{ .internal_server_error, "Internal Server Error" },
+        error.BackendError => .{ .internal_server_error, "Internal Server Error" },
+        // Notifier configured but the apprise backend is absent from this
+        // build (restored mapping dropped in a later refactor; the
+        // notifier remote-action test pins 400).
+        error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
         // Job-queue bound (post_job past max_queued_jobs): full queue is a
         // client-visible limit, not an internal error.
         error.TooManyJobs => .{ .too_many_requests, "Too Many Jobs" },
@@ -211,7 +242,10 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         .unauthorized => -32602,
         else => @backingInt(status),
     };
-    return .{ .status = status, .message = message, .rpc_code = rpc_code };
+    // Login throttle window (authorization.login_failure_window_s = 300):
+    // retrying sooner cannot succeed while the trailing window is spent.
+    const retry_after: ?u64 = if (err == error.TooManyAttempts) 300 else null;
+    return .{ .status = status, .message = message, .rpc_code = rpc_code, .retry_after = retry_after };
 }
 
 /// Log a handler fault that maps to a 5xx reply. Expected client errors
@@ -973,6 +1007,27 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     const mqtt_timeout = try errorReply(error.MqttTimeout, .null, a);
     try std.testing.expectEqual(@as(i64, 504), mqtt_timeout.rpc_code);
     try std.testing.expectEqualStrings("MQTT Subscribe Timed Out", mqtt_timeout.message);
+    // Handler-reachable component errors keep their HTTP semantics instead
+    // of falling through to a generic 500 (timelapse space reserve, update
+    // git/preflight, TD1 reboot, spoolman proxy timeout, MQTT subscribe
+    // validation, invalid UTF-8 bodies). DiskUsageUnavailable stays an
+    // explicit 500: Moonraker's shutil raise surfaces the same way.
+    try std.testing.expectEqual(std.http.Status.insufficient_storage, (try errorReply(error.InsufficientSpace, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, (try errorReply(error.DiskUsageUnavailable, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.PreflightRejected, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.GitFailed, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.Td1RebootFailed, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.service_unavailable, (try errorReply(error.IoUnavailable, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.gateway_timeout, (try errorReply(error.Timeout, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.payload_too_large, (try errorReply(error.SnapshotTooLarge, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidStatusObjects, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidTopic, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidUtf8, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AppriseNotAvailable, .null, a)).status);
+    // Login throttle carries its window as Retry-After; the job-queue 429
+    // has no honest delay and carries none.
+    try std.testing.expectEqual(@as(?u64, 300), (try errorReply(error.TooManyAttempts, .null, a)).retry_after);
+    try std.testing.expectEqual(@as(?u64, null), (try errorReply(error.TooManyJobs, .null, a)).retry_after);
     const no_conn = try errorReply(error.NoSubscriptionConnection, .null, a);
     try std.testing.expectEqual(@as(i64, 400), no_conn.rpc_code);
     try std.testing.expectEqualStrings("No connection associated with subscription request", no_conn.message);

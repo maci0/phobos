@@ -77,6 +77,9 @@ pub const Response = struct {
     /// other response; the transport appends it from here so the header is
     /// derived once, in `handleParsed`, where the route is known.
     allow: ?[]const u8 = null,
+    /// `Retry-After` header value (seconds) for a 429, arena-owned like
+    /// `allow`. Null on every other response.
+    retry_after: ?[]const u8 = null,
     /// When set, the transport streams this file from disk in fixed-size chunks
     /// instead of sending `body` — so large gcode downloads use constant memory
     /// rather than buffering the whole file in the request arena. `body` is
@@ -451,8 +454,11 @@ pub fn handleParsed(
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {
         const reply = try jsonrpc.errorReply(err, params, alloc);
         jsonrpc.logFault(transport, path, err, reply);
-        if (reply.data) |data| return .{ .status = reply.status, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(reply.status), .message = reply.message, .data = data } }, .{}) };
-        return errorResponse(alloc, reply.status, reply.message);
+        const retry_after: ?[]const u8 = if (reply.retry_after) |secs| try std.fmt.allocPrint(alloc, "{d}", .{secs}) else null;
+        if (reply.data) |data| return .{ .status = reply.status, .retry_after = retry_after, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(reply.status), .message = reply.message, .data = data } }, .{}) };
+        var resp = try errorResponse(alloc, reply.status, reply.message);
+        resp.retry_after = retry_after;
+        return resp;
     };
 
     // Moonraker answers an unwrapped None result with 204 No Content.
@@ -624,11 +630,20 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             // A 405 carries its Allow list as a real header, not just fields
             // in the body: clients discover the supported verbs from it.
             var resp_headers = headers;
-            if (resp.allow) |allow| {
-                const with_allow = try alloc.alloc(std.http.Header, headers.len + 1);
-                @memcpy(with_allow[0..headers.len], headers);
-                with_allow[headers.len] = .{ .name = "Allow", .value = allow };
-                resp_headers = with_allow;
+            const extra: usize = @intFromBool(resp.allow != null) + @intFromBool(resp.retry_after != null);
+            if (extra > 0) {
+                const with_extra = try alloc.alloc(std.http.Header, headers.len + extra);
+                @memcpy(with_extra[0..headers.len], headers);
+                var n: usize = headers.len;
+                if (resp.allow) |allow| {
+                    with_extra[n] = .{ .name = "Allow", .value = allow };
+                    n += 1;
+                }
+                if (resp.retry_after) |retry_after| {
+                    with_extra[n] = .{ .name = "Retry-After", .value = retry_after };
+                    n += 1;
+                }
+                resp_headers = with_extra;
             }
             req.respond(resp.body, .{
                 .status = resp.status,
@@ -1606,6 +1621,41 @@ test "handleParsed: websocket-only route is 404 over HTTP" {
         const wrong_verb = try handleParsed(&srv, .HTTP, verb, "/server/connection/identify", "", .{}, arena.allocator());
         try std.testing.expectEqual(std.http.Status.not_found, wrong_verb.status);
     }
+}
+
+test "handleParsed: handler 429 carries Retry-After only with an honest delay" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var core = Core.init();
+    var d: jsonrpc.Dispatcher = undefined;
+    var reg: Registry = undefined;
+    var info: methods.ServerInfo = undefined;
+    var srv = try buildTestServer(alloc, io, &core, &d, &reg, &info);
+    defer d.deinit();
+    defer reg.deinit();
+    const throttle = struct {
+        fn f(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return error.TooManyAttempts;
+        }
+    }.f;
+    const queue_full = struct {
+        fn f(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return error.TooManyJobs;
+        }
+    }.f;
+    try srv.reg.registerEndpoint(.{ .path = "/access/login", .methods = &.{.POST} }, @ptrCast(&info), throttle);
+    try srv.reg.registerEndpoint(.{ .path = "/server/job_queue/post", .methods = &.{.POST} }, @ptrCast(&info), queue_full);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const login = try handleParsed(&srv, .HTTP, .POST, "/access/login", "", .{}, a);
+    try std.testing.expectEqual(std.http.Status.too_many_requests, login.status);
+    try std.testing.expectEqualStrings("300", login.retry_after.?);
+    const job = try handleParsed(&srv, .HTTP, .POST, "/server/job_queue/post", "", .{}, a);
+    try std.testing.expectEqual(std.http.Status.too_many_requests, job.status);
+    try std.testing.expect(job.retry_after == null);
 }
 
 test "handleParsed: wrong verb on known path is 405 (exact, pattern, and unsupported verb)" {
