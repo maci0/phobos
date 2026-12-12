@@ -1315,7 +1315,12 @@ pub fn handleUsersList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
-    _ = params;
+    // Enumerating accounts is privileged, like create/delete/api_key:
+    // a regular user must not learn other users' usernames. An absent
+    // identity is an internal caller (see handleUserPost).
+    if (currentUser(params)) |cur| {
+        if (!isPrivilegedUser(cur)) return error.Forbidden;
+    }
     var arr: std.json.Array = .init(alloc);
     // Sorted usernames: StringHashMap iteration is hash order, so an
     // unsorted walk makes response bytes depend on insertion history (DST).
@@ -2949,7 +2954,17 @@ test "horizontal escalation: regular user cannot administer other accounts or th
         a,
     ));
 
+    // A regular user cannot enumerate other accounts (object-level read
+    // miss: the list leaks every username/source/created_on).
+    try testing.expectError(error.Forbidden, handleUsersList(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"_current_user\":\"bob\"}"),
+        a,
+    ));
+
     // The reserved principals still can.
+    _ = try handleUsersList(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_TRUSTED_USER_\"}"), a);
+    _ = try handleUsersList(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_API_KEY_USER_\"}"), a);
     _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"mallory\",\"password\":\"p\",\"_current_user\":\"_TRUSTED_USER_\"}"), a);
     try testing.expect(ctx.users.getPtr("mallory") != null);
     _ = try handleGetApiKey(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_API_KEY_USER_\"}"), a);
