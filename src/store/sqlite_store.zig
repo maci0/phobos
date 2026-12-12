@@ -25,6 +25,17 @@ const ds = @import("datastore.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const Error = ds.Error;
 
+// SQLite storage classes (sqlite3_column_type results). sqlite_c.zig
+// declares only SQLITE_NULL; the rest are compared by value here.
+const SQLITE_INTEGER: c_int = 1;
+const SQLITE_FLOAT: c_int = 2;
+const SQLITE_TEXT: c_int = 3;
+const SQLITE_BLOB: c_int = 4;
+
+/// Row cap for the debug `get_table` read: a debug dump of a large
+/// history table must not materialize unbounded rows into one response.
+pub const max_table_rows = 10000;
+
 pub const SqliteStore = struct {
     io: std.Io,
     db: *c.sqlite3,
@@ -491,6 +502,62 @@ pub const SqliteStore = struct {
         if (rc != c.SQLITE_DONE) return Error.BackendError;
         if (c.sqlite3_reset(stmt) != c.SQLITE_OK) return Error.BackendError;
         return out.toOwnedSlice(arena);
+    }
+
+    /// Full-table read for the debug route (Moonraker `get_table`):
+    /// every row of `table_name` as a column-to-value object, in table
+    /// order. Unknown tables are `TableNotFound`. `namespace_store`
+    /// values decode through the Moonraker record codec; other tables
+    /// map by storage class (BLOB to lossy UTF-8 text). Capped at
+    /// `max_table_rows` so a debug dump cannot materialize an unbounded
+    /// history table into one response.
+    pub fn getTable(self: *SqliteStore, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value {
+        self.lockRmw();
+        defer self.unlockRmw();
+        if (!try self.hasTable(table_name)) return Error.TableNotFound;
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.writeAll("SELECT * FROM ") catch return Error.BackendError;
+        writeQuotedIdent(&w, table_name) catch return Error.BackendError;
+        const sql = buf[0..w.end];
+        const stmt = try self.prepare(sql);
+        defer _ = c.sqlite3_finalize(stmt);
+        const ncols: usize = @intCast(c.sqlite3_column_count(stmt));
+        var names: std.ArrayList([]const u8) = .empty;
+        for (0..ncols) |i| {
+            const nm = c.sqlite3_column_name(stmt, @intCast(i)) orelse return Error.BackendError;
+            try names.append(arena, try arena.dupe(u8, std.mem.span(nm)));
+        }
+        const is_ns = std.mem.eql(u8, table_name, "namespace_store");
+        var rows: std.ArrayList(json.Value) = .empty;
+        var rc = c.sqlite3_step(stmt);
+        while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
+            if (rows.items.len >= max_table_rows) return Error.BackendError;
+            var row: json.ObjectMap = .empty;
+            for (names.items, 0..) |name, i| {
+                const idx: c_int = @intCast(i);
+                const val: json.Value = switch (c.sqlite3_column_type(stmt, idx)) {
+                    c.SQLITE_NULL => .null,
+                    SQLITE_INTEGER => .{ .integer = c.sqlite3_column_int64(stmt, idx) },
+                    SQLITE_FLOAT => .{ .float = c.sqlite3_column_double(stmt, idx) },
+                    SQLITE_TEXT => .{ .string = try colText(arena, stmt, idx) },
+                    SQLITE_BLOB => blk: {
+                        const n2: usize = @intCast(c.sqlite3_column_bytes(stmt, idx));
+                        const p = c.sqlite3_column_blob(stmt, idx);
+                        const bytes: []const u8 = if (p) |pp| @as([*]const u8, @ptrCast(pp))[0..n2] else &.{};
+                        if (is_ns and std.mem.eql(u8, name, "value")) {
+                            break :blk try decodeRecord(arena, bytes);
+                        }
+                        break :blk .{ .string = try arena.dupe(u8, bytes) };
+                    },
+                    else => .null,
+                };
+                try row.put(arena, name, val);
+            }
+            try rows.append(arena, .{ .object = row });
+        }
+        if (rc != c.SQLITE_DONE) return Error.BackendError;
+        return rows.toOwnedSlice(arena);
     }
 
     pub fn getNamespace(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value {
@@ -1260,6 +1327,7 @@ pub const SqliteStore = struct {
         .compactDatabase = vtCompactDatabase,
         .backupDatabase = vtBackupDatabase,
         .restoreDatabase = vtRestoreDatabase,
+        .getTable = vtGetTable,
     };
 
     fn vtGetItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key) Error!?json.Value {
@@ -1297,6 +1365,9 @@ pub const SqliteStore = struct {
     }
     fn vtRestoreDatabase(ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
         return restoreDatabase(@ptrCast(@alignCast(ctx)), arena, src_path);
+    }
+    fn vtGetTable(ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value {
+        return getTable(@ptrCast(@alignCast(ctx)), arena, table_name);
     }
 };
 
@@ -1561,6 +1632,50 @@ test "fuzz SqliteStore.open creates bounded nested paths" {
             defer db.deinit();
             var file = try std.Io.Dir.cwd().openFile(io, path, .{});
             file.close(io);
+        }
+    }.run, .{});
+}
+
+test "SqliteStore.getTable: namespace_store decodes, unknown table refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    try testing.expectError(Error.TableNotFound, db.getTable(a, "nope"));
+    try db.insertItem(a, "test", "k1", .{ .integer = 42 });
+    try db.insertItem(a, "test", "k2", .{ .string = "hi" });
+    const rows = try db.getTable(a, "namespace_store");
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    var seen_k1 = false;
+    for (rows) |row| {
+        const key = row.object.get("key").?.string;
+        if (std.mem.eql(u8, key, "k1")) {
+            seen_k1 = true;
+            try testing.expectEqualStrings("test", row.object.get("namespace").?.string);
+            try testing.expectEqual(@as(i64, 42), row.object.get("value").?.integer);
+        }
+    }
+    try testing.expect(seen_k1);
+}
+
+test "fuzz SqliteStore.getTable: arbitrary table names never crash" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var db = try SqliteStore.open(testing.io, ":memory:");
+            defer db.deinit();
+            var name: [24]u8 = undefined;
+            smith.bytesWithHash(&name, 0);
+            for (&name) |*ch| ch.* = 'a' + ch.* % 26;
+            name[smith.valueRangeAtMostWithHash(u8, 0, name.len - 1, 1)] = 34;
+            const rows = db.getTable(a, &name) catch |err| {
+                try testing.expectEqual(Error.TableNotFound, err);
+                return;
+            };
+            _ = rows;
         }
     }.run, .{});
 }

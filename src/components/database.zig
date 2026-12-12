@@ -399,10 +399,27 @@ pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
     try requireDebugEnabled(c);
     const table = try webreq.required([]const u8, params, "table");
+    // Credential material never crosses the API, even on debug routes
+    // (see isCredentialNamespace on the list path).
+    if (isCredentialTable(table)) return error.Forbidden;
+    const rows = c.store.getTable(alloc, table) catch |err| switch (err) {
+        error.TableNotFound => return error.NotFound,
+        error.BackendError => return error.BackendError,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return err,
+    };
+    var arr: std.json.Array = .init(alloc);
+    for (rows) |row| try arr.append(row);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "table_name", .{ .string = table });
-    try obj.put(alloc, "rows", .{ .array = .init(alloc) });
+    try obj.put(alloc, "rows", .{ .array = arr });
     return .{ .object = obj };
+}
+
+/// `authorized_users` is a namespace in the KV/file view and a table
+/// name in Moonraker's debug route; either spelling must not leak.
+fn isCredentialTable(table: []const u8) bool {
+    return isCredentialNamespace(table);
 }
 
 extern "c" fn phobos_local_strftime(seconds: i64, buffer: [*]u8, capacity: usize, format: [*:0]const u8) usize;
@@ -1527,7 +1544,7 @@ test "backup/restore/compact/delete: concurrent duplicate is refused, not interl
     try testing.expect(has_bak1);
 }
 
-test "handleTableDebug: stub returns table_name + empty rows" {
+test "handleTableDebug: returns namespace_store rows, refuses unknown tables" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1536,12 +1553,22 @@ test "handleTableDebug: stub returns table_name + empty rows" {
     defer mem.deinit();
     var ctx = makeCtx(&mem);
 
+    try mem.dataStore().insertItem(a, "myns", "k1", .{ .integer = 42 });
     const params = try mkParams(a, "{\"table\":\"mytable\"}");
     try testing.expectError(error.Forbidden, handleTableDebug(@ptrCast(&ctx), params, a));
     ctx.enable_database_debug = true;
-    const result = try handleTableDebug(@ptrCast(&ctx), params, a);
-    try testing.expectEqualStrings("mytable", result.object.get("table_name").?.string);
-    try testing.expectEqual(@as(usize, 0), result.object.get("rows").?.array.items.len);
+    // Unknown table name: Moonraker raises "Table <name> not found".
+    try testing.expectError(error.NotFound, handleTableDebug(@ptrCast(&ctx), params, a));
+    const ns_params = try mkParams(a, "{\"table\":\"namespace_store\"}");
+    const result = try handleTableDebug(@ptrCast(&ctx), ns_params, a);
+    try testing.expectEqualStrings("namespace_store", result.object.get("table_name").?.string);
+    const rows = result.object.get("rows").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("myns", rows[0].object.get("namespace").?.string);
+    try testing.expectEqualStrings("k1", rows[0].object.get("key").?.string);
+    try testing.expectEqual(@as(i64, 42), rows[0].object.get("value").?.integer);
+    // Credential namespace never crosses the API, even in debug mode.
+    try testing.expectError(error.Forbidden, handleTableDebug(@ptrCast(&ctx), try mkParams(a, "{\"table\":\"authorized_users\"}"), a));
 }
 
 test "isForbidden/isProtected match database.py defaults" {

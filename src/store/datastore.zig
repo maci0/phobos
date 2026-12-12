@@ -45,6 +45,9 @@ pub const Error = error{
     InvalidKey,
     KeyNotFound,
     NamespaceNotFound,
+    /// `getTable` names no table the backend holds (Moonraker
+    /// `get_table` raises `ServerError("Table <name> not found")`).
+    TableNotFound,
     NotAnObject,
     OutOfMemory,
     BackendError,
@@ -326,6 +329,12 @@ pub const VTable = struct {
     compactDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error!Compaction = null,
     backupDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void = null,
     restoreDatabase: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!RestoreInfo = null,
+    /// Optional full-table read (Moonraker `get_table`, debug-only).
+    /// SQLite returns one object per stored row; file/mem backends
+    /// synthesize `namespace_store` rows from their namespaces. Null
+    /// selects the namespace fallback in `DataStore.getTable`, which
+    /// serves `namespace_store` only and reports other names absent.
+    getTable: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value = null,
 };
 
 pub const DataStore = struct {
@@ -385,6 +394,43 @@ pub const DataStore = struct {
     pub fn restoreDatabase(self: DataStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!?RestoreInfo {
         const op = self.vtable.restoreDatabase orelse return null;
         return try op(self.ctx, arena, src_path);
+    }
+    /// All rows of `table_name` as column→value objects (Moonraker
+    /// `get_table`). Backends without a native table read synthesize
+    /// `namespace_store` rows `{namespace, key, value}` from their
+    /// namespaces and report any other name as `TableNotFound`.
+    pub fn getTable(self: DataStore, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value {
+        if (self.vtable.getTable) |op| return op(self.ctx, arena, table_name);
+        if (!std.mem.eql(u8, table_name, "namespace_store")) return Error.TableNotFound;
+        const namespaces = try self.listNamespaces(arena);
+        var rows: std.ArrayList(json.Value) = .empty;
+        for (namespaces) |ns| {
+            var ns_obj = try self.getNamespace(arena, try arena.dupeSentinel(u8, ns, 0));
+            if (ns_obj != .object) continue;
+            var it = ns_obj.object.iterator();
+            while (it.next()) |kv| {
+                var row: json.ObjectMap = .empty;
+                try row.put(arena, "namespace", .{ .string = ns });
+                try row.put(arena, "key", .{ .string = kv.key_ptr.* });
+                try row.put(arena, "value", kv.value_ptr.*);
+                try rows.append(arena, .{ .object = row });
+            }
+        }
+        std.mem.sort(json.Value, rows.items, {}, struct {
+            fn lessThan(_: void, a: json.Value, b: json.Value) bool {
+                const ans = if (a == .object) (a.object.get("namespace") orelse .null) else .null;
+                const bns = if (b == .object) (b.object.get("namespace") orelse .null) else .null;
+                const ak = if (a == .object) (a.object.get("key") orelse .null) else .null;
+                const bk = if (b == .object) (b.object.get("key") orelse .null) else .null;
+                const as = if (ans == .string) ans.string else "";
+                const bs = if (bns == .string) bns.string else "";
+                if (!std.mem.eql(u8, as, bs)) return std.mem.lessThan(u8, as, bs);
+                const aks = if (ak == .string) ak.string else "";
+                const bks = if (bk == .string) bk.string else "";
+                return std.mem.lessThan(u8, aks, bks);
+            }
+        }.lessThan);
+        return rows.toOwnedSlice(arena);
     }
 };
 

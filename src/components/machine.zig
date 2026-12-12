@@ -195,6 +195,8 @@ pub const MachineCtx = struct {
     /// Set when a sudo password has been supplied. Owned by the ctx allocator.
     sudo_password: ?[]const u8 = null,
     /// Cached result of the last sudo validation (via sudo -S -l).
+    /// Internal only: `sudo/info` reports it solely on a fresh
+    /// `check_access` run (Moonraker returns null otherwise).
     sudo_validated: ?bool = null,
     /// Proc stat timer stop flag. Set by deinit, polled by the timer thread.
     proc_stat_stop: std.Io.Event = .unset,
@@ -1990,31 +1992,23 @@ pub fn handleServiceRestart(ctx_ptr: *anyopaque, params: std.json.Value, alloc: 
 
 /// GET /machine/sudo/info → { sudo_access, linux_user, sudo_requested,
 ///                            request_messages }
-/// If `check_access=true` is passed as a param (Moonraker `sudo.info`),
-/// runs `sudo -S -l` with the stored password to determine real sudo access.
-/// Otherwise returns the cached result or null when no check has been performed.
+/// Moonraker (`_handle_sudo_info`): `sudo_access` is null unless
+/// `check_access` is true, in which case a fresh `sudo -S -l` runs with
+/// the stored password. A non-bool `check_access` is InvalidParams via
+/// the shared WebRequest conversion (HTTP query strings convert too).
 pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
 
     var sudo_access: std.json.Value = .null;
-    if (ctx.sudo_password) |pwd| {
-        var check: bool = false;
-        if (params == .object) {
-            if (params.object.get("check_access")) |v| {
-                if (v == .bool) check = v.bool;
-            }
-        }
-        if (check) {
-            // Run a fresh sudo check on demand (matching Moonraker).
+    const check = (try webreq.optional(bool, params, "check_access")) orelse false;
+    if (check) {
+        if (ctx.sudo_password) |pwd| {
             if (ctx.hostIo()) |io| {
                 const valid = runPasswordCheck(io, &sudo_list_argv, pwd);
                 ctx.sudo_validated = valid;
                 if (valid) |v| sudo_access = .{ .bool = v };
             }
-        } else if (ctx.sudo_validated) |v| {
-            sudo_access = .{ .bool = v };
         }
-        // else: password stored but not yet validated → stays null
     }
 
     var obj: std.json.ObjectMap = .empty;
@@ -4085,6 +4079,52 @@ test "handleSudoInfo: shape" {
     try testing.expect(r.object.get("linux_user") != null);
     try testing.expectEqual(false, r.object.get("sudo_requested").?.bool);
     try testing.expect(r.object.get("request_messages").? == .array);
+}
+
+test "handleSudoInfo: cached validation never leaks without check_access" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = testCtx(a);
+    defer c.deinit();
+    c.sudo_password = try a.dupe(u8, "pw");
+    c.sudo_validated = true;
+    // Moonraker: sudo_access is null unless check_access ran a fresh check.
+    const plain = try handleSudoInfo(@ptrCast(&c), .null, a);
+    try testing.expect(plain.object.get("sudo_access").? == .null);
+    const unchecked = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":false}"), a);
+    try testing.expect(unchecked.object.get("sudo_access").? == .null);
+    const bad = try objParams(a, "{\"check_access\":\"yes\"}");
+    try testing.expectError(error.InvalidParams, handleSudoInfo(@ptrCast(&c), bad, a));
+    const str_false = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":\"false\"}"), a);
+    try testing.expect(str_false.object.get("sudo_access").? == .null);
+}
+
+test "fuzz handleSudoInfo: arbitrary check_access never crashes" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var c = testCtx(a);
+            defer c.deinit();
+            c.sudo_validated = true;
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const lens: usize = smith.valueRangeAtMostWithHash(u8, 0, 63, 1);
+            const params: std.json.Value = .{ .object = blk: {
+                var obj: std.json.ObjectMap = .empty;
+                const s = try a.dupe(u8, buf[0..lens]);
+                try obj.put(a, "check_access", .{ .string = s });
+                break :blk obj;
+            } };
+            const r = handleSudoInfo(@ptrCast(&c), params, a) catch |err| {
+                try testing.expectEqual(error.InvalidParams, err);
+                return;
+            };
+            try testing.expect(r.object.get("sudo_access").? == .null);
+        }
+    }.run, .{});
 }
 
 test "host identity seam: injected uname/euid replay byte-for-byte" {
