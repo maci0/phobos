@@ -29,6 +29,7 @@ const klippy_connection = @import("../components/klippy_connection.zig");
 const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
 const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
 const SocketDeadline = @import("../util/socket_deadline.zig").SocketDeadline;
+const clock = @import("../util/clock.zig");
 
 const Registry = registry.Registry;
 const RequestType = registry.RequestType;
@@ -86,6 +87,9 @@ pub const Response = struct {
     /// rather than buffering the whole file in the request arena. `body` is
     /// ignored when this is non-null.
     file_request: ?file_manager.Resolved = null,
+    /// Authenticated username for the access log; null for anonymous or
+    /// unrouted requests.
+    user: ?[]const u8 = null,
 };
 
 /// Context bundling the shared state a connection needs.
@@ -395,6 +399,24 @@ pub fn handleParsed(
         .unauthorized => return errorResponse(alloc, .unauthorized, "Unauthorized"),
     }
 
+    var resp = try routeResponse(srv, transport, verb, target, path, body, route, pattern, caller, alloc);
+    resp.user = caller.user;
+    return resp;
+}
+
+/// Parse params for an authenticated `route` and run its handler.
+fn routeResponse(
+    srv: *Server,
+    transport: TransportType,
+    verb: RequestType,
+    target: []const u8,
+    path: []const u8,
+    body: []const u8,
+    route: *const Route,
+    pattern: ?registry.Registry.PatternMatch,
+    caller: jsonrpc.Caller,
+    alloc: std.mem.Allocator,
+) !Response {
     // Params come from a JSON object body (POST) or the query string, with
     // string values like Moonraker's `WebRequest` arg coercion. A non-empty
     // body that is not a JSON object is a client error (400), never silently
@@ -524,6 +546,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch return;
         read_deadline.timeout = .none;
+        const started_ns = clock.monotonicNanos(io);
 
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
@@ -562,6 +585,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                     req.head.expect = null;
                     const eb = try errorBody(alloc, 403, "Cross origin requests not allowed");
                     req.respond(eb, .{ .status = .forbidden, .extra_headers = headers, .keep_alive = false }) catch {};
+                    logAccess(.forbidden, req.head.method, target, creds, null, started_ns, io);
                     return;
                 }
             },
@@ -584,6 +608,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                     req.head.expect = null;
                     const eb = try errorBody(alloc, 401, "Unauthorized");
                     req.respond(eb, .{ .status = .unauthorized, .extra_headers = headers, .keep_alive = false }) catch {};
+                    logAccess(.unauthorized, req.head.method, target, creds, null, started_ns, io);
                     return;
                 }
                 // The parser consumes the body only up to the closing boundary,
@@ -610,6 +635,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             req.head.expect = null;
             const eb = try errorBody(alloc, @backingInt(status), message);
             req.respond(eb, .{ .status = status, .extra_headers = headers, .keep_alive = false }) catch {};
+            logAccess(status, req.head.method, target, creds, null, started_ns, io);
             return;
         };
 
@@ -656,10 +682,62 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                 .status = resp.status,
                 .extra_headers = resp_headers,
             }) catch return;
+            logAccess(resp.status, req.head.method, target, creds, resp.user, started_ns, io);
         }
 
         if (!req.head.keep_alive) return;
     }
+}
+
+/// Moonraker's `PrimaryRouter.log_request` without verbose logging: 200,
+/// 204, 206 and 304 are silent; other statuses log at info below 400, else
+/// warn. Moonraker logs 5xx at error; phobos keeps request failures at warn,
+/// as `jsonrpc.logFault` does. The log function escapes control bytes in
+/// `target`.
+/// shortcut: streamed file downloads, streaming uploads and WebSocket
+/// upgrades answer outside this path and are not logged; route them here if
+/// their failures need an access line.
+fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, started_ns: u64, io: Io) void {
+    switch (status) {
+        .ok, .no_content, .partial_content, .not_modified => return,
+        else => {},
+    }
+    var buf: [access_line_max]u8 = undefined;
+    const elapsed_ns = clock.monotonicNanos(io) -| started_ns;
+    const line = accessLine(&buf, status, method, target, creds, user, elapsed_ns);
+    if (@backingInt(status) < 400) std.log.info("{s}", .{line}) else std.log.warn("{s}", .{line});
+}
+
+/// Access lines longer than this are cut (long query strings).
+const access_line_max = 1024;
+
+/// `<status> <METHOD> <uri> (<ip>[ via <proxy>]) [<user>] <ms>ms`, Moonraker's
+/// access-log text. A proxy shows only when `use_xheaders` rewrote the client.
+fn accessLine(buf: []u8, status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, elapsed_ns: u64) []const u8 {
+    const ms = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms;
+    const ip = creds.remote_ip orelse "";
+    const who = user orelse "No User";
+    var w: std.Io.Writer = .fixed(buf);
+    // A full buffer keeps what fit.
+    (if (creds.proxy_ip) |proxy|
+        w.print("{d} {t} {s} ({s} via {s}) [{s}] {d:.2}ms", .{ @backingInt(status), method, target, ip, proxy, who, ms })
+    else
+        w.print("{d} {t} {s} ({s}) [{s}] {d:.2}ms", .{ @backingInt(status), method, target, ip, who, ms })) catch {};
+    return w.buffered();
+}
+
+test "accessLine matches Moonraker's access-log text" {
+    var buf: [access_line_max]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "404 GET /server/nope?x=1 (10.0.0.5) [No User] 1.50ms",
+        accessLine(&buf, .not_found, .GET, "/server/nope?x=1", .{ .remote_ip = "10.0.0.5" }, null, 1_500_000),
+    );
+    try std.testing.expectEqualStrings(
+        "401 POST /printer/print/start (192.168.1.9 via 127.0.0.1) [alice] 0.00ms",
+        accessLine(&buf, .unauthorized, .POST, "/printer/print/start", .{ .remote_ip = "192.168.1.9", .proxy_ip = "127.0.0.1" }, "alice", 0),
+    );
+    var small: [12]u8 = undefined;
+    try std.testing.expectEqualStrings("500 GET /abc", accessLine(&small, .internal_server_error, .GET, "/abcdef", .{}, null, 0));
 }
 
 /// Upgrade `/websocket` or `/klippysocket`, following Moonraker's

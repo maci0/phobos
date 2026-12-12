@@ -221,6 +221,8 @@ after stopping the foreground instance. This starts Phobos for the current boot.
 Check `/server/info` for `klippy_state: "ready"`, no failed components and no
 warnings, then check Fluidd's temperatures, files and console. Logs are in
 `/data/logFiles/phobos.log`; `-o json --version` reports the package version.
+Each HTTP request that does not answer 200, 204, 206 or 304 logs Moonraker's
+access line, `404 GET /path (client[ via proxy]) [user] 1.23ms`.
 
 #### Start Phobos at boot
 
