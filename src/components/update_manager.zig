@@ -118,7 +118,7 @@ pub const UpdateCtx = struct {
     /// Monotonic proc-id of the in-flight mutation. Atomic: `notifyLine` with
     /// proc_id 0 (restart/verify sub-steps) reads it while another off-Core
     /// mutation may be storing a new id.
-    operation_proc_id: std.atomic.Value(i64) = .init(0),
+    operation_proc_id: std.atomic.Value(u32) = .init(0),
     github_api_base: []const u8 = "https://api.github.com",
     /// GitHub rate-limit headers from the last release-metadata fetch.
     /// Written by refresh/update paths; read when building the status payload.
@@ -782,7 +782,7 @@ fn emitResponse(
 // u32 (not i64): 32-bit ARM has no 64-bit atomic RMW, and a u32 id space is
 // ample for a monotonic proc counter.
 var proc_counter: std.atomic.Value(u32) = .init(1);
-fn nextProcId() i64 {
+fn nextProcId() u32 {
     return proc_counter.fetchAdd(1, .monotonic);
 }
 
@@ -942,7 +942,7 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
 
 /// Send one `notify_update_response` line. Allocation failure drops the line;
 /// the handler's own result still reaches the client.
-fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_id: i64, complete: bool, comptime fmt: []const u8, args: anytype) void {
+fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_id: u32, complete: bool, comptime fmt: []const u8, args: anytype) void {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const a = scratch.allocator();
