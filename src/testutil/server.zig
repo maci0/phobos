@@ -10,6 +10,7 @@
 //! binary share identical registration wiring.
 
 const std = @import("std");
+const tmp_path = @import("tmp_path.zig");
 const Io = std.Io;
 
 const listener_mod = @import("../transport/listener.zig");
@@ -228,7 +229,7 @@ pub const TestServer = struct {
     /// by relative path to stay under the 108-byte `sun_path` limit.
     pub fn startKlippyBridge(self: *TestServer) !void {
         var path_buf: [64]u8 = undefined;
-        const socket_path = try std.mem.print(&path_buf, "{s}/{s}/klippy.sock", .{ std.testing.TmpDir.parent_dir_path, &self.tmp.sub_path });
+        const socket_path = try tmp_path.path(&path_buf, &self.tmp, "klippy.sock");
         const sim = try klippy_sim_mod.KlippySim.init(self.alloc, socket_path);
         errdefer sim.deinit();
 
@@ -539,7 +540,7 @@ test "Klippy task cancellation joins a stalled handshake" {
     defer ts.stop();
     // Relative to the cwd: an absolute checkout path can exceed `sun_path`.
     var path_buf: [64]u8 = undefined;
-    const path = try std.mem.print(&path_buf, "{s}/{s}/stalled.sock", .{ std.testing.TmpDir.parent_dir_path, &ts.tmp.sub_path });
+    const path = try tmp_path.path(&path_buf, &ts.tmp, "stalled.sock");
     var listener = try (try std.Io.net.UnixAddress.init(path)).listen(ts.io, .{});
     defer listener.deinit(ts.io);
     try ts.connectRealKlippy(path);
@@ -562,7 +563,7 @@ test "fuzz Klippy task start and stop owns each reconnect future" {
             defer ts.stop();
             const count = smith.valueRangeAtMostWithHash(u8, 1, 3, 0);
             var path_buf: [64]u8 = undefined;
-            const missing = try std.mem.print(&path_buf, "{s}/{s}/missing.sock", .{ std.testing.TmpDir.parent_dir_path, &ts.tmp.sub_path });
+            const missing = try tmp_path.path(&path_buf, &ts.tmp, "missing.sock");
             for (0..count) |_| {
                 try ts.connectRealKlippy(missing);
                 ts.app.klippy_ctx.stop(ts.io);

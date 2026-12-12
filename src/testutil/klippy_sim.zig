@@ -14,6 +14,7 @@
 //!   try sim.waitReady();
 
 const std = @import("std");
+const tmp_path = @import("tmp_path.zig");
 const net = std.Io.net;
 const Io = std.Io;
 
@@ -378,7 +379,7 @@ const testing = std.testing;
 
 /// `name` inside `tmp`, relative to the cwd (short enough for `sun_path`).
 fn tmpSocketPath(buf: []u8, tmp: *const testing.TmpDir, name: []const u8) ![]u8 {
-    return std.mem.print(buf, "{s}/{s}/{s}", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path, name });
+    return tmp_path.path(buf, tmp, name);
 }
 
 test "KlippySim: init/deinit" {

@@ -17,6 +17,7 @@
 //!   https://www.klipper3d.org/API_Server.html
 
 const std = @import("std");
+const tmp_path = @import("../testutil/tmp_path.zig");
 const sleep = @import("../util/sleep.zig");
 const net = std.Io.net;
 const framing = @import("klippy_frame.zig");
@@ -1186,7 +1187,7 @@ const NullBus = struct {
 
 /// `name` inside `tmp`, relative to the cwd (short enough for `sun_path`).
 fn tmpSocketPath(buf: []u8, tmp: *const std.testing.TmpDir, name: []const u8) ![]u8 {
-    return std.mem.print(buf, "{s}/{s}/{s}", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path, name });
+    return tmp_path.path(buf, tmp, name);
 }
 
 /// Counts notification frames containing `needle` written to one connection.

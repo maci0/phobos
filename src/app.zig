@@ -9,6 +9,7 @@
 //! test share identical registration logic.
 
 const std = @import("std");
+const tmp_path = @import("testutil/tmp_path.zig");
 
 const Core = @import("server/core.zig").Core;
 const jsonrpc = @import("jsonrpc.zig");
@@ -2390,7 +2391,7 @@ test "setConfig [server] use_xheaders false is what httpServer serves" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[server]\nuse_xheaders: false\n" });
 
     var app = try testApp(alloc, io, &tmp);
@@ -2542,7 +2543,7 @@ test "setConfig loads trusted clients, update sources, and feather_updates" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[server]
         \\klippy_uds_address: /no/such/klippy.sock
@@ -2659,7 +2660,7 @@ test "dispatchFrame: id-less reset uses the daemon runner and does not spawn git
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[feather_updates]
         \\update_key: forge-x
@@ -2762,7 +2763,7 @@ test "setConfig loads announcement subscriptions and gcode store size" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[announcements]
         \\dev_mode: True
@@ -2805,7 +2806,7 @@ test "setConfig [octoprint_compat] is what /api/settings returns" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[octoprint_compat]
         \\enable_ufp: false
@@ -2839,7 +2840,7 @@ test "setConfig loads [webcam name] cameras into the list" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[webcam cam]
         \\enabled: True
@@ -2899,7 +2900,7 @@ test "setConfig [machine] provider simple restarts through script_path and does 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[machine]
         \\provider: simple
@@ -2961,7 +2962,7 @@ test "setConfig loads auto-refresh, excludes, and hidden objects" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[update_manager]
         \\enable_auto_refresh: False
@@ -3025,7 +3026,7 @@ test "setConfig [power] reads pin and protocol URLs without leaking" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[power psu]
         \\type: gpio
@@ -3067,7 +3068,7 @@ test "setConfig reads GPIO button sections without starting device readers" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[button estop]\npin: !gpiochip1/gpio3\non_press: {% do call_method('printer.emergency_stop') %}\n" });
     var path: [128]u8 = undefined;
-    const config_path = try std.mem.print(&path, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const config_path = try tmp_path.path(&path, &tmp, "moonraker.conf");
     var application = try testApp(alloc, io, &tmp);
     defer application.deinit(io);
     try application.setConfig(io, config_path);
@@ -3084,7 +3085,7 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     const body =
         \\[wled desk]
         \\address: 10.0.0.5
@@ -3145,7 +3146,7 @@ test "setConfig validates TD1 baudrate and preserves rejected configuration unti
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var cfg_buf: [96]u8 = undefined;
-        const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+        const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
         var body: [64]u8 = undefined;
         try std.Io.Dir.cwd().writeFile(aio, .{ .sub_path = cfg_path, .data = try std.mem.print(&body, "[td1]\nbaudrate: {s}\n", .{baud}) });
         var app = try testApp(alloc, aio, &tmp);
@@ -3170,7 +3171,7 @@ test "setConfig [paneldue] processPanelDueLine strips checksummed file commands"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nenable_checksum: true\n" });
 
     var app = try testApp(alloc, io, &tmp);
@@ -3208,7 +3209,7 @@ test "setConfig [paneldue] rejects a malformed enable_checksum instead of defaul
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nenable_checksum: maybe\n" });
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
@@ -3221,7 +3222,7 @@ test "setConfig preserves a rejected PanelDue config until teardown" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nbaud: 123456\n" });
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
@@ -3240,7 +3241,7 @@ test "setConfig loads an analysis platform and a notifier record" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data =
         \\[analysis]
         \\platform: linux
@@ -3351,7 +3352,7 @@ test "setConfig reads Moonraker's [mqtt] address and defaults" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data =
         \\[mqtt]
         \\address: broker.lan
@@ -3389,7 +3390,9 @@ test "canonicalPath follows a directory symlink" {
     const target = try tmp.dir.realPathFileAlloc(io, "real", alloc);
     defer alloc.free(target);
     try tmp.dir.symLink(io, target, "data", .{});
-    const joined = try std.Io.Dir.path.join(alloc, &.{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path, "data", "config" });
+    var joined_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // canonicalPath takes ownership of its argument.
+    const joined = try alloc.dupe(u8, try tmp_path.path(&joined_buf, &tmp, "data/config"));
     const got = try canonicalPath(alloc, io, joined);
     defer alloc.free(got);
     try std.testing.expect(std.mem.endsWith(u8, got, "/real/config"));
@@ -3437,7 +3440,7 @@ test "setConfig parses [sensor <name>] and wires topic + state_response_template
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[sensor chamber]\n" ++
         "type: mqtt\n" ++
         "state_topic: test/chamber\n" ++
@@ -4297,7 +4300,7 @@ test "setConfig renders MQTT secrets and selects protocol and status configurati
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var cfg_buf: [96]u8 = undefined;
-    const cfg_path = try std.mem.print(&cfg_buf, "{s}/{s}/moonraker.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.secrets", .data = "{\"mqtt\":{\"username\":\"user\",\"password\":\"pass\"}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "password", .data = "file value\n" });
     for ([_][]const u8{ "v3.1", "v3.1.1", "v5" }) |protocol| {
@@ -4339,7 +4342,7 @@ test "setConfig loads Spoolman sync rate and rejects missing or invalid options"
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [128]u8 = undefined;
-    const path = try std.mem.print(&path_buf, "{s}/{s}/spoolman.conf", .{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const path = try tmp_path.path(&path_buf, &tmp, "spoolman.conf");
     const cases = .{
         .{ "[spoolman]\nserver: 127.0.0.1:1234\nsync_rate: 9\n", @as(?anyerror, null), @as(u32, 9) },
         .{ "[spoolman]\nserver: 127.0.0.1:1234\n", @as(?anyerror, null), @as(u32, 5) },

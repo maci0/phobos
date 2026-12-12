@@ -10,6 +10,7 @@
 //! Physical UART and USB-CDC timing still requires target hardware.
 
 const std = @import("std");
+const tmp_path = @import("../testutil/tmp_path.zig");
 const Dir = std.Io.Dir;
 const Io = std.Io;
 
@@ -146,8 +147,8 @@ test "Serial.open: nonexistent device errors (no crash)" {
     const io = threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try testing.allocator.print("{s}/{s}/nope", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
-    defer testing.allocator.free(path);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmp_path.path(&path_buf, &tmp, "nope");
     try testing.expectError(error.FileNotFound, Serial.open(io, path, 115200));
 }
 

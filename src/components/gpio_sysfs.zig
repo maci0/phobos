@@ -11,6 +11,7 @@
 //! `Dir.max_path_bytes` stack buffers.
 
 const std = @import("std");
+const tmp_path = @import("../testutil/tmp_path.zig");
 const Dir = std.Io.Dir;
 const Io = std.Io;
 
@@ -166,7 +167,7 @@ test "fuzz SysfsGpio.setValue: arbitrary pins never crash" {
             var tmp = testing.tmpDir(.{});
             defer tmp.cleanup();
             var root_buf: [64]u8 = undefined;
-            const root = try std.mem.print(&root_buf, "{s}/{s}/nonexistent", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
+            const root = try tmp_path.path(&root_buf, &tmp, "nonexistent");
             const gpio = SysfsGpio{ .io = io, .root = root };
             // Nonexistent root → always errors, never crashes.
             try testing.expectError(error.FileNotFound, gpio.setValue(pin, buf[4] & 1 == 1));

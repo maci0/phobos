@@ -199,6 +199,7 @@ pub const testutil_server = @import("testutil/server.zig");
 pub const testutil_ws_client = @import("testutil/ws_client.zig");
 pub const testutil_klippy_sim = @import("testutil/klippy_sim.zig");
 pub const testutil_pty = @import("testutil/pty.zig");
+pub const testutil_tmp_path = @import("testutil/tmp_path.zig");
 pub const test_stress = @import("test_stress.zig");
 pub const app = @import("app.zig");
 pub const oracle_replay = @import("oracle/replay.zig");

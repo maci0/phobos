@@ -29,6 +29,7 @@
 //! Strip-specific requests return a not-found error.
 
 const std = @import("std");
+const tmp_path = @import("../testutil/tmp_path.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const Core = @import("../server/core.zig").Core;
@@ -1066,7 +1067,7 @@ test "a failed send sets error and fails the request" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [96]u8 = undefined;
-    const missing = try std.mem.print(&path_buf, "{s}/{s}/missing", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const missing = try tmp_path.path(&path_buf, &tmp, "missing");
     var ctx = WledCtx.init(testing.allocator);
     defer ctx.deinit();
     ctx.setIo(testing.io);

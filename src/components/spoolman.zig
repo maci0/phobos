@@ -33,6 +33,7 @@
 //! retain their usage for the next cycle; no network operation holds Core.
 
 const std = @import("std");
+const tmp_path = @import("../testutil/tmp_path.zig");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
@@ -2723,7 +2724,7 @@ test "Klippy Unix snapshots and pushed extrusion reach the Spoolman reporter" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [128]u8 = undefined;
-    const path = try std.mem.print(&path_buf, "{s}/{s}/spool-klippy.sock", .{ testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    const path = try tmp_path.path(&path_buf, &tmp, "spool-klippy.sock");
     var uds = try (try std.Io.net.UnixAddress.init(path)).listen(io, .{});
     defer uds.deinit(io);
     var klippy_peer: KlippyPeer = .{};
