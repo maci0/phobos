@@ -11,6 +11,6 @@ runs:
         # uv, so CI would run an unreviewed installer on every run. Bump
         # with Dependabot (github-actions) and the local pin in
         # scripts/check.sh together. Local dev uv must match.
-        uv-version: '0.13.14'
+        version: '0.13.14'
         python-version: '3.12'
         enable-cache: false
