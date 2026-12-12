@@ -103,6 +103,8 @@ const handshake_max_frames = 40;
 /// Bound on in-flight Klippy request waiters. Each entry lives until its
 /// call times out; without a bound a stalled Klippy + hot callers grow it.
 pub const max_pending_requests: usize = 256;
+/// Round-trips at/above this duration log one warn line (see `noteKlippyLatency`).
+pub const slow_klippy_ms: u64 = 1_000;
 /// WebSocket close sent to `/klippysocket` clients (BridgeSocket.close_socket).
 const bridge_close_code = 1001;
 const bridge_close_reason = "Klippy Disconnected";
@@ -646,7 +648,7 @@ pub const KlippyCtx = struct {
             if (frameIdMatches(self.gpa, payload, id)) return payload;
             defer self.gpa.free(payload);
             self.dispatchFrame(io, payload) catch |err|
-                std.log.debug("klippy handshake dispatch skipped frame during '{s}': {s}", .{ method, @errorName(err) });
+                std.log.warn("klippy handshake dispatch skipped frame during '{s}': {s}", .{ method, @errorName(err) });
         }
         return error.KlippyRequestFailed;
     }
@@ -762,7 +764,7 @@ pub const KlippyCtx = struct {
             // Malformed frames are skipped (Moonraker parity), but log so a
             // permanently-broken peer is not indistinguishable from silence.
             self.dispatchFrame(io, payload) catch |err|
-                std.log.debug("klippy dispatch skipped malformed frame: {s}", .{@errorName(err)});
+                std.log.warn("klippy dispatch skipped malformed frame: {s}", .{@errorName(err)});
         }
     }
 
@@ -908,12 +910,16 @@ pub const KlippyCtx = struct {
         const io = self.io orelse return error.KlippyDisconnected;
         const deadline = timeout.toDeadline(io);
         const id = self.nextId(io);
+        const started_ns = clock.monotonicNanos(io);
         var waiter: Waiter = .{};
         {
             self.pending_mutex.lockUncancelable(io);
             defer self.pending_mutex.unlock(io);
             if (!self.connected.load(.acquire)) return error.KlippyDisconnected;
-            if (self.pending.count() >= max_pending_requests) return error.KlippyRequestTimedOut;
+            if (self.pending.count() >= max_pending_requests) {
+                std.log.warn("klippy request '{s}' refused, pending table full ({d})", .{ method, self.pending.count() });
+                return error.KlippyRequestTimedOut;
+            }
             try self.pending.put(self.gpa, id, &waiter);
         }
         defer {
@@ -921,6 +927,7 @@ pub const KlippyCtx = struct {
             _ = self.pending.remove(id);
             self.pending_mutex.unlock(io);
             if (waiter.response) |response| response.deinit();
+            noteKlippyLatency(io, method, id, started_ns);
         }
 
         const frame = try formatRequest(alloc, method, id, params_json);
@@ -930,7 +937,10 @@ pub const KlippyCtx = struct {
             defer if (release) |core| core.lock(io);
             try self.writeFrame(io, frame);
             waiter.sem.waitTimeout(io, deadline) catch |err| switch (err) {
-                error.Timeout => return error.KlippyRequestTimedOut,
+                error.Timeout => {
+                    std.log.warn("klippy request '{s}' timed out (id {d})", .{ method, id });
+                    return error.KlippyRequestTimedOut;
+                },
                 error.Canceled => return error.Canceled,
             };
         }
@@ -948,6 +958,16 @@ pub const KlippyCtx = struct {
             return jv.deepCopy(alloc, response.value.object.get("result") orelse .null);
         }
         return if (waiter.failed) error.KlippyDisconnected else error.OutOfMemory;
+    }
+
+    /// Slow-only latency note for one Klippy round-trip: a request that
+    /// takes >= `slow_klippy_ms` is the dependency-latency signal an
+    /// operator needs when a client call stalls. Fast calls stay silent
+    /// (no per-request log volume); the timeout warn above covers the
+    /// never-answered case. 1 s mirrors the WS/REST dispatch threshold.
+    fn noteKlippyLatency(io: std.Io, method: []const u8, id: u64, started_ns: u64) void {
+        const elapsed_ms = (clock.monotonicNanos(io) -| started_ns) / std.time.ns_per_ms;
+        if (elapsed_ms >= slow_klippy_ms) std.log.warn("klippy request '{s}' (id {d}) took {d} ms", .{ method, id, elapsed_ms });
     }
 
     /// Move the message captured by the last `call` onto the client request.

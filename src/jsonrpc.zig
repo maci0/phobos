@@ -18,6 +18,7 @@ const std = @import("std");
 const jv = @import("json/value.zig");
 const Core = @import("server/core.zig").Core;
 const enums = @import("server/enums.zig");
+const clock = @import("util/clock.zig");
 
 const RequestType = enums.RequestType;
 const TransportType = enums.TransportType;
@@ -244,16 +245,68 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
     return .{ .status = status, .message = message, .rpc_code = rpc_code, .retry_after = retry_after };
 }
 
+/// Handler executions at/above this duration log one warn line. A slow
+/// handler is the latency signal for both transports (WS and HTTP share
+/// this dispatcher); fast handlers stay silent so there is no per-request
+/// log volume. 1 s is well above healthy handlers and well below a
+/// client-visible stall.
+pub const slow_dispatch_ms: u64 = 1_000;
+
+/// Testable slow-check: true when `elapsed_ms` clears the threshold.
+pub fn isSlowDispatch(elapsed_ms: u64) bool {
+    return elapsed_ms >= slow_dispatch_ms;
+}
+
+fn logSlowDispatch(transport: TransportType, method: []const u8, conn_id: ?u64, started_ns: u64, io: std.Io) void {
+    const elapsed_ms = (clock.monotonicNanos(io) -| started_ns) / std.time.ns_per_ms;
+    if (!isSlowDispatch(elapsed_ms)) return;
+    if (conn_id) |cid| {
+        std.log.warn("{t} {s} (connection {d}) took {d} ms", .{ transport, method, cid, elapsed_ms });
+    } else {
+        std.log.warn("{t} {s} took {d} ms", .{ transport, method, elapsed_ms });
+    }
+}
+
 /// Log a handler fault that maps to a 5xx reply. Expected client errors
 /// (4xx: bad params, not found, unauthorized) stay silent -- they are the
 /// caller's to see in the reply; 5xx means this process failed to serve a
 /// valid request, and the generic "Internal Server Error" reply carries no
 /// clue which method or why. `reply.status` decides, so a handler error
 /// with an explicit 5xx mapping (klippy timeout, agent gone) logs too.
-pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, reply: ErrorReply) void {
+/// Request correlation context for `logFault`: the JSON-RPC `id` is
+/// rendered caller-side (never the raw Value, which may be unprintable),
+/// plus the WS connection id when the caller has one. Either may be null.
+pub const FaultContext = struct {
+    request_id: ?[]const u8 = null,
+    connection_id: ?u64 = null,
+};
+
+/// Render a JSON-RPC id for a log line without allocating: integers and
+/// strings (the wire types) print directly; null/absent print as "-";
+/// anything else degrades to "?". Buffers longer than `buf` truncate.
+pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
+    return switch (id) {
+        .null => "-",
+        .integer => |n| std.fmt.bufPrint(buf, "{d}", .{n}) catch buf[0..@min(buf.len, 1)],
+        .float => |f| std.fmt.bufPrint(buf, "{d}", .{f}) catch "-",
+        .string => |s| blk: {
+            const n = @min(s.len, buf.len);
+            @memcpy(buf[0..n], s[0..n]);
+            break :blk buf[0..n];
+        },
+        else => "?",
+    };
+}
+
+pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, reply: ErrorReply, ctx: FaultContext) void {
     const code: u32 = @backingInt(reply.status);
     if (code < 500) return;
-    std.log.warn("{t} {s} failed ({s}): {s}", .{ transport, method, @errorName(err), reply.message });
+    const rid = ctx.request_id orelse "-";
+    if (ctx.connection_id) |cid| {
+        std.log.warn("{t} {s} (connection {d}, request {s}) failed ({s}): {s}", .{ transport, method, cid, rid, @errorName(err), reply.message });
+    } else {
+        std.log.warn("{t} {s} (request {s}) failed ({s}): {s}", .{ transport, method, rid, @errorName(err), reply.message });
+    }
 }
 
 /// Replace the reserved verb slot after an upstream failure. The caller must
@@ -278,8 +331,48 @@ test "a 5xx handler fault is logged with method and error; a 4xx is not" {
     const boom = try d.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bang\",\"params\":{}}", a);
     defer a.free(boom);
     try std.testing.expect(std.mem.indexOf(u8, boom, "\"code\":400") != null);
-    logFault(.INTERNAL, "bang", error.InvalidParams, .{ .status = .bad_request, .rpc_code = 400, .message = "Invalid params" });
-    logFault(.INTERNAL, "bang", error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "Internal Server Error" });
+    logFault(.INTERNAL, "bang", error.InvalidParams, .{ .status = .bad_request, .rpc_code = 400, .message = "Invalid params" }, .{});
+    logFault(.INTERNAL, "bang", error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "Internal Server Error" }, .{});
+}
+
+test "formatRequestId renders wire ids and degrades safely" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("-", formatRequestId(&buf, .null));
+    try std.testing.expectEqualStrings("42", formatRequestId(&buf, .{ .integer = 42 }));
+    try std.testing.expectEqualStrings("-7", formatRequestId(&buf, .{ .integer = -7 }));
+    try std.testing.expectEqualStrings("abc", formatRequestId(&buf, .{ .string = "abc" }));
+    try std.testing.expectEqualStrings("?", formatRequestId(&buf, .{ .bool = true }));
+}
+
+test "fuzz formatRequestId never crashes on arbitrary ids" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [16]u8 = undefined;
+            const v = smith.value(i64);
+            _ = formatRequestId(&buf, .{ .integer = v });
+            var bytes: [40]u8 = undefined;
+            smith.bytesWithHash(&bytes, 3);
+            _ = formatRequestId(&buf, .{ .string = &bytes });
+            _ = formatRequestId(&buf, .{ .float = @floatFromInt(v) });
+        }
+    }.run, .{});
+}
+
+test "slow dispatch threshold gates the latency warn" {
+    try std.testing.expect(!isSlowDispatch(0));
+    try std.testing.expect(!isSlowDispatch(slow_dispatch_ms - 1));
+    try std.testing.expect(isSlowDispatch(slow_dispatch_ms));
+    try std.testing.expect(isSlowDispatch(slow_dispatch_ms + 1));
+}
+
+test "fuzz slow dispatch threshold never underflows" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const v = smith.value(u64);
+            _ = isSlowDispatch(v);
+            try std.testing.expect(isSlowDispatch(v) == (v >= slow_dispatch_ms));
+        }
+    }.run, .{});
 }
 
 test "MQTT publish timeout preserves its gateway status and message" {
@@ -430,6 +523,8 @@ pub const Dispatcher = struct {
         const method_field = obj.get("method") orelse return null;
         if (method_field != .string) return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
         const method = method_field.string;
+        var id_buf: [64]u8 = undefined;
+        const fmt_id = formatRequestId(&id_buf, id);
 
         const entry = self.methods.get(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
         if (std.mem.findScalar(TransportType, entry.transports, caller.transport) == null) {
@@ -461,17 +556,22 @@ pub const Dispatcher = struct {
         var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, injects_identity);
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
-            logFault(caller.transport, method, err, reply);
+            logFault(caller.transport, method, err, reply, .{ .request_id = fmt_id, .connection_id = caller.connection_id });
             return try formatError(alloc, id, reply);
         };
 
         // REST and JSON-RPC agree: off_core methods skip the Core lock, the
-        // rest hold it. Bare tests wire no Core.
+        // rest hold it. Bare tests wire no Core. Timing starts before the
+        // lock so lock-wait (Core contention) counts toward latency: that
+        // is the queueing an operator sees as a stalled request.
+        const dispatch_io = self.io;
+        const started_ns: u64 = if (dispatch_io) |dio| clock.monotonicNanos(dio) else 0;
+        defer if (dispatch_io) |dio_| if (started_ns != 0) logSlowDispatch(caller.transport, method, caller.connection_id, started_ns, dio_);
         if (!entry.off_core) if (self.core) |core| core.lock(self.io.?);
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);
         const result = entry.handler(entry.ctx, params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
-            logFault(caller.transport, method, err, reply);
+            logFault(caller.transport, method, err, reply, .{ .request_id = fmt_id, .connection_id = caller.connection_id });
             return try formatError(alloc, id, reply);
         };
         if (id == .null) return null;

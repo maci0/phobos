@@ -130,6 +130,7 @@ pub const Listener = struct {
                 error.SocketNotListening, error.Canceled => return,
                 error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall => continue,
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
+                    std.log.warn("listener accept saturated ({s}); retrying in {d}s", .{ @errorName(err), accept_retry_delay.toSeconds() });
                     try io.sleep(accept_retry_delay, .awake);
                     continue;
                 },

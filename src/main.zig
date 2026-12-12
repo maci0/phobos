@@ -12,27 +12,58 @@ const build_options = @import("build_options");
 /// journal even if a future stdlib changes the default.
 pub const std_options: std.Options = .{ .log_level = .info, .logFn = logFn };
 
+/// Io handle captured at startup so `logFn` can stamp each line. `main`
+/// sets it once, before any worker thread starts; before that (unit tests)
+/// lines carry no timestamp rather than a fabricated one.
+var log_io: ?std.Io = null;
+
+pub fn setLogIo(handle: std.Io) void {
+    log_io = handle;
+}
+
 /// `std.log` sink that escapes control bytes in the formatted message.
 /// Log lines routinely embed request paths, filenames, and monitor names
 /// (`{s}`), so an embedded newline must not be able to forge a new log
 /// line (log injection). Formatting goes through a fixed buffer; a
 /// message longer than the buffer is truncated, never allocated.
+///
+/// Every line is prefixed with an ISO-8601 UTC timestamp (`clock.iso8601`)
+/// when an Io handle was captured: journald/syslog already stamp lines
+/// they collect, but a bare stderr redirect loses all timing, which is
+/// what makes "when did Klippy drop" unanswerable after the fact.
 pub fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
     var msg_buf: [4096]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&msg_buf);
     writer.print(format, args) catch {};
     const msg = writer.buffered();
 
+    var ts_buf: [32]u8 = undefined;
+    const timestamp: ?[]const u8 = if (log_io) |handle| clock.iso8601(handle, &ts_buf) else null;
+
     var err_buf: [64]u8 = undefined;
     const stderr = std.debug.lockStderr(&err_buf).terminal();
     defer std.debug.unlockStderr();
     const w = stderr.writer;
-    _ = w.writeAll(level.asText()) catch {};
-    if (scope != .default) _ = w.print("({t})", .{scope}) catch {};
-    _ = w.writeAll(": ") catch {};
-    writeEscaped(w, msg) catch {};
+    writeLogLine(w, level.asText(), if (scope != .default) @tagName(scope) else null, timestamp, msg) catch {};
     _ = w.writeAll("\n") catch {};
     _ = w.flush() catch {};
+}
+
+/// One log line: `[<timestamp> ]<level>[(<scope>)]: <escaped message>`.
+/// Split out of `logFn` so the shape is unit-testable without stderr.
+fn writeLogLine(w: *std.Io.Writer, level_text: []const u8, scope_text: ?[]const u8, timestamp: ?[]const u8, msg: []const u8) !void {
+    if (timestamp) |ts| {
+        try w.writeAll(ts);
+        try w.writeByte(' ');
+    }
+    try w.writeAll(level_text);
+    if (scope_text) |scope| {
+        try w.writeByte('(');
+        try w.writeAll(scope);
+        try w.writeByte(')');
+    }
+    try w.writeAll(": ");
+    try writeEscaped(w, msg);
 }
 
 /// Write `bytes`, replacing control bytes (except tab) and DEL with
@@ -53,6 +84,29 @@ fn writeEscaped(w: *std.Io.Writer, bytes: []const u8) !void {
         }
     }
     if (bytes.len > start) try w.writeAll(bytes[start..]);
+}
+
+test "log line shape: timestamp, level, scope, escaped message" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeLogLine(&w, "warn", "http", "2026-01-02T03:04:05Z", "bad\npath");
+    try std.testing.expectEqualStrings("2026-01-02T03:04:05Z warn(http): bad\\x0apath", w.buffered());
+    w = .fixed(&buf);
+    try writeLogLine(&w, "info", null, null, "hello");
+    try std.testing.expectEqualStrings("info: hello", w.buffered());
+}
+
+test "fuzz log line: no raw control byte (except tab) reaches the sink" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var input: [64]u8 = undefined;
+            smith.bytesWithHash(&input, 0);
+            var output: [384]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&output);
+            try writeLogLine(&w, "warn", "x", "2026-01-02T03:04:05Z", &input);
+            for (w.buffered()) |b| try std.testing.expect(b == '\t' or b >= 0x20 and b != 0x7f);
+        }
+    }.run, .{});
 }
 
 pub const clock = @import("util/clock.zig");
@@ -709,6 +763,7 @@ fn stdoutIsPipe() bool {
 fn run(init: std.process.Init, cli: *const Cli) !void {
     const alloc = init.gpa;
     var threaded = listener.initThreaded(alloc, init.minimal.environ);
+    setLogIo(threaded.io());
     defer threaded.deinit();
     const aio = threaded.io();
 
@@ -733,10 +788,10 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
 
     var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| configLoadFail(cli.output, alloc, cli.config_path, data_path, err);
     defer startup.deinit();
-    std.debug.print("phobos: bind host='{s}' port={d}\n", .{ startup.host, startup.port });
-    std.debug.print("phobos: datastore backend = {s}{s}\n", .{ @tagName(startup.backend), startup.db_path orelse "" });
-    std.debug.print("phobos: build mode = {s}\n", .{currentOptimizeModeName()});
-    if (data_path) |dp| std.debug.print("phobos: data path = {s}\n", .{dp});
+    std.log.info("bind host='{s}' port={d} version={s}", .{ startup.host, startup.port, build_options.phobos_version });
+    std.log.info("datastore backend={s}{s}", .{ @tagName(startup.backend), startup.db_path orelse "" });
+    std.log.info("build mode={s}", .{currentOptimizeModeName()});
+    if (data_path) |dp| std.log.info("data path={s}", .{dp});
     var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), cli.compatibility);
     defer server_app.deinit(aio);
     try server_app.update_ctx.setGitEnvironment(init.environ_map);
@@ -773,7 +828,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     });
     defer tcp_listener.deinit(aio);
 
-    std.debug.print("phobos listening on http://{s}:{d}\n", .{ startup.host, startup.port });
+    std.log.info("listening on http://{s}:{d}", .{ startup.host, startup.port });
     try tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler);
 }
 
@@ -783,7 +838,7 @@ fn refreshAnnouncements(server_app: *app.App, aio: std.Io) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     _ = server_app.core.run(aio, announcements.handleUpdate, .{ @as(*anyopaque, server_app.announcements_ctx), std.json.Value.null, arena.allocator() }) catch |err|
-        std.debug.print("phobos: warning: startup announcements refresh failed: {}\n", .{err});
+        std.log.warn("startup announcements refresh failed: {s}", .{@errorName(err)});
 }
 
 /// Owns the startup file snapshot until createApp transfers its parser to App.

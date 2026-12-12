@@ -264,14 +264,23 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
                 conn.write_mutex.lockUncancelable(srv.io);
                 defer conn.write_mutex.unlock(srv.io);
                 if (srv.writer) |writer| writer.beginFrame();
-                ws.writeMessage(msg.data, .pong) catch return;
+                ws.writeMessage(msg.data, .pong) catch |err| {
+                    std.log.warn("pong write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+                    return;
+                };
             },
             .text, .binary => {
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
                 defer arena.deinit();
                 var parsed = std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, msg.data, .{ .allocate = .alloc_always }) catch {
-                    const response = jv.errorResponse(arena.allocator(), .null, -32700, "Parse error") catch return;
-                    srv.conns.writeFrame(srv.io, conn, response) catch return;
+                    const response = jv.errorResponse(arena.allocator(), .null, -32700, "Parse error") catch |err| {
+                        std.log.warn("parse-error reply build failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
+                        return;
+                    };
+                    srv.conns.writeFrame(srv.io, conn, response) catch |err| {
+                        std.log.warn("parse-error reply write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+                        return;
+                    };
                     continue;
                 };
                 if (srv.extensions) |extensions| consumeResponses(extensions, conn, parsed.value);
@@ -282,9 +291,10 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
                         std.log.warn("agent request task limit reached for connection {d}; closing session", .{conn.id});
                         return;
                     }
-                    tasks.concurrent(srv.io, runAgentRequest, .{ srv, conn, parsed, &active_tasks }) catch {
+                    tasks.concurrent(srv.io, runAgentRequest, .{ srv, conn, parsed, &active_tasks }) catch |err| {
                         _ = active_tasks.fetchSub(1, .acq_rel);
                         parsed.deinit();
+                        std.log.warn("agent request spawn failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
                         return;
                     };
                     continue;
@@ -298,7 +308,7 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
                 // Responses go through the per-connection write mutex so a
                 // concurrently emitted notification cannot interleave.
                 srv.conns.writeFrame(srv.io, conn, resp) catch |err| {
-                    std.log.debug("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+                    std.log.warn("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
                     return;
                 };
             },
@@ -335,7 +345,7 @@ fn runAgentRequest(srv: *WsServer, conn: *Connection, request: std.json.Parsed(s
         return;
     };
     if (response.len != 0) srv.conns.writeFrame(srv.io, conn, response) catch |err| {
-        std.log.debug("agent response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+        std.log.warn("agent response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
         return;
     };
 }

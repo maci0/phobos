@@ -460,7 +460,7 @@ pub fn handleParsed(
     defer if (!route.off_core) srv.core.unlock(srv.io);
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {
         const reply = try jsonrpc.errorReply(err, params, alloc);
-        jsonrpc.logFault(transport, path, err, reply);
+        jsonrpc.logFault(transport, path, err, reply, .{ .request_id = null, .connection_id = null });
         const retry_after: ?[]const u8 = if (reply.retry_after) |secs| try std.fmt.allocPrint(alloc, "{d}", .{secs}) else null;
         if (reply.data) |data| return .{ .status = reply.status, .retry_after = retry_after, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(reply.status), .message = reply.message, .data = data } }, .{}) };
         var resp = try errorResponse(alloc, reply.status, reply.message);
