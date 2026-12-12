@@ -2989,3 +2989,37 @@ of its captured calls is an update-status or metadata response.
 Verified: Debug `-Dtest-filter=update` (158 passed) and `metadata` (94 passed);
 `api_scanner coverage` 100%; `api_scanner table` regenerated
 `docs/api/API_COVERAGE.md`.
+
+## 2026-12-12: v0.7.0 release gate fixes
+
+Owner asked to get main CI green and run the full gate before tagging v0.7.0.
+CI run evidence: `gh run view --job <id> --log-failed` on runs 48912949330,
+48914225167 and 48926989943.
+
+- `src/testutil/pty.zig`: `Pty.init` sets raw termios. 7a19651 replaced the
+  raw-configured `Serial` master with a plain file, so the slave echoed and
+  waited for a newline (local Debug fail plus fuzz hang).
+- `.github/actions/setup/action.yml`: setup-uv v10 input is `version`;
+  `uv-version` was ignored with a warning and latest uv installed.
+- `src/components/analysis.zig`: the runner test compares allocator vtables;
+  `std.heap.smp_allocator.ptr` is `undefined` (std/heap.zig:352), so the ptr
+  compare failed in ReleaseSafe/ReleaseFast.
+- `tools/client_api_scanner/tests/test_scan.py`: grammar-failure test uses
+  `monkeypatch` and `pytest.raises`; ty rejected the untyped `scan._lang`
+  assignment.
+- `src/testutil/server.zig`: `cpu_desc` is expected non-empty only when the
+  host `/proc/cpuinfo` has `model name`; aarch64 lacks it (arm runners).
+- `scripts/check.sh`: the Python test-file inventory lists files through
+  `git ls-files`, skipping gitignored `.scratch/` and `.testenv/`; CI count
+  unchanged (11 files, 125 tests).
+- `tools/perf_harness/tests/smoke.sh`: unsets `ZIG` so the fake zig on PATH
+  is used; with `ZIG` set the real compiler ran past the 90 s budget.
+- `scripts/verify-backup-restore.sh`: scratch connection opened with
+  `uri=True` so `ATTACH` parses the immutable `file:` URI on SQLite builds
+  without `SQLITE_USE_URI` (host SQLite 3.54.1).
+
+Verified at 9fad312: CI run 48928377526 all jobs success (publish skipped,
+untagged); local `scripts/check.sh` passed with pinned uv 0.13.14 and vegeta
+12.13.0 in `.scratch/toolchains/` (sha256 checked); `scripts/test.sh`
+Debug/ReleaseSafe/ReleaseFast 2040 passed, 1 skipped (real Klippy socket
+absent); `scripts/build-release.sh` and `--verify-only` passed.
