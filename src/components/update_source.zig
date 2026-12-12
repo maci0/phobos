@@ -135,6 +135,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         const branch = cfg.get(sect, "primary_branch") orelse if (stype == .git_repo) "master" else "";
         const channel = cfg.get(sect, "channel") orelse if (stype == .git_repo) "dev" else "stable";
         const path = cfg.get(sect, "path") orelse "";
+        const requirements = cfg.get(sect, "requirements") orelse "";
         var services: std.ArrayList([]const u8) = .empty;
         var persistent: std.ArrayList([]const u8) = .empty;
         if (cfg.get(sect, "persistent_files")) |raw| {
@@ -162,6 +163,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
             .repo_name = try arena.dupe(u8, repo_name),
             .branch = try arena.dupe(u8, branch),
             .repo_path = try arena.dupe(u8, path),
+            .requirements = try arena.dupe(u8, requirements),
             .channel = try arena.dupe(u8, channel),
             .origin = try arena.dupe(u8, origin),
             .managed_services = try services.toOwnedSlice(arena),
@@ -289,6 +291,21 @@ test "sourcesFromConfig keeps type: system client sections" {
     };
     try testing.expect(found != null);
     try testing.expectEqual(SourceType.system, found.?.type);
+}
+
+test "sourcesFromConfig parses requirements into the Source field pip reads" {
+    var cfg = config_helper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[update_manager moonraker2]\ntype: git_repo\nrequirements: scripts/moonraker-requirements.txt\n", "<test>");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    var found: ?Source = null;
+    for (sources) |s| if (std.mem.eql(u8, s.name, "moonraker2")) {
+        found = s;
+    };
+    try testing.expect(found != null);
+    try testing.expectEqualStrings("scripts/moonraker-requirements.txt", found.?.requirements);
 }
 
 test "fuzz SourceType parse: round-trips tag names, rejects others" {
