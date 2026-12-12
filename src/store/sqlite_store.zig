@@ -150,7 +150,10 @@ pub const SqliteStore = struct {
             // open. Count rows first — a partial copy must be visible, so
             // warn rather than silently drop.
             const total_stmt = try self.prepare("SELECT count(*) FROM namespace_store");
-            if (c.sqlite3_step(total_stmt) != c.SQLITE_ROW) { _ = c.sqlite3_finalize(total_stmt); return Error.BackendError; }
+            if (c.sqlite3_step(total_stmt) != c.SQLITE_ROW) {
+                _ = c.sqlite3_finalize(total_stmt);
+                return Error.BackendError;
+            }
             const total = c.sqlite3_column_int64(total_stmt, 0);
             _ = c.sqlite3_finalize(total_stmt);
             try self.execSql("BEGIN IMMEDIATE;");
@@ -170,7 +173,10 @@ pub const SqliteStore = struct {
                 \\WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0;
             );
             const kept_stmt = try self.prepare("SELECT count(*) FROM namespace_store_new");
-            if (c.sqlite3_step(kept_stmt) != c.SQLITE_ROW) { _ = c.sqlite3_finalize(kept_stmt); return Error.BackendError; }
+            if (c.sqlite3_step(kept_stmt) != c.SQLITE_ROW) {
+                _ = c.sqlite3_finalize(kept_stmt);
+                return Error.BackendError;
+            }
             const kept = c.sqlite3_column_int64(kept_stmt, 0);
             _ = c.sqlite3_finalize(kept_stmt);
             try self.execSql("DROP TABLE namespace_store;");
@@ -873,6 +879,15 @@ pub const SqliteStore = struct {
         const text = colTextRaw(stmt, 0) orelse return Error.BackendError;
         if (!std.mem.eql(u8, text, "ok")) return Error.BackendError;
         if (c.sqlite3_step(stmt) == c.SQLITE_ROW) return Error.BackendError;
+        // integrity_check proves B-tree shape only, never FKs: a backup
+        // written with foreign_keys=OFF can hold orphans that fail only
+        // when the live connection (foreign_keys=ON) copies them. Refuse
+        // before any mutation.
+        var fk_buf: [128]u8 = undefined;
+        const fk_sql = std.mem.print(&fk_buf, "PRAGMA {s}.foreign_key_check", .{schema}) catch return Error.BackendError;
+        const fk_stmt = try self.prepare(fk_sql);
+        defer _ = c.sqlite3_finalize(fk_stmt);
+        if (c.sqlite3_step(fk_stmt) == c.SQLITE_ROW) return Error.BackendError;
     }
 
     fn verifyIntegrity(db: *c.sqlite3) Error!void {
@@ -887,6 +902,15 @@ pub const SqliteStore = struct {
         if (!std.mem.eql(u8, text, "ok")) return Error.BackendError;
         // Any second row means further problems were reported.
         if (c.sqlite3_step(st) == c.SQLITE_ROW) return Error.BackendError;
+        // Backup destination is published as authoritative but never
+        // re-opened by this process; an FK orphan inside it must not be
+        // published as "verified" (see verifyIntegrityIn).
+        const fk_sql: [*:0]const u8 = "PRAGMA foreign_key_check";
+        var fk_stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(db, fk_sql, -1, &fk_stmt, null) != c.SQLITE_OK) return Error.BackendError;
+        const fk_st = fk_stmt.?;
+        defer _ = c.sqlite3_finalize(fk_st);
+        if (c.sqlite3_step(fk_st) == c.SQLITE_ROW) return Error.BackendError;
     }
 
     /// Restore `src_path` over this database (Moonraker `restore_database`):
@@ -970,8 +994,32 @@ pub const SqliteStore = struct {
         try self.execSql("BEGIN IMMEDIATE;");
         errdefer self.execSql("ROLLBACK;") catch |err|
             std.log.warn("database restore: ROLLBACK failed after error: {s}", .{@errorName(err)});
+        // Live schema (foreign_keys=ON) may declare CHECK/NOT NULL the
+        // backup predates (cf. open()'s guarded rebuild). Copy only rows
+        // satisfying every live CHECK, never abort the whole restore on
+        // one legacy empty row; count first so the drop stays visible.
+        const ns_total_stmt = try self.prepare("SELECT count(*) FROM backup.namespace_store");
+        if (c.sqlite3_step(ns_total_stmt) != c.SQLITE_ROW) {
+            _ = c.sqlite3_finalize(ns_total_stmt);
+            return Error.BackendError;
+        }
+        const ns_total = c.sqlite3_column_int64(ns_total_stmt, 0);
+        _ = c.sqlite3_finalize(ns_total_stmt);
         try self.execSql("DELETE FROM namespace_store;");
-        try self.execSql("INSERT INTO namespace_store(namespace,key,value) SELECT namespace,key,value FROM backup.namespace_store;");
+        try self.execSql(
+            \\INSERT INTO namespace_store(namespace,key,value)
+            \\SELECT namespace,key,value FROM backup.namespace_store
+            \\WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0;
+        );
+        const ns_kept_stmt = try self.prepare("SELECT count(*) FROM namespace_store");
+        if (c.sqlite3_step(ns_kept_stmt) != c.SQLITE_ROW) {
+            _ = c.sqlite3_finalize(ns_kept_stmt);
+            return Error.BackendError;
+        }
+        const ns_kept = c.sqlite3_column_int64(ns_kept_stmt, 0);
+        _ = c.sqlite3_finalize(ns_kept_stmt);
+        if (ns_kept != ns_total)
+            std.debug.print("phobos: warning: database restore skipped {d} empty/invalid namespace_store row(s) of {d}; remaining rows kept\n", .{ ns_total - ns_kept, ns_total });
         // Whole-database restore must also revert Moonraker's migrated
         // job_history/job_totals tables; leaving them would resurrect
         // post-backup jobs the restore was taken to undo (see
@@ -2299,6 +2347,48 @@ test "SqliteStore: CHECK rejects empty namespace/key/value; legacy table migrate
         const a = arena.allocator();
         try testing.expectEqual(@as(usize, 1), (try s2.listNamespaces(a)).len);
     }
+}
+
+test "SqliteStore restore: FK-orphan backup refused before mutation; empty rows skipped not fatal" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var live_buf: [512]u8 = undefined;
+    const live_path = try std.mem.printSentinel(&live_buf, "{s}/live.db", .{root}, 0);
+    var live = try SqliteStore.open(io, live_path);
+    defer live.deinit();
+    try live.insertItem(a, "moonraker", "keep", .{ .integer = 7 });
+    try createJobHistory(&live);
+    var bak_buf: [512]u8 = undefined;
+    const bak_path = try std.mem.printSentinel(&bak_buf, "{s}/bak.db", .{root}, 0);
+    {
+        var old = try SqliteStore.open(io, bak_path);
+        defer old.deinit();
+        try old.execSql("PRAGMA foreign_keys=OFF;");
+        try old.execSql(
+            \\CREATE TABLE parent (id INTEGER PRIMARY KEY);
+            \\CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id));
+            \\INSERT INTO child VALUES (1,99);
+        );
+    }
+    try testing.expectError(Error.BackendError, live.restoreDatabase(a, bak_path));
+    try testing.expectEqual(@as(i64, 7), (try live.getItem(a, "moonraker", "keep")).?.integer);
+    {
+        var old = try SqliteStore.open(io, bak_path);
+        defer old.deinit();
+        try old.execSql("DROP TABLE child; DROP TABLE parent;");
+        try old.execSql("DROP TABLE namespace_store;");
+        try old.execSql("CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL, value record NOT NULL, PRIMARY KEY (namespace, key));");
+        try old.execSql("INSERT INTO namespace_store VALUES ('','bad',x'00');");
+        try old.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'717100000000000000');");
+    }
+    _ = try live.restoreDatabase(a, bak_path);
+    try testing.expectEqual(@as(i64, 113), (try live.getItem(a, "demo", "k")).?.integer);
 }
 
 test "SqliteStore: insert/get/update/delete + persistence (in-file)" {
