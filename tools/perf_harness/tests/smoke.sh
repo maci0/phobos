@@ -118,6 +118,8 @@ for name in zig phobos uv curl sleep sudo vegeta perf bpftrace stackcollapse-bpf
     ln -s "$PERF_FAKE_SCRIPT" "$TEST_DIR/bin/$name"
 done
 export PATH="$ROOT/$TEST_DIR/bin:$PATH"
+# The fake zig stands in only when the harness resolves zig from PATH.
+unset ZIG
 export MOONRAKER_PYTHON="$ROOT/$TEST_DIR/bin/uv"
 export FLAMEGRAPH_DIR="$ROOT/$TEST_DIR/bin"
 
