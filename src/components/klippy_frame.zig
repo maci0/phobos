@@ -83,3 +83,30 @@ test "fuzz Klippy framing streams payloads without losing the next frame" {
         }
     }.run, .{});
 }
+
+// Adversarial read path: arbitrary bytes (including ETX) must split into
+// well-formed frames or a bounded error, never crash or lose framing.
+test "fuzz Klippy framing read splits arbitrary delimited streams" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var stream: [4096]u8 = undefined;
+            const stream_len = smith.valueRangeAtMostWithHash(u16, 0, stream.len, 0);
+            smith.bytesWithHash(stream[0..stream_len], 1);
+            var reader = std.Io.Reader.fixed(stream[0..stream_len]);
+            var consumed: usize = 0;
+            while (consumed < stream_len) {
+                const frame = read(std.testing.allocator, &reader) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    else => return err,
+                };
+                defer std.testing.allocator.free(frame);
+                const delim_at = std.mem.findScalarPos(u8, stream[consumed..stream_len], 0, delimiter).?;
+                try std.testing.expectEqualSlices(u8, stream[consumed .. consumed + delim_at], frame);
+                consumed += delim_at + 1;
+            }
+            if (consumed < stream_len) {
+                try std.testing.expectError(error.EndOfStream, read(std.testing.allocator, &reader));
+            }
+        }
+    }.run, .{});
+}
