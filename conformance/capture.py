@@ -213,9 +213,13 @@ class OracleCapture:
         _http, ws_connect = _require_deps()
         async with ws_connect(f"ws://127.0.0.1:{self.port}/websocket") as ws:
             await ws.send(json.dumps(payload))
-            raw = await asyncio.wait_for(ws.recv(), timeout=5)
-            assert isinstance(raw, str)
-            body = json.loads(raw)
+            # Skip notifications (notify_proc_stat_update can arrive first).
+            while True:
+                raw = await asyncio.wait_for(ws.recv(), timeout=5)
+                assert isinstance(raw, str)
+                body = json.loads(raw)
+                if body.get("id") == req_id:
+                    break
             self._record("ws_jsonrpc", payload, body)
             return body
 
