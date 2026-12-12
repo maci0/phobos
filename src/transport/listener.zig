@@ -254,7 +254,7 @@ test "serveWith threads context to per-connection handlers on both IP families" 
         var lst = try Listener.bind(io, host, 0);
         try std.testing.expect(lst.port() != 0);
         var ctx = TagCtx{ .tag = 'X' };
-        var srv_fut = io.async(serveIgnoring, .{ &lst, io, @as(*anyopaque, @ptrCast(&ctx)), @as(CtxHandler, taggedEcho) });
+        var srv_fut = try io.concurrent(serveIgnoring, .{ &lst, io, @as(*anyopaque, @ptrCast(&ctx)), @as(CtxHandler, taggedEcho) });
         const address = try net.IpAddress.parse(host, lst.port());
         var out_a: [256]u8 = undefined;
         var out_b: [256]u8 = undefined;
@@ -282,7 +282,7 @@ test "canceling serveWith cancels live connections instead of waiting for them" 
     var lst = try Listener.bind(io, "127.0.0.1", 0);
     defer lst.deinit(io);
     var ctx = TagCtx{ .tag = 'X' };
-    var srv_fut = io.async(serveIgnoring, .{ &lst, io, @as(*anyopaque, @ptrCast(&ctx)), @as(CtxHandler, holdOpen) });
+    var srv_fut = try io.concurrent(serveIgnoring, .{ &lst, io, @as(*anyopaque, @ptrCast(&ctx)), @as(CtxHandler, holdOpen) });
     const client = try (try net.IpAddress.parse("127.0.0.1", lst.port())).connect(io, .{ .mode = .stream });
     defer client.close(io);
     // Let the server accept the connection and start the handler.
@@ -349,7 +349,7 @@ test "fuzz_listener: random payload round-trips through serveWith" {
     const io = threaded.io();
     var lst = try Listener.bind(io, "127.0.0.1", 0);
     var ctx = TagCtx{ .tag = 'F' };
-    var srv_fut = io.async(serveIgnoring, .{ &lst, io, @as(*anyopaque, @ptrCast(&ctx)), @as(CtxHandler, taggedEcho) });
+    var srv_fut = try io.concurrent(serveIgnoring, .{ &lst, io, @as(*anyopaque, @ptrCast(&ctx)), @as(CtxHandler, taggedEcho) });
     defer {
         srv_fut.cancel(io);
         lst.deinit(io);

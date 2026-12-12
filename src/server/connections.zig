@@ -619,7 +619,7 @@ test "concurrent add: ids are globally distinct, count is exact" {
         w.* = .{ .io = io, .conns = &conns, .ids = &ids, .base = k * per, .count = per };
     }
     var futs: [workers]@TypeOf(io.async(addWorker, .{&ctxs[0]})) = undefined;
-    for (&futs, 0..) |*f, k| f.* = io.async(addWorker, .{&ctxs[k]});
+    for (&futs, 0..) |*f, k| f.* = try io.concurrent(addWorker, .{&ctxs[k]});
     for (&futs) |*f| f.await(io);
 
     try std.testing.expectEqual(@as(usize, total), conns.count(io));

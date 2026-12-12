@@ -1523,7 +1523,7 @@ test "live broker: online status, raw publish, offline status on shutdown" {
     var broker = try mqtt_client.TestBroker.bind(io);
     defer broker.deinit();
     // Online status, API subscribe, handler publish, offline status, DISCONNECT.
-    var bf = io.async(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 5) });
+    var bf = try io.concurrent(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 5) });
     defer bf.cancel(io);
 
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -1559,7 +1559,7 @@ test "live broker: subscribe returns the first message and api requests stay uns
     const io = threaded.io();
     var broker = try mqtt_client.TestBroker.bind(io);
     defer broker.deinit();
-    var bf = io.async(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 16) });
+    var bf = try io.concurrent(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 16) });
     defer bf.cancel(io);
 
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -1594,7 +1594,7 @@ test "live broker: keepalive sends PINGREQ every half interval" {
     const io = threaded.io();
     var broker = try mqtt_client.TestBroker.bind(io);
     defer broker.deinit();
-    var bf = io.async(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 16) });
+    var bf = try io.concurrent(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 16) });
     defer bf.cancel(io);
     var ctx = MqttCtx.init(std.heap.smp_allocator);
     defer ctx.deinit();

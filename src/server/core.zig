@@ -85,7 +85,7 @@ test "core serializes and seq is monotonic" {
     }
 
     var futs: [workers]@TypeOf(io.async(seqWorker, .{&ctxs[0]})) = undefined;
-    for (&futs, 0..) |*f, w| f.* = io.async(seqWorker, .{&ctxs[w]});
+    for (&futs, 0..) |*f, w| f.* = try io.concurrent(seqWorker, .{&ctxs[w]});
     for (&futs) |*f| f.await(io);
 
     // No lost updates -> mutual exclusion held.

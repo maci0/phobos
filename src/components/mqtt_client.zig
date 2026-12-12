@@ -981,7 +981,7 @@ test "client connects, CONNACK accepted, publishes to broker" {
     const p = broker.port();
 
     // Broker services 1 frame (the publish) after the handshake.
-    var bf = io.async(TestBroker.run, .{ &broker, @as(usize, 1) });
+    var bf = try io.concurrent(TestBroker.run, .{ &broker, @as(usize, 1) });
 
     var client = try MqttClient.connect(testing.allocator, io, "127.0.0.1", p, .{ .client_id = "phobos-test" });
     defer client.deinit();
@@ -1043,7 +1043,7 @@ test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
     defer socat.kill(io); // kill() reaps; wait() would assert id != null
 
     // Cancel, not close, unblocks the broker's accept if the client never connects.
-    var bf = io.async(TestBroker.run, .{ &broker, @as(usize, 1) });
+    var bf = try io.concurrent(TestBroker.run, .{ &broker, @as(usize, 1) });
     defer bf.cancel(io);
 
     // Connect over TLS, retrying while socat comes up (~up to 5 s).
@@ -1076,7 +1076,7 @@ test "client subscribes and receives an injected publish" {
     const p = broker.port();
 
     // Broker services 1 frame (the subscribe), then injects a publish.
-    var bf = io.async(TestBroker.run, .{ &broker, @as(usize, 1) });
+    var bf = try io.concurrent(TestBroker.run, .{ &broker, @as(usize, 1) });
 
     var client = try MqttClient.connect(testing.allocator, io, "localhost", p, .{ .client_id = "c" });
     defer client.deinit();

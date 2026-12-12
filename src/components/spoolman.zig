@@ -1197,7 +1197,7 @@ test "spoolman WS supervisor: connects, receives a deletion push, shuts down cle
     var server = try ip.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();
-    var sf = io.async(spoolmanTestWsServer, .{ &server, io, @as([]const u8, "{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{\"id\":5}}") });
+    var sf = try io.concurrent(spoolmanTestWsServer, .{ &server, io, @as([]const u8, "{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{\"id\":5}}") });
 
     defer sf.cancel(io);
     var mem = MemStore.init(alloc);
@@ -1902,7 +1902,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
     ctx.ws_connected.store(true, .release);
 
     var peer: Peer = .{};
-    var task = io.async(Peer.serve, .{ &peer, &server, io, @as([]const u8, "HTTP/1.1 201 Created\r\nX-Test: yes\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"id\":3}") });
+    var task = try io.concurrent(Peer.serve, .{ &peer, &server, io, @as([]const u8, "HTTP/1.1 201 Created\r\nX-Test: yes\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"id\":3}") });
     const ok = try handleProxy(@ptrCast(&ctx), try mkParams(a, "{\"request_method\":\"POST\",\"path\":\"/v1/spool\",\"query\":\"a=1\",\"body\":{\"x\":1},\"use_v2_response\":true}"), a);
     task.await(io);
     try testing.expectEqualStrings("/api/v1/spool?a=1", peer.target[0..peer.target_len]);
@@ -1913,7 +1913,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
     try testing.expect(ok.object.get("error").? == .null);
 
     peer = .{};
-    task = io.async(Peer.serve, .{ &peer, &server, io, @as([]const u8, "HTTP/1.1 404 Not Found\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"message\":\"No such spool\"}") });
+    task = try io.concurrent(Peer.serve, .{ &peer, &server, io, @as([]const u8, "HTTP/1.1 404 Not Found\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"message\":\"No such spool\"}") });
     const missing = try handleProxy(@ptrCast(&ctx), try mkParams(a, "{\"request_method\":\"GET\",\"path\":\"/v1/spool/9\",\"use_v2_response\":true}"), a);
     task.await(io);
     const err = missing.object.get("error").?.object;
@@ -1923,7 +1923,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
     var dispatcher = jsonrpc.Dispatcher.init(a);
     defer dispatcher.deinit();
     try dispatcher.registerEntry("proxy", .{ .ctx = &ctx, .handler = handleProxy, .off_core = true });
-    task = io.async(Peer.serve, .{ &peer, &server, io, @as([]const u8, "HTTP/1.1 404 Custom reason\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"message\":\"No such spool\"}") });
+    task = try io.concurrent(Peer.serve, .{ &peer, &server, io, @as([]const u8, "HTTP/1.1 404 Custom reason\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"message\":\"No such spool\"}") });
     const wire = try dispatcher.handle("{\"jsonrpc\":\"2.0\",\"method\":\"proxy\",\"params\":{\"request_method\":\"GET\",\"path\":\"/v1/spool/9\"},\"id\":1}", a);
     task.await(io);
     const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, wire, .{});
@@ -1935,7 +1935,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
         "HTTP/1.1 404 \xff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         "HTTP/1.1 200 OK\r\nX-Label: \xff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     }) |invalid| {
-        task = io.async(Peer.serve, .{ &peer, &server, io, invalid });
+        task = try io.concurrent(Peer.serve, .{ &peer, &server, io, invalid });
         const unavailable = try handleProxy(@ptrCast(&ctx), try mkParams(a, "{\"request_method\":\"GET\",\"path\":\"/v1/spool\",\"use_v2_response\":true}"), a);
         task.await(io);
         try testing.expectEqual(@as(i64, 503), unavailable.object.get("error").?.object.get("status_code").?.integer);

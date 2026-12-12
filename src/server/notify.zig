@@ -456,7 +456,7 @@ test "fuzz_notify: concurrent emitters keep per-producer order, never lose a fra
             const FutT = @TypeOf(io.async(emitWorker, .{&ctxs[0]}));
             const futs = try std.heap.smp_allocator.alloc(FutT, producers);
             defer std.heap.smp_allocator.free(futs);
-            for (futs, 0..) |*f, p| f.* = io.async(emitWorker, .{&ctxs[p]});
+            for (futs, 0..) |*f, p| f.* = try io.concurrent(emitWorker, .{&ctxs[p]});
             for (futs) |*f| f.await(io);
 
             // No loss.

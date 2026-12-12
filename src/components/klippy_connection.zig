@@ -1248,7 +1248,7 @@ test "rejectClient: concurrent takers claim the pending error exactly once" {
     var flags: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) };
     var racers: [2]Racer = .{ .{ .ctx = &ctx, .won = &flags[0] }, .{ .ctx = &ctx, .won = &flags[1] } };
     var futs: [2]@TypeOf(io.async(Racer.run, .{&racers[0]})) = undefined;
-    for (&futs, 0..) |*f, i| f.* = io.async(Racer.run, .{&racers[i]});
+    for (&futs, 0..) |*f, i| f.* = try io.concurrent(Racer.run, .{&racers[i]});
     for (&futs) |*f| f.await(io);
     const total_wins: u32 = @intFromBool(flags[0].load(.acquire)) + @intFromBool(flags[1].load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), total_wins);

@@ -244,7 +244,7 @@ test "getConditional: 200 returns body + ETag; conditional re-fetch returns 304"
     defer testing.allocator.free(url);
 
     // First fetch: no validator → 200 with body + ETag.
-    var f1 = io.async(EtagServer.serveOne, .{&srv});
+    var f1 = try io.concurrent(EtagServer.serveOne, .{&srv});
     defer f1.cancel(io);
     var r1 = try getConditional(testing.allocator, io, url, null);
     f1.await(io);
@@ -255,7 +255,7 @@ test "getConditional: 200 returns body + ETag; conditional re-fetch returns 304"
     try testing.expectEqualStrings("\"v1\"", r1.etag.?);
 
     // Second fetch with the ETag → 304 Not Modified, empty body.
-    var f2 = io.async(EtagServer.serveOne, .{&srv});
+    var f2 = try io.concurrent(EtagServer.serveOne, .{&srv});
     defer f2.cancel(io);
     var r2 = try getConditional(testing.allocator, io, url, r1.etag.?);
     f2.await(io);
@@ -325,7 +325,7 @@ test "getConditional asks for identity and rejects a gzip body" {
     };
     var accept: [64]u8 = undefined;
     var accept_len: usize = 0;
-    var server_task = io.async(Gzip.serve, .{ &srv, &accept, &accept_len });
+    var server_task = try io.concurrent(Gzip.serve, .{ &srv, &accept, &accept_len });
     defer server_task.cancel(io);
     const url = try testing.allocator.print("http://127.0.0.1:{d}/feed", .{srv.port()});
     defer testing.allocator.free(url);

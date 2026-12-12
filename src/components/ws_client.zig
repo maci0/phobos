@@ -314,7 +314,7 @@ test "WsClient: message larger than the reader buffer" {
     var server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
     defer server.deinit(io);
     const payload: [9000]u8 = @splat('x');
-    var future = io.async(testServer, .{ &server, io, @as([]const u8, &payload) });
+    var future = try io.concurrent(testServer, .{ &server, io, @as([]const u8, &payload) });
     defer future.cancel(io);
     const ws = try WsClient.connect(testing.allocator, io, "localhost", testServerPort(&server), "/websocket", null);
     defer ws.deinit();
@@ -459,7 +459,7 @@ test "WsClient: handshake then read a server text frame" {
     const port = testServerPort(&server);
 
     const payload = "{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{\"id\":5}}";
-    var sf = io.async(testServer, .{ &server, io, @as([]const u8, payload) });
+    var sf = try io.concurrent(testServer, .{ &server, io, @as([]const u8, payload) });
 
     const ws = try WsClient.connect(alloc, io, "127.0.0.1", port, "/api/v1/spool", null);
     const msg = try ws.readMessage(alloc);

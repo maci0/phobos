@@ -1795,7 +1795,7 @@ test "storeRateLimit/loadRateLimit: concurrent stores never tear the triple" {
     var ws: [workers]Worker = undefined;
     for (&ws, 0..) |*w, idx| w.* = .{ .ctx = &ctx, .base = @as(i64, @intCast(idx * per_worker)), .count = per_worker, .torn = &torn };
     var futs: [workers]@TypeOf(io.async(Worker.run, .{&ws[0]})) = undefined;
-    for (&futs, 0..) |*f, idx| f.* = io.async(Worker.run, .{&ws[idx]});
+    for (&futs, 0..) |*f, idx| f.* = try io.concurrent(Worker.run, .{&ws[idx]});
     for (&futs) |*f| f.await(io);
     try testing.expect(!torn.load(.acquire));
 }
