@@ -985,12 +985,12 @@ const NullBus = struct {
     conns_obj: connections_mod.Connections,
     bus: NotifyBus,
 
-    fn init(alloc: std.mem.Allocator) NullBus {
-        var nb: NullBus = undefined;
+    /// In place: `bus` and `conns_obj` point at `core`, so a by-value
+    /// return would leave them pointing into a dead stack frame.
+    fn init(nb: *NullBus, alloc: std.mem.Allocator) void {
         nb.core = Core.init();
         nb.conns_obj = connections_mod.Connections.init(alloc, &nb.core);
         nb.bus = NotifyBus.init(&nb.core, &nb.conns_obj);
-        return nb;
     }
 };
 
@@ -1072,7 +1072,8 @@ test "spoolman WS: deletion frame invokes on_spool_deleted with the spool id" {
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
     var dummy: u8 = 0;
     ctx.on_spool_deleted = wsCaptureDeleted;
@@ -1098,7 +1099,8 @@ test "fuzz Spoolman deletion pushes preserve integer equality" {
         fn run(_: void, smith: *testing.Smith) !void {
             var mem = MemStore.init(testing.allocator);
             defer mem.deinit();
-            var nb = NullBus.init(testing.allocator);
+            var nb: NullBus = undefined;
+            nb.init(testing.allocator);
             var ctx = try makeCtx(testing.allocator, &mem, &nb);
             defer ctx.deinit();
             var dummy: u8 = 0;
@@ -1123,7 +1125,8 @@ test "spoolman WS: deletion clears the active spool only when it matches" {
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     _ = try handleSpoolId(@ptrCast(&ctx), try mkParams(a, "{\"spool_id\": 5, \"_method\": \"POST\"}"), a);
@@ -1138,7 +1141,8 @@ test "setServerUrl normalizes like _get_spoolman_urls and stays disconnected" {
     defer arena.deinit();
     var mem = MemStore.init(arena.allocator());
     defer mem.deinit();
-    var nb = NullBus.init(arena.allocator());
+    var nb: NullBus = undefined;
+    nb.init(arena.allocator());
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     // Scheme-less values default to http; the HTTP and WS ports agree.
@@ -1235,7 +1239,8 @@ test "handleStatus: returns correct shape with no active spool" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const result = try handleStatus(@ptrCast(&ctx), .null, a);
@@ -1251,7 +1256,8 @@ test "handleSpoolId GET: returns null when no spool set" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const result = try handleSpoolId(@ptrCast(&ctx), .null, a);
@@ -1265,7 +1271,8 @@ test "handleSpoolId POST: sets active spool and persists" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     // POST with spool_id = 42
@@ -1307,7 +1314,8 @@ test "handleSetActiveSpool: remote method sets/clears the active spool" {
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     _ = try handleSetActiveSpool(@ptrCast(&ctx), try mkParams(a, "{\"spool_id\": 7}"), a);
@@ -1331,7 +1339,8 @@ test "fuzz handleSetActiveSpool: arbitrary params never crash" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var nb = NullBus.init(a);
+            var nb: NullBus = undefined;
+            nb.init(a);
             var ctx = try makeCtx(a, &mem, &nb);
             var buf: [32]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -1348,7 +1357,8 @@ test "handleSpoolId POST: invalid values preserve spool, absent field clears" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const set_params = try mkParams(a, "{\"spool_id\": 5, \"_method\": \"POST\"}");
@@ -1372,7 +1382,8 @@ test "handleProxy: missing request_method → InvalidParams" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     try testing.expectError(error.InvalidParams, handleProxy(@ptrCast(&ctx), .null, a));
@@ -1385,7 +1396,8 @@ test "handleProxy: invalid path → InvalidParams" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const params = try mkParams(a, "{\"request_method\": \"GET\", \"path\": \"/bad\"}");
@@ -1399,7 +1411,8 @@ test "handleProxy: not connected → ServiceUnavailable (non-v2)" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const params = try mkParams(a, "{\"request_method\": \"GET\", \"path\": \"/v1/spool\"}");
@@ -1413,7 +1426,8 @@ test "handleProxy: not connected → v2 error shape" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const params = try mkParams(a, "{\"request_method\": \"GET\", \"path\": \"/v1/spool\", \"use_v2_response\": true}");
@@ -1430,7 +1444,8 @@ test "spoolman active-spool persistence round-trip: set then reload" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     try ctx.setSpoolId(77);
@@ -1446,7 +1461,8 @@ test "Spoolman accounts toolhead extrusion across retractions, flow and restarts
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     try ctx.setSpoolId(7);
@@ -1487,7 +1503,8 @@ test "spoolman status: pending reports serialize sorted by spool_id (DST)" {
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
 
@@ -1513,7 +1530,8 @@ test "Spoolman refuses a selection before overflowing pending accounting" {
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     ctx.onKlippyStateLocked(true);
@@ -1539,7 +1557,8 @@ test "Spoolman selection and accounting survive persistence and allocation failu
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     try ctx.setSpoolId(1);
@@ -1559,7 +1578,8 @@ test "Spoolman selection and accounting survive persistence and allocation failu
             const alloc = req_arena.allocator();
             var store = MemStore.init(gpa);
             defer store.deinit();
-            var bus = NullBus.init(gpa);
+            var bus: NullBus = undefined;
+            bus.init(gpa);
             var context = try makeCtx(gpa, &store, &bus);
             defer context.deinit();
             try context.setSpoolId(1);
@@ -1579,7 +1599,8 @@ test "Spoolman selection and accounting survive persistence and allocation failu
 test "Spoolman initialization rejects unreadable or corrupt persisted selection" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
-    var nb = NullBus.init(testing.allocator);
+    var nb: NullBus = undefined;
+    nb.init(testing.allocator);
     mem.fail_reads = true;
     try testing.expectError(error.BackendError, makeCtx(testing.allocator, &mem, &nb));
     mem.fail_reads = false;
@@ -1599,7 +1620,8 @@ test "fuzz Spoolman persisted selection accepts only integer or null" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var nb = NullBus.init(a);
+            var nb: NullBus = undefined;
+            nb.init(a);
             var bytes: [32]u8 = undefined;
             smith.bytesWithHash(&bytes, 0);
             const value: std.json.Value = switch (bytes[0] % 5) {
@@ -1627,7 +1649,8 @@ test "fuzz Spoolman extrusion updates keep bounded finite reports" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var nb = NullBus.init(a);
+            var nb: NullBus = undefined;
+            nb.init(a);
             var ctx = try makeCtx(testing.allocator, &mem, &nb);
             defer ctx.deinit();
             var bytes: [64]u8 = undefined;
@@ -1695,7 +1718,8 @@ test "fuzz Spoolman spool selection only persists changes" {
             defer arena.deinit();
             var mem = MemStore.init(arena.allocator());
             defer mem.deinit();
-            var nb = NullBus.init(arena.allocator());
+            var nb: NullBus = undefined;
+            nb.init(arena.allocator());
             var ctx = try makeCtx(arena.allocator(), &mem, &nb);
             var buf: [16]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -1723,7 +1747,8 @@ test "registerSpoolman: wires expected routes and JSON-RPC methods" {
 
     var mem = MemStore.init(alloc);
     defer mem.deinit();
-    var nb = NullBus.init(alloc);
+    var nb: NullBus = undefined;
+    nb.init(alloc);
     var ctx = try SpoolmanCtx.init(alloc, mem.dataStore(), &nb.bus);
 
     try registerSpoolman(&reg, &ctx);
@@ -1751,7 +1776,8 @@ test "handleProxy: query parameter is accepted (not-connected path)" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const params = try mkParams(a, "{\"request_method\": \"GET\", \"path\": \"/v1/spool\", \"query\": \"key=value\"}");
@@ -1766,7 +1792,8 @@ test "handleProxy: GET with body returns InvalidParams" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     // Parameter checks run before the connection check, as in spoolman.py.
@@ -1787,7 +1814,8 @@ test "handleProxy: v2 error shape includes response and error keys" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const params = try mkParams(a, "{\"request_method\": \"GET\", \"path\": \"/v1/spool\", \"use_v2_response\": true}");
@@ -1806,7 +1834,8 @@ test "handleProxy: query with special characters is accepted" {
 
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(a, &mem, &nb);
 
     const params = try mkParams(a, "{\"request_method\": \"GET\", \"path\": \"/v1/spool\", \"query\": \"a=1&b=2\"}");
@@ -1819,7 +1848,8 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     const io = testing.io;
     var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
     defer server.deinit(io);
@@ -1975,7 +2005,8 @@ test "Spoolman proxy converts excessive JSON nesting into a safe string" {
     const a = arena.allocator();
     var mem = MemStore.init(a);
     defer mem.deinit();
-    var nb = NullBus.init(a);
+    var nb: NullBus = undefined;
+    nb.init(a);
     var ctx = try makeCtx(std.heap.smp_allocator, &mem, &nb);
     defer ctx.deinit();
     var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
@@ -2081,7 +2112,8 @@ test "fuzz handleSpoolId: never panics on arbitrary params" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var nb = NullBus.init(a);
+            var nb: NullBus = undefined;
+            nb.init(a);
             var ctx = try makeCtx(a, &mem, &nb);
 
             var buf: [8]u8 = undefined;
@@ -2112,7 +2144,8 @@ test "fuzz handleProxy: never panics on arbitrary params" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var nb = NullBus.init(a);
+            var nb: NullBus = undefined;
+            nb.init(a);
             var ctx = try makeCtx(a, &mem, &nb);
 
             var buf: [8]u8 = undefined;
@@ -2143,7 +2176,8 @@ test "fuzz handleStatus: never panics" {
             const a = arena.allocator();
             var mem = MemStore.init(a);
             defer mem.deinit();
-            var nb = NullBus.init(a);
+            var nb: NullBus = undefined;
+            nb.init(a);
             var ctx = try makeCtx(a, &mem, &nb);
 
             var buf: [4]u8 = undefined;
@@ -2195,7 +2229,8 @@ test "Spoolman URI parsing preserves IPv6, TLS, and reverse-proxy paths" {
     defer arena.deinit();
     var mem = MemStore.init(arena.allocator());
     defer mem.deinit();
-    var nb = NullBus.init(arena.allocator());
+    var nb: NullBus = undefined;
+    nb.init(arena.allocator());
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     try ctx.setServerUrl("https://[::1]:7443/spools/");
@@ -2224,7 +2259,8 @@ test "fuzz Spoolman URI parser rejects malformed bounded targets" {
             defer arena.deinit();
             var mem = MemStore.init(arena.allocator());
             defer mem.deinit();
-            var nb = NullBus.init(arena.allocator());
+            var nb: NullBus = undefined;
+            nb.init(arena.allocator());
             var ctx = try makeCtx(testing.allocator, &mem, &nb);
             defer ctx.deinit();
             var raw: [96]u8 = undefined;
@@ -2239,7 +2275,8 @@ test "fuzz Spoolman URI parser rejects malformed bounded targets" {
 test "Spoolman report claims preserve new usage, retries and deletion generations" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
-    var nb = NullBus.init(testing.allocator);
+    var nb: NullBus = undefined;
+    nb.init(testing.allocator);
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     try ctx.setSpoolId(1);
@@ -2293,7 +2330,8 @@ test "Spoolman report claims preserve new usage, retries and deletion generation
 test "Spoolman sync rate rejects invalid values before mutation" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
-    var nb = NullBus.init(testing.allocator);
+    var nb: NullBus = undefined;
+    nb.init(testing.allocator);
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     try testing.expectEqual(default_sync_rate_seconds, ctx.sync_rate_seconds);
@@ -2309,7 +2347,8 @@ test "fuzz Spoolman report transitions retain finite bounded usage" {
         fn run(_: void, smith: *testing.Smith) !void {
             var mem = MemStore.init(testing.allocator);
             defer mem.deinit();
-            var nb = NullBus.init(testing.allocator);
+            var nb: NullBus = undefined;
+            nb.init(testing.allocator);
             var ctx = try makeCtx(testing.allocator, &mem, &nb);
             defer ctx.deinit();
             var batch: [max_pending_spools]ReportClaim = undefined;
@@ -2357,7 +2396,8 @@ test "reportRetryable: only a proven-unsent request may be re-queued" {
 test "finishReportLocked uncertain: settled once, never re-queued or finishable twice" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
-    var nb = NullBus.init(testing.allocator);
+    var nb: NullBus = undefined;
+    nb.init(testing.allocator);
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     try ctx.setSpoolId(9);
