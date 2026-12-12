@@ -265,6 +265,42 @@ test "StringifyValue escapes land exactly on the compiled lane width" {
     }
 }
 
+test "plainAscii rejects every special lane in an a-filled string" {
+    // 'x' filler (used by the boundary tests above) masks a plainAscii
+    // lane fault that compares a special byte against 'x': every batch
+    // is rejected for the filler itself and the scalar path still
+    // escapes correctly. Fill with 'a' so only the planted special can
+    // reject the batch; a lane that misses it takes the plain fast
+    // path and emits the special raw, failing the std.json compare.
+    const a = std.testing.allocator;
+    const width = std.simd.suggestVectorLength(u8) orelse 16;
+    var text: [4096]u8 = @splat('a');
+    const len = @max(2049, 3 * width + 65);
+    for ([_]u8{ '"', '\\', 0x1f, 0x80 }) |special| {
+        for ([_]usize{ width - 1, width, width + 1, 2 * width - 1, 2 * width, len - 1 }) |position| {
+            for (0..len) |i| text[i] = 'a';
+            text[position] = special;
+            const value: std.json.Value = .{ .string = text[0..len] };
+            const expected = try std.json.Stringify.valueAlloc(a, value, .{});
+            defer a.free(expected);
+            const actual = try std.json.Stringify.valueAlloc(a, StringifyValue{ .value = value }, .{});
+            defer a.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }
+    // Short batches straddling the lane width (scalar tail).
+    for ([_]usize{ width - 1, width, width + 1 }) |short_len| {
+        for (0..short_len) |i| text[i] = 'a';
+        text[short_len - 1] = '"';
+        const value: std.json.Value = .{ .string = text[0..short_len] };
+        const expected = try std.json.Stringify.valueAlloc(a, value, .{});
+        defer a.free(expected);
+        const actual = try std.json.Stringify.valueAlloc(a, StringifyValue{ .value = value }, .{});
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "StringifyValue drains small and unbuffered writers without changing UTF-8" {
     const Forwarder = struct {
         writer: std.Io.Writer,

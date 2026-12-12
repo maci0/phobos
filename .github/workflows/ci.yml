@@ -103,6 +103,20 @@ jobs:
           scripts/test.sh "$TEST_MODE" 2>&1 | tee .scratch/tests.log
         env:
           TEST_MODE: ${{ matrix.mode }}
+      # Shipped-level exactness: scripts/test.sh builds for the host CPU
+      # (native), so the JSON SIMD lanes run at the host width (32 on
+      # x86_64 runners) while x86_64/aarch64 release assets ship at
+      # baseline (width 16). Re-run the lane tests compiled for the
+      # shipped baseline CPU so a width-16-only lane fault cannot pass
+      # here and fault on the shipped binary. aarch64 runners are native
+      # for their baseline asset, so this step is x86_64-only.
+      - if: startsWith(matrix.runner, 'ubuntu-24.04') && matrix.runner != 'ubuntu-24.04-arm'
+        name: JSON lanes at shipped baseline width
+        run: |
+          set -o pipefail
+          for lane_test in src/json/value.zig src/json/parse.zig; do
+            zig test -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast "$lane_test" 2>&1 | tee -a .scratch/tests.log
+          done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
