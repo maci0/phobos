@@ -27,6 +27,14 @@ estimated-printing-time match to a line start, which phobos already does.
 `api_scanner diff` against `api/forge_x_surface.json` reports no drift, so that
 baseline keeps `f2c3f27`. Phobos now vendors upstream `73e8d797660c`.
 
+The `1.4.2` release tag
+([`daa334b`](https://github.com/DrA1ex/ff5m/tree/daa334babe10005cdba9eeecfbf3fce5f7fd69ec/.root/moonraker))
+has the same `.root/moonraker` as that branch head. Unreleased `main` at
+[`0a37a1a`](https://github.com/DrA1ex/ff5m/tree/0a37a1a305f38d443376eb08b610207796499774/.root/moonraker)
+(archive SHA256 `ef7bc4d1dab782e52665d2ab059f353849c9f9d615a47080454f6d040149ce97`)
+changes `update_manager.py` and `zip_deploy.py` (`d8c38d6`): recovery accepts
+ZIP installs (ZIP recovery row below). `api_scanner diff` reports no drift.
+
 The Forge-X source archive SHA256 is
 `9816949151eac0b7ae69843a8000dc3ea73950337bde6e7d58747fdaf828f75a`.
 The historical upstream archive SHA256 is
@@ -116,6 +124,7 @@ camera captures and service/update actions have not been exercised on hardware.
 | Feather status | [`feather_updates.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/feather_updates.py) refreshes the configured source before answering a status request. | Remote status requests now refresh that source, preserve tokens and report refresh/admission errors. Existing version/revision and idle guards remain. |
 | Feather progress | Forge-X forwards intermediate `update_manager:update_response` events, failure/conflict details and the restart message to Feather. | Active source/token progress is forwarded, including the restart message. Bounded Git failure details deduplicate conflict paths. Fixtures cover tokens, busy errors, terminal failures and progress filtering. |
 | History `exists` | Forge-X checks filename presence without comparing stored metadata mtime. | Phobos currently also checks presence. Upstream's mtime-sensitive behavior remains a separate compatibility difference for imported jobs containing metadata. |
+| ZIP recovery | Forge-X `main` (`d8c38d6`, after 1.4.2) lets `machine.update.recover` reinstall a web or zip source from the configured repository's latest release, even when the install is invalid or at the same version. A path inside a git checkout is refused. | Implemented for `--compat forge-x` (`recoverNet`); the default profile keeps upstream's git-only recovery. `update_net.zig` fixtures cover reinstalling over a missing `release_info.json` and refusing a `.git` directory. |
 | ZIP installation | Forge-X validates nonempty ZIP/CRC before removing the current installation. | Phobos already extracts/validates into a separate stage before replacing an install. Retain that stronger preservation behavior; fixture tests cover archives and failures in `update_net.zig`. |
 | Serial components | PanelDue and WLED differ substantially from the dated reference; Forge-X substitutes older serial/HTTP plumbing and removes `utils/async_serial.py`. | Source differences alone do not establish wire incompatibility. Compare externally visible commands/errors before adding profile branches. Physical accessory tests remain outstanding. |
 | Dependencies and platform | Forge-X uses `dbus_next`, alters pip requirement flags and system-dependency processing. | Python implementation/dependency choices do not belong in Phobos. Port only an observed external requirement; retain explicit platform runners and current package-operation limits. |
@@ -128,7 +137,8 @@ OctoEverywhere, Telegram Bot or other integrations.
 ## Startup profile
 
 Use `--compat forge-x` for packaged G-code conversion, stock print macros,
-query-filter scope, update preflight and automatic-refresh skip markers.
+query-filter scope, update preflight, automatic-refresh skip markers and ZIP
+recovery.
 `--compat moonraker` is the default. The API dump reports the selected profile.
 Timelapse and Feather load from explicit `[timelapse]` and `[feather_updates]`
 configuration in either profile. Standard `moonraker.asvc` loading is shared.

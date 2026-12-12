@@ -1109,7 +1109,7 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
                 storeRateLimit(ctx, rate);
                 break :blk r;
             };
-            changed = try net_update.install(alloc, io, target, src, release);
+            changed = try net_update.install(alloc, io, target, src, release, false);
             try saveNetCache(ctx, alloc, src, release, (try target.read(alloc, io, src)).version);
         }
         try updatePackages(ctx, alloc, src);
@@ -1341,8 +1341,9 @@ pub fn handleFull(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocat
 /// Recover a git source (`_handle_repo_recovery`). With io and a repo_path,
 /// a hard recover runs `git reset --hard HEAD` and `git clean -fd`; a soft one
 /// runs `git checkout <branch>` and `git reset --hard origin/<branch>`. There
-/// is no reclone. A failure sends "Error Recovering <app>" and the error as
-/// the completion line.
+/// is no reclone. Under `--compat forge-x` a web or zip source is recovered by
+/// `recoverNet` (Forge-X d8c38d6, after 1.4.2). A failure sends "Error
+/// Recovering <app>" and the error as the completion line.
 pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
@@ -1350,7 +1351,8 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     const hard = ((try webreq.optional(bool, params, "hard")) orelse false);
     _ = ((try webreq.optional(bool, params, "update_deps")) orelse false);
     const src = ctx.findSource(app) orelse return error.NotFound;
-    if (!src.isGit()) return error.InvalidParams;
+    const net = (src.type == .web or src.type == .zip) and ctx.compatibility == .forge_x;
+    if (!src.isGit() and !net) return error.InvalidParams;
 
     const proc_id = nextProcId();
     try ctx.beginMutation();
@@ -1359,7 +1361,7 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     notifyLine(ctx, alloc, app, proc_id, false, "Recovering {s}...", .{app});
     // Git runs only when io and a repo path are set. Unit tests leave io null.
     if (ctx.io != null) {
-        if (src.repo_path.len > 0) recoverRepo(ctx, alloc, src, hard) catch |err| {
+        if (src.repo_path.len > 0) (if (net) recoverNet(ctx, alloc, src) else recoverRepo(ctx, alloc, src, hard)) catch |err| {
             notifyLine(ctx, alloc, app, proc_id, false, "Error Recovering {s}", .{app});
             notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{@errorName(err)});
             return err;
@@ -1367,6 +1369,26 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     }
     notifyLine(ctx, alloc, app, proc_id, true, "{s} recovery finished", .{app});
     return .{ .string = "ok" };
+}
+
+/// Forge-X `ZipDeploy.recover`: reinstall the configured repository's latest
+/// release, ignoring the cached release and the broken install's metadata,
+/// then restart the source's services.
+fn recoverNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
+    const io = ctx.io orelse return error.IoUnavailable;
+    var rate: http_get.RateLimit = .{};
+    const release = try net_update.refreshRate(alloc, io, src, .{ .version = "?" }, ctx.github_api_base, &rate);
+    storeRateLimit(ctx, rate);
+    {
+        try ctx.commands.lock(ctx.clock_io);
+        defer ctx.commands.unlock(ctx.clock_io);
+        if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
+        const target = try net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment());
+        defer target.close(io);
+        _ = try net_update.install(alloc, io, target, src, release, true);
+        try saveNetCache(ctx, alloc, src, release, (try target.read(alloc, io, src)).version);
+    }
+    try restartServices(ctx, alloc, src);
 }
 
 fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: bool) !void {
@@ -2033,6 +2055,19 @@ test "handleRecover: git source ok; system source InvalidParams; missing name" {
     try testing.expectError(error.NotFound, handleRecover(@ptrCast(&ctx), try objParams(a, "{\"name\":\"ghost\"}"), a));
     // missing name param
     try testing.expectError(error.InvalidParams, handleRecover(@ptrCast(&ctx), .null, a));
+}
+
+test "handleRecover: zip sources recover only under Forge-X, from the release API" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sources = [_]Source{.{ .name = "guppyscreen", .type = .zip, .owner = "owner", .repo_name = "project", .repo_path = "/no/such/guppy" }};
+    // Nothing listens on port 1, so the release lookup fails before touching the path.
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io, .github_api_base = "http://127.0.0.1:1" };
+    const params = try objParams(a, "{\"name\":\"guppyscreen\"}");
+    try testing.expectError(error.InvalidParams, handleRecover(@ptrCast(&ctx), params, a));
+    ctx.compatibility = .forge_x;
+    try testing.expectError(error.ConnectionRefused, handleRecover(@ptrCast(&ctx), params, a));
 }
 
 test "handleRollback: known source ok; unknown NotFound; non-git InvalidParams" {

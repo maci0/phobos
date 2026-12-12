@@ -311,9 +311,14 @@ fn temporary(io: Io, parent: Dir, name_buffer: []u8) ![]const u8 {
 }
 
 /// The old directory is retained for rollback. A failed publish restores it.
-pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: Release) !bool {
-    const old = try target.read(alloc, io, src);
-    if (std.mem.eql(u8, std.mem.trimStart(u8, old.version, "v"), std.mem.trimStart(u8, release.version, "v"))) return false;
+/// Install `release` over the target. A normal update returns false when the
+/// installed version already matches. `recover` (Forge-X `ZipDeploy.recover`)
+/// installs over a missing or invalid release and over the same version; an
+/// install that is a git checkout is still refused.
+pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: Release, recover: bool) !bool {
+    if (target.read(alloc, io, src)) |old| {
+        if (!recover and std.mem.eql(u8, std.mem.trimStart(u8, old.version, "v"), std.mem.trimStart(u8, release.version, "v"))) return false;
+    } else |err| if (!recover or err == error.GitDirectory) return err;
     var name_buffer: [96]u8 = undefined;
     const stage_name = try temporary(io, target.parent, &name_buffer);
     var cleanup = true;
@@ -561,7 +566,7 @@ test "web ZIP install preserves settings executable modes and both rollback vers
     defer serving.cancel(io);
     var url_buffer: [96]u8 = undefined;
     const release: Release = .{ .version = "2.0", .url = try server.url(&url_buffer), .size = (try archive.stat(io)).size };
-    try testing.expect(try install(alloc, io, target, source, release));
+    try testing.expect(try install(alloc, io, target, source, release, false));
     serving.await(io);
     try testing.expectEqualStrings("2.0", (try target.read(alloc, io, source)).version);
     const updated = try target.parent.openDir(io, target.name, .{});
@@ -570,11 +575,50 @@ test "web ZIP install preserves settings executable modes and both rollback vers
     try testing.expectEqualStrings("user theme", try readText(alloc, io, updated, "settings/theme"));
     try testing.expectEqualStrings("new default", try readText(alloc, io, updated, "absent.txt"));
     try testing.expectEqual(@as(u32, 0o755), (try updated.statFile(io, "run", .{})).permissions.toMode() & 0o777);
-    try testing.expect(!try install(alloc, io, target, source, release));
+    try testing.expect(!try install(alloc, io, target, source, release, false));
     try rollback(alloc, io, target, source);
     try testing.expectEqualStrings("1.0", (try target.read(alloc, io, source)).version);
     try rollback(alloc, io, target, source);
     try testing.expectEqualStrings("2.0", (try target.read(alloc, io, source)).version);
+}
+
+test "recover reinstalls over an invalid install but refuses a git checkout" {
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const archive = try fixtureArchive(io, temp.dir, false);
+    defer archive.close(io);
+    try temp.dir.createDir(io, "client", .default_dir);
+    const client = try temp.dir.openDir(io, "client", .{});
+    defer client.close(io);
+    try client.writeFile(io, .{ .sub_path = "index.html", .data = "broken client" });
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const target = try Target.open(alloc, io, try temp.dir.realPathFileAlloc(io, "client", alloc), null);
+    defer target.close(io);
+    const release: Release = .{ .version = "2.0", .url = "http://127.0.0.1:1/unused", .size = (try archive.stat(io)).size };
+    // No release_info.json: an update refuses, recovery proceeds.
+    try testing.expectError(error.InvalidRelease, install(alloc, io, target, fixture_source, release, false));
+    var server = try FixtureHttp.init(io);
+    defer server.server.deinit(io);
+    server.file = archive;
+    var serving = try io.concurrent(FixtureHttp.serve, .{&server});
+    defer serving.cancel(io);
+    var url_buffer: [96]u8 = undefined;
+    var served = release;
+    served.url = try server.url(&url_buffer);
+    try testing.expect(try install(alloc, io, target, fixture_source, served, true));
+    serving.await(io);
+    try testing.expectEqualStrings("2.0", (try target.read(alloc, io, fixture_source)).version);
+    const recovered = try target.parent.openDir(io, target.name, .{});
+    defer recovered.close(io);
+    try testing.expectEqualStrings("new client", try readText(alloc, io, recovered, "index.html"));
+
+    try recovered.createDir(io, ".git", .default_dir);
+    try testing.expectError(error.GitDirectory, install(alloc, io, target, fixture_source, release, true));
 }
 
 test "ZIP extraction rejects traversal symlinks bad checksums and excessive output" {
@@ -668,7 +712,7 @@ test "release API refresh uses loopback metadata and truncated downloads retain 
     server.body = "truncated";
     server.extra_length = 100;
     serving = try io.concurrent(FixtureHttp.serve, .{&server});
-    if (install(alloc, io, target, fixture_source, release)) |_| return error.TestUnexpectedResult else |_| {}
+    if (install(alloc, io, target, fixture_source, release, false)) |_| return error.TestUnexpectedResult else |_| {}
     serving.await(io);
     try testing.expectEqualStrings("1.0", (try target.read(alloc, io, fixture_source)).version);
     try testing.expectError(error.FileNotFound, target.parent.statFile(io, target.backup, .{}));
@@ -783,7 +827,7 @@ test "a persistent parent symlink aborts installation without changing either tr
     var url_buffer: [96]u8 = undefined;
     var serving = try io.concurrent(FixtureHttp.serve, .{&server});
     defer serving.cancel(io);
-    if (install(alloc, io, target, source, .{ .version = "2.0", .url = try server.url(&url_buffer) })) |_| return error.TestUnexpectedResult else |_| {}
+    if (install(alloc, io, target, source, .{ .version = "2.0", .url = try server.url(&url_buffer) }, false)) |_| return error.TestUnexpectedResult else |_| {}
     serving.await(io);
     try testing.expectEqualStrings("1.0", (try target.read(alloc, io, source)).version);
     try testing.expectEqualStrings("outside data", try readText(alloc, io, temp.dir, "outside/theme"));
@@ -808,7 +852,7 @@ test "fuzz install refusal and rollback preserve validated directories" {
             var ctx: manager.UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .io = testing.io, .bus = null, .sources = &.{source} };
             defer ctx.deinit();
             const params = try std.json.parseFromSliceLeaky(std.json.Value, alloc, "{\"name\":\"client\"}", .{});
-            try testing.expectError(error.InvalidRelease, install(alloc, testing.io, target, fixture_source, .{ .version = "2.0", .url = "file:///forbidden" }));
+            try testing.expectError(error.InvalidRelease, install(alloc, testing.io, target, fixture_source, .{ .version = "2.0", .url = "file:///forbidden" }, false));
             if (smith.value(bool)) {
                 try target.parent.createDir(testing.io, target.backup, .default_dir);
                 const backup = try target.parent.openDir(testing.io, target.backup, .{});

@@ -71,6 +71,12 @@ Regular-file permission bits retain executability and discard special bits.
 are copied without following links. Release metadata cannot be preserved over
 the new bundle. Missing persistent files keep the bundle's defaults.
 
+Recovery is git-only, as in Moonraker. Under `--compat forge-x` a web or zip
+source also recovers: the configured repository's latest release is fetched
+from the release API (the cached release and the installed metadata are not
+used) and installed through the same staging, even over an invalid install or
+the same version. An install directory containing `.git` is still refused.
+
 The complete staged directory replaces the installed directory with same-parent
 renames. A failed publish restores the current install and its prior backup.
 The previous install remains at `.<directory>.phobos-rollback`; rollback swaps
