@@ -330,6 +330,50 @@ test "StringifyValue drains small and unbuffered writers without changing UTF-8"
     }
 }
 
+test "StringifyValue buffered flush lands escapes on the buffer boundary" {
+    // writeBufferedString batches plain lanes into a 1024-byte buffer and
+    // must flush before a lane that leaves < width+6 (lane) or < 6 (scalar
+    // tail) bytes free, or the 6-byte escape copy overruns the buffer.
+    // Reach it with a small writer buffer: with writer.buffer.len <
+    // width+6, writeLongString falls back here, while valueAlloc's
+    // growing buffer takes the long path instead. Fill with plain bytes
+    // plus one special whose 6-byte escape (0x01) must land straddling
+    // each flush point reached at the compiled width: used steps by
+    // width per lane batch, so positions at buffer.len-width-1 ..
+    // buffer.len-1 cover the lane guard (width+6) and the tail guard
+    // (6) on every target width (16 baseline, 32 native, scalar-only
+    // tail). The expected side is the raw std.json.Value, so a flush
+    // fault that corrupts or drops bytes fails the exact compare.
+    const a = std.testing.allocator;
+    const width = std.simd.suggestVectorLength(u8) orelse 16;
+    const buf_len = string_buffer_size;
+    var text: [8192]u8 = @splat('a');
+    const Collect = struct {
+        writer: std.Io.Writer,
+        target: *std.Io.Writer.Allocating,
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            try self.target.writer.writeAll(w.buffer[0..w.end]);
+            w.end = 0;
+            return self.target.writer.writeSplat(data, splat);
+        }
+    };
+    for (buf_len - width - 2..buf_len) |position| {
+        for (0..text.len) |i| text[i] = 'a';
+        text[position] = 0x01;
+        const value: std.json.Value = .{ .string = &text };
+        const expected = try std.json.Stringify.valueAlloc(a, value, .{});
+        defer a.free(expected);
+        var target: std.Io.Writer.Allocating = .init(a);
+        defer target.deinit();
+        var cbuf: [16]u8 = undefined;
+        var cw: Collect = .{ .writer = .{ .buffer = cbuf[0..], .vtable = &.{ .drain = Collect.drain } }, .target = &target };
+        try std.json.Stringify.value(StringifyValue{ .value = value }, .{}, &cw.writer);
+        try cw.writer.flush();
+        try std.testing.expectEqualStrings(expected, target.writer.buffer[0..target.writer.end]);
+    }
+}
+
 test "StringifyValue preserves nested values, Unicode, escaping and writer failures" {
     const alloc = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
