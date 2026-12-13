@@ -15,6 +15,17 @@ KEY_ENV = "PHOBOS_API" + "_KEY"
 KEY_FILE_ENV = "PHOBOS_API" + "_KEY_FILE"
 
 
+def _set_path_env(
+    env: dict[str, str], name: str, path: Path | None, missing: Path | None
+) -> None:
+    """Point `name` at `path`, else at a nonexistent `missing`, else unset it."""
+    target = path if path is not None else missing
+    if target is None:
+        env.pop(name, None)
+    else:
+        env[name] = str(target)
+
+
 def _run(
     tmp_path: Path,
     *,
@@ -99,26 +110,26 @@ def _run(
     env = dict(os.environ)
     env["PATH"] = f"{bindir}:{env['PATH']}"
     env["PHOBOS_BACKUP_DEST"] = dest if dest is not None else "u@h:/b/"
-    if secrets_file is not None:
-        env["PHOBOS_SECRETS_FILE"] = str(secrets_file)
-    elif secrets_file_missing:
-        env["PHOBOS_SECRETS_FILE"] = str(tmp_path / "no-such-secrets.json")
-    else:
-        env.pop("PHOBOS_SECRETS_FILE", None)
+    _set_path_env(
+        env,
+        "PHOBOS_SECRETS_FILE",
+        secrets_file,
+        tmp_path / "no-such-secrets.json" if secrets_file_missing else None,
+    )
     env["PHOBOS_URL"] = f"http://127.0.0.1:{port}"
     env["PHOBOS_VERIFY"] = str(verify)
-    if password_file is not None:
-        env["PHOBOS_PASSWORD_FILE"] = str(password_file)
-    elif password_file_missing:
-        env["PHOBOS_PASSWORD_FILE"] = str(tmp_path / "no-such-password")
-    else:
-        env.pop("PHOBOS_PASSWORD_FILE", None)
-    if timelapse_output is not None:
-        env["PHOBOS_TIMELAPSE_OUTPUT_DIR"] = str(timelapse_output)
-    elif timelapse_output_missing:
-        env["PHOBOS_TIMELAPSE_OUTPUT_DIR"] = str(tmp_path / "no-such-timelapse")
-    else:
-        env.pop("PHOBOS_TIMELAPSE_OUTPUT_DIR", None)
+    _set_path_env(
+        env,
+        "PHOBOS_PASSWORD_FILE",
+        password_file,
+        tmp_path / "no-such-password" if password_file_missing else None,
+    )
+    _set_path_env(
+        env,
+        "PHOBOS_TIMELAPSE_OUTPUT_DIR",
+        timelapse_output,
+        tmp_path / "no-such-timelapse" if timelapse_output_missing else None,
+    )
     if allow_db_only:
         env["PHOBOS_ALLOW_DB_ONLY"] = "1"
     else:
@@ -413,26 +424,27 @@ def test_local_dest_bundle_pullback_verifies_shipped_copy(tmp_path: Path) -> Non
     assert list(dest_dir.glob("files-*.tar"))
     assert list(dest_dir.glob("*.db")) or list(dest_dir.glob("backup.db"))
 
+
 def test_db_only_without_optin_fails_loudly(tmp_path: Path) -> None:
     # No PHOBOS_DATADIR and no explicit opt-in: a database-only schedule
     # must not read as success (config/gcodes/secrets stay unbacked-up).
     result, _ = _run(tmp_path, allow_db_only=False)
     assert result.returncode != 0
-    assert 'PHOBOS_DATADIR unset' in result.stderr
-    assert 'NOT backed up' in result.stderr
+    assert "PHOBOS_DATADIR unset" in result.stderr
+    assert "NOT backed up" in result.stderr
 
 
 def test_password_and_timelapse_output_overrides_bundled(tmp_path: Path) -> None:
-    datadir = tmp_path / 'datadir'
-    (datadir / 'config').mkdir(parents=True)
-    (datadir / 'config' / 'moonraker.conf').write_text('x')
-    password = tmp_path / 'elsewhere' / 'mqtt-password'
+    datadir = tmp_path / "datadir"
+    (datadir / "config").mkdir(parents=True)
+    (datadir / "config" / "moonraker.conf").write_text("x")
+    password = tmp_path / "elsewhere" / "mqtt-password"
     password.parent.mkdir(parents=True)
-    password.write_text('pw')
-    output = tmp_path / 'home-timelapse'
+    password.write_text("pw")
+    output = tmp_path / "home-timelapse"
     output.mkdir(parents=True)
-    (output / 'print1.mp4').write_text('x')
-    (output / 'frame000001.jpg').write_text('x')
+    (output / "print1.mp4").write_text("x")
+    (output / "frame000001.jpg").write_text("x")
     result, _ = _run(
         tmp_path,
         datadir=datadir,
@@ -441,19 +453,19 @@ def test_password_and_timelapse_output_overrides_bundled(tmp_path: Path) -> None
         timelapse_output=output,
     )
     assert result.returncode == 0, result.stderr
-    tars = sorted((tmp_path / 'captured').glob('files-*.tar'))
+    tars = sorted((tmp_path / "captured").glob("files-*.tar"))
     assert len(tars) == 1
     with tarfile.open(tars[0]) as tf:
         names = tf.getnames()
-    assert 'password-override/mqtt-password' in names, names
-    assert 'timelapse-output/print1.mp4' in names, names
-    assert not any(n.endswith('frame000001.jpg') for n in names), names
+    assert "password-override/mqtt-password" in names, names
+    assert "timelapse-output/print1.mp4" in names, names
+    assert not any(n.endswith("frame000001.jpg") for n in names), names
 
 
 def test_password_override_missing_fails_loudly(tmp_path: Path) -> None:
-    datadir = tmp_path / 'datadir'
-    (datadir / 'config').mkdir(parents=True)
-    (datadir / 'config' / 'moonraker.conf').write_text('x')
+    datadir = tmp_path / "datadir"
+    (datadir / "config").mkdir(parents=True)
+    (datadir / "config" / "moonraker.conf").write_text("x")
     result, _ = _run(
         tmp_path,
         datadir=datadir,
@@ -461,14 +473,14 @@ def test_password_override_missing_fails_loudly(tmp_path: Path) -> None:
         password_file_missing=True,
     )
     assert result.returncode != 0
-    assert 'PHOBOS_PASSWORD_FILE is not a file' in result.stderr
-    assert not list((tmp_path / 'captured').glob('files-*.tar'))
+    assert "PHOBOS_PASSWORD_FILE is not a file" in result.stderr
+    assert not list((tmp_path / "captured").glob("files-*.tar"))
 
 
 def test_timelapse_output_missing_dir_fails_loudly(tmp_path: Path) -> None:
-    datadir = tmp_path / 'datadir'
-    (datadir / 'config').mkdir(parents=True)
-    (datadir / 'config' / 'moonraker.conf').write_text('x')
+    datadir = tmp_path / "datadir"
+    (datadir / "config").mkdir(parents=True)
+    (datadir / "config" / "moonraker.conf").write_text("x")
     result, _ = _run(
         tmp_path,
         datadir=datadir,
@@ -476,8 +488,8 @@ def test_timelapse_output_missing_dir_fails_loudly(tmp_path: Path) -> None:
         timelapse_output_missing=True,
     )
     assert result.returncode != 0
-    assert 'PHOBOS_TIMELAPSE_OUTPUT_DIR is not a directory' in result.stderr
-    assert not list((tmp_path / 'captured').glob('files-*.tar'))
+    assert "PHOBOS_TIMELAPSE_OUTPUT_DIR is not a directory" in result.stderr
+    assert not list((tmp_path / "captured").glob("files-*.tar"))
 
 
 def test_datadir_knob_without_datadir_fails_before_backup(tmp_path: Path) -> None:
@@ -485,4 +497,4 @@ def test_datadir_knob_without_datadir_fails_before_backup(tmp_path: Path) -> Non
     # bundle; refuse before any backup work instead.
     result, _ = _run(tmp_path, timelapse_output_missing=True, allow_db_only=False)
     assert result.returncode != 0
-    assert 'PHOBOS_DATADIR is unset' in result.stderr
+    assert "PHOBOS_DATADIR is unset" in result.stderr
