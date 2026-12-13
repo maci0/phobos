@@ -151,7 +151,9 @@ def test_bsd_stat_guard_still_refuses_world_readable_key(tmp_path: Path) -> None
         "#!/bin/sh\n"
         'if [ "$1" = "-c" ]; then echo "stat: illegal option -- c" >&2; exit 1; fi\n'
         'if [ "$1" = "-f" ]; then shift; shift; '
-        'python3 -c "import os,sys; print(oct(os.stat(sys.argv[1]).st_mode)[-3:].lstrip(\'0\') or \'0\')" "$1"; exit 0; fi\n'
+        'python3 -c "import os,sys; '
+        "print(oct(os.stat(sys.argv[1]).st_mode)[-3:].lstrip('0') or '0')\" "
+        '"$1"; exit 0; fi\n'
         'exec /usr/bin/stat "$@"\n'
     )
     (bindir / "stat").chmod(0o755)
@@ -166,8 +168,12 @@ def test_bsd_stat_guard_still_refuses_world_readable_key(tmp_path: Path) -> None
     env["PHOBOS_URL"] = "http://127.0.0.1:9"
     env["PHOBOS_VERIFY"] = str(tmp_path / "no-such-verify.sh")
     result = subprocess.run(
-        ["bash", str(SCRIPT)], env=env, capture_output=True, text=True,
-        timeout=15, check=False,
+        ["bash", str(SCRIPT)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
     )
     assert result.returncode != 0
     assert "chmod 0600" in result.stderr, result.stderr

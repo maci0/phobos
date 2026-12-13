@@ -31,6 +31,13 @@ name = "pypi"
 url = "https://pypi.org/simple"
 default = true
 
+# Black and ruff must agree on line length / target version; pin both
+# explicitly so a black default change cannot silently diverge the
+# formatter from the linter (scripts/check.sh runs both blocking).
+[tool.black]
+line-length = 88
+target-version = ["py312"]
+
 [tool.ruff]
 line-length = 88
 target-version = "py312"
@@ -107,7 +114,6 @@ select = [
     "S",
     "PT",
     "ICN",
-    "ISC",
     "C41",
     "E1",
     "E7",

@@ -162,11 +162,14 @@ mapfile -t SHELL_SCRIPTS < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**'
 (( ${#SHELL_SCRIPTS[@]} > 0 )) || fail "shellcheck: no shell scripts found via rg (tree-wide, vendor/output excluded); refusing to pass over an empty list."
 printf 'check.sh: shellcheck on %s scripts\n' "${#SHELL_SCRIPTS[@]}"
 # Optional checks beyond the default set, each verified clean on the
-# tree at introduction: nullary conditions, unassigned globs/uppercase
-# vars, deprecated `which`, unquoted-safe vars, single-bracket tests.
+# tree at introduction: nullary conditions, unassigned uppercase vars,
+# deprecated `which`, unquoted-safe vars, single-bracket tests. Every
+# name must appear in the pinned shellcheck's --list-optional output:
+# 0.9.0 silently ignores an unknown --enable name, so a check that
+# does not exist here would configure a gate that never runs.
 # --enable=all stays off: its style/info checks (SC2250 braces, SC2312
 # masked returns) fire hundreds of times on this tree's idioms.
-shellcheck --enable=avoid-nullary-conditions,check-unassigned-glob,check-unassigned-uppercase,deprecate-which,quote-safe-variables,require-double-brackets -x "${SHELL_SCRIPTS[@]}"
+shellcheck --enable=avoid-nullary-conditions,check-unassigned-uppercase,deprecate-which,quote-safe-variables,require-double-brackets -x "${SHELL_SCRIPTS[@]}"
 
 step_start "timing scripts build the shipped mode"
 # Benchmark/profile/memory scripts take speed-dependent figures; a
