@@ -247,6 +247,15 @@ step_start "C hardening flags pinned in build.zig"
 fortify_count=$(rg -o -- '-D_FORTIFY_SOURCE=2' build.zig | wc -l | tr -d ' ')
 [[ "$fortify_count" =~ ^[0-9]+$ ]] || fortify_count=0
 (( fortify_count >= 7 )) || fail "build.zig: expected >=7 -D_FORTIFY_SOURCE=2 pins (first-party x2, probes x4, SQLite x1), found $fortify_count"
+# Full RELRO likewise pinned in build.zig (link_z_relro=true +
+# link_z_lazy=false on all three executables => -z relro,-z now),
+# not left to the Zig/lld default a toolchain bump could flip.
+relro_count=$(rg -o -- 'link_z_relro = true' build.zig | wc -l | tr -d ' ')
+[[ "$relro_count" =~ ^[0-9]+$ ]] || relro_count=0
+(( relro_count >= 3 )) || fail "build.zig: expected >=3 link_z_relro=true pins (phobos + float probe + local-time probe), found $relro_count"
+lazy_count=$(rg -o -- 'link_z_lazy = false' build.zig | wc -l | tr -d ' ')
+[[ "$lazy_count" =~ ^[0-9]+$ ]] || lazy_count=0
+(( lazy_count >= 3 )) || fail "build.zig: expected >=3 link_z_lazy=false pins (phobos + float probe + local-time probe), found $lazy_count"
 # Timing scripts must also pin locale/timezone via common.sh (or directly):
 # a bare build there inherits host LC_ALL/TZ and wall-clock, making
 # perf/memory figures locale-dependent.

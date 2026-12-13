@@ -11,12 +11,15 @@ while [[ ! -f "$PERF_ROOT/build.zig.zon" ]]; do
     PERF_ROOT=$(dirname -- "$PERF_ROOT")
 done
 cd -- "$PERF_ROOT" || exit
-# Derive a stable epoch from HEAD when unset (mirrors build-release.sh) so
-# timed builds do not embed wall-clock; sibling timing scripts pin LC_ALL/TZ
-# here rather than each repeating the exports. Resolved after cd (like
-# build-release.sh) so sourcing from another cwd reads this checkout's
-# HEAD, not whatever repo the caller happens to stand in.
-if [[ -z ${SOURCE_DATE_EPOCH:-} || $SOURCE_DATE_EPOCH == 0 ]]; then
+# Derive a stable epoch from HEAD only when unset/empty (mirrors
+# build-release.sh) so timed builds do not embed wall-clock; sibling
+# timing scripts pin LC_ALL/TZ here rather than each repeating the
+# exports. An explicit 0 is honored exactly (reproducible-builds.org:
+# a caller pinning 0 for a byte-compare must not get HEAD time
+# substituted). Resolved after cd (like build-release.sh) so sourcing
+# from another cwd reads this checkout's HEAD, not whatever repo the
+# caller happens to stand in.
+if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
     export SOURCE_DATE_EPOCH
 fi

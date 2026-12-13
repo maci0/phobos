@@ -79,6 +79,15 @@ pub fn build(b: *std.Build) void {
     // Compile-step field (no addExecutable option in 0.17.1), same
     // pattern as `lto` here.
     exe.pie = true;
+    // Pin full RELRO explicitly: `link_z_relro=true` + `link_z_lazy=false`
+    // maps to `-Wl,-z,relro,-z,now` (no lazy binding; BIND_NOW) so a Zig
+    // default change cannot silently drop it from a plain `zig build`
+    // (scripts/build-release.sh verifies GNU_RELRO+BIND_NOW post-hoc).
+    // Ceiling: Zig 0.17.1 lld emits no GNU_RELRO segment on at least
+    // x86_64-musl and MIPS even with this set (verified on a probe
+    // build), so those targets rely on BIND_NOW only.
+    exe.link_z_relro = true;
+    exe.link_z_lazy = false;
     exe.lto = releaseLtoMode(optimize, softfp);
     b.installArtifact(exe);
 
@@ -100,6 +109,8 @@ pub fn build(b: *std.Build) void {
     });
     const float_probe = b.addExecutable(.{ .name = "float-abi-probe", .root_module = float_probe_module });
     float_probe.pie = true;
+    float_probe.link_z_relro = true;
+    float_probe.link_z_lazy = false;
     float_probe.lto = releaseLtoMode(optimize, softfp);
     // Named step (like local-time-probe below) so gates can compile this
     // artifact in the unoptimized edit-loop mode directly, instead of
@@ -116,6 +127,8 @@ pub fn build(b: *std.Build) void {
     // alone yields EXEC on some musl targets, so without this the probe
     // ships non-PIE on x86_64/musl and ships unoptimized in release.
     timezone_probe.pie = true;
+    timezone_probe.link_z_relro = true;
+    timezone_probe.link_z_lazy = false;
     timezone_probe.lto = releaseLtoMode(optimize, softfp);
     // Named build step (like float-abi-probe) so gates can compile this
     // artifact in the unoptimized edit-loop mode directly, instead of
