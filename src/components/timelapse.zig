@@ -281,17 +281,20 @@ pub const Timelapse = struct {
         return Io.Dir.cwd().openDir(self.io, self.frame_path, .{ .iterate = true });
     }
     fn settingsCopy(self: *Timelapse, a: Allocator) !Settings {
+        // Dupe the string fields under mutex: they point into
+        // settings_arena, which handleSettings replaces (freeing the old
+        // arena) under the same mutex. Copying the Settings value first
+        // and duping after unlock raced that free -- a use-after-free read
+        // of the old strings.
         var s: Settings = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            break :blk self.settings;
+            var copy = self.settings;
+            inline for (@typeInfo(Settings).@"struct".field_names) |name| {
+                if (@FieldType(Settings, name) == []const u8) @field(copy, name) = try a.dupe(u8, @field(copy, name));
+            }
+            break :blk copy;
         };
-        // String fields point into settings_arena, which a later
-        // handleSettings replaces; dupe them into the caller's arena so
-        // the copy (sometimes retained as the new settings) stays valid.
-        inline for (@typeInfo(Settings).@"struct".field_names) |name| {
-            if (@FieldType(Settings, name) == []const u8) @field(s, name) = try a.dupe(u8, @field(s, name));
-        }
         if (self.bus) |bus| try bus.core.run(self.io, applyCamera, .{ self, a, &s }) else try self.applyCamera(a, &s);
         return s;
     }
