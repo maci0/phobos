@@ -82,6 +82,12 @@ pub const oneshot_timeout_s: i64 = 5; // ONESHOT_TIMEOUT
 /// Bound on live oneshot tokens retained after lazy pruning; a client minting
 /// faster than the 5s expiry would otherwise grow `oneshot` without limit.
 pub const max_oneshot_tokens: usize = 128;
+/// Bound on retained user accounts. Creation is privileged and IP-paced,
+/// but neither is a lifetime cap: a steady trickle (or a hand-edited store
+/// row set loaded at startup) would grow `users` and its persisted mirror
+/// without limit. At cap, new creation is refused (existing accounts,
+/// including the API user, are unaffected).
+pub const max_users: usize = 256;
 /// Bounded replay ledger for `handlePostApiKey` Idempotency-Key values:
 /// a lost-response retry returns the key minted by the first attempt
 /// instead of rotating again (which would orphan the key the client
@@ -800,15 +806,29 @@ pub const AuthCtx = struct {
             else => return err,
         };
         if (ns_data != .object) return error.BackendError;
+        var warned_over_cap = false;
         var it = ns_data.object.iterator();
         while (it.next()) |e| {
             const username = e.key_ptr.*;
             validateStoredUsername(username) catch return error.BackendError;
             if (e.value_ptr.* != .object) return error.BackendError;
+            // Past the cap, skip regular rows (freeing their dupes below) but
+            // keep scanning so the persisted API key is still adopted
+            // wherever its row lands in hash order.
+            const at_cap = self.users.count() >= max_users and !std.mem.eql(u8, username, api_user);
             const key_owned = try self.gpa.dupe(u8, username);
             errdefer self.gpa.free(key_owned);
             var u = try User.fromDbValue(self.gpa, key_owned, e.value_ptr.object);
             errdefer u.freeValues(self.gpa);
+            if (at_cap) {
+                if (!warned_over_cap) {
+                    std.log.warn("[authorization]: stored users exceed max_users ({d}); extra accounts not loaded", .{max_users});
+                    warned_over_cap = true;
+                }
+                u.freeValues(self.gpa);
+                self.gpa.free(key_owned);
+                continue;
+            }
             // Adopt the persisted api key if the API user already exists.
             if (std.mem.eql(u8, username, api_user)) {
                 if (u.password.len != self.api_key.len) return error.BackendError;
@@ -1104,6 +1124,7 @@ fn loginOrCreate(
             if (ipThrottled(c, ip, nowSecondsInt(c.io))) return error.TooManyAttempts;
         }
         if (c.users.getPtr(username) != null) return error.UserExists;
+        if (c.users.count() >= max_users) return error.ServiceUnavailable;
         var salt: [32]u8 = undefined;
         try c.io.randomSecure(&salt);
         const salt_hex = std.fmt.bytesToHex(salt, .lower);
@@ -2730,6 +2751,31 @@ test "oneshot tokens are bounded and prune frees room" {
     // Past expiry, pruning on the next mint frees the whole live set.
     _ = try ctx.createOneshot(ip, api_user, 1000 + oneshot_timeout_s + 1);
     try testing.expectEqual(@as(usize, 1), ctx.oneshot.items.len);
+}
+
+test "user accounts are bounded at creation and at load" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    // Fill to the cap directly (putUser dupes + persists; no PBKDF2 cost).
+    var i: usize = 0;
+    while (ctx.users.count() < max_users) : (i += 1) {
+        try ctx.putUser(.{ .username = try std.fmt.allocPrint(a, "user{d}", .{i}), .password = "x", .salt = "y" });
+    }
+    try testing.expectEqual(max_users, ctx.users.count());
+    // New creation is refused at the cap; existing accounts are untouched.
+    try testing.expectError(error.ServiceUnavailable, handleUserPost(&ctx, try mkParams(a, "{\"username\":\"overflow\",\"password\":\"secret\"}"), a));
+    try testing.expect(!ctx.users.contains("overflow"));
+    // A fresh context loading the same (over-cap) store truncates to the cap
+    // instead of growing without limit; the API user is still adopted.
+    var ctx2 = try mkCtx(testing.allocator, &mem);
+    defer ctx2.deinit();
+    try testing.expectEqual(max_users, ctx2.users.count());
+    try testing.expect(ctx2.users.contains(api_user));
 }
 
 test "trusted client: exact IP and CIDR match" {

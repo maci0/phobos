@@ -101,6 +101,11 @@ const handshake_max_frames = 40;
 /// Bound on in-flight Klippy request waiters. Each entry lives until its
 /// call times out; without a bound a stalled Klippy + hot callers grow it.
 pub const max_pending_requests: usize = 256;
+/// Bound on registered agent (remote) methods. The extensions layer caps
+/// its own registry at the same value, but the owning map bounds itself so
+/// no caller can grow it without limit; removal is via `removeAgentMethod`
+/// (agent disconnect) or the errdefer in `addAgentMethod`.
+pub const max_agent_methods: usize = 256;
 /// Round-trips at/above this duration log one warn line (see `noteKlippyLatency`).
 pub const slow_klippy_ms: u64 = 1_000;
 /// WebSocket close sent to `/klippysocket` clients (BridgeSocket.close_socket).
@@ -1044,6 +1049,7 @@ pub const KlippyCtx = struct {
             self.agent_methods_mutex.lockUncancelable(io);
             defer self.agent_methods_mutex.unlock(io);
             if (self.agent_methods.contains(name)) return error.AgentMethodDuplicate;
+            if (self.agent_methods.count() >= max_agent_methods) return error.AgentCapacity;
             const owned = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned);
             try self.agent_methods.put(self.gpa, owned, owner);
@@ -2389,6 +2395,28 @@ test "agent methods register during handshake and on the active Klippy connectio
     try std.testing.expectEqual(@as(u64, 2), ctx.agent_methods.get("after").?);
     ctx.removeAgentMethod(io, "after", 2);
     try std.testing.expect(!ctx.agent_methods.contains("after"));
+}
+
+test "agent methods are bounded at the owning map" {
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(std.heap.smp_allocator, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(std.testing.io);
+    // Disconnected: registration inserts and returns without a Klippy RPC.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (0..max_agent_methods) |i| {
+        try ctx.addAgentMethod(std.testing.io, try std.fmt.allocPrint(a, "m{d}", .{i}), 1, a);
+    }
+    try std.testing.expectEqual(max_agent_methods, ctx.agent_methods.count());
+    try std.testing.expectError(error.AgentCapacity, ctx.addAgentMethod(std.testing.io, "overflow", 1, a));
+    // Removal frees a slot for a later registration.
+    ctx.removeAgentMethod(std.testing.io, "m0", 1);
+    try ctx.addAgentMethod(std.testing.io, "overflow", 1, a);
+    try std.testing.expectEqual(max_agent_methods, ctx.agent_methods.count());
 }
 
 test "subscribe returns requested fields and replaces the aggregate client set" {
