@@ -26,6 +26,7 @@ const std = @import("std");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
+const rounding = @import("../util/rounding.zig");
 const registry = @import("../server/registry.zig");
 
 const Registry = registry.Registry;
@@ -45,13 +46,26 @@ pub const max_tracked_sensors: usize = 256;
 
 pub const GcodeEntryType = enum { response, command };
 
-/// Round to 2 decimals for JSON output. Non-finite input has no JSON
-/// form; a large finite magnitude must not overflow `* 100` into inf.
+/// Round to 2 decimals for JSON output (Python `round(x, 2)`: half-even).
+/// Non-finite input has no JSON form and reads as 0. Delegating to
+/// `roundHalfEven` also avoids `* 100` overflowing to inf on huge inputs.
 fn round2(value: f64) f64 {
     if (!std.math.isFinite(value)) return 0;
-    const scaled = value * 100;
-    if (!std.math.isFinite(scaled)) return value;
-    return @round(scaled) / 100;
+    return rounding.roundHalfEven(value, 2);
+}
+
+test "round2: half-even ties match Python round(x, 2)" {
+    // Exact binary ties at the 2nd decimal: half-even, not half-away
+    // (@round on the scaled value sent 43.125 -> 43.13 instead of 43.12).
+    try std.testing.expectEqual(@as(f64, 43.12), round2(43.125));
+    try std.testing.expectEqual(@as(f64, 0.12), round2(0.125));
+    try std.testing.expectEqual(@as(f64, 0.38), round2(0.375));
+    try std.testing.expectEqual(@as(f64, -43.12), round2(-43.125));
+    // 2.675 is stored just below the decimal tie, so it rounds down.
+    try std.testing.expectEqual(@as(f64, 2.67), round2(2.675));
+    try std.testing.expectEqual(@as(f64, 0), round2(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(f64, 0), round2(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(f64, 1e308), round2(1e308));
 }
 
 pub const GcodeEntry = struct {

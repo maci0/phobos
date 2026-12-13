@@ -837,6 +837,12 @@ pub fn resolveRequestPath(
 
 // --- stat helpers ---
 
+/// File size as i64, saturating at maxInt: a sparse file above 2^63 bytes
+/// would otherwise panic/wrap in the narrowing cast.
+fn sizeI64(size: u64) i64 {
+    return if (size > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(size);
+}
+
 /// mtime in fractional seconds (Moonraker reports st_mtime as a float).
 fn mtimeSecs(st: std.Io.File.Stat) f64 {
     const ns: i128 = @intCast(st.mtime.nanoseconds);
@@ -849,7 +855,7 @@ fn buildPathInfo(alloc: std.mem.Allocator, st: ?std.Io.File.Stat, permissions: [
     var obj: std.json.ObjectMap = .empty;
     if (st) |s| {
         try obj.put(alloc, "modified", .{ .float = mtimeSecs(s) });
-        try obj.put(alloc, "size", .{ .integer = @intCast(s.size) });
+        try obj.put(alloc, "size", .{ .integer = sizeI64(s.size) });
         try obj.put(alloc, "permissions", .{ .string = permissions });
     } else {
         try obj.put(alloc, "modified", .{ .integer = 0 });
@@ -1337,7 +1343,7 @@ fn buildMetadata(io: std.Io, gpa: std.mem.Allocator, response_alloc: std.mem.All
     defer scratch.deinit();
     const alloc = scratch.allocator();
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "size", .{ .integer = @intCast(st.size) });
+    try obj.put(alloc, "size", .{ .integer = sizeI64(st.size) });
     try obj.put(alloc, "modified", .{ .float = mtimeSecs(st) });
     try obj.put(alloc, "uuid", .{ .string = try stableUuid(alloc, resolved.rel) });
     try obj.put(alloc, "print_start_time", .null);
@@ -1432,7 +1438,7 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
         var tobj: std.json.ObjectMap = .empty;
         try tobj.put(alloc, "width", .{ .integer = t.width });
         try tobj.put(alloc, "height", .{ .integer = t.height });
-        try tobj.put(alloc, "size", .{ .integer = @intCast(size) });
+        try tobj.put(alloc, "size", .{ .integer = sizeI64(size) });
         try tobj.put(alloc, "relative_path", .{ .string = relative_path });
         thumbs.appendAssumeCapacity(.{ .object = tobj });
     }
@@ -3949,4 +3955,9 @@ test "file observer: startup watch limit fails without retaining partial state" 
     defer ctx.deinit();
     try testing.expectError(error.ObserverWatchLimit, ctx.startObserver());
     try testing.expect(ctx.observer == null);
+}
+
+test "sizeI64 saturates above i64 max" {
+    try testing.expectEqual(@as(i64, 42), sizeI64(42));
+    try testing.expectEqual(std.math.maxInt(i64), sizeI64(std.math.maxInt(u64)));
 }

@@ -582,7 +582,9 @@ pub const Timelapse = struct {
             try duplicates.append(a, name);
         }
         const framecount = frames.len + duplicates.items.len;
-        const fps = if (s.variable_fps) std.math.clamp(@divTrunc(@as(i64, @intCast(framecount)), s.targetlength), s.variable_fps_min, s.variable_fps_max) else s.output_framerate;
+        // Variable fps targets a total length: round to nearest (59 frames
+        // over 10 s is 5.9 fps -> 6), not truncation (5, a 20% long video).
+        const fps = if (s.variable_fps) std.math.clamp(@divFloor(@as(i64, @intCast(framecount)) * 2 + s.targetlength, s.targetlength * 2), s.variable_fps_min, s.variable_fps_max) else s.output_framerate;
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-r", try a.print("{d}", .{fps}), "-start_number", try a.print("{d}", .{frameNumber(frames[0]).?}), "-i", try std.Io.Dir.path.join(a, &.{ self.frame_path, "frame%06d.jpg" }) });
         const filter = try videoFilter(a, s);

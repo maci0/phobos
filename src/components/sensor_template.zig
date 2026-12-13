@@ -1103,18 +1103,51 @@ fn arith(op: u8, l: Value, r: Value) RenderError!Value {
     };
 }
 
+/// Three-way numeric comparison with Python semantics. Integer-vs-integer
+/// compares exactly in i64; int-vs-float compares the integer against the
+/// float's truncated integer part plus its fraction, so large integers are
+/// never collapsed through f64 (`2**53+1 == float(2**53)` is false in
+/// Python but true if both sides are cast to f64). NaN is unordered, so it
+/// compares equal to nothing and greater/less than nothing.
+fn numericCmp(l: Value, r: Value) ?std.math.Order {
+    if (l == .integer and r == .integer) return std.math.order(l.integer, r.integer);
+    const a = toFloat(l) orelse return null;
+    const b = toFloat(r) orelse return null;
+    if (std.math.isNan(a) or std.math.isNan(b)) return null;
+    if ((l == .integer and r == .float) or (l == .float and r == .integer)) {
+        // Exact int/float path: compare the int with trunc(float) in i64,
+        // breaking the tie with the float's fractional part.
+        const int_val: i64 = if (l == .integer) l.integer else r.integer;
+        const float_val: f64 = if (l == .float) a else b;
+        const int_vs_float: std.math.Order = if (!std.math.isFinite(float_val) or float_val >= 0x1p63 or float_val < -0x1p63) blk: {
+            // Every i64 lies below +2^63 and above -2^63 (infinities too).
+            break :blk if (float_val > 0) .lt else .gt;
+        } else blk: {
+            const trunc_val: i64 = @intFromFloat(float_val);
+            const ord = std.math.order(int_val, trunc_val);
+            if (ord != .eq) break :blk ord;
+            // int == trunc(float): the fraction decides. float - trunc
+            // rounds to a float in (-1, 1); for |float| < 2^53 the cast
+            // back is exact, and beyond 2^53 floats are integral anyway.
+            const frac = float_val - @as(f64, @floatFromInt(trunc_val));
+            break :blk std.math.Order.invert(std.math.order(frac, @as(f64, 0)));
+        };
+        return if (l == .integer) int_vs_float else std.math.Order.invert(int_vs_float);
+    }
+    return std.math.order(a, b);
+}
+
 fn compare(op: []const u8, l: Value, r: Value) RenderError!bool {
     if (std.mem.eql(u8, op, "in")) return try contains(r, l);
-    // Numeric comparison when both coerce to numbers.
-    if (toFloat(l)) |a| {
-        if (toFloat(r)) |b| {
-            if (std.mem.eql(u8, op, "==")) return a == b;
-            if (std.mem.eql(u8, op, "!=")) return a != b;
-            if (std.mem.eql(u8, op, "<")) return a < b;
-            if (std.mem.eql(u8, op, "<=")) return a <= b;
-            if (std.mem.eql(u8, op, ">")) return a > b;
-            if (std.mem.eql(u8, op, ">=")) return a >= b;
-        }
+    // Numeric comparison when both coerce to numbers. NaN (unordered)
+    // falls through to structural equality, where it equals nothing.
+    if (numericCmp(l, r)) |ord| {
+        if (std.mem.eql(u8, op, "==")) return ord == .eq;
+        if (std.mem.eql(u8, op, "!=")) return ord != .eq;
+        if (std.mem.eql(u8, op, "<")) return ord == .lt;
+        if (std.mem.eql(u8, op, "<=")) return ord != .gt;
+        if (std.mem.eql(u8, op, ">")) return ord == .gt;
+        if (std.mem.eql(u8, op, ">=")) return ord != .lt;
     }
     // String/structural equality.
     const eq = valueEql(l, r);
@@ -1123,10 +1156,18 @@ fn compare(op: []const u8, l: Value, r: Value) RenderError!bool {
     return error.EvalError;
 }
 
+/// Python `in` equality for array membership: numeric pairs compare by
+/// value across int/float (`1.0 in [1]` is true, `2**53+1 in [float(2**53)]`
+/// is false), everything else structurally.
+fn memberEql(item: Value, needle: Value) bool {
+    if (numericCmp(item, needle)) |ord| return ord == .eq;
+    return valueEql(item, needle);
+}
+
 fn contains(haystack: Value, needle: Value) RenderError!bool {
     return switch (haystack) {
         .array => |a| {
-            for (a.items) |it| if (valueEql(it, needle)) return true;
+            for (a.items) |it| if (memberEql(it, needle)) return true;
             return false;
         },
         .object => |o| switch (needle) {
@@ -1859,4 +1900,25 @@ test "fuzz expressions: operator soup never crashes" {
             _ = renderTextForTest(a, src.items, &.{.{ "x", .{ .integer = 3 } }}) catch {};
         }
     }.run, .{});
+}
+
+test "compare: int/float exact at 2^53, NaN per Python" {
+    const big: i64 = (1 << 53) + 1;
+    const big_f: f64 = @as(f64, @floatFromInt(@as(i64, 1 << 53)));
+    try testing.expect(try compare("!=", .{ .integer = big }, .{ .float = big_f }));
+    try testing.expect(!(try compare("==", .{ .integer = big }, .{ .float = big_f })));
+    try testing.expect(try compare(">", .{ .integer = big }, .{ .float = big_f }));
+    try testing.expect(try compare("<", .{ .float = big_f }, .{ .integer = big }));
+    try testing.expect(try compare("==", .{ .integer = 1 }, .{ .float = 1.0 }));
+    try testing.expect(try compare(">", .{ .integer = 2 }, .{ .float = 1.5 }));
+    try testing.expect(try compare("<", .{ .integer = -2 }, .{ .float = -1.5 }));
+    try testing.expect(try compare(">", .{ .float = 1.5 }, .{ .integer = 1 }));
+    try testing.expect(!(try compare("==", .{ .float = std.math.nan(f64) }, .{ .float = std.math.nan(f64) })));
+    try testing.expect(try compare("!=", .{ .float = std.math.nan(f64) }, .{ .integer = 1 }));
+    try testing.expectError(error.EvalError, compare("<", .{ .float = std.math.nan(f64) }, .{ .integer = 1 }));
+    var lst: std.json.Array = .init(std.testing.allocator);
+    defer lst.deinit();
+    try lst.append(.{ .integer = 1 });
+    try testing.expect(try contains(.{ .array = lst }, .{ .float = 1.0 }));
+    try testing.expect(!(try contains(.{ .array = lst }, .{ .float = 1.5 })));
 }

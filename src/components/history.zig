@@ -180,6 +180,16 @@ pub const AuxField = struct {
         self.last = value;
         self.sum += value;
         self.count += 1;
+        // The running sum of near-max readings overflows to inf, which
+        // would poison later averages (inf/count stays inf). Fold to a
+        // finite sum once inf is reached; only .average reads sum/count
+        // as a mean. The folded prefix mean is approximated by `last`
+        // (exact when readings are near-identical, the overflow regime),
+        // and later finite readings pull the mean back to finite values.
+        if (self.strategy == .average and !std.math.isFinite(self.sum) and self.count > 1) {
+            self.sum = self.last;
+            self.count = 1;
+        }
     }
 
     /// Finalize this job's value per the strategy.
@@ -203,7 +213,7 @@ pub const AuxField = struct {
         if (self.options.sensor_config) {
             if (self.strategy != .collect) {
                 if (self.strategy == .basic and !self.has_value) return;
-                if (self.options.report_total) self.total += v;
+                if (self.options.report_total and std.math.isFinite(v)) self.total += v;
                 if (self.options.report_maximum) self.total_maximum = if (self.has_totals_value) @max(self.total_maximum, v) else v;
                 self.has_totals_value = true;
             }
@@ -218,7 +228,9 @@ pub const AuxField = struct {
                 self.total = v;
                 self.total_seeded = true;
             },
-            else => self.total += v,
+            else => if (std.math.isFinite(v)) {
+                self.total += v;
+            },
         }
     }
 };
@@ -1327,6 +1339,17 @@ test "AuxField: non-finite readings are dropped like sensor measurements" {
     f.record(std.math.inf(f64));
     try testing.expectEqual(before, f.sum);
     try testing.expectEqual(@as(f64, 55), f.jobValue());
+}
+
+test "AuxField average stays finite on near-max readings" {
+    var f: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .average };
+    f.record(1e308);
+    f.record(1e308);
+    try testing.expectEqual(@as(f64, 1e308), f.jobValue());
+    f.record(1e308);
+    try testing.expectEqual(@as(f64, 1e308), f.jobValue());
+    f.accumulateTotal();
+    try testing.expect(std.math.isFinite(f.total));
 }
 
 test "history aux fields: non-finite values via recordAuxValue never reach totals" {

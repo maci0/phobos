@@ -46,6 +46,7 @@ const jv = @import("../json/value.zig");
 const usb_ids = @import("usb_ids.zig");
 const clock = @import("../util/clock.zig");
 const sleep = @import("../util/sleep.zig");
+const rounding = @import("../util/rounding.zig");
 const process = @import("../util/process.zig");
 const Core = @import("../server/core.zig").Core;
 const video_modes = @import("video_modes.zig");
@@ -1487,7 +1488,9 @@ pub fn parseCpuStat(alloc: std.mem.Allocator, text: []const u8) !std.json.Value 
         if (sum <= 0) continue;
         const used: f64 = @floatFromInt(sum - idle);
         const total: f64 = @floatFromInt(sum);
-        const pct = std.math.round(100.0 * (used / total) * 100.0) / 100.0;
+        // Percent to 2 decimals, half-even like Python round(); the old
+        // std.math.round form sent exact ties (1/800 -> 0.125%) up to 0.13.
+        const pct = rounding.roundHalfEven(100.0 * (used / total), 2);
         try obj.put(alloc, try alloc.dupe(u8, name), .{ .float = pct });
     }
     return .{ .object = obj };
@@ -3222,6 +3225,15 @@ test "parseCpuStat: computes busy percent per cpu" {
     // cpu0: total=100, idle=85 → 15.0% busy, same ratio as the aggregate.
     try testing.expectEqual(@as(f64, 15.0), v.object.get("cpu0").?.float);
     try testing.expect(v.object.get("intr") == null);
+}
+
+test "parseCpuStat: exact percent ties round half-even" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // used=1, total=800 -> 0.125% -> 0.12 (half-even), not 0.13.
+    const v = try parseCpuStat(a, "cpu  1 0 0 799 0 0 0 0\n");
+    try testing.expectEqual(@as(f64, 0.12), v.object.get("cpu").?.float);
 }
 
 test "parseCpuStat: garbage safe" {
