@@ -1717,7 +1717,8 @@ test "Klippy component hooks see initial status, pushes, state and gcode" {
         }
         fn status(raw: *anyopaque, _: std.Io, value: std.json.Value, time: std.json.Value) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            std.debug.assert(value == .object and time == .float);
+            std.debug.assert(value == .object);
+            std.debug.assert(time == .float);
             self.status_count += 1;
         }
         fn gcode(raw: *anyopaque, _: std.Io, value: std.json.Value) void {

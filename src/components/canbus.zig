@@ -25,8 +25,10 @@ const Frame = extern struct {
 };
 const Node = struct { uuid: [12]u8, application: []const u8 };
 comptime {
-    std.debug.assert(@sizeOf(Frame) == 16 and @offsetOf(Frame, "data") == 8);
-    std.debug.assert(@sizeOf(CanAddress) == 24 and @offsetOf(CanAddress, "interface_index") == 4);
+    std.debug.assert(@sizeOf(Frame) == 16);
+    std.debug.assert(@offsetOf(Frame, "data") == 8);
+    std.debug.assert(@sizeOf(CanAddress) == 24);
+    std.debug.assert(@offsetOf(CanAddress, "interface_index") == 4);
 }
 
 /// Caller closes the returned handle through std.Io. Unavailable interfaces

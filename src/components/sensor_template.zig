@@ -168,6 +168,7 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
             },
             .stmt => |s| {
                 const kw = firstWord(s);
+                if (kw.len == 0) return error.ParseError;
                 for (stop) |k| if (std.mem.eql(u8, kw, k)) return nodes.toOwnedSlice(arena);
                 tl.pos += 1;
                 if (std.mem.eql(u8, kw, "set")) {
@@ -176,7 +177,7 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
                     tl.depth += 1;
                     defer tl.depth -= 1;
                     if (tl.depth > Ctx.max_depth) return error.ParseError;
-                    try nodes.append(arena, try if (kw[0] == 'i') parseIf(arena, tl, s) else parseFor(arena, tl, s));
+                    try nodes.append(arena, try if (std.mem.eql(u8, kw, "if")) parseIf(arena, tl, s) else parseFor(arena, tl, s));
                 } else {
                     try nodes.append(arena, .{ .expr_stmt = if (std.mem.eql(u8, kw, "do")) std.mem.trim(u8, s[2..], " \t") else s });
                 }
@@ -1814,6 +1815,8 @@ test "malformed templates error, never crash" {
     try testing.expectError(error.ParseError, Template.init(a, "{% if x %}no end"));
     try testing.expectError(error.ParseError, Template.init(a, "{ unclosed"));
     try testing.expectError(error.ParseError, renderToMap(a, "{% for %}{% endfor %}", "{}"));
+    try testing.expectError(error.ParseError, Template.init(a, "{%%}"));
+    try testing.expectError(error.ParseError, Template.init(a, "{%   %}"));
     // Operating on undefined errors (member access on the undefined value)...
     try testing.expectError(error.EvalError, renderToMap(a, "{ undefined_var.attr }", "{}"));
     // ...but a bare undefined name renders empty (Jinja undefined), not an error.
