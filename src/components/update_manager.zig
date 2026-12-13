@@ -2050,9 +2050,10 @@ test "handleStatus: returns payload, refresh=false no error" {
     const a = arena.allocator();
     var ctx = testCtx();
     const v = try handleStatus(@ptrCast(&ctx), .null, a);
-    try testing.expect(v.object.get("version_info") != null);
+    try testing.expectEqualStrings("git_repo", v.object.get("version_info").?.object.get("klipper").?.object.get("detected_type").?.string);
+    try testing.expectEqual(false, v.object.get("busy").?.bool);
     const v2 = try handleStatus(@ptrCast(&ctx), try objParams(a, "{\"refresh\":true}"), a);
-    try testing.expect(v2.object.get("version_info") != null);
+    try testing.expectEqualStrings("git_repo", v2.object.get("version_info").?.object.get("klipper").?.object.get("detected_type").?.string);
 }
 
 // ---- handleRefresh ----

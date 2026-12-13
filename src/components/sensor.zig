@@ -1340,7 +1340,8 @@ test "ingestMqttMessage: template render error sets error_state" {
 
     ctx.ingestMqttMessage("t", "{}", a); // d.missing → null, .deep on null → EvalError
     const s = ctx.findSensor("env").?;
-    try std.testing.expect(s.error_state != null);
+    try std.testing.expectEqualStrings("sensor: template render error", s.error_state.?);
+    try std.testing.expectEqual(@as(usize, 0), s.last_measurements.count());
 }
 
 test "ingestMqttMessage: non-matching topic is ignored" {
@@ -1362,7 +1363,8 @@ test "ingestMqttMessage: invalid JSON sets error_state" {
     _ = try ctx.addSensor("c", .{ .type = "mqtt", .state_topic = "t" });
 
     ctx.ingestMqttMessage("t", "not json{", arena.allocator());
-    try std.testing.expect(ctx.findSensor("c").?.error_state != null);
+    try std.testing.expectEqualStrings("sensor: invalid JSON payload", ctx.findSensor("c").?.error_state.?);
+    try std.testing.expectEqual(@as(usize, 0), ctx.findSensor("c").?.last_measurements.count());
 }
 
 test "setSensorError: allocation failure keeps previous error visible" {

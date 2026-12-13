@@ -1176,7 +1176,9 @@ test "access: wrong password login returns an error envelope" {
     defer alloc.free(body);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("error") != null);
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Invalid password", err.get("message").?.string);
 }
 
 test "access: GET /access/users/list returns a users array" {

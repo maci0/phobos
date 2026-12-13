@@ -1123,8 +1123,8 @@ test "handleGetData: result shape matches upstream (status + devices keys)" {
     var ctx = Td1Ctx.init(a, std.testing.io);
     defer ctx.deinit();
     const v = try handleGetData(@ptrCast(&ctx), .null, a);
-    try testing.expect(v.object.get("status") != null);
-    try testing.expect(v.object.get("devices") != null);
+    try testing.expectEqualStrings("ok", v.object.get("status").?.string);
+    try testing.expectEqual(@as(usize, 0), v.object.get("devices").?.object.count());
 }
 
 // ---- handleReboot ----
@@ -1156,7 +1156,7 @@ test "handleReboot: result always contains status key" {
     var ctx = Td1Ctx.init(a, std.testing.io);
     defer ctx.deinit();
     const v = try handleReboot(@ptrCast(&ctx), try objParams(a, "{\"serial\":\"SN-0001\"}"), a);
-    try testing.expect(v.object.get("status") != null);
+    try testing.expectEqualStrings("serial_error", v.object.get("status").?.string);
 }
 
 // ---- fuzz ----

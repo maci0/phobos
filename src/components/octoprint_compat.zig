@@ -512,8 +512,12 @@ test "handleSettings includes webcam and UFP plugin" {
     defer arena.deinit();
     var ctx = OctoPrintCtx{};
     const r = try handleSettings(@ptrCast(&ctx), .null, arena.allocator());
-    try testing.expect(r.object.get("webcam") != null);
-    try testing.expect(r.object.get("plugins").?.object.get("UltimakerFormatPackage") != null);
+    const webcam = r.object.get("webcam").?.object;
+    try testing.expect(!webcam.get("flipH").?.bool);
+    try testing.expectEqualStrings("/webcam/?action=stream", webcam.get("streamUrl").?.string);
+    const ufp = r.object.get("plugins").?.object.get("UltimakerFormatPackage").?.object;
+    try testing.expect(ufp.get("installed").?.bool);
+    try testing.expectEqualStrings("0.2.2", ufp.get("installed_version").?.string);
 }
 
 test "handleJob and handlePrinter: offline state (no klippy)" {

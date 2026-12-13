@@ -3470,7 +3470,9 @@ test "applyBandwidth: rx+tx at i64 max saturates instead of overflowing" {
     applyBandwidth(&c.net_prev, n, 10.0);
     applyBandwidth(&c.net_prev, n, 11.0);
     const bw = n.object.get("eth0").?.object.get("bandwidth").?.float;
-    try testing.expect(bw >= 0 and std.math.isFinite(bw));
+    // Saturating u64 total is identical on both ticks, so delta is exactly 0;
+    // a non-saturating i64 sum would overflow/panic (Debug) or wrap negative.
+    try testing.expectEqual(@as(f64, 0.0), bw);
 }
 
 test "fuzz applyBandwidth: arbitrary net objects never crash" {
@@ -4587,18 +4589,21 @@ test "registerMachine: wires routes and JSON-RPC methods" {
     defer ctx.deinit();
     try registerMachine(&reg, &ctx);
 
-    const routes = [_][]const u8{
-        "/machine/system_info",        "/machine/proc_stats",
-        "/machine/reboot",             "/machine/shutdown",
-        "/machine/services/restart",   "/machine/services/stop",
-        "/machine/services/start",     "/machine/sudo/info",
-        "/machine/sudo/password",      "/machine/peripherals/usb",
-        "/machine/peripherals/serial", "/machine/peripherals/video",
+    const get_routes = [_][]const u8{
+        "/machine/system_info", "/machine/proc_stats", "/machine/sudo/info",
+        "/machine/peripherals/usb", "/machine/peripherals/serial", "/machine/peripherals/video",
         "/machine/peripherals/canbus",
     };
-    for (routes) |path| {
-        try testing.expect((reg.lookup(.GET, path) != null) or (reg.lookup(.POST, path) != null));
-    }
+    for (get_routes) |path| try testing.expect(reg.lookup(.GET, path) != null);
+    const post_routes = [_][]const u8{
+        "/machine/reboot", "/machine/shutdown",
+        "/machine/services/restart", "/machine/services/stop", "/machine/services/start",
+        "/machine/sudo/password",
+    };
+    for (post_routes) |path| try testing.expect(reg.lookup(.POST, path) != null);
+    // Wrong-verb registrations must not exist (e.g. reboot as GET).
+    try testing.expect(reg.lookup(.GET, "/machine/reboot") == null);
+    try testing.expect(reg.lookup(.POST, "/machine/system_info") == null);
 }
 
 // ---- fuzz: proc parsers must never crash on malformed/truncated input ----

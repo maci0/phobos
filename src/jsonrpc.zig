@@ -432,9 +432,15 @@ test "a 5xx handler fault is logged with method and error; a 4xx is not" {
     defer d.deinit();
     const boom = try d.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bang\",\"params\":{}}", a);
     defer a.free(boom);
-    try std.testing.expect(std.mem.find(u8, boom, "\"code\":400") != null);
-    logFault(.INTERNAL, "bang", error.InvalidParams, .{ .status = .bad_request, .rpc_code = 400, .message = "Invalid params" }, .{});
-    logFault(.INTERNAL, "bang", error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "Internal Server Error" }, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, boom, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 400), parsed.value.object.get("error").?.object.get("code").?.integer);
+    try std.testing.expectEqualStrings("Invalid params", parsed.value.object.get("error").?.object.get("message").?.string);
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("id").?.integer);
+    // Unknown errors map to 500 via errorReply, not fallthrough/logFault mock.
+    const reply5 = try errorReply(error.BackendBoom, .null, a);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, reply5.status);
+    try std.testing.expectEqual(@as(i64, 500), reply5.rpc_code);
 }
 
 test "formatRequestId renders wire ids and degrades safely" {
