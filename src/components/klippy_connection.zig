@@ -2031,6 +2031,87 @@ test "fuzz dispatchFrame: arbitrary frames never crash" {
     }.run, .{});
 }
 
+test "fuzz parseKlippyResult: arbitrary frames never crash; success owns and bounds result" {
+    // parseKlippyResult runs on every Klippy reply before dispatch; prior
+    // fuzz coverage reached it only via dispatchFrame with well-formed
+    // frames. Assert the trust-boundary contract directly: errors stay
+    // in the declared set, a successful result is caller-owned (mutating
+    // the payload afterwards must not corrupt it), serializes, and
+    // never exceeds the depth bound later stages rely on.
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var buf: [1024]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const mode = smith.valueRangeAtMostWithHash(u8, 0, 2, 1);
+            const len = smith.valueRangeAtMostWithHash(u16, 0, 300, 2);
+            var payload: []const u8 = buf[0..len];
+            var owned: []u8 = undefined;
+            if (mode == 1) {
+                // Structured shape: random result payload, maybe an
+                // error member, sometimes truncated/mutated.
+                var sbuf: [2048]u8 = undefined;
+                var w = std.Io.Writer.fixed(&sbuf);
+                const use_error = smith.value(bool);
+                try w.print("{{\"result\":{{\"m\":\"{s}\"}}{s}}}", .{ buf[0..@min(len, @as(usize, 64))], if (use_error) ",\"error\":{{\"code\":1}}" else "" });
+                owned = try a.dupe(u8, w.buffered());
+                if (smith.value(bool) and owned.len > 0) {
+                    const at = smith.valueRangeAtMostWithHash(u32, 0, @intCast(owned.len - 1), 3);
+                    owned[at] = smith.value(u8);
+                }
+                payload = owned;
+            } else if (mode == 2) {
+                const depth = smith.valueRangeAtMostWithHash(u16, 0, 300, 4);
+                var sbuf: [1024]u8 = undefined;
+                var w = std.Io.Writer.fixed(&sbuf);
+                try w.writeAll("{\"result\":");
+                var d: usize = 0;
+                while (d < depth) : (d += 1) try w.writeAll("[");
+                try w.writeAll("0");
+                d = 0;
+                while (d < depth) : (d += 1) try w.writeAll("]");
+                try w.writeAll("}");
+                owned = try a.dupe(u8, w.buffered());
+                payload = owned;
+            }
+            var mutable: []u8 = undefined;
+            var arena2 = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena2.deinit();
+            if (mode == 0) {
+                mutable = try arena2.allocator().dupe(u8, payload);
+                payload = mutable;
+            }
+            const result = parseKlippyResult(a, payload) catch |err| switch (err) {
+                else => {
+                    // Only parse/depth/protocol failures are acceptable;
+                    // anything else is a contract break.
+                    const allowed = [_]anyerror{ error.SyntaxError, error.InvalidFrame, error.KlippyRequestFailed, error.OutOfMemory, error.UnexpectedEndOfInput, error.InvalidValue, error.ValueTooLong, error.DuplicateField, error.InvalidField, error.StreamTooLong };
+                    var ok = false;
+                    for (allowed) |e| if (e == err) {
+                        ok = true;
+                    };
+                    try std.testing.expect(ok);
+                    return;
+                },
+            };
+            // Success must respect the depth bound and stay serializable.
+            try std.testing.expect(!jv.exceedsDepth(result, jv.max_value_depth));
+            const before = try std.json.Stringify.valueAlloc(a, result, .{});
+            defer a.free(before);
+            if (mode == 0) {
+                // Ownership: scribbling over the payload must not change
+                // an already-returned result.
+                @memset(mutable, 'X');
+                const after = try std.json.Stringify.valueAlloc(a, result, .{});
+                defer a.free(after);
+                try std.testing.expectEqualStrings(before, after);
+            }
+        }
+    }.run, .{});
+}
+
 test "subscription snapshots seed owned print state" {
     const alloc = std.testing.allocator;
     const nb = try NullBus.init(alloc);

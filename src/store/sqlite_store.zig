@@ -2909,3 +2909,44 @@ test "fuzz SqliteStore record decode: arbitrary bytes never crash" {
         }
     }.run, .{});
 }
+
+test "fuzz parseCreateTableColumns: backup CREATE TABLE text yields only owned in-body names" {
+    // restoreDatabase parses the attached backup's sqlite_master.sql with
+    // this helper; the only prior coverage reached it indirectly through
+    // byte-mutated database files, which rarely keep a valid schema row.
+    // Assert the contract callers rely on (fail-closed column checks):
+    // every returned name is non-empty, occurs verbatim in the input,
+    // is not a table-constraint keyword, and is caller-owned. A
+    // well-formed statement must decode to exactly its declared columns.
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [512]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const alphabet = "abcXYZ_09 ()[],\"`'PRIMARYKEYFORIGNUCHECKCONSTRAINTx";
+            for (&buf) |*byte| byte.* = alphabet[byte.* % alphabet.len];
+            const len = smith.valueRangeAtMostWithHash(u16, 0, buf.len, 1);
+            const cols = SqliteStore.parseCreateTableColumns(buf[0..len]) catch |err| {
+                try testing.expectEqual(Error.OutOfMemory, err);
+                return;
+            };
+            defer SqliteStore.freeColumnNames(cols);
+            for (cols) |name| {
+                try testing.expect(name.len > 0);
+                try testing.expect(!SqliteStore.isTableConstraintKeyword(name));
+                try testing.expect(std.mem.indexOf(u8, buf[0..len], name) != null);
+            }
+            if (smith.value(bool)) {
+                var sql_buf: [256]u8 = undefined;
+                var w = std.Io.Writer.fixed(&sql_buf);
+                try w.print("CREATE TABLE t (alpha INTEGER, \"beta\" TEXT, [gamma] REAL, PRIMARY KEY(alpha), delta)", .{});
+                const exact = try SqliteStore.parseCreateTableColumns(w.buffered());
+                defer SqliteStore.freeColumnNames(exact);
+                try testing.expectEqual(@as(usize, 4), exact.len);
+                try testing.expectEqualStrings("alpha", exact[0]);
+                try testing.expectEqualStrings("beta", exact[1]);
+                try testing.expectEqualStrings("gamma", exact[2]);
+                try testing.expectEqualStrings("delta", exact[3]);
+            }
+        }
+    }.run, .{});
+}
