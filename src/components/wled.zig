@@ -411,8 +411,14 @@ pub const WledCtx = struct {
             if (self.init_stop.isSet()) return;
             const strip = self.findStrip(name) orelse continue;
             if (strip.initialized) continue;
-            _ = self.commandQuery(a, name, "{\"v\":true}", true) catch continue;
-            self.setInitialState(a, name) catch continue;
+            _ = self.commandQuery(a, name, "{\"v\":true}", true) catch |err| {
+                std.log.warn("WLED strip '{s}' initial query failed: {}", .{ name, err });
+                continue;
+            };
+            self.setInitialState(a, name) catch |err| {
+                std.log.warn("WLED strip '{s}' initial state failed: {}", .{ name, err });
+                continue;
+            };
             if (self.findStrip(name)) |fresh| fresh.initialized = true;
         }
     }

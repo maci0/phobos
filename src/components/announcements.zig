@@ -359,18 +359,27 @@ pub const AnnouncementsCtx = struct {
             if (!self.hasFeed(name)) continue;
             const filename = try arena.print("{s}.xml", .{name});
             const path = try std.Io.Dir.path.join(arena, &.{ folder, filename });
-            var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue;
+            var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+                if (err != error.FileNotFound) std.log.warn("failed to read local announcement feed '{s}' from {s}: {}", .{ name, path, err });
+                continue;
+            };
             // Inner block: `defer` at loop-body level runs only at function
             // exit, holding one fd per feed until refreshLocalFeeds returns.
             {
                 defer file.close(io);
-                const stat = file.stat(io) catch continue;
+                const stat = file.stat(io) catch |err| {
+                    std.log.warn("failed to stat local announcement feed '{s}' from {s}: {}", .{ name, path, err });
+                    continue;
+                };
                 if (stat.kind != .file) continue;
                 const mtime = stat.mtime.nanoseconds;
                 if (mtime <= (self.local_mtimes.get(name) orelse 0)) continue;
                 var read_buf: [4096]u8 = undefined;
                 var reader = file.reader(io, &read_buf);
-                const body = reader.interface.allocRemaining(arena, .limited(max_feed_bytes)) catch continue;
+                const body = reader.interface.allocRemaining(arena, .limited(max_feed_bytes)) catch |err| {
+                    std.log.warn("failed to read local announcement feed '{s}' from {s}: {}", .{ name, path, err });
+                    continue;
+                };
                 if (!std.unicode.utf8ValidateSlice(body)) continue;
                 {
                     const key = try self.gpa.dupe(u8, name);
@@ -653,7 +662,10 @@ const Download = struct {
             }
         };
         var done: std.Io.Event = .unset;
-        var task = io.concurrent(Task.run, .{ arena, io, url, self.etag, &done }) catch return;
+        var task = io.concurrent(Task.run, .{ arena, io, url, self.etag, &done }) catch |err| {
+            std.log.warn("failed to update subscription '{s}' from {s}: {}", .{ self.name, url, err });
+            return;
+        };
         _ = sleep.untilStopped(io, timeout, &done);
         self.response = task.cancel(io) catch |err| {
             std.log.warn("failed to update subscription '{s}': {}", .{ self.name, err });

@@ -323,10 +323,14 @@ pub fn gitRun(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv:
 fn gitOutput(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv: []const []const u8, ctx: ?*const UpdateCtx) ?[]const u8 {
     if (repo_path.len == 0) return null;
 
-    const result = gitRun(io, alloc, repo_path, argv, git_local_timeout_s, ctx) catch return null;
+    const result = gitRun(io, alloc, repo_path, argv, git_local_timeout_s, ctx) catch |err| {
+        std.log.warn("git {s} in {s} failed: {}", .{ argv[0], repo_path, err });
+        return null;
+    };
     defer alloc.free(result.stderr);
 
     if (result.term != .exited or result.term.exited != 0) {
+        std.log.warn("git {s} in {s} exited {t}: {s}", .{ argv[0], repo_path, result.term, std.mem.trim(u8, result.stderr, " \t\r\n") });
         alloc.free(result.stdout);
         return null;
     }
@@ -354,7 +358,13 @@ fn gitOutput(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv: 
 /// Run `git -C <repo_path> <args...>` and return true on exit 0, false otherwise.
 fn gitCheck(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv: []const []const u8, ctx: ?*const UpdateCtx) bool {
     if (repo_path.len == 0) return false;
-    const result = gitRun(io, alloc, repo_path, argv, git_local_timeout_s, ctx) catch return false;
+    const result = gitRun(io, alloc, repo_path, argv, git_local_timeout_s, ctx) catch |err| {
+        std.log.warn("git {s} in {s} failed: {}", .{ argv[0], repo_path, err });
+        return false;
+    };
+    if (result.term != .exited or result.term.exited != 0) {
+        std.log.warn("git {s} in {s} exited {t}: {s}", .{ argv[0], repo_path, result.term, std.mem.trim(u8, result.stderr, " \t\r\n") });
+    }
     return exitedZero(alloc, result);
 }
 
@@ -372,7 +382,13 @@ fn exitedZero(alloc: std.mem.Allocator, result: std.process.RunResult) bool {
 fn gitFetch(io: ?std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ctx: ?*const UpdateCtx) bool {
     const live_io = io orelse return false;
     if (repo_path.len == 0) return false;
-    const result = gitRun(live_io, alloc, repo_path, &.{ "fetch", "origin", "--prune" }, git_fetch_timeout_s, ctx) catch return false;
+    const result = gitRun(live_io, alloc, repo_path, &.{ "fetch", "origin", "--prune" }, git_fetch_timeout_s, ctx) catch |err| {
+        std.log.warn("git fetch in {s} failed: {}", .{ repo_path, err });
+        return false;
+    };
+    if (result.term != .exited or result.term.exited != 0) {
+        std.log.warn("git fetch in {s} exited {t}: {s}", .{ repo_path, result.term, std.mem.trim(u8, result.stderr, " \t\r\n") });
+    }
     return exitedZero(alloc, result);
 }
 

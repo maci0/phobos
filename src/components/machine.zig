@@ -1215,7 +1215,10 @@ pub fn buildNetworkInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) NetInfo {
         &.{ "/sbin/ip", "-json", "-det", "address" },
     };
     for (tries) |argv| {
-        const res = ctx.runCmd(alloc, argv, cmd_timeout_s) catch continue;
+        const res = ctx.runCmd(alloc, argv, cmd_timeout_s) catch |err| {
+            std.log.warn("network info probe '{s}' failed: {}", .{ argv[0], err });
+            continue;
+        };
         if (res.stdout.len == 0) continue;
         return parseIpAddrJson(alloc, res.stdout);
     }
