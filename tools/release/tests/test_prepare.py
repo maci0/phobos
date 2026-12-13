@@ -291,3 +291,11 @@ def test_workflow_actions_are_sha_pinned_and_release_assets_attested() -> None:
     assert (
         shipped <= subjects
     ), f"release assets shipped unattested: {sorted(shipped - subjects)}"
+    # The LICENSE notice (phobos-v<version>-LICENSE.txt) ships via
+    # the phobos-* glob and is attested via its explicit
+    # phobos-*-LICENSE.txt subject pattern; pin both so a future
+    # narrowing of the glob cannot silently drop the license
+    # grant from provenance.
+    assert "phobos-*" in shipped
+    assert "phobos-*" in subjects
+    assert "phobos-*-LICENSE.txt" in subjects

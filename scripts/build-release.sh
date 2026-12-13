@@ -254,7 +254,15 @@ if ! $VERIFY_ONLY; then
         printf 'profiles=%s\n' "${SELECTED[*]}"
     } > "$buildinfo"
 fi
-if ! $VERIFY_ONLY; then rm -f -- "$OUTPUT/SHA256SUMS"; fi
+# Verify the vendored SQLite amalgamation before compiling it: the
+# release path ships binaries built from vendor/sqlite/, so a
+# tampered sqlite3.c/h must fail here, not only in check.sh (the CI
+# build job runs this script without check.sh). Same pin as
+# tools/release/prepare.py sqlite_version_and_hash.
+if ! $VERIFY_ONLY; then
+    (cd -- vendor/sqlite && sha256_check SHA256SUMS) || fail 'vendored SQLite checksum mismatch: vendor/sqlite does not match SHA256SUMS'
+    rm -f -- "$OUTPUT/SHA256SUMS"
+fi
 # Per-profile build times print on exit (success or failure) so the
 # slowest profile — and any growth in it — is named in the log, like
 # check.sh's step times. SECONDS is a bash builtin (no fork per step);

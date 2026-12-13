@@ -522,9 +522,12 @@ jobs:
       # the same release origin as the binary proves nothing on its
       # own, so the list that pins the binaries must be attested
       # alongside them. profiles.tsv, buildinfo.txt and the LICENSE
-      # notice (inside phobos-*) ship too and are attested on the same
-      # terms: an unattested asset could be swapped after the
-      # download-compare step without failing verification.
+      # notice (inside phobos-* and as phobos-*-LICENSE.txt for the
+      # bare binaries) ship too and are attested on the same terms:
+      # an unattested asset could be swapped after the
+      # download-compare step without failing verification. The
+      # LICENSE notice is also named explicitly below so narrowing
+      # the phobos-* glob cannot silently drop it from provenance.
       - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
         with:
           subject-path: |
@@ -534,6 +537,7 @@ jobs:
             .scratch/bundle/profiles.tsv
             .scratch/bundle/buildinfo.txt
             .scratch/bundle/release-notes.md
+            .scratch/bundle/phobos-*-LICENSE.txt
       - name: Publish verified draft release
         env:
           GH_TOKEN: ${{ github.token }}

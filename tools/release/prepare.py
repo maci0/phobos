@@ -172,12 +172,29 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
     match = re.search(r'#define SQLITE_VERSION\s+"([^"]+)"', header)
     if match is None:
         raise ValueError("sqlite version not found in vendored header")
+    expected = {}
     sums = (root / "vendor/sqlite/SHA256SUMS").read_text(encoding="utf-8")
     for line in sums.splitlines():
         parts = line.split()
-        if len(parts) == 2 and parts[1] == "sqlite3.c":
-            return match.group(1), parts[0]
-    raise ValueError("sqlite3.c checksum not found in SHA256SUMS")
+        if len(parts) == 2:
+            expected[parts[1]] = parts[0]
+    if "sqlite3.c" not in expected:
+        raise ValueError("sqlite3.c checksum not found in SHA256SUMS")
+    # The SBOM/notice hash below must describe the bytes actually
+    # compiled, not merely the recorded pin: verify both vendored
+    # files against SHA256SUMS before trusting either. scripts/
+    # build-release.sh performs the same check before compiling.
+    for name, want in expected.items():
+        if name not in ("sqlite3.c", "sqlite3.h"):
+            raise ValueError(f"unexpected entry in SHA256SUMS: {name}")
+        with (root / "vendor/sqlite" / name).open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual != want:
+            raise ValueError(
+                f"vendored sqlite checksum mismatch: {name} "
+                f"(SHA256SUMS {want}, actual {actual})"
+            )
+    return match.group(1), expected["sqlite3.c"]
 
 
 def zig_toolchain_version(root: Path) -> str:
