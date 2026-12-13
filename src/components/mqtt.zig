@@ -42,6 +42,7 @@ const deadline_writer = @import("../util/deadline_writer.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 
 const Registry = registry.Registry;
+const jsonrpc = @import("../jsonrpc.zig");
 const Io = std.Io;
 const MqttClient = mqtt_client.MqttClient;
 
@@ -54,6 +55,10 @@ const backoff_ms_max: i64 = 30_000;
 const max_timestamp_history = 20;
 /// Concurrent `server.mqtt.subscribe` waits; more return 503.
 const max_subscribe_waiters = 16;
+/// Bounded keyed-publish replay ledger (128 logical operations, same
+/// retention ceiling as job_queue/power/file ledgers): a replay after
+/// eviction publishes again. Fingerprints only — no request-owned copy.
+const max_publish_replays = 128;
 const max_permanent_topics = 128;
 const max_permanent_topic_bytes = 64 * 1024;
 /// Longest honoured subscribe `timeout`, keeping deadlines representable on 32-bit.
@@ -119,6 +124,9 @@ pub const MqttConfig = struct {
 
 /// A pending `server.mqtt.subscribe`. Lives on the handler's stack while it is
 /// linked into `MqttCtx.waiters`.
+/// One claimed keyed publish; inflight distinguishes concurrent duplicate (wait) from completed replay.
+const PublishKey = struct { fingerprint: [32]u8, inflight: bool };
+
 const Waiter = struct {
     node: std.DoublyLinkedList.Node = .{},
     topic: []const u8,
@@ -163,6 +171,13 @@ pub const MqttCtx = struct {
     api_timestamp_len: usize = 0,
     api_timestamp_next: usize = 0,
     api_timestamp_mutex: Io.Mutex = .init,
+    /// Keyed publish fingerprints (in-flight/completed), ring-buffered.
+    /// Guarded by publish_mutex; publish_idle wakes concurrent duplicates.
+    publish_keys: [max_publish_replays]PublishKey = undefined,
+    publish_key_len: usize = 0,
+    publish_key_next: usize = 0,
+    publish_mutex: Io.Mutex = .init,
+    publish_idle: Io.Condition = .init,
     /// Inbound-message hook (reader thread). The app routes it to MQTT sensors
     /// under the Core lock.
     on_message: ?*const fn (ctx: *anyopaque, topic: []const u8, payload: []const u8) void = null,
@@ -848,12 +863,29 @@ fn validateTopic(topic: []const u8) error{InvalidParams}!void {
     mqtt_proto.validateTopicName(topic) catch return error.InvalidParams;
 }
 
+/// Fingerprint one logical publish: effective topic + wire payload +
+/// qos/retain. Keyless calls are not deduped. Bounded by params depth.
+fn publishFingerprint(key: []const u8, topic: []const u8, qos: u2, retain: bool, payload: std.json.Value) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(key);
+    hash.update(topic);
+    hash.update(&.{ qos, @intFromBool(retain) });
+    hash.update(&timestampDigest(payload));
+    return hash.finalResult();
+}
+
+fn publishLookup(ctx: *MqttCtx, fingerprint: [32]u8) ?*PublishKey {
+    for (ctx.publish_keys[0..ctx.publish_key_len]) |*previous| if (std.mem.eql(u8, &previous.fingerprint, &fingerprint)) return previous;
+    return null;
+}
+
 fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void {
     const cfg = &(ctx.config orelse return error.MqttNotConfigured);
     try validateTopic(topic);
     const qos = try requestQos(cfg, params);
     const retain = ((try webreq.optional(bool, params, "retain")) orelse false);
     const payload = if (params == .object) params.object.get("payload") orelse .null else .null;
+    if (jv.exceedsDepth(payload, jv.max_value_depth)) return error.InvalidParams;
     var aw: std.Io.Writer.Allocating = .init(ctx.gpa);
     defer aw.deinit();
     encodePayload(&aw.writer, payload) catch |err| return switch (err) {
@@ -862,7 +894,55 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
     };
     const timeout = try requestTimeout(params);
     if (timeout) |seconds| if (seconds <= 0) return error.MqttPublishTimeout;
-    try ctx.publishAwait(topic, aw.written(), qos, retain, if (timeout) |seconds| .fromNanoseconds(std.math.lossyCast(i96, @min(seconds, timeout_s_max) * std.time.ns_per_s)) else null);
+    const deadline: ?Io.Duration = if (timeout) |seconds| .fromNanoseconds(std.math.lossyCast(i96, @min(seconds, timeout_s_max) * std.time.ns_per_s)) else null;
+    // Replay safety: transport-injected Idempotency-Key scopes one logical
+    // publish. Claim before send (concurrent duplicate waits), keep on
+    // success, forget on failure so a genuine retry may re-send.
+    const key = (webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null) orelse "";
+    if (key.len == 0) {
+        try ctx.publishAwait(topic, aw.written(), qos, retain, deadline);
+        return;
+    }
+    const io = ctx.io orelse return error.ServiceUnavailable;
+    const fingerprint = publishFingerprint(key, topic, qos, retain, payload);
+    ctx.publish_mutex.lockUncancelable(io);
+    while (publishLookup(ctx, fingerprint)) |entry| {
+        if (!entry.inflight) { // completed keyed publish: replay success
+            ctx.publish_mutex.unlock(io);
+            return;
+        }
+        // Concurrent duplicate: wait for owner's outcome, then re-check.
+        ctx.publish_idle.waitUncancelable(io, &ctx.publish_mutex);
+    }
+    ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
+    ctx.publish_key_next = (ctx.publish_key_next + 1) % max_publish_replays;
+    ctx.publish_key_len = @min(ctx.publish_key_len + 1, max_publish_replays);
+    ctx.publish_mutex.unlock(io);
+    ctx.publishAwait(topic, aw.written(), qos, retain, deadline) catch |err| {
+        removePublishKey(ctx, io, fingerprint);
+        return err;
+    };
+    finishPublish(ctx, io, fingerprint);
+}
+
+fn removePublishKey(self: *MqttCtx, io: Io, fingerprint: [32]u8) void {
+    self.publish_mutex.lockUncancelable(io);
+    defer self.publish_mutex.unlock(io);
+    for (self.publish_keys[0..self.publish_key_len], 0..) |previous, i| {
+        if (std.mem.eql(u8, &previous.fingerprint, &fingerprint)) {
+            self.publish_keys[i] = self.publish_keys[self.publish_key_len - 1];
+            self.publish_key_len -= 1;
+            break;
+        }
+    }
+    self.publish_idle.broadcast(io);
+}
+
+fn finishPublish(self: *MqttCtx, io: Io, fingerprint: [32]u8) void {
+    self.publish_mutex.lockUncancelable(io);
+    defer self.publish_mutex.unlock(io);
+    if (publishLookup(self, fingerprint)) |entry| entry.inflight = false;
+    self.publish_idle.broadcast(io);
 }
 
 // --- Handlers ---
@@ -1497,7 +1577,6 @@ test "fuzz apiResponse: arbitrary payloads never crash the bridge" {
 }
 
 test "registerMqtt wires off-Core routes and the JSON-RPC method" {
-    const jsonrpc = @import("../jsonrpc.zig");
     var d = jsonrpc.Dispatcher.init(testing.allocator);
     defer d.deinit();
     var reg = Registry.init(testing.allocator, &d);
@@ -1539,8 +1618,8 @@ test "live broker: online status, raw publish, offline status on shutdown" {
     const io = threaded.io();
     var broker = try mqtt_client.TestBroker.bind(io);
     defer broker.deinit();
-    // Online status, API subscribe, handler publish, offline status, DISCONNECT.
-    var bf = try io.concurrent(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 5) });
+    // Online status, API subscribe, handler publishes, offline status, DISCONNECT.
+    var bf = try io.concurrent(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 7) });
     defer bf.cancel(io);
 
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -1563,6 +1642,20 @@ test "live broker: online status, raw publish, offline status on shutdown" {
     try testing.expect(waitFor(io, &broker.publishes, 2));
     try testing.expectEqualStrings("t/x", broker.got_topic[0..broker.got_topic_len]);
     try testing.expectEqualStrings("hello", broker.got_payload[0..broker.got_payload_len]);
+
+    // Same Idempotency-Key replays the lost-response retry without a second publish.
+    var keyed: std.json.ObjectMap = .empty;
+    try keyed.put(a, "topic", .{ .string = "t/keyed" });
+    try keyed.put(a, "payload", .{ .string = "once" });
+    try keyed.put(a, "_idempotency_key", .{ .string = "mqtt-key-1" });
+    _ = try handlePublish(@ptrCast(&ctx), .{ .object = keyed }, a);
+    try testing.expect(waitFor(io, &broker.publishes, 3));
+    _ = try handlePublish(@ptrCast(&ctx), .{ .object = keyed }, a);
+    try testing.expectEqual(@as(u32, 3), broker.publishes.load(.acquire));
+    // Same key, different payload is a new logical publish.
+    try keyed.put(a, "payload", .{ .string = "twice" });
+    _ = try handlePublish(@ptrCast(&ctx), .{ .object = keyed }, a);
+    try testing.expect(waitFor(io, &broker.publishes, 4));
 
     ctx.deinit();
     bf.await(io);
@@ -2134,4 +2227,23 @@ test "MQTT status config trims Unicode whitespace around names and fields" {
     const value = try parseStatusObjects(arena.allocator(), "\u{a0}extruder\u{a0} = \u{3000}temperature\u{a0}\n");
     try testing.expectEqual(@as(usize, 1), value.object.count());
     try testing.expectEqualStrings("temperature", value.object.get("extruder").?.array.items[0].string);
+}
+
+test "fuzz keyed publish fingerprint bounds ledger" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var key_buf: [64]u8 = undefined;
+            smith.bytesWithHash(&key_buf, 0);
+            var ctx = MqttCtx.init(testing.allocator);
+            defer ctx.deinit();
+            ctx.io = testing.io;
+            const fp = publishFingerprint(&key_buf, "t/x", 1, true, .{ .string = &key_buf });
+            _ = publishLookup(&ctx, fp);
+            removePublishKey(&ctx, testing.io, fp);
+            finishPublish(&ctx, testing.io, fp);
+            try testing.expect(ctx.publish_key_len <= max_publish_replays);
+        }
+    }.run, .{});
 }
