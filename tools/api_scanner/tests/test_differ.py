@@ -88,3 +88,19 @@ def test_method_diff():
     cur = _scan(rpc=[{"method": "server.info"}, {"method": "server.config"}])
     d = differ.diff(base, cur)
     assert d["jsonrpc_methods"]["added"] == ["server.config"]
+
+
+def test_duplicate_endpoint_keeps_last_registration_and_sorts_changes():
+    baseline = _scan(endpoints=[
+        _endpoint("/z", ["GET"]),
+        _endpoint("/a", ["GET"], auth_required=False),
+        _endpoint("/a", ["GET"]),
+    ])
+    current = _scan(endpoints=[
+        _endpoint("/z", ["GET"], auth_required=False),
+        _endpoint("/a", ["GET"], auth_required=False),
+    ])
+    changed = differ.diff(baseline, current)["endpoints"]["changed"]
+    assert [item["key"] for item in changed] == ["/a [GET]", "/z [GET]"]
+    assert all(item["fields"] == {"auth_required": {"old": True, "new": False}}
+               for item in changed)

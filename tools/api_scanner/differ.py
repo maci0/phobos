@@ -18,10 +18,7 @@ _ENDPOINT_CMP_FIELDS = (
 
 def _index(items: list[dict[str, Any]], key: Callable[[dict[str, Any]], str]) \
         -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for it in items:
-        out[key(it)] = it
-    return out
+    return {key(item): item for item in items}
 
 
 def _endpoint_key(e: dict[str, Any]) -> str:
@@ -39,15 +36,14 @@ def _diff_section(
     added = sorted(k for k in new if k not in old)
     removed = sorted(k for k in old if k not in new)
     changed: list[dict[str, Any]] = []
-    for k in sorted(set(old) & set(new)):
-        if not cmp_fields:
-            continue
-        diffs = {}
-        for f in cmp_fields:
-            if old[k].get(f) != new[k].get(f):
-                diffs[f] = {"old": old[k].get(f), "new": new[k].get(f)}
-        if diffs:
-            changed.append({"key": k, "fields": diffs})
+    if cmp_fields:
+        for k in sorted(old.keys() & new.keys()):
+            diffs = {}
+            for f in cmp_fields:
+                if old[k].get(f) != new[k].get(f):
+                    diffs[f] = {"old": old[k].get(f), "new": new[k].get(f)}
+            if diffs:
+                changed.append({"key": k, "fields": diffs})
     return {"added": added, "removed": removed, "changed": changed}
 
 
@@ -92,12 +88,10 @@ def render(d: dict[str, Any]) -> str:
         "router_routes": "ROUTER ROUTES",
         "static_handlers": "STATIC HANDLERS",
     }
-    any_drift = False
     for section_key, title in titles.items():
         sec = d[section_key]
         if not (sec["added"] or sec["removed"] or sec["changed"]):
             continue
-        any_drift = True
         lines.append(f"== {title} ==")
         lines.extend(f"  ADDED    {k}" for k in sec["added"])
         lines.extend(f"  REMOVED  {k}" for k in sec["removed"])
@@ -106,6 +100,6 @@ def render(d: dict[str, Any]) -> str:
             for fname, fv in ch["fields"].items():
                 lines.append(f"             {fname}: {fv['old']!r} -> {fv['new']!r}")
         lines.append("")
-    if not any_drift:
-        lines.append("No API drift: scan matches baseline.")
+    if not lines:
+        return "No API drift: scan matches baseline.\n"
     return "\n".join(lines).rstrip() + "\n"

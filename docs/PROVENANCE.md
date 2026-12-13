@@ -3141,3 +3141,16 @@ serialized records in 20 alternating trials. Small, large, missing-argument
 and dynamic-argument cases also matched across 20 pairs each. Median paired
 CPU differences were within the baseline variation or favored the candidate.
 This tooling change does not affect the daemon executable.
+
+## 2026-12-13 — API scan diffs
+
+Requested by the user as part of the production line-count reduction.
+The diff indexes registrations with the same last-record-wins rule and
+only creates an intersection for sections with fields to compare.
+The renderer uses the presence of report lines to detect drift.
+
+The duplicate-registration and sorted-change test passed before and after
+the refactor. All 83 scanner tests and scanner ty and Ruff checks passed.
+The pinned Moonraker diff reported no drift. Twenty paired runs each of
+empty, identical, changed and 10,000-method inputs matched their original
+structured data and report text, with lower median CPU time in each case.
