@@ -297,6 +297,9 @@ const Cli = struct {
     config_path: ?[]const u8 = null,
     data_path: ?[]const u8 = null,
     compatibility: compat.Profile = .moonraker,
+    /// Whether `--compat` was typed (even as the default `moonraker`):
+    /// version/schema reject it instead of silently ignoring it.
+    compat_explicit: bool = false,
     filter_buf: [max_schema_filter_len]u8 = undefined,
     filter_len: usize = 0,
 
@@ -499,6 +502,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
                         },
                         .compat => if (compat.Profile.parse(value)) |profile| {
                             cli.compatibility = profile;
+                            cli.compat_explicit = true;
                         } else |_| {
                             failure = failure orelse invalid;
                         },
@@ -541,6 +545,14 @@ fn parseArgs(args: []const []const u8) ParseResult {
                 .{ .kind = .usage, .message = "--data-path is not supported with --version", .subject = path }
             else
                 .{ .kind = .usage, .message = "--data-path is not supported with schema", .subject = path };
+        } else if (cli.compat_explicit) {
+            // --compat is read only by serve and --dump-api (the schema
+            // declares it as a global for those two); with --version or
+            // schema it would silently do nothing, like --config above.
+            failure = if (cli.version)
+                .{ .kind = .usage, .message = "--compat is not supported with --version", .subject = cli.compatibility.name() }
+            else
+                .{ .kind = .usage, .message = "--compat is not supported with schema", .subject = cli.compatibility.name() };
         }
     }
     // One output mode per invocation: combining two would silently drop one
@@ -742,7 +754,7 @@ fn specCmds() [4]SpecCmd {
         .{
             .name = "schema",
             .effects = "read_only",
-            .description = "Print this CLI Spec document. schema <command> returns the same document filtered to that command.",
+            .description = "Print this CLI Spec document. schema <command> returns the same document filtered to that command. Stdout stays that JSON document in every output mode.",
             .body = "\"output_kind\":\"opaque\",\"media_type\":\"application/json\",\"args\":[" ++ schema_filter_arg ++ "," ++ help_arg ++ "]",
         },
         .{
@@ -1490,10 +1502,29 @@ test "parseArgs rejects --config and --data-path with --version and schema" {
         try std.testing.expectEqual(ErrorKind.usage, parsed.failure.?.kind);
     }
     // Global flags stay valid with the one-shot modes, and --help still wins.
-    try std.testing.expect(parseArgs(&.{ "--version", "--compat", "forge-x", "-o", "json" }).failure == null);
-    try std.testing.expect(parseArgs(&.{ "schema", "--compat", "forge-x" }).failure == null);
+    // --output is global (it formats errors everywhere); --compat is read
+    // only by serve and --dump-api, so version/schema reject it rather
+    // than silently ignoring a typed profile.
+    try std.testing.expect(parseArgs(&.{ "--version", "-o", "json" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "--dump-api", "--compat", "forge-x" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "--compat", "forge-x" }).failure == null);
     try std.testing.expect(parseArgs(&.{ "--version", "-c", "/x.conf", "--help" }).failure == null);
     try std.testing.expect(parseArgs(&.{ "-c", "/x.conf", "-d", "/data" }).failure == null);
+    const compat_cases = [_]struct { argv: []const []const u8, message: []const u8, subject: []const u8 }{
+        .{ .argv = &.{ "--version", "--compat", "forge-x" }, .message = "--compat is not supported with --version", .subject = "forge-x" },
+        .{ .argv = &.{ "--compat=moonraker", "--version" }, .message = "--compat is not supported with --version", .subject = "moonraker" },
+        .{ .argv = &.{ "schema", "--compat", "forge-x" }, .message = "--compat is not supported with schema", .subject = "forge-x" },
+    };
+    for (compat_cases) |case| {
+        const parsed = parseArgs(case.argv);
+        try std.testing.expect(parsed.failure != null);
+        try std.testing.expectEqualStrings(case.message, parsed.failure.?.message);
+        try std.testing.expectEqualStrings(case.subject, parsed.failure.?.subject.?);
+        try std.testing.expectEqual(ErrorKind.usage, parsed.failure.?.kind);
+        try std.testing.expectEqual(@as(u8, 2), parsed.failure.?.kind.exitCode());
+    }
+    // --help still wins over the --compat rejection, like every error.
+    try std.testing.expect(parseArgs(&.{ "--version", "--compat", "forge-x", "--help" }).failure == null);
 }
 
 test "parseArgs suggests the nearest known flag or command" {
