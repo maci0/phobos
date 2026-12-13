@@ -5,8 +5,9 @@
 //! assembly point those modules wire into.
 //!
 //! Barrel layout (read this before adding a module): logging helpers, then
-//! the re-exports grouped util/json/store/server/transport/components, then
-//! testutil (test-only fixtures, incl. `test_stress`), then `app`/`oracle`.
+//! the re-exports (util, store, config, server, transport, json, and
+//! components modules, interleaved in dependency order), then testutil
+//! (test-only fixtures, incl. `test_stress`), then `app`/`oracle`.
 //! Dependency direction is util/json/store (low) -> server/transport ->
 //! components -> app/main (high); lower layers must not import higher ones
 //! (components reach server/store via type-erased hosts/callbacks instead).
