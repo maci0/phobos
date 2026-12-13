@@ -846,9 +846,15 @@ pub const SqliteStore = struct {
         self.lockRmw();
         defer self.unlockRmw();
         self.finalizeAllStmts();
-        const previous = self.fileSizeLocked() catch 0;
+        // A failed size probe must not masquerade as a real size: reporting
+        // previous=0/new=previous tells the operator compaction shrank
+        // nothing (or everything) when the probe itself failed. Propagate
+        // before VACUUM so a broken store is reported, not papered over;
+        // after VACUUM, propagate so a successful shrink is not hidden
+        // behind stale numbers.
+        const previous = try self.fileSizeLocked();
         try self.execSql("VACUUM;");
-        const new_size = self.fileSizeLocked() catch previous;
+        const new_size = try self.fileSizeLocked();
         return .{ .previous_size = previous, .new_size = new_size };
     }
 

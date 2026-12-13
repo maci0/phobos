@@ -803,8 +803,12 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
         else => return error.BackendError,
     };
     // Make the deletion durable so a power loss cannot resurrect the file.
-    dir_sync.syncDir(dir_path, io) catch |err|
+    // A failed sync means the delete may not survive: report it instead of
+    // acknowledging a deletion that can silently reappear.
+    dir_sync.syncDir(dir_path, io) catch |err| {
         std.log.warn("backup directory sync after delete failed: {}", .{err});
+        return error.BackendError;
+    };
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, path) });

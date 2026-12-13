@@ -435,7 +435,12 @@ pub const FloatTokens = struct {
                 continue;
             }
             self.pos = start + len;
-            return std.fmt.parseFloat(f64, self.text[start..self.pos]) catch unreachable;
+            // floatTokenLen accepts arbitrarily long digit runs from
+            // untrusted gcode; parseFloat yields inf on overflow and
+            // errors only on a malformed token. Inf is a legitimate
+            // (downstream-dropped) parse result, matching Moonraker;
+            // a parse error skips the token instead of crashing.
+            return std.fmt.parseFloat(f64, self.text[start..self.pos]) catch continue;
         }
         return null;
     }
@@ -589,7 +594,9 @@ fn findMaxLayerChangeZ(text: []const u8) ?f64 {
         pos = idx + tag.len;
         const len = floatTokenLen(text[pos..]);
         if (len == 0) continue;
-        const z = std.fmt.parseFloat(f64, text[pos .. pos + len]) catch unreachable;
+        // Overflow tokens in untrusted gcode skip, never crash (see
+        // FloatTokens.next).
+        const z = std.fmt.parseFloat(f64, text[pos .. pos + len]) catch continue;
         if (max_z == null or z > max_z.?) max_z = z;
     }
     return max_z;
@@ -1342,6 +1349,26 @@ test "FloatTokens matches Moonraker's float pattern" {
     var tokens: FloatTokens = .{ .text = "a1.5, -2, .25 3. 1.2.3" };
     for ([_]f64{ 1.5, 2, 0.25, 3, 1.2, 0.3 }) |want| try testing.expectEqual(@as(?f64, want), tokens.next());
     try testing.expectEqual(@as(?f64, null), tokens.next());
+}
+
+test "FloatTokens yields inf for overflowing digit runs instead of crashing" {
+    // A 400-digit run overflows f64: parseFloat yields inf (Moonraker
+    // parity; downstream drops non-finite), and scanning continues.
+    var digits: [400]u8 = undefined;
+    @memset(&digits, '9');
+    var text_buf: [404]u8 = undefined;
+    const text = std.fmt.bufPrint(&text_buf, "{s} 2.5", .{digits}) catch unreachable;
+    var tokens: FloatTokens = .{ .text = text };
+    try testing.expectEqual(@as(f64, std.math.inf(f64)), tokens.next().?);
+    try testing.expectEqual(@as(?f64, 2.5), tokens.next());
+    try testing.expectEqual(@as(?f64, null), tokens.next());
+
+    // Same for a LAYER_CHANGE Z value in untrusted gcode: inf, then
+    // dropNonFinite clears it at the parse() level.
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(&hdr_buf, ";LAYER_CHANGE\n;Z:{s}\n", .{digits}) catch unreachable;
+    try testing.expectEqual(@as(?f64, std.math.inf(f64)), findMaxLayerChangeZ(hdr));
+    try testing.expectEqual(@as(?f64, null), parse(testing.allocator, hdr).object_height);
 }
 
 test "fuzz FloatTokens yields only finite-or-inf non-negative values and terminates" {
