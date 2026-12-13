@@ -84,11 +84,11 @@ pub const names = struct {
 
 /// Flat list of every notification name, for validation / iteration.
 /// Derived from `names` fields at comptime so the list cannot drift.
-pub const all_names: []const []const u8 = blk: {
-    const fnames = @typeInfo(names).@"struct".field_names;
+pub const all_names = blk: {
+    const fnames = @typeInfo(names).@"struct".decl_names;
     var list: [fnames.len][]const u8 = undefined;
     for (fnames, 0..) |name, i| list[i] = @field(names, name);
-    break :blk &list;
+    break :blk list;
 };
 
 /// Build the JSON-RPC notification wire bytes for `method` + `params`.
@@ -263,7 +263,8 @@ test "buildFrame: empty array params omits the params key (falsy data)" {
 }
 
 test "all_names mirrors every names field" {
-    const fnames = @typeInfo(names).@"struct".field_names;
+    const fnames = @typeInfo(names).@"struct".decl_names;
+    try std.testing.expect(fnames.len > 0);
     try std.testing.expectEqual(fnames.len, all_names.len);
     inline for (fnames, all_names) |fname, n| {
         try std.testing.expectEqualStrings(@field(names, fname), n);

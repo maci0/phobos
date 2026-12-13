@@ -700,11 +700,26 @@ fn buildMoonrakerStats(self: *MachineCtx, alloc: std.mem.Allocator, io: ?std.Io)
     if (count == 0) {
         // Return a single zeroed sample so the array shape is present.
         var sample: std.json.ObjectMap = .empty;
-        sample.put(alloc, "time", .{ .float = 0 }) catch return .{ .array = arr };
-        sample.put(alloc, "cpu_usage", .{ .float = 0 }) catch return .{ .array = arr };
-        sample.put(alloc, "memory", .{ .integer = 0 }) catch return .{ .array = arr };
-        sample.put(alloc, "mem_units", .{ .string = "kB" }) catch return .{ .array = arr };
-        arr.append(.{ .object = sample }) catch return .{ .array = arr };
+        sample.put(alloc, "time", .{ .float = 0 }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            return .{ .array = arr };
+        };
+        sample.put(alloc, "cpu_usage", .{ .float = 0 }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            return .{ .array = arr };
+        };
+        sample.put(alloc, "memory", .{ .integer = 0 }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            return .{ .array = arr };
+        };
+        sample.put(alloc, "mem_units", .{ .string = "kB" }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            return .{ .array = arr };
+        };
+        arr.append(.{ .object = sample }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            return .{ .array = arr };
+        };
         return .{ .array = arr };
     }
 
@@ -717,11 +732,26 @@ fn buildMoonrakerStats(self: *MachineCtx, alloc: std.mem.Allocator, io: ?std.Io)
         const idx = (start + i) % MachineCtx.moonraker_stats_len;
         const s = self.moonraker_stats[idx];
         var sample: std.json.ObjectMap = .empty;
-        sample.put(alloc, "time", .{ .float = s.time }) catch continue;
-        sample.put(alloc, "cpu_usage", .{ .float = s.cpu_usage }) catch continue;
-        sample.put(alloc, "memory", .{ .integer = s.memory }) catch continue;
-        sample.put(alloc, "mem_units", .{ .string = "kB" }) catch continue;
-        arr.append(.{ .object = sample }) catch continue;
+        sample.put(alloc, "time", .{ .float = s.time }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            continue;
+        };
+        sample.put(alloc, "cpu_usage", .{ .float = s.cpu_usage }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            continue;
+        };
+        sample.put(alloc, "memory", .{ .integer = s.memory }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            continue;
+        };
+        sample.put(alloc, "mem_units", .{ .string = "kB" }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            continue;
+        };
+        arr.append(.{ .object = sample }) catch |err| {
+            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
+            continue;
+        };
     }
     return .{ .array = arr };
 }
