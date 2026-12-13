@@ -8,14 +8,14 @@ const std = @import("std");
 /// fsync a directory by path. Returns anyerror on failure; callers map
 /// to their own error set.
 pub fn syncDir(path: []const u8, io: std.Io) !void {
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e| return e;
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     try file.sync(io);
 }
 
 /// fsync an already-open (checked) directory handle.
 pub fn syncHandle(dir: std.Io.Dir, io: std.Io) !void {
-    var file = dir.openFile(io, ".", .{}) catch |e| return e;
+    var file = try dir.openFile(io, ".", .{});
     defer file.close(io);
     try file.sync(io);
 }

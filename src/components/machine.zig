@@ -749,9 +749,8 @@ pub const CpuParse = struct {
     model: []const u8 = "",
 };
 
-/// Pure parser for /proc/cpuinfo text. Robust against truncated / malformed
-/// input: only fills fields it finds, otherwise leaves the "" default.
-/// Returned slices borrow `text`.
+/// Pure parser for /proc/cpuinfo text: only fills fields it finds,
+/// otherwise leaves the "" default. Returned slices borrow `text`.
 pub fn parseCpuinfo(text: []const u8) CpuParse {
     var out: CpuParse = .{};
     // cpu_desc: first "model name : <desc>" line.
@@ -865,8 +864,7 @@ pub const DistroParse = struct {
 };
 
 /// Pure parser for os-release syntax (KEY=VALUE, value optionally quoted).
-/// Robust against missing keys / malformed lines. Returned slices borrow
-/// `text`.
+/// Returned slices borrow `text`.
 /// `distro.version_parts()`: the first three numeric dot fields of VERSION_ID.
 /// `1.4.2-6966333` is major 1, minor 4, build_number 2. A version with no
 /// digits yields empty strings. The slices borrow `version`.
@@ -1470,7 +1468,7 @@ fn buildPython(alloc: std.mem.Allocator) !std.json.Value {
 /// request we report the instantaneous busy fraction since boot, which is a
 /// faithful subset of the rolling shape). Returns per-cpu busy percent.
 ///
-/// Robust against malformed lines. Returned map keys borrow `text`.
+/// Returned map keys borrow `text`.
 pub fn parseCpuStat(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -1496,7 +1494,7 @@ pub fn parseCpuStat(alloc: std.mem.Allocator, text: []const u8) !std.json.Value 
 }
 
 /// Parse MemTotal / MemAvailable into the system_memory shape
-/// { total, available, used }. Robust against missing keys (omits them).
+/// { total, available, used }. Missing keys are omitted.
 pub fn parseSystemMemory(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
     var total: ?i64 = null;
     var avail: ?i64 = null;
@@ -1531,7 +1529,7 @@ fn parseSecondInt(line: []const u8) ?i64 {
 /// Parse /proc/net/dev into the network shape:
 ///   { "<dev>": { rx_bytes, tx_bytes, rx_packets, tx_packets,
 ///                rx_errs, tx_errs, rx_drop, tx_drop, bandwidth } }
-/// Robust against the two header lines and malformed rows. Keys borrow `text`.
+/// Keys borrow `text`.
 /// Cap on tracked interfaces for bandwidth computation (lo, eth0, wlan0, can0,
 /// usb0… — 8 is ample for an appliance).
 const max_net_ifaces = 8;
@@ -2179,11 +2177,10 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
                 output_unknown = true;
             }
         },
-        .expired => |result| {
+        .expired => {
             // Deadline elapsed (or the sleep itself was cancelled): either
             // way the check is undetermined, never a verdict. Kill from here
             // so the drain task unblocks on EOF instead of outliving us.
-            if (result) {} else |_| {}
             process.killGroup(io, &child, pid);
             return null;
         },

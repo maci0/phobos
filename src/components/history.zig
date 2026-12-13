@@ -536,20 +536,14 @@ pub const HistoryCtx = struct {
             std.debug.print("phobos: warning: history could not finish the job as {s}: {}\n", .{ status, err });
     }
 
-    /// Called on Klippy shutdown while a job is active.
-    /// Finishes the current job with status "klippy_shutdown".
     pub fn handleKlippyShutdown(self: *HistoryCtx, last_ps: std.json.ObjectMap) void {
         self.finishOrWarn("klippy_shutdown", last_ps);
     }
 
-    /// Called on Klippy disconnect while a job is active.
-    /// Finishes the current job with status "klippy_disconnect".
     pub fn handleKlippyDisconnect(self: *HistoryCtx, last_ps: std.json.ObjectMap) void {
         self.finishOrWarn("klippy_disconnect", last_ps);
     }
 
-    /// Called on server exit while a job is active.
-    /// Finishes the current job with status "server_exit".
     pub fn handleServerExit(self: *HistoryCtx, last_ps: std.json.ObjectMap) void {
         self.finishOrWarn("server_exit", last_ps);
     }
@@ -754,7 +748,6 @@ pub const HistoryCtx = struct {
         return std.math.add(u64, max_id, 1) catch error.JobIdExhausted;
     }
 
-    /// Increment the total_jobs counter in totals.
     fn incrementTotalJobs(self: *HistoryCtx, alloc: std.mem.Allocator) !void {
         const totals = try loadTotals(self, alloc);
         if (totals == .object) {
