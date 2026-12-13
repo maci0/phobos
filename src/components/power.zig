@@ -605,7 +605,7 @@ pub const PowerCtx = struct {
             const target = dev.initial_state orelse continue;
             const on = std.mem.eql(u8, target, "on");
             if (!on and !std.mem.eql(u8, target, "off")) continue;
-            self.setPower(alloc, dev.name, on) catch |err|
+            self.setPower(alloc, dev.name, on, true) catch |err|
                 std.log.warn("power device '{s}' initial state failed: {}", .{ dev.name, err });
             self.processServices(dev.name, alloc) catch |err|
                 std.log.warn("power device '{s}' initial services failed: {}", .{ dev.name, err });
@@ -636,7 +636,7 @@ pub const PowerCtx = struct {
     /// URL, then record the new state. On a device failure the state becomes
     /// "error" and `error.DeviceRequestFailed` is returned. `name` must not
     /// borrow from a device: Core is released during HTTP.
-    fn setPower(self: *PowerCtx, alloc: std.mem.Allocator, name: []const u8, on: bool) !void {
+    fn setPower(self: *PowerCtx, alloc: std.mem.Allocator, name: []const u8, on: bool, force: bool) !void {
         const dev = self.findDevice(name) orelse return error.NotFound;
         const requested = try self.gpa.dupe(u8, if (on) "on" else "off");
         if (dev.requested_state) |old| self.gpa.free(old);
@@ -654,7 +654,7 @@ pub const PowerCtx = struct {
                     try self.recordError(name, err);
                     break :blk false;
                 };
-                try self.setState(name, result);
+                try self.setStateForced(name, result, force);
                 const updated = self.findDevice(name).?;
                 updated.auto_off_at = if (std.mem.eql(u8, result, "on")) if (updated.timer) |timer| self.now() + timer else null else null;
                 return;
@@ -665,7 +665,7 @@ pub const PowerCtx = struct {
             };
             break :blk true;
         };
-        try self.setState(name, if (!ok) "error" else if (on) "on" else "off");
+        try self.setStateForced(name, if (!ok) "error" else if (on) "on" else "off", ok and force);
         if (!ok) return error.DeviceRequestFailed;
         const updated = self.findDevice(name).?;
         updated.auto_off_at = if (on) if (updated.timer) |timer| self.now() + timer else null else null;
@@ -712,13 +712,32 @@ pub const PowerCtx = struct {
         return self.devices.getPtr(name);
     }
 
-    /// Update a device's state in-place.
-    pub fn setState(self: *PowerCtx, name: []const u8, new_state: []const u8) !void {
+    /// Update a device's state in-place. `force` admits the move past the
+    /// `locked_while_printing` rule on either driven-state move: internal
+    /// drivers that already checked the lock (or were trusted to skip it)
+    /// pass true; the public `setState` below never does.
+    fn setStateForced(self: *PowerCtx, name: []const u8, new_state: []const u8, force: bool) !void {
         const dev = self.devices.getPtr(name) orelse return error.NotFound;
         if (!validState(new_state)) return error.InvalidParams;
+        const driven = std.mem.eql(u8, dev.state, "on") or std.mem.eql(u8, dev.state, "off");
+        const drives = std.mem.eql(u8, new_state, "on") or std.mem.eql(u8, new_state, "off");
+        if (!force and driven and drives and !std.mem.eql(u8, dev.state, new_state))
+            try self.checkPrintingLock(dev);
         const owned = try self.gpa.dupe(u8, new_state);
         self.gpa.free(dev.state);
         dev.state = owned;
+    }
+
+    /// Update a device's state in-place, enforcing the
+    /// `locked_while_printing` rule for moves between the driven states
+    /// ("on"/"off"): a locked device mid-print cannot be recorded as
+    /// switched through this entry point. Moves into the reported states
+    /// ("init"/"error") and same-state writes stay unrestricted — they
+    /// record what the device reported and never drive it. Callers that
+    /// already enforced the lock inside a driven operation keep using
+    /// `setStateForced` so a trusted `force` request is not re-rejected.
+    pub fn setState(self: *PowerCtx, name: []const u8, new_state: []const u8) !void {
+        return self.setStateForced(name, new_state, false);
     }
 
     /// Reject a mutating request on a `locked_while_printing` device during a
@@ -1064,7 +1083,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         const after = ctx.findDevice(name) orelse return error.NotFound;
         if (ctx.io != null) {
             const on = if (body) |b| parseStatus(alloc, type_str, b) else null;
-            try ctx.setState(name, state orelse if (on) |v| (if (v) "on" else "off") else "error");
+            try ctx.setStateForced(name, state orelse if (on) |v| (if (v) "on" else "off") else "error", true);
         }
         _ = after;
     }
@@ -1092,7 +1111,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         if (!std.mem.eql(u8, before, current.state)) try ctx.processChanged(name, alloc, !current.restrict_action_processing);
     } else {
         if (!force) try ctx.checkPrintingLock(current);
-        try ctx.setPower(alloc, name, std.mem.eql(u8, action, "on"));
+        try ctx.setPower(alloc, name, std.mem.eql(u8, action, "on"), force);
         try ctx.processChanged(name, alloc, true);
     }
     return (ctx.findDevice(name) orelse return error.NotFound).state;
@@ -2182,6 +2201,33 @@ test "setState: rejects states outside on|off|init|error, leaves state unchanged
         try testing.expectEqualStrings(good, ctx.findDevice("d").?.state);
     }
     try testing.expectError(error.NotFound, ctx.setState("ghost", "on"));
+}
+
+test "setState: locked_while_printing blocks driven moves during a print, leaves state unchanged" {
+    const Printing = struct {
+        active: bool,
+        fn check(raw: *anyopaque) bool {
+            return @as(*@This(), @ptrCast(@alignCast(raw))).active;
+        }
+    };
+    var printing: Printing = .{ .active = true };
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.printing_check = Printing.check;
+    ctx.printing_ctx = &printing;
+    try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "on", .locked_while_printing = true });
+    try testing.expectError(error.PrinterLocked, ctx.setState("psu", "off"));
+    try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
+    // Same-state write and reported-state moves are not drives.
+    try ctx.setState("psu", "on");
+    try ctx.setState("psu", "error");
+    // Unlocked devices stay writable mid-print.
+    try ctx.addDevice(.{ .name = "fan", .type_str = "gpio", .state = "off", .locked_while_printing = false });
+    try ctx.setState("fan", "on");
+    // Once the print ends the locked device moves again.
+    printing.active = false;
+    try ctx.setState("psu", "off");
+    try testing.expectEqualStrings("off", ctx.findDevice("psu").?.state);
 }
 
 test "addDevice: rejects state outside on|off|init|error, leaves prior device unchanged" {

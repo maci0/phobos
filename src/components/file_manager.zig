@@ -1368,7 +1368,12 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     if (!resolved.root.full_access) return error.Forbidden;
     if (resolved.rel.len == 0) return error.Forbidden; // cannot delete root
     if (try resolvedKind(io, alloc, resolved) != .dir) return error.NotFound;
-    if (force) try ctx.checkInUse(resolved, true);
+    // The loaded-file guard applies to both rmdir flavors: an empty
+    // directory holding the active print's file is impossible, but the
+    // check must not depend on the same `force` flag that selects
+    // recursive deletion — a guard skipped on one entry point is a guard
+    // the other entry point can be used to bypass.
+    try ctx.checkInUse(resolved, true);
     var parent = resolved.parent(io, alloc, .{}) catch |err| return accessError(err);
     defer parent.close(io);
     if (force) {
@@ -3123,6 +3128,7 @@ test "file changes refuse the gcode loaded by an active print" {
     const refused = .{
         .{ handleDeleteFile, "{\"path\":\"gcodes/sub/print.gcode\"}" },
         .{ handleDeleteDirectory, "{\"path\":\"gcodes/sub\",\"force\":true}" },
+        .{ handleDeleteDirectory, "{\"path\":\"gcodes/sub\"}" },
         .{ handleMove, "{\"source\":\"gcodes/sub/print.gcode\",\"dest\":\"gcodes/moved.gcode\"}" },
         .{ handleMove, "{\"source\":\"gcodes/sub\",\"dest\":\"gcodes/moved\"}" },
         .{ handleCopy, "{\"source\":\"gcodes/other.gcode\",\"dest\":\"gcodes/sub/print.gcode\"}" },
