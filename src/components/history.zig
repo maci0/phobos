@@ -544,6 +544,7 @@ pub const HistoryCtx = struct {
             .@"error" => self.finishOrWarn("error", new_ps),
             .cancelled => self.finishOrWarn("cancelled", prev_ps),
             .standby => self.finishOrWarn("cancelled", prev_ps),
+            .other => {}, // unknown/future state: never cancel a live job
         }
     }
 
@@ -2827,7 +2828,7 @@ test "fuzz onJobStateChanged: never panics on arbitrary state transitions" {
             var bus: NotifyBus = undefined;
             var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
 
-            const events = [_]JobEvent{ .standby, .started, .paused, .resumed, .complete, .@"error", .cancelled };
+            const events = [_]JobEvent{ .standby, .started, .paused, .resumed, .complete, .@"error", .cancelled, .other };
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
             const event = events[buf[0] % events.len];

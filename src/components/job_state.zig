@@ -21,9 +21,10 @@ pub const JobEvent = enum(u3) {
     complete = 5,
     @"error" = 6,
     cancelled = 7,
+    other = 0,
 
-    pub fn fromString(s: []const u8) JobEvent {
-        return std.meta.stringToEnum(JobEvent, s) orelse .standby;
+    pub fn fromString(s: []const u8) ?JobEvent {
+        return std.meta.stringToEnum(JobEvent, s);
     }
 
 };
@@ -170,14 +171,20 @@ pub const JobStateCtx = struct {
         self.unlock();
 
         // Mirrors job_state.py _status_update, including standby events.
+        // Unknown/future print_stats states map to `.other`, never `.standby`:
+        // history treats `.standby` as a cancel, so collapsing an unrecognized
+        // state onto it would silently cancel an in-progress job.
         if (emit_events and !std.mem.eql(u8, new_state_str, old_state_str)) {
-            const event: JobEvent = if (std.mem.eql(u8, new_state_str, "printing"))
-                if (checkResumed(prev_ps, new_ps)) .resumed else .started
-            else blk: {
-                // Send a started event prior to the detected event.
-                if (checkIdle(old_state_str) and !std.mem.eql(u8, new_state_str, "standby"))
+            const event: JobEvent =blk: {
+                if (std.mem.eql(u8, new_state_str, "printing")) {
+                    break :blk if (checkResumed(prev_ps, new_ps)) .resumed else .started;
+                }
+                const known = JobEvent.fromString(new_state_str);
+                // No synthetic `.started` for unknown states: history would
+                // create a phantom in-progress job for a print it cannot name.
+                if (known != null and checkIdle(old_state_str) and !std.mem.eql(u8, new_state_str, "standby"))
                     self.sendJobEvent(.started, prev_ps, new_ps);
-                break :blk JobEvent.fromString(new_state_str);
+                break :blk known orelse .other;
             };
             self.sendJobEvent(event, prev_ps, new_ps);
         }
@@ -269,7 +276,9 @@ test "JobEvent fromString" {
     try testing.expectEqual(JobEvent.complete, JobEvent.fromString("complete"));
     try testing.expectEqual(JobEvent.@"error", JobEvent.fromString("error"));
     try testing.expectEqual(JobEvent.cancelled, JobEvent.fromString("cancelled"));
-    try testing.expectEqual(JobEvent.standby, JobEvent.fromString("garbage"));
+    try testing.expectEqual(@as(?JobEvent, null), JobEvent.fromString("garbage"));
+    try testing.expectEqual(@as(?JobEvent, null), JobEvent.fromString("printing"));
+    try testing.expectEqual(JobEvent.other, JobEvent.fromString("other").?);
 }
 
 test "checkIdle" {
@@ -480,6 +489,9 @@ test "statusUpdate sends standby events like Moonraker" {
         .{ .state = "printing", .event = .started },
         .{ .state = "complete", .event = .complete },
         .{ .state = "standby", .event = .standby },
+        // Unknown/future state: `.other`, never `.standby` (which history
+        // treats as a cancel), and no synthetic `.started` replay.
+        .{ .state = "future_state", .event = .other },
     }) |step| {
         js.last_event = .paused;
         var ps: std.json.ObjectMap = .empty;
@@ -696,7 +708,7 @@ test "fuzz job_state statusUpdate" {
             try testing.expectEqualStrings(to, js.getLastStats().get("state").?.string);
             try testing.expectEqual(std.mem.eql(u8, to, "printing") or std.mem.eql(u8, to, "paused"), js.isActive());
             if (!std.mem.eql(u8, last, to) and !std.mem.eql(u8, to, "printing")) {
-                try testing.expectEqual(JobEvent.fromString(to), js.getLastEvent());
+                try testing.expectEqual(JobEvent.fromString(to).?, js.getLastEvent());
             }
         }
     }
@@ -704,11 +716,12 @@ test "fuzz job_state statusUpdate" {
 
 test "fuzz job_state fromString" {
     inline for (@typeInfo(JobEvent).@"enum".field_names) |name| {
-        try testing.expectEqual(@field(JobEvent, name), JobEvent.fromString(name));
+        try testing.expectEqual(@as(?JobEvent, @field(JobEvent, name)), JobEvent.fromString(name));
     }
-    // Unknown names, including print_stats' "printing", fall back to standby.
+    // Unknown names, including print_stats' "printing", parse to null so
+    // callers map them to `.other`, never onto a known terminal event.
     for ([_][]const u8{ "", "printing", "garbage", "STANDBY", "Standby" }) |s| {
-        try testing.expectEqual(JobEvent.standby, JobEvent.fromString(s));
+        try testing.expectEqual(@as(?JobEvent, null), JobEvent.fromString(s));
     }
 }
 
@@ -774,7 +787,7 @@ test "fuzz getLastStats/getLastEvent" {
     var js = JobStateCtx.init(testing.allocator);
     defer js.deinit();
 
-    const events = [_]JobEvent{ .standby, .started, .paused, .resumed, .complete, .@"error", .cancelled };
+    const events = [_]JobEvent{ .standby, .started, .paused, .resumed, .complete, .@"error", .cancelled, .other };
     for (events) |e| {
         js.last_event = e;
         try testing.expectEqual(@as(usize, 0), js.getLastStats().count());

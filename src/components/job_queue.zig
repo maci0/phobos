@@ -2498,7 +2498,7 @@ test "fuzz dispatchNextJob/setKlippyDispatch/onJobStateChanged: never panics" {
             ctx.dispatchNextJob(buf[4] & 1 == 0);
 
             // Exercise state transitions.
-            const events = [_]JobEvent{ .standby, .started, .paused, .resumed, .complete, .@"error", .cancelled };
+            const events = [_]JobEvent{ .standby, .started, .paused, .resumed, .complete, .@"error", .cancelled, .other };
             ctx.onJobStateChanged(events[buf[1] % events.len], .empty, .empty);
         }
     }.run, .{});
