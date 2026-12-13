@@ -9,7 +9,7 @@ const std = @import("std");
 const net = std.Io.net;
 const Io = std.Io;
 const tls_transport = @import("../util/tls.zig");
-const ws_test_util = @import("../testutil/ws_client.zig");
+const ws_peer = @import("../util/ws_peer.zig");
 
 const WebSocket = std.http.Server.WebSocket;
 const socket_deadline = @import("../util/socket_deadline.zig");
@@ -330,7 +330,7 @@ fn readFrameHeader(r: *Io.Reader) !struct { op: Opcode, fin: bool, len: usize } 
 const testing = std.testing;
 
 fn testServer(server: *net.Server, io: Io, payload: []const u8) void {
-    ws_test_util.servePayload(server, io, payload);
+    ws_peer.servePayload(server, io, payload);
 }
 
 fn testServerPort(server: *net.Server) u16 {

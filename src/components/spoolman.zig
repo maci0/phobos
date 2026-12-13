@@ -43,7 +43,7 @@ const ws_client_mod = @import("ws_client.zig");
 const http_get = @import("http_get.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 const host_mod = @import("../util/host.zig");
-const ws_test_util = @import("../testutil/ws_client.zig");
+const ws_peer = @import("../util/ws_peer.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -1127,7 +1127,7 @@ test "spoolman WS supervisor: connects, receives a deletion push, shuts down cle
     var server = try ip.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();
-    var sf = try io.concurrent(ws_test_util.servePayload, .{ &server, io, @as([]const u8, "{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{\"id\":5}}") });
+    var sf = try io.concurrent(ws_peer.servePayload, .{ &server, io, @as([]const u8, "{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{\"id\":5}}") });
 
     defer sf.cancel(io);
     var mem = MemStore.init(alloc);

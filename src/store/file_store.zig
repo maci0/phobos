@@ -13,6 +13,7 @@
 const std = @import("std");
 const json = std.json;
 const ds = @import("datastore.zig");
+const jv = @import("../json/value.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const Error = ds.Error;
 
@@ -85,7 +86,7 @@ pub const FileStore = struct {
         var jw: json.Stringify = .{ .writer = &aw.writer };
         // Same SIMD plain-ASCII fast path as the SQLite backend: this save
         // serializes the whole namespace file on every write.
-        jw.write(@import("../json/value.zig").StringifyValue{ .value = .{ .object = obj } }) catch return Error.BackendError;
+        jw.write(jv.StringifyValue{ .value = .{ .object = obj } }) catch return Error.BackendError;
         const bytes = aw.written();
         // Never publish a namespace this backend could not load back:
         // load caps at max_file, so an over-cap file would brick every

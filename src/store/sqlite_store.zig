@@ -23,6 +23,7 @@ const json_parse = @import("../json/parse.zig");
 const c = @import("sqlite_c.zig");
 const ds = @import("datastore.zig");
 const dir_sync = @import("../util/dir_sync.zig");
+const jv = @import("../json/value.zig");
 const Error = ds.Error;
 
 // SQLite storage classes (sqlite3_column_type results). sqlite_c.zig
@@ -298,7 +299,7 @@ pub const SqliteStore = struct {
                 // this per-write path instead of the raw std encoder.
                 var aw: std.Io.Writer.Allocating = .init(arena);
                 var jw: json.Stringify = .{ .writer = &aw.writer };
-                jw.write(@import("../json/value.zig").StringifyValue{ .value = value }) catch return Error.OutOfMemory;
+                jw.write(jv.StringifyValue{ .value = value }) catch return error.OutOfMemory;
                 return aw.written();
             },
         }
