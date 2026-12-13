@@ -574,9 +574,6 @@ fn defaultBackupFilename(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
     // in the main binary); unit builds link it too (build.zig test module).
     const stamp = timebuf[0..n];
     if (n == 0) {
-        var buf2: [32]u8 = undefined;
-        const s = clock_util.iso8601((c.io orelse return error.BackendError), &buf2);
-        _ = s;
         return alloc.print("backup-{d}", .{secs});
     }
     return alloc.print("backup_{s}", .{stamp});

@@ -405,8 +405,7 @@ pub const ConfigParser = struct {
         return sec.options.get(lowered);
     }
 
-    fn getIgnoreCaseFallback(self: *const ConfigParser, sec: Section, option: []const u8) ?[]const u8 {
-        _ = self;
+    fn getIgnoreCaseFallback(_: *const ConfigParser, sec: Section, option: []const u8) ?[]const u8 {
         var it = sec.options.iterator();
         while (it.next()) |entry| {
             if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, option)) return entry.value_ptr.*;

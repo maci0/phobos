@@ -934,7 +934,7 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 
 /// Emit `notify_announcement_dismissed` for a single entry.
 fn emitAnnouncementDismissed(ctx: *AnnouncementsCtx, alloc: std.mem.Allocator, entry_id: []const u8) void {
-    const io = ctx.io orelse return;
+    _ = ctx.io orelse return;
     var inner: std.json.ObjectMap = .empty;
     inner.put(alloc, "entry_id", .{ .string = entry_id }) catch |err| {
         std.log.warn("announcement_dismissed notification for {s} dropped (params alloc failed: {s})", .{ entry_id, @errorName(err) });
@@ -945,7 +945,6 @@ fn emitAnnouncementDismissed(ctx: *AnnouncementsCtx, alloc: std.mem.Allocator, e
         std.log.warn("announcement_dismissed notification for {s} dropped (params alloc failed: {s})", .{ entry_id, @errorName(err) });
         return;
     };
-    _ = io;
     ctx.queueNotification(notify.names.announcement_dismissed, .{ .array = params });
 }
 

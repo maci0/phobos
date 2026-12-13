@@ -357,8 +357,7 @@ pub const KlippySim = struct {
         return framing.read(alloc, &self.reader.?.interface);
     }
 
-    fn writeFrame(self: *Self, io: Io, stream: net.Stream, payload: []const u8) !void {
-        _ = self;
+    fn writeFrame(_: *Self, io: Io, stream: net.Stream, payload: []const u8) !void {
         var wbuf: [4096]u8 = undefined;
         var w = stream.writer(io, &wbuf);
         try framing.write(&w.interface, payload);

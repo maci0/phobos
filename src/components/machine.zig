@@ -820,8 +820,7 @@ fn buildCpuInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     var total_memory: ?i64 = null;
     var mem_units: []const u8 = "";
 
-    if (ctx.io) |io| {
-        _ = io;
+    if (ctx.io) |_| {
         if (readHostFile(ctx, alloc, CPUINFO_PATH)) |txt| {
             cpu = parseCpuinfo(txt);
             cpu_count = parseCpuCount(txt);
@@ -1227,7 +1226,7 @@ pub fn buildNetworkInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) NetInfo {
 
 fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     var v: VirtParse = .{};
-    if (ctx.io) |io| {
+    if (ctx.io) |_| {
         if (readHostFile(ctx, alloc, CGROUP_PATH)) |txt| {
             v = parseVirtualization(txt);
         }
@@ -1236,7 +1235,6 @@ fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Val
             if (readHostFile(ctx, alloc, "/proc/1/sched")) |sched| {
                 const nl = std.mem.findScalar(u8, sched, '\n') orelse sched.len;
                 const has_dockerenv = hostFileExists(ctx, "/.dockerenv");
-                _ = io;
                 v = parseSchedContainer(sched[0..nl], has_dockerenv);
             }
         }
@@ -1721,8 +1719,7 @@ pub fn handleProcStats(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Al
 /// runs those commands. Doing so reboots the machine that runs the tests.
 /// `sudo systemctl reboot` already rebooted the developer host once.
 /// The "ok" string is Moonraker's response shape and nothing else.
-pub fn handleReboot(ctx_ptr: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
-    _ = ctx_ptr;
+pub fn handleReboot(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
     return .{ .string = "ok" };
 }
 
@@ -1731,8 +1728,7 @@ pub fn handleReboot(ctx_ptr: *anyopaque, _: std.json.Value, _: std.mem.Allocator
 /// AGENT: NEVER implement this. Same rule as `handleReboot`. It returns
 /// "ok" and must not power off, shut down, or halt the host or the guest.
 /// Do not wire systemctl, shutdown, poweroff, or reboot behind a flag.
-pub fn handleShutdown(ctx_ptr: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
-    _ = ctx_ptr;
+pub fn handleShutdown(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
     return .{ .string = "ok" };
 }
 
@@ -2057,8 +2053,7 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
 /// musl target, so we resolve through passwd instead.)
 fn linuxUser(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
     const uid = ctx.euid orelse std.os.linux.geteuid();
-    if (ctx.io) |io| {
-        _ = io;
+    if (ctx.io) |_| {
         if (readHostFile(ctx, alloc, "/etc/passwd")) |txt| {
             if (userForUid(txt, uid)) |name| return name;
         }

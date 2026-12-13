@@ -528,8 +528,7 @@ const Recorder = struct {
         try self.cmds.append(self.alloc, try self.alloc.dupe(u8, buf.items));
     }
 
-    fn send(ctx: *anyopaque, alloc: std.mem.Allocator, method: []const u8, params: std.json.Value) anyerror!void {
-        _ = alloc;
+    fn send(ctx: *anyopaque, _: std.mem.Allocator, method: []const u8, params: std.json.Value) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
         try self.methods.append(self.alloc, try self.alloc.dupe(u8, method));
         if (params == .object) {

@@ -283,15 +283,13 @@ pub const FileCtx = struct {
                 }
             }.func,
             .open_directory = struct {
-                fn func(ctx: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) anyerror!std.Io.Dir {
-                    _ = ctx;
+                fn func(_: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) anyerror!std.Io.Dir {
                     const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
                     return resolved.openDirectory(io, alloc);
                 }
             }.func,
             .leaf_is_symlink = struct {
-                fn func(ctx: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) bool {
-                    _ = ctx;
+                fn func(_: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) bool {
                     const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
                     var parent = resolved.parent(io, alloc, .{}) catch return false;
                     defer parent.close(io);
