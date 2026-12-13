@@ -141,8 +141,9 @@ the previous backup published, rather than archiving an unrestorable
 file), and verifies every record on restore before mutating anything.
 
 Backups are **not encrypted**. They contain the same secrets as the live
-database (API key, per-user JWT seeds, password hashes). Phobos
-publishes each backup `0600` (owner read/write only) regardless of
+database (API key, per-user JWT seeds, password hashes). The live
+SQLite database file itself is likewise restricted `0600` on open.
+Phobos publishes each backup `0600` (owner read/write only) regardless of
 umask, but copies you make off-device keep whatever permissions you
 give them. Treat `backup/database/` as secret-bearing: restrict
 permissions and keep copies private.

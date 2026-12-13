@@ -97,6 +97,18 @@ pub const SqliteStore = struct {
             return Error.BackendError;
         }
         errdefer _ = c.sqlite3_close(db.?);
+        // Live DB holds API keys/JWT seeds (same secrets as backup staging,
+        // restricted at sqlite_store.zig createBackup): sqlite3_open_v2
+        // creates it with umask-derived permissions (typically 0644).
+        // Restrict before any WAL pragma writes secrets into sidecars.
+        // Best-effort: :memory:/URI paths have no named file; a stat
+        // failure on a real path still fails open below via sqlite.
+        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:")) {
+            if (std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only })) |f| {
+                defer f.close(io);
+                f.setPermissions(io, .fromMode(0o600)) catch {};
+            } else |_| {}
+        }
         var self = SqliteStore{ .io = io, .db = db.? };
         // WAL for crash-safety + concurrency; create the namespace table to match
         // Moonraker's schema (the `record` declared type drives no behaviour here
@@ -227,6 +239,19 @@ pub const SqliteStore = struct {
             }
             if (has_provider_field and !has_pk_index) {
                 try self.execSql("CREATE INDEX IF NOT EXISTS idx_job_totals_provider_field ON job_totals (provider, field);");
+            }
+        }
+        // WAL pass above may have created -wal/-shm sidecars with umask
+        // permissions; restrict them too before returning the live handle.
+        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:")) {
+            for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+                var sbuf: [1024]u8 = undefined;
+                if (std.mem.printSentinel(&sbuf, "{s}{s}", .{ std.mem.sliceTo(path, 0), suffix }, 0)) |side| {
+                    if (std.Io.Dir.openFileAbsolute(io, side, .{ .mode = .write_only })) |f| {
+                        defer f.close(io);
+                        f.setPermissions(io, .fromMode(0o600)) catch {};
+                    } else |_| {}
+                } else |_| {}
             }
         }
         return self;
@@ -1715,6 +1740,30 @@ test "SqliteStore reuses prepared put/delete statements across writes" {
     _ = try db.compactDatabase(a);
     try db.insertItem(a, "test", "k3", .{ .integer = 4 });
     try testing.expectEqual(@as(i64, 4), (try db.getItem(a, "test", "k3")).?.integer);
+}
+
+test "SqliteStore.open restricts live database file to owner-only" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&buf, "{s}/live.db", .{root}, 0);
+    var db = try SqliteStore.open(io, path);
+    defer db.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try db.insertItem(arena.allocator(), "proof", "k", .{ .integer = 7 });
+    // Live DB holds API keys/JWT seeds: owner-only regardless of umask,
+    // like the backup staging file (see createBackup).
+    {
+        var bf = try std.Io.Dir.cwd().openFile(io, std.mem.sliceTo(path, 0), .{});
+        defer bf.close(io);
+        try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try bf.stat(io)).permissions.toMode() & 0o777)));
+    }
 }
 
 test "SqliteStore backup publishes a verified durable file atomically" {
