@@ -94,7 +94,8 @@ pub const JobQueueCtx = struct {
     /// Gcode script injected between queued print jobs (config: job_transition_gcode).
     transition_gcode: ?[]const u8 = null,
     /// Delay in seconds between queued jobs (config: job_transition_delay).
-    transition_delay: f64 = 0.0,
+    /// Moonraker default 0.01; `server.config` reports the same.
+    transition_delay: f64 = 0.01,
     /// When false (Moonraker default), the queue does NOT auto-advance to the
     /// next job after one completes (config: automatic_transition).
     automatic: bool = false,
@@ -148,7 +149,7 @@ pub const JobQueueCtx = struct {
             .klippy = null,
             .dispatchFn = null,
             .transition_gcode = null,
-            .transition_delay = 0.0,
+            .transition_delay = 0.01,
             .delay_thread = null,
             .delay_cancel = .unset,
         };
@@ -2314,7 +2315,7 @@ test "setTransitionConfig: stores gcode and delay" {
     defer ctx.deinit();
 
     try testing.expect(ctx.transition_gcode == null);
-    try testing.expect(ctx.transition_delay == 0.0);
+    try testing.expect(ctx.transition_delay == 0.01);
 
     ctx.setTransitionConfig("G28", 2.5);
     try testing.expectEqualStrings("G28", ctx.transition_gcode.?);

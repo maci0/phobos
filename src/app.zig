@@ -1404,13 +1404,14 @@ pub const App = struct {
         if (cfg.hasSection("job_queue")) {
             const tg = cfg.get("job_queue", "job_transition_gcode");
             const td: f64 = cfg.getFloat("job_queue", "job_transition_delay") catch |err| switch (err) {
-                error.NoOption => 0.0,
+                error.NoOption => 0.01,
                 else => return err,
             };
             // getFloat already rejects non-finite text, but a negative
             // present value parses fine and setTransitionConfig would
             // silently clamp it to 0 — the operator's delay never applies.
-            // Fail fast like other bounded keys; absent keeps the 0 default.
+            // Fail fast like other bounded keys; absent keeps Moonraker's
+            // 0.01 s default (the value `server.config` reports).
             if (td < 0 or !std.math.isFinite(td)) return error.InvalidValue;
             self.job_queue_ctx.setTransitionConfig(tg, td);
             // Moonraker defaults: both false.

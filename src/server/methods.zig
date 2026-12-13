@@ -383,7 +383,9 @@ fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
     {
         var sec: std.json.ObjectMap = .empty;
         try sec.put(alloc, "force_validation", .{ .bool = false });
-        try sec.put(alloc, "provider", .{ .string = "none" });
+        // Moonraker default; the golden capture's "none" is its configured
+        // value, not the default. Must match MachineCtx.provider_name.
+        try sec.put(alloc, "provider", .{ .string = "systemd_dbus" });
         try sec.put(alloc, "shutdown_action", .{ .string = "poweroff" });
         try sec.put(alloc, "sudo_password", .null);
         try sec.put(alloc, "validate_config", .{ .bool = true });
@@ -662,6 +664,18 @@ test "buildServerConfig reports Moonraker 0.11 enable_moonlight and use_xheaders
     try cfg.parseString("[server]\nuse_xheaders: False\n");
     const configured = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
     try std.testing.expectEqual(false, configured.get("server").?.object.get("use_xheaders").?.bool);
+}
+
+test "buildServerConfig defaults match enforced defaults (provider, transition delay)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults = (try buildServerConfig(a, null, null)).object.get("config").?.object;
+    // MachineCtx.provider_name default; the golden capture's "none" is its
+    // configured value, not Moonraker's default.
+    try std.testing.expectEqualStrings("systemd_dbus", defaults.get("machine").?.object.get("provider").?.string);
+    // JobQueueCtx.transition_delay default.
+    try std.testing.expectEqual(@as(f64, 0.01), defaults.get("job_queue").?.object.get("job_transition_delay").?.float);
 }
 
 test "buildServerConfig: credential options are redacted, others pass" {
