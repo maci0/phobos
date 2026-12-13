@@ -129,6 +129,9 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.GcodeNotFound => .{ .bad_request, try alloc.print("GCode File '{s}' does not exit in gcodes path", .{std.mem.trim(u8, paramStr(params, "filename"), "/")}) },
         error.UnknownDbNamespace => .{ .not_found, try alloc.print("Namespace {s} not found", .{paramStr(params, "namespace")}) },
         error.MissingDbKey => .{ .not_found, try alloc.print("Key '{s}' in namespace '{s}' not found", .{ paramStr(params, "key"), paramStr(params, "namespace") }) },
+        // The store's NotAnObject is a client-caused dotted-path conflict
+        // (an intermediate segment is not an object), like a bad key.
+        error.NotAnObject => .{ .bad_request, "Key path segment is not an object" },
         // Moonraker ServerError("Klippy Host not connected", 503).
         error.KlippyDisconnected => .{ .service_unavailable, "Klippy Host not connected" },
         error.MqttNotConfigured => .{ .service_unavailable, "MQTT not configured" },
@@ -148,6 +151,35 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         // machine.py _handle_service_request.
         error.ServiceNotAllowed => .{ .bad_request, try alloc.print("Service '{s}' not allowed", .{paramStr(params, "service")}) },
         error.ServiceNotInstalled => .{ .bad_request, try alloc.print("Service '{s}' not installed", .{paramStr(params, "service")}) },
+        // A service action whose provider command exited nonzero (systemctl /
+        // supervisorctl / simple script) is an upstream failure, like
+        // GitFailed/DeviceRequestFailed — the request was well formed.
+        error.CommandFailed => .{ .bad_gateway, "Service command failed" },
+        // Update shell / service-restart / zip-deploy failures are upstream
+        // failures like GitFailed (502), not malformed requests. A zip
+        // source that is a git checkout is refused before any network
+        // work (update_net GitDirectory) — a conflict with current state.
+        error.ShellFailed => .{ .bad_gateway, "Shell command failed" },
+        error.GitDirectory => .{ .conflict, "Destination is a git checkout" },
+        error.UnsafeArchivePath => .{ .bad_gateway, "Unsafe archive path in release" },
+        error.ReleaseTooLarge => .{ .bad_gateway, "Release archive too large" },
+        error.InvalidRelease => .{ .bad_gateway, "Invalid release archive" },
+        error.ReleaseAssetMissing => .{ .bad_gateway, "Release asset missing" },
+        error.ReleaseVersionMismatch => .{ .bad_gateway, "Release version mismatch" },
+        error.UnsafePersistentFile => .{ .bad_gateway, "Unsafe persistent file in release" },
+        // Bounded command output (machine runCmd.StreamTooLong) and a spoolman
+        // upstream that drops the connection mid-flight are upstream faults,
+        // like the mapped upstream timeouts — never a generic 500.
+        error.StreamTooLong => .{ .bad_gateway, "Upstream output too large" },
+        error.ConnectionResetByPeer => .{ .bad_gateway, "Upstream connection reset by peer" },
+        error.BrokenPipe => .{ .bad_gateway, "Upstream connection broken" },
+        // Secure-random failure while minting an API key (authorization):
+        // server-side unavailable, like IoUnavailable.
+        error.EntropyUnavailable => .{ .service_unavailable, "Secure random unavailable" },
+        // confighelper list-length bounds (machine service allowlist,
+        // database namespace list): a request/config value over the bound
+        // is a bad request, like InvalidParams.
+        error.InvalidServiceName => .{ .bad_request, "Invalid service name" },
         // loghelper.py rollover.
         error.UnknownApplication => .{ .bad_request, try alloc.print("Unknown application {s}", .{paramStr(params, "application")}) },
         // system_deploy.py without a package provider.
@@ -1199,6 +1231,21 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.PreflightRejected, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.GitFailed, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.Td1RebootFailed, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.NotAnObject, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidServiceName, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.CommandFailed, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.ShellFailed, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.GitDirectory, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.UnsafeArchivePath, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.ReleaseTooLarge, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.InvalidRelease, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.ReleaseAssetMissing, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.ReleaseVersionMismatch, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.UnsafePersistentFile, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.StreamTooLong, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.ConnectionResetByPeer, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.BrokenPipe, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.service_unavailable, (try errorReply(error.EntropyUnavailable, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.service_unavailable, (try errorReply(error.IoUnavailable, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.gateway_timeout, (try errorReply(error.Timeout, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.payload_too_large, (try errorReply(error.SnapshotTooLarge, .null, a)).status);

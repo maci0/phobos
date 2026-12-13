@@ -1064,8 +1064,9 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
     // Refuse to reset while a job is running — otherwise the in-flight job's
     // accounting is folded into a half-cleared total (Moonraker raises
-    // "Job in progress, cannot reset totals").
-    if (c.getCurrentJobId() != null) return error.InvalidParams;
+    // "Job in progress, cannot reset totals"). A state conflict (409), like
+    // database/printer busy refusals, not a malformed request (400).
+    if (c.getCurrentJobId() != null) return error.PrinterBusy;
     const last_totals = try loadTotals(c, alloc);
     // Snapshot aux totals before clearing them.
     const last_aux = try c.buildAuxTotals(alloc);
@@ -1145,8 +1146,9 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     // removing its record would leave `current_job_id` pointing at a gone
     // record, so the eventual finish is silently dropped and the job is
     // never counted in totals. Refuse while any job is in progress,
-    // mirroring reset_totals' guard in the same aggregate.
-    if (c.getCurrentJobId() != null) return error.InvalidParams;
+    // mirroring reset_totals' guard in the same aggregate. State conflict
+    // (409), like the sibling busy refusals.
+    if (c.getCurrentJobId() != null) return error.PrinterBusy;
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
 
     var deleted: std.json.Array = .init(alloc);
@@ -2004,8 +2006,8 @@ test "handleDeleteJob: refuses to delete while a job is in progress" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 1, .job_user = "" };
-    try testing.expectError(error.InvalidParams, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"uid\":\"000001\"}"), a));
-    try testing.expectError(error.InvalidParams, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"all\":true}"), a));
+    try testing.expectError(error.PrinterBusy, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"uid\":\"000001\"}"), a));
+    try testing.expectError(error.PrinterBusy, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"all\":true}"), a));
     try testing.expectEqual(@as(?u64, 1), ctx.getCurrentJobId());
     var id_buf: [16]u8 = undefined;
     const key = try std.mem.print(&id_buf, "{X:0>6}", .{@as(u64, 1)});
@@ -2069,7 +2071,7 @@ test "handleResetTotals: refuses to reset while a job is in progress" {
     // A job is active → reset must be rejected (Moonraker parity), leaving totals
     // untouched so the running job's accounting isn't corrupted.
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 7, .job_user = "" };
-    try testing.expectError(error.InvalidParams, handleResetTotals(@ptrCast(&ctx), .null, a));
+    try testing.expectError(error.PrinterBusy, handleResetTotals(@ptrCast(&ctx), .null, a));
 }
 
 test "registerHistory: wires expected routes and JSON-RPC methods" {
