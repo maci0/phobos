@@ -643,7 +643,12 @@ pub const AuthCtx = struct {
     api_key: [32]u8 = undefined,
     enable_api_key: bool = true,
     force_logins: bool = false,
+    /// `[authorization] default_source`: source assumed when a login
+    /// omits `source`, and reported by /access/info. `default_source_owned`
+    /// is true once setDefaultSource has duped a config value (so deinit
+    /// frees it; the default literal is not).
     default_source: []const u8 = "moonraker",
+    default_source_owned: bool = false,
     login_timeout_days: i64 = default_login_timeout_days,
     trusted: TrustedConfig = .{},
     /// True when `trusted.ips` / `trusted.ranges` were allocated by
@@ -705,7 +710,20 @@ pub const AuthCtx = struct {
             self.gpa.free(self.trusted.ips);
             self.gpa.free(self.trusted.ranges);
         }
+        if (self.default_source_owned) self.gpa.free(self.default_source);
         std.crypto.secureZero(u8, &self.api_key);
+    }
+
+    /// Set `default_source` from `[authorization] default_source`. The value
+    /// is duped + owned; an empty present value is rejected rather than
+    /// silently replacing the working default, like every other
+    /// present-but-invalid security value in this section.
+    pub fn setDefaultSource(self: *AuthCtx, source: []const u8) !void {
+        if (source.len == 0) return error.InvalidValue;
+        const dup = try self.gpa.dupe(u8, source);
+        if (self.default_source_owned) self.gpa.free(self.default_source);
+        self.default_source = dup;
+        self.default_source_owned = true;
     }
 
     /// Replace the trusted-client table from a Moonraker `trusted_clients`
@@ -1834,6 +1852,21 @@ fn mkCtx(alloc: std.mem.Allocator, mem: *MemStore) !AuthCtx {
 }
 
 const mkParams = jv.parseParams;
+
+test "setDefaultSource: dupes, replaces, rejects empty, frees on deinit" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    try testing.expectEqualStrings("moonraker", ctx.default_source);
+    try testing.expect(!ctx.default_source_owned);
+    try testing.expectError(error.InvalidValue, ctx.setDefaultSource(""));
+    try ctx.setDefaultSource("custom");
+    try testing.expect(ctx.default_source_owned);
+    try testing.expectEqualStrings("custom", ctx.default_source);
+    try ctx.setDefaultSource("other");
+    try testing.expectEqualStrings("other", ctx.default_source);
+}
 
 test "auth startup propagates store failures without replacing persisted credentials" {
     var mem = MemStore.init(testing.allocator);

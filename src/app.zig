@@ -1187,7 +1187,8 @@ pub const App = struct {
 
         // Wire [authorization] security options into the auth context. Without
         // this an operator who sets force_logins / enable_api_key /
-        // login_timeout in the config has those values silently ignored — a
+        // login_timeout / default_source in the config has those values
+        // silently ignored — a
         // login requirement that is never enforced, or an API key that stays
         // enabled after being disabled, is a security misconfiguration.
         if (cfg.hasSection("authorization")) {
@@ -1207,6 +1208,12 @@ pub const App = struct {
                 if (days <= 0) return error.InvalidValue;
                 self.auth_ctx.login_timeout_days = days;
             } else |err| if (err != error.NoOption) return err;
+            // default_source names the source assumed at login when the
+            // request omits one; an empty present value fails startup like
+            // the other present-but-invalid values above.
+            if (cfg.get("authorization", "default_source")) |src| {
+                try self.auth_ctx.setDefaultSource(src);
+            }
             if (cfg.get("authorization", "trusted_clients")) |raw| {
                 self.auth_ctx.setTrustedClients(raw) catch |err| {
                     std.debug.print("phobos: warning: trusted_clients not applied: {}\n", .{err});
@@ -1594,7 +1601,51 @@ pub const App = struct {
                         std.debug.print("phobos: warning: failed to add history_field '{s}': invalid strategy\n", .{field_name});
                         continue;
                     };
-                    self.history_ctx.registerAuxField(provider, field_name, parameter, units, strategy) catch |err| {
+                    // Same AuxOptions the [sensor] subsections carry
+                    // (sensor.zig addSensor): init_tracker/exclude_paused/
+                    // report_*/precision/description. Invalid present values
+                    // skip the field, like the strategy above.
+                    const boolOpt = struct {
+                        fn f(c: *const config_helper.ConfigParser, section: []const u8, key: []const u8, default: bool) !bool {
+                            return c.getBoolean(section, key) catch |err| switch (err) {
+                                error.NoOption => default,
+                                else => return err,
+                            };
+                        }
+                    }.f;
+                    const init_tracker = boolOpt(cfg, sect, "init_tracker", false) catch {
+                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid init_tracker\n", .{field_name});
+                        continue;
+                    };
+                    const exclude_paused = boolOpt(cfg, sect, "exclude_paused", false) catch {
+                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid exclude_paused\n", .{field_name});
+                        continue;
+                    };
+                    const report_total = boolOpt(cfg, sect, "report_total", true) catch {
+                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid report_total\n", .{field_name});
+                        continue;
+                    };
+                    const report_maximum = boolOpt(cfg, sect, "report_maximum", false) catch {
+                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid report_maximum\n", .{field_name});
+                        continue;
+                    };
+                    const precision: ?i64 = blk: {
+                        break :blk cfg.getInt(sect, "precision") catch |err| switch (err) {
+                            error.NoOption => null,
+                            else => {
+                                std.debug.print("phobos: warning: failed to add history_field '{s}': invalid precision\n", .{field_name});
+                                continue;
+                            },
+                        };
+                    };
+                    self.history_ctx.registerAuxFieldOptions(provider, field_name, parameter, units, strategy, .{
+                        .description = cfg.get(sect, "description"),
+                        .init_tracker = init_tracker,
+                        .exclude_paused = exclude_paused,
+                        .report_total = report_total,
+                        .report_maximum = report_maximum,
+                        .precision = precision,
+                    }) catch |err| {
                         std.debug.print("phobos: warning: failed to add history_field '{s}': {}\n", .{ field_name, err });
                     };
                 } else if (std.mem.startsWith(u8, sect, "sensor ")) {
@@ -3596,6 +3647,40 @@ test "setConfig parses [sensor <name>] and wires topic + state_response_template
     try std.testing.expectEqualStrings("peak", aux.get("field").?.string);
     try std.testing.expectEqual(@as(f64, 43.12), aux.get("total").?.float);
     try std.testing.expectEqual(@as(f64, 43.12), aux.get("maximum").?.float);
+}
+
+test "top-level [history_field] carries AuxOptions into the registry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(cfg_path);
+    const path = try std.Io.Dir.path.join(alloc, &.{ cfg_path, "moonraker.conf" });
+    defer alloc.free(path);
+    try std.Io.Dir.writeFile(tmp.dir, io, .{ .sub_path = "moonraker.conf", .data =
+        "[history_field peak]\n" ++
+        "provider: sensor chamber\n" ++
+        "parameter: temp\n" ++
+        "strategy: maximum\n" ++
+        "units: C\n" ++
+        "init_tracker: true\n" ++
+        "exclude_paused: true\n" ++
+        "report_total: false\n" ++
+        "report_maximum: true\n" ++
+        "precision: 2\n" ++
+        "description: Peak temp\n" });
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    try app.setConfig(io, path);
+    try std.testing.expectEqual(@as(usize, 1), app.history_ctx.aux_fields.items.len);
+    const f = app.history_ctx.aux_fields.items[0];
+    try std.testing.expect(f.options.init_tracker);
+    try std.testing.expect(f.options.exclude_paused);
+    try std.testing.expect(!f.options.report_total);
+    try std.testing.expect(f.options.report_maximum);
+    try std.testing.expectEqual(@as(?i64, 2), f.options.precision);
+    try std.testing.expectEqualStrings("Peak temp", f.options.description.?);
 }
 
 test "live MQTT sensor bridge replaces readings, samples history and reports broker disconnect" {
