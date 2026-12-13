@@ -146,23 +146,52 @@ shellcheck -x "${SHELL_SCRIPTS[@]}"
 
 step_start "timing scripts build the shipped mode"
 # Benchmark/profile/memory scripts take speed-dependent figures; a
-# bare `zig build` there would silently measure Debug. Pin each one.
+# bare build there would silently measure Debug. Pin each one.
+# The list is discovered, not hand-kept: any script sourcing the perf
+# harness helper (common.sh) or naming vegeta/perf is a timing script,
+# so a new one cannot inherit no gate by omission. Every discovered
+# script must be classified below; a new one fails naming itself until
+# a maintainer pins its mode (or names it non-building here).
 # The mode is pinned by variable (BUILD_MODE) so this gate fails on the
 # concrete line that builds the measured binary — a grep of the file for
 # the flag anywhere (e.g. in this comment or an echo) would pass on a
 # bare build added beside it. Direct flag form stays acceptable too.
+# Build lines match case-insensitively: every shipped timing script
+# invokes "${ZIG:-zig}" / "$ZIG" (uppercase), which a lowercase-only
+# `zig.*build` pattern misses entirely (zero lines read, gate green).
 TIMING_SCRIPTS=(scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh)
+TIMING_NON_BUILDING=(tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh)
+mapfile -t DISCOVERED_TIMING < <(rg -l -i -g '*.sh' -g '!.scratch/**' -g '!vendor/**' -g '!zig-out/**' -g '!scripts/check.sh' -- 'common\.sh|vegeta|perf (record|report)' . 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort -u || true)
+(( ${#DISCOVERED_TIMING[@]} > 0 )) || fail "timing-scripts: no scripts discovered via rg (common.sh/vegeta/perf); refusing to pass over an empty list."
+for discovered in "${DISCOVERED_TIMING[@]}"; do
+    case " ${TIMING_SCRIPTS[*]} ${TIMING_NON_BUILDING[*]} " in
+        *" $discovered "*) ;;
+        *) fail "timing-scripts: unclassified timing script '$discovered' builds or measures without a mode pin; add it to TIMING_SCRIPTS (pin -Doptimize=ReleaseFast) or TIMING_NON_BUILDING (builds nothing) in scripts/check.sh" ;;
+    esac
+done
+for script in "${TIMING_NON_BUILDING[@]}"; do
+    # Non-building measurers must keep building nothing: a build line
+    # appearing here measures whatever mode it happens to pick.
+    if rg -qi -- '(zig|ZIG)[^#\n]*build' "$script"; then
+        fail "$script is classified non-building but contains a build line; pin -Doptimize=ReleaseFast and move it to TIMING_SCRIPTS"
+    fi
+done
 for script in "${TIMING_SCRIPTS[@]}"; do
     rg -q -- '-Doptimize=ReleaseFast|-Doptimize=\$\{BUILD_MODE|BUILD_MODE=ReleaseFast' "$script" || { echo "$script does not build ReleaseFast" >&2; exit 1; }
 done
-# Every zig-build line in a timing script must carry ReleaseFast in
+# Every build line in a timing script must carry ReleaseFast in
 # either form; a line relying on the variable needs BUILD_MODE pinned.
 # It must also carry --seed=0 and the hermetic .scratch cache, like
 # test.sh/build-release.sh: without --cache-dir the build reads and
 # writes the ambient ~/.cache/zig, so a stale entry changes what is
 # measured and CI/local figures diverge for no recorded reason.
+# Fail closed on zero matched lines: a script whose build line the
+# pattern misses (renamed variable, split line) must not pass over
+# zero lines — the same silent-pass shape as an empty glob above.
 # shellcheck disable=SC2016 # BUILD_MODE branch matches literal script text; must not expand here
 for script in "${TIMING_SCRIPTS[@]}"; do
+    build_lines=$(rg -ni -- '(zig|ZIG).*build' "$script" | grep -v '^[0-9]*:#' || true)
+    [[ -n $build_lines ]] || fail "$script: no build lines matched (pattern (zig|ZIG).*build); cannot prove ReleaseFast pin — refusing to pass over zero lines"
     while IFS= read -r line; do
         case "$line" in
             *'-Doptimize=ReleaseFast'*|*'-Doptimize=${BUILD_MODE}'*) ;;
@@ -176,7 +205,7 @@ for script in "${TIMING_SCRIPTS[@]}"; do
             *'--cache-dir .scratch/zig-cache'*|*'--cache-dir=.scratch/zig-cache'*) ;;
             *) echo "$script: timing script has a zig build without --cache-dir .scratch/zig-cache (hermetic mode): $line" >&2; exit 1 ;;
         esac
-    done < <(rg -n -- 'zig.*build' "$script" || true)
+    done <<< "$build_lines"
 done
 
 step_start "C hardening flags pinned in build.zig"
@@ -216,6 +245,16 @@ step_start "zig test build.zig (build-policy tests)"
 # --seed is a `zig build` flag only (0.17.1 `zig test` rejects it); the
 # hermetic cache-dir is the reproducibility pin that applies here.
 zig test --cache-dir .scratch/zig-cache -target native-native-musl build.zig
+
+step_start "every artifact compiles in the unoptimized edit-loop mode"
+# The edit loop builds Debug; an artifact only the optimized graph
+# compiles (local-time-probe is not a default install) would break
+# there first, on the next person's machine. Compile it in Debug from
+# the build graph (not a hand-kept probe list): the step name is the
+# build.zig step, so a renamed/removed step fails here by name.
+# Compile-only (--test-no-exec equivalent for build steps: no run, no
+# install into zig-out/; --prefix names the scratch output).
+zig build local-time-probe --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-probe
 
 step_start "SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256 --check SHA256SUMS)

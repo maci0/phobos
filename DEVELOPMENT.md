@@ -214,9 +214,14 @@ Every component has the same layout. Templates: `src/components/power.zig`
    the notification, so a deadlock fails fast.
 5. **Verify**:
    ```sh
-   timeout 220 zig build test
+   timeout 220 zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug
    tools/coverage.sh            # must stay at 100%
    ```
+   Pin the mode explicitly: a bare `zig build test` defaults to Debug
+   anyway, but spells it nowhere, so the next editor cannot tell which
+   mode the verify step ran; the hermetic cache keeps it off the
+   ambient `~/.cache/zig`. (`zig build test` never installs, so no
+   `--prefix` is needed; see the edit-loop note in §2.)
 6. **Commit** with a Conventional Commits message, no AI attribution.
 
 When a subsystem is absent (Klippy, MQTT broker, real hardware), register the
@@ -260,7 +265,7 @@ injected-runner and loopback tests.
 Append the change, requester, source evidence and verification to
 [`docs/PROVENANCE.md`](docs/PROVENANCE.md). Record unperformed checks explicitly.
 
-- Suite green: `zig build test` (or the standalone test binary).
+- Suite green: `zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug` (or the standalone test binary via `scripts/test.sh`).
 - `tools/coverage.sh` exits 0.
 - New and changed functions have unit and fuzz tests.
 - Emitting handlers have a socket-level notification test.

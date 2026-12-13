@@ -90,7 +90,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 - **CLI**: see `src/main.zig` `usage_text`/`renderSchema` (authoritative; do not duplicate here). Non-obvious bits: `schema [command]` takes no config/data-path/socket; `-o/--output` (`auto`=text even piped) is read wherever it appears; `--config`+`--dump-api` is a usage error; `-h` wins over argument errors; listener sets SO_REUSEADDR only, so a port in use fails at startup. Exit 2=usage, 1=failure; with `-o json` errors are one `{"error":{...}}` line (see `main.zig` for shape).
 - **Coverage gates** (100%, both profiles + generated table): `tools/coverage.sh`. Manual equivalent and rationale: `DEVELOPMENT.md` §6 / `scripts/check.sh`.
 - **Release** (LTO, stripped): `-Doptimize=ReleaseFast` (full LTO except Debug and `-Dsoftfp` builds — see `releaseLtoMode` in `build.zig`).
-- **Cross-compile**: `zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast`.
+- **Cross-compile**: `zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast --prefix .scratch/cortex-a7` (explicit prefix: a bare build installs into `zig-out/`, overwriting the host binary people launch from there).
 - **Release matrix**: `scripts/build-release.sh` (8 static profiles, musl, cortex_a7 etc.; ELF/ABI/checksums); `--verify-only` validates without compiling. `docs/BUILDS.md` for CPU/kernel reqs and C-only `-Dsoftfp`. Never execute foreign artifacts on build host.
 - **Vendor oracle**: `vendor/moonraker/` is gitignored; restore the pinned checkout (`73e8d797660c`, `DEVELOPMENT.md` §1) before coverage/drift gates.
 - **Conformance**: `conformance/replay.py` vs `conformance/golden/`.

@@ -126,7 +126,13 @@ jobs:
         run: |
           set -o pipefail
           for lane_test in src/json/value.zig src/json/parse.zig; do
-            zig test --seed=0 --cache-dir .scratch/zig-cache -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast "$lane_test" 2>&1 | tee -a .scratch/tests.log
+            # zig test builds into the local cache, never zig-out/, so it
+            # cannot overwrite the installed binary; --test-no-exec +
+            # -femit-bin only places the test binary where its run is
+            # visible. --seed is a `zig build` flag (zig test rejects
+            # it), so hermeticity here is the .scratch caches alone.
+            zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast --test-no-exec -femit-bin=.scratch/lane-testbin "$lane_test" 2>&1 | tee -a .scratch/tests.log
+            .scratch/lane-testbin 2>&1 | tee -a .scratch/tests.log
           done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
