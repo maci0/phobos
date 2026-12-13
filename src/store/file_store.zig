@@ -83,7 +83,9 @@ pub const FileStore = struct {
         const fname = try fileName(arena, namespace);
         var aw: std.Io.Writer.Allocating = .init(arena);
         var jw: json.Stringify = .{ .writer = &aw.writer };
-        jw.write(json.Value{ .object = obj }) catch return Error.BackendError;
+        // Same SIMD plain-ASCII fast path as the SQLite backend: this save
+        // serializes the whole namespace file on every write.
+        jw.write(@import("../json/value.zig").StringifyValue{ .value = .{ .object = obj } }) catch return Error.BackendError;
         const bytes = aw.written();
         // Never publish a namespace this backend could not load back:
         // load caps at max_file, so an over-cap file would brick every
@@ -191,6 +193,8 @@ pub const FileStore = struct {
         const obj = try self.load(arena, "history");
         const Entry = struct { key: []const u8, id: u64, val: json.Value };
         var entries: std.ArrayList(Entry) = .empty;
+        // Pre-size to count (no realloc churn on a full history file).
+        try entries.ensureTotalCapacityPrecise(arena, obj.count());
         var it = obj.iterator();
         while (it.next()) |kv| {
             const id = std.fmt.parseInt(u64, kv.key_ptr.*, 16) catch continue;

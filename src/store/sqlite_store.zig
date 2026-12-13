@@ -292,9 +292,11 @@ pub const SqliteStore = struct {
             },
             .array, .object => {
                 // Raw JSON (begins '[' or '{') — matches Moonraker's list/dict.
+                // Use phobos's StringifyValue (SIMD plain-ASCII fast path) on
+                // this per-write path instead of the raw std encoder.
                 var aw: std.Io.Writer.Allocating = .init(arena);
                 var jw: json.Stringify = .{ .writer = &aw.writer };
-                jw.write(value) catch return Error.OutOfMemory;
+                jw.write(@import("../json/value.zig").StringifyValue{ .value = value }) catch return Error.OutOfMemory;
                 return aw.written();
             },
         }
@@ -723,6 +725,13 @@ pub const SqliteStore = struct {
         defer resetStmt(stmt);
         var rc = c.sqlite3_step(stmt);
         while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
+            // Skip rows the KV side already shadows before decoding: mapJobRow
+            // materializes the whole job object (many allocations) that
+            // getOrPut would then discard.
+            const key_text = c.sqlite3_column_text(stmt, 0);
+            const key_len = c.sqlite3_column_bytes(stmt, 0);
+            const key = std.mem.span(@as([*:0]const u8, @ptrCast(key_text)))[0..@intCast(key_len)];
+            if (obj.contains(key)) continue;
             const row = (try mapJobRow(arena, stmt)) orelse continue;
             const gop = try obj.getOrPut(arena, row.key);
             if (!gop.found_existing) gop.value_ptr.* = row.value;
