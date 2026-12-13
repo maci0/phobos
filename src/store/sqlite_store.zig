@@ -201,8 +201,11 @@ pub const SqliteStore = struct {
         if (need_rebuild) {
             // Guarded copy: INSERT..SELECT with the CHECK predicates in
             // WHERE so a violating legacy row is skipped, never blocking
-            // open. Count rows first — a partial copy must be visible, so
-            // warn rather than silently drop.
+            // open. OR IGNORE likewise skips a duplicate (namespace,key)
+            // from a PK-less legacy table (which could hold duplicates a
+            // plain INSERT would abort the whole rebuild on); the first
+            // row wins. Count rows first — a partial copy must be
+            // visible, so warn rather than silently drop.
             const total_stmt = try self.prepare("SELECT count(*) FROM namespace_store");
             if (c.sqlite3_step(total_stmt) != c.SQLITE_ROW) {
                 _ = c.sqlite3_finalize(total_stmt);
@@ -222,7 +225,7 @@ pub const SqliteStore = struct {
                 \\);
             );
             try self.execSql(
-                \\INSERT INTO namespace_store_new(namespace,key,value)
+                \\INSERT OR IGNORE INTO namespace_store_new(namespace,key,value)
                 \\SELECT namespace,key,value FROM namespace_store
                 \\WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0;
             );
@@ -237,7 +240,7 @@ pub const SqliteStore = struct {
             try self.execSql("ALTER TABLE namespace_store_new RENAME TO namespace_store;");
             try self.execSql("COMMIT;");
             if (kept != total)
-                std.log.warn("namespace_store schema migration dropped {d} empty/invalid row(s) of {d}; remaining rows kept", .{ total - kept, total });
+                std.log.warn("namespace_store schema migration dropped {d} empty/invalid/duplicate row(s) of {d}; remaining rows kept", .{ total - kept, total });
         }
         // Moonraker's job_totals declares PRIMARY KEY(provider,field,
         // instance_id), whose autoindex leads with provider — the column
@@ -1267,15 +1270,15 @@ pub const SqliteStore = struct {
             }
             if (rc != c.SQLITE_DONE) return Error.BackendError;
         }
-        errdefer self.execSql("ROLLBACK;") catch |err|
-            std.log.warn("database restore: pre-transaction ROLLBACK failed: {s}", .{@errorName(err)});
         try self.execSql("BEGIN IMMEDIATE;");
         errdefer self.execSql("ROLLBACK;") catch |err|
             std.log.warn("database restore: ROLLBACK failed after error: {s}", .{@errorName(err)});
         // Live schema (foreign_keys=ON) may declare CHECK/NOT NULL the
         // backup predates (cf. open()'s guarded rebuild). Copy only rows
         // satisfying every live CHECK, never abort the whole restore on
-        // one legacy empty row; count first so the drop stays visible.
+        // one legacy empty or duplicate row (OR IGNORE skips a duplicate
+        // (namespace,key) from a PK-less legacy backup; first row wins);
+        // count first so the drop stays visible.
         const ns_total_stmt = try self.prepare("SELECT count(*) FROM backup.namespace_store");
         if (c.sqlite3_step(ns_total_stmt) != c.SQLITE_ROW) {
             _ = c.sqlite3_finalize(ns_total_stmt);
@@ -1285,7 +1288,7 @@ pub const SqliteStore = struct {
         _ = c.sqlite3_finalize(ns_total_stmt);
         try self.execSql("DELETE FROM namespace_store;");
         try self.execSql(
-            \\INSERT INTO namespace_store(namespace,key,value)
+            \\INSERT OR IGNORE INTO namespace_store(namespace,key,value)
             \\SELECT namespace,key,value FROM backup.namespace_store
             \\WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0;
         );
@@ -1297,7 +1300,7 @@ pub const SqliteStore = struct {
         const ns_kept = c.sqlite3_column_int64(ns_kept_stmt, 0);
         _ = c.sqlite3_finalize(ns_kept_stmt);
         if (ns_kept != ns_total)
-            std.log.warn("database restore skipped {d} empty/invalid namespace_store row(s) of {d}; remaining rows kept", .{ ns_total - ns_kept, ns_total });
+            std.log.warn("database restore skipped {d} empty/invalid/duplicate namespace_store row(s) of {d}; remaining rows kept", .{ ns_total - ns_kept, ns_total });
         // Whole-database restore must also revert Moonraker's migrated
         // job_history/job_totals tables; leaving them would resurrect
         // post-backup jobs the restore was taken to undo (see
@@ -2744,6 +2747,70 @@ test "SqliteStore: CHECK rejects empty namespace/key/value; legacy table migrate
         const a = arena.allocator();
         try testing.expectEqual(@as(usize, 1), (try s2.listNamespaces(a)).len);
     }
+}
+
+test "SqliteStore: PK-less legacy table with duplicate rows migrates in place" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
+    // PK-less legacy schema: (namespace,key) duplicates a primary-keyed
+    // table cannot hold. open()'s guarded rebuild must skip the
+    // duplicate (first row wins), not abort on its UNIQUE violation.
+    {
+        var legacy = try SqliteStore.open(io, path);
+        try legacy.execSql("DROP TABLE namespace_store;");
+        try legacy.execSql("CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL, value record NOT NULL);");
+        try legacy.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'717100000000000000'),('demo','k',x'717200000000000000'),('demo','k2',x'00');");
+        legacy.deinit();
+    }
+    var s = try SqliteStore.open(io, path);
+    defer s.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(i64, 113), (try s.getItem(a, "demo", "k")).?.integer);
+    try testing.expectEqual(@as(?i64, null), blk: {
+        const v = try s.getItem(a, "demo", "k2");
+        break :blk if (v) |vv| if (vv == .null) null else vv.integer else null;
+    });
+    const ns = try s.getNamespace(a, "demo");
+    try testing.expectEqual(@as(usize, 2), ns.object.count());
+    // The rebuilt table carries the PK: a duplicate insert fails.
+    try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'00');"));
+}
+
+test "SqliteStore restore: PK-less backup with duplicate rows restores first-wins" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var live_buf: [512]u8 = undefined;
+    const live_path = try std.mem.printSentinel(&live_buf, "{s}/live.db", .{root}, 0);
+    var live = try SqliteStore.open(io, live_path);
+    defer live.deinit();
+    try live.insertItem(a, "moonraker", "keep", .{ .integer = 7 });
+    var bak_buf: [512]u8 = undefined;
+    const bak_path = try std.mem.printSentinel(&bak_buf, "{s}/bak.db", .{root}, 0);
+    {
+        var old = try SqliteStore.open(io, bak_path);
+        defer old.deinit();
+        try old.execSql("DROP TABLE namespace_store;");
+        try old.execSql("CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL, value record NOT NULL);");
+        try old.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'717100000000000000'),('demo','k',x'717200000000000000');");
+    }
+    _ = try live.restoreDatabase(a, bak_path);
+    try testing.expectEqual(@as(i64, 113), (try live.getItem(a, "demo", "k")).?.integer);
+    try testing.expect((try live.getItem(a, "moonraker", "keep")) == null);
 }
 
 test "SqliteStore: partial CHECK migrates; extra-column table is not rebuilt" {
