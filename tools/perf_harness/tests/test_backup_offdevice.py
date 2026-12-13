@@ -373,6 +373,24 @@ def test_secrets_override_missing_path_fails_loudly(tmp_path: Path) -> None:
     assert not list((tmp_path / "captured").glob("files-*.tar"))
 
 
+def test_credential_override_dedupes_resolved_datadir_file(tmp_path: Path) -> None:
+    datadir = tmp_path / "datadir"
+    datadir.mkdir()
+    secret = datadir / "moonraker.secrets"
+    secret.write_bytes(b"credential\n")
+    alias = tmp_path / "credential-link"
+    alias.symlink_to(secret.resolve())
+    result, _ = _run(tmp_path, datadir=datadir, secrets_file=alias, password_file=alias)
+    assert result.returncode == 0, result.stderr
+    for variable in ("PHOBOS_SECRETS_FILE", "PHOBOS_PASSWORD_FILE"):
+        assert f"{variable} already bundled from datadir root" in result.stderr
+    (archive,) = (tmp_path / "captured").glob("files-*.tar")
+    with tarfile.open(archive) as tf:
+        names = tf.getnames()
+        assert names.count(secret.name) == 1
+        assert not any("-override" in name for name in names)
+
+
 def test_missing_config_fails_before_any_upload(tmp_path: Path) -> None:
     datadir = tmp_path / "datadir"
     (datadir / "gcodes").mkdir(parents=True)
@@ -441,6 +459,8 @@ def test_password_and_timelapse_output_overrides_bundled(tmp_path: Path) -> None
     password = tmp_path / "elsewhere" / "mqtt-password"
     password.parent.mkdir(parents=True)
     password.write_text("pw")
+    secret = password.with_name("mqtt-secrets")
+    secret.write_text("sec")
     output = tmp_path / "home-timelapse"
     output.mkdir(parents=True)
     (output / "print1.mp4").write_text("x")
@@ -449,6 +469,7 @@ def test_password_and_timelapse_output_overrides_bundled(tmp_path: Path) -> None
         tmp_path,
         datadir=datadir,
         datadir_defaults=False,
+        secrets_file=secret,
         password_file=password,
         timelapse_output=output,
     )
@@ -457,7 +478,15 @@ def test_password_and_timelapse_output_overrides_bundled(tmp_path: Path) -> None
     assert len(tars) == 1
     with tarfile.open(tars[0]) as tf:
         names = tf.getnames()
-    assert "password-override/mqtt-password" in names, names
+        for name, contents in (
+            ("secrets-override/mqtt-secrets", b"sec"),
+            ("password-override/mqtt-password", b"pw"),
+        ):
+            member = tf.extractfile(name)
+            assert member is not None
+            with member:
+                assert member.read() == contents
+    assert names.index("secrets-override") < names.index("password-override")
     assert "timelapse-output/print1.mp4" in names, names
     assert not any(n.endswith("frame000001.jpg") for n in names), names
 

@@ -3154,3 +3154,19 @@ the refactor. All 83 scanner tests and scanner ty and Ruff checks passed.
 The pinned Moonraker diff reported no drift. Twenty paired runs each of
 empty, identical, changed and 10,000-method inputs matched their original
 structured data and report text, with lower median CPU time in each case.
+
+## 2026-12-13 — Off-device backup credential staging
+
+Requested by the user as part of the production line-count reduction.
+The off-device backup example shares path validation, duplicate detection,
+staging and archive append for the secrets and password overrides. The
+fixture checks that a symlink to a covered datadir file is deduplicated and
+that separately staged credentials retain their archive order and bytes.
+
+All 21 off-device backup tests passed before and after the change.
+Bash syntax, pinned ShellCheck and both backup formats passed verification.
+Alternating trials matched exit status, diagnostics, member order, modes
+and contents for absent, staged, duplicate, large and missing overrides.
+The 68-pair repeat of the 1 MiB case measured a median paired difference
+of -0.58 ms CPU and -3.96 ms elapsed time. Transfer used the repository's
+loopback fixture and SCP stand-in.

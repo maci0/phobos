@@ -313,82 +313,43 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     seen_secret=1
     bundle_tar_members+=("$(basename -- "$secret_file")")
   done
-  secrets_staged=0
-  password_staged=0
+  staged_overrides=()
   timelapse_output_staged=0
-  # [secrets] secrets_path override outside the default globs (any file
-  # name, any directory): bundle it under secrets-override/<basename> so
-  # a restore can place it back at the configured path. Dedupe against
-  # files already bundled from the datadir root by resolved path.
-  if [[ -n "${PHOBOS_SECRETS_FILE:-}" ]]; then
-    secrets_src="$PHOBOS_SECRETS_FILE"
-    # shellcheck disable=SC2088 # pattern below matches a literal leading ~, it does not expand
-    case "$secrets_src" in
-      '~') secrets_src="$HOME" ;;
-      '~/'*) secrets_src="$HOME/${secrets_src#'~/'}" ;;
+  # Bundle configured [secrets] secrets_path and [mqtt] password_file
+  # overrides by basename so a restore can put them back at their paths.
+  for override_dir in secrets-override password-override; do
+    case "$override_dir" in
+      secrets-override) override_env=PHOBOS_SECRETS_FILE ;;
+      password-override) override_env=PHOBOS_PASSWORD_FILE ;;
     esac
-    [[ -f "$secrets_src" ]] \
-      || fail "PHOBOS_SECRETS_FILE is not a file: $PHOBOS_SECRETS_FILE"
-    secrets_src_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$secrets_src")" \
-      || fail "cannot resolve PHOBOS_SECRETS_FILE: $PHOBOS_SECRETS_FILE"
-    secrets_dup=0
-    for bundle_member in "${bundle_tar_members[@]}"; do
-      # Only top-level files can already cover the override (dirs and
-      # nested members like development/announcements cannot); restrict
-      # the dedupe scan to regular roots so a datadir root that resolves
-      # to a parent of the override is not mistaken for the override.
-      [[ "$bundle_member" != */* ]] || continue
-      [[ -f "$PHOBOS_DATADIR/$bundle_member" ]] || continue
-      member_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$PHOBOS_DATADIR/$bundle_member")" || continue
-      if [[ "$member_abs" == "$secrets_src_abs" ]]; then
-        secrets_dup=1
-        break
-      fi
-    done
-    if [[ "$secrets_dup" -eq 0 ]]; then
-      mkdir -p -- "$bundle/secrets-override" \
-        || fail "cannot create secrets-override staging dir"
-      cp -p -- "$secrets_src" "$bundle/secrets-override/$(basename -- "$secrets_src")" \
-        || fail "cannot stage PHOBOS_SECRETS_FILE into bundle: $PHOBOS_SECRETS_FILE"
-      secrets_staged=1
-    else
-      echo "backup-offdevice: PHOBOS_SECRETS_FILE already bundled from datadir root; skipping duplicate" >&2
-    fi
-  fi
-  # [mqtt] password_file override outside the datadir globs: bundle it
-  # under password-override/<basename> like the secrets override.
-  # Dedupe against top-level files already bundled from the datadir.
-  if [[ -n "${PHOBOS_PASSWORD_FILE:-}" ]]; then
-    password_src="$PHOBOS_PASSWORD_FILE"
+    override_path="${!override_env:-}"
+    [[ -n "$override_path" ]] || continue
+    override_src="$override_path"
     # shellcheck disable=SC2088 # pattern below matches a literal leading ~, it does not expand
-    case "$password_src" in
-      '~') password_src="$HOME" ;;
-      '~/'*) password_src="$HOME/${password_src#'~/'}" ;;
+    case "$override_src" in
+      '~') override_src="$HOME" ;;
+      '~/'*) override_src="$HOME/${override_src#'~/'}" ;;
     esac
-    [[ -f "$password_src" ]] \
-      || fail "PHOBOS_PASSWORD_FILE is not a file: $PHOBOS_PASSWORD_FILE"
-    password_src_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$password_src")" \
-      || fail "cannot resolve PHOBOS_PASSWORD_FILE: $PHOBOS_PASSWORD_FILE"
-    password_dup=0
+    [[ -f "$override_src" ]] \
+      || fail "$override_env is not a file: $override_path"
+    override_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$override_src")" \
+      || fail "cannot resolve $override_env: $override_path"
+    # Only regular top-level members can already cover the override.
     for bundle_member in "${bundle_tar_members[@]}"; do
       [[ "$bundle_member" != */* ]] || continue
       [[ -f "$PHOBOS_DATADIR/$bundle_member" ]] || continue
       member_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$PHOBOS_DATADIR/$bundle_member")" || continue
-      if [[ "$member_abs" == "$password_src_abs" ]]; then
-        password_dup=1
-        break
+      if [[ "$member_abs" == "$override_abs" ]]; then
+        echo "backup-offdevice: $override_env already bundled from datadir root; skipping duplicate" >&2
+        continue 2
       fi
     done
-    if [[ "$password_dup" -eq 0 ]]; then
-      mkdir -p -- "$bundle/password-override" \
-        || fail "cannot create password-override staging dir"
-      cp -p -- "$password_src" "$bundle/password-override/$(basename -- "$password_src")" \
-        || fail "cannot stage PHOBOS_PASSWORD_FILE into bundle: $PHOBOS_PASSWORD_FILE"
-      password_staged=1
-    else
-      echo "backup-offdevice: PHOBOS_PASSWORD_FILE already bundled from datadir root; skipping duplicate" >&2
-    fi
-  fi
+    mkdir -p -- "$bundle/$override_dir" \
+      || fail "cannot create $override_dir staging dir"
+    cp -p -- "$override_src" "$bundle/$override_dir/$(basename -- "$override_src")" \
+      || fail "cannot stage $override_env into bundle: $override_path"
+    staged_overrides+=("$override_dir")
+  done
   # [timelapse] output_path outside the datadir (default ~/timelapse):
   # symlink into the bundle staging area as timelapse-output/ so the
   # finished renders are captured; frames stay excluded below. -h on
@@ -427,14 +388,11 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       -cf "$bundle/files-$stamp.tar" \
       "${bundle_tar_members[@]}" \
     || fail "files bundle tar failed under $PHOBOS_DATADIR (members: ${bundle_tar_members[*]})"
-  if [[ "$secrets_staged" -eq 1 ]]; then
-    tar -rf "$bundle/files-$stamp.tar" -C "$bundle" secrets-override \
-      || fail "files bundle append of secrets-override failed"
-  fi
-  if [[ "$password_staged" -eq 1 ]]; then
-    tar -rf "$bundle/files-$stamp.tar" -C "$bundle" password-override \
-      || fail "files bundle append of password-override failed"
-  fi
+  # Older Bash treats empty arrays as unset under nounset.
+  for override_dir in ${staged_overrides[@]+"${staged_overrides[@]}"}; do
+    tar -rf "$bundle/files-$stamp.tar" -C "$bundle" "$override_dir" \
+      || fail "files bundle append of $override_dir failed"
+  done
   if [[ "$timelapse_output_staged" -eq 1 ]]; then
     tar -h -rf "$bundle/files-$stamp.tar" -C "$bundle" \
         --exclude='timelapse-output/frame*.jpg' \
