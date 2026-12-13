@@ -360,25 +360,29 @@ pub const AnnouncementsCtx = struct {
             const filename = try arena.print("{s}.xml", .{name});
             const path = try std.Io.Dir.path.join(arena, &.{ folder, filename });
             var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch continue;
-            defer file.close(io);
-            const stat = file.stat(io) catch continue;
-            if (stat.kind != .file) continue;
-            const mtime = stat.mtime.nanoseconds;
-            if (mtime <= (self.local_mtimes.get(name) orelse 0)) continue;
-            var read_buf: [4096]u8 = undefined;
-            var reader = file.reader(io, &read_buf);
-            const body = reader.interface.allocRemaining(arena, .limited(max_feed_bytes)) catch continue;
-            if (!std.unicode.utf8ValidateSlice(body)) continue;
+            // Inner block: `defer` at loop-body level runs only at function
+            // exit, holding one fd per feed until refreshLocalFeeds returns.
             {
-                const key = try self.gpa.dupe(u8, name);
-                errdefer self.gpa.free(key);
-                if (try self.local_mtimes.fetchPut(self.gpa, key, mtime)) |_| self.gpa.free(key);
+                defer file.close(io);
+                const stat = file.stat(io) catch continue;
+                if (stat.kind != .file) continue;
+                const mtime = stat.mtime.nanoseconds;
+                if (mtime <= (self.local_mtimes.get(name) orelse 0)) continue;
+                var read_buf: [4096]u8 = undefined;
+                var reader = file.reader(io, &read_buf);
+                const body = reader.interface.allocRemaining(arena, .limited(max_feed_bytes)) catch continue;
+                if (!std.unicode.utf8ValidateSlice(body)) continue;
+                {
+                    const key = try self.gpa.dupe(u8, name);
+                    errdefer self.gpa.free(key);
+                    if (try self.local_mtimes.fetchPut(self.gpa, key, mtime)) |_| self.gpa.free(key);
+                }
+                if (index == null) index = try EntryIndex.load(self, arena);
+                changed = (self.applyFeed(arena, &index.?, name, body) catch |err| blk: {
+                    std.debug.print("phobos: warning: failed to apply announcement feed '{s}': {}\n", .{ name, err });
+                    break :blk false;
+                }) or changed;
             }
-            if (index == null) index = try EntryIndex.load(self, arena);
-            changed = (self.applyFeed(arena, &index.?, name, body) catch |err| blk: {
-                std.debug.print("phobos: warning: failed to apply announcement feed '{s}': {}\n", .{ name, err });
-                break :blk false;
-            }) or changed;
         }
         return changed;
     }
@@ -2132,6 +2136,36 @@ test "dev_mode reads local RSS once per modification and delays the handler noti
     // The local reader must not attempt HTTP when a development file is absent.
     try env.ctx.addSubscription("missing");
     try testing.expect(!(try env.ctx.refreshFeeds(a, &.{"missing"})));
+}
+
+test "refreshLocalFeeds closes each feed file during the loop, not at exit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: TestEnv = undefined;
+    try env.init(a, testing.io);
+    defer env.deinit(testing.io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    env.ctx.data_path = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    try tmp.dir.createDirPath(testing.io, "development/announcements");
+    try env.ctx.addSubscription("klipper");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "development/announcements/moonraker.xml", .data = feed_xml });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "development/announcements/klipper.xml", .data = feed_xml });
+    var fd_dir = try std.Io.Dir.cwd().openDir(testing.io, "/proc/self/fd", .{ .iterate = true });
+    defer fd_dir.close(testing.io);
+    var count_before: usize = 0;
+    {
+        var it = fd_dir.iterate();
+        while (try it.next(testing.io)) |_| count_before += 1;
+    }
+    _ = try handleUpdate(&env.ctx, .null, a);
+    var count_after: usize = 0;
+    {
+        var it = fd_dir.iterate();
+        while (try it.next(testing.io)) |_| count_after += 1;
+    }
+    try testing.expectEqual(count_before, count_after);
 }
 
 test "delayed announcement callbacks own request data until the 50 ms deadline" {

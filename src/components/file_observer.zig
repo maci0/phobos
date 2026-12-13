@@ -235,18 +235,22 @@ pub const Observer = struct {
         var index = start_index;
         while (index < self.watch_count) : (index += 1) {
             const watch = self.watches[index];
-            const dir = self.host.open_directory(self.host.ctx, self.host.root_at(self.host.ctx, watch.root), watch.path, self.io, self.host.gpa) catch |err| switch (err) {
-                error.NotFound, error.FileNotFound, error.NotDir, error.Forbidden => continue,
-                else => return err,
-            };
-            defer dir.close(self.io);
-            var it = dir.iterate();
-            while (try it.next(self.io)) |entry| {
-                if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
-                if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
-                var buffer: [Dir.max_path_bytes]u8 = undefined;
-                const child = try joinPath(&buffer, watch.path, entry.name);
-                _ = try self.add(watch.root, child);
+            // Inner block: `defer` at loop-body level runs only at function
+            // exit, holding one fd per watched directory until scan returns.
+            {
+                const dir = self.host.open_directory(self.host.ctx, self.host.root_at(self.host.ctx, watch.root), watch.path, self.io, self.host.gpa) catch |err| switch (err) {
+                    error.NotFound, error.FileNotFound, error.NotDir, error.Forbidden => continue,
+                    else => return err,
+                };
+                defer dir.close(self.io);
+                var it = dir.iterate();
+                while (try it.next(self.io)) |entry| {
+                    if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
+                    if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
+                    var buffer: [Dir.max_path_bytes]u8 = undefined;
+                    const child = try joinPath(&buffer, watch.path, entry.name);
+                    _ = try self.add(watch.root, child);
+                }
             }
         }
     }

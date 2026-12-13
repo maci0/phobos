@@ -1420,27 +1420,31 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
     var thumbs: std.json.Array = try .initCapacity(alloc, thumbnails.len);
     if (!gcode.root.full_access) return .{ .array = thumbs };
     for (thumbnails) |t| {
-        if (t.width <= 0 or t.height <= 0 or t.size != t.data.len) continue;
-        const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
-        const image = try alloc.alloc(u8, size);
-        std.base64.standard.Decoder.decode(image, t.data) catch continue;
-        const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.png", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height });
-        const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
-        const target: Resolved = .{ .root = gcode.root, .rel = image_rel, .abs = "" };
-        var parent = try target.parent(io, alloc, .{ .make_path = true });
-        defer parent.close(io);
-        var output = try parent.dir.createFileAtomic(io, parent.name, .{ .replace = true });
-        defer output.deinit(io);
-        try output.file.writePositionalAll(io, image, 0);
-        try output.file.sync(io);
-        try output.replace(io);
-        try parent.sync(io);
-        var tobj: std.json.ObjectMap = .empty;
-        try tobj.put(alloc, "width", .{ .integer = t.width });
-        try tobj.put(alloc, "height", .{ .integer = t.height });
-        try tobj.put(alloc, "size", .{ .integer = sizeI64(size) });
-        try tobj.put(alloc, "relative_path", .{ .string = relative_path });
-        thumbs.appendAssumeCapacity(.{ .object = tobj });
+        // Inner block: `defer` at loop-body level runs only at function
+        // exit, holding one fd per thumbnail until thumbnailsJson returns.
+        {
+            if (t.width <= 0 or t.height <= 0 or t.size != t.data.len) continue;
+            const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
+            const image = try alloc.alloc(u8, size);
+            std.base64.standard.Decoder.decode(image, t.data) catch continue;
+            const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.png", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height });
+            const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
+            const target: Resolved = .{ .root = gcode.root, .rel = image_rel, .abs = "" };
+            var parent = try target.parent(io, alloc, .{ .make_path = true });
+            defer parent.close(io);
+            var output = try parent.dir.createFileAtomic(io, parent.name, .{ .replace = true });
+            defer output.deinit(io);
+            try output.file.writePositionalAll(io, image, 0);
+            try output.file.sync(io);
+            try output.replace(io);
+            try parent.sync(io);
+            var tobj: std.json.ObjectMap = .empty;
+            try tobj.put(alloc, "width", .{ .integer = t.width });
+            try tobj.put(alloc, "height", .{ .integer = t.height });
+            try tobj.put(alloc, "size", .{ .integer = sizeI64(size) });
+            try tobj.put(alloc, "relative_path", .{ .string = relative_path });
+            thumbs.appendAssumeCapacity(.{ .object = tobj });
+        }
     }
     return .{ .array = thumbs };
 }
