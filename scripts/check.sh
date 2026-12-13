@@ -847,10 +847,10 @@ step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM
 # shipped profiles=null). A width-16-only or scalar-tail-only lane
 # fault would pass the host-width suite and fault the shipped
 # binary, so re-run the lane tests compiled for each shipped level.
-# x86_64-baseline binaries run anywhere; the no-vector level is
-# compiled for armv7-hardfp (and run only on a matching ARM host),
-# so on x86 hosts it is a compile check plus, where qemu-arm is
-# present, a run — never a silent skip. The lanes are integer-only
+# x86_64-baseline binaries run anywhere; each no-vector profile
+# below is compiled at its shipped CPU (and run only on a matching
+# host or under qemu), so on x86 hosts it is a compile check plus,
+# where qemu is present, a run — never a silent skip. The lanes are integer-only
 # (no float reassociation/FMA surface), so exact vs std.json is the
 # contract on every level. Mirror of the CI step in
 # .github/workflows/ci.yml (keep the two in step).
@@ -889,7 +889,7 @@ lane_level() {
 # Shipped width-16 levels: x86_64-baseline runs on this host when it
 # is x86_64; aarch64-baseline has no qemu-user on most hosts, so it
 # is compile-only here (CI aarch64 leg runs it natively) and run
-# under qemu-aarch64 when present. cortex_a7 (width 16) likewise.
+# under qemu-aarch64 when present.
 case "$(uname -m)" in
   x86_64|amd64) lane_level "x86_64 baseline width 16" x86_64-linux-musl baseline identity ;;
   *) echo "check.sh: lane x86_64 baseline width 16: not executed ($(uname -m) host); compile-only below" ;;
@@ -901,13 +901,35 @@ elif command -v qemu-aarch64-static >/dev/null 2>&1; then
 else
   lane_level "aarch64 baseline width 16" aarch64-linux-musl baseline ""
 fi
-if command -v qemu-arm >/dev/null 2>&1; then
-  lane_level "no-vector scalar tail (armv7-hardfp)" arm-linux-musleabihf "generic+has_v7+aclass+vfp3d16" qemu-arm
-elif command -v qemu-arm-static >/dev/null 2>&1; then
-  lane_level "no-vector scalar tail (armv7-hardfp)" arm-linux-musleabihf "generic+has_v7+aclass+vfp3d16" qemu-arm-static
-else
-  lane_level "no-vector scalar tail (armv7-hardfp)" arm-linux-musleabihf "generic+has_v7+aclass+vfp3d16" ""
-fi
+# Every remaining shipped profile: width-16 cortex_a7 (the primary
+# target) and the four no-vector scalar-tail profiles, each compiled
+# at its shipped CPU (scripts/build-release.sh profile table) and
+# run under qemu where present. armv7-hardfp represents the null
+# width, but a compile-only gap in another profile's lane codegen
+# (soft_float / softfp / mipsel back ends) would pass here, so none
+# is left uncompiled.
+for lane_profile in \
+  "cortex-a7 width 16|arm-linux-musleabihf|cortex_a7" \
+  "no-vector scalar tail (armv7-hardfp)|arm-linux-musleabihf|generic+has_v7+aclass+vfp3d16" \
+  "no-vector scalar tail (armv6-hardfp)|arm-linux-musleabihf|arm1176jzf_s" \
+  "no-vector scalar tail (armv7-soft)|arm-linux-musleabi|generic+has_v7+aclass+soft_float" \
+  "no-vector scalar tail (armv7-softfp)|arm-linux-musleabi|generic+has_v7+aclass+vfp3" \
+  "no-vector scalar tail (mipsel)|mipsel-linux-musleabihf|mips32r5+fp64+nan2008"
+do
+  IFS='|' read -r lane_label lane_target lane_cpu <<< "$lane_profile"
+  lane_run=""
+  case "$lane_target" in
+    arm-*)
+      if command -v qemu-arm >/dev/null 2>&1; then lane_run=qemu-arm
+      elif command -v qemu-arm-static >/dev/null 2>&1; then lane_run=qemu-arm-static
+      fi ;;
+    mipsel-*)
+      if command -v qemu-mipsel >/dev/null 2>&1; then lane_run=qemu-mipsel
+      elif command -v qemu-mipsel-static >/dev/null 2>&1; then lane_run=qemu-mipsel-static
+      fi ;;
+  esac
+  lane_level "$lane_label" "$lane_target" "$lane_cpu" "$lane_run"
+done
 unset -f lane_level
 
 step_start "every artifact compiles in Debug (float-abi probe included)"

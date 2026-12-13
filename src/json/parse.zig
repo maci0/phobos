@@ -248,7 +248,7 @@ test "long string escape lanes land on the compiled width and scalar tail" {
     // 16/32 lists cannot do so for a differently-built binary.
     const a = std.testing.allocator;
     const width = std.simd.suggestVectorLength(u8) orelse 16;
-    for ([_]u8{ 'n', '"', '\\', '/', 'b', 't', 0, 'x' }) |esc| {
+    for ([_]u8{ 'n', '"', '\\', '/', 'b', 'f', 'r', 't', 0, 'x' }) |esc| {
         for ([_]usize{ width - 1, width, width + 1, 2 * width - 1, 2 * width, 1023, 1024, 1025 }) |position| {
             // Build the wire as bytes: a.print would interpret "\b" etc.
             // in the substituted text as a format escape and drop the
