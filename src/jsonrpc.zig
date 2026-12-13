@@ -256,6 +256,14 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         // not the client's bytes (camera/ffmpeg) stay 502.
         error.PrinterNotIdle, error.PathAlreadyExists, error.UploadChanged => .{ .conflict, "Conflict" },
         error.InvalidPath, error.InvalidSnapshot, error.InvalidValue, error.InvalidUuid => .{ .bad_request, "Invalid params" },
+        // Handler-reachable client mistakes that otherwise fell through to a
+        // generic 500: oversized timelapse extra-args list, a power device
+        // whose response template yields neither on nor off, a WS-only
+        // method invoked off-WS (the transport gate normally refuses it
+        // first), and a missing command runner (503, not an internal fault).
+        error.TooManyArguments, error.InvalidTemplateResult => .{ .bad_request, "Invalid params" },
+        error.WsOnlyMethod => .{ .not_found, "Not Found" },
+        error.NoCommandRunner => .{ .service_unavailable, "Service Unavailable" },
         error.AccessDenied => .{ .forbidden, "Forbidden" },
         error.Canceled => .{ .request_timeout, "Request Canceled" },
         error.CameraOffline, error.PreviewFailed, error.InvalidTimeFormat => .{ .bad_gateway, "Bad Gateway" },
@@ -1307,6 +1315,11 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.CameraOffline, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.PreviewFailed, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.InvalidTimeFormat, .null, a)).status);
+    // Handler-reachable client mistakes must not fall through to 500.
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.TooManyArguments, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidTemplateResult, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.not_found, (try errorReply(error.WsOnlyMethod, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.service_unavailable, (try errorReply(error.NoCommandRunner, .null, a)).status);
     // Duplicate-resource creation conflicts with current state (409), like
     // PreflightRejected/PrinterBusy — not a malformed-request 400.
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.UserExists, .null, a)).status);
