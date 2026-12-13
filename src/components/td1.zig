@@ -506,6 +506,7 @@ pub const Td1Ctx = struct {
         // The serial is the map key and every lookup's identity; an empty
         // one would collide all such records under one unfindable entry.
         if (conn.serial_number.len == 0) return error.InvalidParams;
+        if (!self.conns.contains(conn.serial_number) and self.conns.count() >= max_devices) return error.ServiceUnavailable;
         const k = try self.gpa.dupe(u8, conn.serial_number);
         errdefer self.gpa.free(k);
         // serial_number must be a SEPARATE allocation from the map key — deinit
@@ -1054,6 +1055,21 @@ test "addConnection: empty serial_number rejected, leaves registry unchanged" {
     try testing.expectEqual(@as(usize, 1), ctx.conns.count());
     try testing.expect(ctx.conns.contains("SN1"));
     try testing.expect(!ctx.conns.contains(""));
+}
+
+test "addConnection caps distinct serials at max_devices" {
+    var ctx = Td1Ctx.init(testing.allocator, testing.io);
+    defer ctx.deinit();
+    for (0..max_devices) |i| {
+        var serial_buf: [16]u8 = undefined;
+        const serial = try std.fmt.bufPrint(&serial_buf, "SN-{d}", .{i});
+        try ctx.addConnection(.{ .serial_number = serial, .scan_time = "now" });
+    }
+    try testing.expectEqual(max_devices, ctx.conns.count());
+    try testing.expectError(error.ServiceUnavailable, ctx.addConnection(.{ .serial_number = "SN-over", .scan_time = "now" }));
+    // Re-adding an existing serial replaces it and stays under the cap.
+    try ctx.addConnection(.{ .serial_number = "SN-0", .scan_time = "later" });
+    try testing.expectEqual(max_devices, ctx.conns.count());
 }
 
 test "scanOnce leaves tracked devices unchanged after polling stops" {

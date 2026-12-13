@@ -10,6 +10,10 @@ const sleep = @import("../util/sleep.zig");
 const json = @import("../json/value.zig");
 const Value = std.json.Value;
 const max_user_data_bytes = 64 * 1024;
+/// Cap on configured buttons. Each live button pins a GPIO input handle
+/// plus a reader future in `start`, so the map must not grow unbounded
+/// from a fat config.
+pub const max_buttons: usize = 64;
 
 pub const Event = struct {
     elapsed_time: f64 = 0,
@@ -78,6 +82,7 @@ pub const ButtonCtx = struct {
             if (!std.mem.startsWith(u8, section, "button ")) continue;
             const name = section["button ".len..];
             if (name.len == 0 or self.buttons.contains(name)) return error.InvalidButton;
+            if (self.buttons.count() >= max_buttons) return error.InvalidButton;
             const press = cfg.get(section, "on_press");
             const release = cfg.get(section, "on_release");
             if (press == null and release == null) return error.MissingButtonTemplate;
@@ -324,6 +329,24 @@ test "button templates dispatch methods, persist user data and debounce GPIO edg
     try ctx.edge("test", true, 1.7);
     try ctx.tick(1.76, a);
     try std.testing.expectEqual(@as(i64, 2), button.user_data.object.get("count").?.integer);
+}
+
+test "configure caps buttons at max_buttons" {
+    var ctx = ButtonCtx.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    for (0..max_buttons + 1) |i| {
+        const text = try std.fmt.allocPrint(std.testing.allocator, "[button b{d}]\npin: !gpiochip0/gpio23\non_press: G28\n", .{i});
+        defer std.testing.allocator.free(text);
+        var cfg = Config.init(std.testing.allocator);
+        defer cfg.deinit();
+        try cfg.parseString(text);
+        if (i < max_buttons) {
+            try ctx.configure(&cfg);
+        } else {
+            try std.testing.expectError(error.InvalidButton, ctx.configure(&cfg));
+        }
+    }
+    try std.testing.expectEqual(max_buttons, ctx.buttons.count());
 }
 
 test "button config fails on missing templates, invalid pins and invalid timings" {

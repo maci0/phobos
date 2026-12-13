@@ -424,6 +424,12 @@ pub const WebcamCtx = struct {
     /// A stored cam with a different uid is replaced.
     pub fn addFromConfig(self: *WebcamCtx, spec: ConfigCam) !void {
         if (spec.name.len == 0 or spec.stream_url.len == 0) return error.InvalidParams;
+        // New config names count against the same cap as POST/DB cams;
+        // replacements (same name, or a DB cam hidden by this one) reuse
+        // the slot. Without this a config with thousands of `[webcam …]`
+        // sections grows `cams`/`order` past max_webcams at startup.
+        const replacing = self.findByName(spec.name) != null;
+        if (!replacing and self.cams.count() >= max_webcams) return error.ServiceUnavailable;
         const gpa = self.gpa;
         var uid_buf: [36]u8 = undefined;
         const namespace = if (self.instance_uuid.len == 0) "00000000000000000000000000000000" else self.instance_uuid;
@@ -1225,6 +1231,27 @@ test "webcam POST create is capped at max_webcams" {
     }
     try testing.expectEqual(max_webcams, ctx.cams.count());
     try testing.expectError(error.ServiceUnavailable, handleWebcamPost(@ptrCast(&ctx), try mkParams(a, "{\"name\":\"overflow\",\"stream_url\":\"http://localhost/stream\"}"), a));
+    try testing.expectEqual(max_webcams, ctx.cams.count());
+}
+
+test "addFromConfig is capped at max_webcams, replacements still work" {
+    const ctx_alloc = std.heap.smp_allocator;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var nb: NullBus = undefined;
+    nb.init(ctx_alloc);
+    var ctx = try WebcamCtx.init(ctx_alloc, std.testing.io, NullDS.dataStore(), &nb.bus);
+    defer ctx.deinit();
+    for (0..max_webcams) |i| {
+        const name = try a.print("cam{d}", .{i});
+        try ctx.addFromConfig(.{ .name = name, .stream_url = "http://localhost/stream" });
+    }
+    try testing.expectEqual(max_webcams, ctx.cams.count());
+    try testing.expectError(error.ServiceUnavailable, ctx.addFromConfig(.{ .name = "overflow", .stream_url = "http://localhost/stream" }));
+    try testing.expectEqual(max_webcams, ctx.cams.count());
+    // Same-name re-add is an early no-op and must not trip the cap.
+    try ctx.addFromConfig(.{ .name = "cam0", .stream_url = "http://localhost/stream" });
     try testing.expectEqual(max_webcams, ctx.cams.count());
 }
 
