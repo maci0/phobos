@@ -795,6 +795,26 @@ const GenericRequest = struct {
         }
     }
 
+    /// Free a setter-owned url, sparing the borrowed default url (initial
+    /// value / reset target). In production self.alloc is a fixed buffer
+    /// (genericRequest) whose free is a no-op; in tests the same alloc
+    /// owns the slice and needs the free on replacement.
+    fn freeOwnedUrl(self: *GenericRequest) void {
+        if (self.url.ptr != self.default_url.ptr) self.alloc.free(self.url);
+    }
+
+    fn setUrl(self: *GenericRequest, url: []const u8) !void {
+        const owned = try self.alloc.dupe(u8, url);
+        self.freeOwnedUrl();
+        self.url = owned;
+    }
+
+    fn setPayload(self: *GenericRequest, payload: ?[]const u8) !void {
+        const owned = if (payload) |p| try self.alloc.dupe(u8, p) else null;
+        if (self.payload) |old| self.alloc.free(old);
+        self.payload = owned;
+    }
+
     fn marker(self: *const GenericRequest, alloc: std.mem.Allocator) !std.json.Value {
         var object: std.json.ObjectMap = .empty;
         try object.put(alloc, "__native", .{ .string = "response" });
@@ -824,8 +844,16 @@ const GenericRequest = struct {
         if (std.mem.eql(u8, name, "http_request.send")) {
             if (args.len != 0) return error.EvalError;
             if (kwargs.get("method")) |value| self.method = std.meta.stringToEnum(std.http.Method, if (value == .string) value.string else return error.EvalError) orelse return error.EvalError;
-            if (kwargs.get("url")) |value| self.url = try self.alloc.dupe(u8, if (value == .string) value.string else return error.EvalError);
-            if (kwargs.get("body")) |value| self.payload = if (value == .null) null else if (value == .string) try self.alloc.dupe(u8, value.string) else try std.json.Stringify.valueAlloc(self.alloc, value, .{});
+            if (kwargs.get("url")) |value| try self.setUrl(if (value == .string) value.string else return error.EvalError);
+            if (kwargs.get("body")) |value| {
+                if (value == .string) try self.setPayload(value.string) else if (value == .null) try self.setPayload(null) else {
+                    // Non-string body: serialized JSON. Free the old payload
+                    // only after the new one is built.
+                    const serialized = try std.json.Stringify.valueAlloc(self.alloc, value, .{});
+                    if (self.payload) |old| self.alloc.free(old);
+                    self.payload = serialized;
+                }
+            }
             self.send() catch |err| {
                 self.failure = err;
                 return error.EvalError;
@@ -841,16 +869,20 @@ const GenericRequest = struct {
             self.method = std.meta.stringToEnum(std.http.Method, args[0].string) orelse return error.EvalError;
         } else if (std.mem.eql(u8, name, "http_request.set_url")) {
             if (args.len != 1 or args[0] != .string) return error.EvalError;
-            self.url = try self.alloc.dupe(u8, args[0].string);
+            try self.setUrl(args[0].string);
         } else if (std.mem.eql(u8, name, "http_request.set_body")) {
             if (args.len != 1) return error.EvalError;
-            self.payload = if (args[0] == .null) null else if (args[0] == .string) try self.alloc.dupe(u8, args[0].string) else try std.json.Stringify.valueAlloc(self.alloc, args[0], .{});
+            if (args[0] == .string) try self.setPayload(args[0].string) else if (args[0] == .null) try self.setPayload(null) else {
+                const serialized = try std.json.Stringify.valueAlloc(self.alloc, args[0], .{});
+                if (self.payload) |old| self.alloc.free(old);
+                self.payload = serialized;
+            }
         } else if (std.mem.eql(u8, name, "http_request.add_header")) {
             if (args.len != 2 or args[0] != .string or args[1] != .string) return error.EvalError;
             try self.addHeader(args[0].string, args[1].string);
         } else if (std.mem.eql(u8, name, "http_request.set_headers")) {
             if (args.len != 1 or args[0] != .object) return error.EvalError;
-            self.headers.clearRetainingCapacity();
+            self.clearHeaders();
             var it = args[0].object.iterator();
             while (it.next()) |entry| {
                 if (entry.value_ptr.* != .string) return error.EvalError;
@@ -858,11 +890,21 @@ const GenericRequest = struct {
             }
         } else if (std.mem.eql(u8, name, "http_request.reset")) {
             self.method = .GET;
+            self.freeOwnedUrl();
             self.url = self.default_url;
+            if (self.payload) |old| self.alloc.free(old);
             self.payload = null;
-            self.headers.clearRetainingCapacity();
+            self.clearHeaders();
         } else return error.EvalError;
         return .null;
+    }
+
+    fn clearHeaders(self: *GenericRequest) void {
+        for (self.headers.items) |h| {
+            self.alloc.free(h.name);
+            self.alloc.free(h.value);
+        }
+        self.headers.clearRetainingCapacity();
     }
 
     fn addHeader(self: *GenericRequest, name: []const u8, value: []const u8) templates.RenderError!void {
@@ -2623,6 +2665,40 @@ test "request template method calls cannot retain more than the request memory b
     const source = try a.print("{{% for i in range(1000) %}}{{% do http_request.set_url('{s}') %}}{{% endfor %}}", .{target});
     try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = "invalid", .request_template = source, .response_template = "on" });
     try testing.expectError(error.OutOfMemory, ctx.genericRequest(a, "plug", "on"));
+}
+
+test "generic request setters free replaced url, payload and headers" {
+    // Testing allocator catches a missing free on replace/reset/clear:
+    // leaked dupes surface as leak reports at scope exit.
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    const a = testing.allocator;
+    var request: GenericRequest = .{ .ctx = &ctx, .alloc = a, .url = "http://device/on", .default_url = "http://device/on" };
+    defer {
+        if (request.url.ptr != request.default_url.ptr) a.free(request.url);
+        if (request.payload) |p| a.free(p);
+        for (request.headers.items) |h| {
+            a.free(h.name);
+            a.free(h.value);
+        }
+        request.headers.deinit(a);
+    }
+    _ = try GenericRequest.call(&request, "http_request.set_url", &.{.{ .string = "http://device/other" }}, .empty, a);
+    _ = try GenericRequest.call(&request, "http_request.set_url", &.{.{ .string = "http://device/third" }}, .empty, a);
+    _ = try GenericRequest.call(&request, "http_request.set_body", &.{.{ .string = "one" }}, .empty, a);
+    _ = try GenericRequest.call(&request, "http_request.set_body", &.{.{ .string = "two" }}, .empty, a);
+    try request.addHeader("x-one", "1");
+    try request.addHeader("x-two", "2");
+    _ = try GenericRequest.call(&request, "http_request.reset", &.{}, .empty, a);
+    try testing.expectEqualStrings("http://device/on", request.url);
+    try testing.expect(request.payload == null);
+    try testing.expectEqual(@as(usize, 0), request.headers.items.len);
+    try request.addHeader("x-three", "3");
+    var object: std.json.ObjectMap = .empty;
+    defer object.deinit(a);
+    try object.put(a, "x-four", .{ .string = "4" });
+    _ = try GenericRequest.call(&request, "http_request.set_headers", &.{.{ .object = object }}, .empty, a);
+    try testing.expectEqual(@as(usize, 1), request.headers.items.len);
 }
 
 test "fuzz generic request wrapper rejects unsafe header bytes" {

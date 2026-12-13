@@ -200,7 +200,9 @@ pub const Timelapse = struct {
         if (std.mem.find(u8, s.snapshoturl, "://") == null)
             s.snapshoturl = try a.print("http://localhost{s}{s}", .{ if (std.mem.startsWith(u8, s.snapshoturl, "/")) "" else "/", s.snapshoturl });
         try validate(s);
-        self.ffmpeg = try self.gpa.dupe(u8, cfg.get("timelapse", "ffmpeg_binary_path") orelse blk: {
+        // configure can re-run (config reload / tests): free the previous
+        // owned dupe before replacing it, else each call leaks one path.
+        const ffmpeg_owned = try self.gpa.dupe(u8, cfg.get("timelapse", "ffmpeg_binary_path") orelse blk: {
             // No configured path: prefer PATH-resolved bare `ffmpeg`
             // (honours a custom PATH prefix, e.g. /usr/local/bin).
             // Only when PATH lookup fails fall back to well-known
@@ -225,7 +227,14 @@ pub const Timelapse = struct {
             }
             break :blk self.ffmpeg;
         });
+        if (self.ffmpeg_owned) self.gpa.free(self.ffmpeg);
+        self.ffmpeg = ffmpeg_owned;
         self.ffmpeg_owned = true;
+        errdefer {
+            self.gpa.free(self.ffmpeg);
+            self.ffmpeg = "ffmpeg";
+            self.ffmpeg_owned = false;
+        }
         if (cfg.get("timelapse", "render_timeout") != null) self.render_timeout = try cfg.getFloat("timelapse", "render_timeout");
         if (!std.math.isFinite(self.render_timeout) or self.render_timeout <= 0 or self.render_timeout > max_render_seconds) return error.InvalidConfig;
         const frame = try expandedPath(a, cfg.get("timelapse", "frame_path") orelse "/tmp/timelapse/", datadir, home);
