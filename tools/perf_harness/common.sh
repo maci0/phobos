@@ -18,6 +18,11 @@ while [[ ! -f "$PERF_ROOT/build.zig.zon" ]]; do
     PERF_ROOT=$(dirname -- "$PERF_ROOT")
 done
 cd -- "$PERF_ROOT" || exit
+# Hermetic global cache (see scripts/build-release.sh): `zig build` in
+# 0.17.1 has no --global-cache-dir; timing builds must not read/write
+# the ambient ~/.cache/zig. Honor a caller-pinned XDG_CACHE_HOME.
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
+mkdir -p -- "$XDG_CACHE_HOME"
 
 PERF_CHILDREN=()
 PERF_STOP_TIMEOUT_SECONDS=5

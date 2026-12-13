@@ -13,6 +13,8 @@ export LC_ALL=C
 export TZ=UTC
 # dash/sh has no pipefail; check each pipeline stage via temp files so a
 # failed attack/report cannot masquerade as a successful comparison.
+# Every pipeline here already checks its stages explicitly, so dash's
+# missing pipefail cannot hide a failed stage.
 A="${1:?usage: compare.sh hostA:portA labelA hostB:portB labelB [rate] [dur]}"
 LA="${2:?provide labelA}"; B="${3:?provide hostB:portB}"; LB="${4:?provide labelB}"
 RATE="${5:-200}"; DUR="${6:-15s}"

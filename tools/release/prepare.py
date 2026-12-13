@@ -6,12 +6,43 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
 import subprocess
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
+
+
+def _epoch() -> int:
+    """SOURCE_DATE_EPOCH if set (validated), else 0.
+
+    Unset means a fixed epoch (not HEAD time) so two prepare runs
+    from different checkouts/times produce byte-identical bundles
+    and identical file mtimes; CI sets it via build-release.sh.
+    """
+    raw = os.environ.get("SOURCE_DATE_EPOCH")
+    if raw is None or raw == "":
+        return 0
+    if not raw.isdigit():
+        raise ValueError(f"SOURCE_DATE_EPOCH must be a non-negative integer (got {raw!r})")
+    return int(raw)
+
+
+def _zip_datetime(epoch: int) -> tuple[int, int, int, int, int, int]:
+    # ZIP stores local time with 2-second granularity, range 1980-2107;
+    # clamp the epoch into range so an out-of-range value cannot fail.
+    clamped = min(max(epoch, 0), 4102444799)  # 2099-12-31T23:59:59Z
+    dt = datetime.fromtimestamp(clamped, tz=timezone.utc)
+    if dt.year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second - dt.second % 2)
+
+
+def _normalize_mtime(path: Path, epoch: int) -> None:
+    os.utime(path, (epoch, epoch))
 
 
 def project_root(start: Path) -> Path:
@@ -24,7 +55,7 @@ def project_root(start: Path) -> Path:
 def package_version(root: Path) -> str:
     match = re.search(
         r'^\s*\.version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"',
-        (root / "build.zig.zon").read_text(),
+        (root / "build.zig.zon").read_text(encoding="utf-8"),
         re.MULTILINE,
     )
     if match is None:
@@ -50,7 +81,7 @@ def release_notes(root: Path, version: str, repository: str) -> str:
         relative = resolved.relative_to(root.resolve()).as_posix()
         return f"](https://github.com/{repository}/blob/v{version}/{relative}{separator}{fragment})"
 
-    return re.sub(r"\]\(([^)]+)\)", absolute_link, notes.read_text())
+    return re.sub(r"\]\(([^)]+)\)", absolute_link, notes.read_text(encoding="utf-8"))
 
 
 def package_zip(
@@ -80,15 +111,18 @@ def package_zip(
         ".version": (("v" + version + "\n").encode(), 0o644),
         "LICENSE": (sqlite_notice(root), 0o644),
     }
+    epoch = _epoch()
     with zipfile.ZipFile(
         destination, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9
     ) as archive:
         for name, (content, mode) in entries.items():
-            entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            entry = zipfile.ZipInfo(name, date_time=_zip_datetime(epoch))
             entry.create_system = 3
             entry.external_attr = (stat.S_IFREG | mode) << 16
             entry.compress_type = zipfile.ZIP_DEFLATED
             archive.writestr(entry, content)
+    destination.chmod(0o644)
+    _normalize_mtime(destination, epoch)
     return destination
 
 
@@ -136,7 +170,7 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
     match = re.search(r'#define SQLITE_VERSION\s+"([^"]+)"', header)
     if match is None:
         raise ValueError("sqlite version not found in vendored header")
-    for line in (root / "vendor/sqlite/SHA256SUMS").read_text().splitlines():
+    for line in (root / "vendor/sqlite/SHA256SUMS").read_text(encoding="utf-8").splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[1] == "sqlite3.c":
             return match.group(1), parts[0]
@@ -146,7 +180,7 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
 def zig_toolchain_version(root: Path) -> str:
     match = re.search(
         r"^\s*\.minimum_zig_version\s*=\s*\"([^\"]+)\"",
-        (root / "build.zig.zon").read_text(),
+        (root / "build.zig.zon").read_text(encoding="utf-8"),
         re.MULTILINE,
     )
     if match is None:
@@ -236,6 +270,7 @@ def sbom_document(
 
 
 def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
+    epoch = _epoch()
     if not output.resolve().is_relative_to((root / ".scratch").resolve()):
         raise ValueError("output must be inside project .scratch")
     version = package_version(root)
@@ -256,7 +291,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
     seen = set()
     for profile in profiles:
         directory = source / f"release-{profile}"
-        with (directory / "profiles.tsv").open() as stream:
+        with (directory / "profiles.tsv").open(encoding="utf-8") as stream:
             entries = list(csv.DictReader(stream, delimiter="\t"))
         if len(entries) != 1 or entries[0].get("profile") != profile:
             raise ValueError(f"incorrect profile metadata: {profile}")
@@ -270,7 +305,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         seen.add(asset)
         match = re.fullmatch(
             r"([0-9a-f]{64})  " + re.escape(asset) + r"\n?",
-            (directory / "SHA256SUMS").read_text(),
+            (directory / "SHA256SUMS").read_text(encoding="utf-8"),
         )
         with (directory / asset).open("rb") as stream:
             actual = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -280,9 +315,11 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         if not buildinfo_path.is_file():
             raise ValueError(f"missing buildinfo.txt: {profile}")
         buildinfo_sections.append(
-            f"[{profile}]\n{buildinfo_path.read_text().rstrip()}\n"
+            f"[{profile}]\n{buildinfo_path.read_text(encoding='utf-8').rstrip()}\n"
         )
         shutil.copyfile(directory / asset, output / asset)
+        (output / asset).chmod(0o755)
+        _normalize_mtime(output / asset, epoch)
         checksums.append(f"{actual}  {asset}\n")
         asset_hashes[asset] = actual
         zipped = package_zip(root, output / asset, output, version, repository)
@@ -296,12 +333,14 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
     # alongside them (and inside SHA256SUMS/SBOM like every other asset).
     notice = output / f"phobos-v{version}-LICENSE.txt"
     notice.write_bytes(sqlite_notice(root))
+    notice.chmod(0o644)
+    _normalize_mtime(notice, epoch)
     with notice.open("rb") as stream:
         notice_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     checksums.append(f"{notice_hash}  {notice.name}\n")
     asset_hashes[notice.name] = notice_hash
-    (output / "SHA256SUMS").write_text("".join(checksums))
-    with (output / "profiles.tsv").open("w") as stream:
+    (output / "SHA256SUMS").write_text("".join(checksums), encoding="utf-8")
+    with (output / "profiles.tsv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(
             stream,
             fieldnames=["profile", "target", "cpu", "c_softfp", "asset"],
@@ -311,11 +350,23 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         writer.writeheader()
         writer.writerows(metadata)
     sbom = sbom_document(root, version, asset_hashes, repository)
-    (output / "buildinfo.txt").write_text("\n".join(buildinfo_sections) + "\n")
-    (output / "release-notes.md").write_text(notes)
-    (output / "sbom.cdx.json").write_text(
-        json.dumps(sbom, indent=2, sort_keys=True) + "\n"
+    (output / "buildinfo.txt").write_text(
+        "\n".join(buildinfo_sections) + "\n", encoding="utf-8"
     )
+    (output / "release-notes.md").write_text(notes, encoding="utf-8")
+    (output / "sbom.cdx.json").write_text(
+        json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    for name in (
+        "SHA256SUMS",
+        "profiles.tsv",
+        "buildinfo.txt",
+        "release-notes.md",
+        "sbom.cdx.json",
+    ):
+        p = output / name
+        p.chmod(0o644)
+        _normalize_mtime(p, epoch)
 
 
 def main() -> None:

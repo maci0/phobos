@@ -9,6 +9,12 @@ while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
     BUILD_ROOT=$(dirname -- "$BUILD_ROOT")
 done
 cd -- "$BUILD_ROOT"
+# Hermetic global cache (see scripts/build-release.sh): `zig build` in
+# 0.17.1 has no --global-cache-dir, so point XDG_CACHE_HOME at a
+# checkout-local dir instead of the ambient ~/.cache/zig. Honor a
+# caller-pinned XDG_CACHE_HOME.
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
+mkdir -p -- "$XDG_CACHE_HOME"
 # Preflight: name the problem instead of failing mid-compile (see CONTRIBUTING.md).
 command -v "${ZIG:-zig}" >/dev/null 2>&1 || { echo "test.sh: zig not found. Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain into this checkout: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"." >&2; exit 1; }
 zig_version=$("${ZIG:-zig}" version)

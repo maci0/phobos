@@ -130,6 +130,12 @@ jobs:
         name: JSON lanes at shipped baseline width
         run: |
           set -o pipefail
+          # Hermetic global cache: zig test's --global-cache-dir covers
+          # the compile; the lane binary's own runtime uses no cache,
+          # but pin XDG_CACHE_HOME too so a future runner cache cannot
+          # silently become ambient host state.
+          export XDG_CACHE_HOME="$PWD/.scratch/zig-global-cache"
+          mkdir -p -- "$XDG_CACHE_HOME"
           for lane_test in src/json/value.zig src/json/parse.zig; do
             # zig test builds into the local cache, never zig-out/, so it
             # cannot overwrite the installed binary; --test-no-exec +

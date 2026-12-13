@@ -46,6 +46,10 @@ zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || { echo "coverage.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
 
 echo "==> Building phobos..."
+# Hermetic global cache (see scripts/build-release.sh): `zig build` in
+# 0.17.1 has no --global-cache-dir; keep the global cache checkout-local.
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${REPO_ROOT}/.scratch/zig-global-cache}"
+mkdir -p -- "$XDG_CACHE_HOME"
 # No -j cap: zig defaults to all cores (see scripts/check.sh rationale).
 mkdir -p "${BUILD_PREFIX}"
 (cd "${REPO_ROOT}" && "${ZIG}" build --seed=0 --cache-dir "${REPO_ROOT}/.scratch/zig-cache" -Doptimize=Debug --prefix "${BUILD_PREFIX}")

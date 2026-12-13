@@ -195,7 +195,10 @@ done
 # It must also carry --seed=0 and the hermetic .scratch cache, like
 # test.sh/build-release.sh: without --cache-dir the build reads and
 # writes the ambient ~/.cache/zig, so a stale entry changes what is
-# measured and CI/local figures diverge for no recorded reason.
+# measured and CI/local figures diverge for no recorded reason. The
+# same applies to the global cache: `zig build` in 0.17.1 has no
+# --global-cache-dir, so timing scripts must also pin
+# XDG_CACHE_HOME checkout-locally (via common.sh, like LC_ALL/TZ).
 # Fail closed on zero matched lines: a script whose build line the
 # pattern misses (renamed variable, split line) must not pass over
 # zero lines — the same silent-pass shape as an empty glob above.
@@ -234,9 +237,11 @@ for script in "${TIMING_SCRIPTS[@]}"; do
     if rg -q -- 'common\.sh' "$script"; then
         rg -q -- 'export LC_ALL=C' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin LC_ALL=C (timing builds inherit host locale)"
         rg -q -- 'export TZ=UTC' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin TZ=UTC (timing builds inherit host timezone)"
+        rg -q -- 'XDG_CACHE_HOME=.*\.scratch/zig-global-cache' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin a checkout-local XDG_CACHE_HOME (timing builds read/write the ambient ~/.cache/zig global cache)"
     else
         rg -q -- 'export LC_ALL=C' "$script" || fail "$script does not pin LC_ALL=C and does not source common.sh"
         rg -q -- 'export TZ=UTC' "$script" || fail "$script does not pin TZ=UTC and does not source common.sh"
+        rg -q -- 'XDG_CACHE_HOME=.*\.scratch/zig-global-cache' "$script" || fail "$script does not pin a checkout-local XDG_CACHE_HOME and does not source common.sh"
     fi
 done
 
