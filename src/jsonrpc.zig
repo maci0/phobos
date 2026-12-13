@@ -32,6 +32,10 @@ pub const method_key = "_method";
 pub const current_user_key = "_current_user";
 pub const current_ip_key = "_remote_ip";
 pub const connection_key = "_connection_id";
+/// HTTP `Idempotency-Key` header value, injected by the HTTP transport so
+/// handlers with a dedup ledger (job_queue post_job) can suppress a retry
+/// after a lost response. Client-supplied values are stripped.
+pub const idempotency_key_key = "_idempotency_key";
 
 pub const Entry = struct {
     ctx: *anyopaque,
@@ -51,6 +55,9 @@ pub const Caller = struct {
     user: ?[]const u8 = null,
     /// Client address, injected as `_remote_ip` for access.* methods.
     remote_ip: ?[]const u8 = null,
+    /// HTTP `Idempotency-Key` header, injected as `_idempotency_key`.
+    /// Null on WS/MQTT/internal transports (those carry job_ids in-body).
+    idempotency_key: ?[]const u8 = null,
     /// No authenticated user: `auth_required` methods answer "Unauthorized".
     /// Default derived from `transport` at the caller sites that omit it:
     /// MQTT carries no credentials, so its callers must not default to trusted.
@@ -407,7 +414,7 @@ pub fn requestParams(
         var it = s.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*;
-            if (std.mem.eql(u8, k, method_key) or std.mem.eql(u8, k, current_user_key) or std.mem.eql(u8, k, current_ip_key) or std.mem.eql(u8, k, connection_key)) continue;
+            if (std.mem.eql(u8, k, method_key) or std.mem.eql(u8, k, current_user_key) or std.mem.eql(u8, k, current_ip_key) or std.mem.eql(u8, k, connection_key) or std.mem.eql(u8, k, idempotency_key_key)) continue;
             obj.putAssumeCapacity(k, e.value_ptr.*);
         }
     }
@@ -417,6 +424,7 @@ pub fn requestParams(
         if (caller.user) |u| try obj.put(alloc, current_user_key, .{ .string = u });
         if (caller.remote_ip) |ip| try obj.put(alloc, current_ip_key, .{ .string = ip });
     }
+    if (caller.idempotency_key) |k| try obj.put(alloc, idempotency_key_key, .{ .string = k });
     return .{ .object = obj };
 }
 
@@ -1205,7 +1213,7 @@ test "fuzz requestParams never keeps a client-supplied transport key" {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            const keys = [_][]const u8{ method_key, current_user_key, current_ip_key, connection_key, "x", "" };
+            const keys = [_][]const u8{ method_key, current_user_key, current_ip_key, connection_key, idempotency_key_key, "x", "" };
             var src: std.json.ObjectMap = .empty;
             for (0..smith.valueRangeAtMostWithHash(u8, 0, 8, 0)) |i| {
                 const k = keys[smith.valueRangeAtMostWithHash(u8, 0, keys.len - 1, @intCast(i + 1))];
@@ -1214,7 +1222,7 @@ test "fuzz requestParams never keeps a client-supplied transport key" {
             const identity = smith.valueRangeAtMostWithHash(u8, 0, 1, 99) == 1;
             const kinds = std.enums.values(TransportType);
             const kind = kinds[smith.valueRangeAtMostWithHash(u8, 0, kinds.len - 1, 98)];
-            const params = try requestParams(a, src, .GET, .{ .user = "u", .transport = kind, .connection_id = 7 }, identity);
+            const params = try requestParams(a, src, .GET, .{ .user = "u", .transport = kind, .connection_id = 7, .idempotency_key = "hdr-key" }, identity);
             const o = params.object;
             try std.testing.expectEqualStrings("GET", o.get(method_key).?.string);
             if (o.get(current_user_key)) |u| try std.testing.expectEqualStrings("u", u.string);
@@ -1223,6 +1231,7 @@ test "fuzz requestParams never keeps a client-supplied transport key" {
                 try std.testing.expectEqual(@as(i64, 7), o.get(connection_key).?.integer);
             } else try std.testing.expect(o.get(connection_key) == null);
             try std.testing.expectEqual(identity, o.get(current_user_key) != null);
+            try std.testing.expectEqualStrings("hdr-key", o.get(idempotency_key_key).?.string);
         }
     }.run, .{});
 }

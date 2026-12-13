@@ -607,11 +607,25 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // Optional client idempotency keys, one per filename. A retry after a
     // lost response re-sends the same keys; without this it enqueues (and
     // eventually prints) a second copy. Absent keys keep Moonraker behavior.
-    const client_ids = try webreq.optionalList(alloc, params, "job_ids");
+    var client_ids = try webreq.optionalList(alloc, params, "job_ids");
     if (client_ids) |ids| {
         if (ids.len != files.len) return error.InvalidParams;
         for (ids) |id| {
             if (id.len == 0) return error.InvalidParams;
+        }
+    } else if (webreq.optional([]const u8, params, "_idempotency_key") catch null) |op_key| {
+        // HTTP Idempotency-Key header (injected by transport): a retry of
+        // the whole request reuses one key per file, scoped by filename
+        // index, so the bounded post_keys ledger suppresses the replay.
+        // job_ids in-body takes precedence when present.
+        if (op_key.len != 0) {
+            var derived: std.ArrayList([]const u8) = .empty;
+            defer derived.deinit(alloc);
+            try derived.ensureTotalCapacity(alloc, files.len);
+            for (files, 0..) |file, idx| {
+                derived.appendAssumeCapacity(try alloc.print("{s}:{d}:{s}", .{ op_key, idx, file }));
+            }
+            client_ids = derived.toOwnedSlice(alloc) catch return error.OutOfMemory;
         }
     }
 
@@ -1096,6 +1110,42 @@ test "handlePostJob: replay with same client job_ids does not re-enqueue" {
     // Mismatched job_ids length is rejected, queue unchanged.
     try testing.expectError(error.InvalidParams, handlePostJob(@ptrCast(&ctx), try mkParams(a, "{\"filenames\":[\"a.gcode\"],\"job_ids\":[\"x\",\"y\"]}"), a));
     try testing.expectEqual(@as(usize, 3), ctx.jobs.items.len);
+}
+
+test "handlePostJob: Idempotency-Key replay does not re-enqueue" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(std.testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try JobQueueCtx.init(a, std.testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+
+    // HTTP transport injects the header as _idempotency_key; a lost-response
+    // retry with the same header must not enqueue (or print) a second copy.
+    const p = try mkParams(a, "{\"filenames\":[\"a.gcode\",\"b.gcode\"],\"_idempotency_key\":\"op-9\"}");
+    _ = try handlePostJob(@ptrCast(&ctx), p, a);
+    try testing.expectEqual(@as(usize, 2), ctx.jobs.items.len);
+    const retry = try handlePostJob(@ptrCast(&ctx), p, a);
+    try testing.expectEqual(@as(usize, 2), ctx.jobs.items.len);
+    try testing.expectEqual(@as(usize, 2), retry.object.get("queued_jobs").?.array.items.len);
+    // A different key is a new logical operation and enqueues again.
+    const p2 = try mkParams(a, "{\"filenames\":[\"a.gcode\"],\"_idempotency_key\":\"op-10\"}");
+    _ = try handlePostJob(@ptrCast(&ctx), p2, a);
+    try testing.expectEqual(@as(usize, 3), ctx.jobs.items.len);
+    // Client-supplied job_ids keep precedence over the header-derived keys.
+    const p3 = try mkParams(a, "{\"filenames\":[\"a.gcode\"],\"job_ids\":[\"fresh-1\"],\"_idempotency_key\":\"other\"}");
+    _ = try handlePostJob(@ptrCast(&ctx), p3, a);
+    try testing.expectEqual(@as(usize, 4), ctx.jobs.items.len);
+    // The header-derived key shares the job_ids ledger: replaying its
+    // derived form as an in-body job_id is also suppressed.
+    const p4 = try mkParams(a, "{\"filenames\":[\"a.gcode\"],\"job_ids\":[\"op-9:0:a.gcode\"]}");
+    _ = try handlePostJob(@ptrCast(&ctx), p4, a);
+    try testing.expectEqual(@as(usize, 4), ctx.jobs.items.len);
 }
 
 test "enqueue hook sees committed jobs without holding the jobs mutex" {

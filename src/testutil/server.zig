@@ -310,6 +310,11 @@ pub const TestServer = struct {
         return self.request(alloc, .POST, path, body);
     }
 
+    /// POST with extra request headers (e.g. Idempotency-Key).
+    pub fn postJsonWithHeaders(self: *TestServer, alloc: std.mem.Allocator, path: []const u8, body: []const u8, headers: []const std.http.Header) ![]u8 {
+        return self.requestHeaders(alloc, .POST, path, body, headers);
+    }
+
     /// Upload a file via POST /server/files/upload using a multipart/form-data
     /// body. `root`/`dir` are optional form fields; `filename` and `contents`
     /// are the file part. Returns the owned response body.
@@ -1303,6 +1308,36 @@ test "files: print upload queues while busy and supports a print field after the
             std.mem.find(u8, frame.data, "next.gcode") != null) notified = true;
     }
     try std.testing.expect(notified);
+}
+
+test "job_queue: HTTP Idempotency-Key replay does not re-enqueue" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    const up = try ts.uploadFile(alloc, "gcodes", null, "a.gcode", "G28\n");
+    defer alloc.free(up);
+    const hdrs = [_]std.http.Header{.{ .name = "Idempotency-Key", .value = "wire-op-1" }};
+    const body = "{\"filenames\":[\"a.gcode\"]}";
+    const first = try ts.postJsonWithHeaders(alloc, "/server/job_queue/job", body, &hdrs);
+    defer alloc.free(first);
+    const retry = try ts.postJsonWithHeaders(alloc, "/server/job_queue/job", body, &hdrs);
+    defer alloc.free(retry);
+    const queue = try ts.get(alloc, "/server/job_queue/status");
+    defer alloc.free(queue);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, queue, .{});
+    defer parsed.deinit();
+    const jobs = parsed.value.object.get("result").?.object.get("queued_jobs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), jobs.len);
+    // A client-supplied _idempotency_key in the body is stripped by the
+    // transport: without the header the same body enqueues again.
+    const forged = "{\"filenames\":[\"a.gcode\"],\"_idempotency_key\":\"wire-op-1\"}";
+    const third = try ts.postJson(alloc, "/server/job_queue/job", forged);
+    defer alloc.free(third);
+    const queue2 = try ts.get(alloc, "/server/job_queue/status");
+    defer alloc.free(queue2);
+    const parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, queue2, .{});
+    defer parsed2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed2.value.object.get("result").?.object.get("queued_jobs").?.array.items.len);
 }
 
 test "files: a rejected print start can be queued and invalid print flags are rejected" {

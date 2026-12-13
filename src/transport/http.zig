@@ -143,6 +143,8 @@ pub const HttpCreds = struct {
     x_forwarded_for: ?[]const u8 = null,
     /// `Origin` header, else `Sec-WebSocket-Origin`.
     origin: ?[]const u8 = null,
+    /// `Idempotency-Key` header. Empty value is treated as absent.
+    idempotency_key: ?[]const u8 = null,
     host: ?[]const u8 = null,
 };
 
@@ -316,7 +318,7 @@ pub fn handleRedirect(target: []const u8, body: []const u8, alloc: std.mem.Alloc
 /// with auth optional; without a user, `auth_required` methods answer -32602
 /// "Unauthorized". An invalid JWT or API key is a 401 for the whole request.
 fn handleJsonRpc(srv: *Server, transport: TransportType, body: []const u8, creds: HttpCreds, alloc: std.mem.Allocator) !Response {
-    var caller: jsonrpc.Caller = .{ .transport = transport, .remote_ip = creds.remote_ip, .trusted = srv.auth == null };
+    var caller: jsonrpc.Caller = .{ .transport = transport, .remote_ip = creds.remote_ip, .idempotency_key = creds.idempotency_key, .trusted = srv.auth == null };
     if (srv.auth != null and transport != .INTERNAL) switch (authenticate(srv, transport, creds, alloc, false)) {
         .user => |u| caller.user = u,
         .anonymous => caller.need_auth = true,
@@ -392,7 +394,7 @@ pub fn handleParsed(
     // same as Moonraker. The handler would otherwise answer 500.
     if (!routeHasTransport(route, .HTTP)) return errorResponse(alloc, .not_found, "Not Found");
 
-    var caller: jsonrpc.Caller = .{ .transport = transport, .remote_ip = creds.remote_ip };
+    var caller: jsonrpc.Caller = .{ .transport = transport, .remote_ip = creds.remote_ip, .idempotency_key = creds.idempotency_key };
     switch (authenticate(srv, transport, creds, alloc, route.auth_required)) {
         .user => |u| caller.user = u,
         .anonymous => {},
@@ -1017,6 +1019,8 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             if (creds.origin == null) creds.origin = try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
             creds.host = try alloc.dupe(u8, h.value);
+        } else if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key")) {
+            if (h.value.len != 0) creds.idempotency_key = try alloc.dupe(u8, h.value);
         }
     }
 
