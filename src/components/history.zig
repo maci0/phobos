@@ -466,7 +466,7 @@ pub const HistoryCtx = struct {
             try o.put(alloc, "name", .{ .string = f.name });
             if (f.strategy == .collect) {
                 var values: std.json.Array = .init(alloc);
-                if (f.collected) |items| for (items[0..f.collected_count]) |value| try values.append(.{ .float = value });
+                if (f.collected) |items| for (items[0..f.collected_count]) |value| try values.append(.{ .float = auxRounded(value, f.options.precision) });
                 try o.put(alloc, "value", .{ .array = values });
             } else {
                 const value: std.json.Value = if (!f.has_value and f.strategy == .basic) .null else .{ .float = auxRounded(f.jobValue(), f.options.precision) };
