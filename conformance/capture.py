@@ -109,15 +109,28 @@ class OracleCapture:
         # Ensure Moonraker writes its log somewhere isolated.
         log_path = self.workdir / "moonraker.log"
 
-        # Use `uv run` so Moonraker's Python dependencies are available without
-        # requiring a system-wide installation. The --with pin matches the
-        # version in Moonraker's lockfile at the vendored commit (73e8d79);
-        # bump it with that checkout, never leave it floating.
+        # Run Moonraker with its own locked environment directly, like
+        # tools/perf_harness/bench_local.sh: bare `uv run` (even with a
+        # --with pin) re-resolves over the network with no lockfile hashes,
+        # so the oracle's Moonraker would drift from the vendored commit
+        # (73e8d79) it is meant to pin. The operator syncs that checkout
+        # once (`uv sync --locked` in vendor/moonraker); fail here with
+        # that instruction instead of resolving anything.
+        moonraker_python = os.environ.get(
+            "MOONRAKER_PYTHON",
+            str(self.moonraker_dir / ".venv" / "bin" / "python"),
+        )
+        if not pathlib.Path(moonraker_python).is_file():
+            raise FileNotFoundError(
+                f"Moonraker interpreter not found: {moonraker_python}. "
+                "Sync the vendored checkout first (uv sync --locked in "
+                "vendor/moonraker) or set MOONRAKER_PYTHON to an existing "
+                "Moonraker environment."
+            )
         self.proc = subprocess.Popen(
             [
-                "uv", "run",
-                "--with", "importlib-metadata==9.0.0",
-                "python", "-m", "moonraker",
+                moonraker_python,
+                "-m", "moonraker",
                 "-c", str(cfg_path),
                 "-l", str(log_path),
             ],

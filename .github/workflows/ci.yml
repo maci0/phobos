@@ -35,7 +35,11 @@ jobs:
       - name: Install shell-check dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y ripgrep shellcheck jq
+          # Exact versions: a floating apt install lets an unreviewed
+          # ripgrep/shellcheck/jq change CI behavior between runs.
+          # Keep in step with the version gates in scripts/check.sh.
+          sudo apt-get install --no-install-recommends -y \
+            ripgrep=14.1.0-1 shellcheck=0.9.0-1 jq=1.7.1-3ubuntu0.24.04.2
           sudo scripts/install-vegeta.sh
       # Single source of truth: scripts/check.sh mirrors this job locally.
       # It installs the pinned Vegeta into .scratch when missing.
@@ -97,7 +101,10 @@ jobs:
       - name: Install TLS test peers
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y openssl socat ffmpeg
+          # Exact versions, as in the checks job above. Keep in step
+          # with the version gates in scripts/test.sh.
+          sudo apt-get install --no-install-recommends -y \
+            openssl=3.0.13-0ubuntu3.18 socat=1.8.0.0-4ubuntu0.1 ffmpeg=7:6.1.1-3ubuntu5
       - run: |
           set -o pipefail
           scripts/test.sh "$TEST_MODE" 2>&1 | tee .scratch/tests.log

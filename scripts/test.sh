@@ -25,6 +25,24 @@ missing_tools=()
 for tool in openssl socat ffmpeg; do
     command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
 done
+# Keep in step with the exact apt pins in .github/workflows/ci.yml
+# (tests job): a floating openssl/socat/ffmpeg must not change which
+# TLS/timelapse fixtures run between local and CI. Version only when
+# present — a missing tool is already named above; strict mode then
+# fails, local mode warns. socat has no --version spelling stable
+# across builds, so gate on its banner first line.
+if command -v openssl >/dev/null 2>&1; then
+    openssl_version="$(openssl version 2>/dev/null | head -n 1)"
+    [[ "$openssl_version" == OpenSSL\ 3.0.13\ * ]] || missing_tools+=("openssl(version:$openssl_version)")
+fi
+if command -v socat >/dev/null 2>&1; then
+    socat_version="$(socat -V 2>&1 | head -n 1)"
+    [[ "$socat_version" == socat\ by\ 1.8.0.0* ]] || missing_tools+=("socat(version:$socat_version)")
+fi
+if command -v ffmpeg >/dev/null 2>&1; then
+    ffmpeg_version="$(ffmpeg -version 2>/dev/null | head -n 1)"
+    [[ "$ffmpeg_version" == ffmpeg\ version\ 6.1.1-3ubuntu5\ * ]] || missing_tools+=("ffmpeg(version:$ffmpeg_version)")
+fi
 # timelapse probes PATH locations (/usr/local/bin, /bin, /usr/bin, …),
 # not just this shell's PATH — but `command -v` above already covers
 # the PATH case; also accept a well-known absolute location so a

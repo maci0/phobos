@@ -74,9 +74,18 @@ command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Z
 zig_bin_dir="$(dirname "$(command -v "${ZIG}")")"
 export PATH="${zig_bin_dir}:$PATH"
 command -v uv >/dev/null 2>&1 || fail "uv not found. Install uv (https://docs.astral.sh/uv/getting-started/installation/) then run: uv sync --locked"
-command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck) — CI installs it too."
-command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep) — CI installs it too."
-command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq) — the perf-harness smoke step needs it."
+command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck=0.9.0-1) — CI installs it too."
+command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep=14.1.0-1) — CI installs it too."
+command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq=1.7.1-3ubuntu0.24.04.2) — the perf-harness smoke step needs it."
+# Keep in step with the exact apt pins in .github/workflows/ci.yml: a
+# floating ripgrep/shellcheck/jq would lint and discover scripts
+# differently locally and in CI (same rationale as the uv gate below).
+rg_version="$(rg --version | head -n 1)"
+[[ "$rg_version" == "ripgrep 14.1.0"* ]] || fail "rg version is '$rg_version', expected ripgrep 14.1.0 (pinned in .github/workflows/ci.yml)."
+shellcheck_version="$(shellcheck --version | awk '/^version:/ {print $2; exit}')"
+[[ "$shellcheck_version" == "0.9.0" ]] || fail "shellcheck version is '$shellcheck_version', expected 0.9.0 (pinned in .github/workflows/ci.yml)."
+jq_version="$(jq --version)"
+[[ "$jq_version" == "jq-1.7"* ]] || fail "jq version is '$jq_version', expected jq-1.7 (pinned in .github/workflows/ci.yml)."
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }

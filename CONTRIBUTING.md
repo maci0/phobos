@@ -12,13 +12,16 @@ has the architecture rules; this file only collects the commands in order.
 | Python | 3.12 | `.python-version`, `pyproject.toml` (`requires-python`) |
 | uv | 0.13.14 | CI pins it in `.github/actions/setup/action.yml` (`uv-version`); `scripts/check.sh` enforces it locally. `uv.lock` pins the Python dependencies |
 
-System packages needed only by tests (CI installs the same set):
+System packages needed only by tests (CI installs the same set, pinned to
+exact Ubuntu versions in `.github/workflows/ci.yml`; `scripts/check.sh` and
+`scripts/test.sh` gate on them the same way they gate on Zig/uv):
 
-- `openssl` and `socat` — TLS test peers for the MQTT/WebSocket client tests.
-  Without them those tests skip; CI does not.
-- `ffmpeg` — exercised by the timelapse encode/decode fixture. Without it
-  that fixture skips; CI does not.
-- `shellcheck`, `ripgrep` and `jq` — only for `scripts/check.sh`.
+- `openssl` (3.0.13) and `socat` (1.8.0.0) — TLS test peers for the
+  MQTT/WebSocket client tests. Without them those tests skip; CI does not.
+- `ffmpeg` (6.1.1) — exercised by the timelapse encode/decode fixture.
+  Without it that fixture skips; CI does not.
+- `shellcheck` (0.9.0), `ripgrep` (14.1.0) and `jq` (1.7) — only for
+  `scripts/check.sh`.
 - `vegeta` (pinned) — for the perf-harness loadtest test; `scripts/check.sh`
   fetches it into `.scratch/toolchains/vegeta` when missing, as CI does.
 
