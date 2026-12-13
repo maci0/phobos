@@ -979,10 +979,57 @@ fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
     return corsOriginAllowed(cors_domains, o, auth);
 }
 
+/// Parsed single `Range: bytes=` request: `.satisfiable(start, end_incl)`,
+/// `.unsatisfiable` (416), or `.ignore` (serve the full body with 200 —
+/// other units, multi-range sets, and malformed values; RFC 9110 §14.2
+/// permits ignoring a Range header entirely).
+const ByteRange = union(enum) {
+    ignore,
+    unsatisfiable,
+    satisfiable: struct { start: u64, end: u64 },
+
+    fn parse(value: []const u8, size: u64) ByteRange {
+        const spec = std.mem.trim(u8, value, " \t");
+        if (!std.mem.startsWith(u8, spec, "bytes=")) return .ignore;
+        const range = spec["bytes=".len..];
+        if (std.mem.indexOfScalar(u8, range, ',') != null) return .ignore;
+        const dash = std.mem.indexOfScalar(u8, range, '-') orelse return .ignore;
+        const first = std.mem.trim(u8, range[0..dash], " \t");
+        const last = std.mem.trim(u8, range[dash + 1 ..], " \t");
+        if (first.len == 0 and last.len == 0) return .ignore;
+        if (size == 0) return .unsatisfiable;
+        if (first.len == 0) {
+            // Suffix range: the last N bytes (N == 0 is unsatisfiable).
+            const n = std.fmt.parseInt(u64, last, 10) catch return .ignore;
+            if (n == 0) return .unsatisfiable;
+            const start = if (n >= size) @as(u64, 0) else size - n;
+            return .{ .satisfiable = .{ .start = start, .end = size - 1 } };
+        }
+        const start = std.fmt.parseInt(u64, first, 10) catch return .ignore;
+        if (start >= size) return .unsatisfiable;
+        const end = if (last.len == 0) size - 1 else blk: {
+            const e = std.fmt.parseInt(u64, last, 10) catch return .ignore;
+            break :blk @min(e, size - 1);
+        };
+        if (end < start) return .unsatisfiable;
+        return .{ .satisfiable = .{ .start = start, .end = end } };
+    }
+
+    fn requestRange(req: *std.http.Server.Request, size: u64) ByteRange {
+        var it = req.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "range")) return parse(h.value, size);
+        }
+        return .ignore;
+    }
+};
+
 /// Stream a file from disk to the HTTP response in 64 KB chunks, with
 /// content-length set from the file size, so a download uses constant memory
 /// regardless of file size (large gcode would otherwise buffer whole-file in the
-/// request arena). Replies 404 if the file can't be opened.
+/// request arena). Replies 404 if the file can't be opened. A satisfiable
+/// single `Range` request answers 206 with `Content-Range` (Tornado's
+/// StaticFileHandler parity); an unsatisfiable one answers 416.
 fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, alloc: std.mem.Allocator, headers: []const std.http.Header) !void {
     const f = file_request.openFile(io, alloc) catch |err| {
         if (err == error.Forbidden) return req.respond("{\"error\":{\"code\":403,\"message\":\"Forbidden\"}}", .{ .status = .forbidden, .extra_headers = headers });
@@ -1003,21 +1050,53 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
         });
     };
 
+    const range = ByteRange.requestRange(req, st.size);
+    if (range == .unsatisfiable) {
+        const hdrs = try alloc.alloc(std.http.Header, headers.len + 1);
+        @memcpy(hdrs[0..headers.len], headers);
+        hdrs[headers.len] = .{ .name = "Content-Range", .value = try alloc.print("bytes */{d}", .{st.size}) };
+        return req.respond("{\"error\":{\"code\":416,\"message\":\"Range Not Satisfiable\"}}", .{
+            .status = .range_not_satisfiable,
+            .extra_headers = hdrs,
+        });
+    }
+
     var rbuf: [64 * 1024]u8 = undefined;
     var fr = f.reader(io, &rbuf);
-    const file_headers = try alloc.dupe(std.http.Header, headers);
+    var start: u64 = 0;
+    var length: u64 = st.size;
+    var status: std.http.Status = .ok;
+    if (range == .satisfiable) {
+        start = range.satisfiable.start;
+        length = range.satisfiable.end - range.satisfiable.start + 1;
+        status = .partial_content;
+        if (start > 0) fr.seekTo(start) catch |err| {
+            std.log.warn("file download seek failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
+            return error.DownloadAborted;
+        };
+    }
+    // One extra header slot for Accept-Ranges, two when Content-Range joins.
+    const extra_count: usize = if (range == .satisfiable) 2 else 1;
+    const file_headers = try alloc.alloc(std.http.Header, headers.len + extra_count);
+    @memcpy(file_headers[0..headers.len], headers);
     const extension = std.Io.Dir.path.extension(file_request.rel);
     const mime: []const u8 = if (std.ascii.eqlIgnoreCase(extension, ".png")) "image/png" else if (std.ascii.eqlIgnoreCase(extension, ".jpg") or std.ascii.eqlIgnoreCase(extension, ".jpeg")) "image/jpeg" else if (std.ascii.eqlIgnoreCase(extension, ".zip")) "application/zip" else "application/octet-stream";
-    for (file_headers) |*header| {
+    for (file_headers[0..headers.len]) |*header| {
         if (std.ascii.eqlIgnoreCase(header.name, "content-type")) header.value = mime;
+    }
+    var n: usize = headers.len;
+    file_headers[n] = .{ .name = "Accept-Ranges", .value = "bytes" };
+    n += 1;
+    if (range == .satisfiable) {
+        file_headers[n] = .{ .name = "Content-Range", .value = try alloc.print("bytes {d}-{d}/{d}", .{ range.satisfiable.start, range.satisfiable.end, st.size }) };
     }
     var send_buf: [16 * 1024]u8 = undefined;
     var bw = try req.respondStreaming(&send_buf, .{
-        .content_length = st.size,
-        .respond_options = .{ .status = .ok, .extra_headers = file_headers },
+        .content_length = length,
+        .respond_options = .{ .status = status, .extra_headers = file_headers },
     });
     // Send the advertised size; growth is ignored and truncation aborts the response.
-    fr.interface.streamExact64(&bw.writer, st.size) catch |err| {
+    fr.interface.streamExact64(&bw.writer, length) catch |err| {
         // A mid-stream failure (file shrank, disk error, client gone) leaves
         // the response truncated; name the file so the 200-advertised partial
         // download is attributable instead of a silent connection close.
@@ -2361,6 +2440,70 @@ test "file downloads send exactly the advertised size for a virtual file" {
     const contents = try ts.get(std.testing.allocator, "/server/files/virtual/version");
     defer std.testing.allocator.free(contents);
     try std.testing.expectEqual(@as(usize, 0), contents.len);
+}
+
+test "ByteRange.parse: single-range forms, suffix, unsatisfiable, ignored" {
+    const T = std.testing;
+    try T.expectEqual(ByteRange.ignore, ByteRange.parse("items=0-3", 10));
+    try T.expectEqual(ByteRange.ignore, ByteRange.parse("bytes=0-3,5-6", 10));
+    try T.expectEqual(ByteRange.ignore, ByteRange.parse("bytes=-", 10));
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 2, .end = 5 } }, ByteRange.parse("bytes=2-5", 10));
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 2, .end = 9 } }, ByteRange.parse("bytes=2-99", 10));
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 2, .end = 9 } }, ByteRange.parse("bytes=2-", 10));
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 7, .end = 9 } }, ByteRange.parse("bytes=-3", 10));
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 0, .end = 9 } }, ByteRange.parse("bytes=-99", 10));
+    try T.expectEqual(ByteRange.unsatisfiable, ByteRange.parse("bytes=-0", 10));
+    try T.expectEqual(ByteRange.unsatisfiable, ByteRange.parse("bytes=10-", 10));
+    try T.expectEqual(ByteRange.unsatisfiable, ByteRange.parse("bytes=5-3", 10));
+    try T.expectEqual(ByteRange.unsatisfiable, ByteRange.parse("bytes=0-", 0));
+    // A range covering the whole file still answers satisfiable (206): the
+    // client asked for bytes, and Content-Range names them.
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 0, .end = 9 } }, ByteRange.parse("bytes=0-9", 10));
+}
+
+test "fuzz ByteRange.parse: arbitrary values stay in bounds" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [64]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const len = smith.valueRangeAtMostWithHash(u16, 0, bytes.len, 1);
+            const size = smith.valueRangeAtMostWithHash(u64, 0, 10_000, 2);
+            switch (ByteRange.parse(bytes[0..len], size)) {
+                .ignore, .unsatisfiable => {},
+                .satisfiable => |r| {
+                    try std.testing.expect(r.start <= r.end);
+                    try std.testing.expect(r.end < size);
+                },
+            }
+        }
+    }.run, .{});
+}
+
+test "file download Range: 206 partial, 416 unsatisfiable, full ignores bad ranges" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ts = try TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    // Serve a known file through a temp root, then ask for slices of it.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(ts.io, .{ .sub_path = "slice.gcode", .data = "0123456789" });
+    const root_path = try tmp.dir.realPathFileAlloc(ts.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root_path);
+    ts.app.file_ctx.roots = &.{.{ .name = "slicetest", .path = root_path, .full_access = false }};
+
+    const a = std.testing.allocator;
+    const ranged = try ts.getWithHeaders(a, "/server/files/slicetest/slice.gcode", &.{.{ .name = "Range", .value = "bytes=2-5" }});
+    defer a.free(ranged);
+    try std.testing.expectEqualStrings("2345", ranged);
+    const suffix = try ts.getWithHeaders(a, "/server/files/slicetest/slice.gcode", &.{.{ .name = "Range", .value = "bytes=-3" }});
+    defer a.free(suffix);
+    try std.testing.expectEqualStrings("789", suffix);
+    const bad = try ts.getWithHeaders(a, "/server/files/slicetest/slice.gcode", &.{.{ .name = "Range", .value = "bytes=99-" }});
+    defer a.free(bad);
+    try std.testing.expectStringStartsWith(bad, "{\"error\":{\"code\":416");
+    const ignored = try ts.getWithHeaders(a, "/server/files/slicetest/slice.gcode", &.{.{ .name = "Range", .value = "items=0-3" }});
+    defer a.free(ignored);
+    try std.testing.expectEqualStrings("0123456789", ignored);
 }
 
 test "fuzz HTTP query decoding returns UTF-8 or rejects the request" {
