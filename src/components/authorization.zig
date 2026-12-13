@@ -93,6 +93,12 @@ pub const max_users: usize = 256;
 /// instead of rotating again (which would orphan the key the client
 /// never received). FIFO; keys past the window re-rotate on replay.
 const max_api_key_replays: usize = 128;
+/// Bounded replay ledger for `handleUserPost` Idempotency-Key values:
+/// a lost-response retry of account creation returns tokens for the
+/// account the first attempt created (password re-verified) instead of
+/// `UserExists`, which would strand the client with no credential.
+/// FIFO; keys past the window fall back to `UserExists`.
+const max_user_create_replays: usize = 128;
 pub const default_login_timeout_days: i64 = 90; // login_timeout default
 
 pub fn isReservedUser(name: []const u8) bool {
@@ -670,6 +676,9 @@ pub const AuthCtx = struct {
     /// Recent `api_key` rotations keyed by client Idempotency-Key (gpa-owned
     /// key + minted key). Bounded FIFO; see `max_api_key_replays`.
     api_key_replays: std.ArrayList(struct { key: []const u8, minted: [32]u8 }) = .empty,
+    /// Recent account creations keyed by client Idempotency-Key (gpa-owned
+    /// key + username). Bounded FIFO; see `max_user_create_replays`.
+    user_create_replays: std.ArrayList(struct { key: []const u8, username: []const u8 }) = .empty,
     /// Guards `users`, `api_key` and `oneshot` after startup: connection tasks
     /// authenticate outside Core while access.* handlers mutate under Core.
     /// Leaf lock: never acquire Core or another lock while holding it.
@@ -719,6 +728,11 @@ pub const AuthCtx = struct {
             self.gpa.free(r.key);
         }
         self.api_key_replays.deinit(self.gpa);
+        for (self.user_create_replays.items) |*r| {
+            self.gpa.free(r.key);
+            self.gpa.free(r.username);
+        }
+        self.user_create_replays.deinit(self.gpa);
         var fail_it = self.login_failures.iterator();
         while (fail_it.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -1101,6 +1115,26 @@ fn clearLoginFailures(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8)
     }
 }
 
+/// Record one successful account creation under its Idempotency-Key.
+/// Best-effort like the api_key ledger: on allocation failure the
+/// creation still stands and a later replay falls back to UserExists.
+/// Caller holds `mutex`.
+fn recordUserCreateReplay(c: *AuthCtx, key: []const u8, username: []const u8) void {
+    const owned_key = c.gpa.dupe(u8, key) catch return;
+    errdefer c.gpa.free(owned_key);
+    const owned_user = c.gpa.dupe(u8, username) catch return;
+    errdefer c.gpa.free(owned_user);
+    c.user_create_replays.append(c.gpa, .{ .key = owned_key, .username = owned_user }) catch return;
+    if (c.user_create_replays.items.len > max_user_create_replays) {
+        const excess = c.user_create_replays.items.len - max_user_create_replays;
+        for (c.user_create_replays.items[0..excess]) |*old| {
+            c.gpa.free(old.key);
+            c.gpa.free(old.username);
+        }
+        std.mem.copyForwards(@TypeOf(c.user_create_replays.items[0]), c.user_create_replays.items[0..max_user_create_replays], c.user_create_replays.items[excess..]);
+        c.user_create_replays.shrinkRetainingCapacity(max_user_create_replays);
+    }
+}
 /// Shared login/create logic. Returns a JSON object
 /// {username, token, source, refresh_token, action}.
 fn loginOrCreate(
@@ -1136,7 +1170,44 @@ fn loginOrCreate(
         if (remote_ip) |ip| {
             if (ipThrottled(c, ip, nowSecondsInt(c.io))) return error.TooManyAttempts;
         }
-        if (c.users.getPtr(username) != null) return error.UserExists;
+        // Lost-response retry of the same logical creation (transport-
+        // injected `_idempotency_key`): the account already exists, so
+        // re-verify the presented password against it and hand back
+        // tokens instead of `UserExists` (which would strand a client
+        // that never received the first response). The ledger binds the
+        // key to the username the first attempt created; a key reused
+        // for another name, or a wrong password, keeps `UserExists`.
+        const idem = (webreq.optional([]const u8, params, @import("../jsonrpc.zig").idempotency_key_key) catch null) orelse "";
+        if (c.users.getPtr(username)) |existing| {
+            if (idem.len != 0) {
+                var mine = false;
+                for (c.user_create_replays.items) |r| {
+                    if (std.mem.eql(u8, r.key, idem) and std.mem.eql(u8, r.username, username)) mine = true;
+                }
+                const now = nowSecondsInt(c.io);
+                if (mine and !loginThrottled(c, username, remote_ip, now) and
+                    std.mem.eql(u8, existing.source, source))
+                {
+                    var salt: [32]u8 = undefined;
+                    const salt_bytes = std.fmt.hexToBytes(&salt, existing.salt) catch {
+                        recordLoginFailure(c, username, remote_ip, now);
+                        return error.UserExists;
+                    };
+                    const probe = hashPassword(password, salt_bytes);
+                    if (constEql(64, &probe, existing.password)) {
+                        clearLoginFailures(c, username, remote_ip);
+                        return issueTokens(c, alloc, existing.*, true);
+                    }
+                    recordLoginFailure(c, username, remote_ip, now);
+                }
+            }
+            return error.UserExists;
+        }
+        if (idem.len != 0) {
+            for (c.user_create_replays.items) |r| {
+                if (std.mem.eql(u8, r.key, idem) and !std.mem.eql(u8, r.username, username)) return error.UserExists;
+            }
+        }
         if (c.users.count() >= max_users) return error.ServiceUnavailable;
         var salt: [32]u8 = undefined;
         try c.io.randomSecure(&salt);
@@ -1149,7 +1220,9 @@ fn loginOrCreate(
             .source = "moonraker",
             .created_on = nowSeconds(c.io),
         };
-        return issueTokens(c, alloc, u, true);
+        const created = try issueTokens(c, alloc, u, true);
+        if (idem.len != 0) recordUserCreateReplay(c, idem, username);
+        return created;
     } else {
         const now = nowSecondsInt(c.io);
         if (loginThrottled(c, username, remote_ip, now)) return error.TooManyAttempts;
@@ -2560,6 +2633,79 @@ test "create user: duplicate rejected; reserved rejected" {
         try mkParams(a, "{\"username\":\"_API_KEY_USER_\",\"password\":\"p\"}"),
         a,
     ));
+}
+
+test "handleUserPost: Idempotency-Key replay returns tokens, wrong password stays UserExists" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+
+    // Transport injects the header as `_idempotency_key`; a lost-response
+    // retry must not strand the client on UserExists.
+    const p = try mkParams(a, "{\"username\":\"retry\",\"password\":\"pw\",\"_idempotency_key\":\"create-1\"}");
+    const first = try handleUserPost(@ptrCast(&ctx), p, a);
+    try testing.expectEqualStrings("user_created", first.object.get("action").?.string);
+    const retry = try handleUserPost(@ptrCast(&ctx), p, a);
+    try testing.expectEqualStrings("user_created", retry.object.get("action").?.string);
+    try testing.expectEqualStrings("retry", retry.object.get("username").?.string);
+    try testing.expect(retry.object.get("token") != null);
+    // Same key, wrong password: no credential minted.
+    try testing.expectError(error.UserExists, handleUserPost(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"retry\",\"password\":\"nope\",\"_idempotency_key\":\"create-1\"}"),
+        a,
+    ));
+    // Same key reused for a different name: not honored.
+    try testing.expectError(error.UserExists, handleUserPost(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"other\",\"password\":\"pw\",\"_idempotency_key\":\"create-1\"}"),
+        a,
+    ));
+    try testing.expect(!ctx.users.contains("other"));
+    // Keyless duplicate keeps the Moonraker UserExists behavior.
+    try testing.expectError(error.UserExists, handleUserPost(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"retry\",\"password\":\"pw\"}"),
+        a,
+    ));
+    // A different key does not replay either.
+    try testing.expectError(error.UserExists, handleUserPost(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"retry\",\"password\":\"pw\",\"_idempotency_key\":\"create-2\"}"),
+        a,
+    ));
+}
+
+test "fuzz handleUserPost idempotency replay: never panics, bounded ledger" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var mem = MemStore.init(a);
+            defer mem.deinit();
+            var ctx = try mkCtx(a, &mem);
+            defer ctx.deinit();
+            var kb: [16]u8 = undefined;
+            smith.bytesWithHash(&kb, 0);
+            const key = kb[0..];
+            var ub: [16]u8 = undefined;
+            smith.bytesWithHash(&ub, 1);
+            const name = ub[0..];
+            var params: std.json.ObjectMap = .empty;
+            defer params.deinit(a);
+            try params.put(a, "username", .{ .string = name });
+            try params.put(a, "password", .{ .string = "pw" });
+            try params.put(a, "_idempotency_key", .{ .string = key });
+            _ = handleUserPost(@ptrCast(&ctx), .{ .object = params }, a) catch {};
+            _ = handleUserPost(@ptrCast(&ctx), .{ .object = params }, a) catch {};
+            try std.testing.expect(ctx.user_create_replays.items.len <= max_user_create_replays);
+        }
+    }.run, .{});
 }
 
 test "users.list excludes API user; includes created users" {
