@@ -1802,8 +1802,8 @@ test "handleList: non-finite since/before are InvalidParams" {
         "{\"before\":\"inf\"}",
         "{\"before\":\"-inf\"}",
         "{\"before\":1e400}",
-    }) |json| {
-        const p = try mkParams(a, json);
+    }) |params_text| {
+        const p = try mkParams(a, params_text);
         try testing.expectError(error.InvalidParams, handleList(@ptrCast(&ctx), p, a));
     }
     // Finite bounds still filter.

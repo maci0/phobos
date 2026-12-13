@@ -172,6 +172,36 @@ pub fn buildServerInfo(info: *const ServerInfo, raw: bool, alloc: std.mem.Alloca
 ///
 /// Mirror of Moonraker's `_handle_config_request` which returns every
 /// component's config section with per-component defaults.
+///
+/// Credential-bearing option values are replaced with `********`: unlike
+/// upstream, phobos must not echo plaintext credentials (mqtt bases,
+/// tasmota device passwords, custom-section tokens, key files) to any
+/// authenticated user via `server.config`/`orig`. Option-name match is
+/// case-insensitive on the lowercased parsed name.
+fn isCredentialOption(name: []const u8) bool {
+    // Fast path avoids a buffer for the common non-credential names.
+    if (std.ascii.eqlIgnoreCase(name, "username") or std.ascii.eqlIgnoreCase(name, "address") or
+        std.ascii.eqlIgnoreCase(name, "port") or std.ascii.eqlIgnoreCase(name, "plain"))
+        return false;
+    if (name.len == 0) return false;
+    var buf: [256]u8 = undefined;
+    if (name.len > buf.len) return false;
+    const lower = std.ascii.lowerString(&buf, name);
+    inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "credential", "auth_key", "private_key" }) |needle| {
+        if (std.mem.eql(u8, lower, needle)) return true;
+        if (std.mem.endsWith(u8, lower, "_" ++ needle)) return true;
+        if (std.mem.startsWith(u8, lower, needle ++ "_")) return true;
+    }
+    // Value-holding file options that name a secret on disk.
+    if (std.mem.eql(u8, lower, "password_file") or std.mem.eql(u8, lower, "secrets_path")) return true;
+    return false;
+}
+
+fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) ![]const u8 {
+    if (isCredentialOption(option)) return try alloc.dupe(u8, "********");
+    return try alloc.dupe(u8, val);
+}
+
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
     // Moonraker's exact component config defaults, extracted from the golden
     // capture of a stock Moonraker (commit 73e8d79) started without Klippy.
@@ -194,7 +224,7 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
             defer alloc.free(opts);
             for (opts) |opt_name| {
                 if (c.get(sec_name, opt_name)) |val| {
-                    try sec_obj.put(alloc, try alloc.dupe(u8, opt_name), .{ .string = try alloc.dupe(u8, val) });
+                    try sec_obj.put(alloc, try alloc.dupe(u8, opt_name), .{ .string = try redactedValue(alloc, opt_name, val) });
                 }
             }
 
@@ -246,7 +276,7 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
             defer alloc.free(opts);
             for (opts) |opt_name| {
                 if (c.get(sec_name, opt_name)) |val| {
-                    try sec_obj.put(alloc, try alloc.dupe(u8, opt_name), .{ .string = try alloc.dupe(u8, val) });
+                    try sec_obj.put(alloc, try alloc.dupe(u8, opt_name), .{ .string = try redactedValue(alloc, opt_name, val) });
                 }
             }
             try orig_obj.put(alloc, try alloc.dupe(u8, sec_name), .{ .object = sec_obj });
@@ -590,6 +620,36 @@ test "buildServerConfig reports Moonraker 0.11 enable_moonlight and use_xheaders
     try cfg.parseString("[server]\nuse_xheaders: False\n", "test");
     const configured = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
     try std.testing.expectEqual(false, configured.get("server").?.object.get("use_xheaders").?.bool);
+}
+
+test "buildServerConfig: credential options are redacted, others pass" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString(
+        \\[mqtt]
+        \\username: broker-user
+        \\password: hunter2-real
+        \\[power tasmota]
+        \\address: 10.0.0.9
+        \\password: tasmota-real
+        \\[custom]
+        \\api_token: tok-real
+        \\plain: visible
+    , "test");
+    const v = try buildServerConfig(a, &cfg, null);
+    const serialized = try std.json.Stringify.valueAlloc(a, v, .{});
+    for ([_][]const u8{ "hunter2-real", "tasmota-real", "tok-real" }) |secret| {
+        try std.testing.expect(std.mem.find(u8, serialized, secret) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, serialized, "visible") != null);
+    const orig = v.object.get("orig").?.object;
+    try std.testing.expectEqualStrings("********", orig.get("mqtt").?.object.get("password").?.string);
+    try std.testing.expectEqualStrings("********", orig.get("power tasmota").?.object.get("password").?.string);
+    try std.testing.expectEqualStrings("********", orig.get("custom").?.object.get("api_token").?.string);
+    try std.testing.expectEqualStrings("visible", orig.get("custom").?.object.get("plain").?.string);
 }
 
 test "buildServerConfig: shape" {
