@@ -253,13 +253,33 @@ fn transcodeDeclaredLatin1(alloc: std.mem.Allocator, xml: []const u8) !?[]u8 {
 fn cp1252High(byte: u8) ?u21 {
     // windows-1252 map for 0x80..0x9F; 0x81/0x8D/0x8F/0x90/0x9D undefined.
     return switch (byte) {
-        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E,
-        0x85 => 0x2026, 0x86 => 0x2020, 0x87 => 0x2021, 0x88 => 0x02C6,
-        0x89 => 0x2030, 0x8A => 0x0160, 0x8B => 0x2039, 0x8C => 0x0152,
-        0x8E => 0x017D, 0x91 => 0x2018, 0x92 => 0x2019, 0x93 => 0x201C,
-        0x94 => 0x201D, 0x95 => 0x2022, 0x96 => 0x2013, 0x97 => 0x2014,
-        0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161, 0x9B => 0x203A,
-        0x9C => 0x0153, 0x9E => 0x017E, 0x9F => 0x0178,
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
         0xA0...0xFF => byte,
         else => null,
     };
@@ -796,6 +816,55 @@ test "fuzz RSS calendar fields agree with the standard epoch calendar" {
             const month_day = year_day.calculateMonthDay();
             try testing.expectEqual(month, month_day.month);
             try testing.expectEqual(@as(u5, 0), month_day.day_index);
+        }
+    }.run, .{});
+}
+
+test "fuzz parse: structure-aware mutations of a valid feed preserve invariants" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            // Seed from a committed, well-formed feed shape (no captured
+            // traffic), then mutate/truncate spans so the tokenizer,
+            // entity decoder, CDATA/comment skips, latin1 transcode and
+            // RFC2822 date path are reached — random bytes rarely do.
+            const seed =
+                \\<?xml version="1.0" encoding="UTF-8"?>
+                \\<rss version="2.0"><channel><title>Feed &amp; Co</title>
+                \\<item><guid>g1</guid><title>T&#39;x</title><link>http://a/1</link>
+                \\<description><![CDATA[<p>raw</p>]]></description><category>high</category>
+                \\<pubDate>Mon, 15 Jan 2024 12:00:00 GMT</pubDate></item>
+                \\<item><guid>g2</guid><title>Second</title><description>d&amp;e</description>
+                \\<pubDate>01 Jan 70 00:00:00 +0530</pubDate></item>
+                \\</channel></rss>
+            ;
+            var buf: [512]u8 = undefined;
+            @memcpy(buf[0..seed.len], seed);
+            const len = smith.valueRangeAtMostWithHash(u16, 0, seed.len, 0);
+            // Mutate up to 8 spans, then optionally truncate.
+            const spans = smith.valueRangeAtMostWithHash(u8, 0, 8, 1);
+            for (0..spans) |i| {
+                const at = smith.valueRangeAtMostWithHash(u16, 0, @intCast(seed.len - 1), @intCast(10 + i * 2));
+                const span_len = smith.valueRangeAtMostWithHash(u8, 0, 12, @intCast(11 + i * 2));
+                const end = @min(seed.len, at + span_len);
+                smith.bytesWithHash(buf[at..end], @intCast(100 + i));
+            }
+            const input = buf[0..len];
+            if (!std.unicode.utf8ValidateSlice(input)) {
+                try testing.expectError(error.InvalidUtf8, parse(testing.allocator, input));
+                return;
+            }
+            const feed = try parse(testing.allocator, input);
+            defer feed.deinit(testing.allocator);
+            try testing.expect(std.unicode.utf8ValidateSlice(feed.title));
+            for (feed.items) |item| {
+                // Only items with a guid survive (documented contract).
+                try testing.expect(item.guid.len > 0);
+                inline for (@typeInfo(RssItem).@"struct".field_names) |field| {
+                    if (@TypeOf(@field(item, field)) == []const u8)
+                        try testing.expect(std.unicode.utf8ValidateSlice(@field(item, field)));
+                }
+                if (item.date) |ts| try testing.expect(std.math.isFinite(ts));
+            }
         }
     }.run, .{});
 }

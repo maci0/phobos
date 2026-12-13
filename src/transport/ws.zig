@@ -689,3 +689,70 @@ test "fuzz_ws_getstr: getStr never crashes on arbitrary params" {
         }
     }.run, .{});
 }
+
+test "fuzz_ws_bound: structured identify/websocket.id requests keep response and stored identity consistent" {
+    const alloc = std.testing.allocator;
+    var f: Fixture = undefined;
+    try initFixture(&f, alloc);
+    defer deinitFixture(&f);
+    const io = f.io();
+    const conn = try f.conns.add(io, false);
+
+    const Ctx = struct { f: *Fixture, conn: *Connection };
+    var ctx = Ctx{ .f = &f, .conn = conn };
+
+    try std.testing.fuzz(&ctx, struct {
+        fn run(c: *Ctx, smith: *std.testing.Smith) anyerror!void {
+            // Random bytes almost never spell a bound method name, so build
+            // a well-formed JSON-RPC envelope around fuzzed field values
+            // (ids, credentials, client metadata) instead.
+            var fields: [40]u8 = undefined;
+            smith.bytesWithHash(&fields, 0);
+            const flen = smith.valueRangeAtMostWithHash(u8, 0, fields.len, 1);
+            inline for (.{ identify_method, websocket_id_method }) |method| {
+                var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+
+                var params: std.json.ObjectMap = .empty;
+                try params.put(a, "client_name", .{ .string = fields[0..flen] });
+                try params.put(a, "version", .{ .string = fields[0..smith.valueRangeAtMostWithHash(u8, 0, flen, 2)] });
+                try params.put(a, "type", .{ .string = fields[0..smith.valueRangeAtMostWithHash(u8, 0, flen, 3)] });
+                try params.put(a, "url", .{ .string = fields[0..smith.valueRangeAtMostWithHash(u8, 0, flen, 4)] });
+                try params.put(a, "access_token", .{ .string = fields[0..smith.valueRangeAtMostWithHash(u8, 0, flen, 5)] });
+                try params.put(a, "api_key", .{ .string = fields[0..smith.valueRangeAtMostWithHash(u8, 0, flen, 6)] });
+
+                // A fresh connection per method keeps identify state from
+                // leaking between iterations.
+                const mconn = try c.f.conns.add(c.f.io(), false);
+                defer c.f.conns.remove(c.f.io(), mconn);
+                const request = try std.json.Stringify.valueAlloc(a, .{
+                    .jsonrpc = "2.0",
+                    .method = method,
+                    .params = std.json.Value{ .object = params },
+                    .id = .{ .string = fields[0..smith.valueRangeAtMostWithHash(u8, 0, flen, 7)] },
+                }, .{});
+                const before_identified = mconn.identified;
+                const resp = try dispatchMessage(&c.f.srv, mconn, request, a);
+
+                // Stored identity (pair assertion across the trust boundary):
+                // exactly the fuzzed strings that were sent, or untouched.
+                if (mconn.identified and !before_identified) {
+                    try std.testing.expectEqualSlices(u8, fields[0..flen], mconn.client.name);
+                    try std.testing.expect(mconn.client.type.len <= flen);
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(mconn.client.name));
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(mconn.client.version));
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(mconn.client.type));
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(mconn.client.url));
+                } else {
+                    try std.testing.expectEqual(before_identified, mconn.identified);
+                }
+                if (resp.len != 0) {
+                    const parsed = std.json.parseFromSlice(std.json.Value, a, resp, .{}) catch return error.FuzzResponseNotValidJson;
+                    const obj = parsed.value.object;
+                    try std.testing.expect(obj.get("result") != null or obj.get("error") != null);
+                }
+            }
+        }
+    }.run, .{});
+}
