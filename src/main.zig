@@ -226,7 +226,7 @@ const usage_text =
     \\
     \\Options:
     \\  -c, --config <path>      Moonraker-style config file to load
-    \\  -d, --data-path <path>   Data directory. With no --config, loads <path>/config/moonraker.conf
+    \\  -d, --data-path <path>   Absolute data directory. With no --config, loads <path>/config/moonraker.conf
     \\                           and opens <path>/database/moonraker-sql.db
     \\      --compat PROFILE     moonraker (default) or forge-x
     \\      --dump-api           Print the API surface as JSON to stdout and exit
@@ -561,6 +561,18 @@ fn parseArgs(args: []const []const u8) ParseResult {
             first = m.name;
         }
     }
+    // A relative --data-path is a usage error in the modes that accept it
+    // (serve, --dump-api): App rejects it deep in startup, which used to
+    // surface as a generic failure after the daemon logged its bind lines.
+    // Checked last so the unsupported/conflict errors above keep precedence;
+    // the version/schema checks already cover -d in those modes.
+    if (failure == null) {
+        if (cli.data_path) |path| {
+            if (!std.Io.Dir.path.isAbsolute(path)) {
+                failure = .{ .kind = .usage, .message = "--data-path requires an absolute path", .subject = path };
+            }
+        }
+    }
     const result_failure = if (cli.help) null else failure;
     return .{ .cli = cli, .failure = result_failure };
 }
@@ -718,7 +730,7 @@ const SpecCmd = struct {
 };
 
 const config_arg = "{\"name\":\"--config\",\"short\":\"-c\",\"type\":\"path\",\"required\":false,\"description\":\"Moonraker-style config file to load.\"}";
-const data_path_arg = "{\"name\":\"--data-path\",\"short\":\"-d\",\"type\":\"path\",\"required\":false,\"description\":\"Data directory. With no --config, loads <path>/config/moonraker.conf.\"}";
+const data_path_arg = "{\"name\":\"--data-path\",\"short\":\"-d\",\"type\":\"path\",\"required\":false,\"description\":\"Absolute data directory. With no --config, loads <path>/config/moonraker.conf.\"}";
 const help_arg = "{\"name\":\"--help\",\"short\":\"-h\",\"type\":\"boolean\",\"required\":false,\"description\":\"Show help and exit. Wins over every argument error.\"}";
 const version_arg = "{\"name\":\"--version\",\"type\":\"boolean\",\"required\":false,\"description\":\"Print the phobos version and exit.\"}";
 const dump_api_arg = "{\"name\":\"--dump-api\",\"type\":\"boolean\",\"required\":false,\"description\":\"Print the API surface as JSON to stdout and exit.\"}";
@@ -1353,6 +1365,29 @@ test "parseArgs rejects empty path values as usage errors" {
     try std.testing.expectEqual(ErrorKind.usage, empty_data.failure.?.kind);
 }
 
+test "parseArgs rejects a relative --data-path as a usage error" {
+    // App requires an absolute datadir; rejecting it here keeps the error a
+    // usage error (exit 2) instead of a generic startup failure (exit 1)
+    // after the daemon logs its bind lines.
+    for ([_][]const []const u8{
+        &.{ "-d", "relative/path" },
+        &.{ "--data-path=data", "--dump-api" },
+        &.{ "-d", "./data" },
+    }) |argv| {
+        const parsed = parseArgs(argv);
+        try std.testing.expect(parsed.failure != null);
+        try std.testing.expectEqualStrings("--data-path requires an absolute path", parsed.failure.?.message);
+        try std.testing.expectEqual(ErrorKind.usage, parsed.failure.?.kind);
+        try std.testing.expectEqual(@as(u8, 2), parsed.failure.?.kind.exitCode());
+    }
+    // Help still wins, absolute paths pass, and the version/schema
+    // unsupported-flag errors keep precedence over this check.
+    try std.testing.expect(parseArgs(&.{ "-d", "relative", "--help" }).failure == null);
+    try std.testing.expect(parseArgs(&.{ "-d", "/data" }).failure == null);
+    const version = parseArgs(&.{ "--version", "-d", "relative" });
+    try std.testing.expectEqualStrings("--data-path is not supported with --version", version.failure.?.message);
+}
+
 test "parseArgs stops flag parsing at --" {
     const after = parseArgs(&.{ "--", "--help" });
     try std.testing.expect(!after.cli.help);
@@ -1377,8 +1412,10 @@ test "parseArgs does not swallow a following flag as a value" {
     try std.testing.expect(!inline_dash.cli.help);
     try std.testing.expectEqualStrings("--help", inline_dash.cli.data_path.?);
     const lone_dash = parseArgs(&.{ "-d", "-" });
-    try std.testing.expect(lone_dash.failure == null);
+    // `-` is consumed as the value (not a following flag, not an unknown
+    // argument), then rejected by the absolute-path check below.
     try std.testing.expectEqualStrings("-", lone_dash.cli.data_path.?);
+    try std.testing.expectEqualStrings("--data-path requires an absolute path", lone_dash.failure.?.message);
 }
 
 test "parseArgs rejects conflicting output modes" {
