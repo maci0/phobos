@@ -1782,7 +1782,11 @@ test "status reports the live repository over a stale cached git record" {
     const a = arena.allocator();
     try testing.expect(gitCheck(io, a, repo.path, &.{ "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "upstream" }, null));
     try testing.expect(gitFetch(io, a, repo.path, null));
-    try testing.expect(gitReset(io, a, repo.path, "HEAD~1", null));
+    // gitReset refuses ancestor syntax (HEAD~1) as an option-injection
+    // guard; reset by the parent hash instead, same resulting HEAD.
+    const parent = gitOutput(io, a, repo.path, &.{ "rev-parse", "HEAD~1" }, null).?;
+    defer a.free(parent);
+    try testing.expect(gitReset(io, a, repo.path, parent, null));
     const head = gitOutput(io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
     const remote = gitOutput(io, a, repo.path, &.{ "rev-parse", "origin/main" }, null).?;
     try testing.expect(gitCheck(io, a, repo.path, &.{ "tag", "main", "HEAD" }, null));

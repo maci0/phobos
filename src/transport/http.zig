@@ -1205,6 +1205,9 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
 /// headers (echoing `origin`) when it is permitted. Arena-allocated.
 fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) []const std.http.Header {
     var list: std.ArrayList(std.http.Header) = .empty;
+    // 4 base headers + up to 4 CORS headers: one allocation instead of
+    // recompaction on every request.
+    list.ensureTotalCapacityPrecise(alloc, 8) catch {};
     list.append(alloc, .{ .name = "content-type", .value = "application/json" }) catch |err| {
         std.log.warn("response header assembly failed (content-type): {s}", .{@errorName(err)});
         return &.{};
@@ -1225,7 +1228,8 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
         // Never reflect an Origin carrying CR/LF (or other controls) into a
         // response header value: that is response splitting. std.http would
         // also reject most of these, but refuse before it gets there.
-        const origin_clean = std.mem.findAny(u8, o, "\r\n") == null and blk: {
+        // One pass: \r and \n are < 0x20, so they are covered here too.
+        const origin_clean = blk: {
             for (o) |c| if (c < 0x20 or c == 0x7f) break :blk false;
             break :blk true;
         };

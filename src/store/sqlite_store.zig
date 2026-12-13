@@ -293,7 +293,7 @@ pub const SqliteStore = struct {
                     std.log.warn("sqlite WAL sidecar path too long to restrict permissions", .{});
                     return Error.BackendError;
                 };
-                if (std.Io.Dir.openFileAbsolute(io, side, .{ .mode = .write_only })) |f| {
+                if (std.Io.Dir.cwd().openFile(io, side, .{ .mode = .write_only })) |f| {
                     defer f.close(io);
                     f.setPermissions(io, .fromMode(0o600)) catch |err| {
                         std.log.warn("sqlite WAL sidecar permissions could not be restricted to 0600: {}", .{err});
