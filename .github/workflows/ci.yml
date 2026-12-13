@@ -115,7 +115,7 @@ jobs:
         run: |
           set -o pipefail
           for lane_test in src/json/value.zig src/json/parse.zig; do
-            zig test -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast "$lane_test" 2>&1 | tee -a .scratch/tests.log
+            zig test --seed=0 --cache-dir .scratch/zig-cache -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast "$lane_test" 2>&1 | tee -a .scratch/tests.log
           done
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

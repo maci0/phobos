@@ -64,11 +64,14 @@ prefix=".scratch/tests-$mode"
 # GNU timeout (Linux/coreutils); BSD/macOS may lack it, and Homebrew
 # coreutils installs it as gtimeout — probe both spellings, else run
 # unbounded (the build itself is the bound that matters here).
+# Hermetic cache: --cache-dir under .scratch, never the ambient ~/.cache/zig
+# (global cache is host state; a stale/corrupted entry changes the artifact).
 TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
+mkdir -p .scratch
 if [[ -n $TIMEOUT_CMD ]]; then
-    "$TIMEOUT_CMD" 600 "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
+    "$TIMEOUT_CMD" 600 "${ZIG:-zig}" build --seed=0 --cache-dir .scratch/zig-cache test-artifact -Doptimize="$mode" --prefix "$prefix"
 else
-    "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
+    "${ZIG:-zig}" build --seed=0 --cache-dir .scratch/zig-cache test-artifact -Doptimize="$mode" --prefix "$prefix"
 fi
 # Tee to a log so skipped tests are counted, not just printed: the summary
 # line ("N passed; M skipped; 0 failed") is the runner's own count. In strict
@@ -79,9 +82,9 @@ log=".scratch/tests-$mode.log"
 start=$SECONDS
 set +e
 if [[ -n $TIMEOUT_CMD ]]; then
-    "$TIMEOUT_CMD" 600 "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
+    "$TIMEOUT_CMD" 600 "$prefix/bin/phobos-tests" --cache-dir=.scratch/zig-cache 2>&1 | tee "$log"
 else
-    "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
+    "$prefix/bin/phobos-tests" --cache-dir=.scratch/zig-cache 2>&1 | tee "$log"
 fi
 rc=${PIPESTATUS[0]}
 set -e

@@ -8,7 +8,8 @@ ENDPOINT=${1:-/printer/objects/query?heater_bed&toolhead&print_stats}
 RATE=${2:-4000}
 SECONDS_TO_SAMPLE=${3:-10}
 PORT=${PHOBOS_PERF_PORT:-7141}
-FLAMEGRAPH=${FLAMEGRAPH_DIR:-$HOME/FlameGraph}
+# No $HOME default: builds stay hermetic to the checkout (see common.sh).
+FLAMEGRAPH=${FLAMEGRAPH_DIR:?set FLAMEGRAPH_DIR to a FlameGraph checkout (see tools/perf_harness/README.md)}
 PERF_COMMAND=(perf)
 if [[ ${PERF_SUDO:-0} == 1 ]]; then PERF_COMMAND=(sudo -n perf); fi
 [[ "$ENDPOINT" == /* && "$ENDPOINT" != *$'\n'* && "$ENDPOINT" != *$'\r'* ]] || { echo 'endpoint must be a single absolute URL path' >&2; exit 1; }

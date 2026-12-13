@@ -155,6 +155,10 @@ for script in "${TIMING_SCRIPTS[@]}"; do
             *'-Doptimize=ReleaseFast'*|*'-Doptimize=${BUILD_MODE}'*) ;;
             *) echo "$script: timing script has a zig build without -Doptimize=ReleaseFast: $line" >&2; exit 1 ;;
         esac
+        case "$line" in
+            *'--seed=0'*) ;;
+            *) echo "$script: timing script has a zig build without --seed=0 (reproducible-build mode): $line" >&2; exit 1 ;;
+        esac
     done < <(rg -n -- 'zig.*build' "$script" || true)
 done
 
