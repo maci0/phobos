@@ -568,6 +568,9 @@ pub const App = struct {
     /// `[server] http_header_timeout` (seconds): absolute deadline for one
     /// HTTP head. Default 60 s (see `default_http_header_timeout`).
     http_header_timeout: std.Io.Duration = http_transport.default_http_header_timeout,
+    /// [server] http_body_timeout (seconds): idle timeout per request-body
+    /// socket read. Default 60 s (see default_http_body_timeout).
+    http_body_timeout: std.Io.Duration = http_transport.default_http_body_timeout,
     /// Optional PanelDue serial device and protocol state.
     paneldue: paneldue_component.PanelDue = .{},
     /// Forge-X Feather update adapter. Enabled when `[feather_updates]` exists.
@@ -1091,6 +1094,11 @@ pub const App = struct {
             // validated key; silently keeping the default inverts intent.
             if (n < 1 or n > 3600) return error.InvalidValue;
             self.http_header_timeout = .fromSeconds(@intCast(n));
+        } else |err| if (err != error.NoOption) return err;
+        if (cfg.getInt("server", "http_body_timeout")) |n| {
+            // Same bounds rationale as http_header_timeout.
+            if (n < 1 or n > 3600) return error.InvalidValue;
+            self.http_body_timeout = .fromSeconds(@intCast(n));
         } else |err| if (err != error.NoOption) return err;
 
         if (cfg.get("server", "klippy_uds_address")) |uds| {
@@ -2235,6 +2243,7 @@ pub const App = struct {
             .use_xheaders = self.use_xheaders,
             .max_websocket_connections = self.max_websocket_connections,
             .http_header_timeout = self.http_header_timeout,
+            .http_body_timeout = self.http_body_timeout,
         };
     }
 };
@@ -2505,6 +2514,30 @@ test "http_header_timeout out of range fails startup instead of silently changin
         defer app.deinit(aio);
         try app.setConfig(aio, path);
         try std.testing.expectEqual(secs, app.http_header_timeout.toSeconds());
+    }
+    // http_body_timeout mirrors the same bounds and wiring.
+    for ([_][]const u8{ "[server]\nhttp_body_timeout: 0\n", "[server]\nhttp_body_timeout: 99999\n" }) |data| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(aio, .{ .sub_path = "edge.cfg", .data = data });
+        const path = try tmp.dir.realPathFileAlloc(aio, "edge.cfg", alloc);
+        defer alloc.free(path);
+        var app = try testApp(alloc, aio, &tmp);
+        defer app.deinit(aio);
+        try std.testing.expectError(error.InvalidValue, app.setConfig(aio, path));
+        try std.testing.expectEqual(http_transport.default_http_body_timeout.toSeconds(), app.http_body_timeout.toSeconds());
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(aio, .{ .sub_path = "edge.cfg", .data = "[server]\nhttp_body_timeout: 120\n" });
+        const path = try tmp.dir.realPathFileAlloc(aio, "edge.cfg", alloc);
+        defer alloc.free(path);
+        var app = try testApp(alloc, aio, &tmp);
+        defer app.deinit(aio);
+        try app.setConfig(aio, path);
+        try std.testing.expectEqual(@as(i64, 120), app.http_body_timeout.toSeconds());
+        try std.testing.expectEqual(@as(i64, 120), app.httpServer(aio).http_body_timeout.toSeconds());
     }
 }
 

@@ -51,6 +51,15 @@ pub const default_max_websocket_connections = 50;
 /// out-of-range value fails startup — see `App.setParsedConfig`).
 pub const default_http_header_timeout: Io.Duration = .fromSeconds(60);
 
+/// Default idle timeout for one HTTP request body read: each underlying
+/// socket read gets this long, so a steadily progressing upload is not
+/// capped total-time but a peer that stops sending cannot hold the
+/// connection forever (the head deadline is lifted once headers parse).
+/// nginx client_body_timeout semantics. Operators may raise it via
+/// [server] http_body_timeout (seconds, 1..3600; out-of-range fails
+/// startup - see App.setParsedConfig).
+pub const default_http_body_timeout: Io.Duration = .fromSeconds(60);
+
 fn routeHasTransport(route: *const Route, kind: TransportType) bool {
     for (route.transports) |t| if (t == kind) return true;
     return false;
@@ -128,6 +137,9 @@ pub const Server = struct {
     max_websocket_connections: usize = default_max_websocket_connections,
     /// One absolute deadline for each HTTP head, including partial headers.
     http_header_timeout: Io.Duration = default_http_header_timeout,
+    /// Idle timeout applied to each socket read of a request body
+    /// (buffered bodies and streaming uploads alike).
+    http_body_timeout: Io.Duration = default_http_body_timeout,
 };
 
 /// Credentials and client headers carried by an HTTP request. All slices
@@ -547,7 +559,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
     while (true) {
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch return;
-        read_deadline.timeout = .none;
+        read_deadline.timeout = .none; // upgraded sessions set their own bounds
         const started_ns = clock.monotonicNanos(io);
 
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -574,6 +586,12 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             },
             .other, .none => {},
         }
+
+        // Body reads (buffered and streaming upload) run under an idle
+        // timeout: the absolute head deadline no longer applies, and
+        // without this a peer that sends headers then nothing pins the
+        // connection indefinitely.
+        read_deadline.timeout = .{ .duration = .{ .raw = srv.http_body_timeout, .clock = .awake } };
 
         // CSRF guard for ambient (trusted-IP) auth: a cross-origin browser
         // "simple" request (e.g. text/plain POST, no preflight) carries the
@@ -2146,6 +2164,21 @@ test "HTTP header deadline does not limit a request body" {
     var rb: [2048]u8 = undefined;
     var reader = stream.reader(deadline.io(), &rb);
     try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\n", try reader.interface.takeDelimiterInclusive('\n'));
+}
+
+test "HTTP body idle timeout closes a stalled request body" {
+    const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    ts.srv.http_body_timeout = .fromMilliseconds(100);
+    const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+    defer stream.close(ts.io);
+    var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+    var writer = stream.writer(deadline.io(), &.{});
+    try writer.interface.writeAll("POST /server/jsonrpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n");
+    try writer.interface.flush();
+    var rb: [128]u8 = undefined;
+    var reader = stream.reader(deadline.io(), &rb);
+    try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
 }
 
 test "fuzz incomplete HTTP headers expire without occupying a handler indefinitely" {
