@@ -484,3 +484,66 @@ test "fuzz requestToWriter validates unsupported URLs without network access" {
         }
     }.run, .{});
 }
+
+// Structure-aware response fuzz: a local evil server replies with Smith-built
+// status line, ETag and body. Existing fuzz here covers only unsupported URLs
+// and RateLimit header parsing, never the response path of `getConditional`
+// (status handling, ETag UTF-8 capture, 16 MiB body cap). Invariants: on
+// success the body never exceeds the cap, a captured ETag is valid UTF-8,
+// and a 304 reports `not_modified` with an empty body.
+test "fuzz getConditional response: malformed remote replies stay bounded" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const io = testing.io;
+            var seed: [48]u8 = undefined;
+            smith.bytesWithHash(&seed, 0);
+            const statuses = [_]u16{ 200, 204, 301, 304, 404, 500 };
+            const status = statuses[seed[0] % statuses.len];
+            var etag_raw: [16]u8 = undefined;
+            smith.bytesWithHash(&etag_raw, 1);
+            const etag_len = @as(usize, seed[1]) % (etag_raw.len + 1);
+            const etag = etag_raw[0..etag_len];
+            const body_len = @as(usize, seed[2]) % 65;
+            var body_raw: [64]u8 = undefined;
+            smith.bytesWithHash(&body_raw, 2);
+            const body = body_raw[0..body_len];
+            const Evil = struct {
+                status: u16,
+                etag: []const u8,
+                body: []const u8,
+                fn serve(server: *net.Server, aio: Io, code: u16, tag: []const u8, payload: []const u8) void {
+                    const stream = server.accept(aio) catch return;
+                    defer stream.close(aio);
+                    var rbuf: [4096]u8 = undefined;
+                    var r = stream.reader(aio, &rbuf);
+                    while (true) {
+                        const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                        if (line.len <= 2) break;
+                    }
+                    var wbuf: [512]u8 = undefined;
+                    var w = stream.writer(aio, &wbuf);
+                    w.interface.print("HTTP/1.1 {d} X\r\nETag: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ code, tag, payload.len }) catch return;
+                    w.interface.writeAll(payload) catch return;
+                    w.interface.flush() catch return;
+                }
+            };
+            var srv = try EtagServer.bind(io);
+            defer srv.deinit();
+            var serving = try io.concurrent(Evil.serve, .{ &srv.server, io, status, etag, body });
+            defer serving.cancel(io);
+            var url_buf: [96]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/feed", .{srv.port()});
+            var result = getConditional(testing.allocator, io, url, null) catch |err| switch (err) {
+                else => return,
+            };
+            defer result.deinit(testing.allocator);
+            try testing.expect(result.body.len <= 16 * 1024 * 1024);
+            if (result.etag) |e| try testing.expect(std.unicode.utf8ValidateSlice(e));
+            if (result.not_modified) {
+                try testing.expectEqual(@as(u16, 304), result.status);
+                try testing.expectEqual(@as(usize, 0), result.body.len);
+            }
+            serving.await(io);
+        }
+    }.run, .{});
+}

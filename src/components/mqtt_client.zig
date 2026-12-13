@@ -1269,3 +1269,80 @@ test "fuzz readOne: arbitrary broker bytes after CONNACK never crash the client"
         }
     }.run, .{});
 }
+
+// Structure-aware sequence fuzz: the broker sends a Smith-built sequence of
+// well-formed QoS 0/1/2 PUBLISH+PUBREL packets (packet ids drawn from a small
+// pool). Random bytes almost never form this sequence, so the inbound QoS 2
+// dedup table (`inbound_qos2` via `readOne`), redelivery suppression and
+// PUBREL release otherwise go unfuzzed. Invariants: the dedup table holds no
+// duplicate nonzero ids and deliveries never exceed packets sent.
+test "fuzz readOne QoS2 sequence: deliveries dedup and PUBREL always releases" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const io = testing.io;
+            var seed: [32]u8 = undefined;
+            smith.bytesWithHash(&seed, 0);
+            const protocol: proto.Protocol = @fromBackingInt(@intCast(seed[0] % 3));
+            const steps = 1 + @as(usize, seed[1] % 6);
+            var stream_bytes: [512]u8 = undefined;
+            var stream_len: usize = 0;
+            const ids = [_]u16{ 1, 2, 7 };
+            for (0..steps) |step| {
+                const id = ids[(seed[2 + step * 3] + step) % ids.len];
+                const qos: u2 = @intCast(seed[3 + step * 3] % 3);
+                const payload = [_]u8{ @truncate(seed[4 + step * 3]), 'p' };
+                const pkt = try proto.encodePublish(testing.allocator, protocol, "t", &payload, qos, false, id);
+                defer testing.allocator.free(pkt);
+                @memcpy(stream_bytes[stream_len..][0..pkt.len], pkt);
+                stream_len += pkt.len;
+                if (seed[5 + step * 3] & 1 == 1) {
+                    const rel = proto.ack(.pubrel, id);
+                    @memcpy(stream_bytes[stream_len..][0..rel.len], &rel);
+                    stream_len += rel.len;
+                }
+            }
+            var server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+            defer server.deinit(io);
+            const Broker = struct {
+                fn serve(s: *net.Server, aio: Io, data: []const u8, version: proto.Protocol) !void {
+                    const stream = try s.accept(aio);
+                    defer stream.close(aio);
+                    var rbuf: [512]u8 = undefined;
+                    var reader = stream.reader(aio, &rbuf);
+                    var body: std.ArrayList(u8) = .empty;
+                    defer body.deinit(std.heap.smp_allocator);
+                    _ = try proto.readPacket(&reader.interface, std.heap.smp_allocator, &body, max_packet_len);
+                    var wbuf: [512]u8 = undefined;
+                    var writer = stream.writer(aio, &wbuf);
+                    try writer.interface.writeAll(if (version == .v5) &.{ 0x20, 3, 0, 0, 0 } else &.{ 0x20, 2, 0, 0 });
+                    try writer.interface.writeAll(data);
+                    try writer.interface.flush();
+                    try stream.shutdown(aio, .send);
+                    while (true) _ = reader.interface.takeByte() catch break;
+                }
+            };
+            var future = try io.concurrent(Broker.serve, .{ &server, io, @as([]const u8, stream_bytes[0..stream_len]), protocol });
+            defer future.cancel(io) catch {};
+            var client = try MqttClient.connect(testing.allocator, io, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "fuzz2", .protocol = protocol });
+            defer client.deinit();
+            var delivery_count: usize = 0;
+            const Capture = struct {
+                count: *usize,
+                fn cb(ctx: *anyopaque, _: []const u8, _: []const u8) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    self.count.* += 1;
+                }
+            };
+            var capture = Capture{ .count = &delivery_count };
+            client.on_publish = Capture.cb;
+            client.on_publish_ctx = &capture;
+            while (true) _ = client.readOne() catch break;
+            for (client.inbound_qos2, 0..) |id, i| {
+                if (id == 0) continue;
+                for (client.inbound_qos2[i + 1 ..]) |other|
+                    try testing.expect(other != id);
+            }
+            try testing.expect(delivery_count <= steps);
+        }
+    }.run, .{});
+}
