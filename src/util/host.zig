@@ -2,15 +2,17 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Expand a leading `~/` (or bare `~`) against `home`, using the platform
-/// separator rather than a hardcoded `/`: POSIX configs use `/`, but a
-/// Windows-hosted tool reading the same config writes `~\`. Returns `path`
-/// unchanged when it does not start with `~`; `error.MissingHomeDirectory`
-/// when `home` is null and expansion is needed. Caller owns the result
-/// only when it is not `path` itself (join/dupe allocate).
+/// Expand a leading `~/` (or bare `~`) against `home`. Both the POSIX
+/// `/` (every Moonraker config, including ones written on Windows and
+/// read on Linux) and the platform separator are accepted after `~`, so
+/// a `~\` config still expands on POSIX and a `~/` config still expands
+/// on Windows. Returns `path` unchanged when it does not start with
+/// `~`; `error.MissingHomeDirectory` when `home` is null and expansion
+/// is needed. Caller owns the result only when it is not `path` itself
+/// (join/dupe allocate).
 pub fn expandHome(alloc: Allocator, path: []const u8, home: ?[]const u8) ![]const u8 {
     if (std.mem.eql(u8, path, "~")) return try alloc.dupe(u8, home orelse return error.MissingHomeDirectory);
-    if (path.len > 1 and path[0] == '~' and std.Io.Dir.path.isSep(path[1]))
+    if (path.len > 1 and path[0] == '~' and (path[1] == '/' or std.Io.Dir.path.isSep(path[1])))
         return try std.Io.Dir.path.join(alloc, &.{ home orelse return error.MissingHomeDirectory, path[2..] });
     return path;
 }
@@ -42,6 +44,13 @@ test "expandHome joins home and leaves other paths unchanged" {
     try std.testing.expectEqualStrings("/home/u", bare);
     try std.testing.expectEqualStrings("/etc/x", try expandHome(alloc, "/etc/x", "/home/u"));
     try std.testing.expectError(error.MissingHomeDirectory, expandHome(alloc, "~/alias", null));
+    // A Windows-written config (`~\alias`) must still expand on POSIX:
+    // `/` and the platform separator are both accepted after `~`.
+    if (std.Io.Dir.path.sep != '/') {
+        const win_joined = try expandHome(alloc, "~\\alias", "/home/u");
+        defer alloc.free(win_joined);
+        try std.testing.expectEqualStrings("/home/u/alias", win_joined);
+    }
 }
 
 test "fuzz expandHome never panics on arbitrary paths" {

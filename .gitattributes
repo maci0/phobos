@@ -1,5 +1,5 @@
 # Normalize line endings on commit; check out LF so shell scripts,
 # Zig sources, and Python tools never gain CRLF on Windows checkouts.
 * text=auto eol=lf
-*.png binary
+*.png binary -text -eol
 *.svg text eol=lf

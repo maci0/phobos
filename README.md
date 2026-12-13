@@ -152,7 +152,8 @@ cd .scratch/install-v0.9.0
 curl -fLO https://github.com/maci0/phobos/releases/download/v0.9.0/phobos-v0.9.0-arm-linux-musleabihf
 curl -fLO https://github.com/maci0/phobos/releases/download/v0.9.0/SHA256SUMS
 grep '  phobos-v0.9.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
-# On BSD/macOS (no GNU sha256sum), use: ... | shasum -a 256 --check -
+# On BSD/macOS (no GNU sha256sum), replace the last command with:
+#   grep '  phobos-v0.9.0-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
 ```
 
 `SHA256SUMS` comes from the same release as the binary, so the check above
