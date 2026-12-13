@@ -477,3 +477,77 @@ test "fuzz optionalList returns trimmed non-empty items" {
         }
     }.run, .{});
 }
+
+test "fuzz parseIntLong: long numeric strings match the short spelling parse" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            // >128 bytes after trim, so parseInt takes parseIntLong, which
+            // the short-string fuzz harness (24-byte values) never reaches.
+            var buf: [256]u8 = undefined;
+            var w: usize = 0;
+            const len = 130 + smith.valueRangeAtMost(u32, 0, 60);
+            while (w < len) {
+                switch (smith.valueRangeAtMost(u8, 0, 9)) {
+                    0 => {
+                        buf[w] = '0';
+                        w += 1;
+                    },
+                    1...8 => {
+                        buf[w] = '1' + smith.valueRangeAtMost(u8, 0, 7);
+                        w += 1;
+                    },
+                    9 => {
+                        buf[w] = '_';
+                        w += 1;
+                    },
+                    else => unreachable,
+                }
+            }
+            // A few structure mutations: sign, separator, junk, space, Nd lead.
+            var edits = smith.valueRangeAtMost(u32, 0, 4);
+            while (edits > 0) : (edits -= 1) {
+                const at = smith.valueRangeAtMost(u32, 0, @intCast(len - 1));
+                switch (smith.valueRangeAtMost(u8, 0, 3)) {
+                    0 => buf[at] = if (at == 0) '-' else '_',
+                    1 => buf[at] = 'x',
+                    2 => buf[at] = ' ',
+                    else => buf[at] = 0xD9,
+                }
+            }
+            const text = buf[0..len];
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(arena.allocator(), "k", .{ .string = text });
+            const params: std.json.Value = .{ .object = obj };
+            const got = optional(i64, params, "k");
+            const t = unicode_case.trim(text);
+            // Differential: with separators valid, parseIntLong must agree
+            // with stdlib parsing of the folded ASCII spelling.
+            validateSeparators(t) catch {
+                try testing.expectError(error.InvalidParams, got);
+                return checkAgree(params, got);
+            };
+            {
+                var spell_buf: [256]u8 = undefined;
+                const spelling = unicode_case.asciiDigits(t, &spell_buf) orelse t;
+                const want = std.fmt.parseInt(i64, spelling, 10) catch null;
+                if (want) |v| {
+                    try testing.expectEqual(v, (try got).?);
+                    try testing.expectEqual(@as(f64, @floatFromInt(v)), try required(f64, params, "k"));
+                } else {
+                    try testing.expectError(error.InvalidParams, got);
+                }
+            }
+            return checkAgree(params, got);
+        }
+
+        fn checkAgree(params: std.json.Value, got: Error!?i64) !void {
+            if (got) |opt| {
+                try testing.expectEqual(opt.?, try required(i64, params, "k"));
+            } else |_| {
+                try testing.expectError(error.InvalidParams, required(i64, params, "k"));
+            }
+        }
+    }.run, .{});
+}

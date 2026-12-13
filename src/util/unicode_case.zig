@@ -571,3 +571,43 @@ test "fuzz unicode case mapping never crashes on arbitrary bytes" {
         }
     }.run, .{});
 }
+
+test "fuzz eqlFoldToken and asciiDigits: folded matches round-trip, spelling bounds hold" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var raw: [64]u8 = undefined;
+            smith.bytesWithHash(&raw, 7);
+            const text = raw[0..smith.slice(&raw)];
+            for ([_][]const u8{ "true", "false", "on", "off", "toggle", "control", "post", "delete" }) |token| {
+                if (eqlFoldToken(text, token)) {
+                    // Match via either Python spelling: lower == token
+                    // (Kelvin sign) or upper == token uppercased (long-s,
+                    // ff ligature). Both cannot be asserted at once.
+                    const low = try lower(std.testing.allocator, text);
+                    defer std.testing.allocator.free(low);
+                    const up = try upper(std.testing.allocator, text);
+                    defer std.testing.allocator.free(up);
+                    var upper_token: [16]u8 = undefined;
+                    const want_up = std.ascii.upperString(&upper_token, token);
+                    try std.testing.expect(std.mem.eql(u8, low, token) or std.mem.eql(u8, up, want_up));
+                }
+            }
+            try std.testing.expect(eqlFoldToken(text, "") == (text.len == 0));
+            var out: [64]u8 = undefined;
+            if (asciiDigits(text, &out)) |spelling| {
+                try std.testing.expect(spelling.len <= text.len);
+                for (spelling) |b| try std.testing.expect((b >= '0' and b <= '9') or b == '+' or b == '-' or b == '.' or b == 'e' or b == 'E');
+            } else {
+                for (text) |b| try std.testing.expect(b < 0x80 and b != '_');
+            }
+            const trimmed = trim(text);
+            try std.testing.expect(trimmed.len <= text.len);
+            if (trimmed.len > 0) {
+                try std.testing.expect(std.mem.startsWith(u8, text, trimmed) or std.mem.endsWith(u8, text, trimmed));
+                try std.testing.expect(!isWhitespace(decodeCodepointAt(trimmed, 0).?.cp));
+                const last_at = trimmed.len - lastCodepointLen(trimmed);
+                try std.testing.expect(!isWhitespace(decodeCodepointAt(trimmed, last_at).?.cp));
+            }
+        }
+    }.run, .{});
+}
