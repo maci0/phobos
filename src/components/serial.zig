@@ -27,10 +27,16 @@ pub const Serial = struct {
         return .{ .io = io, .file = file };
     }
 
-    /// Best-effort raw 8N1 configuration. Silently returns when the fd is not a
-    /// terminal (e.g. a regular file in tests) or termios is unavailable.
+    /// Best-effort raw 8N1 configuration. Returns without configuring when
+    /// the fd is not a terminal (e.g. a regular file in tests) or termios is
+    /// unavailable; the tcgetattr failure is logged at debug so a real
+    /// device that silently keeps cooked settings is diagnosable, while
+    /// regular-file test paths stay quiet in normal logs.
     fn configureRaw(handle: std.posix.fd_t, spd: std.posix.speed_t) void {
-        var t = std.posix.tcgetattr(handle) catch return;
+        var t = std.posix.tcgetattr(handle) catch |err| {
+            std.log.debug("serial termios not configured (not a tty?): {s}", .{@errorName(err)});
+            return;
+        };
         t.iflag = .{};
         t.oflag = .{};
         t.lflag = .{};

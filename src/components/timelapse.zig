@@ -764,7 +764,13 @@ pub const Timelapse = struct {
             try Io.sleep(self.io, .fromMilliseconds(finish_wait_ms), .awake);
         }
         if (!self.validGeneration(generation)) return;
-        const status = self.query(a, .{ .mod_params = &.{"variables"}, .@"gcode_macro _TIMELAPSE_LAYER_CAPTURE" = &.{"last_layer"}, .@"gcode_macro TIMELAPSE_PRINT" = &.{"enable"} }) catch .null;
+        const status = self.query(a, .{ .mod_params = &.{"variables"}, .@"gcode_macro _TIMELAPSE_LAYER_CAPTURE" = &.{"last_layer"}, .@"gcode_macro TIMELAPSE_PRINT" = &.{"enable"} }) catch |err| blk: {
+            // Klippy disconnected mid-finish: variables unknown, so the
+            // final-frame capture below is skipped (all fields read .null).
+            // Log it, or a dead Klippy looks like "timelapse disabled".
+            std.log.warn("timelapse finish query failed: {s}", .{@errorName(err)});
+            break :blk Value.null;
+        };
         const variables = field(field(status, "mod_params"), "variables");
         const print_enable = field(field(status, "gcode_macro TIMELAPSE_PRINT"), "enable");
         const capture_enabled = print_enable == .null or truth(print_enable);

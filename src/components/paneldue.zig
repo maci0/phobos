@@ -453,7 +453,12 @@ pub const PanelDue = struct {
         if ((self.printing or self.paused) and self.progress > 0) {
             try response.put(a, "fraction_printed", .{ .float = rounded(self.progress, 3) });
             var times: std.json.Array = .init(a);
-            const md = self.metadata(a, self.filename.slice()) catch .null;
+            const md = self.metadata(a, self.filename.slice()) catch |err| blk: {
+                // Empty filename (no print file yet) predictably has no
+                // metadata; only a named file's failure is operator-actionable.
+                if (self.filename.len > 0) std.log.warn("paneldue metadata lookup failed for '{s}': {s}", .{ self.filename.slice(), @errorName(err) });
+                break :blk Value.null;
+            };
             const estimate = number(get(md, "estimated_time"), 0);
             if (estimate > 10) {
                 try times.append(.{ .integer = secondsLeft(estimate * (1 - self.progress)) });
