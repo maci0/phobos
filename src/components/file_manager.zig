@@ -141,6 +141,27 @@ const MoveReplay = struct {
     action: []const u8,
 };
 
+/// Bounded FIFO replay ledger for `POST /server/files/copy`. Copy overwrites
+/// its destination (`createFileAtomic` with replace), so a keyless retry is
+/// naturally convergent and keeps Moonraker semantics. A keyed retry of the
+/// same logical copy must instead replay the recorded result without
+/// re-copying or re-notifying: if the source changed after the first attempt
+/// applied, re-copying would silently overwrite the destination with newer
+/// bytes the caller never asked this operation to write, and the duplicate
+/// `modify_file` notification misreports a fresh change. Keyless retries
+/// still re-copy (existing `modify_file` behaviour). Bounded like move.
+/// `action` is a static literal (`create_file`/`modify_file`/`create_dir`).
+const max_copy_replays: usize = 128;
+
+const CopyReplay = struct {
+    key: []const u8,
+    src_root: []const u8,
+    src_rel: []const u8,
+    tgt_root: []const u8,
+    tgt_rel: []const u8,
+    action: []const u8,
+};
+
 pub const FileCtx = struct {
     gpa: std.mem.Allocator,
     /// Configured roots. Borrowed; owned by the App.
@@ -180,6 +201,9 @@ pub const FileCtx = struct {
     /// Applied move idempotency keys (FIFO, bounded, gpa-owned; `action`
     /// is a static literal). Handlers run under Core, as for mkdir.
     move_replays: std.ArrayList(MoveReplay) = .empty,
+    /// Applied copy idempotency keys (FIFO, bounded, gpa-owned; `action`
+    /// is a static literal). Handlers run under Core, as for move/mkdir.
+    copy_replays: std.ArrayList(CopyReplay) = .empty,
 
     pub fn startObserver(self: *FileCtx) !void {
         if (self.observer_kind == .none) return;
@@ -335,6 +359,14 @@ pub const FileCtx = struct {
             self.gpa.free(r.tgt_rel);
         }
         self.move_replays.deinit(self.gpa);
+        for (self.copy_replays.items) |r| {
+            self.gpa.free(r.key);
+            self.gpa.free(r.src_root);
+            self.gpa.free(r.src_rel);
+            self.gpa.free(r.tgt_root);
+            self.gpa.free(r.tgt_rel);
+        }
+        self.copy_replays.deinit(self.gpa);
     }
 
     fn mkdirSeen(self: *FileCtx, key: ?[]const u8, root_name: []const u8, rel: []const u8) bool {
@@ -423,6 +455,45 @@ pub const FileCtx = struct {
             }
             std.mem.copyForwards(MoveReplay, self.move_replays.items[0..max_move_replays], self.move_replays.items[excess..]);
             self.move_replays.shrinkRetainingCapacity(max_move_replays);
+        }
+    }
+
+    fn copyReplay(self: *FileCtx, idem: ?[]const u8, src: Resolved, tgt: Resolved) ?[]const u8 {
+        const k = idem orelse return null;
+        if (k.len == 0) return null;
+        for (self.copy_replays.items) |r| {
+            if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.src_root, src.root.name) and std.mem.eql(u8, r.src_rel, src.rel) and std.mem.eql(u8, r.tgt_root, tgt.root.name) and std.mem.eql(u8, r.tgt_rel, tgt.rel)) {
+                return r.action;
+            }
+        }
+        return null;
+    }
+
+    fn recordCopy(self: *FileCtx, idem: ?[]const u8, src: Resolved, tgt: Resolved, action: []const u8) void {
+        const k = idem orelse return;
+        if (k.len == 0) return;
+        const key_copy = self.gpa.dupe(u8, k) catch return;
+        errdefer self.gpa.free(key_copy);
+        const src_root_copy = self.gpa.dupe(u8, src.root.name) catch return;
+        errdefer self.gpa.free(src_root_copy);
+        const src_rel_copy = self.gpa.dupe(u8, src.rel) catch return;
+        errdefer self.gpa.free(src_rel_copy);
+        const tgt_root_copy = self.gpa.dupe(u8, tgt.root.name) catch return;
+        errdefer self.gpa.free(tgt_root_copy);
+        const tgt_rel_copy = self.gpa.dupe(u8, tgt.rel) catch return;
+        errdefer self.gpa.free(tgt_rel_copy);
+        self.copy_replays.append(self.gpa, .{ .key = key_copy, .src_root = src_root_copy, .src_rel = src_rel_copy, .tgt_root = tgt_root_copy, .tgt_rel = tgt_rel_copy, .action = action }) catch return;
+        if (self.copy_replays.items.len > max_copy_replays) {
+            const excess = self.copy_replays.items.len - max_copy_replays;
+            for (self.copy_replays.items[0..excess]) |oldrec| {
+                self.gpa.free(oldrec.key);
+                self.gpa.free(oldrec.src_root);
+                self.gpa.free(oldrec.src_rel);
+                self.gpa.free(oldrec.tgt_root);
+                self.gpa.free(oldrec.tgt_rel);
+            }
+            std.mem.copyForwards(CopyReplay, self.copy_replays.items[0..max_copy_replays], self.copy_replays.items[excess..]);
+            self.copy_replays.shrinkRetainingCapacity(max_copy_replays);
         }
     }
 
@@ -1412,8 +1483,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         // Keyed lost-response retry of an applied move: the source is gone
         // because the first attempt moved it. Replay the recorded result
         // only when the computed target still exists (guards a reused key
-        // whose source simply vanished). Copy needs no ledger: its retry
-        // re-copies the same bytes onto the same dest, naturally idempotent.
+        // whose source simply vanished).
         if (is_move) {
             const dst_kind0 = try resolvedKind(io, alloc, dst);
             var tgt0 = dst;
@@ -1447,6 +1517,21 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     if (src_kind == .dir and std.mem.startsWith(u8, target.abs, src.abs) and
         target.abs.len > src.abs.len and target.abs[src.abs.len] == std.Io.Dir.path.sep) return error.InvalidParams;
 
+    if (!is_move) {
+        // Keyed lost-response retry of an applied copy: replay the recorded
+        // result without re-copying or re-notifying. Copy overwrites its
+        // dest, so a keyless retry deliberately falls through and re-copies
+        // (existing `modify_file` semantics); only a transport-injected key
+        // proves this retry is the same logical operation. Guarded like
+        // move: a recorded target that vanished falls through to a fresh
+        // copy, and a reused key for a different source/target misses.
+        if (ctx.copyReplay(idem_key, src, target)) |recorded| {
+            if (try resolvedKind(io, alloc, target) != .missing) {
+                return buildNotifyInfo(io, alloc, recorded, target.root, target.rel, target.abs, null);
+            }
+        }
+    }
+
     var action: []const u8 = undefined;
     if (is_move) {
         var sp = src.parent(io, alloc, .{}) catch |err| return accessError(err);
@@ -1464,9 +1549,11 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     } else if (src_kind == .dir) {
         try copyTree(io, alloc, src, target);
         action = "create_dir";
+        ctx.recordCopy(idem_key, src, target, action);
     } else {
         action = if (try resolvedKind(io, alloc, target) == .file) "modify_file" else "create_file";
         src.copyTo(io, alloc, target) catch |err| return accessError(err);
+        ctx.recordCopy(idem_key, src, target, action);
     }
     const info = try buildNotifyInfo(io, alloc, action, target.root, target.rel, target.abs, if (is_move) .{ .root = src.root, .rel = src.rel } else null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -3037,6 +3124,63 @@ test "handleCopy: copies file with create_file then modify_file" {
     const r2 = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\"}"), a);
     try testing.expectEqualStrings("modify_file", r2.object.get("action").?.string);
     try testing.expectEqualStrings("G1 X1\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
+}
+
+test "handleCopy: keyed retry replays without re-copying newer source bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/src.gcode", "G28\n");
+    var c = tr.ctx();
+    defer c.deinit();
+
+    const first = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\",\"_idempotency_key\":\"cp1\"}"), a);
+    try testing.expectEqualStrings("create_file", first.object.get("action").?.string);
+    const destination = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "dst.gcode" });
+    try testing.expectEqualStrings("G28\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
+
+    // Source changes after the first attempt applied (e.g. slicer re-export).
+    // A lost-response retry with the same key must replay the recorded
+    // result, not overwrite dst with the newer bytes or emit modify_file.
+    try tr.writeFile("gcodes/src.gcode", "G1 X1\n");
+    const retry = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\",\"_idempotency_key\":\"cp1\"}"), a);
+    try testing.expectEqualStrings("create_file", retry.object.get("action").?.string);
+    try testing.expectEqualStrings("G28\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
+
+    // A different key is a new logical copy: it re-copies and reports modify.
+    const fresh = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\",\"_idempotency_key\":\"cp2\"}"), a);
+    try testing.expectEqualStrings("modify_file", fresh.object.get("action").?.string);
+    try testing.expectEqualStrings("G1 X1\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
+
+    // Same key with a different target is a different logical operation.
+    try testing.expectError(error.NotFound, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/missing.gcode\",\"dest\":\"gcodes/dst.gcode\",\"_idempotency_key\":\"cp1\"}"), a));
+
+    // Keyless copy keeps Moonraker semantics: always re-copies.
+    try tr.writeFile("gcodes/src.gcode", "G28\n");
+    const keyless = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\"}"), a);
+    try testing.expectEqualStrings("modify_file", keyless.object.get("action").?.string);
+    try testing.expectEqualStrings("G28\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
+}
+
+test "handleCopy: keyed directory retry replays create_dir without re-copying" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/real/file.gcode", "G1\n");
+    var c = tr.ctx();
+    defer c.deinit();
+
+    const first = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/real\",\"dest\":\"gcodes/copied\",\"_idempotency_key\":\"cpd1\"}"), a);
+    try testing.expectEqualStrings("create_dir", first.object.get("action").?.string);
+    try tr.writeFile("gcodes/real/file.gcode", "G2\n");
+    const retry = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/real\",\"dest\":\"gcodes/copied\",\"_idempotency_key\":\"cpd1\"}"), a);
+    try testing.expectEqualStrings("create_dir", retry.object.get("action").?.string);
+    const copied_file = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "copied/file.gcode" });
+    try testing.expectEqualStrings("G1\n", try Dir.cwd().readFileAlloc(tr.io, copied_file, a, .limited(32)));
 }
 
 test "handleCopy/Move: destination directory receives the source inside it" {
