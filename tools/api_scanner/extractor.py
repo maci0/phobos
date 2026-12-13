@@ -501,19 +501,7 @@ class _Visitor:
             elts = pair.named_children
             if len(elts) != 2:
                 continue
-            path = self._resolve_str(elts[0])
-            if not isinstance(path, str):
-                path = DYNAMIC
-            handler_elt = elts[1]
-            if handler_elt.type == "identifier":
-                handler = _text(handler_elt)
-            elif handler_elt.type == "attribute":
-                handler = _attr_name(handler_elt) or DYNAMIC
-            else:
-                handler = DYNAMIC
-            self.router_routes.append(RouterRoute(
-                kind="router_route", path=path, handler=handler,
-                component=self.component, source=self._src(call)))
+            self._append_router_route("router_route", elts[0], elts[1], call)
 
     def _visit_string(self, node: ts.Node) -> None:
         # Capture hard-coded wire names such as the printer status push
@@ -641,39 +629,36 @@ class _Visitor:
         args = _call_args(node)
         if len(args) < 2:
             return
-        path = self._resolve_str(args[0])
-        if not isinstance(path, str):
-            path = DYNAMIC
-        handler_node = args[1]
-        if handler_node.type == "identifier":
-            handler = _text(handler_node)
-        elif handler_node.type == "attribute":
-            handler = _attr_name(handler_node) or DYNAMIC
-        else:
-            handler = DYNAMIC
-        self.router_routes.append(RouterRoute(
-            kind="router_route", path=path, handler=handler,
-            component=self.component, source=self._src(node)))
+        self._append_router_route("router_route", args[0], args[1], node)
 
-    # -- app.register_websocket_handler(path, HandlerClass) -----------------
     def _handle_websocket_handler(self, node: ts.Node) -> None:
         """Capture websocket transport route registrations."""
         args = _call_args(node)
-        if len(args) < 1:
-            return
-        path = self._resolve_str(args[0])
+        if args:
+            handler = args[1] if len(args) >= 2 else None
+            self._append_router_route("websocket_route", args[0], handler, node)
+
+    def _append_router_route(
+        self, kind: str, path_node: ts.Node, handler_node: ts.Node | None, source: ts.Node
+    ) -> None:
+        path = self._resolve_str(path_node)
         if not isinstance(path, str):
             path = DYNAMIC
         handler = DYNAMIC
-        if len(args) >= 2:
-            handler_node = args[1]
+        if handler_node is not None:
             if handler_node.type == "identifier":
                 handler = _text(handler_node)
             elif handler_node.type == "attribute":
                 handler = _attr_name(handler_node) or DYNAMIC
-        self.router_routes.append(RouterRoute(
-            kind="websocket_route", path=path, handler=handler,
-            component=self.component, source=self._src(node)))
+        self.router_routes.append(
+            RouterRoute(
+                kind=kind,
+                path=path,
+                handler=handler,
+                component=self.component,
+                source=self._src(source),
+            )
+        )
 
 
 def _statement_calls(block: ts.Node) -> list[ts.Node]:

@@ -3124,3 +3124,20 @@ skipped, untagged). A sortie VM gate on b7768b3 was removed mid-run by
 something other than this session (its log stops inside `check.sh`), so
 it is not counted. A local `check.sh` copy without the ripgrep/jq/
 shellcheck version gates and shellcheck stage passed every other stage.
+
+## 2026-12-13 — API scanner route extraction
+
+Requested by the user as part of the production line-count reduction.
+Direct Tornado registrations, unpacked router loops and WebSocket
+registrations now share path and handler resolution. The scanner preserves
+the original arity rules, route order, component and source locations.
+The published release-note count check uses the release tag as its history
+endpoint. Untagged release notes still track HEAD.
+
+The new characterization test passed before and after the refactor.
+All 163 Python tests, the relevant Ruff, Black and ty checks, and both API
+coverage profiles passed. The pinned Moonraker scan produced identical
+serialized records in 20 alternating trials. Small, large, missing-argument
+and dynamic-argument cases also matched across 20 pairs each. Median paired
+CPU differences were within the baseline variation or favored the candidate.
+This tooling change does not affect the daemon executable.

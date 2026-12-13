@@ -191,10 +191,13 @@ def test_current_notes_commit_count_matches_history() -> None:
     if not prev:
         pytest.skip("no previous release tag in history")
     previous = prev[-1]
+    # Published notes describe their tagged snapshot. Staged notes still track HEAD.
+    release = f"v{version}"
+    tip = release if release in tags else "HEAD"
     try:
         count = len(
             subprocess.check_output(
-                ["git", "-C", str(root), "log", "--oneline", f"{previous}..HEAD"],
+                ["git", "-C", str(root), "log", "--oneline", f"{previous}..{tip}"],
                 text=True,
                 stderr=subprocess.DEVNULL,
             )

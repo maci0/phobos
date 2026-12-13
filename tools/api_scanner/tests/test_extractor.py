@@ -314,6 +314,25 @@ def test_register_websocket_handler_klippysocket():
     assert r.handler == "BridgeSocket"
 
 
+def test_router_registrations_resolve_paths_and_handlers_in_order():
+    src = """\
+PATH = '/constant'
+router.add_handler(PATH, handlers.Direct)
+router.add_handler('/missing')
+app.register_websocket_handler()
+app.register_websocket_handler('/optional')
+app.register_websocket_handler(path_factory(), Handler())
+app.register_websocket_handler('/qualified', handlers.Socket)
+"""
+    visit = extract_from_source(src, "components/application.py", source_root=".")
+    assert [(r.kind, r.path, r.handler, r.source) for r in visit.router_routes] == [
+        ("router_route", "/constant", "Direct", "components/application.py:2"),
+        ("websocket_route", "/optional", DYNAMIC, "components/application.py:5"),
+        ("websocket_route", DYNAMIC, DYNAMIC, "components/application.py:6"),
+        ("websocket_route", "/qualified", "Socket", "components/application.py:7"),
+    ]
+
+
 # --- verb order (FIX 3) ----------------------------------------------------
 
 def test_post_get_order_matches_get_post():
