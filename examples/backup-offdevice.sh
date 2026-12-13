@@ -64,6 +64,27 @@
 #                      the path is missing. An override inside the datadir
 #                      already covered by the default globs is skipped
 #                      (dedupe by resolved path).
+#   PHOBOS_PASSWORD_FILE
+#                      optional [mqtt] password_file override file (any
+#                      name/location; ~ expands to $HOME). When set, it is
+#                      bundled as password-override/<basename> like
+#                      PHOBOS_SECRETS_FILE: nothing in the datadir globs
+#                      covers it, and the bundle ships config/ which may
+#                      reference it. Fails loudly when missing; skipped
+#                      when already bundled via datadir root.
+#   PHOBOS_TIMELAPSE_OUTPUT_DIR
+#                      optional [timelapse] output_path dir outside the
+#                      datadir (default ~/timelapse, i.e. NOT in the
+#                      bundle). When set it is bundled as
+#                      timelapse-output/ with frameNNNNNN.jpg excluded
+#                      (finished renders/archives only). Fails loudly
+#                      when missing/not a directory. Requires
+#                      PHOBOS_DATADIR (the bundle it appends to).
+#                      When PHOBOS_DATADIR is unset the run is
+#                      database-only and says so loudly: config/,
+#                      gcodes/, secrets and renders on the printer
+#                      stay unbacked-up (exit 0 only with
+#                      PHOBOS_ALLOW_DB_ONLY=1).
 #   PHOBOS_NO_PULLBACK=1
 #                      skip pulling the copy back; verify by remote
 #                      SHA-256 instead (needs sha256sum or shasum on the remote).
@@ -215,6 +236,13 @@ case "$PHOBOS_BACKUP_DEST" in
 esac
 
 # Verify what actually arrived off-device, not the local original.
+# Refuse a silent database-only run early when a datadir-scoped knob was
+# configured without PHOBOS_DATADIR (the bundle those knobs feed would
+# never be built, and the operator thinks renders/secrets are covered).
+if [[ -z "${PHOBOS_DATADIR:-}" && ( -n "${PHOBOS_SECRETS_FILE:-}" || -n "${PHOBOS_PASSWORD_FILE:-}" || -n "${PHOBOS_TIMELAPSE_OUTPUT_DIR:-}" ) ]]; then
+  fail "PHOBOS_SECRETS_FILE/PHOBOS_PASSWORD_FILE/PHOBOS_TIMELAPSE_OUTPUT_DIR set but PHOBOS_DATADIR is unset; no files bundle will be built and those files are NOT backed up"
+fi
+
 if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
   case "$dest_file" in
     *:*)
@@ -286,6 +314,8 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     bundle_tar_members+=("$(basename -- "$secret_file")")
   done
   secrets_staged=0
+  password_staged=0
+  timelapse_output_staged=0
   # [secrets] secrets_path override outside the default globs (any file
   # name, any directory): bundle it under secrets-override/<basename> so
   # a restore can place it back at the configured path. Dedupe against
@@ -325,6 +355,57 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       echo "backup-offdevice: PHOBOS_SECRETS_FILE already bundled from datadir root; skipping duplicate" >&2
     fi
   fi
+  # [mqtt] password_file override outside the datadir globs: bundle it
+  # under password-override/<basename> like the secrets override.
+  # Dedupe against top-level files already bundled from the datadir.
+  if [[ -n "${PHOBOS_PASSWORD_FILE:-}" ]]; then
+    password_src="$PHOBOS_PASSWORD_FILE"
+    # shellcheck disable=SC2088 # pattern below matches a literal leading ~, it does not expand
+    case "$password_src" in
+      '~') password_src="$HOME" ;;
+      '~/'*) password_src="$HOME/${password_src#'~/'}" ;;
+    esac
+    [[ -f "$password_src" ]] \
+      || fail "PHOBOS_PASSWORD_FILE is not a file: $PHOBOS_PASSWORD_FILE"
+    password_src_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$password_src")" \
+      || fail "cannot resolve PHOBOS_PASSWORD_FILE: $PHOBOS_PASSWORD_FILE"
+    password_dup=0
+    for bundle_member in "${bundle_tar_members[@]}"; do
+      [[ "$bundle_member" != */* ]] || continue
+      [[ -f "$PHOBOS_DATADIR/$bundle_member" ]] || continue
+      member_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$PHOBOS_DATADIR/$bundle_member")" || continue
+      if [[ "$member_abs" == "$password_src_abs" ]]; then
+        password_dup=1
+        break
+      fi
+    done
+    if [[ "$password_dup" -eq 0 ]]; then
+      mkdir -p -- "$bundle/password-override" \
+        || fail "cannot create password-override staging dir"
+      cp -p -- "$password_src" "$bundle/password-override/$(basename -- "$password_src")" \
+        || fail "cannot stage PHOBOS_PASSWORD_FILE into bundle: $PHOBOS_PASSWORD_FILE"
+      password_staged=1
+    else
+      echo "backup-offdevice: PHOBOS_PASSWORD_FILE already bundled from datadir root; skipping duplicate" >&2
+    fi
+  fi
+  # [timelapse] output_path outside the datadir (default ~/timelapse):
+  # symlink into the bundle staging area as timelapse-output/ so the
+  # finished renders are captured; frames stay excluded below. -h on
+  # the append dereferences the link.
+  if [[ -n "${PHOBOS_TIMELAPSE_OUTPUT_DIR:-}" ]]; then
+    timelapse_output_src="$PHOBOS_TIMELAPSE_OUTPUT_DIR"
+    # shellcheck disable=SC2088 # pattern below matches a literal leading ~, it does not expand
+    case "$timelapse_output_src" in
+      '~') timelapse_output_src="$HOME" ;;
+      '~/'*) timelapse_output_src="$HOME/${timelapse_output_src#'~/'}" ;;
+    esac
+    [[ -d "$timelapse_output_src" ]] \
+      || fail "PHOBOS_TIMELAPSE_OUTPUT_DIR is not a directory: $PHOBOS_TIMELAPSE_OUTPUT_DIR"
+    ln -s -- "$timelapse_output_src" "$bundle/timelapse-output" \
+      || fail "cannot stage PHOBOS_TIMELAPSE_OUTPUT_DIR into bundle: $PHOBOS_TIMELAPSE_OUTPUT_DIR"
+    timelapse_output_staged=1
+  fi
   # Timelapse renders under the datadir: bundle the finished videos
   # and frame archives, but never frameNNNNNN.jpg capture frames
   # mid-print (regenerable, ephemeral, up to ~136 MiB). The excludes
@@ -349,6 +430,16 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   if [[ "$secrets_staged" -eq 1 ]]; then
     tar -rf "$bundle/files-$stamp.tar" -C "$bundle" secrets-override \
       || fail "files bundle append of secrets-override failed"
+  fi
+  if [[ "$password_staged" -eq 1 ]]; then
+    tar -rf "$bundle/files-$stamp.tar" -C "$bundle" password-override \
+      || fail "files bundle append of password-override failed"
+  fi
+  if [[ "$timelapse_output_staged" -eq 1 ]]; then
+    tar -h -rf "$bundle/files-$stamp.tar" -C "$bundle" \
+        --exclude='timelapse-output/frame*.jpg' \
+        timelapse-output \
+      || fail "files bundle append of timelapse-output failed"
   fi
   chmod 0600 "$bundle/files-$stamp.tar" || fail "cannot restrict files bundle to 0600"
   # Fail fast, before anything ships off-device: the local tar must list
@@ -418,6 +509,16 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     *) fail "off-device files bundle does not hold config/: $bundle_name" ;;
   esac
   echo "backup-offdevice: files bundle files-$stamp.tar copied and verified (config/logs/content/dev-feeds/timelapse/small datadir files; database excluded — use the API backup)"
+else
+  # Database-only run: config/, gcodes/, logs/, MQTT secrets/password and
+  # timelapse renders on this host are NOT in the off-device copy. An
+  # operator scheduling this script without PHOBOS_DATADIR must not read
+  # the OK line below as "the printer is backed up". Refuse unless the
+  # operator explicitly opted into database-only (PHOBOS_ALLOW_DB_ONLY=1).
+  if [[ -z "${PHOBOS_ALLOW_DB_ONLY:-}" ]]; then
+    fail "PHOBOS_DATADIR unset: only the database was copied off-device; config/, gcodes/, logs/, secrets/password and timelapse renders on this host are NOT backed up (set PHOBOS_DATADIR to bundle them, or PHOBOS_ALLOW_DB_ONLY=1 to accept a database-only backup)"
+  fi
+  echo "backup-offdevice: warning: PHOBOS_DATADIR unset and PHOBOS_ALLOW_DB_ONLY=1; database-only backup (config/gcodes/logs/secrets/renders NOT copied)" >&2
 fi
 
 echo "backup-offdevice: OK $name -> $PHOBOS_BACKUP_DEST (off-device copy verified)"

@@ -44,8 +44,10 @@ Everything phobos writes lives under one data directory (`-d`, default
   is gone with the disk).
 - **Retention:** the 10 newest backups in `backup/database/` are kept;
   older ones are deleted automatically after each successful privileged
-  backup (including the automatic pre-restore snapshot, whose prune never
-  deletes the backup being restored). Backup *creation* is privileged-only too: the file is a
+  backup and after each successful restore (the pre-restore snapshot is
+  pruned only once the restore has succeeded, and that prune never
+  deletes the backup being restored or the snapshot). A restore that
+  fails validation deletes nothing. Backup *creation* is privileged-only too: the file is a
   plaintext copy of every secret in the store, so a regular
   authenticated user's JWT cannot mint one. The backup and restore
   responses now name what retention deleted (`pruned_backups`,
@@ -115,7 +117,16 @@ is not a restore point — and a datadir with none of the bundle members
 fails loudly. Set `PHOBOS_SECRETS_FILE` to a `[secrets]` `secrets_path`
 override outside the datadir (any name/location; `~` expands) to bundle
 it as `secrets-override/<basename>` (fail-loudly if missing; deduped by
-resolved path when it is already a covered datadir-root file).
+resolved path when it is already a covered datadir-root file). Set
+`PHOBOS_PASSWORD_FILE` likewise for an `[mqtt] `password_file` outside
+the datadir (bundled as `password-override/<basename>`, fail-loudly if
+missing), and `PHOBOS_TIMELAPSE_OUTPUT_DIR` for a `[timelapse] `output_path`
+outside the datadir (bundled as `timelapse-output/`, frames excluded,
+fail-loudly if missing). A run without `PHOBOS_DATADIR` is
+database-only and fails unless `PHOBOS_ALLOW_DB_ONLY=1` is set: its `OK`
+line would otherwise read as full coverage while config, gcodes, secrets
+and renders stayed on the printer. Any of the three bundle knobs set
+without `PHOBOS_DATADIR` also fails before any backup work.
 Symlinked bundle roots (Forge-X `config`/`logs`/`gcodes`) are
 dereferenced (`tar -h`), so the bundle holds their targets' content,
 not dangling host-path symlinks. Every `ssh`/`scp` leg carries
@@ -134,8 +145,8 @@ original. A `[timelapse]`
 `output_path` kept **under** the datadir (e.g. `output_path: timelapse/`)
 is bundled with its finished videos/frame archives (capture
 `frame*.jpg` files are excluded); the default `~/timelapse/` outside
-the datadir is not — copy it separately or point `output_path` under
-the datadir. Wire it to cron or a systemd timer
+the datadir is bundled only with `PHOBOS_TIMELAPSE_OUTPUT_DIR` — or
+point `output_path` under the datadir. Wire it to cron or a systemd timer
 (`OnCalendar=daily`, `Persistent=true` so a missed run fires at boot —
 and check the log: `Persistent` only proves the timer ran, the script's
 exit status proves the backup exists and verifies). Authenticate with
@@ -201,12 +212,14 @@ mistyped restore mints no snapshot and prunes nothing. Before
 overwriting anything, phobos snapshots
 the current database to `pre-restore-<timestamp>` in the same backup
 directory and returns its name as `pre_restore_backup`; if that
-snapshot cannot be taken, the restore does not proceed. That snapshot
-triggers the same 10-file retention prune as any backup, with one
-exception: the prune never deletes the backup being restored, even
-when it is the oldest file (the usual case for a restore-the-oldest
-disaster recovery). If you restore the oldest backup, the prune
-instead removes the next-oldest files, so afterwards **copy the
+snapshot cannot be taken, the restore does not proceed. After a
+successful restore the snapshot triggers the same 10-file retention
+prune as any backup, with one exception: the prune never deletes the
+backup being restored or the pre-restore snapshot, even when they are
+the oldest files (the usual case for a restore-the-oldest disaster
+recovery). A restore that fails deletes nothing. If you restore the
+oldest backup, the prune instead removes the next-oldest files, so
+afterwards **copy the
 restore source and the pre-restore snapshot out of
 `backup/database/` immediately** — they will be pruned by subsequent
 backups. To undo a bad restore, restore the `pre_restore_backup` file
@@ -262,7 +275,9 @@ configuration files or uploaded files.
    bundle only when `PHOBOS_SECRETS_FILE` was set for the run — extract
    `secrets-override/<basename>` back to the configured `secrets_path`
    (absolute, `~` from the config) before first start; otherwise copy
-   that file separately. `<datadir>/tools/klipper_estimator/` is
+   that file separately. Likewise extract `password-override/<basename>`
+   to the configured `[mqtt] `password_file` path and `timelapse-output/`
+   to the configured `[timelapse] `output_path` before first start. `<datadir>/tools/klipper_estimator/` is
    re-downloadable, so it need not be recopied. Spoolman pending
    usage reports are unsettled usage already claimed by an in-flight
    sync; a restore returns to the last persisted pending state (see
