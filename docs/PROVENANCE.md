@@ -3232,3 +3232,12 @@ latency, CPU and peak RSS differences stayed within baseline self-test
 variation. The optimized x86_64 executables had the same section sizes.
 Instruction addresses and opcodes matched and the differing instruction
 operands pointed at moved read-only data.
+
+## 2026-12-13 — API dump refactor withdrawn
+
+The final comparison found higher resident daemon memory even though the
+CLI dump output and timings held. The standalone dump change reproduced
+a median paired increase of 116 KiB in file-backed proportional set size
+after database and file-list requests. The unchanged-binary controls
+and the standalone sort change each measured a median difference of zero.
+The API dump refactor was withdrawn to preserve daemon memory use.
