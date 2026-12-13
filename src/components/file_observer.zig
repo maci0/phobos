@@ -465,19 +465,48 @@ pub const Observer = struct {
         return .{ .deadline = .{ .raw = .fromNanoseconds(@as(i96, deadline) * std.time.ns_per_ms), .clock = .awake } };
     }
 
+    /// One batch failed. A queue overflow lost events, so rebuild every
+    /// watch tree; any other batch error (malformed record, allocation
+    /// failure, host notify error) drops only that batch. The worker keeps
+    /// watching either way: dying here would silently stop every later
+    /// filelist update until restart.
+    fn recoverBatch(self: *Observer, err: anyerror) void {
+        if (err == error.Canceled) return;
+        if (err == error.ObserverOverflow) {
+            std.log.warn("file observer event queue overflow; rebuilding watches", .{});
+            if (self.host.bus(self.host.ctx)) |bus| {
+                bus.core.run(self.io, Observer.rescanAll, .{self});
+            } else {
+                self.rescanAll();
+            }
+            return;
+        }
+        std.log.warn("file observer batch dropped: {s}", .{@errorName(err)});
+    }
+
+    fn rescanAll(self: *Observer) void {
+        for (0..self.host.root_count(self.host.ctx)) |index| {
+            self.updateRoot(index) catch |err|
+                std.log.warn("file observer rescan of root {d} failed: {s}", .{ index, @errorName(err) });
+        }
+    }
+
     fn loop(self: *Observer) !void {
         var buffer: [read_buffer_bytes]u8 = undefined;
         while (self.active.load(.acquire)) {
             const deadline = if (self.host.bus(self.host.ctx)) |bus| bus.core.run(self.io, Observer.timeout, .{self}) else self.timeout();
             const result = self.io.operateTimeout(.{ .file_read_streaming = .{ .file = self.file, .data = &.{&buffer} } }, deadline) catch |err| switch (err) {
                 error.Timeout => {
-                    try self.consume(&.{});
+                    self.consume(&.{}) catch |batch_err| self.recoverBatch(batch_err);
                     continue;
                 },
                 else => return err,
             };
             const count = try result.file_read_streaming;
-            try self.consume(buffer[0..count]);
+            self.consume(buffer[0..count]) catch |err| {
+                if (err == error.Canceled) return err;
+                self.recoverBatch(err);
+            };
         }
     }
 
@@ -578,4 +607,65 @@ test "fuzz file observer event decoding never crashes and stays bounded" {
             }
         }
     }.run, .{});
+}
+
+test "file observer: overflow batch rebuilds watches instead of stopping" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/sub");
+    const root_path = try tmp.dir.realPathFileAlloc(io, "root", testing.allocator);
+    defer testing.allocator.free(root_path);
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
+    const HostCtx = struct {
+        roots: []const file_roots.Root,
+        fn rootCount(ctx: *anyopaque) usize {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).roots.len;
+        }
+        fn rootAt(ctx: *anyopaque, index: usize) file_roots.Root {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).roots[index];
+        }
+        fn excludes(_: *anyopaque) []const []const u8 {
+            return &.{};
+        }
+        fn busFn(_: *anyopaque) ?*notify.NotifyBus {
+            return null;
+        }
+        fn notifyObserved(_: *anyopaque, _: []const u8, _: file_roots.Root, _: []const u8, _: ?file_roots.SourceItem) anyerror!void {}
+        fn openDirectory(ctx: *anyopaque, root: file_roots.Root, path: []const u8, dir_io: Io, _: std.mem.Allocator) anyerror!Io.Dir {
+            _ = ctx;
+            var buf: [1024]u8 = undefined;
+            const full = if (path.len == 0) root.path else std.fmt.bufPrint(&buf, "{s}/{s}", .{ root.path, path }) catch return error.NotReady;
+            return Io.Dir.cwd().openDir(dir_io, full, .{ .iterate = true, .follow_symlinks = false });
+        }
+        fn leafIsSymlink(_: *anyopaque, _: file_roots.Root, _: []const u8, _: Io, _: std.mem.Allocator) bool {
+            return false;
+        }
+    };
+    var host_ctx: HostCtx = .{ .roots = &roots };
+    const observer = try testing.allocator.create(Observer);
+    defer testing.allocator.destroy(observer);
+    try observer.init(.{
+        .ctx = &host_ctx,
+        .gpa = testing.allocator,
+        .io = io,
+        .root_count = HostCtx.rootCount,
+        .root_at = HostCtx.rootAt,
+        .excludes = HostCtx.excludes,
+        .bus = HostCtx.busFn,
+        .notify_observed = HostCtx.notifyObserved,
+        .open_directory = HostCtx.openDirectory,
+        .leaf_is_symlink = HostCtx.leafIsSymlink,
+    });
+    defer observer.deinit();
+    const watches_before = observer.watch_count;
+    try testing.expect(watches_before > 0);
+    try tmp.dir.createDirPath(io, "root/late/sub2");
+    observer.recoverBatch(error.InvalidEvent);
+    try testing.expectEqual(@as(usize, watches_before), observer.watch_count);
+    observer.recoverBatch(error.ObserverOverflow);
+    try testing.expect(observer.watch_count > watches_before);
+    observer.recoverBatch(error.Canceled);
+    try testing.expect(observer.watch_count > watches_before);
 }

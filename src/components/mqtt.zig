@@ -566,7 +566,10 @@ pub const MqttCtx = struct {
     pub fn subscribeTopicLive(self: *MqttCtx, topic: []const u8, qos: ?u2) void {
         const io = self.io orelse return;
         const cfg = &(self.config orelse return);
-        mqtt_proto.validateTopicFilter(topic) catch return;
+        mqtt_proto.validateTopicFilter(topic) catch |err| {
+            std.log.warn("MQTT sensor subscription to '{s}' refused: {s}", .{ topic, @errorName(err) });
+            return;
+        };
         const requested = qos orelse cfg.default_qos;
         self.waiters_mutex.lockUncancelable(io);
         if (self.permanent_topics.getPtr(topic)) |existing| {
@@ -581,13 +584,15 @@ pub const MqttCtx = struct {
                 std.log.warn("MQTT sensor subscription limit exceeded", .{});
                 return;
             }
-            const owned = self.gpa.dupe(u8, topic) catch {
+            const owned = self.gpa.dupe(u8, topic) catch |err| {
                 self.waiters_mutex.unlock(io);
+                std.log.warn("MQTT sensor subscription to '{s}' not registered: {s}", .{ topic, @errorName(err) });
                 return;
             };
-            self.permanent_topics.put(self.gpa, owned, requested) catch {
+            self.permanent_topics.put(self.gpa, owned, requested) catch |err| {
                 self.gpa.free(owned);
                 self.waiters_mutex.unlock(io);
+                std.log.warn("MQTT sensor subscription to '{s}' not registered: {s}", .{ topic, @errorName(err) });
                 return;
             };
             self.permanent_topic_bytes += owned.len;

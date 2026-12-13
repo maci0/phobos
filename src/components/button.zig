@@ -205,7 +205,10 @@ const Render = struct {
             const params: Value = if (args.len == 2) args[1] else .{ .object = kwargs };
             if (params != .object) return error.EvalError;
             const method = self.ctx.call_method orelse return error.EvalError;
-            return method(self.ctx.method_ctx orelse return error.EvalError, args[0].string, params, alloc) catch error.EvalError;
+            return method(self.ctx.method_ctx orelse return error.EvalError, args[0].string, params, alloc) catch |err| {
+                std.log.warn("button '{s}' call_method '{s}' failed: {}", .{ self.button.name, args[0].string, err });
+                return error.EvalError;
+            };
         }
         if (std.mem.eql(u8, name, "user_data.__setitem__")) {
             if (args.len != 2 or args[0] != .string or std.mem.eql(u8, args[0].string, "__native")) return error.EvalError;
@@ -232,7 +235,10 @@ const Render = struct {
             try status.put(alloc, "aux", if (args.len == 1) args[0] else .null);
             var params: std.json.Array = .init(alloc);
             try params.append(.{ .object = status });
-            bus.emitLocked(io, notify.names.button_event, .{ .array = params }) catch return error.EvalError;
+            bus.emitLocked(io, notify.names.button_event, .{ .array = params }) catch |err| {
+                std.log.warn("button '{s}' event notification failed: {}", .{ self.button.name, err });
+                return error.EvalError;
+            };
             return .null;
         }
         return error.EvalError;
