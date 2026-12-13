@@ -418,6 +418,12 @@ fn gitReset(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ref: []
 /// populate version, hash, branch, and dirty/detached state. Falls back to
 /// honest "?" defaults when the repo is absent (unit tests, dev workstation).
 fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*const UpdateCtx) !std.json.Value {
+    return buildGitStatusHead(io, alloc, src, ctx, null);
+}
+
+/// Same as `buildGitStatus`, reusing a known-good `rev-parse HEAD` output
+/// for `current_hash` instead of spawning git again for it. Null probes.
+fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*const UpdateCtx, known_head: ?[]const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
 
     // --- AppDeploy.get_update_status base keys ---
@@ -483,8 +489,10 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
                 remote_version = rv;
             }
 
-            // current_hash: git rev-parse HEAD
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx)) |ch| {
+            // current_hash: git rev-parse HEAD (probed output reused when known)
+            if (known_head) |ch| {
+                current_hash = ch;
+            } else if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx)) |ch| {
                 current_hash = ch;
             }
 
@@ -806,8 +814,11 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
         else
             try buildSourceStatus(ctx.io, alloc, src, ctx);
         if (entry != null and src.type == .git_repo) if (ctx.io) |io| {
-            if (gitCheck(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx))
-                try overlayLiveGit(alloc, &status.object, (try buildGitStatus(io, alloc, src, ctx)).object);
+            // Probe HEAD once: dead repos stop at this single subprocess
+            // instead of the full live probe, and its output is reused as
+            // current_hash by buildGitStatusHead (no second rev-parse).
+            if (gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx)) |head|
+                try overlayLiveGit(alloc, &status.object, (try buildGitStatusHead(io, alloc, src, ctx, head)).object);
         };
         if ((src.type == .web or src.type == .zip) and src.repo_path.len > 0) if (ctx.io) |io| {
             const target = net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment()) catch {

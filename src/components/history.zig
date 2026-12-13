@@ -888,6 +888,9 @@ fn loadAllJobs(c: *HistoryCtx, alloc: std.mem.Allocator) ![]JobEntry {
             // and must not re-parse both keys on every comparison.
             const Entry = struct { key: []const u8, id: u64, val: std.json.Value };
             var entries: std.ArrayList(Entry) = .empty;
+            // Namespace count bounds entries: reserve once instead of
+            // regrowing (alloc+copy) log2(count) times on this path.
+            try entries.ensureTotalCapacityPrecise(alloc, obj.count());
             var it = obj.iterator();
             while (it.next()) |kv| {
                 // only include numeric-hex keys (job records, not meta-keys)
@@ -930,7 +933,13 @@ fn prepJob(c: *const HistoryCtx, alloc: std.mem.Allocator, job_val: std.json.Val
         else => "",
     };
     try obj.put(alloc, "job_id", .{ .string = job_id });
-    try obj.put(alloc, "exists", .{ .bool = filename.len > 0 and c.fileExists(filename) });
+    // putAssumeCapacity is safe here: capacity was count()+2 (or 0 when the
+    // source was not an object — then insert into empty via put).
+    if (obj.getPtr("exists") == null and job_val == .object) {
+        obj.putAssumeCapacity("exists", .{ .bool = filename.len > 0 and c.fileExists(filename) });
+    } else {
+        try obj.put(alloc, "exists", .{ .bool = filename.len > 0 and c.fileExists(filename) });
+    }
     return .{ .object = obj };
 }
 
