@@ -1813,6 +1813,33 @@ test "machine: POST /machine/sudo/password acks success" {
     try std.testing.expect(r.get("sudo_responses").?.array.items.len >= 1);
 }
 
+test "machine: POST /machine/sudo/password denies a regular JWT user" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+
+    const cb = try ts.postJson(alloc, "/access/user",
+        \\{"username":"sudo_denied","password":"pw"}
+    );
+    defer alloc.free(cb);
+    const cp = try std.json.parseFromSlice(std.json.Value, alloc, cb, .{});
+    defer cp.deinit();
+    const token = cp.value.object.get("result").?.object.get("token").?.string;
+
+    var auth_buf: [4096]u8 = undefined;
+    const auth_value = try std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token});
+    const hdrs = [_]std.http.Header{.{ .name = "Authorization", .value = auth_value }};
+
+    const body = try ts.postJsonWithHeaders(alloc, "/machine/sudo/password",
+        \\{"password":"hunter2"}
+    , &hdrs);
+    defer alloc.free(body);
+    const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer p.deinit();
+    try std.testing.expect(p.value.object.get("error") != null);
+    try std.testing.expectEqual(@as(i64, 403), p.value.object.get("error").?.object.get("code").?.integer);
+}
+
 test "machine: GET /machine/peripherals/* return correct list shapes" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);

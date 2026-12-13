@@ -479,12 +479,13 @@ fn routeResponse(
         if (qp == .object) src = qp.object;
     }
     // `_method` for every route; the caller's identity for access.* and for
-    // the database backup/restore lifecycle (handlers there gate destructive
-    // operations on the privileged principals).
+    // the privileged-principal handlers (database backup/restore lifecycle,
+    // machine.sudo.password).
     const injects_identity = std.mem.startsWith(u8, path, "/access/") or
         std.mem.eql(u8, path, "/server/database/backup") or
         std.mem.eql(u8, path, "/server/database/restore") or
-        std.mem.eql(u8, path, "/server/database/compact");
+        std.mem.eql(u8, path, "/server/database/compact") or
+        std.mem.eql(u8, path, "/machine/sudo/password");
     var params = try jsonrpc.requestParams(alloc, src, verb, caller, injects_identity);
     if (pattern) |m| try params.object.put(alloc, m.name, .{ .string = m.value });
 
