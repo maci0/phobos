@@ -36,7 +36,19 @@ pub const Serial = struct {
         t.lflag = .{};
         t.cflag = .{ .CSIZE = .CS8, .CREAD = true, .CLOCAL = true };
         // Linux tcsetattr reads the baud bits in cflag, including with musl.
-        t.cflag = @bitCast(@as(u32, @bitCast(t.cflag)) | @as(u32, @backingInt(spd)));
+        // Other POSIX targets store baud in ispeed/ospeed instead; the
+        // cflag width is target-defined (u32 Linux/BSD, u64 macOS), so work
+        // in the backing-int width rather than assuming 32 bits. Setting
+        // both keeps each platform on its documented channel.
+        if (@bitSizeOf(@TypeOf(t.cflag)) == 64) {
+            t.cflag = @bitCast(@as(u64, @bitCast(t.cflag)) | @as(u64, @intCast(@intFromEnum(spd))));
+        } else {
+            t.cflag = @bitCast(@as(u32, @bitCast(t.cflag)) | @as(u32, @intCast(@intFromEnum(spd))));
+        }
+        if (@hasField(@TypeOf(t), "ispeed")) {
+            t.ispeed = spd;
+            t.ospeed = spd;
+        }
         t.cc[@backingInt(std.posix.V.MIN)] = 0;
         t.cc[@backingInt(std.posix.V.TIME)] = read_timeout_ds;
         std.posix.tcsetattr(handle, .NOW, t) catch |err| std.log.warn("serial termios raw-mode setup failed: {s}", .{@errorName(err)});

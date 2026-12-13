@@ -244,7 +244,7 @@ pub fn extract(io: Io, archive: Io.File, dest: Dir) !void {
             continue;
         }
         if (std.Io.Dir.path.dirname(name)) |parent| try dest.createDirPath(io, parent);
-        const permissions: Io.File.Permissions = .fromMode(if (mode & 0o777 != 0) mode & 0o777 else 0o644);
+        const permissions: Io.File.Permissions = .fromMode(@as(u12, @intCast(if (mode & 0o777 != 0) mode & 0o777 else 0o644)));
         const file = try dest.createFile(io, name, .{ .exclusive = true, .permissions = permissions });
         defer file.close(io);
         try file.setPermissions(io, permissions);

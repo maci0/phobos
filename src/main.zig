@@ -855,16 +855,22 @@ fn isBrokenPipeExit(mode: CliMode, stdout_is_pipe: bool, err: anyerror) bool {
     return err == error.WriteFailed and stdout_is_pipe;
 }
 
-/// Whether stdout is a FIFO. `fstat(2)` on the fd directly: the threaded
-/// backend's `File.stat` panics on EBADF in Debug (it treats a closed fd as
-/// a programmer bug), and a closed stdout is exactly the WriteFailed case
-/// that must stay exit 1. Any failure conservatively answers false.
-/// `std.c` is the same typed-libc surface `transport/listener.zig` already uses for
-/// socket options std.Io cannot express.
+/// Whether stdout is a named pipe. Only used on the error path, where the
+/// threaded backend's `File.stat` would panic in Debug on a closed stdout
+/// (EBADF is a programmer bug to it) — and a closed stdout is exactly the
+/// WriteFailed case that must stay exit 1. Any failure conservatively
+/// answers false. `std.c` is the same typed-libc surface
+/// `transport/listener.zig` already uses for socket options std.Io cannot
+/// express; the stat result type differs per libc (Linux struct stat;
+/// macOS `std.c.stat` is the stat64 function), so branch on the OS tag.
 fn stdoutIsPipe() bool {
-    if (builtin.os.tag != .linux) return false;
-    var st = std.mem.zeroes(std.os.linux.Statx);
-    if (std.c.statx(1, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st) != 0) return false;
+    if (builtin.os.tag == .windows) return false;
+    var st = std.mem.zeroes(if (builtin.os.tag == .macos) std.c.Stat else std.os.linux.Statx);
+    if (builtin.os.tag == .linux) {
+        if (std.c.statx(1, "", std.os.linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st) != 0) return false;
+        return st.mode & std.c.S.IFMT == std.c.S.IFIFO;
+    }
+    if (std.c.fstat(1, &st) != 0) return false;
     return st.mode & std.c.S.IFMT == std.c.S.IFIFO;
 }
 

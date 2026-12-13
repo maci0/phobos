@@ -10,11 +10,11 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
-const group_capable = builtin.os.tag == .linux;
+const group_capable = builtin.os.tag != .windows;
 
 fn signalGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
     if (!group_capable) return;
-    _ = std.os.linux.kill(-pid, sig);
+    _ = std.posix.kill(-pid, sig) catch {};
 }
 
 /// Caller owns stdout and stderr. Cancellation kills and reaps the child
@@ -106,7 +106,7 @@ fn runGroup(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOption
 
 /// Terminate the child's process group, escalating TERM -> KILL, then
 /// reap via `child.kill` (no-op if already waited). Best-effort: group
-/// signalling is unavailable off Linux, where `child.kill` alone applies.
+/// signalling is unavailable on Windows, where `child.kill` alone applies.
 /// Exported for callers that spawn directly (e.g. machine's password
 /// check) and must not orphan grandchildren the way a leader-only
 /// `child.kill` would; such callers spawn with `pgid = 0` on Linux.
@@ -184,7 +184,8 @@ fn grandchildAlive(pid_path: []const u8) bool {
     const text = reader.interface.takeDelimiterExclusive('\n') catch return false;
     const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n\r\t"), 10) catch return false;
     if (pid <= 0) return false;
-    return std.os.linux.kill(pid, @fromBackingInt(@intCast(0))) == 0;
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch return false;
+    return true;
 }
 
 test "fuzz process output limits preserve bounded arguments" {
