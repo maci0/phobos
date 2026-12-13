@@ -411,9 +411,11 @@ step_start "Ruff (F,E9 floor on the uncovered-named tree)"
 uv run --locked ruff check --select F,E9 tools conformance scripts/python-memory.py
 
 step_start "perf-harness smoke"
-# GNU timeout is absent on some BSD/macOS hosts; probe, else run direct.
-if command -v timeout >/dev/null 2>&1; then
-    timeout 90 bash tools/perf_harness/tests/smoke.sh
+# GNU timeout is absent on some BSD/macOS hosts (Homebrew: gtimeout);
+# probe both spellings, else run direct.
+TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
+if [[ -n $TIMEOUT_CMD ]]; then
+    "$TIMEOUT_CMD" 90 bash tools/perf_harness/tests/smoke.sh
 else
     bash tools/perf_harness/tests/smoke.sh
 fi

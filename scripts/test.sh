@@ -61,10 +61,12 @@ mode=${1:-Debug}
 prefix=".scratch/tests-$mode"
 # No -j cap (see scripts/check.sh): zig defaults to all cores; -j2 was
 # measured slower cold with no recorded rationale.
-# GNU timeout (Linux/coreutils); BSD/macOS may lack it — feature-probe,
-# else run unbounded (the build itself is the bound that matters here).
-if command -v timeout >/dev/null 2>&1; then
-    timeout 600 "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
+# GNU timeout (Linux/coreutils); BSD/macOS may lack it, and Homebrew
+# coreutils installs it as gtimeout — probe both spellings, else run
+# unbounded (the build itself is the bound that matters here).
+TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
+if [[ -n $TIMEOUT_CMD ]]; then
+    "$TIMEOUT_CMD" 600 "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
 else
     "${ZIG:-zig}" build --seed=0 test-artifact -Doptimize="$mode" --prefix "$prefix"
 fi
@@ -76,8 +78,8 @@ fi
 log=".scratch/tests-$mode.log"
 start=$SECONDS
 set +e
-if command -v timeout >/dev/null 2>&1; then
-    timeout 600 "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
+if [[ -n $TIMEOUT_CMD ]]; then
+    "$TIMEOUT_CMD" 600 "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
 else
     "$prefix/bin/phobos-tests" --cache-dir=./.zig-cache 2>&1 | tee "$log"
 fi

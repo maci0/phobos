@@ -91,18 +91,18 @@ profile() {
 
 verify() {
     local name=$1 binary=$2 header programs dynamic attributes
-    header=$(readelf -hW -- "$binary")
+    header=$("$READELF" -hW -- "$binary")
     [[ $header =~ Class:[[:space:]]+$ELF_CLASS ]] || fail "$name: incorrect ELF class"
     [[ $header =~ Machine:[^$'\n']*$MACHINE ]] || fail "$name: incorrect ELF machine"
     [[ $header == *'little endian'* ]] || fail "$name: incorrect ELF byte order"
-    programs=$(readelf -lW -- "$binary")
-    dynamic=$(readelf -dW -- "$binary")
+    programs=$("$READELF" -lW -- "$binary")
+    dynamic=$("$READELF" -dW -- "$binary")
     [[ $programs != *INTERP* && $dynamic != *'(NEEDED)'* ]] || fail "$name: binary is dynamically linked"
     [[ $header == *'DYN (Position-Independent Executable file)'* ]] || fail "$name: binary is not PIE (Type must be DYN)"
     if [[ $MACHINE == ARM ]]; then
         [[ $header == *'Version5 EABI'* ]] || fail "$name: incorrect ARM EABI version"
         [[ $header == *"$FLOAT_ABI-float ABI"* ]] || fail "$name: incorrect ARM float ABI"
-        attributes=$(readelf -AW -- "$binary")
+        attributes=$("$READELF" -AW -- "$binary")
         if [[ $FLOAT_ABI == hard ]]; then
             [[ $attributes == *'Tag_ABI_VFP_args: VFP registers'* ]] || fail "$name: missing VFP argument ABI"
         else
@@ -119,7 +119,7 @@ verify() {
         fi
     elif [[ $MACHINE == MIPS ]]; then
         [[ $header == *nan2008* && $header == *o32* ]] || fail "$name: expected NaN2008 and o32 ABI"
-        attributes=$(readelf -AW -- "$binary")
+        attributes=$("$READELF" -AW -- "$binary")
         [[ $attributes == *'ISA: MIPS32r5'* ]] || fail "$name: expected MIPS32r5"
         [[ $attributes == *'FP ABI: Hard float (32-bit CPU, 64-bit FPU)'* ]] || fail "$name: expected FP64 hard float"
         [[ $attributes == *'ISA Extension: None'* && $attributes =~ ASEs:[[:space:]]+None([[:space:]]|$) ]] || fail "$name: unexpected MIPS ISA extension"
@@ -146,13 +146,20 @@ done < build.zig.zon
 [[ -n $VERSION ]] || fail 'package version not found'
 ((${#SELECTED[@]})) || SELECTED=("${PROFILES[@]}")
 for selected in "${SELECTED[@]}"; do profile "$selected"; done
-command -v readelf >/dev/null || fail "required command missing: readelf"
-# `timeout` is GNU coreutils on Linux and absent on some BSD/macOS
-# hosts: probe it (as test.sh/check.sh do) and run unbounded when
-# missing rather than refusing to build. --verify-only never builds,
-# so a missing timeout must not block it.
+# GNU readelf/realpath/timeout. macOS has no readelf/timeout and its BSD
+# realpath lacks -m; Homebrew installs the GNU tools under g-prefixed names
+# (coreutils, binutils) by default, so probe both spellings instead of
+# requiring the unprefixed gnubin directory on PATH. `timeout` is absent
+# on some BSD/macOS hosts: probe it (as test.sh/check.sh do) and run
+# unbounded when missing rather than refusing to build. --verify-only
+# never builds, so a missing timeout must not block it.
+READELF=$(command -v readelf || command -v greadelf || true)
+[[ -n $READELF ]] || fail 'required command missing: GNU readelf (binutils; macOS: brew install binutils)'
+REALPATH_CMD=$(command -v realpath || command -v grealpath || true)
+TIMEOUT_CMD=
 if ! $VERIFY_ONLY; then
-    command -v timeout >/dev/null 2>&1 || echo 'build-release: warning: timeout not found; builds will run unbounded (BUILD_TIMEOUT_SECONDS ignored)' >&2
+    TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
+    [[ -n $TIMEOUT_CMD ]] || echo 'build-release: warning: timeout not found; builds will run unbounded (BUILD_TIMEOUT_SECONDS ignored)' >&2
 fi
 ZIG_VERSION=
 if ! $VERIFY_ONLY; then
@@ -166,11 +173,11 @@ fi
 # Without any realpath, anchor to $PWD so the .scratch containment
 # check below still applies to an absolute path.
 OUTPUT_RAW=${OUTPUT:-$BUILD_ROOT/.scratch/release-v$VERSION}
-if command -v realpath >/dev/null 2>&1 && OUTPUT=$(realpath -m -- "$OUTPUT_RAW" 2>/dev/null); then
+if [[ -n $REALPATH_CMD ]] && OUTPUT=$("$REALPATH_CMD" -m -- "$OUTPUT_RAW" 2>/dev/null); then
     :
-elif command -v realpath >/dev/null 2>&1; then
+elif [[ -n $REALPATH_CMD ]]; then
     mkdir -p -- "$OUTPUT_RAW"
-    OUTPUT=$(realpath -- "$OUTPUT_RAW")
+    OUTPUT=$("$REALPATH_CMD" -- "$OUTPUT_RAW")
 else
     mkdir -p -- "$OUTPUT_RAW"
     case "$OUTPUT_RAW" in
@@ -178,7 +185,16 @@ else
         *) OUTPUT=$PWD/$OUTPUT_RAW ;;
     esac
 fi
-case "$OUTPUT/" in "$BUILD_ROOT"/.scratch/*) ;; *) fail 'output must be below this checkout .scratch directory' ;; esac
+# Compare after canonicalizing the root too: BUILD_ROOT comes from logical
+# `pwd`, which keeps a symlinked prefix (macOS /tmp -> /private/tmp, a
+# symlinked checkout) that `realpath` resolves away. Without any
+# realpath, BUILD_ROOT is already absolute (from `pwd` above).
+if [[ -n $REALPATH_CMD ]]; then
+    BUILD_ROOT_REAL=$("$REALPATH_CMD" -- "$BUILD_ROOT")
+else
+    BUILD_ROOT_REAL=$BUILD_ROOT
+fi
+case "$OUTPUT/" in "$BUILD_ROOT_REAL"/.scratch/*) ;; *) fail 'output must be below this checkout .scratch directory' ;; esac
 if $VERIFY_ONLY; then
     [[ -f $OUTPUT/SHA256SUMS ]] || fail 'recorded SHA256SUMS is missing'
 else
@@ -213,8 +229,8 @@ for selected in "${SELECTED[@]}"; do
         printf 'building %s (%s, %s)\n' "$selected" "$TARGET" "$CPU"
         jobs_flag=()
         [[ -z $BUILD_JOBS ]] || jobs_flag=("-j$BUILD_JOBS")
-        if command -v timeout >/dev/null 2>&1; then
-            build_cmd=(timeout "$BUILD_TIMEOUT_SECONDS" "$ZIG")
+        if [[ -n $TIMEOUT_CMD ]]; then
+            build_cmd=("$TIMEOUT_CMD" "$BUILD_TIMEOUT_SECONDS" "$ZIG")
         else
             build_cmd=("$ZIG")
         fi
@@ -232,7 +248,7 @@ for selected in "${SELECTED[@]}"; do
         done < "$OUTPUT/SHA256SUMS"
         $recorded || fail "$selected: checksum is not recorded"
     else
-        readelf -hW -lW -AW -- "$binary" > "$OUTPUT/$ASSET.elf.txt"
+        "$READELF" -hW -lW -AW -- "$binary" > "$OUTPUT/$ASSET.elf.txt"
         (cd -- "$OUTPUT" && sha256 -- "$ASSET") >> "$manifest"
         printf '%s\t%s\t%s\t%s\t%s\n' "$selected" "$TARGET" "$CPU" "$SOFTFP" "$ASSET" >> "$metadata"
     fi

@@ -19,6 +19,20 @@ fi
 
 log() { printf '%s\n' "$*" | tee -a "$REPORT"; }
 
+# RSS/threads for a child PID. /proc is Linux-only; on a macOS/BSD dev host
+# fall back to ps(1) (rss is KiB there too) so idle/loaded lines survive.
+proc_status() {
+    local pid=$1
+    if [[ -r "/proc/$pid/status" ]]; then
+        awk '/^(VmRSS|Threads):/ {printf "%s %s %s ", $1, $2, $3}' "/proc/$pid/status"
+    else
+        local rss threads
+        rss=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+        threads=$(ps -o thcount= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+        printf 'VmRSS: %s kB Threads: %s ' "${rss:-0}" "${threads:-0}"
+    fi
+}
+
 bench() {
     printf 'GET %s\n' "$1" |
         vegeta attack -rate="$2" -duration=8s -max-body=0 -timeout=5s -keepalive=true |
@@ -30,7 +44,7 @@ run_server() {
     local name=$1 rate result
     wait_ready "$SERVER_PID" "$PORT" klippy
     log "######## $name (:$PORT) ########"
-    log "idle $(awk '/^(VmRSS|Threads):/ {printf "%s %s %s ", $1, $2, $3}' "/proc/$SERVER_PID/status")"
+    log "idle $(proc_status "$SERVER_PID")"
     for rate in 500 2000 5000; do
         result=$(bench "http://127.0.0.1:$PORT/server/info" "$rate")
         log "server.info @ $rate: $result"
@@ -43,7 +57,7 @@ run_server() {
     log "server.config @ 2000: $result"
     result=$(bench "http://127.0.0.1:$PORT/machine/system_info" 2000)
     log "machine.system_info @ 2000: $result"
-    log "loaded $(awk '/^(VmRSS|Threads):/ {printf "%s %s %s ", $1, $2, $3}' "/proc/$SERVER_PID/status")"
+    log "loaded $(proc_status "$SERVER_PID")"
 }
 
 mkdir -p "$PERF_RUN/phobos" "$PERF_RUN/moonraker/config" "$PERF_RUN/moonraker/logs" "$PERF_RUN/moonraker/misc"

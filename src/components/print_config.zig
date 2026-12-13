@@ -85,7 +85,7 @@ pub const PrintConfig = struct {
                 var leveling = false;
                 while (variables.next()) |line| {
                     const at = std.mem.findScalar(u8, line, '=') orelse continue;
-                    if (std.mem.eql(u8, std.mem.trim(u8, line[0..at], " \t"), "print_leveling")) {
+                    if (std.mem.eql(u8, std.mem.trim(u8, line[0..at], " \t\r"), "print_leveling")) {
                         var values = std.mem.tokenizeAny(u8, line[at + 1 ..], " \t\r#;");
                         leveling = std.mem.eql(u8, values.next() orelse "", "1");
                     }
@@ -110,7 +110,7 @@ test "print profile uses stock leveling macros and rereads the configuration" {
     const leveling = try config.script(alloc, "/part.gcode");
     defer alloc.free(leveling);
     try std.testing.expectEqualStrings("LEVELING_PRINT_FILE FILENAME=\"part.gcode\"", leveling);
-    try tmp.dir.writeFile(io, .{ .sub_path = "mod_data/variables.cfg", .data = "print_leveling = 0\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mod_data/variables.cfg", .data = "print_leveling = 0\r\n" });
     const plain = try config.script(alloc, "part.gcode");
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("NOLEVELING_PRINT_FILE FILENAME=\"part.gcode\"", plain);
