@@ -644,6 +644,12 @@ pub const Resolved = struct {
                 const next = dir.openDir(io, part, .{ .follow_symlinks = false }) catch |err| blk: {
                     if (err != error.FileNotFound or !options.make_path) return err;
                     try dir.createDirPath(io, part);
+                    // fsync the new entry into its parent so a file later
+                    // published inside it (callers sync this directory,
+                    // not its ancestors) cannot lose its whole path in a
+                    // power loss — the directory entry must be durable
+                    // before anything beneath it is acknowledged.
+                    try dir_sync.syncHandle(dir, io);
                     break :blk try dir.openDir(io, part, .{ .follow_symlinks = false });
                 };
                 dir.close(io);

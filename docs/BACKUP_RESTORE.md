@@ -11,7 +11,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 
 | State | Location | Durability |
 | --- | --- | --- |
-| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file`; a `[database] path` override replaces the SQLite file location (relative paths resolve against the config file's directory; `:memory:` is ephemeral and loses everything on exit) | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
+| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file`; a `[database] path` override replaces the SQLite file location (relative paths resolve against the config file's directory; `:memory:` is ephemeral and loses everything on exit) | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, published `0600` like a backup (same secrets), so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
 | Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
 | MQTT secrets | `<datadir>/moonraker.secrets` (default; `[secrets] secrets_path` overrides, `~/` expands to `$HOME`) | Plain file holding the broker credentials templates render. Secret-bearing like a backup: **not** covered by database backup. Copy it with `config/`, or a bare-metal restore starts with empty MQTT credentials until it is recreated — nothing regenerates it. |
 | Allowed services | `<datadir>/moonraker.asvc` | Plain file listing the services `/machine/services` may restart. **Not** covered by database backup; recopy it or recreate the list after a bare-metal restore. |
@@ -22,6 +22,8 @@ Everything phobos writes lives under one data directory (`-d`, default
 | Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` (see bare-metal step 5) or webcam uids change after a bare-metal restore. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
 | Tool binaries | `<datadir>/tools/klipper_estimator/` (binary + `default_estimator_cfg.json`) | Installed estimator helper; re-downloadable/rebuildable, so loss is recoverable. **Not** covered by database backup; copying `tools/` wholesale also works but is not required. |
+| Spoolman pending usage reports | In-memory only (`pending_reports` in `src/components/spoolman.zig`); the active spool id itself is in the DataStore (`moonraker` namespace, `spoolman.spool_id`) | Filament use accumulated since the last successful report to Spoolman is **not persisted**: a restart (or crash) before the next `sync_rate` report loses those deltas permanently — they are neither replayed nor recoverable from a backup. Bounded to 128 spools in memory; a restored DataStore does not bring them back either. Reconcile against Spoolman manually if exact filament accounting matters. |
+| Local announcement feeds | `<datadir>/development/announcements/<feed>.xml` | Operator-supplied dev feeds read from disk; plain files, **not** covered by database backup. Recopy with `config/` on a bare-metal restore; remote feeds are re-fetchable, local ones exist only here. |
 
 ## Objectives
 
@@ -197,8 +199,11 @@ configuration files or uploaded files.
    were not restored with the database — none of them is inside a
    database backup, and nothing regenerates `moonraker.secrets`; a
    lost `.moonraker.uuid` mints a new one and changes webcam uids.
-   `<datadir>/tools/klipper_estimator/` is re-downloadable, so it
-   need not be recopied.
+   `<datadir>/development/announcements/` (local feeds, if used) goes
+   with `config/`. `<datadir>/tools/klipper_estimator/` is
+   re-downloadable, so it need not be recopied. Spoolman pending
+   usage reports are in-memory only and are not restored by any of
+   this (see the state inventory).
 
 Restoring only the `.db` file while a stale `-wal` from the broken
 database remains can resurrect unwanted state or corrupt the restore;

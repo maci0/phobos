@@ -93,7 +93,12 @@ pub const FileStore = struct {
         // before any temp file is created, leaving the old file intact.
         if (bytes.len > max_file) return Error.BackendError;
 
-        var pending = self.dir.createFileAtomic(self.io, fname, .{ .replace = true }) catch return Error.BackendError;
+        // Namespace files hold the same secrets as a backup (API key,
+        // JWT seeds, password hashes), so publish owner-only regardless
+        // of umask — mirroring backupDatabase. Without this a daemon
+        // started under a permissive umask leaves every namespace
+        // world-readable while the backup of the same data is 0600.
+        var pending = self.dir.createFileAtomic(self.io, fname, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return Error.BackendError;
         defer pending.deinit(self.io);
         pending.file.writeStreamingAll(self.io, bytes) catch return Error.BackendError;
         pending.file.sync(self.io) catch return Error.BackendError;
@@ -502,6 +507,10 @@ test "FileStore: insert / get / update / delete round-trip + persistence" {
         try fs.insertItem(a, "moonraker", "instance_id", .{ .string = "abc123" });
         const ns = try fs.getNamespace(a, "moonraker");
         try testing.expect(ns.object.get("instance_id") != null);
+        // Live namespace files are secret-bearing (same contents as a
+        // backup), so they publish owner-only regardless of umask.
+        const st = try fs.dir.statFile(io, "moonraker.json", .{});
+        try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
     }
     // Reopen: data persisted to disk (atomic rename committed it).
     {
