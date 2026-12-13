@@ -122,6 +122,25 @@ const max_mkdir_replays: usize = 128;
 
 const MkdirReplay = struct { key: []const u8, root: []const u8, rel: []const u8 };
 
+/// Bounded FIFO replay ledger for `POST /server/files/move`. A move is not
+/// naturally replayable: after it applies, the source is gone, so a
+/// lost-response retry with the same transport-injected `_idempotency_key`
+/// gets a misleading 404 instead of the first success. A keyed replay (same
+/// key, source and computed target, source now missing, target present)
+/// reports the recorded result without re-moving or re-notifying. Keyless
+/// retries keep Moonraker semantics. Bounded like the mkdir ledger.
+/// `action` is a static literal (`move_file`/`move_dir`), never freed.
+const max_move_replays: usize = 128;
+
+const MoveReplay = struct {
+    key: []const u8,
+    src_root: []const u8,
+    src_rel: []const u8,
+    tgt_root: []const u8,
+    tgt_rel: []const u8,
+    action: []const u8,
+};
+
 pub const FileCtx = struct {
     gpa: std.mem.Allocator,
     /// Configured roots. Borrowed; owned by the App.
@@ -158,6 +177,9 @@ pub const FileCtx = struct {
     /// Applied mkdir idempotency keys (FIFO, bounded, gpa-owned). Handlers
     /// run under Core, so no extra lock is needed here.
     mkdir_replays: std.ArrayList(MkdirReplay) = .empty,
+    /// Applied move idempotency keys (FIFO, bounded, gpa-owned; `action`
+    /// is a static literal). Handlers run under Core, as for mkdir.
+    move_replays: std.ArrayList(MoveReplay) = .empty,
 
     pub fn startObserver(self: *FileCtx) !void {
         if (self.observer_kind == .none) return;
@@ -307,6 +329,14 @@ pub const FileCtx = struct {
             self.gpa.free(r.rel);
         }
         self.mkdir_replays.deinit(self.gpa);
+        for (self.move_replays.items) |r| {
+            self.gpa.free(r.key);
+            self.gpa.free(r.src_root);
+            self.gpa.free(r.src_rel);
+            self.gpa.free(r.tgt_root);
+            self.gpa.free(r.tgt_rel);
+        }
+        self.move_replays.deinit(self.gpa);
     }
 
     fn mkdirSeen(self: *FileCtx, key: ?[]const u8, root_name: []const u8, rel: []const u8) bool {
@@ -354,6 +384,47 @@ pub const FileCtx = struct {
             }
             std.mem.copyForwards(MkdirReplay, self.mkdir_replays.items[0..max_mkdir_replays], self.mkdir_replays.items[excess..]);
             self.mkdir_replays.shrinkRetainingCapacity(max_mkdir_replays);
+        }
+    }
+
+    const moveReplayHit = struct { action: []const u8 };
+
+    fn moveReplay(self: *FileCtx, key: ?[]const u8, src: Resolved, tgt: Resolved) ?moveReplayHit {
+        const k = key orelse return null;
+        if (k.len == 0) return null;
+        for (self.move_replays.items) |r| {
+            if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.src_root, src.root.name) and std.mem.eql(u8, r.src_rel, src.rel) and std.mem.eql(u8, r.tgt_root, tgt.root.name) and std.mem.eql(u8, r.tgt_rel, tgt.rel)) {
+                return .{ .action = r.action };
+            }
+        }
+        return null;
+    }
+
+    fn recordMove(self: *FileCtx, key: ?[]const u8, src: Resolved, tgt: Resolved, action: []const u8) void {
+        const k = key orelse return;
+        if (k.len == 0) return;
+        const key_copy = self.gpa.dupe(u8, k) catch return;
+        errdefer self.gpa.free(key_copy);
+        const src_root_copy = self.gpa.dupe(u8, src.root.name) catch return;
+        errdefer self.gpa.free(src_root_copy);
+        const src_rel_copy = self.gpa.dupe(u8, src.rel) catch return;
+        errdefer self.gpa.free(src_rel_copy);
+        const tgt_root_copy = self.gpa.dupe(u8, tgt.root.name) catch return;
+        errdefer self.gpa.free(tgt_root_copy);
+        const tgt_rel_copy = self.gpa.dupe(u8, tgt.rel) catch return;
+        errdefer self.gpa.free(tgt_rel_copy);
+        self.move_replays.append(self.gpa, .{ .key = key_copy, .src_root = src_root_copy, .src_rel = src_rel_copy, .tgt_root = tgt_root_copy, .tgt_rel = tgt_rel_copy, .action = action }) catch return;
+        if (self.move_replays.items.len > max_move_replays) {
+            const excess = self.move_replays.items.len - max_move_replays;
+            for (self.move_replays.items[0..excess]) |old| {
+                self.gpa.free(old.key);
+                self.gpa.free(old.src_root);
+                self.gpa.free(old.src_rel);
+                self.gpa.free(old.tgt_root);
+                self.gpa.free(old.tgt_rel);
+            }
+            std.mem.copyForwards(MoveReplay, self.move_replays.items[0..max_move_replays], self.move_replays.items[excess..]);
+            self.move_replays.shrinkRetainingCapacity(max_move_replays);
         }
     }
 
@@ -1270,8 +1341,30 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const src = try resolveRequestPath(ctx, alloc, source);
     const dst = try resolveRequestPath(ctx, alloc, dest);
     if (!dst.root.full_access) return error.Forbidden;
+    const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
     const src_kind = try resolvedKind(io, alloc, src);
-    if (src_kind == .missing) return error.NotFound;
+    if (src_kind == .missing) {
+        // Keyed lost-response retry of an applied move: the source is gone
+        // because the first attempt moved it. Replay the recorded result
+        // only when the computed target still exists (guards a reused key
+        // whose source simply vanished). Copy needs no ledger: its retry
+        // re-copies the same bytes onto the same dest, naturally idempotent.
+        if (is_move) {
+            const dst_kind0 = try resolvedKind(io, alloc, dst);
+            var tgt0 = dst;
+            if (dst_kind0 == .dir) {
+                const base = std.Io.Dir.path.basename(src.abs);
+                tgt0.rel = try std.Io.Dir.path.join(alloc, &.{ dst.rel, base });
+                tgt0.abs = try std.Io.Dir.path.join(alloc, &.{ dst.abs, base });
+            }
+            if (ctx.moveReplay(idem_key, src, tgt0)) |hit| {
+                if (try resolvedKind(io, alloc, tgt0) != .missing) {
+                    return buildNotifyInfo(io, alloc, hit.action, tgt0.root, tgt0.rel, tgt0.abs, .{ .root = src.root, .rel = src.rel });
+                }
+            }
+        }
+        return error.NotFound;
+    }
     // file_manager.py checks the requested destination, then a moved source.
     const dst_kind = try resolvedKind(io, alloc, dst);
     if (dst_kind != .missing) try ctx.checkInUse(dst, dst_kind == .dir);
@@ -1302,6 +1395,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         sp.sync(io) catch |err| return accessError(err);
         dp.sync(io) catch |err| return accessError(err);
         action = if (src_kind == .dir) "move_dir" else "move_file";
+        ctx.recordMove(idem_key, src, target, action);
     } else if (src_kind == .dir) {
         try copyTree(io, alloc, src, target);
         action = "create_dir";
@@ -2633,6 +2727,70 @@ test "handlePostDirectory: keyed retry of applied mkdir succeeds, unkeyed still 
     const other = try handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/other\",\"_idempotency_key\":\"mk1\"}"), a);
     try testing.expectEqualStrings("other", other.object.get("item").?.object.get("path").?.string);
     try testing.expectEqual(StatKind.dir, tr.exists("gcodes/other"));
+}
+
+test "handleMove: keyed retry of applied move succeeds, unkeyed still 404" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/orig.gcode", "G28\n");
+    try tr.writeFile("gcodes/d1.gcode", "G1\n");
+    try tr.writeFile("gcodes/dangle.gcode", "G2\n");
+    var c = tr.ctx();
+    defer c.deinit();
+
+    const first = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/orig.gcode\",\"dest\":\"gcodes/moved.gcode\",\"_idempotency_key\":\"mv1\"}"), a);
+    try testing.expectEqualStrings("move_file", first.object.get("action").?.string);
+    try testing.expectEqualStrings("orig.gcode", first.object.get("source_item").?.object.get("path").?.string);
+    // Lost-response retry with the same key: same success, no second move.
+    const retry = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/orig.gcode\",\"dest\":\"gcodes/moved.gcode\",\"_idempotency_key\":\"mv1\"}"), a);
+    try testing.expectEqualStrings("move_file", retry.object.get("action").?.string);
+    try testing.expectEqualStrings("moved.gcode", retry.object.get("item").?.object.get("path").?.string);
+    try testing.expectEqualStrings("orig.gcode", retry.object.get("source_item").?.object.get("path").?.string);
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/moved.gcode"));
+    try testing.expectEqual(StatKind.missing, tr.exists("gcodes/orig.gcode"));
+    // Unkeyed retry keeps Moonraker semantics: source gone is a 404.
+    try testing.expectError(error.NotFound, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/orig.gcode\",\"dest\":\"gcodes/moved.gcode\"}"), a));
+    // A different key is a new logical move: still 404.
+    try testing.expectError(error.NotFound, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/orig.gcode\",\"dest\":\"gcodes/moved.gcode\",\"_idempotency_key\":\"mv2\"}"), a));
+    // Same key, different dest: not a replay of mv1.
+    try testing.expectError(error.NotFound, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/orig.gcode\",\"dest\":\"gcodes/elsewhere.gcode\",\"_idempotency_key\":\"mv1\"}"), a));
+    // Dest-is-a-directory form: target computed inside the directory.
+    try tr.writeFile("gcodes/sub/keep.txt", "x");
+    _ = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/d1.gcode\",\"dest\":\"gcodes/sub\",\"_idempotency_key\":\"mvdir\"}"), a);
+    const retry_dir = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/d1.gcode\",\"dest\":\"gcodes/sub\",\"_idempotency_key\":\"mvdir\"}"), a);
+    try testing.expectEqualStrings("move_file", retry_dir.object.get("action").?.string);
+    // Guard: a recorded key whose target has since vanished is not a replay.
+    _ = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/dangle.gcode\",\"dest\":\"gcodes/dangled.gcode\",\"_idempotency_key\":\"mvgone\"}"), a);
+    try Dir.cwd().deleteFile(tr.io, try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "dangled.gcode" }));
+    try testing.expectError(error.NotFound, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/dangle.gcode\",\"dest\":\"gcodes/dangled.gcode\",\"_idempotency_key\":\"mvgone\"}"), a));
+}
+
+test "handleMove: keyed retry survives past mkdir ledger, no double-free on eviction" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var c = tr.ctx();
+    defer c.deinit();
+    // Fill past the 128 cap: eviction frees the oldest entries exactly once
+    // (testing allocator catches a double-free / leak at c.deinit).
+    var i: usize = 0;
+    while (i < 140) : (i += 1) {
+        const src = try std.fmt.allocPrint(a, "gcodes/f{d}.gcode", .{i});
+        const dst = try std.fmt.allocPrint(a, "gcodes/g{d}.gcode", .{i});
+        const key = try std.fmt.allocPrint(a, "evict-{d}", .{i});
+        try tr.writeFile(src, "x");
+        const params = try std.fmt.allocPrint(a, "{{\"source\":\"{s}\",\"dest\":\"{s}\",\"_idempotency_key\":\"{s}\"}}", .{ src, dst, key });
+        _ = try handleMove(@ptrCast(&c), try objParams(a, params), a);
+    }
+    const retry_last = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/f139.gcode\",\"dest\":\"gcodes/g139.gcode\",\"_idempotency_key\":\"evict-139\"}"), a);
+    try testing.expectEqualStrings("move_file", retry_last.object.get("action").?.string);
+    // Oldest entry evicted: its retry is a plain 404 again (documented ceiling).
+    try testing.expectError(error.NotFound, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/f0.gcode\",\"dest\":\"gcodes/g0.gcode\",\"_idempotency_key\":\"evict-0\"}"), a));
 }
 
 test "startOrQueue: retried upload queues the file only once" {
