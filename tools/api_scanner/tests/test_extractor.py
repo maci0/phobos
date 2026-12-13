@@ -333,6 +333,28 @@ app.register_websocket_handler('/qualified', handlers.Socket)
     ]
 
 
+def test_missing_empty_and_dynamic_strings_stay_distinct():
+    src = """\
+EMPTY = ''
+server.register_endpoint('/missing', RequestType.GET, cb)
+server.register_endpoint('/empty', RequestType.GET, cb, content_type=EMPTY)
+server.register_endpoint(b'/bytes', RequestType.GET, cb, content_type=lookup())
+server.register_remote_method(EMPTY)
+server.register_static_file_handler(b'/bytes', cb)
+server.register_notification(event, notify_name=EMPTY)
+server.send_notification(event)
+"""
+    visit = extract_from_source(src, "components/application.py", source_root=".")
+    assert [(entry.path, entry.content_type) for entry in visit.endpoints] == [
+        ("/missing", None), ("/empty", ""), (DYNAMIC, DYNAMIC),
+    ]
+    assert [entry.name for entry in visit.remote_methods] == [""]
+    assert [entry.pattern for entry in visit.static_handlers] == [DYNAMIC]
+    assert [(entry.name, entry.event_name) for entry in visit.notifications] == [
+        ("notify_", DYNAMIC),
+    ]
+
+
 # --- verb order (FIX 3) ----------------------------------------------------
 
 def test_post_get_order_matches_get_post():

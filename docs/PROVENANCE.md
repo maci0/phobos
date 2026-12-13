@@ -3170,3 +3170,15 @@ and contents for absent, staged, duplicate, large and missing overrides.
 The 68-pair repeat of the 1 MiB case measured a median paired difference
 of -0.58 ms CPU and -3.96 ms elapsed time. Transfer used the repository's
 loopback fixture and SCP stand-in.
+
+## 2026-12-13 — Scanner string resolution
+
+Requested by the user as part of the production line-count reduction.
+A present parser node always resolves to a string or the scanner's
+dynamic marker. The endpoint handler preserves null for omitted media
+types. Empty literals and named constants stay distinct from both.
+
+The characterization test passed before and after the change. All 84
+scanner tests and ty passed. The pinned Moonraker catalog was byte-identical
+to the starting revision. Fifty alternating scan pairs and twenty pairs
+per synthetic case showed differences within baseline variation.

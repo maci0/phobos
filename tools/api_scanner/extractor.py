@@ -186,7 +186,7 @@ def _unescape(escape: str) -> str:
         return escape
 
 
-def _string_value(node: ts.Node | None) -> Any:
+def _string_value(node: ts.Node) -> str:
     """Best-effort literal value of a string-bearing node.
 
     Plain ``str`` literals decode to their value.  f-strings return the trailing
@@ -194,8 +194,6 @@ def _string_value(node: ts.Node | None) -> Any:
     ``/server/redirect``); when no constant suffix exists the result is DYNAMIC.
     Concatenated adjacent literals are joined.
     """
-    if node is None:
-        return None
     if node.type == "string":
         if _has_interpolation(node):
             return _fstring_suffix(node)
@@ -205,7 +203,7 @@ def _string_value(node: ts.Node | None) -> Any:
         out = ""
         for child in node.named_children:
             part = _string_value(child)
-            if not isinstance(part, str) or part == DYNAMIC:
+            if part == DYNAMIC:
                 return DYNAMIC
             out += part
         return out
@@ -216,7 +214,7 @@ def _has_interpolation(node: ts.Node) -> bool:
     return any(c.type == "interpolation" for c in node.children)
 
 
-def _fstring_suffix(node: ts.Node) -> Any:
+def _fstring_suffix(node: ts.Node) -> str:
     """Mirror the ``ast.JoinedStr`` handling: keep the trailing literal run.
 
     Walk the f-string segments and accumulate the longest suffix made purely of
@@ -230,9 +228,7 @@ def _fstring_suffix(node: ts.Node) -> Any:
             suffix += _unescape(_text(child))
         elif child.type == "interpolation":
             suffix = ""  # a substitution resets the literal run
-    if suffix:
-        return suffix
-    return DYNAMIC
+    return suffix or DYNAMIC
 
 
 def _flag_names(node: ts.Node) -> list[str]:
@@ -419,13 +415,10 @@ class _Visitor:
         rel = rel.replace(os.sep, "/")
         return f"{rel}:{node.start_point[0] + 1}"
 
-    def _resolve_str(self, node: ts.Node | None) -> Any:
+    def _resolve_str(self, node: ts.Node) -> str:
         """Literal parse, also resolving module-level string constants by name."""
-        if node is not None and node.type == "identifier":
-            name = _text(node)
-            if name in self.str_consts:
-                return self.str_consts[name]
-            return DYNAMIC
+        if node.type == "identifier":
+            return self.str_consts.get(_text(node), DYNAMIC)
         return _string_value(node)
 
     def _visit_call(self, node: ts.Node) -> None:
@@ -520,8 +513,6 @@ class _Visitor:
         args = _call_args(node)
         # positional: endpoint, request_types, callback, [transports]
         path = self._resolve_str(args[0]) if len(args) >= 1 else DYNAMIC
-        if not isinstance(path, str):
-            path = DYNAMIC
 
         request_types: list[str] = []
         if len(args) >= 2:
@@ -540,7 +531,10 @@ class _Visitor:
             transports = ["HTTP", "WEBSOCKET", "INTERNAL"]
 
         wrap_result = _bool_kw(node, "wrap_result", default=True)
-        content_type = self._resolve_str(_kw(node, "content_type"))
+        content_type_node = _kw(node, "content_type")
+        content_type = (
+            self._resolve_str(content_type_node) if content_type_node is not None else None
+        )
 
         auth_required = _bool_kw(node, "auth_required", default=True)
         auth_alt = _kw(node, "auth")
@@ -574,8 +568,6 @@ class _Visitor:
     def _handle_remote_method(self, node: ts.Node) -> None:
         args = _call_args(node)
         name = self._resolve_str(args[0]) if args else DYNAMIC
-        if not isinstance(name, str):
-            name = DYNAMIC
         self.remote_methods.append(RemoteMethod(
             name=name, component=self.component, source=self._src(node)))
 
@@ -583,8 +575,6 @@ class _Visitor:
     def _handle_static(self, node: ts.Node, kind: str) -> None:
         args = _call_args(node)
         pattern = self._resolve_str(args[0]) if args else DYNAMIC
-        if not isinstance(pattern, str):
-            pattern = DYNAMIC
         self.static_handlers.append(StaticHandler(
             kind=kind, pattern=pattern, component=self.component,
             source=self._src(node)))
@@ -593,23 +583,23 @@ class _Visitor:
     def _handle_notification(self, node: ts.Node) -> None:
         args = _call_args(node)
         event = self._resolve_str(args[0]) if args else DYNAMIC
-        notify_name: Any = None
+        notify_name = None
         if len(args) >= 2:
             notify_name = self._resolve_str(args[1])
         kw_nn = _kw(node, "notify_name")
         if kw_nn is not None:
             notify_name = self._resolve_str(kw_nn)
 
-        if isinstance(notify_name, str) and notify_name != DYNAMIC:
+        if notify_name is not None and notify_name != DYNAMIC:
             wire = "notify_" + notify_name
-        elif isinstance(event, str) and event != DYNAMIC:
+        elif event != DYNAMIC:
             wire = "notify_" + event.split(":")[-1]
         else:
             # fully dynamic forwarding call (e.g. the server.py wrapper); skip.
             return
         self.notifications.append(Notification(
             name=wire,
-            event_name=event if isinstance(event, str) else None,
+            event_name=event,
             component=self.component,
             source=self._src(node)))
 
@@ -617,7 +607,7 @@ class _Visitor:
     def _handle_send_notification(self, node: ts.Node) -> None:
         args = _call_args(node)
         name = self._resolve_str(args[0]) if args else DYNAMIC
-        if not isinstance(name, str) or name == DYNAMIC:
+        if name == DYNAMIC:
             return
         self.notifications.append(Notification(
             name="notify_" + name, event_name=None, component=self.component,
@@ -642,8 +632,6 @@ class _Visitor:
         self, kind: str, path_node: ts.Node, handler_node: ts.Node | None, source: ts.Node
     ) -> None:
         path = self._resolve_str(path_node)
-        if not isinstance(path, str):
-            path = DYNAMIC
         handler = DYNAMIC
         if handler_node is not None:
             if handler_node.type == "identifier":
