@@ -45,6 +45,15 @@ pub const max_tracked_sensors: usize = 256;
 
 pub const GcodeEntryType = enum { response, command };
 
+/// Round to 2 decimals for JSON output. Non-finite input has no JSON
+/// form; a large finite magnitude must not overflow `* 100` into inf.
+fn round2(value: f64) f64 {
+    if (!std.math.isFinite(value)) return 0;
+    const scaled = value * 100;
+    if (!std.math.isFinite(scaled)) return value;
+    return @round(scaled) / 100;
+}
+
 pub const GcodeEntry = struct {
     message: []const u8,
     time: f64,
@@ -278,20 +287,20 @@ pub const DataStoreCtx = struct {
             std.log.warn("temperature sample for '{s}' failed to initialise sensor state: {s}", .{ name, @errorName(err) });
             return;
         };
-        if (temperature) |t| s.temperature = @round(t * 100) / 100;
+        if (temperature) |t| s.temperature = round2(t);
         if (s.temperatures.values.len == 0) s.temperatures.push(s.temperature);
         if (target) |t| {
-            s.target = @round(t * 100) / 100;
+            s.target = round2(t);
             if (!s.has_target) s.targets.push(s.target);
             s.has_target = true;
         }
         if (power) |p| {
-            s.power = @round(p * 100) / 100;
+            s.power = round2(p);
             if (!s.has_power) s.powers.push(s.power);
             s.has_power = true;
         }
         if (speed) |sp| {
-            s.speed = @round(sp * 100) / 100;
+            s.speed = round2(sp);
             if (!s.has_speed) s.speeds.push(s.speed);
             s.has_speed = true;
         }
@@ -1068,6 +1077,13 @@ test "temperature store: buffers heater and sensor at sampler cadence" {
     ctx.pushTemp(io, "temperature_fan exhaust", 40.0, null, null, null);
     const hidden = try handleTempStore(@ptrCast(&ctx), .null, a);
     try testing.expect(hidden.object.get("temperature_fan exhaust") == null);
+    // Non-finite / huge readings must not enter the store as inf/NaN:
+    // JSON cannot represent them and `* 100` would overflow to inf.
+    ctx.pushTemp(io, "heater_bed", std.math.nan(f64), std.math.inf(f64), 1e308, null);
+    const held = ctx.sensors.get("heater_bed").?;
+    try testing.expect(std.math.isFinite(held.temperature));
+    try testing.expect(std.math.isFinite(held.target));
+    try testing.expectEqual(@as(f64, 1e308), held.power);
     const shown_params = try mkParams(a, "{\"include_monitors\":true}");
     const shown = try handleTempStore(@ptrCast(&ctx), shown_params, a);
     try testing.expect(shown.object.get("temperature_fan exhaust") != null);

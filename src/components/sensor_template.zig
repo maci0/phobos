@@ -1082,9 +1082,11 @@ fn arith(op: u8, l: Value, r: Value) RenderError!Value {
         const a = l.integer;
         const b = r.integer;
         return switch (op) {
-            '+' => .{ .integer = a +% b },
-            '-' => .{ .integer = a -% b },
-            '*' => .{ .integer = a *% b },
+            // Checked, not wrapping: `maxInt + 1` must fail loudly rather
+            // than silently flip sign and drive a sensor threshold wrong.
+            '+' => if (@addWithOverflow(a, b)[1] != 0) error.EvalError else .{ .integer = a + b },
+            '-' => if (@subWithOverflow(a, b)[1] != 0) error.EvalError else .{ .integer = a - b },
+            '*' => if (@mulWithOverflow(a, b)[1] != 0) error.EvalError else .{ .integer = a * b },
             // b==0 → error; a==minInt and b==-1 would overflow @divFloor/@mod.
             'F' => if (b == 0 or (a == std.math.minInt(i64) and b == -1)) error.EvalError else .{ .integer = @divFloor(a, b) },
             '%' => if (b == 0 or (a == std.math.minInt(i64) and b == -1)) error.EvalError else .{ .integer = @mod(a, b) },
@@ -1798,11 +1800,15 @@ test "i64.min edge cases don't overflow (abs, range, // -1, % -1)" {
     try testing.expect(s.len > 0);
     // range with i64.min lower bound is rejected by the bound check, not a crash.
     try testing.expectError(error.EvalError, renderToMap(a, "{ set_result(\"r\", range(-9223372036854775807 - 1, 1)|length) }", "{}"));
+    // Integer overflow must error, not wrap to the opposite sign.
+    try testing.expectError(error.EvalError, renderToMap(a, "{ set_result(\"r\", 9223372036854775807 + 1) }", "{}"));
+    try testing.expectError(error.EvalError, renderToMap(a, "{ set_result(\"r\", 9223372036854775807 * 2) }", "{}"));
+    try testing.expectEqual(@as(i64, 7), (try renderToMap(a, "{ set_result(\"r\", 3 + 4) }", "{}")).get("r").?.integer);
     // minInt // -1 and minInt % -1 error rather than overflow.
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ x // -1 }", &.{.{ "x", .{ .integer = min } }}));
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ x % -1 }", &.{.{ "x", .{ .integer = min } }}));
-    // Negating i64.min wraps like the other integer operators.
-    try testing.expectEqualStrings("-9223372036854775808", try renderTextForTest(a, "{ -x }", &.{.{ "x", .{ .integer = min } }}));
+    // Negating i64.min overflows: now an EvalError, not a wrap.
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{ -x }", &.{.{ "x", .{ .integer = min } }}));
 }
 
 test "deeply nested expressions and blocks error instead of overflowing the stack" {

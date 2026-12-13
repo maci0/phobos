@@ -1503,7 +1503,9 @@ pub fn parseSystemMemory(alloc: std.mem.Allocator, text: []const u8) !std.json.V
     if (total) |t| try obj.put(alloc, "total", .{ .integer = t });
     if (avail) |a| try obj.put(alloc, "available", .{ .integer = a });
     if (total != null and avail != null) {
-        try obj.put(alloc, "used", .{ .integer = total.? - avail.? });
+        // Available can exceed total only on a malformed/reused counter
+        // snapshot; clamp instead of reporting negative used memory.
+        try obj.put(alloc, "used", .{ .integer = @max(0, total.? - avail.?) });
     }
     return .{ .object = obj };
 }
@@ -3236,6 +3238,14 @@ test "parseSystemMemory: missing available omits used" {
     const v = try parseSystemMemory(a, "MemTotal: 1000 kB\n");
     try testing.expectEqual(@as(i64, 1000), v.object.get("total").?.integer);
     try testing.expect(v.object.get("used") == null);
+}
+
+test "parseSystemMemory: available above total clamps used to zero" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try parseSystemMemory(a, "MemTotal: 100 kB\nMemAvailable: 400 kB\n");
+    try testing.expectEqual(@as(i64, 0), v.object.get("used").?.integer);
 }
 
 // ---- parseNetDev ----

@@ -1137,7 +1137,10 @@ pub const App = struct {
             };
         }
         if (cfg.getFloat("machine", "script_timeout")) |t| {
-            if (t <= 0) return error.InvalidValue;
+            // `t <= 0` is false for NaN, so finiteness needs its own gate:
+            // NaN would become a 0ns deadline (instant kill) and +inf
+            // would saturate to ~292 years in `runCmd`'s lossyCast.
+            if (!std.math.isFinite(t) or t <= 0) return error.InvalidValue;
             self.machine_ctx.script_timeout_s = t;
         } else |err| if (err != error.NoOption) return err;
 
@@ -2415,6 +2418,8 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[server]\nmax_websocket_connections: -1\n",
         "[machine]\nscript_timeout: 0\n",
         "[machine]\nscript_timeout: -2\n",
+        "[machine]\nscript_timeout: nan\n",
+        "[machine]\nscript_timeout: inf\n",
         "[data_store]\ngcode_store_size: -1\n",
         "[data_store]\ntemperature_store_size: -1\n",
         "[update_manager]\nrefresh_interval: 0\n",
