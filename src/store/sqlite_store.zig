@@ -81,9 +81,9 @@ pub const SqliteStore = struct {
 
     pub fn open(io: std.Io, raw_path: [:0]const u8) Error!SqliteStore {
         if (std.mem.findScalar(u8, raw_path, 0) != null) return Error.BackendError;
-        // Resolve relative stores (`[database] path` is relative to the
-        // config dir's parent — the datadir — or cwd) to absolute so the
-        // chmod below (openFileAbsolute) cannot assert on them.
+        // Resolve a relative `[database] path` against the process
+        // working directory to absolute so the chmod below
+        // (openFileAbsolute) cannot assert on it.
         var owned_path: ?[:0]const u8 = null;
         defer if (owned_path) |p| std.heap.smp_allocator.free(p);
         const path: [:0]const u8 = if (std.mem.eql(u8, raw_path, ":memory:") or std.mem.startsWith(u8, raw_path, "file:") or std.Io.Dir.path.isAbsolute(raw_path))

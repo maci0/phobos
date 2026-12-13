@@ -227,7 +227,7 @@ pub const WebcamCtx = struct {
     bus: *NotifyBus,
     io: ?std.Io,
     machine_ctx: ?*machine.MachineCtx = null,
-    /// Allocator for owned strings in in-memory cam list
+    /// Allocator for owned strings in the in-memory cam list.
     gpa: std.mem.Allocator,
     /// In-memory map: uid → Webcam (persisted to DataStore on writes)
     cams: std.StringHashMapUnmanaged(Webcam),

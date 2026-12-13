@@ -6,18 +6,22 @@ fn seconds(io: Io, kind: Io.Clock) f64 {
     return @as(f64, @floatFromInt(kind.now(io).toNanoseconds())) / std.time.ns_per_s;
 }
 
+/// Wall-clock seconds since the epoch (real clock).
 pub fn wallSeconds(io: Io) f64 {
     return seconds(io, .real);
 }
 
+/// Wall-clock whole seconds since the epoch (real clock).
 pub fn wallSecondsInt(io: Io) i64 {
     return Io.Clock.real.now(io).toSeconds();
 }
 
+/// Seconds on the awake (monotonic, suspend-inclusive) clock.
 pub fn monotonicSeconds(io: Io) f64 {
     return seconds(io, .awake);
 }
 
+/// Nanoseconds on the awake clock, as an unsigned count.
 pub fn monotonicNanos(io: Io) u64 {
     return std.math.lossyCast(u64, Io.Clock.awake.now(io).toNanoseconds());
 }
@@ -29,10 +33,12 @@ pub fn elapsedMs(io: Io, started_ns: u64) u64 {
     return (monotonicNanos(io) -| started_ns) / std.time.ns_per_ms;
 }
 
+/// Seconds since boot on the boot clock.
 pub fn bootSeconds(io: Io) f64 {
     return seconds(io, .boot);
 }
 
+/// CPU seconds consumed by this process.
 pub fn processCpuSeconds(io: Io) f64 {
     return seconds(io, .cpu_process);
 }

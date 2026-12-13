@@ -56,6 +56,7 @@ pub const default_forbidden_namespaces = [_][]const u8{ "database", "authorized_
 /// `protected_namespaces`.
 pub const default_protected_namespaces = [_][]const u8{"moonraker"};
 
+/// True when `namespace` is in `default_forbidden_namespaces`.
 pub fn isForbidden(namespace: []const u8) bool {
     for (default_forbidden_namespaces) |ns| {
         if (std.mem.eql(u8, ns, namespace)) return true;
@@ -63,6 +64,7 @@ pub fn isForbidden(namespace: []const u8) bool {
     return false;
 }
 
+/// True when `namespace` is in `default_protected_namespaces`.
 pub fn isProtected(namespace: []const u8) bool {
     for (default_protected_namespaces) |ns| {
         if (std.mem.eql(u8, ns, namespace)) return true;

@@ -2,6 +2,9 @@
 const std = @import("std");
 const minimum_string_len = 1024;
 
+/// Parses with `alloc`; the caller owns the result via `Parsed.deinit`.
+/// Inputs under `minimum_string_len` use the standard slice parser;
+/// longer inputs route long ASCII string values through bulk copies.
 pub fn parse(alloc: std.mem.Allocator, text: []const u8) std.json.ParseError(Source)!std.json.Parsed(std.json.Value) {
     if (text.len < minimum_string_len) return std.json.parseFromSlice(std.json.Value, alloc, text, .{});
     var source: Source = .{ .scanner = .initCompleteInput(alloc, text) };
