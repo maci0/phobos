@@ -65,7 +65,8 @@ def test_loadtest_drains_large_responses_without_retaining_their_bodies() -> Non
                 ["vegeta", "report", "-type=json", str(capture)], timeout=5
             )
         )
-        assert measured["success"] == 1 and measured["requests"] >= 49
+        assert measured["success"] == 1
+        assert measured["requests"] >= 49
         assert len(sent) == measured["requests"]
         assert sum(sent) >= 49 * len(payload)
         assert measured["bytes_in"]["total"] == 0
@@ -119,7 +120,7 @@ def test_stub_does_not_replace_existing_paths(
     monkeypatch.chdir(tmp_path)
     occupied = Path("occupied.sock")
     occupied.write_text("keep me")
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="Address already in use"):
         klippy_stub.main([str(occupied)])
     assert occupied.read_text() == "keep me"
 

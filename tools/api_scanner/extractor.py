@@ -38,11 +38,11 @@ class Endpoint:
     path: str
     request_types: list[str]
     transports: list[str]
-    wrap_result: bool | None | str
+    wrap_result: bool | str | None
     content_type: str | None
     # bool, None (via _bool_kw), or the DYNAMIC sentinel when an `auth=`
     # kwarg is present but not a literal bool (see _handle_endpoint).
-    auth_required: bool | None | str
+    auth_required: bool | str | None
     is_remote: bool
     debug_only: bool
     component: str
@@ -327,13 +327,13 @@ def derive_rpc_methods(
     if multi_verb:
         # Sort verbs into the canonical Moonraker enum order so that source
         # written as POST | GET yields the same method list as GET | POST.
-        _VERB_ORDER = {"GET": 0, "POST": 1, "DELETE": 2}
+        verb_order = {"GET": 0, "POST": 1, "DELETE": 2}
         concrete_verbs = sorted(
-            concrete_verbs, key=lambda v: _VERB_ORDER.get(v, 99))
+            concrete_verbs, key=lambda v: verb_order.get(v, 99))
         methods: list[str] = []
         for rtype in concrete_verbs:
             func_name = rtype.lower() + "_" + name_parts[-1]
-            methods.append(".".join(name_parts[:-1] + [func_name]))
+            methods.append(".".join([*name_parts[:-1], func_name]))
         if not methods:
             return [".".join(name_parts)], True
         return methods, True

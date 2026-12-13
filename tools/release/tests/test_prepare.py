@@ -51,12 +51,15 @@ def test_assemble_copies_every_asset_and_combines_manifests(tmp_path: Path) -> N
     assert "[armv7-soft]\nzig_version=0.17.1" in buildinfo
     assert "profile=cortex-a7-hardfp" in buildinfo
     sbom = json.loads((output / "sbom.cdx.json").read_text())
-    assert sbom["bomFormat"] == "CycloneDX" and sbom["specVersion"] == "1.5"
+    assert sbom["bomFormat"] == "CycloneDX"
+    assert sbom["specVersion"] == "1.5"
     assert sbom["metadata"]["component"]["bom-ref"] == (
         "pkg:github/maci0/phobos@v" + version
     )
     names = {c["name"] for c in sbom["components"]}
-    assert "phobos" in names and "sqlite3" in names and "zig-stdlib-musl" in names
+    assert "phobos" in names
+    assert "sqlite3" in names
+    assert "zig-stdlib-musl" in names
     zig = next(c for c in sbom["components"] if c["name"] == "zig-stdlib-musl")
     assert zig["version"] == "0.17.1"
     assert zig["licenses"][0]["license"]["id"] == "MIT"

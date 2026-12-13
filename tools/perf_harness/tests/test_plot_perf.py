@@ -47,7 +47,8 @@ def test_plot_rejects_missing_measurements(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "key,value", [("duration_seconds", 11), ("requested_rate", 1000), ("repetition", 2)]
+    ("key", "value"),
+    [("duration_seconds", 11), ("requested_rate", 1000), ("repetition", 2)],
 )
 def test_plot_rejects_unmatched_trials(tmp_path: Path, key: str, value: int) -> None:
     values = [measured_trial("phobos"), measured_trial("moonraker")]
@@ -59,7 +60,7 @@ def test_plot_rejects_unmatched_trials(tmp_path: Path, key: str, value: int) -> 
 def test_plot_rejects_duplicate_or_absent_comparators(tmp_path: Path) -> None:
     first = measured_trial("phobos")
     for values in ([first], [first, copy.deepcopy(first), measured_trial("moonraker")]):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"both phobos|duplicate measured"):
             plot_perf.load_trials(write_trials(tmp_path, values))
 
 

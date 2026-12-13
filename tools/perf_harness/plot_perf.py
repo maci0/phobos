@@ -115,9 +115,9 @@ def render(input_path: Path, output: Path, title: str) -> None:
     idle_rss = [number(value, "rss_kib_median") / 1024 for value in idle_values]
     idle_cpu = [number(value, "cpu_percent_one_core") for value in idle_values]
 
-    import matplotlib
+    import matplotlib as mpl
 
-    matplotlib.use("Agg")
+    mpl.use("Agg")
     import matplotlib.pyplot as plt
 
     output.mkdir(parents=True, exist_ok=True)

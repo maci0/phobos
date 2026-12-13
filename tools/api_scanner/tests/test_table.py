@@ -62,11 +62,13 @@ PHOBOS = {
 def test_generate_marks_status_and_deltas():
     md = generate(BASELINE, PHOBOS)
     # No-op delta for reboot.
-    assert "machine.reboot" in md and S_NOOP in md
+    assert "machine.reboot" in md
+    assert S_NOOP in md
     # Partial delta for analysis.
     assert S_PARTIAL in md
     # Missing method gets ❌ Missing.
-    assert "`server.missing`" in md and S_MISSING in md
+    assert "`server.missing`" in md
+    assert S_MISSING in md
     # Dynamic endpoint is not reported missing.
     assert "Dynamic endpoint registration" in md
     # Full + matches for the plain endpoint.
@@ -111,7 +113,8 @@ def test_table_check_detects_stale(tmp_path):
 
     # Generate → writes the file, exit 0.
     rc = cli.main(["table", "--baseline", str(base), "--phobos", str(dump), "--output", str(out)])
-    assert rc == 0 and out.is_file()
+    assert rc == 0
+    assert out.is_file()
     # --check on the fresh file passes.
     rc = cli.main(["table", "--baseline", str(base), "--phobos", str(dump), "--output", str(out), "--check"])
     assert rc == 0

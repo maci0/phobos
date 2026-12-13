@@ -263,7 +263,7 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
         "Per-call implementation status of every Moonraker API surface element, "
         "with any behavioural difference. **Auto-generated** "
         "(`PYTHONPATH=tools uv run --locked python -m api_scanner table`) from the Moonraker baseline "
-        "(`api/api_surface.json`) × phobos `--dump-api` × curated deltas. "
+        "(`api/api_surface.json`) x phobos `--dump-api` x curated deltas. "
         "Do not hand-edit; update the deltas in `tools/api_scanner/table.py`."
     )
     lines.append("")
@@ -304,7 +304,7 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
             )
         else:
             impl = (path.rstrip("/") or "/") in ph_paths
-            keys = [path] + list(methods) + [f"path:{path}", f"component:{comp}"]
+            keys = [path, *methods, f"path:{path}", f"component:{comp}"]
             status, note = _status_for(keys, impl)
         if status == S_FULL:
             n_full += 1

@@ -48,7 +48,6 @@ def _require_deps() -> tuple:
     try:
         # Availability probe only: the client symbols below are what run.
         import httpx as _httpx
-        import websockets  # noqa: F401
         from websockets.asyncio.client import connect as _ws_connect
     except ImportError:
         print(_MISSING_DEPS, file=sys.stderr)

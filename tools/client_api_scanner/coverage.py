@@ -121,7 +121,7 @@ def main(argv=None):
     else:
         out.append("## ✅ Every method any client calls is registered by phobos\n")
     out.append("## Matrix\n")
-    header = ["Method", "Moonraker", "phobos"] + client_names
+    header = ["Method", "Moonraker", "phobos", *client_names]
     out.append("| " + " | ".join(header) + " |")
     out.append("|" + "---|" * len(header))
     for r in rows:

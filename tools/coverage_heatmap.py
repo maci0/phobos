@@ -12,7 +12,7 @@ import sys
 from collections import defaultdict
 from typing import Any
 
-# --- Implementation depth scores per component (0.0–1.0) ---
+# --- Implementation depth scores per component (0.0-1.0) ---
 # These reflect how much of the component's internals are actually implemented,
 # not just the API surface shapes.
 DEPTH_SCORES: dict[str, float] = {
@@ -201,7 +201,7 @@ def format_heatmap_markdown(report: list[dict[str, Any]], overall_pct: float) ->
     lines.append(">")
     lines.append("> - **Surface**: API endpoint/method/notification shape coverage")
     lines.append("> - **Depth**: how much of the internal implementation is real (not stubbed)")
-    lines.append("> - **Combined**: Surface × Depth — the effective completeness of each component")
+    lines.append("> - **Combined**: Surface x Depth - the effective completeness of each component")
     lines.append("> - **Overall**: weighted by API item count per component")
     return "\n".join(lines)
 

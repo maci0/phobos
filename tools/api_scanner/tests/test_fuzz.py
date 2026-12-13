@@ -19,15 +19,15 @@ WEIRD_SOURCES = [
     # request type is a function call
     "self.server.register_endpoint('/server/x', get_types(), cb)\n",
     # transports built from a list comprehension
-    "self.server.register_endpoint('/server/x', RequestType.GET, cb,\n"
-    "    transports=[t for t in types])\n",
+    ("self.server.register_endpoint('/server/x', RequestType.GET, cb,\n"
+     "    transports=[t for t in types])\n"),
     # f-string path
     "self.server.register_endpoint(f'/server/{x}', RequestType.GET, cb)\n",
     # deeply nested / starred args
     "self.server.register_endpoint(*args, **kwargs)\n",
     # wrap_result is a variable, not a literal bool
-    "self.server.register_endpoint('/server/x', RequestType.GET, cb,\n"
-    "    wrap_result=flag)\n",
+    ("self.server.register_endpoint('/server/x', RequestType.GET, cb,\n"
+     "    wrap_result=flag)\n"),
     # register_remote_method with non-literal name
     "self.server.register_remote_method(name_var, cb)\n",
     # notification with a computed event name
@@ -75,13 +75,16 @@ def test_random_garbage_never_raises():
         # extractor that emitted non-str paths would poison the coverage
         # gate downstream, so shape is asserted, not just non-raising.
         for e in v.endpoints:
-            assert isinstance(e.path, str) and e.path
+            assert isinstance(e.path, str)
+            assert e.path
             assert isinstance(e.request_types, list)
             assert isinstance(e.transports, list)
         for r in v.remote_methods:
-            assert isinstance(r.name, str) and r.name
+            assert isinstance(r.name, str)
+            assert r.name
         for n_ in v.notifications:
-            assert isinstance(n_.name, str) and n_.name
+            assert isinstance(n_.name, str)
+            assert n_.name
             assert n_.event_name is None or isinstance(n_.event_name, str)
 
 
