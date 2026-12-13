@@ -390,7 +390,8 @@ pub const FileCtx = struct {
 
     /// Moonraker `_handle_operation_check`: while a print is active (printing
     /// or paused) and Klippy is ready, refuse to change the loaded gcode file
-    /// or, when `is_dir`, a directory holding it. Call under Core.
+    /// or, when `is_dir`, a directory holding it. Safe under or off Core: the
+    /// loaded filename is read as an owned copy under the JobState lock.
     pub fn checkInUse(self: *const FileCtx, path: Resolved, is_dir: bool) error{FileInUse}!void {
         if (!std.mem.eql(u8, path.root.name, "gcodes")) return;
         if (self.server_info) |info| {
@@ -401,9 +402,13 @@ pub const FileCtx = struct {
         }
         const js = self.job_state orelse return;
         if (!js.isActive()) return;
-        const loaded = js.getLastStats().get("filename") orelse return;
-        if (loaded != .string or loaded.string.len == 0) return;
-        const name = std.mem.trimStart(u8, loaded.string, "/");
+        // Owned copy read under the JobState leaf lock: borrowed stats race
+        // the Core-held statusUpdate arena recycle (header swap is locked,
+        // backing strings are freed on the next-next tick). Off-Core callers
+        // (analysis checkWritable) reach here without Core.
+        const loaded = js.getLoadedFilename(self.gpa) orelse return;
+        defer self.gpa.free(loaded);
+        const name = std.mem.trimStart(u8, loaded, "/");
         const in_use = if (is_dir)
             path.rel.len == 0 or (std.mem.startsWith(u8, name, path.rel) and name.len > path.rel.len and name[path.rel.len] == '/')
         else
@@ -2782,6 +2787,48 @@ test "handleDeleteFile: missing file → NotFound" {
     defer tr.deinit();
     var c = tr.ctx();
     try testing.expectError(error.NotFound, handleDeleteFile(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/nope.gcode\"}"), a));
+}
+
+test "checkInUse: concurrent off-Core reads never borrow a recycled snapshot" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var js = job_state_component.JobStateCtx.init(std.heap.smp_allocator);
+    defer js.deinit();
+    js.io = io;
+    const roots = [_]Root{.{ .name = "gcodes", .path = "/srv/gcodes", .full_access = true }};
+    var info: ServerInfo = .{ .klippy_state = "ready", .io = io };
+    const c: FileCtx = .{ .gpa = std.heap.smp_allocator, .roots = &roots, .bus = null, .io = io, .job_state = &js, .server_info = &info };
+    const Writer = struct {
+        js: *job_state_component.JobStateCtx,
+        stop: *std.atomic.Value(bool),
+        fn run(self: *@This()) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var flip = false;
+            while (!self.stop.load(.acquire)) {
+                flip = !flip;
+                var ps: std.json.ObjectMap = .empty;
+                ps.put(a, "state", .{ .string = "printing" }) catch return;
+                ps.put(a, "filename", .{ .string = if (flip) "aaa.gcode" else "/bbb.gcode" }) catch return;
+                self.js.statusUpdate(.{ .object = ps });
+                _ = arena.reset(.retain_capacity);
+            }
+        }
+    };
+    var stop = std.atomic.Value(bool).init(false);
+    var writer_ctx = Writer{ .js = &js, .stop = &stop };
+    var fut = try io.concurrent(Writer.run, .{&writer_ctx});
+    defer fut.cancel(io);
+    const target = Resolved{ .root = roots[0], .rel = "aaa.gcode", .abs = "" };
+    var i: usize = 0;
+    while (i < 20000) : (i += 1) {
+        // Result may be blocked or allowed depending on the winning writer
+        // tick; the invariant is no torn read, crash, or garbage compare.
+        _ = c.checkInUse(target, false) catch |err| try testing.expectEqual(error.FileInUse, err);
+    }
+    stop.store(true, .release);
 }
 
 test "handleMetadata: stat-based record shape" {

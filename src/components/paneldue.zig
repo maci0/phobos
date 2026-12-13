@@ -650,7 +650,12 @@ pub const PanelDue = struct {
         const queried = try self.request("objects/query", .{ .object = params }, a);
         const config = get(get(get(queried, "status"), "configfile"), "config");
         try self.core.?.run(self.io.?, initializeConfig, .{ self, a, info, config });
-        for (self.heaters[0..self.heater_count]) |*heater| try self.klippy.?.addSubscriptionObject(heater.name.slice());
+        // Snapshot heater names under Core: applyConfig (Core-held) can reset
+        // and rebuild `heaters` on Klippy (re)connect while this off-Core
+        // worker thread is subscribing, tearing Text len/bytes mid-copy.
+        var names: [max_heaters]Text(128) = undefined;
+        const name_count = self.core.?.run(self.io.?, snapshotHeaterNames, .{ self, &names });
+        for (names[0..name_count]) |*name| try self.klippy.?.addSubscriptionObject(name.slice());
         try self.klippy.?.refreshSubscriptions(a);
         try self.core.?.run(self.io.?, finishInitialization, .{self});
     }
@@ -658,6 +663,12 @@ pub const PanelDue = struct {
     fn initializeConfig(self: *PanelDue, a: Allocator, info: Value, config: Value) !void {
         if (self.klippy.?.state != .ready or !self.klippy.?.isConnected()) return error.KlippyDisconnected;
         try self.applyConfig(a, info, config);
+    }
+
+    fn snapshotHeaterNames(self: *PanelDue, out: *[max_heaters]Text(128)) usize {
+        const count = @min(self.heater_count, out.len);
+        for (out[0..count], 0..) |*dst, i| dst.* = self.heaters[i].name;
+        return count;
     }
 
     fn finishInitialization(self: *PanelDue) !void {
