@@ -309,10 +309,34 @@ pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, rep
     const code: u32 = @backingInt(reply.status);
     if (code < 500) return;
     const rid = ctx.request_id orelse "-";
+    // Method and request id are wire-controlled: escape C0/DEL bytes so a
+    // crafted value cannot forge log lines or inject terminal escapes.
+    // One fixed buffer holds the whole line (caller's stack, still live
+    // across the log call).
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.print("{t} ", .{transport}) catch {};
+    writeLogEscaped(&w, method) catch {};
     if (ctx.connection_id) |cid| {
-        std.log.warn("{t} {s} (connection {d}, request {s}) failed ({s}): {s}", .{ transport, method, cid, rid, @errorName(err), reply.message });
+        w.print(" (connection {d}, request ", .{cid}) catch {};
     } else {
-        std.log.warn("{t} {s} (request {s}) failed ({s}): {s}", .{ transport, method, rid, @errorName(err), reply.message });
+        w.writeAll(" (request ") catch {};
+    }
+    writeLogEscaped(&w, rid) catch {};
+    w.print(") failed ({s}): ", .{@errorName(err)}) catch {};
+    writeLogEscaped(&w, reply.message) catch {};
+    std.log.warn("{s}", .{w.buffered()});
+}
+
+/// Write `s`, replacing C0 controls and DEL with `\xNN` escapes.
+fn writeLogEscaped(w: *std.Io.Writer, s: []const u8) !void {
+    const hex = "0123456789abcdef";
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) {
+            try w.writeAll(&.{ '\\', 'x', hex[c >> 4], hex[c & 0xf] });
+        } else {
+            try w.writeAll(&.{c});
+        }
     }
 }
 

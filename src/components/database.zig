@@ -413,7 +413,17 @@ pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
         else => return err,
     };
     var arr: std.json.Array = .init(alloc);
-    for (rows) |row| try arr.append(row);
+    for (rows) |row| {
+        // `namespace_store` holds every namespace, credential rows
+        // included; dropping them here keeps every backend behind the
+        // same refusal list paths enforce.
+        if (row == .object) {
+            if (row.object.get("namespace")) |ns| {
+                if (ns == .string and isCredentialNamespace(ns.string)) continue;
+            }
+        }
+        try arr.append(row);
+    }
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "table_name", .{ .string = table });
     try obj.put(alloc, "rows", .{ .array = arr });
@@ -1582,6 +1592,14 @@ test "handleTableDebug: returns namespace_store rows, refuses unknown tables" {
     try testing.expectEqual(@as(i64, 42), rows[0].object.get("value").?.integer);
     // Credential namespace never crosses the API, even in debug mode.
     try testing.expectError(error.Forbidden, handleTableDebug(@ptrCast(&ctx), try mkParams(a, "{\"table\":\"authorized_users\"}"), a));
+    // A namespace_store dump must not smuggle credential rows past the
+    // table-name check: rows whose namespace is authorized_users (password
+    // hash/salt, jwt_secret, API key) are dropped, other rows survive.
+    try mem.dataStore().insertItem(a, "authorized_users", "user", .{ .string = "private" });
+    const filtered = try handleTableDebug(@ptrCast(&ctx), ns_params, a);
+    const filtered_rows = filtered.object.get("rows").?.array.items;
+    try testing.expectEqual(@as(usize, 1), filtered_rows.len);
+    try testing.expectEqualStrings("myns", filtered_rows[0].object.get("namespace").?.string);
 }
 
 test "isForbidden/isProtected match database.py defaults" {

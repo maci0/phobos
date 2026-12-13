@@ -557,6 +557,14 @@ pub const SqliteStore = struct {
                 };
                 try row.put(arena, name, val);
             }
+            // Credential rows never cross this API: a whole-table dump
+            // is the one path that could otherwise leak password hashes
+            // and signing secrets (database.zig refuses them elsewhere).
+            if (is_ns) {
+                if (row.get("namespace")) |ns| {
+                    if (ns == .string and std.mem.eql(u8, ns.string, "authorized_users")) continue;
+                }
+            }
             try rows.append(arena, .{ .object = row });
         }
         if (rc != c.SQLITE_DONE) return Error.BackendError;
@@ -1681,6 +1689,19 @@ test "SqliteStore.getTable: namespace_store decodes, unknown table refused" {
         }
     }
     try testing.expect(seen_k1);
+}
+
+test "SqliteStore.getTable: namespace_store never returns credential rows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    try db.insertItem(a, "authorized_users", "user", .{ .string = "private" });
+    try db.insertItem(a, "myns", "k1", .{ .integer = 42 });
+    const rows = try db.getTable(a, "namespace_store");
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("myns", rows[0].object.get("namespace").?.string);
 }
 
 test "fuzz SqliteStore.getTable: arbitrary table names never crash" {

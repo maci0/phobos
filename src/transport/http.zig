@@ -764,19 +764,25 @@ fn accessLine(buf: []u8, status: std.http.Status, method: std.http.Method, targe
     const ip = creds.remote_ip orelse "";
     const who = user orelse "No User";
     var w: std.Io.Writer = .fixed(buf);
-    // A full buffer keeps what fit.
-    w.print("{d} {t} ", .{ @backingInt(status), method }) catch return w.buffered();
-    writeLogTarget(&w, target) catch return w.buffered();
-    w.writeAll(" (") catch return w.buffered();
-    writeLogSafe(&w, ip) catch return w.buffered();
-    if (creds.proxy_ip) |proxy| {
-        w.writeAll(" via ") catch return w.buffered();
-        writeLogSafe(&w, proxy) catch return w.buffered();
-    }
-    w.writeAll(") [") catch return w.buffered();
-    writeLogSafe(&w, who) catch return w.buffered();
-    w.print("] {d:.2}ms", .{ms}) catch {};
+    // A full buffer keeps what fit. Attacker-controlled fields are
+    // control-escaped so a crafted target or user name cannot forge log
+    // entries or inject terminal escapes.
+    writeAccessLine(&w, status, method, target, ip, creds.proxy_ip, who, ms) catch {};
     return w.buffered();
+}
+
+fn writeAccessLine(w: *std.Io.Writer, status: std.http.Status, method: std.http.Method, target: []const u8, ip: []const u8, proxy: ?[]const u8, who: []const u8, ms: f64) !void {
+    try w.print("{d} {t} ", .{ @backingInt(status), method });
+    try writeLogTarget(w, target);
+    try w.writeAll(" (");
+    try writeLogSafe(w, ip);
+    if (proxy) |p| {
+        try w.writeAll(" via ");
+        try writeLogSafe(w, p);
+    }
+    try w.writeAll(") [");
+    try writeLogSafe(w, who);
+    try w.print("] {d:.2}ms", .{ms});
 }
 
 test "accessLine matches Moonraker's access-log text" {
@@ -795,6 +801,14 @@ test "accessLine matches Moonraker's access-log text" {
     // credential query values are redacted.
     const dirty = accessLine(&buf, .not_found, .GET, "/x\nFAKE\r\x01?access_token=sekrit&ok=1&token=abc", .{ .remote_ip = "10.0.0.5" }, "a\nb", 0);
     try std.testing.expectEqualStrings("404 GET /x\\nFAKE\\r\\x01?access_token=[redacted]&ok=1&token=[redacted] (10.0.0.5) [a\\nb] 0.00ms", dirty);
+    // Control bytes in the target or user name (forged access-log entries,
+    // ANSI terminal escapes) are \xNN-escaped, never emitted raw.
+    const dirty2 = accessLine(&buf, .forbidden, .GET, "/x\x1b[31m\r\nforged", .{ .remote_ip = "10.0.0.5\x07" }, "a\x1bb", 0);
+    try std.testing.expect(std.mem.find(u8, dirty2, "\x1b") == null);
+    try std.testing.expect(std.mem.find(u8, dirty2, "\r") == null);
+    try std.testing.expect(std.mem.find(u8, dirty2, "\n") == null);
+    try std.testing.expect(std.mem.find(u8, dirty2, "\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, dirty2, "\\x07") != null);
 }
 
 /// Upgrade `/websocket` or `/klippysocket`, following Moonraker's
