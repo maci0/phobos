@@ -932,6 +932,21 @@ fn loginThrottled(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now
     return throttled;
 }
 
+/// True when the per-IP failure bucket alone has reached the cap (the
+/// username bucket is meaningless for creation attempts, whose names are
+/// attacker-chosen). Caller holds `mutex`.
+fn ipThrottled(c: *AuthCtx, ip: []const u8, now: i64) bool {
+    var buf: [300]u8 = undefined;
+    const key = failureKey('i', ip, &buf) orelse return false;
+    const entry = c.login_failures.getPtr(key) orelse return false;
+    const cutoff = now -| login_failure_window_s;
+    var kept: usize = 0;
+    for (entry.items) |ts| {
+        if (ts > cutoff) kept += 1;
+    }
+    return kept >= max_login_failures;
+}
+
 /// Drop one bucket entirely and settle the entry count. `key` must be the
 /// map-owned key (from an iterator) or a probe equal to it; the owned key is
 /// freed via the returned entry. Caller holds `mutex`.
@@ -1024,6 +1039,14 @@ fn loginOrCreate(
     };
 
     if (new_user) {
+        // Account creation mints a full credential (and a PBKDF2 hash);
+        // throttle it per IP (username bucket would be fresh per name)
+        // so a caller who can reach creation at all — today only a
+        // privileged principal — cannot mint accounts unboundedly, and
+        // the per-IP bucket is shared with failed logins.
+        if (remote_ip) |ip| {
+            if (ipThrottled(c, ip, nowSecondsInt(c.io))) return error.TooManyAttempts;
+        }
         if (c.users.getPtr(username) != null) return error.UserExists;
         var salt: [32]u8 = undefined;
         try c.io.randomSecure(&salt);
@@ -2383,6 +2406,26 @@ test "login: unknown user indistinguishable from wrong password; throttle engage
         try mkParams(a, "{\"username\":\"nosuch2\",\"password\":\"bad\"}"),
         a,
     ));
+}
+
+test "create user: throttled from a failed-login-flooded IP" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"victim\",\"password\":\"good\"}"), a);
+    for (0..max_login_failures) |_| {
+        _ = handleLogin(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"victim\",\"password\":\"bad\",\"_remote_ip\":\"203.0.113.7\"}"), a) catch {};
+    }
+    try testing.expectError(error.TooManyAttempts, handleUserPost(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"newbie\",\"password\":\"p\",\"_remote_ip\":\"203.0.113.7\"}"),
+        a,
+    ));
+    try testing.expect(!ctx.users.contains("newbie"));
 }
 
 test "create user: duplicate rejected; reserved rejected" {

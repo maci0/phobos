@@ -87,7 +87,12 @@ pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, max_byt
 pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []const u8, payload: ?[]const u8, headers: []const http.Header, writer: *Io.Writer, rate_out: ?*RateLimit) !http.Status {
     var req = try client.request(method, try std.Uri.parse(url), .{
         .headers = identity_headers,
-        .extra_headers = headers,
+        // Caller headers go in the privileged tier: stdlib keeps
+        // `extra_headers` across cross-domain redirects, which would
+        // leak e.g. a device-template Authorization header to an
+        // attacker origin after a 3xx. Privileged headers are stripped
+        // on cross-domain redirect (and kept same-domain).
+        .privileged_headers = headers,
         .keep_alive = false,
         .redirect_behavior = if (payload == null) @fromBackingInt(3) else .unhandled,
     });

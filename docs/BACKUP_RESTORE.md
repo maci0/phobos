@@ -39,11 +39,9 @@ Everything phobos writes lives under one data directory (`-d`, default
 - **Retention:** the 10 newest backups in `backup/database/` are kept;
   older ones are deleted automatically after each successful privileged
   backup (including the automatic pre-restore snapshot, whose prune never
-  deletes the backup being restored). Backup *creation* is open to any
-  authenticated caller, but that caller's own backup does not prune:
-  retention deletion is privileged-only, so unprivileged backups can push
-  the directory past 10 files until a privileged backup, pre-restore
-  snapshot, or explicit delete reclaims the excess. A prune delete that
+  deletes the backup being restored). Backup *creation* is privileged-only too: the file is a
+  plaintext copy of every secret in the store, so a regular
+  authenticated user's JWT cannot mint one. A prune delete that
   fails is likewise only warned on stderr (the backup that triggered it
   still succeeds), so the directory can exceed 10 files until a later
   prune succeeds; check the count with `server.database.list` after a
@@ -187,9 +185,8 @@ remove or preserve sidecars deliberately, as in step 2.
   shared API key (`_API_KEY_USER_`) or a trusted-IP identity
   (`_TRUSTED_USER_`), the same set that administers accounts and the
   API key. A regular authenticated user's JWT is refused (`Forbidden`)
-  for those three operations; backup *creation* stays open to any
-  authenticated caller, but that caller's backup does not run the
-  retention prune, so it cannot delete older backups either.
+  for those three operations and for backup *creation* (a plaintext
+  copy of all store secrets, so minting one is exfiltration).
   Internal in-process callers carry
   no identity and stay allowed. That narrows, but does not remove,
   the blast radius: a stolen API key or a trusted-IP session can

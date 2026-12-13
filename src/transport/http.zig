@@ -715,16 +715,67 @@ const access_line_max = 1024;
 
 /// `<status> <METHOD> <uri> (<ip>[ via <proxy>]) [<user>] <ms>ms`, Moonraker's
 /// access-log text. A proxy shows only when `use_xheaders` rewrote the client.
+/// Write `s` with control bytes shown as `\xNN` (and `\n`/`\r` as `\\n`/`\\r`),
+/// so an attacker-chosen target/user can neither forge log lines nor smuggle
+/// raw bytes into the log. Also drops credential-bearing query values.
+fn writeLogSafe(w: *std.Io.Writer, s: []const u8) !void {
+    const hex = "0123456789abcdef";
+    for (s) |c| {
+        switch (c) {
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            else => if (c < 0x20 or c == 0x7f) {
+                try w.writeAll("\\x");
+                try w.writeByte(hex[c >> 4]);
+                try w.writeByte(hex[c & 0xf]);
+            } else try w.writeByte(c),
+        }
+    }
+}
+
+/// Redact `access_token`/`token` query values in a request target before it
+/// reaches the access log; a printed token is a reusable credential until
+/// expiry (access) — oneshot tokens are single-use but still secret.
+fn writeLogTarget(w: *std.Io.Writer, target: []const u8) !void {
+    const q = std.mem.findScalar(u8, target, '?') orelse {
+        try writeLogSafe(w, target);
+        return;
+    };
+    try writeLogSafe(w, target[0 .. q + 1]);
+    var rest = target[q + 1 ..];
+    while (rest.len > 0) {
+        const amp = std.mem.findScalar(u8, rest, '&') orelse rest.len;
+        const pair = rest[0..amp];
+        const eq = std.mem.findScalar(u8, pair, '=');
+        const name = if (eq) |e| pair[0..e] else pair;
+        if (std.ascii.eqlIgnoreCase(name, "access_token") or std.ascii.eqlIgnoreCase(name, "token")) {
+            if (eq) |e| {
+                try writeLogSafe(w, pair[0 .. e + 1]);
+                try w.writeAll("[redacted]");
+            } else try writeLogSafe(w, pair);
+        } else try writeLogSafe(w, pair);
+        if (amp < rest.len) try w.writeByte('&');
+        rest = if (amp < rest.len) rest[amp + 1 ..] else "";
+    }
+}
+
 fn accessLine(buf: []u8, status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, elapsed_ns: u64) []const u8 {
     const ms = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms;
     const ip = creds.remote_ip orelse "";
     const who = user orelse "No User";
     var w: std.Io.Writer = .fixed(buf);
     // A full buffer keeps what fit.
-    (if (creds.proxy_ip) |proxy|
-        w.print("{d} {t} {s} ({s} via {s}) [{s}] {d:.2}ms", .{ @backingInt(status), method, target, ip, proxy, who, ms })
-    else
-        w.print("{d} {t} {s} ({s}) [{s}] {d:.2}ms", .{ @backingInt(status), method, target, ip, who, ms })) catch {};
+    w.print("{d} {t} ", .{ @backingInt(status), method }) catch return w.buffered();
+    writeLogTarget(&w, target) catch return w.buffered();
+    w.writeAll(" (") catch return w.buffered();
+    writeLogSafe(&w, ip) catch return w.buffered();
+    if (creds.proxy_ip) |proxy| {
+        w.writeAll(" via ") catch return w.buffered();
+        writeLogSafe(&w, proxy) catch return w.buffered();
+    }
+    w.writeAll(") [") catch return w.buffered();
+    writeLogSafe(&w, who) catch return w.buffered();
+    w.print("] {d:.2}ms", .{ms}) catch {};
     return w.buffered();
 }
 
@@ -740,6 +791,10 @@ test "accessLine matches Moonraker's access-log text" {
     );
     var small: [12]u8 = undefined;
     try std.testing.expectEqualStrings("500 GET /abc", accessLine(&small, .internal_server_error, .GET, "/abcdef", .{}, null, 0));
+    // Control bytes in the target/user are escaped (no log injection) and
+    // credential query values are redacted.
+    const dirty = accessLine(&buf, .not_found, .GET, "/x\nFAKE\r\x01?access_token=sekrit&ok=1&token=abc", .{ .remote_ip = "10.0.0.5" }, "a\nb", 0);
+    try std.testing.expectEqualStrings("404 GET /x\\nFAKE\\r\\x01?access_token=[redacted]&ok=1&token=[redacted] (10.0.0.5) [a\\nb] 0.00ms", dirty);
 }
 
 /// Upgrade `/websocket` or `/klippysocket`, following Moonraker's
