@@ -457,7 +457,9 @@ pub const AnnouncementsCtx = struct {
                     std.log.warn("failed to read local announcement feed '{s}' from {s}: {}", .{ name, path, err });
                     continue;
                 };
-                if (!std.unicode.utf8ValidateSlice(body)) continue;
+                // rss.parse validates UTF-8 after transcoding a declared
+                // ISO-8859-1/windows-1252 body; gating on raw UTF-8 here
+                // would drop such local feeds before that boundary.
                 {
                     const key = try self.gpa.dupe(u8, name);
                     errdefer self.gpa.free(key);
@@ -2277,6 +2279,26 @@ test "dev_mode reads local RSS once per modification and delays the handler noti
     // The local reader must not attempt HTTP when a development file is absent.
     try env.ctx.addSubscription("missing");
     try testing.expect(!(try env.ctx.refreshFeeds(a, &.{"missing"})));
+}
+
+test "refreshLocalFeeds honors a declared latin-1 XML encoding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: TestEnv = undefined;
+    try env.init(a, testing.io);
+    defer env.deinit(testing.io);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    env.ctx.data_path = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    try tmp.dir.createDirPath(testing.io, "development/announcements");
+    const latin1_xml = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss><channel><title>Caf\xe9</title><item><guid>moonraker/2024/a</guid><title>L\xe9on</title></item></channel></rss>";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "development/announcements/moonraker.xml", .data = latin1_xml });
+    const result = try handleUpdate(&env.ctx, .null, a);
+    try testing.expect(result.object.get("modified").?.bool);
+    const entries = result.object.get("entries").?.array.items;
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqualStrings("L\u{e9}on", entries[0].object.get("title").?.string);
 }
 
 test "refreshLocalFeeds closes each feed file during the loop, not at exit" {
