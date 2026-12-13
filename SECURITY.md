@@ -18,7 +18,9 @@ The daemon listener (`[server] host`/`port`, default `127.0.0.1:7125`) is
 plaintext HTTP — there is no in-process TLS listener. Keep it on loopback or
 a trusted network, or front it with a TLS-terminating proxy. The datastore
 (`<data_path>/database/`, SQLite by default) holds password hashes, the API
-key, and JWT signing secrets without at-rest encryption; database backups
+key, and JWT signing secrets without at-rest encryption (the live SQLite
+file and WAL sidecars are restricted to owner-only `0600` at open, but that
+is a permission, not encryption); database backups
 under `<data_path>/backup/database/` are likewise plaintext, unsigned copies
 of the same secrets (published `0600`, no encryption or signature). Protect
 the datastore, that backup directory, and any copies accordingly. Failed
@@ -39,5 +41,8 @@ Database backup creation, deletion, restore and compaction likewise
 require a privileged principal
 (`src/components/database.zig` `requirePrivilegedForDestructive`,
 `src/components/machine.zig` `handleSudoPassword`).
+The `debug.database.*` routes likewise require a privileged principal even
+when `[database] enable_database_debug` is enabled
+(`src/components/database.zig` `requirePrivilegedForDebug`).
 `server.config` redacts credential-named option values before
 returning them. See `docs/THREAT_MODEL.md`.
