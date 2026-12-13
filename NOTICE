@@ -1,0 +1,35 @@
+phobos — third-party notices
+
+This product includes vendored third-party code. The grant for each
+component is recorded here and in the component's own header/README so
+downstream consumers can trace it without a checkout.
+
+SQLite amalgamation
+-------------------
+Files: vendor/sqlite/sqlite3.c, vendor/sqlite/sqlite3.h
+Version: see vendor/sqlite/README.md (pinned amalgamation; checksums in
+vendor/sqlite/SHA256SUMS).
+License: public domain. The SQLite authors dedicate this source code
+to the public domain and disclaim copyright; see the header of
+sqlite3.h:
+
+  The author disclaims copyright to this source code. In place of
+  a legal notice, here is a blessing:
+
+  May you do good and not evil. May you find forgiveness for
+  yourself and forgive others. May you share freely, never taking
+  more than you give.
+
+Project license: GPL-3.0-only (see LICENSE). The SQLite dedication is
+compatible with distribution under those terms.
+
+Build toolchain
+---------------
+Binaries statically link Zig's musl libc and standard library from the
+pinned Zig toolchain (see build.zig.zon minimum_zig_version and
+scripts/setup-ci-zig.sh). Zig is MIT-licensed; upstream references are
+recorded in the release SBOM (sbom.cdx.json, built by
+tools/release/prepare.py).
+
+Python development dependencies (pyproject.toml / uv.lock) are
+CI/dev-only tools and are not shipped in the daemon binary.

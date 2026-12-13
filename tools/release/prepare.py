@@ -118,7 +118,15 @@ def sqlite_notice(root: Path) -> bytes:
         b"This project is GPL-3.0-only; see LICENSE. SQLite's dedication is\n"
         b"compatible with distribution under those terms.\n"
     )
-    return (root / "LICENSE").read_bytes() + b"\n\n" + notice
+    root_notice = root / "NOTICE"
+    notice_file = root_notice.read_bytes() if root_notice.is_file() else b""
+    return (
+        (root / "LICENSE").read_bytes()
+        + b"\n\n"
+        + notice_file
+        + (b"\n" if notice_file and not notice_file.endswith(b"\n") else b"")
+        + notice
+    )
 
 
 def sqlite_version_and_hash(root: Path) -> tuple[str, str]:

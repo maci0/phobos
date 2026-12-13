@@ -67,8 +67,12 @@ def test_assemble_copies_every_asset_and_combines_manifests(tmp_path: Path) -> N
     notice_path = output / f"phobos-v{version}-LICENSE.txt"
     assert notice_path.is_file()
     assert notice_path.read_bytes().startswith(
-        (root / "LICENSE").read_bytes() + b"\n\nThird-party notices"
+        (root / "LICENSE").read_bytes()
+        + b"\n\n"
+        + (root / "NOTICE").read_bytes()
+        + b"Third-party notices"
     )
+    assert b"SPDX-License-Identifier: GPL-3.0-only" in (root / "LICENSE").read_bytes()
     with pytest.raises(ValueError, match="invalid repository name"):
         prepare.sbom_document(root, version, {}, "../bad")
     sqlite = next(c for c in sbom["components"] if c["name"] == "sqlite3")
@@ -199,7 +203,10 @@ def test_zip_package_is_deterministic_executable_and_moonraker_compatible(
         assert archive.read(".version") == f"v{version}\n".encode()
         license_bytes = archive.read("LICENSE")
         assert license_bytes.startswith(
-            (root / "LICENSE").read_bytes() + b"\n\nThird-party notices"
+            (root / "LICENSE").read_bytes()
+            + b"\n\n"
+            + (root / "NOTICE").read_bytes()
+            + b"Third-party notices"
         )
         assert b"Third-party notices" in license_bytes
         assert b"SQLite amalgamation" in license_bytes
