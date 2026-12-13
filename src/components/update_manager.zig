@@ -119,6 +119,13 @@ pub const UpdateCtx = struct {
     /// proc_id 0 (restart/verify sub-steps) reads it while another off-Core
     /// mutation may be storing a new id.
     operation_proc_id: std.atomic.Value(u32) = .init(0),
+    /// Per-context monotonic proc-id source. Was a file-global counter:
+    /// ids then depended on how many mutations ran earlier in the process
+    /// (including in other tests/contexts), so a seeded replay could not
+    /// reproduce the same notify_update_response bytes (DST). A fresh
+    /// context always issues 1, 2, ... like Moonraker's per-request ids
+    /// within one server run.
+    proc_counter: std.atomic.Value(u32) = .init(1),
     github_api_base: []const u8 = "https://api.github.com",
     /// GitHub rate-limit headers from the last release-metadata fetch.
     /// Written by refresh/update paths; read when building the status payload.
@@ -870,10 +877,10 @@ fn emitResponse(
 
 /// Monotonic proc-id source (stands in for Moonraker's `id(web_request)`).
 // u32 (not i64): 32-bit ARM has no 64-bit atomic RMW, and a u32 id space is
-// ample for a monotonic proc counter.
-var proc_counter: std.atomic.Value(u32) = .init(1);
-fn nextProcId() u32 {
-    return proc_counter.fetchAdd(1, .monotonic);
+// ample for a monotonic proc counter. Per-context (see the `proc_counter`
+// field): a global leaked run history into replayed notification bytes.
+fn nextProcId(ctx: *UpdateCtx) u32 {
+    return ctx.proc_counter.fetchAdd(1, .monotonic);
 }
 
 // --- GET /machine/update/status → machine.update.status ---
@@ -1051,7 +1058,7 @@ fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerro
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
     const src = ctx.findSource(app) orelse return error.NotFound;
     if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
-    const proc_id = nextProcId();
+    const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
     defer ctx.busy.store(false, .release);
 
@@ -1314,7 +1321,7 @@ fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Va
     for (ctx.sources) |src| {
         if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     }
-    const proc_id = nextProcId();
+    const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
     defer ctx.busy.store(false, .release);
 
@@ -1354,7 +1361,7 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     const net = (src.type == .web or src.type == .zip) and ctx.compatibility == .forge_x;
     if (!src.isGit() and !net) return error.InvalidParams;
 
-    const proc_id = nextProcId();
+    const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
     defer ctx.busy.store(false, .release);
 
@@ -1423,7 +1430,7 @@ pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const src = ctx.findSource(app) orelse return error.NotFound;
     if (src.type == .system) return error.InvalidParams;
 
-    const proc_id = nextProcId();
+    const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
     defer ctx.busy.store(false, .release);
 
@@ -3241,14 +3248,29 @@ test "fuzz nextProcId: monotonic, never wraps" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             const n = smith.valueRangeLessThanWithHash(i64, 1, 100, 0);
-            var last: i64 = nextProcId() -| 1; // ~monotonic baseline
+            var ctx = testCtx();
+            var last: i64 = nextProcId(&ctx) -| 1; // ~monotonic baseline
             for (0..@as(usize, @intCast(n))) |_| {
-                const curr = nextProcId();
+                const curr = nextProcId(&ctx);
                 try testing.expect(curr > last);
                 last = curr;
             }
         }
     }.run, .{});
+}
+
+test "nextProcId: fresh contexts replay identical ids (DST)" {
+    // A file-global counter made the first proc_id of a run depend on how
+    // many mutations earlier tests/contexts had issued, so identical seeded
+    // runs emitted different notify_update_response bytes. Each fresh
+    // context must start its own sequence at 1.
+    var a = testCtx();
+    var b = testCtx();
+    // Burn ids on an unrelated context first: a global counter would shift b.
+    for (0..5) |_| _ = nextProcId(&a);
+    try testing.expectEqual(@as(u32, 1), nextProcId(&b));
+    try testing.expectEqual(@as(u32, 2), nextProcId(&b));
+    try testing.expectEqual(@as(u32, 6), nextProcId(&a));
 }
 
 test "tickAutoRefresh: disabled and out of window do not refresh" {

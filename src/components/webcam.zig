@@ -463,6 +463,8 @@ pub const WebcamCtx = struct {
     }
 
     /// A random UUID4 not already in use (Moonraker `_get_guaranteed_uuid`).
+    /// Drawn through the caller's `Io.random`, so a simulator pinning that
+    /// vtable entry replays identical uids; production uses OS entropy.
     fn newUid(self: *WebcamCtx, buf: *[36]u8) []const u8 {
         const io = self.io orelse self.clock_io;
         while (true) {
@@ -1555,6 +1557,43 @@ test "fuzz Webcam.validate: never panics on arbitrary field values" {
             _ = cam.validate() catch {};
         }
     }.run, .{});
+}
+
+test "webcam POST: new uids replay byte-for-byte under a pinned Io.random (DST)" {
+    // Production draws webcam uids from OS entropy via `io.random`; nothing
+    // else in the create path is nondeterministic, so pinning that one
+    // vtable entry must make the created uid (and its collision retry)
+    // reproduce exactly. Guards against a future direct entropy read.
+    const Fill = struct {
+        calls: usize = 0,
+        fn random(raw: ?*anyopaque, buf: []u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            const base: u8 = if (self.calls < 3) 0x10 else 0x20;
+            for (buf, 0..) |*byte, i| byte.* = base +% @as(u8, @intCast(i));
+        }
+    };
+    var fill: Fill = .{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.random = Fill.random;
+    const fake_io: std.Io = .{ .userdata = &fill, .vtable = &vtable };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var nb: NullBus = undefined;
+    nb.init(testing.allocator);
+    var ctx = try WebcamCtx.init(testing.allocator, fake_io, NullDS.dataStore(), &nb.bus);
+    defer ctx.deinit();
+
+    const first = try handleWebcamPost(@ptrCast(&ctx), try mkParams(a, "{\"name\":\"cam0\",\"stream_url\":\"/s\"}"), a);
+    const uid0 = first.object.get("webcam").?.object.get("uid").?.string;
+    try testing.expectEqualStrings("10111213-1415-4617-9819-1a1b1c1d1e1f", uid0);
+
+    const second = try handleWebcamPost(@ptrCast(&ctx), try mkParams(a, "{\"name\":\"cam1\",\"stream_url\":\"/s\"}"), a);
+    const uid1 = second.object.get("webcam").?.object.get("uid").?.string;
+    try testing.expectEqualStrings("20212223-2425-4627-a829-2a2b2c2d2e2f", uid1);
+    try testing.expectEqual(@as(usize, 3), fill.calls);
 }
 
 test "webcam POST: an unknown uid is NotFound and creates nothing" {
