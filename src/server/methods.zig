@@ -185,18 +185,28 @@ fn isCredentialOption(name: []const u8) bool {
     // a fixed ASCII-lower buffer missed spellings Python's `str.lower`
     // maps onto a needle (Kelvin sign U+212A -> "k", so "api_<K>ey" is
     // "api_key") and returned false for names over 256 bytes, echoing
-    // plaintext credentials. '_' is ASCII and cannot occur inside a
-    // multi-byte UTF-8 sequence, so byte scans for it stay sound.
+    // plaintext credentials. '_' and '-' are ASCII and cannot occur
+    // inside a multi-byte UTF-8 sequence, so byte scans stay sound.
+    // Any `_`- or `-`-delimited segment matching a needle redacts:
+    // `auth_token_val`, `x_api_key_y`, `signing_key`, `tls_key` and
+    // `api-key` all carry credential values, while benign names like
+    // `job_transition_delay` contain no needle segment.
     inline for (.{ "username", "address", "port", "plain", "enable_api_key" }) |excluded| {
         if (unicode_case.eqlFoldToken(name, excluded)) return false;
     }
-    inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "credential", "auth_key", "private_key" }) |needle| {
+    inline for (.{ "password", "passwd", "pwd", "secret", "token", "apikey", "credential", "credentials", "privatekey", "authkey", "private_key", "auth_key", "api_key" }) |needle| {
         if (unicode_case.eqlFoldToken(name, needle)) return true;
+    }
+    {
         var pos: usize = 0;
-        while (std.mem.findScalarPos(u8, name, pos, '_')) |underscore| {
-            if (unicode_case.eqlFoldToken(name[0..underscore], needle)) return true;
-            if (unicode_case.eqlFoldToken(name[underscore + 1 ..], needle)) return true;
-            pos = underscore + 1;
+        while (pos <= name.len) {
+            const end = findSegmentEnd(name, pos);
+            const segment = name[pos..end];
+            inline for (.{ "password", "passwd", "pwd", "secret", "token", "apikey", "key", "credential", "credentials" }) |needle| {
+                if (unicode_case.eqlFoldToken(segment, needle)) return true;
+            }
+            if (end >= name.len) break;
+            pos = end + 1;
         }
     }
     // Value-holding file options that name a secret on disk.
@@ -204,9 +214,108 @@ fn isCredentialOption(name: []const u8) bool {
     return false;
 }
 
+fn findSegmentEnd(name: []const u8, start: usize) usize {
+    var i = start;
+    while (i < name.len) : (i += 1) {
+        if (name[i] == '_' or name[i] == '-') return i;
+    }
+    return name.len;
+}
+
+/// True when `val` carries a credential in URL userinfo or a credential
+/// query parameter (power `on_url`/`off_url`/`status_url` with embedded
+/// passwords, device URLs with `?password=`). The option name itself is
+/// benign (`on_url`), so the name check alone echoes the secret; scrub
+/// only the credential part, keeping the rest of the URL readable.
+fn urlCarriesCredential(val: []const u8) bool {
+    if (findCredentialQueryValue(val) != null) return true;
+    const scheme_end = std.mem.find(u8, val, "://") orelse return false;
+    const after = val[scheme_end + 3 ..];
+    const authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
+    const authority = after[0..authority_end];
+    return std.mem.findScalar(u8, authority, '@') != null;
+}
+
+fn findCredentialQueryValue(val: []const u8) ?[]const u8 {
+    var rest = val;
+    while (std.mem.findScalar(u8, rest, '?')) |q| {
+        const query = rest[q + 1 ..];
+        var pos: usize = 0;
+        while (pos < query.len) {
+            const amp = std.mem.findScalarPos(u8, query, pos, '&') orelse query.len;
+            const pair = query[pos..amp];
+            const eq = std.mem.findScalar(u8, pair, '=');
+            const pname = if (eq) |e| pair[0..e] else pair;
+            inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "auth", "key" }) |needle| {
+                if (unicode_case.eqlFoldToken(pname, needle)) {
+                    if (eq) |e| return pair[e + 1 ..];
+                    return pair[pair.len..];
+                }
+            }
+            if (amp >= query.len) break;
+            pos = amp + 1;
+        }
+        _ = &rest;
+        break;
+    }
+    return null;
+}
+
+/// Replace URL-embedded credentials with `********`, preserving the rest
+/// of the value. Caller owns the result.
+fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
+    if (!urlCarriesCredential(val)) return try alloc.dupe(u8, val);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var rest = val;
+    // Scrub userinfo: scheme://<userinfo>@host -> scheme://********@host,
+    // also JWT-style scheme://user:pass@host.
+    if (std.mem.find(u8, rest, "://")) |scheme_end| {
+        const after = rest[scheme_end + 3 ..];
+        const authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
+        const authority = after[0..authority_end];
+        if (std.mem.findScalar(u8, authority, '@')) |at| {
+            try out.appendSlice(alloc, rest[0 .. scheme_end + 3]);
+            try out.appendSlice(alloc, "********");
+            try out.appendSlice(alloc, authority[at..]);
+            rest = after[authority_end..];
+        }
+    }
+    // Scrub credential query values.
+    if (std.mem.findScalar(u8, rest, '?')) |q| {
+        try out.appendSlice(alloc, rest[0 .. q + 1]);
+        const query = rest[q + 1 ..];
+        var pos: usize = 0;
+        var first = true;
+        while (pos <= query.len) {
+            const amp = std.mem.findScalarPos(u8, query, pos, '&') orelse query.len;
+            const pair = query[pos..@min(amp, query.len)];
+            if (!first) try out.append(alloc, '&');
+            first = false;
+            const eq = std.mem.findScalar(u8, pair, '=');
+            const pname = if (eq) |e| pair[0..e] else pair;
+            var is_cred = false;
+            inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "auth", "key" }) |needle| {
+                if (unicode_case.eqlFoldToken(pname, needle)) is_cred = true;
+            }
+            if (is_cred and eq != null) {
+                try out.appendSlice(alloc, pair[0 .. eq.? + 1]);
+                try out.appendSlice(alloc, "********");
+            } else {
+                try out.appendSlice(alloc, pair);
+            }
+            if (amp >= query.len) break;
+            pos = amp + 1;
+        }
+    } else {
+        try out.appendSlice(alloc, rest);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) ![]const u8 {
     if (isCredentialOption(option)) return try alloc.dupe(u8, "********");
-    return try alloc.dupe(u8, val);
+    return scrubUrlCredential(alloc, val);
 }
 
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
@@ -714,6 +823,25 @@ test "buildServerConfig: credential options are redacted, others pass" {
     try std.testing.expectEqualStrings("********", orig.get("power tasmota").?.object.get("password").?.string);
     try std.testing.expectEqualStrings("********", orig.get("custom").?.object.get("api_token").?.string);
     try std.testing.expectEqualStrings("visible", orig.get("custom").?.object.get("plain").?.string);
+}
+
+test "isCredentialOption: compound and URL-embedded credentials redact" {
+    try std.testing.expect(isCredentialOption("auth_token_val"));
+    try std.testing.expect(isCredentialOption("signing_key"));
+    try std.testing.expect(isCredentialOption("encryption_key"));
+    try std.testing.expect(isCredentialOption("api-key"));
+    try std.testing.expect(isCredentialOption("tls_key"));
+    try std.testing.expect(isCredentialOption("x_api_key_y"));
+    try std.testing.expect(!isCredentialOption("job_transition_delay"));
+    try std.testing.expect(!isCredentialOption("job_transition_gcode"));
+    try std.testing.expect(!isCredentialOption("enable_api_key"));
+    try std.testing.expect(!isCredentialOption("config_path"));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("http://********@10.0.0.9/relay/0", try scrubUrlCredential(a, "http://user:pass@10.0.0.9/relay/0"));
+    try std.testing.expectEqualStrings("http://host/cm?cmnd=Power0&password=********", try scrubUrlCredential(a, "http://host/cm?cmnd=Power0&password=hunter2"));
+    try std.testing.expectEqualStrings("http://host/path", try scrubUrlCredential(a, "http://host/path"));
 }
 
 test "isCredentialOption: long and non-ASCII spellings still redact" {

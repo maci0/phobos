@@ -29,7 +29,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]co
     const username = if (cfg.get("mqtt", "username")) |text| try render(a, text, globals) else null;
     var password: ?[]const u8 = null;
     if (cfg.get("mqtt", "password_file")) |path| {
-        const contents = try std.Io.Dir.cwd().readFileAlloc(io, try expandPath(a, path, home), a, .limited(max_credential_file));
+        const expanded = try expandPath(a, path, home);
+        warnIfWorldReadable(io, expanded);
+        const contents = try std.Io.Dir.cwd().readFileAlloc(io, expanded, a, .limited(max_credential_file));
         if (!std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
         password = std.mem.trim(u8, contents, &std.ascii.whitespace);
     }
@@ -48,6 +50,16 @@ fn expandPath(a: std.mem.Allocator, path: []const u8, home: ?[]const u8) ![]cons
     return host_mod.expandHome(a, path, home);
 }
 
+fn warnIfWorldReadable(io: std.Io, path: []const u8) void {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
+    defer file.close(io);
+    const st = file.stat(io) catch return;
+    if (st.kind != .file) return;
+    if ((st.permissions.toMode() & 0o077) != 0) {
+        std.log.warn("credential file '{s}' is group/world-readable; restrict to 0600", .{path});
+    }
+}
+
 fn optionalFile(a: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const u8 {
     var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -55,6 +67,7 @@ fn optionalFile(a: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const u8
     };
     defer file.close(io);
     if ((try file.stat(io)).kind != .file) return null;
+    warnIfWorldReadable(io, path);
     return try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_credential_file));
 }
 

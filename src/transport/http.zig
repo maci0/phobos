@@ -1204,17 +1204,38 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
 /// True if `origin` is permitted by `cors_domains` (Moonraker rules): `*` allows
 /// any; `*.example.com` matches subdomains; otherwise an exact origin or host match.
 /// A nonempty list also enables the trusted-Origin-IP fallback.
+fn originHost(origin: []const u8) []const u8 {
+    var rest = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    const authority_end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
+    rest = rest[0..authority_end];
+    if (std.mem.findScalar(u8, rest, '@')) |at| rest = rest[at + 1 ..];
+    // Strip a trailing :port for the wildcard/exact host comparisons; the
+    // full origin (with port) still matches an exact configured origin.
+    if (std.mem.findScalar(u8, rest, ']')) |close| {
+        // IPv6 literal: keep through ']'; a following ":port" is dropped
+        // by the host comparisons below only when the pattern has no port.
+        _ = close;
+    } else if (std.mem.findScalar(u8, rest, ':')) |colon| {
+        rest = rest[0..colon];
+    }
+    return rest;
+}
+
 fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     if (origin.len == 0) return false;
-    const host = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    const host = originHost(origin);
+    // Authority with port (for host:port patterns) alongside stripped host.
+    var authority = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    authority = authority[0 .. std.mem.findAny(u8, authority, "/?#") orelse authority.len];
+    if (std.mem.findScalar(u8, authority, '@')) |at| authority = authority[at + 1 ..];
     for (cors_domains) |d| {
         if (std.mem.eql(u8, d, "*")) {
             if (allow_wildcard) return true;
             continue;
         }
         if (std.mem.eql(u8, d, origin)) return true;
-        if (std.mem.eql(u8, d, host)) return true;
-        if (std.mem.startsWith(u8, d, "*.") and std.mem.endsWith(u8, host, d[1..])) return true;
+        if (std.mem.eql(u8, d, host) or std.mem.eql(u8, d, authority)) return true;
+        if (std.mem.startsWith(u8, d, "*.") and host.len > d.len - 1 and std.mem.endsWith(u8, host, d[1..])) return true;
     }
     const ctx = auth orelse return false;
     return cors_domains.len != 0 and trustedOriginIP(&ctx.trusted, origin);
@@ -2836,6 +2857,17 @@ test "originAllowed matches the Host header or cors_domains" {
     try std.testing.expect(!originAllowed(&.{}, "http://evil.example", "printer.local:7125", null, true));
     try std.testing.expect(!originAllowed(&.{}, "http://printer.local", "printer.local:7125", null, true));
     try std.testing.expect(originAllowed(&cors, "https://ui.example.com", "printer.local", null, true));
+}
+
+test "corsOriginAllowed: wildcard requires a real subdomain" {
+    const wild = [_][]const u8{"*.example.com"};
+    try std.testing.expect(!corsOriginAllowed(&wild, "https://example.com", null, true));
+    try std.testing.expect(corsOriginAllowed(&wild, "https://ui.example.com", null, true));
+    try std.testing.expect(corsOriginAllowed(&wild, "https://ui.example.com:8443", null, true));
+    try std.testing.expect(!corsOriginAllowed(&wild, "https://evil.example.com.attacker.com", null, true));
+    try std.testing.expect(!corsOriginAllowed(&wild, "https://attacker.com/.example.com", null, true));
+    try std.testing.expect(corsOriginAllowed(&wild, "https://user@ui.example.com", null, true));
+    try std.testing.expect(!corsOriginAllowed(&wild, "https://ui.example.com@attacker.com", null, true));
 }
 
 test "fuzz originAllowed never crashes and allows a missing origin" {
