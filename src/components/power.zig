@@ -646,11 +646,19 @@ pub const PowerCtx = struct {
     /// `opts.state` must satisfy the same rule as `setState`, and
     /// `opts.initial_state` must be on/off when set (the only values
     /// `applyInitialStates` acts on); a rejected replacement leaves the
-    /// existing device untouched.
+    /// existing device untouched. Timer fields obey the same rules
+    /// `configure` enforces via `configFloat`: finite, shutdown delay
+    /// >= 0, restart delay and timer > 0 — otherwise scheduled
+    /// off/restart deadlines fire at once, never, or never compare.
     pub fn addDevice(self: *PowerCtx, opts: Device) !void {
         if (!validState(opts.state)) return error.InvalidParams;
         if (opts.initial_state) |initial| {
             if (!std.mem.eql(u8, initial, "on") and !std.mem.eql(u8, initial, "off")) return error.InvalidParams;
+        }
+        if (!std.math.isFinite(opts.off_when_shutdown_delay) or opts.off_when_shutdown_delay < 0) return error.InvalidParams;
+        if (!std.math.isFinite(opts.restart_delay) or opts.restart_delay <= 0) return error.InvalidParams;
+        if (opts.timer) |timer| {
+            if (!std.math.isFinite(timer) or timer <= 0) return error.InvalidParams;
         }
         const k = try self.gpa.dupe(u8, opts.name);
         errdefer self.gpa.free(k);
@@ -1985,6 +1993,37 @@ test "addDevice: rejects initial_state outside on|off, leaves prior device uncha
     }
     try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off" });
     try testing.expectEqual(@as(?[]const u8, null), ctx.findDevice("d").?.initial_state);
+}
+
+test "addDevice: rejects non-finite/negative timers and non-positive restart_delay, leaves prior device unchanged" {
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .restart_delay = 2, .timer = 5 });
+    // Same rules configure() enforces via configFloat (finite, >= minima,
+    // restart_delay > 1e-6): a direct addDevice must not smuggle in a
+    // deadline that fires immediately (negative/zero), never (inf), or
+    // never compares (NaN) in onKlippyState/tick/setPower.
+    const bads = [_]Device{
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .off_when_shutdown_delay = std.math.nan(f64) },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .off_when_shutdown_delay = -1 },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .restart_delay = std.math.nan(f64) },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .restart_delay = 0 },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .restart_delay = -1 },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .timer = std.math.nan(f64) },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .timer = std.math.inf(f64) },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .timer = 0 },
+        .{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = true, .timer = -1 },
+    };
+    for (bads) |bad| {
+        try testing.expectError(error.InvalidParams, ctx.addDevice(bad));
+        const kept = ctx.findDevice("d").?;
+        try testing.expect(!kept.locked_while_printing);
+        try testing.expectEqual(@as(f64, 2), kept.restart_delay);
+        try testing.expectEqual(@as(?f64, 5), kept.timer);
+        try testing.expectEqual(@as(f64, 0), kept.off_when_shutdown_delay);
+    }
+    // Valid edge: zero shutdown delay (off immediately on shutdown) is allowed.
+    try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .off_when_shutdown_delay = 0, .restart_delay = 1 });
 }
 
 test "fuzz setState: never panics, updates correctly" {
