@@ -12,7 +12,7 @@ case "$(uname -m)" in
     aarch64) arch=aarch64; checksum=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 ;;
     *) echo 'CI requires Linux x86-64 or AArch64' >&2; exit 1 ;;
 esac
-[[ $(uname -s) == Linux ]]
+[[ $(uname -s) == Linux ]] || { echo 'setup-ci-zig.sh: requires Linux (hosted CI runners only)' >&2; exit 1; }
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }

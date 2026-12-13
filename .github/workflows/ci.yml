@@ -195,7 +195,7 @@ jobs:
           IFS=$'\t' read -r profile target cpu softfp asset < <(tail -1 .scratch/release-artifacts/profiles.tsv)
           test "$profile" = "$PROFILE"
           test -s ".scratch/release-artifacts/$asset"
-          zig build --seed=0 float-abi-probe -Dtarget="$target" -Dcpu="$cpu" -Dsoftfp="$softfp" -Doptimize=ReleaseFast --prefix .scratch/float-probe
+          zig build --seed=0 --cache-dir .scratch/zig-cache float-abi-probe -Dtarget="$target" -Dcpu="$cpu" -Dsoftfp="$softfp" -Doptimize=ReleaseFast --prefix .scratch/float-probe
           cp .scratch/float-probe/bin/float-abi-probe .scratch/release-artifacts/
       # if: always(): a failed build must still upload its build log
       # (profiles/<profile>/build.log, written by build-release.sh
@@ -313,11 +313,13 @@ jobs:
           cmp .scratch/bundle/buildinfo.txt .scratch/published/buildinfo.txt
       # GitHub-native SLSA provenance for the bundle assets, generated
       # BEFORE the draft is published: an attest failure then leaves
-      # an unpublished draft (delete it and rerun), never a live
-      # release with no provenance and no rerun path — create fails
-      # on an existing release, so a post-publish attest failure
-      # could not be retried without manually deleting a published
-      # release. Verify with:
+      # an unpublished draft, never a live release with no provenance
+      # and no rerun path — create fails on an existing release, so a
+      # post-publish attest failure could not be retried without
+      # manually deleting a published release. The failure-only cleanup
+      # step below deletes only a still-draft release for this tag, so
+      # a rerun can recreate it; a live release is never deleted here.
+      # Verify with:
       # gh attestation verify <asset> --repo $GITHUB_REPOSITORY
       # SHA256SUMS and the SBOM are attested too: a checksum list from
       # the same release origin as the binary proves nothing on its
@@ -334,3 +336,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: gh release edit "$TAG" --draft=false --latest
+      # Failure path only: remove the draft this job created so the tag
+      # can be retried without a manual delete. Guarded two ways: the
+      # step runs only on job failure, and it deletes only when gh
+      # reports this tag's release is still a draft — a published
+      # release (publish step succeeded, later failure) is left alone.
+      # A missing release (create never ran) is a no-op. --cleanup-tag
+      # is never passed: the annotated tag itself must survive.
+      - if: failure()
+        name: Remove unpublished draft on failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          is_draft=$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || true)
+          if [[ "$is_draft" == "true" ]]; then
+            gh release delete "$TAG" --yes
+          else
+            echo "publish: no unpublished draft for $TAG to clean up (isDraft=${is_draft:-missing}); leaving any published release untouched"
+          fi

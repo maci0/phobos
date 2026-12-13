@@ -102,7 +102,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 not found. Install Python 3.
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version). Set ZIG to the pinned toolchain (scripts/setup-ci-zig.sh fetches it into .scratch/toolchains/)."
 
-# Keep in step with uv-version in .github/actions/setup/action.yml: a
+# Keep in step with version in .github/actions/setup/action.yml: a
 # floating uv would let an unreviewed toolchain resolve and install the
 # locked Python dependencies differently locally and in CI.
 uv_version="$(uv --version)"
@@ -157,6 +157,10 @@ for script in "${TIMING_SCRIPTS[@]}"; do
 done
 # Every zig-build line in a timing script must carry ReleaseFast in
 # either form; a line relying on the variable needs BUILD_MODE pinned.
+# It must also carry --seed=0 and the hermetic .scratch cache, like
+# test.sh/build-release.sh: without --cache-dir the build reads and
+# writes the ambient ~/.cache/zig, so a stale entry changes what is
+# measured and CI/local figures diverge for no recorded reason.
 # shellcheck disable=SC2016 # BUILD_MODE branch matches literal script text; must not expand here
 for script in "${TIMING_SCRIPTS[@]}"; do
     while IFS= read -r line; do
@@ -167,6 +171,10 @@ for script in "${TIMING_SCRIPTS[@]}"; do
         case "$line" in
             *'--seed=0'*) ;;
             *) echo "$script: timing script has a zig build without --seed=0 (reproducible-build mode): $line" >&2; exit 1 ;;
+        esac
+        case "$line" in
+            *'--cache-dir .scratch/zig-cache'*|*'--cache-dir=.scratch/zig-cache'*) ;;
+            *) echo "$script: timing script has a zig build without --cache-dir .scratch/zig-cache (hermetic mode): $line" >&2; exit 1 ;;
         esac
     done < <(rg -n -- 'zig.*build' "$script" || true)
 done
@@ -184,7 +192,7 @@ printf 'check.sh: zig fmt --check on %s files\n' "${#ZIG_FILES[@]}"
 zig fmt --check build.zig.zon "${ZIG_FILES[@]}"
 
 step_start "zig test build.zig (build-policy tests)"
-zig test -target native-native-musl build.zig
+zig test --seed=0 --cache-dir .scratch/zig-cache -target native-native-musl build.zig
 
 step_start "SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256 --check SHA256SUMS)
@@ -621,10 +629,10 @@ step_start "every artifact compiles in Debug (float-abi probe included)"
 # only that mode hits reaches this gate, not the next edit loop. The
 # probe binary itself runs only on a matching native target, so this
 # step compiles (builds) it and does not execute it.
-zig build --seed=0 float-abi-probe -Doptimize=Debug --prefix .scratch/ci-float-probe
+zig build --seed=0 --cache-dir .scratch/zig-cache float-abi-probe -Doptimize=Debug --prefix .scratch/ci-float-probe
 rm -rf -- .scratch/ci-coverage-build
 mkdir -p -- .scratch/ci-coverage-build
-zig build --seed=0 -Doptimize=Debug --prefix .scratch/ci-coverage-build
+zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/ci-coverage-build
 # Same fresh prefix doubles as the default-install-set check: a second
 # identical Debug build into ci-install-check only re-copied/linked the
 # same cached artifact (warm 0s here, ~21s cold per distinct prefix)

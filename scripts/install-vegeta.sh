@@ -9,7 +9,7 @@ case "$(uname -m)" in
     aarch64) arch=arm64; checksum=950381173a5575e25e8e086f36fc03bf65d61a2433329b48e41e1cb5e4133bba ;;
     *) echo 'vegeta install requires Linux x86-64 or AArch64' >&2; exit 1 ;;
 esac
-[[ $(uname -s) == Linux ]]
+[[ $(uname -s) == Linux ]] || { echo 'install-vegeta.sh: requires Linux' >&2; exit 1; }
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }

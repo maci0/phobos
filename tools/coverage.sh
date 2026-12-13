@@ -48,7 +48,7 @@ zig_version="$("${ZIG}" version)"
 echo "==> Building phobos..."
 # No -j cap: zig defaults to all cores (see scripts/check.sh rationale).
 mkdir -p "${BUILD_PREFIX}"
-(cd "${REPO_ROOT}" && "${ZIG}" build --seed=0 -Doptimize=Debug --prefix "${BUILD_PREFIX}")
+(cd "${REPO_ROOT}" && "${ZIG}" build --seed=0 --cache-dir "${REPO_ROOT}/.scratch/zig-cache" -Doptimize=Debug --prefix "${BUILD_PREFIX}")
 
 echo "==> Running phobos --dump-api..."
 mkdir -p "${REPO_ROOT}/.scratch"
