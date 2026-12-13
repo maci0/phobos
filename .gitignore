@@ -23,3 +23,8 @@ __pycache__/
 .DS_Store
 zig-pkg/
 .scratch/
+
+# Stray SQLite scratch files (verify-backup-restore scratch copies, ad-hoc probes)
+/*.db
+/*.db-wal
+/*.db-shm

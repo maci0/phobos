@@ -103,10 +103,16 @@ what arrived off-device — it pulls the off-device copy back and runs
 that falls back to a remote SHA-256 comparison plus verifying the
 local artifact). Verifying only the local original would pass even
 if `scp` truncated the transfer. When `PHOBOS_DATADIR` is set it also
-copies a files bundle (`config/`, `gcodes/`, `.moonraker.uuid`,
-`moonraker.asvc` and the MQTT secrets file when present, excluding
+copies a files bundle (`config/`, `logs/`, `gcodes/`, `.moonraker.uuid`,
+`moonraker.asvc`, the MQTT secrets file when present, and
+`development/announcements/` when present, excluding
 the live database directory — the API backup is its consistent copy)
-so a bare-metal restore is one bundle plus one database backup. Wire it to cron or a systemd timer
+so a bare-metal restore is one bundle plus one database backup. A root
+missing under `PHOBOS_DATADIR` is warned about and omitted from the
+bundle rather than failing the whole backup, and a datadir with none
+of the bundle members fails loudly. The bundle is not verified after
+upload beyond the transfer succeeding — verify a sample bundle by
+listing/extracting it before relying on it (see Verification). Wire it to cron or a systemd timer
 (`OnCalendar=daily`, `Persistent=true` so a missed run fires at boot —
 and check the log: `Persistent` only proves the timer ran, the script's
 exit status proves the backup exists and verifies). Authenticate with
@@ -151,7 +157,10 @@ refuses an empty backup (a SQLite store with zero `namespace_store`
 rows, or a file archive with zero records): an empty backup is not a
 usable restore point — take a fresh one instead. (The daemon itself
 still restores an empty backup, because restoring the pre-restore
-snapshot of an emptied store is how an accidental restore is undone.)
+snapshot of an emptied store is how an accidental restore is undone;
+verify such a snapshot with `PHOBOS_VERIFY_ALLOW_EMPTY=1`, which
+warns instead of failing — the default refusal is deliberate, since an
+empty scheduled backup is almost always a bug, not a restore point.)
 
 ## Restore
 
@@ -234,7 +243,10 @@ configuration files or uploaded files.
    database backup, and nothing regenerates `moonraker.secrets`; a
    lost `.moonraker.uuid` mints a new one and changes webcam uids.
    `<datadir>/development/announcements/` (local feeds, if used) goes
-   with `config/`. `<datadir>/tools/klipper_estimator/` is
+   with `config/`. The files bundle from `backup-offdevice.sh`
+   unpacks to exactly these paths. A `[secrets] secrets_path` override
+   outside the datadir is not in the bundle — copy that file too.
+   `<datadir>/tools/klipper_estimator/` is
    re-downloadable, so it need not be recopied. Spoolman pending
    usage reports are unsettled usage already claimed by an in-flight
    sync; a restore returns to the last persisted pending state (see

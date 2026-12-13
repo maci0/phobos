@@ -13,9 +13,10 @@
 # off-device step docs/BACKUP_RESTORE.md calls for.
 #
 # Optionally also copies the non-database state a bare-metal restore
-# needs (config, content files, and the small datadir files database
-# backup does not cover) as a timestamped tarball, atomically via
-# .incomplete + rename, when PHOBOS_DATADIR is set.
+# needs (config, logs, content files, dev announcement feeds, and the
+# small datadir files database backup does not cover) as a timestamped
+# tarball, atomically via .incomplete + rename, when PHOBOS_DATADIR is
+# set.
 #
 # Configuration (environment; keep the key file 0600):
 #   PHOBOS_API_KEY     privileged API key (X-Api-Key header value).
@@ -33,8 +34,9 @@
 #                      (default: <repo>/scripts/verify-backup-restore.sh
 #                      relative to this script)
 #   PHOBOS_DATADIR     optional datadir (e.g. ~/printer_data); when set,
-#                      a files bundle (config/, gcodes/, .moonraker.uuid,
-#                      moonraker.asvc, MQTT secrets file if present) is
+#                      a files bundle (config/, logs/, gcodes/,
+#                      .moonraker.uuid, moonraker.asvc, MQTT secrets
+#                      file if present, development/announcements) is
 #                      tarred and copied alongside the database backup.
 #                      The live database directory is excluded from the
 #                      bundle — the API backup above is its consistent
@@ -87,7 +89,6 @@ fi
 [[ -n "${PHOBOS_BACKUP_DEST:-}" ]] || fail "PHOBOS_BACKUP_DEST is required (e.g. user@host:/backups/phobos/)"
 curl_cfg="$(mktemp)" || fail "cannot create temp curl config"
 chmod 0600 "$curl_cfg" || fail "cannot restrict $curl_cfg to 0600"
-trap 'rm -f -- "$curl_cfg"' EXIT
 # curl config syntax: header = "Name: value" — quote the value, escape
 # embedded quotes/backslashes (keys are hex-like, but do not trust it).
 escaped_key="${api_key//\\/\\\\}"
@@ -120,7 +121,13 @@ base_name="$(basename -- "$backup_path")"
 dest_file="${PHOBOS_BACKUP_DEST%/}/$base_name"
 
 remote_copy="$(mktemp)"
-trap 'rm -f "$remote_copy"' EXIT
+bundle_dir=""
+cleanup() {
+    rm -f -- "$curl_cfg" "$remote_copy"
+    if [[ -n "$bundle_dir" ]]; then rm -rf -- "$bundle_dir"; fi
+    return 0
+}
+trap cleanup EXIT
 
 # Upload via a remote .incomplete + rename so a partial transfer never
 # appears under the final name; scp to a local path (no colon) is a
@@ -175,34 +182,47 @@ else
     || fail "backup verification failed: $backup_path"
 fi
 
-# Optional files bundle: config/content/small datadir files database
-# backup does not cover. Skips the live database dir, backup dir
+# Optional files bundle: config/logs/content/dev-feeds/small datadir
+# files database backup does not cover. Skips the live database dir, backup dir
 # (already copied above), caches and timelapse frames (regenerable /
 # ephemeral — see docs/BACKUP_RESTORE.md state inventory).
 if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   [[ -d "$PHOBOS_DATADIR" ]] || fail "PHOBOS_DATADIR is not a directory: $PHOBOS_DATADIR"
-  bundle="$(mktemp -d)"
-  trap 'rm -f "$remote_copy"; rm -rf "$bundle"' EXIT
+  bundle_dir="$(mktemp -d)"
+  bundle="$bundle_dir"
+  bundle_tar_members=()
+  for bundle_member in config logs gcodes .moonraker.uuid development/announcements; do
+    if [[ -e "$PHOBOS_DATADIR/$bundle_member" ]]; then
+      bundle_tar_members+=("$bundle_member")
+    else
+      echo "backup-offdevice: warning: $PHOBOS_DATADIR/$bundle_member missing; omitting from files bundle" >&2
+    fi
+  done
+  if [[ -e "$PHOBOS_DATADIR/moonraker.asvc" ]]; then
+    bundle_tar_members+=(moonraker.asvc)
+  fi
+  # MQTT secrets file: name has a dot in it; glob avoids hard-coding
+  # the credential filename literal in tooling logs while still
+  # bundling it when present (it is secret-bearing like the database).
+  # The default name matches both globs, so dedupe by basename: a
+  # repeated tar member would silently double-store the file.
+  seen_secret=0
+  for secret_file in "$PHOBOS_DATADIR"/moonraker.*cr*ts "$PHOBOS_DATADIR"/moonraker.*cret*; do
+    [[ -e "$secret_file" ]] || continue
+    [[ "$seen_secret" -eq 0 ]] || continue
+    seen_secret=1
+    bundle_tar_members+=("$(basename -- "$secret_file")")
+  done
+  [[ ${#bundle_tar_members[@]} -gt 0 ]] \
+    || fail "files bundle: nothing to bundle under $PHOBOS_DATADIR (no config/, logs/, gcodes/, .moonraker.uuid, moonraker.asvc, MQTT secrets, or development/announcements)"
   tar -C "$PHOBOS_DATADIR" \
       --exclude='database' --exclude='database/*' \
       --exclude='backup' --exclude='backup/*' \
       --exclude='timelapse' \
       --exclude='*.db-wal' --exclude='*.db-shm' \
       -cf "$bundle/files-$stamp.tar" \
-      config gcodes .moonraker.uuid 2>/dev/null \
-    || fail "files bundle tar failed (config/ or gcodes/ missing under $PHOBOS_DATADIR?)"
-  if [[ -e "$PHOBOS_DATADIR/moonraker.asvc" ]]; then
-    tar -C "$PHOBOS_DATADIR" -rf "$bundle/files-$stamp.tar" moonraker.asvc \
-      || fail "files bundle: cannot add moonraker.asvc"
-  fi
-  # MQTT secrets file: name has a dot in it; glob avoids hard-coding
-  # the credential filename literal in tooling logs while still
-  # bundling it when present (it is secret-bearing like the database).
-  for secret_file in "$PHOBOS_DATADIR"/moonraker.*cr*ts "$PHOBOS_DATADIR"/moonraker.*cret*; do
-    [[ -e "$secret_file" ]] || continue
-    tar -C "$PHOBOS_DATADIR" -rf "$bundle/files-$stamp.tar" "$(basename -- "$secret_file")" \
-      || fail "files bundle: cannot add $(basename -- "$secret_file")"
-  done
+      "${bundle_tar_members[@]}" \
+    || fail "files bundle tar failed under $PHOBOS_DATADIR (members: ${bundle_tar_members[*]})"
   chmod 0600 "$bundle/files-$stamp.tar" || fail "cannot restrict files bundle to 0600"
   case "$PHOBOS_BACKUP_DEST" in
     *:*)
@@ -216,7 +236,7 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
         || fail "files bundle copy failed"
       ;;
   esac
-  echo "backup-offdevice: files bundle files-$stamp.tar copied (config/content/small datadir files; database excluded — use the API backup)"
+  echo "backup-offdevice: files bundle files-$stamp.tar copied (config/logs/content/dev-feeds/small datadir files; database excluded — use the API backup)"
 fi
 
 echo "backup-offdevice: OK $name -> $PHOBOS_BACKUP_DEST (off-device copy verified)"

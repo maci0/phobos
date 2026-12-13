@@ -8,10 +8,17 @@
 # backup missing live read-path columns in job_history/job_totals;
 # the verifier additionally refuses a zero-row store and a table
 # whose shape the daemon's by-name copy could not populate, because
-# neither is a usable restore point); for the file backend
+# neither is a usable restore point — unless
+# PHOBOS_VERIFY_ALLOW_EMPTY=1, which verifies an empty store and warns
+# instead of failing: the daemon still restores an empty backup (that
+# is how an accidental restore is undone via the pre-restore snapshot),
+# so verifying such a snapshot needs the opt-in. The default stays
+# refusing: an empty scheduled backup is almost always a bug, not a
+# restore point); for the file backend
 # the archive records are streamed and JSON-validated one by one
 # (mirroring FileStore.restoreDatabase validation; the verifier
-# likewise refuses a magic-only archive with no records).
+# likewise refuses a magic-only archive with no records unless the
+# same opt-in is set).
 #
 # Exit 0 = backup verified. Non-zero = do not rely on this backup.
 # This script never writes to the live datadir or the backup itself;
@@ -45,7 +52,9 @@ Verify a phobos database backup can be opened by the current engine and
 contains the expected namespaces, without touching the live datadir.
 With no expected namespaces, every namespace found is listed and at
 least one must be present. Exit 0 = verified; non-zero = do not rely
-on this backup. See the header of this script for examples.
+on this backup. Set PHOBOS_VERIFY_ALLOW_EMPTY=1 to verify an empty
+store instead (warning, not error; only for the pre-restore snapshot
+that legitimately holds an emptied store). See the header for examples.
 USAGE
 }
 case "${1:-}" in
@@ -81,11 +90,12 @@ if [[ -n "$perms" ]]; then
   esac
 fi
 
-BACKUP_FILE="$backup" EXPECTED_NS="${expected[*]:-}" python3 - <<'PY'
+BACKUP_FILE="$backup" EXPECTED_NS="${expected[*]:-}" PHOBOS_VERIFY_ALLOW_EMPTY="${PHOBOS_VERIFY_ALLOW_EMPTY:-}" python3 - <<'PY'
 import json, os, sqlite3, sys, tempfile, urllib.parse
 
 path = os.environ["BACKUP_FILE"]
 expected = os.environ.get("EXPECTED_NS", "").split()
+allow_empty = os.environ.get("PHOBOS_VERIFY_ALLOW_EMPTY", "") not in ("", "0")
 
 # Mirror FileStore.max_file / max_backup (src/store/file_store.zig):
 # 64 MiB per namespace record, 64 records' worth per archive.
@@ -149,8 +159,10 @@ if head == MAGIC:
             if not isinstance(value, dict):
                 fail(f"file-backend archive: namespace {ns!r} is not a JSON object")
             namespaces.append(ns)
-    if not namespaces:
+    if not namespaces and not allow_empty:
         fail("file-backend archive: no namespaces in backup")
+    if not namespaces:
+        print("verify-backup-restore: warning: file-backend archive holds no namespaces (empty store — restorable by the daemon, but not a usable restore point; set PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
 else:
     kind = "sqlite"
     # Open read-only + immutable so the backup file is never written
@@ -230,8 +242,10 @@ else:
                      "would refuse this restore")
     namespaces = [r[0] for r in
                   src.execute("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace")]
-    if not namespaces:
+    if not namespaces and not allow_empty:
         fail("backup contains no namespaces (empty store — not a usable restore point)")
+    if not namespaces:
+        print("verify-backup-restore: warning: backup contains no namespaces (empty store — restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
     expected_count = src.execute("SELECT COUNT(*) FROM namespace_store").fetchone()[0]
     # Sample restore into a scratch database file, exactly the swap
     # the daemon performs (ATTACH the backup read-only, copy
@@ -304,11 +318,11 @@ else:
                 scratch.execute("COMMIT")
                 scratch.execute("DETACH DATABASE backup")
                 count = scratch.execute("SELECT COUNT(*) FROM namespace_store").fetchone()[0]
-                if count == 0 or count != expected_count:
+                if count != expected_count or (count == 0 and not allow_empty):
                     fail(f"scratch restore row count mismatch (got {count}, expected {expected_count})")
                 sample = scratch.execute(
                     "SELECT namespace FROM namespace_store ORDER BY namespace LIMIT 1").fetchone()
-                if not sample:
+                if not sample and not allow_empty:
                     fail("scratch restore yielded no readable namespace")
                 schema = [r[1] for r in scratch.execute("PRAGMA table_info(namespace_store)")]
                 if schema != ["namespace", "key", "value"]:
@@ -330,7 +344,7 @@ if missing:
          f" (present: {', '.join(namespaces)})")
 
 print(f"verify-backup-restore: OK ({kind}): {path}")
-print(f"  namespaces ({len(namespaces)}): {', '.join(namespaces)}")
+print(f"  namespaces ({len(namespaces)}): {', '.join(namespaces) if namespaces else '(none — empty store)'}")
 if expected:
     print(f"  expected present: {', '.join(expected)}")
 PY

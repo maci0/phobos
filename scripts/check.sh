@@ -779,6 +779,12 @@ if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/generated-in
     echo "check.sh: verify-backup-restore accepted a backup with a generated instance_id column" >&2
     exit 1
 fi
+# Empty-store opt-in: the daemon still restores an empty backup (undoing
+# an accidental restore via the pre-restore snapshot), so the verifier
+# must verify one with PHOBOS_VERIFY_ALLOW_EMPTY=1 (warning, exit 0)
+# while still refusing it by default (asserted above via empty-archive).
+PHOBOS_VERIFY_ALLOW_EMPTY=1 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-archive" >/dev/null \
+    || { echo "check.sh: verify-backup-restore refused an empty archive under PHOBOS_VERIFY_ALLOW_EMPTY=1" >&2; exit 1; }
 
 step_start "API coverage prelude"
 export PYTHONPATH="$REPO_ROOT/tools"

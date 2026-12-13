@@ -275,7 +275,9 @@ daemon. To return to Moonraker, move `S90phobos` out of the chroot's
 
 If database rollback is needed, first preserve the current database files,
 then restore the backup and its matching WAL/SHM files together while both
-API daemons are stopped. See the [update troubleshooting guide](docs/UPDATES.md#forge-x-service-verification).
+API daemons are stopped. See [Backup and restore](docs/BACKUP_RESTORE.md)
+for the full procedure (API backup/restore, bare-metal steps, and
+verification).
 
 ### Try on a Z-Mod AD5M printer
 

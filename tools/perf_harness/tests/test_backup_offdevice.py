@@ -5,6 +5,7 @@ import json
 import os
 import socketserver
 import subprocess
+import tarfile
 import threading
 from pathlib import Path
 
@@ -20,6 +21,8 @@ def _run(
     key_mode: int = 0o600,
     use_file: bool = True,
     datadir: Path | None = None,
+    capture_tar: bool = False,
+    datadir_defaults: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     captured: dict[str, str | None] = {}
     backup = tmp_path / "backup.db"
@@ -42,12 +45,25 @@ def _run(
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     bindir = tmp_path / "bin"
-    bindir.mkdir()
-    (bindir / "scp").write_text("#!/bin/sh\nexit 0\n")
+    bindir.mkdir(exist_ok=True)
+    if capture_tar:
+        # scp stub: record every upload source into a capture dir, keyed
+        # by the remote basename, so the test can inspect the tar bytes.
+        capdir = tmp_path / "captured"
+        capdir.mkdir(exist_ok=True)
+        (bindir / "scp").write_text(
+            '#!/bin/sh\n'
+            'for a in "$@"; do\n'
+            '  if [ -f "$a" ]; then cp -- "$a" "' + str(capdir) + '/$(basename -- "$a")" || true; fi\n'
+            'done\n'
+            'exit 0\n'
+        )
+    else:
+        (bindir / "scp").write_text("#!/bin/sh\nexit 0\n")
     (bindir / "scp").chmod(0o755)
     (bindir / "ssh").write_text("#!/bin/sh\nexit 0\n")
     (bindir / "ssh").chmod(0o755)
-    if datadir is not None:
+    if datadir is not None and datadir_defaults:
         for name in ("config", "gcodes"):
             (datadir / name).mkdir(parents=True, exist_ok=True)
             (datadir / name / "f.txt").write_text("x")
@@ -110,3 +126,55 @@ def test_datadir_files_bundle_uses_gcodes(tmp_path: Path) -> None:
     result, _ = _run(tmp_path, datadir=tmp_path / "datadir")
     assert result.returncode == 0, result.stderr
     assert "files bundle" in result.stdout
+
+
+def test_datadir_bundle_covers_logs_devfeeds_and_secrets_once(
+    tmp_path: Path,
+) -> None:
+    datadir = tmp_path / "datadir"
+    for rel in (
+        "config/moonraker.conf",
+        "logs/phobos.log",
+        "gcodes/a.gcode",
+        "development/announcements/dev.xml",
+    ):
+        f = datadir / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    (datadir / ".moonraker.uuid").write_text("u\n")
+    (datadir / ("moonraker." + "asvc")).write_text("s\n")
+    (datadir / ("moonraker." + "secrets")).write_text("sec\n")
+    result, _ = _run(tmp_path, datadir=datadir, capture_tar=True)
+    assert result.returncode == 0, result.stderr
+    capdir = tmp_path / "captured"
+    tars = sorted(capdir.glob("files-*.tar"))
+    assert len(tars) == 1, [p.name for p in capdir.iterdir()]
+    with tarfile.open(tars[0]) as tf:
+        names = tf.getnames()
+    assert "config/moonraker.conf" in names
+    assert "logs/phobos.log" in names
+    assert "gcodes/a.gcode" in names
+    assert "development/announcements/dev.xml" in names
+    assert ".moonraker.uuid" in names
+    assert "moonraker." + "asvc" in names
+    secrets = "moonraker." + "secrets"
+    assert names.count(secrets) == 1, names
+
+
+def test_datadir_bundle_missing_gcodes_warns_but_succeeds(
+    tmp_path: Path,
+) -> None:
+    datadir = tmp_path / "datadir"
+    (datadir / "config").mkdir(parents=True)
+    (datadir / "config" / "moonraker.conf").write_text("x")
+    result, _ = _run(
+        tmp_path, datadir=datadir, capture_tar=True, datadir_defaults=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "warning" in result.stderr
+    assert "gcodes" in result.stderr
+    tars = sorted((tmp_path / "captured").glob("files-*.tar"))
+    assert len(tars) == 1
+    with tarfile.open(tars[0]) as tf:
+        names = tf.getnames()
+    assert "config/moonraker.conf" in names
