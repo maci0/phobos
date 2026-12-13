@@ -742,26 +742,43 @@ pub const AuthCtx = struct {
 
     /// Replace the trusted-client table from a Moonraker `trusted_clients`
     /// list (whitespace or comma separated). `0.0.0.0/0` matches every IPv4
-    /// address. Domains are skipped (phobos does not resolve them).
+    /// address. Domains are skipped (phobos does not resolve them). A
+    /// present value whose entries all fail to parse (invalid entry or
+    /// hostname) returns `error.InvalidEntry` without touching the current
+    /// table, so a typo cannot silently end up trusting nobody; an empty
+    /// present value still clears the table (explicit "trust nobody").
     pub fn setTrustedClients(self: *AuthCtx, raw: []const u8) !void {
         var ips: std.ArrayList(IpAddress) = .empty;
         errdefer ips.deinit(self.gpa);
         var ranges: std.ArrayList(TrustedConfig.Cidr) = .empty;
         errdefer ranges.deinit(self.gpa);
+        var saw_entry = false;
+        var saw_accepted = false;
         var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
         while (it.next()) |entry| {
+            saw_entry = true;
             const parsed = parseTrustedEntry(entry) catch {
                 std.log.warn("[authorization]: invalid trusted_clients entry '{s}' skipped", .{entry});
                 continue;
             };
             switch (parsed) {
-                .ip => |ip| try ips.append(self.gpa, ip),
-                .cidr => |cidr| try ranges.append(self.gpa, cidr),
+                .ip => |ip| {
+                    saw_accepted = true;
+                    try ips.append(self.gpa, ip);
+                },
+                .cidr => |cidr| {
+                    saw_accepted = true;
+                    try ranges.append(self.gpa, cidr);
+                },
                 // A hostname entry looks configured but can never match:
                 // warn (like an invalid entry) instead of silently
                 // dropping a trust the operator believes is in effect.
                 .domain => std.log.warn("[authorization]: trusted_clients domain '{s}' ignored (hostnames are not resolved)", .{entry}),
             }
+        }
+        if (saw_entry and !saw_accepted) {
+            std.log.warn("[authorization]: trusted_clients has no usable entry; keeping previous table", .{});
+            return error.InvalidEntry;
         }
         const ip_slice = try ips.toOwnedSlice(self.gpa);
         errdefer self.gpa.free(ip_slice);
@@ -2848,6 +2865,21 @@ test "setTrustedClients skips a CIDR with host bits set" {
     try ctx.setTrustedClients("192.168.1.5/24 10.0.0.0/8");
     try testing.expect(!ctx.trusted.isTrusted(try parseIp("192.168.1.9")));
     try testing.expect(ctx.trusted.isTrusted(try parseIp("10.2.3.4")));
+}
+
+test "setTrustedClients rejects a list with no usable entry and keeps the old table" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    try ctx.setTrustedClients("10.0.0.0/8");
+    try testing.expectError(error.InvalidEntry, ctx.setTrustedClients("printer.local"));
+    try testing.expectError(error.InvalidEntry, ctx.setTrustedClients("192.168.1.5/24"));
+    // Previous table untouched: a typo must not silently trust nobody.
+    try testing.expect(ctx.trusted.isTrusted(try parseIp("10.1.2.3")));
+    // Empty present value is explicit trust-nobody and still clears.
+    try ctx.setTrustedClients("");
+    try testing.expect(!ctx.trusted.isTrusted(try parseIp("10.1.2.3")));
 }
 
 test "createOneshot frees the username when storing the token fails" {

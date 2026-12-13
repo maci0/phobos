@@ -39,6 +39,8 @@ http_body_timeout: 60
 # Authenticate trusted IPs without login. Keep narrow (loopback/LAN CIDR
 # or single IPs, space/comma separated). Default when absent: 127.0.0.1
 # only. Present-but-empty = no trusted clients (everyone must log in).
+# A present value with no usable IP/CIDR entry (e.g. only a hostname,
+# which is never resolved) is a startup error.
 trusted_clients: 127.0.0.1
 # Require login even from trusted IPs once a real user exists (default false).
 force_logins: false
@@ -63,8 +65,8 @@ backend: sqlite
 # enable_database_debug: false
 
 [file_manager]
-# Filesystem observer: inotify (default) or none. Unknown values warn and
-# fall back to none. Forge-X kernels may lack inotify — keep `none` there.
+# Filesystem observer: inotify (default) or none. Unknown values are a
+# startup error. Forge-X kernels may lack inotify — keep `none` there.
 file_system_observer: inotify
 # Recognised boolean (default false): queue a print that starts on upload
 # when another print is running, instead of starting immediately.

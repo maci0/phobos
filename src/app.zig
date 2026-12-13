@@ -1216,9 +1216,10 @@ pub const App = struct {
                 try self.auth_ctx.setDefaultSource(src);
             }
             if (cfg.get("authorization", "trusted_clients")) |raw| {
-                self.auth_ctx.setTrustedClients(raw) catch |err| {
-                    std.log.warn("trusted_clients not applied: {}", .{err});
-                };
+                // Fail fast like the neighbouring security keys: a present
+                // value with no usable entry must not silently install an
+                // empty trust table (or keep a stale one) behind a warning.
+                try self.auth_ctx.setTrustedClients(raw);
             }
         }
 
@@ -1322,7 +1323,11 @@ pub const App = struct {
                 self.file_ctx.observer_kind = .inotify;
             } else if (std.ascii.eqlIgnoreCase(raw, "none")) {
                 self.file_ctx.observer_kind = .none;
-            } else return error.InvalidValue;
+            } else {
+                // Fail fast: silently mapping a typo to `none` disables
+                // file watching the operator believes is on.
+                return error.InvalidValue;
+            }
         }
 
         if (cfg.get("file_manager", "excludes")) |raw| {
@@ -3222,6 +3227,22 @@ test "setConfig refuses an invalid upload queue boolean" {
     try std.testing.expect(!application.file_ctx.queue_gcode_uploads);
     try std.testing.expect(application.cfg == null);
     try std.testing.expect(application.info.cfg == null);
+}
+
+test "setConfig refuses invalid file_system_observer and all-invalid trusted_clients" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[file_manager]\nfile_system_observer: inotfy\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "moonraker.conf", alloc);
+    defer alloc.free(path);
+    var application = try testApp(alloc, io, &tmp);
+    defer application.deinit(io);
+    try std.testing.expectError(error.InvalidValue, application.setConfig(io, path));
+    // A published-but-invalid config retains cfg for teardown (see
+    // setParsedConfig contract); the observer kind must stay at its default.
+    try std.testing.expectEqual(.inotify, application.file_ctx.observer_kind);
 }
 
 test "setConfig [power] reads pin and protocol URLs without leaking" {

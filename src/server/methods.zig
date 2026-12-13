@@ -12,6 +12,7 @@ const webreq = @import("../json/params.zig");
 const build_options = @import("build_options");
 const registry = @import("registry.zig");
 const config_mod = @import("../config/confighelper.zig");
+const config_backend = @import("../config/backend.zig");
 const Connections = @import("connections.zig").Connections;
 const jv = @import("../json/value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
@@ -416,7 +417,10 @@ fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
 /// `default_val`. Mirrors Moonraker's per-component config coercion rules.
 fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std.json.Value) !std.json.Value {
     return switch (default_val) {
-        .bool => .{ .bool = unicode_case.eqlFoldToken(s, "true") or std.mem.eql(u8, s, "1") },
+        .bool => .{ .bool = config_backend.parseBool(s) orelse {
+            std.log.warn("cannot coerce '{s}' to boolean — keeping string", .{s});
+            return .{ .string = try alloc.dupe(u8, s) };
+        } },
         .integer => .{ .integer = if (!config_mod.validSeparators(s)) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseInt(i64, s, 10) catch |e| {
             std.log.warn("cannot coerce '{s}' to integer: {} — keeping string", .{ s, e });
             return .{ .string = try alloc.dupe(u8, s) };
@@ -610,6 +614,25 @@ test "buildServerConfig: Python-invalid numeric forms stay strings" {
     const delay = config_obj.get("job_queue").?.object.get("job_transition_delay").?;
     try std.testing.expect(delay == .string);
     try std.testing.expectEqualStrings("0x1p3", delay.string);
+}
+
+test "buildServerConfig: configparser bool spellings coerce, invalid stays string" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[server]\nuse_xheaders: yes\n", "test");
+    const v = try buildServerConfig(a, &cfg, null);
+    const config_obj = v.object.get("config").?.object;
+    try std.testing.expectEqual(true, config_obj.get("server").?.object.get("use_xheaders").?.bool);
+    var bad = config_mod.ConfigParser.init(a);
+    defer bad.deinit();
+    try bad.parseString("[server]\nuse_xheaders: perhap\n", "test");
+    const bv = try buildServerConfig(a, &bad, null);
+    const bad_use = bv.object.get("config").?.object.get("server").?.object.get("use_xheaders").?;
+    try std.testing.expect(bad_use == .string);
+    try std.testing.expectEqualStrings("perhap", bad_use.string);
 }
 
 test "buildServerConfig reports Moonraker 0.11 enable_moonlight and use_xheaders" {
