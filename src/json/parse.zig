@@ -266,6 +266,33 @@ test "long string escape lanes land on the compiled width and scalar tail" {
     }
 }
 
+test "raw non-ASCII and control bytes in long strings keep the scalar error" {
+    // Exact-output contract vs std.json. Wires built through
+    // Stringify.valueAlloc never carry a raw 0x80/control byte inside a
+    // string (std.json escapes controls and emits invalid UTF-8 as a
+    // byte array), so they cannot pin the asciiString lane mask: a
+    // mask that lets one byte kind through (e.g. `> 0x80` instead of
+    // `>= 0x80`) then accepts the string and returns raw bytes instead
+    // of std.json's SyntaxError. Hand-assemble the wire so the byte
+    // reaches the lanes, over 'a' filler, at the compiled width edges.
+    const a = std.testing.allocator;
+    const width = std.simd.suggestVectorLength(u8) orelse 16;
+    var wire: [4096]u8 = undefined;
+    const prefix = "{\"message\":\"";
+    const suffix = "\",\"after\":true}";
+    for ([_]u8{ 0x80, 0xff, 0x1f, 0x00 }) |bad| {
+        for ([_]usize{ width - 1, width, width + 1, 2 * width - 1, 2 * width, 1024, 2047 }) |position| {
+            const len = position + 65;
+            if (len + prefix.len + suffix.len > wire.len) continue;
+            @memset(&wire, 'a');
+            @memcpy(wire[0..prefix.len], prefix);
+            wire[prefix.len + position] = bad;
+            @memcpy(wire[prefix.len + len ..][0..suffix.len], suffix);
+            try compare(a, wire[0 .. prefix.len + len + suffix.len]);
+        }
+    }
+}
+
 test "long strings obey decoded token limits" {
     const a = std.testing.allocator;
     var text: [2048]u8 = @splat('\n');
