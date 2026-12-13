@@ -82,8 +82,10 @@ delete the old backup first; a deliberate rotation must name a new
 file.
 
 The file backend writes its JSON archive the same way (atomic publish +
-file and directory fsync) and verifies every record on restore before
-mutating anything.
+file and directory fsync), validates every namespace as a JSON object
+before publishing (a corrupt live namespace fails the backup and leaves
+the previous backup published, rather than archiving an unrestorable
+file), and verifies every record on restore before mutating anything.
 
 Backups are **not encrypted**. They contain the same secrets as the live
 database (API key, per-user JWT seeds, password hashes). Phobos
@@ -92,8 +94,11 @@ umask, but copies you make off-device keep whatever permissions you
 give them. Treat `backup/database/` as secret-bearing: restrict
 permissions and keep copies private.
 
-A SQLite restore first runs `PRAGMA integrity_check` on the attached
-backup and refuses a corrupt file before mutating anything. The
+A SQLite restore first runs `PRAGMA integrity_check` and
+`PRAGMA foreign_key_check` on the attached backup and refuses a corrupt
+or referentially inconsistent file before mutating anything; the
+operator verifier runs the same two checks, so a backup the daemon
+would refuse does not verify clean. The
 operator verifier (`scripts/verify-backup-restore.sh`) also
 refuses an empty backup (a SQLite store with zero `namespace_store`
 rows, or a file archive with zero records): an empty backup is not a

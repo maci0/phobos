@@ -311,6 +311,13 @@ pub const FileStore = struct {
         for (names.items) |ns| {
             const fname = try fileName(arena, ns);
             const bytes = self.dir.readFileAlloc(self.io, fname, arena, .limited(max_file)) catch return Error.BackendError;
+            // Refuse to publish a backup the daemon itself would reject
+            // at restore: a torn/corrupt live namespace (non-object JSON)
+            // must fail here, not be archived and reported as a good
+            // backup that leaves the previous, restorable one as the
+            // only fallback. Mirrors restoreDatabase validation.
+            const v = json.parseFromSliceLeaky(json.Value, arena, bytes, .{}) catch return Error.BackendError;
+            if (v != .object) return Error.BackendError;
             var hdr: [64]u8 = undefined;
             const h = std.mem.print(&hdr, "{d} {d}\n", .{ ns.len, bytes.len }) catch return Error.BackendError;
             w.interface.writeAll(h) catch return Error.BackendError;
@@ -577,6 +584,39 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dup_path, .data = dup.items });
     try testing.expectError(Error.BackendError, fs.restoreDatabase(a, try a.dupeSentinel(u8, dup_path, 0)));
     try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
+}
+
+test "FileStore: backup refuses a corrupt (non-object) namespace instead of publishing an unrestorable archive" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dir = try std.Io.Dir.path.join(a, &.{ root, "db" });
+    var fs = try FileStore.open(io, dir);
+    defer fs.deinit();
+    try fs.insertItem(a, "keep", "k", .{ .integer = 1 });
+    // Corrupt the live namespace file directly (simulating torn/corrupt
+    // on-disk state a previous crash or bad write left behind).
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.Io.Dir.path.join(a, &.{ dir, "bad.json" }), .data = "[1,2,3]" });
+    // A good backup taken before the corruption must stay the published
+    // one: the failed backup must not replace it with an archive the
+    // daemon's own restore would reject.
+    const dest = try std.Io.Dir.path.join(a, &.{ root, "snap" });
+    const dest_z = try a.dupeSentinel(u8, dest, 0);
+    const before = blk: {
+        const clean_dir = try std.Io.Dir.path.join(a, &.{ root, "clean" });
+        var clean = try FileStore.open(io, clean_dir);
+        defer clean.deinit();
+        try clean.insertItem(a, "keep", "k", .{ .integer = 7 });
+        try clean.backupDatabase(a, dest_z);
+        break :blk try std.Io.Dir.cwd().readFileAlloc(io, dest, a, .limited(8192));
+    };
+    try testing.expectError(Error.BackendError, fs.backupDatabase(a, dest_z));
+    const after = try std.Io.Dir.cwd().readFileAlloc(io, dest, a, .limited(8192));
+    try testing.expectEqualSlices(u8, before, after);
 }
 
 test "FileStore: getHistoryMaxJobId returns the largest hex key" {

@@ -154,8 +154,8 @@ else:
         fail(f"integrity_check failed to run: {exc}")
     if rows != ["ok"]:
         fail(f"integrity_check reported problems: {rows[:3]}")
-    # Mirror SqliteStore.verifyIntegrityIn: integrity_check proves
-    # B-tree shape only. The daemon also runs foreign_key_check on the
+    # Mirror SqliteStore.verifyIntegrityIn/verifyIntegrity: integrity_check
+    # proves B-tree shape only. The daemon also runs foreign_key_check on the
     # attached backup and refuses orphans before any mutation (a backup
     # written with foreign_keys=OFF can hold them), so refuse here too.
     try:
