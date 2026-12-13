@@ -945,6 +945,71 @@ fn prepJob(c: *const HistoryCtx, alloc: std.mem.Allocator, job_val: std.json.Val
 
 // --- Handlers ---
 
+/// since/before predicate shared by the full-namespace fallback in
+/// `handleList` and the paged walk in `collectFilteredPage`, so both paths
+/// filter identically (non-object records never match).
+fn jobMatchesSinceBefore(job_val: std.json.Value, since: f64, before: f64) bool {
+    const job_obj = switch (job_val) {
+        .object => |o| o,
+        else => return false,
+    };
+    if (since >= 0) {
+        const st = switch (job_obj.get("start_time") orelse .null) {
+            .float => |f| f,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => -1.0,
+        };
+        if (st <= since) return false;
+    }
+    if (before >= 0) {
+        const et = switch (job_obj.get("end_time") orelse .null) {
+            .float => |f| f,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => -1.0,
+        };
+        if (et < 0 or et >= before) return false;
+    }
+    return true;
+}
+
+/// Paged filtered history list: returns the `start`/`limit` window of
+/// matches in `ascending` order, or null when the backend has no page
+/// fast path (caller falls back to loadAllJobs). Walks the store in
+/// bounded chunks so a small window never decodes the whole namespace;
+/// a mid-walk null abandons the partial result (returns null) rather
+/// than emitting a truncated list.
+fn collectFilteredPage(
+    c: *HistoryCtx,
+    alloc: std.mem.Allocator,
+    opts: struct { limit: i64, start: i64, ascending: bool, since: f64, before: f64 },
+) !?[]JobEntry {
+    const want_skip = std.math.lossyCast(usize, @max(@as(i64, 0), opts.start));
+    const want_take = std.math.lossyCast(usize, @max(@as(i64, 0), opts.limit));
+    const chunk: i64 = 64;
+    const chunk_usize: usize = @intCast(chunk);
+    var out: std.ArrayList(JobEntry) = .empty;
+    defer out.deinit(alloc);
+    try out.ensureTotalCapacityPrecise(alloc, @min(want_take, chunk_usize));
+    var offset: i64 = 0;
+    var skipped: usize = 0;
+    while (true) {
+        const page = (try c.store.getHistoryPage(alloc, .{ .limit = chunk, .start = offset, .ascending = opts.ascending })) orelse return null;
+        if (page.len == 0) break;
+        for (page) |je| {
+            if (!jobMatchesSinceBefore(je.val, opts.since, opts.before)) continue;
+            if (skipped < want_skip) {
+                skipped += 1;
+                continue;
+            }
+            try out.append(alloc, je);
+            if (out.items.len >= want_take) return try out.toOwnedSlice(alloc);
+        }
+        if (page.len < chunk_usize) break;
+        offset += chunk;
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
 /// GET /server/history/list
 pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
@@ -970,6 +1035,37 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     }
     const ascending = std.mem.eql(u8, order, "ASC");
 
+    // Filtered list with a positive limit: walk the store page in the
+    // requested order, applying the same since/before predicates, and stop
+    // once `start + limit` matches are collected. This bounds decoding to
+    // the scanned window instead of decoding the whole namespace
+    // (loadAllJobs) for every filtered request. A backend without page
+    // support (null) falls back to the full-namespace path below; a
+    // mid-walk null likewise discards the partial walk and falls back, so
+    // ordering/filter semantics never depend on page support.
+    const filtered_page = if ((since >= 0 or before >= 0) and limit_raw > 0)
+        try collectFilteredPage(c, alloc, .{
+            .limit = limit_raw,
+            .start = start,
+            .ascending = ascending,
+            .since = since,
+            .before = before,
+        })
+    else
+        null;
+    if (filtered_page) |jobs| {
+        var jobs_arr: std.json.Array = .init(alloc);
+        try jobs_arr.ensureTotalCapacityPrecise(jobs.len);
+        for (jobs) |je| {
+            const prepped = try prepJob(c, alloc, je.val, je.key);
+            try jobs_arr.append(prepped);
+        }
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(alloc, "count", .{ .integer = @intCast(jobs_arr.items.len) });
+        try obj.put(alloc, "jobs", .{ .array = jobs_arr });
+        return .{ .object = obj };
+    }
+
     const page = if (since < 0 and before < 0)
         try c.store.getHistoryPage(alloc, .{ .limit = limit_raw, .start = start, .ascending = ascending })
     else
@@ -982,26 +1078,7 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     var filtered: std.ArrayList(JobEntry) = .empty;
     try filtered.ensureTotalCapacityPrecise(alloc, all_jobs.len);
     for (all_jobs) |je| {
-        const job_obj = switch (je.val) {
-            .object => |o| o,
-            else => continue,
-        };
-        if (since >= 0) {
-            const st = switch (job_obj.get("start_time") orelse .null) {
-                .float => |f| f,
-                .integer => |i| @as(f64, @floatFromInt(i)),
-                else => -1.0,
-            };
-            if (st <= since) continue;
-        }
-        if (before >= 0) {
-            const et = switch (job_obj.get("end_time") orelse .null) {
-                .float => |f| f,
-                .integer => |i| @as(f64, @floatFromInt(i)),
-                else => -1.0,
-            };
-            if (et < 0 or et >= before) continue;
-        }
+        if (!jobMatchesSinceBefore(je.val, since, before)) continue;
         try filtered.append(alloc, je);
     }
 
@@ -3142,6 +3219,54 @@ test "SqliteStore history pages preserve namespace ordering overrides and filter
     try testing.expectEqualStrings(try json.Stringify.valueAlloc(a, try handleList(&fallback, .null, a), .{}), try json.Stringify.valueAlloc(a, try handleList(&ctx, .null, a), .{}));
     try s.execSql("INSERT INTO namespace_store VALUES ('history','000005',x'7b00');");
     try testing.expectError(ds.Error.BackendError, handleList(&ctx, .null, a));
+}
+
+test "handleList: filtered paged window matches fallback and bounds decode" {
+    var s = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try createJobHistory(&s);
+    // 10000 migrated rows, all start_time=100: since=50 matches every row,
+    // so a limit=1 filtered request must stop at the first chunk instead
+    // of decoding the whole history (the fallback allocates megabytes).
+    try s.execSql(
+        \\DELETE FROM job_history;
+        \\WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<10000)
+        \\INSERT INTO job_history SELECT id,'me','fixture.gcode','completed',100.0,200.0,
+        \\ 90.0,100.0,42.5,'{"layers":3}','[]','default' FROM ids;
+    );
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bus: @import("../server/notify.zig").NotifyBus = undefined;
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var fallback_vtable = sqlite_store.SqliteStore.vtable;
+    fallback_vtable.getHistoryPage = null;
+    var fallback = ctx;
+    fallback.store.vtable = &fallback_vtable;
+    for ([_][]const u8{
+        "{\"since\":50,\"limit\":1}",
+        "{\"since\":50,\"limit\":3,\"start\":2}",
+        "{\"since\":50,\"limit\":2,\"order\":\"asc\"}",
+        "{\"since\":50,\"before\":250,\"limit\":2,\"start\":1,\"order\":\"asc\"}",
+        "{\"before\":150,\"limit\":5}",
+        "{\"since\":150,\"limit\":5}",
+    }) |input| {
+        const params = try json.parseFromSliceLeaky(json.Value, a, input, .{});
+        const expected = try handleList(&fallback, params, a);
+        const actual = try handleList(&ctx, params, a);
+        try testing.expectEqualStrings(try json.Stringify.valueAlloc(a, expected, .{}), try json.Stringify.valueAlloc(a, actual, .{}));
+    }
+    // Bounded decode: one chunk (256 rows max) for limit=1, far below the
+    // full-namespace fallback over 10000 rows.
+    var params_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer params_arena.deinit();
+    const params = try json.parseFromSliceLeaky(json.Value, params_arena.allocator(), "{\"since\":50,\"limit\":1}", .{});
+    var tracked = testing.FailingAllocator.init(testing.allocator, .{});
+    var request = std.heap.ArenaAllocator.init(tracked.allocator());
+    defer request.deinit();
+    const result = try handleList(&ctx, params, request.allocator());
+    try testing.expectEqual(@as(i64, 1), result.object.get("count").?.integer);
+    try testing.expect(tracked.allocated_bytes < 512 * 1024);
 }
 
 test "SqliteStore migrated history pages allocate only selected jobs" {
