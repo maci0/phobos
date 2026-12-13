@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Install only the two Linux toolchains used by hosted CI runners.
 set -euo pipefail
+export LC_ALL=C
+export TZ=UTC
 BUILD_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
     [[ $BUILD_ROOT != / ]] || { echo 'build.zig.zon not found' >&2; exit 1; }

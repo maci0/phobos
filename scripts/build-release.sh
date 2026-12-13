@@ -9,6 +9,16 @@ if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
     export SOURCE_DATE_EPOCH
 fi
+[[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]] || { echo "build-release.sh: SOURCE_DATE_EPOCH must be a non-negative integer (got '$SOURCE_DATE_EPOCH')" >&2; exit 1; }
+# Normalize artifact mtimes to SOURCE_DATE_EPOCH so two builds produce
+# identical directory metadata (ls -l, tar of the output dir), not just
+# identical bytes. GNU touch -d @epoch first; BSD fallback via touch -t.
+norm_mtime() {
+    local path=$1 stamp
+    if touch -d "@$SOURCE_DATE_EPOCH" -- "$path" 2>/dev/null; then return 0; fi
+    stamp=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S 2>/dev/null || true)
+    [[ -n $stamp ]] && touch -t "$stamp" -- "$path"
+}
 PINNED_ZIG_VERSION=0.17.1
 
 BUILD_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -273,6 +283,7 @@ for selected in "${SELECTED[@]}"; do
             fail "$selected: build failed"
         fi
         cp -- "$prefix/bin/phobos" "$binary"
+        norm_mtime "$binary"
     fi
     verify "$selected" "$binary"
     if $VERIFY_ONLY; then
@@ -283,6 +294,7 @@ for selected in "${SELECTED[@]}"; do
         $recorded || fail "$selected: checksum is not recorded"
     else
         "$READELF" -hW -lW -AW -- "$binary" > "$OUTPUT/$ASSET.elf.txt"
+        norm_mtime "$OUTPUT/$ASSET.elf.txt"
         (cd -- "$OUTPUT" && sha256 -- "$ASSET") >> "$manifest"
         printf '%s\t%s\t%s\t%s\t%s\n' "$selected" "$TARGET" "$CPU" "$SOFTFP" "$ASSET" >> "$metadata"
     fi
@@ -292,6 +304,9 @@ if ! $VERIFY_ONLY; then
     mv -- "$manifest" "$OUTPUT/SHA256SUMS"
     mv -- "$metadata" "$OUTPUT/profiles.tsv"
     mv -- "$buildinfo" "$OUTPUT/buildinfo.txt"
+    norm_mtime "$OUTPUT/SHA256SUMS"
+    norm_mtime "$OUTPUT/profiles.tsv"
+    norm_mtime "$OUTPUT/buildinfo.txt"
 fi
 (cd -- "$OUTPUT" && sha256 --check SHA256SUMS)
 printf 'artifacts: %s\n' "$OUTPUT"

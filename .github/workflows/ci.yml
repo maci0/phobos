@@ -197,6 +197,18 @@ jobs:
           test -s ".scratch/release-artifacts/$asset"
           zig build --seed=0 --cache-dir .scratch/zig-cache float-abi-probe -Dtarget="$target" -Dcpu="$cpu" -Dsoftfp="$softfp" -Doptimize=ReleaseFast --prefix .scratch/float-probe
           cp .scratch/float-probe/bin/float-abi-probe .scratch/release-artifacts/
+          # Rebuild-and-compare (the reproducibility proof CI otherwise lacks):
+          # a second build into a fresh prefix with a shifted checkout path
+          # (a symlink hop does not change the prefix-mapped root, so copy the
+          # source tree) and varied TZ/locale must be byte-identical. Warm
+          # cache makes this seconds, not minutes. Doubles as the single-build
+          # >2min skip rule's exception: cache-warm rebuild is cheap.
+          repo_copy=$(mktemp -d .scratch/repro-src.XXXXXX)
+          tar -cf - --exclude=./.git --exclude=./.scratch --exclude=./.venv --exclude=./.zig-cache --exclude=./zig-out . | (cd "$repo_copy" && tar -xf -)
+          (cd "$repo_copy" && TZ=Pacific/Kiritimati LC_ALL=C scripts/build-release.sh --output "$GITHUB_WORKSPACE/.scratch/release-repro" "$PROFILE" >/dev/null)
+          cmp ".scratch/release-artifacts/$asset" ".scratch/release-repro/$asset"
+          cmp .scratch/release-artifacts/SHA256SUMS .scratch/release-repro/SHA256SUMS
+          rm -rf -- "$repo_copy" .scratch/release-repro
       # if: always(): a failed build must still upload its build log
       # (profiles/<profile>/build.log, written by build-release.sh
       # before it cats the log and exits non-zero). Without it the

@@ -145,21 +145,21 @@ Asset suffixes follow the profile:
 The direct Cortex-A7 build remains:
 
 ```sh
-zig build --seed=0 -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 \
+zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 \
   -Doptimize=ReleaseFast --prefix .scratch/cortex-a7
 ```
 
 The mixed C softfp build adds the explicit option:
 
 ```sh
-zig build --seed=0 -Dtarget=arm-linux-musleabi -Dcpu=generic+has_v7+aclass+vfp3 \
+zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabi -Dcpu=generic+has_v7+aclass+vfp3 \
   -Dsoftfp=true -Doptimize=ReleaseFast --prefix .scratch/armv7-softfp-c
 ```
 
 Build-option validation has standalone unit and bounded fuzz tests:
 
 ```sh
-zig test --seed=0 --cache-dir .scratch/zig-cache -target native-native-musl build.zig
+zig test --cache-dir .scratch/zig-cache -target native-native-musl build.zig
 ```
 
 An opt-in runtime probe uses the same C flags and release LTO policy as the
@@ -169,7 +169,7 @@ then run it on matching hardware. Exit status 0 and matching hex pairs mean
 all five checks passed:
 
 ```sh
-zig build --seed=0 float-abi-probe -Dtarget=arm-linux-musleabi \
+zig build --seed=0 --cache-dir .scratch/zig-cache float-abi-probe -Dtarget=arm-linux-musleabi \
   -Dcpu=generic+has_v7+aclass+vfp3 -Dsoftfp=true \
   -Doptimize=ReleaseFast --prefix .scratch/armv7-softfp-c
 ```
@@ -203,7 +203,7 @@ ships the MIPS asset alongside the other release profiles. A source build still 
 its filename version from `build.zig.zon`. The direct build is:
 
 ```sh
-zig build --seed=0 -Dtarget=mipsel-linux-musleabihf -Dcpu=mips32r5+fp64+nan2008 \
+zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=mipsel-linux-musleabihf -Dcpu=mips32r5+fp64+nan2008 \
   -Doptimize=ReleaseFast --prefix .scratch/ad5x-mips
 ```
 

@@ -179,6 +179,27 @@ for script in "${TIMING_SCRIPTS[@]}"; do
     done < <(rg -n -- 'zig.*build' "$script" || true)
 done
 
+step_start "C hardening flags pinned in build.zig"
+# Every C flag list in build.zig (first-party, probes, SQLite) must pin
+# _FORTIFY_SOURCE=2 so a refactor cannot silently drop it from a shipped
+# or test binary. Occurrence-counted (rg -o), not grep-anywhere: a comment
+# mentioning the flag must not satisfy the gate.
+fortify_count=$(rg -o -- '-D_FORTIFY_SOURCE=2' build.zig | wc -l | tr -d ' ')
+[[ "$fortify_count" =~ ^[0-9]+$ ]] || fortify_count=0
+(( fortify_count >= 7 )) || fail "build.zig: expected >=7 -D_FORTIFY_SOURCE=2 pins (first-party x2, probes x4, SQLite x1), found $fortify_count"
+# Timing scripts must also pin locale/timezone via common.sh (or directly):
+# a bare build there inherits host LC_ALL/TZ and wall-clock, making
+# perf/memory figures locale-dependent.
+for script in "${TIMING_SCRIPTS[@]}"; do
+    if rg -q -- 'common\.sh' "$script"; then
+        rg -q -- 'export LC_ALL=C' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin LC_ALL=C (timing builds inherit host locale)"
+        rg -q -- 'export TZ=UTC' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin TZ=UTC (timing builds inherit host timezone)"
+    else
+        rg -q -- 'export LC_ALL=C' "$script" || fail "$script does not pin LC_ALL=C and does not source common.sh"
+        rg -q -- 'export TZ=UTC' "$script" || fail "$script does not pin TZ=UTC and does not source common.sh"
+    fi
+done
+
 step_start "zig fmt --check"
 # Discover every .zig file tree-wide instead of the hand-listed
 # `build.zig src tests/fixtures/float_abi_probe.zig`: a new .zig file
@@ -192,7 +213,9 @@ printf 'check.sh: zig fmt --check on %s files\n' "${#ZIG_FILES[@]}"
 zig fmt --check build.zig.zon "${ZIG_FILES[@]}"
 
 step_start "zig test build.zig (build-policy tests)"
-zig test --seed=0 --cache-dir .scratch/zig-cache -target native-native-musl build.zig
+# --seed is a `zig build` flag only (0.17.1 `zig test` rejects it); the
+# hermetic cache-dir is the reproducibility pin that applies here.
+zig test --cache-dir .scratch/zig-cache -target native-native-musl build.zig
 
 step_start "SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256 --check SHA256SUMS)

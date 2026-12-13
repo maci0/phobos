@@ -3,6 +3,8 @@
 # Version 12.13.0 matches the captured benchmark inputs under docs/perf/.
 # The archive is verified against its pinned SHA-256 before extraction.
 set -euo pipefail
+export LC_ALL=C
+export TZ=UTC
 
 case "$(uname -m)" in
     x86_64) arch=amd64; checksum=e8759ce45c14e18374bdccd3ba6068197bc3a9f9b7e484db3837f701b9d12e61 ;;

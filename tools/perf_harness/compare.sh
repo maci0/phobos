@@ -9,6 +9,8 @@
 # Reports requests/s, success ratio, and latency percentiles for each, plus
 # samples RSS if the backend pid is discoverable locally.
 set -eu
+export LC_ALL=C
+export TZ=UTC
 # dash/sh has no pipefail; check each pipeline stage via temp files so a
 # failed attack/report cannot masquerade as a successful comparison.
 A="${1:?usage: compare.sh hostA:portA labelA hostB:portB labelB [rate] [dur]}"

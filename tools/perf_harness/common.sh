@@ -4,6 +4,13 @@
 # formatted timestamps in captures must not depend on the host locale.
 export LC_ALL=C
 export TZ=UTC
+# Derive a stable epoch from HEAD when unset (mirrors build-release.sh) so
+# timed builds do not embed wall-clock; sibling timing scripts pin LC_ALL/TZ
+# here rather than each repeating the exports.
+if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
+    SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
+    export SOURCE_DATE_EPOCH
+fi
 
 PERF_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 while [[ ! -f "$PERF_ROOT/build.zig.zon" ]]; do

@@ -67,14 +67,14 @@ git -C vendor/moonraker checkout 73e8d797660c
 scripts/test.sh Debug
 
 # Fast loop while editing: run only matching tests
-zig build test -Dtest-filter="parseBool: true spellings"
-zig build test -Dtest-filter="parseBool"
+zig build test --seed=0 --cache-dir .scratch/zig-cache -Dtest-filter="parseBool: true spellings"
+zig build test --seed=0 --cache-dir .scratch/zig-cache -Dtest-filter="parseBool"
 
 # Single file with no ../ imports in its transitive imports (no SQLite link, seconds not minutes). src/config/backend.zig is not single-file-capable; it imports ../util/unicode_case.zig.
-zig test -target x86_64-linux-musl src/jsonrpc.zig
-zig test -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
-zig test -target x86_64-linux-musl src/json/value.zig
-zig test -target x86_64-linux-musl --test-filter "JSON copy cleans" src/json/value.zig
+zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl src/jsonrpc.zig
+zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
+zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl src/json/value.zig
+zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "JSON copy cleans" src/json/value.zig
 
 # API coverage gate (must stay at 100%)
 tools/coverage.sh

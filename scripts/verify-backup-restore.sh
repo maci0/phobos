@@ -34,6 +34,8 @@
 # "Verification"); scripts/check.sh also runs it against fabricated
 # backups of both backends on every CI run.
 set -euo pipefail
+export LC_ALL=C
+export TZ=UTC
 
 if [[ $# -lt 1 ]]; then
   echo "usage: $0 <backup-file> [expected-namespace ...]" >&2
