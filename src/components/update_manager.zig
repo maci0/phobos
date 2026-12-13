@@ -944,7 +944,10 @@ pub fn handleRefresh(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 fn skipAutomaticRefresh(ctx: *const UpdateCtx, alloc: std.mem.Allocator, name: []const u8) !bool {
     if (ctx.compatibility != .forge_x) return false;
     const store = ctx.store orelse return false;
-    return skipAutomaticRefreshCached(ctx, name, try store.getNamespace(alloc, "update_manager"));
+    const cached = (try store.getItem(alloc, "update_manager", name)) orelse return false;
+    if (cached != .object) return false;
+    const marker = cached.object.get("last_cfg_hash") orelse return false;
+    return marker == .string and std.mem.eql(u8, marker.string, "***skip***");
 }
 
 fn skipAutomaticRefreshCached(ctx: *const UpdateCtx, name: []const u8, namespace: std.json.Value) !bool {
@@ -1122,10 +1125,20 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
             const target = try net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment());
             defer target.close(io);
             const current = try target.read(alloc, io, src);
-            const cache = if (ctx.store) |store|
-                (try netCacheEntry(alloc, src.name, try store.getNamespace(alloc, net_cache_namespace), try store.getNamespace(alloc, "update_manager"))) orelse .null
-            else
-                .null;
+            const cache = if (ctx.store) |store| blk: {
+                // Single-key reads, not whole-namespace decodes: the private
+                // cache key is one segment (`x<hex>`), the legacy key is the
+                // literal source name (segments form preserves literal dots).
+                const own_key = try netCacheKey(alloc, src.name);
+                if (try store.getItem(alloc, net_cache_namespace, own_key)) |v| {
+                    if (netCacheValid(v)) break :blk v;
+                }
+                const legacy_key: @import("../store/datastore.zig").Key = .{ .segments = &.{src.name} };
+                if (try store.getItem(alloc, "update_manager", legacy_key)) |v| {
+                    if (netCacheValid(v)) break :blk v;
+                }
+                break :blk std.json.Value{ .null = {} };
+            } else .null;
             var rate: http_get.RateLimit = .{};
             const release = if (net_update.cachedRelease(cache)) |r| r else blk: {
                 const r = try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
