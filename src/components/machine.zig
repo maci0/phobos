@@ -2099,6 +2099,9 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     ctx.sudo_validated = null;
 
     // Validate the password via sudo -S -l when host processes may run.
+    // An undetermined check (spawn/timeout failure) must not be reported
+    // as success: the stored credential is unvalidated, so surface the
+    // failure instead of claiming "successfully set".
     if (ctx.hostIo()) |io| {
         const valid = runPasswordCheck(io, &sudo_list_argv, pwd);
         ctx.sudo_validated = valid;
@@ -2108,6 +2111,7 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
             ctx.sudo_password = null;
             return error.InvalidParams; // "Invalid Password"
         }
+        if (valid == null) return error.ServiceUnavailable;
     }
 
     var responses: std.json.Array = .init(alloc);
@@ -4409,6 +4413,30 @@ test "handleSudoPassword: missing param errors" {
     const a = arena.allocator();
     var c = testCtx(a);
     try testing.expectError(error.InvalidParams, handleSudoPassword(@ptrCast(&c), .null, a));
+}
+
+test "handleSudoPassword: undetermined sudo check is not reported as success" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // hostIo() non-null (no mock runner). Depending on the host, sudo may
+    // be absent (undetermined -> ServiceUnavailable, password retained) or
+    // present and reject "x" (InvalidParams, password cleared). Either way
+    // it must not be reported as validated/success.
+    var c = MachineCtx{ .clock_io = io, .gpa = a, .io = io };
+    defer c.deinit();
+    const res = handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"x\"}"), a);
+    if (res) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try testing.expect(err == error.InvalidParams or err == error.ServiceUnavailable);
+    }
+    try testing.expect(c.sudo_validated == null or c.sudo_validated == false);
+    if (c.sudo_validated == null) try testing.expect(c.sudo_password != null);
+    if (c.sudo_validated == false) try testing.expect(c.sudo_password == null);
 }
 
 test "peripherals: empty/default shapes with io=null" {

@@ -42,7 +42,6 @@ pub const max_table_rows = ds.max_table_rows;
 /// positive limit returns at most `limit` rows; a descriptor query needs
 /// only `start + limit` candidate ids (skipped ids are walked past, never
 /// decoded).
-
 pub const SqliteStore = struct {
     io: std.Io,
     db: *c.sqlite3,
@@ -106,8 +105,14 @@ pub const SqliteStore = struct {
         if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:")) {
             if (std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only })) |f| {
                 defer f.close(io);
-                f.setPermissions(io, .fromMode(0o600)) catch {};
-            } else |_| {}
+                f.setPermissions(io, .fromMode(0o600)) catch |err| {
+                    std.log.warn("sqlite database permissions could not be restricted to 0600: {}", .{err});
+                    return Error.BackendError;
+                };
+            } else |err| {
+                std.log.warn("sqlite database file could not be opened to restrict permissions: {}", .{err});
+                return Error.BackendError;
+            }
         }
         var self = SqliteStore{ .io = io, .db = db.? };
         // WAL for crash-safety + concurrency; create the namespace table to match
@@ -267,12 +272,23 @@ pub const SqliteStore = struct {
         if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:")) {
             for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
                 var sbuf: [1024]u8 = undefined;
-                if (std.mem.printSentinel(&sbuf, "{s}{s}", .{ std.mem.sliceTo(path, 0), suffix }, 0)) |side| {
-                    if (std.Io.Dir.openFileAbsolute(io, side, .{ .mode = .write_only })) |f| {
-                        defer f.close(io);
-                        f.setPermissions(io, .fromMode(0o600)) catch {};
-                    } else |_| {}
-                } else |_| {}
+                const side = std.mem.printSentinel(&sbuf, "{s}{s}", .{ std.mem.sliceTo(path, 0), suffix }, 0) catch {
+                    std.log.warn("sqlite WAL sidecar path too long to restrict permissions", .{});
+                    return Error.BackendError;
+                };
+                if (std.Io.Dir.openFileAbsolute(io, side, .{ .mode = .write_only })) |f| {
+                    defer f.close(io);
+                    f.setPermissions(io, .fromMode(0o600)) catch |err| {
+                        std.log.warn("sqlite WAL sidecar permissions could not be restricted to 0600: {}", .{err});
+                        return Error.BackendError;
+                    };
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => {
+                        std.log.warn("sqlite WAL sidecar could not be opened to restrict permissions: {}", .{err});
+                        return Error.BackendError;
+                    },
+                }
             }
         }
         return self;

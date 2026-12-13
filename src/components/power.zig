@@ -1050,8 +1050,16 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         const url = try alloc.dupe(u8, dev.status_url.?);
         const type_str = try alloc.dupe(u8, dev.type_str);
         const generic = dev.response_template != null;
-        const state = if (generic and ctx.io != null) ctx.genericRequest(alloc, name, "status") catch "error" else null;
-        const body = if (!generic) ctx.deviceGet(alloc, url) catch null else null;
+        const state = if (generic and ctx.io != null) ctx.genericRequest(alloc, name, "status") catch |err| blk: {
+            std.log.warn("power device '{s}' status request failed: {}", .{ name, err });
+            ctx.recordError(name, err) catch {};
+            break :blk "error";
+        } else null;
+        const body = if (!generic) ctx.deviceGet(alloc, url) catch |err| blk: {
+            std.log.warn("power device '{s}' status request failed: {}", .{ name, err });
+            ctx.recordError(name, err) catch {};
+            break :blk null;
+        } else null;
         const after = ctx.findDevice(name) orelse return error.NotFound;
         if (ctx.io != null) {
             const on = if (body) |b| parseStatus(alloc, type_str, b) else null;
