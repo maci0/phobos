@@ -187,7 +187,7 @@ fn isCredentialOption(name: []const u8) bool {
     // "api_key") and returned false for names over 256 bytes, echoing
     // plaintext credentials. '_' is ASCII and cannot occur inside a
     // multi-byte UTF-8 sequence, so byte scans for it stay sound.
-    inline for (.{ "username", "address", "port", "plain" }) |excluded| {
+    inline for (.{ "username", "address", "port", "plain", "enable_api_key" }) |excluded| {
         if (unicode_case.eqlFoldToken(name, excluded)) return false;
     }
     inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "credential", "auth_key", "private_key" }) |needle| {
@@ -446,14 +446,22 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
                 return .{ .string = try alloc.dupe(u8, s) };
             } };
         },
-        .null => .null,
+        // A `.null` default means "unset unless configured": Moonraker's
+        // `get(key, None)` returns the configured string when present, so a
+        // configured path/value must echo here instead of staying null.
+        .null => .{ .string = try alloc.dupe(u8, s) },
         .string => .{ .string = try alloc.dupe(u8, s) },
         .array => |arr| {
             // Split config string by newline into array elements, coercing each
             // element to match the first element's type from the default array.
+            // Comma is a separator too: Moonraker operators write
+            // `trusted_clients: 127.0.0.1, 10.0.0.1` and `cors_domains:
+            // https://a, https://b` (the example config documents
+            // "space/comma separated"), so a comma-joined line must yield
+            // separate elements, not one element containing the comma.
             var result: std.json.Array = .init(alloc);
             if (s.len > 0) {
-                var lines = std.mem.splitScalar(u8, s, '\n');
+                var lines = std.mem.tokenizeAny(u8, s, " \t\r\n,");
                 while (lines.next()) |line| {
                     // Unicode trim, matching confighelper.dupeLines (the
                     // sibling Moonraker `getlist` newline split): a NBSP-

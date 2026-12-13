@@ -1194,12 +1194,12 @@ pub const App = struct {
             self.machine_ctx.script_timeout_s = t;
         } else |err| if (err != error.NoOption) return err;
 
-        // CORS allow-list ([authorization] cors_domains): a whitespace/newline
-        // separated list of origins (`*`, `*.dom`, or exact). Enables a
-        // cross-origin web UI to talk to phobos.
+        // CORS allow-list ([authorization] cors_domains): a
+        // whitespace/newline/comma separated list of origins (`*`, `*.dom`,
+        // or exact). Enables a cross-origin web UI to talk to phobos.
         if (cfg.get("authorization", "cors_domains")) |raw| {
             var list: std.ArrayList([]const u8) = .empty;
-            var it = std.mem.tokenizeAny(u8, raw, " \t\r\n");
+            var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
             while (it.next()) |dom| {
                 const d = self.alloc.dupe(u8, dom) catch continue;
                 list.append(self.alloc, d) catch self.alloc.free(d);
