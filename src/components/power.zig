@@ -1072,10 +1072,17 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         if (!std.mem.eql(u8, before, current.state)) try ctx.processChanged(name, alloc, !current.restrict_action_processing);
         return (ctx.findDevice(name) orelse return error.NotFound).state;
     }
-    // Resolve "toggle" to the opposite of the current state.
+    // Resolve "toggle" to the opposite of the current state. A device in
+    // "init"/"error" was never confirmed on or off, so it has no opposite
+    // to toggle to: reject rather than silently reporting a state that
+    // was never driven (the old else-branch resolved toggle of an
+    // unknown-state device to "off", matching no action and succeeding
+    // as a no-op). Status queries remain the way to re-read such a device.
     const action: []const u8 = blk: {
         if (!std.mem.eql(u8, req, "toggle")) break :blk req;
-        break :blk if (std.mem.eql(u8, current.state, "off")) "on" else "off";
+        if (std.mem.eql(u8, current.state, "off")) break :blk "on";
+        if (std.mem.eql(u8, current.state, "on")) break :blk "off";
+        return error.InvalidParams;
     };
     if (!std.mem.eql(u8, action, "on") and !std.mem.eql(u8, action, "off")) {
         return error.InvalidParams;
@@ -1710,6 +1717,27 @@ test "handleSingleDevice: locked_while_printing blocks mutating actions while pr
     try testing.expectEqualStrings("off", v.object.get("psu").?.string);
     // Device state unchanged.
     try testing.expectEqualStrings("off", ctx.findDevice("psu").?.state);
+}
+
+test "processRequest: toggle of init/error device is rejected, state unchanged" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testCtx(a);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .locked_while_printing = false });
+    // "init"/"error" devices were never confirmed on/off, so toggle has no
+    // opposite to resolve to; answering with the current state would
+    // report success for a transition that never happened.
+    for ([_][]const u8{ "init", "error" }) |unknown| {
+        try ctx.setState("psu", unknown);
+        try testing.expectError(error.InvalidParams, ctx.processDevice("psu", "toggle", false, a));
+        try testing.expectEqualStrings(unknown, ctx.findDevice("psu").?.state);
+    }
+    // Confirmed on/off still toggle.
+    try ctx.setState("psu", "off");
+    try testing.expectEqualStrings("on", try ctx.processDevice("psu", "toggle", false, a));
+    try testing.expectEqualStrings("off", try ctx.processDevice("psu", "toggle", false, a));
 }
 
 test "handleSingleDevice: locked_while_printing allows operations when not printing" {

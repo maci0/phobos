@@ -1604,12 +1604,21 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 }
 
 /// GET /access/oneshot_token → mint a single-use token bound to the caller IP.
+/// The token authenticates its bearer as the minter's principal, so — like
+/// the API key — only the reserved principals may mint one. A regular user
+/// must not be able to mint a token bound to their own name and present it
+/// where the reserved identity is required. Unlike the sibling admin
+/// handlers, an absent identity is also rejected: a network caller always
+/// carries one (the transports inject it after authentication), so only an
+/// internal caller without user context reaches that branch, and it must
+/// not silently gain the API-user identity.
 pub fn handleOneshot(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     const ip = currentIp(params) orelse parseIp("127.0.0.1") catch unreachable;
-    const username = currentUser(params) orelse api_user;
+    const username = currentUser(params) orelse return error.Forbidden;
+    if (!isPrivilegedUser(username)) return error.Forbidden;
     const tok = try c.createOneshot(ip, username, nowSecondsInt(c.io));
     return .{ .string = try alloc.dupe(u8, &tok) };
 }
@@ -3352,6 +3361,37 @@ test "horizontal escalation: regular user cannot administer other accounts or th
     const deleted = try handleUserDelete(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"mallory\",\"_current_user\":\"_TRUSTED_USER_\"}"), a);
     try testing.expectEqualStrings("user_deleted", deleted.object.get("action").?.string);
     try testing.expect(ctx.users.getPtr("mallory") == null);
+}
+
+test "oneshot token: only reserved principals may mint; absent identity denied" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"bob\",\"password\":\"secret\"}"), a);
+
+    // A regular user minting a token bound to their own name is denied:
+    // presented later, it would authenticate as that user.
+    try testing.expectError(error.Forbidden, handleOneshot(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"_current_user\":\"bob\",\"_remote_ip\":\"127.0.0.1\"}"),
+        a,
+    ));
+    try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+    // No injected identity must not silently gain the API-user principal.
+    try testing.expectError(error.Forbidden, handleOneshot(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"_remote_ip\":\"127.0.0.1\"}"),
+        a,
+    ));
+    try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+
+    _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_API_KEY_USER_\",\"_remote_ip\":\"127.0.0.1\"}"), a);
+    _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_TRUSTED_USER_\",\"_remote_ip\":\"127.0.0.1\"}"), a);
+    try testing.expectEqual(@as(usize, 2), ctx.oneshot.items.len);
 }
 
 test "login auth_required=false on the route" {

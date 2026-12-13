@@ -416,11 +416,26 @@ pub const JobQueueCtx = struct {
             const filename = obj2.get("filename") orelse continue;
             const job_id = obj2.get("job_id") orelse continue;
             if (filename != .string or job_id != .string) continue;
-            const time_added = switch (obj2.get("time_added") orelse .null) {
+            // A queued job's identity is its job_id: a persisted row with
+            // an empty or duplicate id can never be deleted/jumped/loaded
+            // unambiguously (handleDeleteJob/handleJump/loadNextJob all key
+            // on it), and an empty filename is not a printable job. Skip
+            // such rows rather than reconstituting a queue the commands
+            // cannot address. Non-finite time_added has no JSON form and
+            // would poison time_in_queue; fall back to 0 like a missing one.
+            if (filename.string.len == 0 or job_id.string.len == 0) continue;
+            var duplicate = false;
+            for (self.jobs.items) |existing| if (std.mem.eql(u8, existing.job_id, job_id.string)) {
+                duplicate = true;
+                break;
+            };
+            if (duplicate) continue;
+            const time_added_raw = switch (obj2.get("time_added") orelse .null) {
                 .float => |f| f,
                 .integer => |i| @as(f64, @floatFromInt(i)),
                 else => 0.0,
             };
+            const time_added = if (std.math.isFinite(time_added_raw)) time_added_raw else 0.0;
             const owned_filename = try self.gpa.dupe(u8, filename.string);
             errdefer self.gpa.free(owned_filename);
             const owned_id = try self.gpa.dupe(u8, job_id.string);
@@ -2767,6 +2782,30 @@ test "persisted queue loading cleans up partial jobs and rejects non-string fiel
         } else |err| try testing.expectEqual(error.OutOfMemory, err);
         try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+}
+
+test "persisted queue loading skips empty and duplicate job_ids" {
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Empty filename/id rows and a second row reusing job_id "one" cannot be
+    // addressed unambiguously by delete/jump/load; only the first "one"
+    // reconstitutes, with a non-finite time_added normalized to 0.
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, alloc,
+        \\{"queued_jobs":[{"filename":"","job_id":"emptyfn"},{"filename":"a.gcode","job_id":""},{"filename":"b.gcode","job_id":"one","time_added":1e999},{"filename":"c.gcode","job_id":"one"},{"filename":"d.gcode","job_id":"two","time_added":42}]}
+    , .{});
+    try db.insertItem(alloc, ns_queue, queue_key, value);
+    var bus: NotifyBus = undefined;
+    var ctx = try JobQueueCtx.init(testing.allocator, testing.io, db.dataStore(), &bus);
+    defer ctx.deinit();
+    try testing.expectEqual(@as(usize, 2), ctx.jobs.items.len);
+    try testing.expectEqualStrings("one", ctx.jobs.items[0].job_id);
+    try testing.expectEqualStrings("b.gcode", ctx.jobs.items[0].filename);
+    try testing.expectEqual(@as(f64, 0), ctx.jobs.items[0].time_added);
+    try testing.expectEqualStrings("two", ctx.jobs.items[1].job_id);
+    try testing.expectEqual(@as(f64, 42), ctx.jobs.items[1].time_added);
 }
 
 test "post_job allocation failures preserve the complete existing queue" {
