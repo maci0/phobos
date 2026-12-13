@@ -462,13 +462,6 @@ fn canonicalPath(alloc: std.mem.Allocator, aio: std.Io, path: []u8) ![]u8 {
     return resolved;
 }
 
-/// Coerce a config i64 to a smaller int, falling back to `default` when it is
-/// out of range — so a typo'd/oversized numeric config value can't panic the
-/// `@intCast`. (getInt returns i64; e.g. `port: 70000` parses but won't fit u16.)
-fn clampInt(comptime T: type, raw: i64, default: T) T {
-    return std.math.cast(T, raw) orelse default;
-}
-
 /// SQLite is Moonraker database-compatible; file uses atomic-rename JSON.
 pub const StoreBackend = enum {
     sqlite,
@@ -1087,10 +1080,9 @@ pub const App = struct {
         } else |err| if (err != error.NoOption) return err;
         if (cfg.getInt("server", "max_websocket_connections")) |n| {
             // Present-but-non-positive is a startup error, not a silent
-            // default: 0 would refuse every WebSocket and -1 casts to the
-            // default only by accident of clampInt.
+            // default: 0 would refuse every WebSocket.
             if (n <= 0) return error.InvalidValue;
-            self.max_websocket_connections = clampInt(usize, n, http_transport.default_max_websocket_connections);
+            self.max_websocket_connections = std.math.cast(usize, n) orelse return error.InvalidValue;
         } else |err| if (err != error.NoOption) return err;
         if (cfg.getInt("server", "http_header_timeout")) |n| {
             // Seconds, bounded: below 1 s would race real clients, above the
@@ -1241,13 +1233,15 @@ pub const App = struct {
             self.data_store_ctx.setIo(aio);
             if (cfg.getInt("data_store", "gcode_store_size")) |n| {
                 if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setGcodeStoreSize(clampInt(usize, n, 0)) catch |err| {
+                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
+                    if (err == error.InvalidCapacity) return error.InvalidValue;
                     std.debug.print("phobos: warning: gcode_store_size not applied: {}\n", .{err});
                 };
             } else |err| if (err != error.NoOption) return err;
             if (cfg.getInt("data_store", "temperature_store_size")) |n| {
                 if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(clampInt(usize, n, 0)) catch |err| {
+                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
+                    if (err == error.InvalidCapacity) return error.InvalidValue;
                     std.debug.print("phobos: warning: temperature_store_size not applied: {}\n", .{err});
                 };
             } else |err| if (err != error.NoOption) return err;
@@ -1461,10 +1455,11 @@ pub const App = struct {
                         std.debug.print("phobos: warning: wled strip '{s}': invalid port, strip not added\n", .{strip_name});
                         continue;
                     };
-                    const port: u16 = std.math.cast(u16, port_raw) orelse {
+                    if (port_raw < 1 or port_raw > 65535) {
                         std.debug.print("phobos: warning: wled strip '{s}': invalid port, strip not added\n", .{strip_name});
                         continue;
-                    };
+                    }
+                    const port: u16 = @intCast(port_raw);
                     const protocol = cfg.get(sect, "protocol") orelse "http";
                     break :http .{ .http = std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ protocol, address, port }) catch {
                         std.debug.print("phobos: warning: wled strip '{s}': address too long, strip not added\n", .{strip_name});
@@ -3136,6 +3131,10 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
         \\address: 10.0.0.6
         \\chain_count: many
         \\
+        \\[wled badport]
+        \\address: 10.0.0.7
+        \\port: 70000
+        \\
     ;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = body });
 
@@ -3152,6 +3151,8 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
     try std.testing.expect(app.wled_ctx.findStrip("nowhere") == null);
     try std.testing.expect(app.wled_ctx.findStrip("odd") == null);
     try std.testing.expect(app.wled_ctx.findStrip("broken") == null);
+    // Out-of-range port must reject the strip, not silently fall back to :80.
+    try std.testing.expect(app.wled_ctx.findStrip("badport") == null);
 }
 
 test "httpServer does not start TD1 discovery without its configuration section" {

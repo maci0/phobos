@@ -120,7 +120,10 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         if (name.len == 0) continue;
         if (std.mem.eql(u8, name, "moonraker") or std.mem.eql(u8, name, "klipper")) continue;
         const typ_raw = cfg.get(sect, "type") orelse "git_repo";
-        const stype: SourceType = SourceType.parse(typ_raw) orelse return error.InvalidValue;
+        // An unknown type must fail loudly like InvalidPersistentFile /
+        // InvalidManagedService below, not silently drop the configured
+        // source (App.setConfig then keeps defaults with only a warning).
+        const stype: SourceType = SourceType.parse(typ_raw) orelse return error.InvalidSourceType;
         const repo = cfg.get(sect, "repo") orelse "";
         const origin = cfg.get(sect, "origin") orelse "";
         var owner: []const u8 = "?";
@@ -279,6 +282,15 @@ test "SourceType parse/name round-trip covers every variant" {
     try testing.expectEqual(SourceType.system, SourceType.parse("system").?);
 }
 
+test "sourcesFromConfig rejects unknown source types instead of dropping the section" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cfg = config_helper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[update_manager pkg]\ntype: bogus\n", "<test>");
+    try testing.expectError(error.InvalidSourceType, sourcesFromConfig(arena.allocator(), &cfg));
+}
+
 test "sourcesFromConfig keeps type: system client sections" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
@@ -382,7 +394,7 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const sources = sourcesFromConfig(arena.allocator(), &cfg) catch |err| switch (err) {
-                error.InvalidPersistentFile, error.InvalidManagedService, error.ParseError, error.NoSection, error.NoOption, error.InvalidValue => return,
+                error.InvalidPersistentFile, error.InvalidManagedService, error.InvalidSourceType, error.ParseError, error.NoSection, error.NoOption, error.InvalidValue => return,
                 error.OutOfMemory => return err,
             };
             try testing.expect(sources.len >= 2);

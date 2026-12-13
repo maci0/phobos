@@ -102,13 +102,16 @@ pub const OctoPrintCtx = struct {
             .standby, .complete => "Operational",
             .printing => "Printing",
             .paused => "Paused",
-            .other => "Error",
+            .@"error", .cancelled, .other => "Error",
         };
     }
 };
 
 /// print_stats states with an OctoPrint mapping; anything else is `other`.
-const PrintState = enum { standby, printing, paused, complete, other };
+/// `error`/`cancelled` are known Klippy terminal states (see JobEvent in
+/// job_state.zig) mapped to "Error" like `other`; naming them keeps a future
+/// state from silently collapsing into the catch-all.
+const PrintState = enum { standby, printing, paused, complete, @"error", cancelled, other };
 
 // --- Handlers (wrap_result = false: raw object is the body) ---
 
@@ -682,8 +685,12 @@ test "printerState: maps states correctly" {
     try testing.expectEqualStrings("Paused", ctx.printerState());
     ctx.print_state = .complete;
     try testing.expectEqualStrings("Operational", ctx.printerState());
-    // Unknown state → Error
+    // Unknown and known-terminal states → Error
     ctx.print_state = .other;
+    try testing.expectEqualStrings("Error", ctx.printerState());
+    ctx.print_state = .@"error";
+    try testing.expectEqualStrings("Error", ctx.printerState());
+    ctx.print_state = .cancelled;
     try testing.expectEqualStrings("Error", ctx.printerState());
 }
 
@@ -718,10 +725,18 @@ test "statusUpdate: extracts state from print_stats JSON" {
     ctx.statusUpdate(.null);
     try testing.expectEqual(.printing, ctx.print_state);
 
-    // Unmapped state → other
+    // Known terminal Klippy state → its own variant (still "Error" in printerState)
     {
         var map = try std.json.ObjectMap.init(a, &.{}, &.{});
         try map.put(a, "state", .{ .string = "cancelled" });
+        ctx.statusUpdate(.{ .object = map });
+    }
+    try testing.expectEqual(.cancelled, ctx.print_state);
+
+    // Unmapped state → other
+    {
+        var map = try std.json.ObjectMap.init(a, &.{}, &.{});
+        try map.put(a, "state", .{ .string = "bogus-state" });
         ctx.statusUpdate(.{ .object = map });
     }
     try testing.expectEqual(.other, ctx.print_state);
