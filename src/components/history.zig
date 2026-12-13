@@ -935,6 +935,11 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const start = ((try webreq.optional(i64, params, "start")) orelse 0);
     const since = ((try webreq.optional(f64, params, "since")) orelse -1.0);
     const before = ((try webreq.optional(f64, params, "before")) orelse -1.0);
+    // A non-finite bound has no time meaning: "nan" fails both `< 0` tests
+    // below and would silently disable filtering, "+inf" disables one
+    // side, "-inf" masquerades as the absent sentinel. Reject them, as
+    // mqtt's timeout conversion (requestTimeout) does.
+    if (!std.math.isFinite(since) or !std.math.isFinite(before)) return error.InvalidParams;
     const order_str_raw = ((try webreq.optional([]const u8, params, "order"))) orelse "desc";
     // Normalize: uppercase. Match Moonraker's Python `str.upper()` (full
     // Unicode mapping, no byte truncation): `std.ascii.upperString` on an
@@ -1771,6 +1776,40 @@ test "handleList: order uses Unicode upper without byte truncation" {
     // Overlong tokens must not be byte-truncated into a valid one.
     const long = try mkParams(a, "{\"order\":\"ascxxxxxxxxx\"}");
     try testing.expectError(error.InvalidParams, handleList(@ptrCast(&ctx), long, a));
+}
+
+test "handleList: non-finite since/before are InvalidParams" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    try insertJob(&mem, a, "000001", "{\"filename\":\"a.gcode\",\"status\":\"completed\",\"start_time\":1.0,\"end_time\":2.0}");
+    var core = NullCore.init();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    for ([_][]const u8{
+        "{\"since\":\"nan\"}",
+        "{\"since\":\"inf\"}",
+        "{\"since\":\"-inf\"}",
+        "{\"since\":1e400}",
+        "{\"before\":\"nan\"}",
+        "{\"before\":\"inf\"}",
+        "{\"before\":\"-inf\"}",
+        "{\"before\":1e400}",
+    }) |json| {
+        const p = try mkParams(a, json);
+        try testing.expectError(error.InvalidParams, handleList(@ptrCast(&ctx), p, a));
+    }
+    // Finite bounds still filter.
+    const p = try mkParams(a, "{\"since\":0.0,\"before\":3.0}");
+    const result = try handleList(@ptrCast(&ctx), p, a);
+    try testing.expectEqual(@as(i64, 1), result.object.get("count").?.integer);
 }
 
 test "handleGetJob: retrieves stored job" {
