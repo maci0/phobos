@@ -17,7 +17,6 @@
 //!   https://www.klipper3d.org/API_Server.html
 
 const std = @import("std");
-const tmp_path = @import("../testutil/tmp_path.zig");
 const sleep = @import("../util/sleep.zig");
 const net = std.Io.net;
 const framing = @import("klippy_frame.zig");
@@ -1161,6 +1160,8 @@ pub const KlippyCtx = struct {
 // ===========================================================================
 // Test helpers
 // ===========================================================================
+
+const tmp_path = @import("../testutil/tmp_path.zig");
 
 // NullBus must not be moved after init (contains self-referential pointers).
 const NullBus = struct {

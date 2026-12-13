@@ -6,6 +6,7 @@ const http_get = @import("http_get.zig");
 const power = @import("power.zig");
 const jv = @import("../json/value.zig");
 const dir_sync = @import("../util/dir_sync.zig");
+const host_mod = @import("../util/host.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -121,7 +122,7 @@ fn urlAllowed(url: []const u8) bool {
     // attacker must not be able to serve it unauthenticated.
     var buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = uri.host.?.toRaw(&buf) catch return false;
-    const bare = @import("../util/host.zig").unbracket(host);
+    const bare = host_mod.unbracket(host);
     const ip = std.Io.net.IpAddress.parse(bare, 0) catch return false;
     return switch (ip) {
         .ip4 => |v| v.bytes[0] == 127,

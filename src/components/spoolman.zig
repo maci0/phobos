@@ -33,7 +33,6 @@
 //! retain their usage for the next cycle; no network operation holds Core.
 
 const std = @import("std");
-const tmp_path = @import("../testutil/tmp_path.zig");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
@@ -43,6 +42,7 @@ const notify = @import("../server/notify.zig");
 const ws_client_mod = @import("ws_client.zig");
 const http_get = @import("http_get.zig");
 const jsonrpc = @import("../jsonrpc.zig");
+const host_mod = @import("../util/host.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -252,7 +252,7 @@ pub const SpoolmanCtx = struct {
         const secure = std.mem.eql(u8, uri.scheme, "https");
         if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidUrl;
         var buf: [512]u8 = undefined;
-        const host = @import("../util/host.zig").unbracket(try (uri.host orelse return error.InvalidUrl).toRaw(&buf));
+        const host = host_mod.unbracket(try (uri.host orelse return error.InvalidUrl).toRaw(&buf));
         const port = uri.port orelse if (secure) @as(u16, 443) else @as(u16, 80);
         if (std.Io.net.IpAddress.parse(host, port)) |_| {} else |_| {
             _ = try std.Io.net.HostName.init(host);
@@ -973,6 +973,7 @@ pub fn handleSetActiveSpool(ctx_ptr: *anyopaque, params: std.json.Value, _: std.
 
 // --- Tests ---
 
+const tmp_path = @import("../testutil/tmp_path.zig");
 const testing = std.testing;
 const ds_mod = @import("../store/datastore.zig");
 const Core = @import("../server/core.zig").Core;

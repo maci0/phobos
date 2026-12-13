@@ -10,7 +10,6 @@
 const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
 const methods_mod = @import("../server/methods.zig");
-const TestServer = @import("../testutil/server.zig").TestServer;
 
 const Dispatcher = jsonrpc.Dispatcher;
 
@@ -89,6 +88,7 @@ pub const goldenCases: []const GoldenCase = &.{
 // Tests
 // ===========================================================================
 
+const TestServer = @import("../testutil/server.zig").TestServer;
 const testing = std.testing;
 
 fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {

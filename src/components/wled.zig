@@ -29,7 +29,6 @@
 //! Strip-specific requests return a not-found error.
 
 const std = @import("std");
-const tmp_path = @import("../testutil/tmp_path.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const Core = @import("../server/core.zig").Core;
@@ -848,6 +847,7 @@ pub fn registerWled(reg: *Registry, ctx: *WledCtx) !void {
 // Tests
 // ===========================================================================
 
+const tmp_path = @import("../testutil/tmp_path.zig");
 const testing = std.testing;
 
 fn objParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {

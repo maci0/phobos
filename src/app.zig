@@ -9,7 +9,6 @@
 //! test share identical registration logic.
 
 const std = @import("std");
-const tmp_path = @import("testutil/tmp_path.zig");
 
 const Core = @import("server/core.zig").Core;
 const jsonrpc = @import("jsonrpc.zig");
@@ -2337,6 +2336,8 @@ fn octoprintKlippyConnected(klippy_opaque: *anyopaque) bool {
 }
 
 // --- tests ---------------------------------------------------------------
+
+const tmp_path = @import("testutil/tmp_path.zig");
 
 test "deinit drains queued remote calls even without a worker" {
     const alloc = std.testing.allocator;

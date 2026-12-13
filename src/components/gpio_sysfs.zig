@@ -11,7 +11,6 @@
 //! `Dir.max_path_bytes` stack buffers.
 
 const std = @import("std");
-const tmp_path = @import("../testutil/tmp_path.zig");
 const Dir = std.Io.Dir;
 const Io = std.Io;
 
@@ -69,6 +68,7 @@ pub const SysfsGpio = struct {
 // Tests — against a temp directory simulating an exported pin.
 // ===========================================================================
 
+const tmp_path = @import("../testutil/tmp_path.zig");
 const testing = std.testing;
 
 fn readSmall(io: Io, dir: Dir, path: []const u8, buf: []u8) ![]u8 {

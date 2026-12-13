@@ -10,7 +10,6 @@
 //! Physical UART and USB-CDC timing still requires target hardware.
 
 const std = @import("std");
-const tmp_path = @import("../testutil/tmp_path.zig");
 const Dir = std.Io.Dir;
 const Io = std.Io;
 
@@ -114,6 +113,7 @@ pub const Serial = struct {
 // Tests — byte path against a regular file (termios no-ops on non-tty).
 // ===========================================================================
 
+const tmp_path = @import("../testutil/tmp_path.zig");
 const testing = std.testing;
 
 test "Serial: open/write then reopen/read round-trips bytes" {
