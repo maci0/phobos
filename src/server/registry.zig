@@ -464,6 +464,61 @@ test "fuzz_registry: registerEndpoint then lookup is consistent" {
     }.run, .{});
 }
 
+test "fuzz lookupPattern: arbitrary paths never crash and matches stay in-bounds" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const alloc = std.testing.allocator;
+            var d = jsonrpc.Dispatcher.init(alloc);
+            defer d.deinit();
+            var reg = Registry.init(alloc, &d);
+            defer reg.deinit();
+            var dummy: u8 = 0;
+            const H = struct {
+                fn h(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+                    return .null;
+                }
+            };
+            try reg.registerEndpoint(.{ .path = "/api/files/moonraker/(?P<relative_path>.+)", .methods = &.{ .GET, .POST }, .transports = &.{.HTTP} }, &dummy, H.h);
+            try reg.registerEndpoint(.{ .path = "/server/files/(?P<path>.+)", .methods = &.{.DELETE}, .transports = &.{.HTTP} }, &dummy, H.h);
+            try reg.registerEndpoint(.{ .path = "/server/info", .methods = &.{.GET}, .transports = &.{.HTTP} }, &dummy, H.h);
+            const prefixes = [_][]const u8{ "/api/files/moonraker/", "/api/files/moonraker", "/api/files/", "/server/files/", "/server/", "/" };
+            var path_buf: [512]u8 = undefined;
+            var path_len: usize = 0;
+            if (smith.value(bool)) {
+                const prefix = prefixes[smith.valueRangeAtMostWithHash(u8, 0, prefixes.len - 1, 1)];
+                @memcpy(path_buf[0..prefix.len], prefix);
+                path_len = prefix.len;
+            }
+            const tail_len = smith.valueRangeAtMostWithHash(u16, 0, @intCast(path_buf.len - path_len), 2);
+            smith.bytesWithHash(path_buf[path_len..][0..tail_len], 3);
+            if (smith.value(bool)) {
+                for (path_buf[path_len..][0..tail_len]) |*b| if (b.* == 0) {
+                    b.* = '/';
+                };
+            }
+            const path = path_buf[0 .. path_len + tail_len];
+            const verb: RequestType = switch (smith.valueRangeAtMostWithHash(u8, 0, 2, 4)) {
+                0 => .GET,
+                1 => .POST,
+                else => .DELETE,
+            };
+            const match = reg.lookupPattern(verb, path) orelse return;
+            try std.testing.expect(match.route.method == verb);
+            try std.testing.expect(std.mem.endsWith(u8, match.route.path, ">.+)"));
+            try std.testing.expect(match.name.len > 0);
+            try std.testing.expect(match.value.len > 0);
+            try std.testing.expect(@intFromPtr(match.value.ptr) >= @intFromPtr(&path[0]));
+            try std.testing.expect(@intFromPtr(match.value.ptr) + match.value.len == @intFromPtr(&path[0]) + path.len);
+            const group_open = std.mem.findPos(u8, match.route.path, 0, "(?P<").?;
+            try std.testing.expectEqual(group_open, @intFromPtr(match.value.ptr) - @intFromPtr(&path[0]));
+            try std.testing.expect(std.mem.startsWith(u8, path, match.route.path[0..group_open]));
+            try std.testing.expectEqualStrings(match.route.path[group_open + "(?P<".len .. match.route.path.len - ">.+)".len], match.name);
+            if (reg.lookup(verb, path)) |exact| {
+                try std.testing.expect(exact != match.route);
+            }
+        }
+    }.run, .{});
+}
 test "lookupPattern captures the tail of a (?P<name>.+) route" {
     const jsonrpc_mod = @import("../jsonrpc.zig");
     var d = jsonrpc_mod.Dispatcher.init(std.testing.allocator);
