@@ -11,11 +11,13 @@
 //! - `bool`: a JSON bool, or "true"/"false" in any case.
 //! - `i64`: Python `int()`: an integer, a bool (0 or 1), a float truncated
 //!   toward zero, or a base-10 string with an optional sign, surrounding
-//!   Unicode whitespace and single `_` separators between digits. "5.0" fails. Values
+//!   Unicode whitespace, Unicode decimal digits (e.g. Arabic-Indic or
+//!   fullwidth) and single `_` separators between digits. "5.0" fails. Values
 //!   outside the i64 range fail.
 //! - `f64`: Python `float()`: a number, a bool, or a decimal string with
-//!   optional exponent, "inf", "infinity" or "nan", and surrounding Unicode
-//!   whitespace. Hexadecimal strings fail.
+//!   optional exponent, "inf", "infinity" or "nan", surrounding Unicode
+//!   whitespace and Unicode decimal digits.
+//!   Hexadecimal strings fail.
 //! - `[]const u8`: a JSON string only. Moonraker `str()`-converts any value,
 //!   but every phobos caller needs text, and `str()` of the other JSON types
 //!   yields Python reprs ("None", "True", "[1]") that name no file, namespace
@@ -96,22 +98,124 @@ fn lookup(params: std.json.Value, key: []const u8) ?std.json.Value {
 fn parseInt(s: []const u8) Error!i64 {
     const t = unicode_case.trim(s);
     try validateSeparators(t);
-    return std.fmt.parseInt(i64, t, 10) catch error.InvalidParams;
+    // Python `int()` accepts Unicode decimal digits; spell them in ASCII
+    // (dropping validated `_` separators) for `std.fmt.parseInt`.
+    var buf: [128]u8 = undefined;
+    if (t.len > buf.len) {
+        // Still need Nd digits past the stack buffer: parse via fallback.
+        return parseIntLong(t);
+    }
+    const ascii = unicode_case.asciiDigits(t, &buf) orelse t;
+    return std.fmt.parseInt(i64, ascii, 10) catch error.InvalidParams;
+}
+
+fn parseIntLong(t: []const u8) Error!i64 {
+    // Long digit strings (separators already validated): count
+    // significant digits, then accumulate only the fitting tail.
+    var i: usize = 0;
+    var neg = false;
+    if (t.len > 0 and (t[0] == '+' or t[0] == '-')) {
+        neg = t[0] == '-';
+        i = 1;
+    }
+    if (i >= t.len) return error.InvalidParams;
+    var sig_start: usize = i;
+    var digits: usize = 0;
+    var j = i;
+    while (j < t.len) {
+        const len = unicode_case.firstCodepointLen(t[j..]);
+        if (len == 0) return error.InvalidParams;
+        const cp = std.unicode.utf8Decode(t[j..][0..len]) catch return error.InvalidParams;
+        j += len;
+        if (cp == '_') continue;
+        const d = unicode_case.decimalDigit(cp) orelse return error.InvalidParams;
+        if (d != 0 or digits > 0) {
+            if (digits == 0) sig_start = j - len;
+            digits += 1;
+            if (digits > 19) return error.InvalidParams;
+        }
+    }
+    if (digits == 0) return 0;
+    // Accumulate the significant tail (at most 19 digits) with checks.
+    var acc: u64 = 0;
+    var k = sig_start;
+    while (k < t.len) {
+        const len = unicode_case.firstCodepointLen(t[k..]);
+        const cp = std.unicode.utf8Decode(t[k..][0..len]) catch return error.InvalidParams;
+        k += len;
+        if (cp == '_') continue;
+        const d: u64 = unicode_case.decimalDigit(cp) orelse return error.InvalidParams;
+        acc = acc * 10 + d;
+        if (acc > @as(u64, @intCast(std.math.maxInt(i64))) + @intFromBool(neg)) return error.InvalidParams;
+    }
+    if (neg) {
+        if (acc == @as(u64, @intCast(std.math.maxInt(i64))) + 1) return std.math.minInt(i64);
+        return -@as(i64, @intCast(acc));
+    }
+    return @intCast(acc);
 }
 
 fn parseFloat(s: []const u8) Error!f64 {
     const t = unicode_case.trim(s);
     try validateSeparators(t);
     if (std.mem.findAny(u8, t, "xX") != null) return error.InvalidParams;
-    return std.fmt.parseFloat(f64, t) catch error.InvalidParams;
+    var buf: [512]u8 = undefined;
+    if (t.len > buf.len) {
+        // Extremely long literals: Nd digits cannot be spelled on the
+        // stack. Strip leading sign/zeros is not safe for floats with
+        // exponents; reject rather than misparse (Python would accept).
+        // Such lengths exceed any legitimate query value.
+        if (std.unicode.utf8ValidateSlice(t) and hasNonAsciiDigit(t)) return error.InvalidParams;
+        return std.fmt.parseFloat(f64, t) catch error.InvalidParams;
+    }
+    const ascii = unicode_case.asciiDigits(t, &buf) orelse t;
+    return std.fmt.parseFloat(f64, ascii) catch error.InvalidParams;
 }
 
-// Python permits underscores only between decimal digits.
+fn hasNonAsciiDigit(t: []const u8) bool {
+    var i: usize = 0;
+    while (i < t.len) {
+        const len = unicode_case.firstCodepointLen(t[i..]);
+        if (len == 0) return false;
+        const cp = std.unicode.utf8Decode(t[i..][0..len]) catch return false;
+        if (cp >= 0x80 and unicode_case.decimalDigit(cp) != null) return true;
+        i += len;
+    }
+    return false;
+}
+
+// Python permits underscores only between decimal digits (Nd, not only
+// ASCII), so "١_٢" is valid while "_1", "1_", "1__2" and "1_.5" are not.
 fn validateSeparators(text: []const u8) Error!void {
-    var offset: usize = 0;
-    while (std.mem.findScalarPos(u8, text, offset, '_')) |at| {
-        if (at == 0 or at + 1 == text.len or !std.ascii.isDigit(text[at - 1]) or !std.ascii.isDigit(text[at + 1])) return error.InvalidParams;
-        offset = at + 1;
+    var prev_digit = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = unicode_case.firstCodepointLen(text[i..]);
+        if (len == 0) {
+            // Invalid byte: not a digit, not a separator (parse rejects).
+            prev_digit = false;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
+            prev_digit = false;
+            i += 1;
+            continue;
+        };
+        if (cp == '_') {
+            if (!prev_digit) return error.InvalidParams;
+            // Next code point must be a decimal digit.
+            const next_at = i + len;
+            if (next_at >= text.len) return error.InvalidParams;
+            const nlen = unicode_case.firstCodepointLen(text[next_at..]);
+            if (nlen == 0) return error.InvalidParams;
+            const ncp = std.unicode.utf8Decode(text[next_at..][0..nlen]) catch return error.InvalidParams;
+            if (unicode_case.decimalDigit(ncp) == null) return error.InvalidParams;
+            prev_digit = false;
+        } else {
+            prev_digit = unicode_case.decimalDigit(cp) != null;
+        }
+        i += len;
     }
 }
 
@@ -243,6 +347,50 @@ test "numeric and list strings trim Unicode whitespace like Python" {
     try testing.expectEqual(2, items.len);
     try testing.expectEqualStrings("a.gcode", items[0]);
     try testing.expectEqualStrings("b", items[1]);
+}
+
+test "numeric strings accept Unicode decimal digits like Python" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { int_text: []const u8, int_want: i64, float_text: []const u8, float_want: f64 }{
+        .{ .int_text = "\u{661}\u{662}\u{663}", .int_want = 123, .float_text = "\u{661}\u{662}\u{663}", .float_want = 123 },
+        .{ .int_text = "\u{ff11}\u{ff12}\u{ff13}", .int_want = 123, .float_text = "\u{ff11}.5", .float_want = 1.5 },
+        .{ .int_text = "-\u{661}\u{662}", .int_want = -12, .float_text = "-\u{ff11}\u{ff12}", .float_want = -12 },
+        .{ .int_text = "\u{661}_\u{662}", .int_want = 12, .float_text = "\u{661}.\u{662}e\u{663}", .float_want = 1.2e3 },
+        .{ .int_text = "\u{967}\u{968}\u{969}", .int_want = 123, .float_text = "\u{967}e\u{967}", .float_want = 10 },
+    };
+    for (cases) |c| {
+        var fields: std.json.ObjectMap = .empty;
+        try fields.put(a, "i", .{ .string = c.int_text });
+        try fields.put(a, "f", .{ .string = c.float_text });
+        const params: std.json.Value = .{ .object = fields };
+        try testing.expectEqual(c.int_want, try required(i64, params, "i"));
+        try testing.expectEqual(c.float_want, try required(f64, params, "f"));
+    }
+    // Non-Nd numerics and misplaced underscores stay rejected.
+    for ([_][]const u8{ "\u{b2}", "\u{bd}", "\u{661}__\u{662}", "_\u{661}", "\u{661}_" }) |text| {
+        var fields: std.json.ObjectMap = .empty;
+        try fields.put(a, "v", .{ .string = text });
+        const params: std.json.Value = .{ .object = fields };
+        try testing.expectError(error.InvalidParams, required(i64, params, "v"));
+        try testing.expectError(error.InvalidParams, required(f64, params, "v"));
+    }
+    // "١.5" is a valid float but not an int, as in Python.
+    {
+        var fields: std.json.ObjectMap = .empty;
+        try fields.put(a, "v", .{ .string = "\u{661}.5" });
+        const params: std.json.Value = .{ .object = fields };
+        try testing.expectError(error.InvalidParams, required(i64, params, "v"));
+        try testing.expectEqual(@as(f64, 1.5), try required(f64, params, "v"));
+    }
+    // Python rejects fullwidth punctuation (only Nd digits are folded).
+    for ([_][]const u8{ "\u{ff11}\u{ff0e}\u{ff15}", "\u{ff0d}1", "\u{ff11}\u{ff45}3" }) |text| {
+        var fields: std.json.ObjectMap = .empty;
+        try fields.put(a, "f", .{ .string = text });
+        const params: std.json.Value = .{ .object = fields };
+        try testing.expectError(error.InvalidParams, required(f64, params, "f"));
+    }
 }
 
 test "optionalList releases its slice on allocation failure" {

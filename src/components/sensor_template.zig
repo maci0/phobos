@@ -1257,11 +1257,24 @@ fn toNumber(v: Value) Value {
     };
 }
 
+/// ASCII spelling of a trimmed numeric string for `std.fmt` parsers:
+/// Unicode decimal digits (Arabic-Indic, fullwidth, ...) become ASCII and
+/// Python `_` separators are dropped. Plain ASCII passes through (no
+/// buffer copy when nothing changed). Jinja `|int`/`|float` on a sensor
+/// payload uses Python `int()`/`float()`, which accept Nd digits; an
+/// ASCII-only parse silently yielded the filter default 0.
+fn parseNumericString(s: []const u8) []const u8 {
+    const t = unicode_case.trim(s);
+    var buf_storage: [256]u8 = undefined;
+    if (t.len > buf_storage.len) return t;
+    return unicode_case.asciiDigits(t, &buf_storage) orelse t;
+}
+
 fn toFloat(v: Value) ?f64 {
     return switch (v) {
         .float => |f| f,
         .integer => |i| @floatFromInt(i),
-        .number_string, .string => |s| std.fmt.parseFloat(f64, unicode_case.trim(s)) catch null,
+        .number_string, .string => |s| std.fmt.parseFloat(f64, parseNumericString(s)) catch null,
         .bool => |b| if (b) 1.0 else 0.0,
         else => null,
     };
@@ -1271,8 +1284,8 @@ fn toInt(v: Value) ?i64 {
     return switch (v) {
         .integer => |i| i,
         .float => |f| jv.floatToInt(f),
-        .number_string, .string => |s| std.fmt.parseInt(i64, unicode_case.trim(s), 10) catch blk: {
-            const f = std.fmt.parseFloat(f64, unicode_case.trim(s)) catch break :blk null;
+        .number_string, .string => |s| std.fmt.parseInt(i64, parseNumericString(s), 10) catch blk: {
+            const f = std.fmt.parseFloat(f64, parseNumericString(s)) catch break :blk null;
             break :blk jv.floatToInt(f);
         },
         .bool => |b| if (b) 1 else 0,
@@ -1793,6 +1806,10 @@ test "filters: upper, lower, title, length, first and last handle non-ASCII" {
     try testing.expectEqualStrings("x", try renderTextForTest(a, "{ s|trim }", &.{.{ "s", .{ .string = "\u{a0}x\u{a0}" } }}));
     try testing.expectEqualStrings("5.0", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{a0}5\u{a0}" } }}));
     try testing.expectEqualStrings("5", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{2003}5\u{3000}" } }}));
+    // Python int()/float() accept Unicode decimal digits; ASCII-only
+    // parsing returned the 0 default for e.g. an Arabic-Indic payload.
+    try testing.expectEqualStrings("123", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{661}\u{662}\u{663}" } }}));
+    try testing.expectEqualStrings("1.5", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{ff11}.5" } }}));
 }
 
 test "string indexing counts code points, not UTF-8 bytes" {

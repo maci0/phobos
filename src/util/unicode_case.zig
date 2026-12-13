@@ -355,6 +355,61 @@ pub fn truncateUtf8(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..boundary];
 }
 
+/// Decimal digit value for Python `int()`/`float()` string parsing:
+/// Unicode category Nd code points map to 0-9 by their position in a
+/// ten-wide block (e.g. Arabic-Indic U+0660..U+0669, fullwidth
+/// U+FF10..U+FF19). Non-Nd numerics (superscripts, fractions) are not
+/// digits for these parsers and return null.
+pub fn decimalDigit(cp: u21) ?u8 {
+    const blocks = [_]u21{
+        0x30,    0x660,   0x6F0,   0x7C0,   0x966,   0x9E6,   0xA66,   0xAE6,   0xB66,   0xBE6,
+        0xC66,   0xCE6,   0xD66,   0xDE6,   0xE50,   0xED0,   0xF20,   0x1040,  0x1090,  0x17E0,
+        0x1810,  0x1946,  0x19D0,  0x1A80,  0x1A90,  0x1B50,  0x1BB0,  0x1C40,  0x1C50,  0xA620,
+        0xA8D0,  0xA900,  0xA9D0,  0xA9F0,  0xAA50,  0xABF0,  0xFF10,  0x104A0, 0x10D30, 0x11066,
+        0x110F0, 0x11136, 0x111D0, 0x112F0, 0x11450, 0x114D0, 0x11650, 0x116C0, 0x11730, 0x118E0,
+        0x11950, 0x11C50, 0x11D50, 0x11DA0, 0x11F50, 0x16A60, 0x16AC0, 0x16B50, 0x1D7CE, 0x1D7D8,
+        0x1D7E2, 0x1D7F6, 0x1E140, 0x1E2F0, 0x1E4F0, 0x1E950, 0x1FBF0,
+    };
+    for (blocks) |lo| {
+        if (cp >= lo and cp < lo + 10) return @intCast(cp - lo);
+    }
+    return null;
+}
+
+/// ASCII spelling of a Python numeric string (`int()`/`float()` input):
+/// Nd digits become '0'..'9' and underscores are dropped (callers validate
+/// their placement first). Python accepts only ASCII '.'/'e'/signs, so
+/// fullwidth punctuation is left to fail the parse.
+/// Returns null when the text already plain ASCII (no allocation
+/// needed) or holds any other non-ASCII code point, so callers fall back
+/// to the original slice and reject it. `out` must hold `text.len` bytes.
+pub fn asciiDigits(text: []const u8, out: []u8) ?[]const u8 {
+    var written: usize = 0;
+    var i: usize = 0;
+    var changed = false;
+    while (i < text.len) {
+        const decoded = decodeAt(text, i) orelse return null;
+        i += decoded.len;
+        const cp = decoded.cp;
+        if (cp < 0x80) {
+            if (cp == '_') {
+                changed = true;
+                continue;
+            }
+            out[written] = @intCast(cp);
+            written += 1;
+            continue;
+        }
+        changed = true;
+        if (decimalDigit(cp)) |d| {
+            out[written] = '0' + d;
+            written += 1;
+        } else return null;
+    }
+    if (!changed) return null;
+    return out[0..written];
+}
+
 test "unicode case mapping matches Python str operations" {
     const a = std.testing.allocator;
     var buf_storage: [256]u8 = undefined;

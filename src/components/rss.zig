@@ -17,6 +17,7 @@
 //!   defer feed.deinit(alloc);
 
 const std = @import("std");
+const unicode_case = @import("../util/unicode_case.zig");
 
 /// One parsed RSS item with calendar date converted to Unix seconds.
 pub const RssItem = struct {
@@ -108,7 +109,7 @@ const Tokenizer = struct {
             const is_end = std.mem.startsWith(u8, rest, "</");
             const start = self.pos + @as(usize, if (is_end) 2 else 1);
             const end = std.mem.findAnyPos(u8, self.src, start, "/> \t\r\n") orelse self.src.len;
-            const tag = std.ascii.lowerString(&self.buf, self.src[start..][0..@min(end - start, max_tag_len)]);
+            const tag = std.ascii.lowerString(&self.buf, unicode_case.truncateUtf8(self.src[start..end], max_tag_len));
             self.skipPast(">", end - self.pos);
             return .{ .type = if (is_end) .end_tag else .start_tag, .tag = tag };
         }
@@ -695,6 +696,22 @@ test "parse: declared ISO-8859-1 and windows-1252 bodies transcode to UTF-8" {
     try testing.expectError(error.InvalidUtf8, parse(alloc, "<rss><channel><title>caf\xe9</title></channel></rss>"));
     // Undefined windows-1252 byte (0x81) rejects the feed.
     try testing.expectError(error.InvalidUtf8, parse(alloc, "<?xml version=\"1.0\" encoding=\"windows-1252\"?><rss><channel><title>\x81</title></channel></rss>"));
+}
+
+test "parse: over-long tag name does not split a UTF-8 sequence" {
+    const alloc = testing.allocator;
+    // 63 ASCII bytes + one 2-byte code point crosses the 64-byte tag
+    // buffer mid-sequence; the truncated tag must stay valid UTF-8.
+    var tag_buf: [65]u8 = undefined;
+    @memset(tag_buf[0..63], 'a');
+    @memcpy(tag_buf[63..65], "\u{e9}");
+    const tag_name = tag_buf[0..];
+    const xml = "<rss><channel><item><guid>g</guid><title>t</title><" ++ tag_name ++ ">y</" ++ tag_name ++ "></item></channel></rss>";
+    const feed = try parse(alloc, xml);
+    defer feed.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), feed.items.len);
+    try testing.expectEqualStrings("t", feed.items[0].title);
+    try testing.expect(std.unicode.utf8ValidateSlice(feed.title));
 }
 
 test "fuzz parse: random bytes never crash" {
