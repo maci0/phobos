@@ -88,7 +88,7 @@ Zig 0.17.1 has `std.Build.addTranslateC`; it does not have `@cImport`. Translati
 does not remove the ARM header and sentinel limitations above.
 
 The file observer starts only in the daemon. `[file_manager] file_system_observer`
-selects `inotify` (default) or `none`; an invalid value warns and selects `none`.
+selects `inotify` (default) or `none`; any other value fails startup.
 Checked directory handles supply `/proc/self/fd` watch paths, retaining root
 containment during watch installation. Core serializes watch-table changes,
 registered-root updates, cache invalidation and notifications; native reads run

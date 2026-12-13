@@ -15,7 +15,11 @@ KEY_FILE_ENV = "PHOBOS_API" + "_KEY_FILE"
 
 
 def _run(
-    tmp_path: Path, *, key_mode: int = 0o600, use_file: bool = True
+    tmp_path: Path,
+    *,
+    key_mode: int = 0o600,
+    use_file: bool = True,
+    datadir: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     captured: dict[str, str | None] = {}
     backup = tmp_path / "backup.db"
@@ -41,6 +45,13 @@ def _run(
     bindir.mkdir()
     (bindir / "scp").write_text("#!/bin/sh\nexit 0\n")
     (bindir / "scp").chmod(0o755)
+    (bindir / "ssh").write_text("#!/bin/sh\nexit 0\n")
+    (bindir / "ssh").chmod(0o755)
+    if datadir is not None:
+        for name in ("config", "gcodes"):
+            (datadir / name).mkdir(parents=True, exist_ok=True)
+            (datadir / name / "f.txt").write_text("x")
+        (datadir / ".moonraker.uuid").write_text("u\n")
     verify = tmp_path / "verify.sh"
     verify.write_text("#!/bin/sh\nexit 0\n")
     verify.chmod(0o755)
@@ -49,6 +60,8 @@ def _run(
     env["PHOBOS_BACKUP_DEST"] = "u@h:/b/"
     env["PHOBOS_URL"] = f"http://127.0.0.1:{port}"
     env["PHOBOS_VERIFY"] = str(verify)
+    if datadir is not None:
+        env["PHOBOS_DATADIR"] = str(datadir)
     env.pop(KEY_ENV, None)
     env.pop(KEY_FILE_ENV, None)
     if use_file:
@@ -91,3 +104,9 @@ def test_env_key_still_works(tmp_path: Path) -> None:
     result, got = _run(tmp_path, use_file=False)
     assert result.returncode == 0, result.stderr
     assert got == "secret123"
+
+
+def test_datadir_files_bundle_uses_gcodes(tmp_path: Path) -> None:
+    result, _ = _run(tmp_path, datadir=tmp_path / "datadir")
+    assert result.returncode == 0, result.stderr
+    assert "files bundle" in result.stdout

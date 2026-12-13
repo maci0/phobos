@@ -103,7 +103,7 @@ what arrived off-device — it pulls the off-device copy back and runs
 that falls back to a remote SHA-256 comparison plus verifying the
 local artifact). Verifying only the local original would pass even
 if `scp` truncated the transfer. When `PHOBOS_DATADIR` is set it also
-copies a files bundle (`config/`, `gcoded/`, `.moonraker.uuid`,
+copies a files bundle (`config/`, `gcodes/`, `.moonraker.uuid`,
 `moonraker.asvc` and the MQTT secrets file when present, excluding
 the live database directory — the API backup is its consistent copy)
 so a bare-metal restore is one bundle plus one database backup. Wire it to cron or a systemd timer
@@ -236,8 +236,9 @@ configuration files or uploaded files.
    `<datadir>/development/announcements/` (local feeds, if used) goes
    with `config/`. `<datadir>/tools/klipper_estimator/` is
    re-downloadable, so it need not be recopied. Spoolman pending
-   usage reports are in-memory only and are not restored by any of
-   this (see the state inventory).
+   usage reports are unsettled usage already claimed by an in-flight
+   sync; a restore returns to the last persisted pending state (see
+   the state inventory).
 
 Restoring only the `.db` file while a stale `-wal` from the broken
 database remains can resurrect unwanted state or corrupt the restore;

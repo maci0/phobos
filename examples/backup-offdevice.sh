@@ -33,7 +33,7 @@
 #                      (default: <repo>/scripts/verify-backup-restore.sh
 #                      relative to this script)
 #   PHOBOS_DATADIR     optional datadir (e.g. ~/printer_data); when set,
-#                      a files bundle (config/, gcoded/, .moonraker.uuid,
+#                      a files bundle (config/, gcodes/, .moonraker.uuid,
 #                      moonraker.asvc, MQTT secrets file if present) is
 #                      tarred and copied alongside the database backup.
 #                      The live database directory is excluded from the
@@ -189,8 +189,8 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       --exclude='timelapse' \
       --exclude='*.db-wal' --exclude='*.db-shm' \
       -cf "$bundle/files-$stamp.tar" \
-      config gcoded .moonraker.uuid 2>/dev/null \
-    || fail "files bundle tar failed (config/ or gcoded/ missing under $PHOBOS_DATADIR?)"
+      config gcodes .moonraker.uuid 2>/dev/null \
+    || fail "files bundle tar failed (config/ or gcodes/ missing under $PHOBOS_DATADIR?)"
   if [[ -e "$PHOBOS_DATADIR/moonraker.asvc" ]]; then
     tar -C "$PHOBOS_DATADIR" -rf "$bundle/files-$stamp.tar" moonraker.asvc \
       || fail "files bundle: cannot add moonraker.asvc"
