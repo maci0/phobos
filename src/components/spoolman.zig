@@ -427,6 +427,7 @@ pub const SpoolmanCtx = struct {
             w.enableHeartbeat(ws_ping_interval, ws_ping_interval);
             if (self.ws_stop.isSet()) w.shutdownRecv();
             self.ws_connected.store(true, .release);
+            std.log.info("Spoolman websocket connected to {s}:{d}", .{ host, self.ws_port });
             self.check_spool_pending.store(true, .release);
             self.report_wake.set(io);
             self.emitStatus(false);

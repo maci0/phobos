@@ -372,9 +372,15 @@ fn remoteWorker(app: *App, io: std.Io) void {
     defer group.cancel(io);
     var permits: std.Io.Semaphore = .{ .permits = max_concurrent_remote_calls };
     while (true) {
-        permits.wait(io) catch return;
-        const req = app.remote_calls.getOne(io) catch {
+        permits.wait(io) catch |err| {
+            if (err != error.Canceled) std.log.warn("Klipper remote method worker stopped: {}", .{err});
+            return;
+        };
+        const req = app.remote_calls.getOne(io) catch |err| {
             permits.post(io);
+            // Canceled/Closed are teardown (queue closed on App deinit).
+            if (err != error.Canceled and err != error.Closed)
+                std.log.warn("Klipper remote method queue read failed: {}", .{err});
             return;
         };
         group.concurrent(io, runRemoteCallBounded, .{ app, io, req, &permits }) catch |err| {
@@ -398,8 +404,13 @@ fn runRemoteCall(app: *App, _: std.Io, req: []u8) void {
     var arena = std.heap.ArenaAllocator.init(app.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    // `remoteMethodRequest` built `req`, so its shape is known.
-    const root = std.json.parseFromSliceLeaky(std.json.Value, a, req, .{}) catch return;
+    // `remoteMethodRequest` built `req`, so its shape is known -- but a
+    // parse failure here silently drops a Klipper-initiated call with no
+    // trace, so log it (never the payload: it may carry params).
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, req, .{}) catch |err| {
+        std.log.warn("Klipper remote method dropped, unparseable request: {}", .{err});
+        return;
+    };
     const method = root.object.get("method").?.string;
     for (timelapse_component.remote_methods ++ timelapse_component.internal_methods) |name| {
         if (std.mem.eql(u8, method, name)) {

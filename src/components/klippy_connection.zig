@@ -232,15 +232,25 @@ const Bridge = struct {
     }
 
     /// Klippy to client. On EOF, a read error or cancellation, closes the
-    /// WebSocket with 1001.
+    /// WebSocket with 1001. A clean EOF (`EndOfStream`) is the normal end and
+    /// stays silent; any other read/write failure logs so a dropped bridge
+    /// is attributable instead of looking like a client disconnect.
     fn relayKlippy(self: *Bridge) void {
         defer self.client_stream.shutdown(self.io, .both) catch {};
         var buf: [4096]u8 = undefined;
         var reader = self.stream.reader(self.io, &buf);
         while (true) {
-            const payload = framing.read(self.gpa, &reader.interface) catch break;
+            const payload = framing.read(self.gpa, &reader.interface) catch |err| {
+                if (err != error.EndOfStream and err != error.Canceled)
+                    std.log.warn("klippysocket bridge: klippy read failed: {s}", .{@errorName(err)});
+                break;
+            };
             defer self.gpa.free(payload);
-            self.writeWs(payload, .text) catch break;
+            self.writeWs(payload, .text) catch |err| {
+                if (err != error.Canceled)
+                    std.log.warn("klippysocket bridge: client write failed: {s}", .{@errorName(err)});
+                break;
+            };
         }
         self.ws_mutex.lockUncancelable(self.io);
         defer self.ws_mutex.unlock(self.io);
@@ -248,20 +258,37 @@ const Bridge = struct {
     }
 
     /// Client to Klippy, on the calling task. Returns when the client closes
-    /// or either socket fails.
+    /// or either socket fails. Clean EOF/close stays silent; other failures
+    /// log with the failing direction so a dropped bridge is attributable.
     fn relayClient(self: *Bridge) void {
         var input = MessageBuffer.init(self.gpa, self.ws.input);
         defer input.deinit();
         var buf: [4096]u8 = undefined;
         var writer = self.stream.writer(self.io, &buf);
         while (true) {
-            const msg = input.read(self.ws) catch return;
+            const msg = input.read(self.ws) catch |err| {
+                if (err != error.EndOfStream and err != error.ConnectionClose and err != error.Canceled)
+                    std.log.warn("klippysocket bridge: client read failed: {s}", .{@errorName(err)});
+                return;
+            };
             switch (msg.opcode) {
                 .text, .binary => {
-                    framing.write(&writer.interface, msg.data) catch return;
-                    writer.interface.flush() catch return;
+                    framing.write(&writer.interface, msg.data) catch |err| {
+                        if (err != error.Canceled)
+                            std.log.warn("klippysocket bridge: klippy write failed: {s}", .{@errorName(err)});
+                        return;
+                    };
+                    writer.interface.flush() catch |err| {
+                        if (err != error.Canceled)
+                            std.log.warn("klippysocket bridge: klippy flush failed: {s}", .{@errorName(err)});
+                        return;
+                    };
                 },
-                .ping => self.writeWs(msg.data, .pong) catch return,
+                .ping => self.writeWs(msg.data, .pong) catch |err| {
+                    if (err != error.Canceled)
+                        std.log.warn("klippysocket bridge: pong write failed: {s}", .{@errorName(err)});
+                    return;
+                },
                 else => return,
             }
         }
@@ -469,13 +496,25 @@ pub const KlippyCtx = struct {
     /// phobos itself is not connected.
     pub fn serveBridge(self: *KlippyCtx, io: std.Io, ws: *std.http.Server.WebSocket, client_stream: net.Stream, writer: ?*DeadlineWriter) void {
         if (!self.isConnected()) return closeBridge(ws, writer);
-        const addr = net.UnixAddress.init(self.uds_path) catch return closeBridge(ws, writer);
-        const stream = addr.connect(io) catch return closeBridge(ws, writer);
+        const addr = net.UnixAddress.init(self.uds_path) catch |err| {
+            std.log.warn("klippysocket bridge: bad klippy address {s}: {s}", .{ self.uds_path, @errorName(err) });
+            return closeBridge(ws, writer);
+        };
+        const stream = addr.connect(io) catch |err| {
+            std.log.warn("klippysocket bridge: connect to {s} failed: {s}", .{ self.uds_path, @errorName(err) });
+            return closeBridge(ws, writer);
+        };
         defer stream.close(io);
         // Send the upgrade response: Klippy says nothing until the client does.
-        ws.flush() catch return;
+        ws.flush() catch |err| {
+            std.log.warn("klippysocket bridge: websocket flush failed: {s}", .{@errorName(err)});
+            return;
+        };
         var bridge: Bridge = .{ .gpa = self.gpa, .io = io, .ws = ws, .stream = stream, .client_stream = client_stream, .writer = writer };
-        var klippy_side = io.concurrent(Bridge.relayKlippy, .{&bridge}) catch return closeBridge(ws, writer);
+        var klippy_side = io.concurrent(Bridge.relayKlippy, .{&bridge}) catch |err| {
+            std.log.warn("klippysocket bridge: spawn relay failed: {s}", .{@errorName(err)});
+            return closeBridge(ws, writer);
+        };
         bridge.relayClient();
         klippy_side.cancel(io);
     }
@@ -1143,6 +1182,14 @@ pub const KlippyCtx = struct {
     /// shutdown, matching Moonraker's open-socket semantics.
     fn setState(self: *KlippyCtx, new_state: State) bool {
         const changed = self.state != new_state;
+        // State transitions are the Klippy lifecycle signal operators watch
+        // (connected -> startup -> ready, -> disconnect/shutdown/error).
+        // Log only real transitions: repeat sets (e.g. handshakeCompleteLocked
+        // re-publishing the current state) must not spam on every handshake.
+        // `disconnected` already logs via the reader-loop/connect warns, but
+        // as the terminal transition it stays visible here too -- one line
+        // per drop, not per retry (connect failures never reach setState).
+        if (changed) std.log.info("klippy state {s} -> {s}", .{ @tagName(self.state), @tagName(new_state) });
         self.state = new_state;
         if (self.server_info) |info| {
             if (self.io) |io| info.state_mutex.lockUncancelable(io);

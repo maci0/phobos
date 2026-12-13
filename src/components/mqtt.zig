@@ -392,6 +392,7 @@ pub const MqttCtx = struct {
         if (cfg.enable_moonraker_api) try self.changeSubscription(io, cfg.api_request_topic, true);
         for (topics.items) |topic| try self.changeSubscription(io, topic, true);
         if (self.status) |*status| status.setBrokerConnected(true);
+        std.log.info("mqtt connected to {s}:{d}", .{ cfg.address, cfg.port });
         if (self.on_connection) |cb| cb(self.on_connection_ctx.?, true);
         if (self.on_connected) |cb| cb(self.on_connected_ctx.?);
         // A stop that ran before the client was published missed it.
