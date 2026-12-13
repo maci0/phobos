@@ -232,7 +232,8 @@ pub const WebcamCtx = struct {
     /// In-memory map: uid → Webcam (persisted to DataStore on writes)
     cams: std.StringHashMapUnmanaged(Webcam),
     /// Insertion order of uids (borrowing the map keys): config webcams in
-    /// config order, then database webcams, as Moonraker's webcam dict.
+    /// config order, then database webcams sorted by uid (load-from-store
+    /// order is storage-defined), roughly as Moonraker's webcam dict.
     order: std.ArrayList([]const u8) = .empty,
     /// Number of config webcams at the front of `order`.
     config_count: usize = 0,
@@ -331,11 +332,25 @@ pub const WebcamCtx = struct {
         };
         if (ns_data != .object) return;
 
-        var it = ns_data.object.iterator();
-        while (it.next()) |e| {
+        // Sorted by uid: namespace iteration is hash order on the file
+        // backend, so an unsorted load would serialize the restored list
+        // (and the max_webcams cap subset) in storage order (DST).
+        const Entry = struct { uid: []const u8, data: std.json.Value };
+        var entries: std.ArrayList(Entry) = .empty;
+        defer entries.deinit(a);
+        {
+            var it = ns_data.object.iterator();
+            while (it.next()) |e| try entries.append(a, .{ .uid = e.key_ptr.*, .data = e.value_ptr.* });
+        }
+        std.mem.sort(Entry, entries.items, {}, struct {
+            fn lessThan(_: void, x: Entry, y: Entry) bool {
+                return std.mem.lessThan(u8, x.uid, y.uid);
+            }
+        }.lessThan);
+        for (entries.items) |entry| {
             if (self.cams.count() >= max_webcams) break;
-            const uid = e.key_ptr.*;
-            const cam_data = e.value_ptr.*;
+            const uid = entry.uid;
+            const cam_data = entry.data;
             if (cam_data != .object) continue;
 
             var cam = fromDbValue(self.gpa, uid, cam_data.object) catch |err| {
@@ -1702,6 +1717,50 @@ test "loadFromStore: skips persisted webcams creation would reject" {
     try testing.expectEqual(@as(i64, 90), cam.rotation);
     try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badrot"));
     try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badratio"));
+}
+
+test "loadFromStore: database webcams serialize sorted by uid for replay (DST)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // File backend: the namespace loads into a hash map, so iteration order
+    // is storage-defined (SQLite's PK scan happens to yield sorted keys).
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    var db = try @import("../store/file_store.zig").FileStore.open(testing.io, dir);
+    defer db.deinit();
+    // Insert in reverse uid order; the namespace object is a hash map, so
+    // iteration order must not leak into the restored `order` list. Enough
+    // keys that hash iteration cannot accidentally match sorted order.
+    var names_rev: std.ArrayList([]const u8) = .empty;
+    defer names_rev.deinit(a);
+    var uids_rev: std.ArrayList([]const u8) = .empty;
+    defer uids_rev.deinit(a);
+    var i: usize = 24;
+    while (i > 0) {
+        i -= 1;
+        const uid = try std.fmt.allocPrint(a, "uid-{d:0>3}", .{i});
+        try uids_rev.append(a, uid);
+        try names_rev.append(a, try std.fmt.allocPrint(a, "cam-{d:0>3}", .{i}));
+    }
+    for (uids_rev.items, names_rev.items) |uid, name| {
+        const rec = try mkParams(a, try std.fmt.allocPrint(a, "{{\"name\":\"{s}\",\"urlStream\":\"/s\"}}", .{name}));
+        try db.dataStore().insertItem(a, "webcams", uid, rec);
+    }
+    var nb: NullBus = undefined;
+    nb.init(a);
+    var ctx = try WebcamCtx.init(testing.allocator, std.testing.io, db.dataStore(), &nb.bus);
+    defer ctx.deinit();
+    var expected: [24][]const u8 = undefined;
+    for (&expected, 0..) |*e, n| e.* = uids_rev.items[uids_rev.items.len - 1 - n];
+    try testing.expectEqual(expected.len, ctx.order.items.len);
+    for (expected, ctx.order.items) |want, got| try testing.expectEqualStrings(want, got);
+    const list = (try handleWebcamList(@ptrCast(&ctx), .null, a)).object.get("webcams").?.array.items;
+    for (expected, list) |want_uid, item| {
+        const name = try std.fmt.allocPrint(a, "cam-{s}", .{want_uid[4..]});
+        try testing.expectEqualStrings(name, item.object.get("name").?.string);
+    }
 }
 
 test "validate: rejects zero-sided aspect_ratio that creation would reject via load" {
