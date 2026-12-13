@@ -70,6 +70,8 @@ zig build test -Dtest-filter="parseBool"
 # Single file with no ../ imports in its transitive imports (no SQLite link, seconds not minutes). src/config/backend.zig is not single-file-capable; it imports ../util/unicode_case.zig.
 zig test -target x86_64-linux-musl src/jsonrpc.zig
 zig test -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
+zig test -target x86_64-linux-musl src/json/value.zig
+zig test -target x86_64-linux-musl --test-filter "JSON copy cleans" src/json/value.zig
 
 # API coverage gate (must stay at 100%)
 tools/coverage.sh
@@ -83,7 +85,7 @@ uv run --locked python -m pytest tools/api_scanner/tests/test_cli.py -q --basete
 uv run --locked python -m pytest tools/api_scanner/tests/test_cli.py -k <text> -q --basetemp=.scratch/local-pytest
 ```
 
-Files under `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`, use `../`
+Files under `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig`, `src/store/sqlite_store.zig`, and files that transitively import them (e.g. `src/config/backend.zig` via `../util/unicode_case.zig`), use `../`
 imports and only build via `zig build test` (module root `src/main.zig`); use
 `-Dtest-filter` for those instead of a single-file run. Single-file `zig test` works only when transitive imports contain no `../`. The standalone test
 binary does not accept `--test-filter` — filter at build time with

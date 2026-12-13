@@ -97,7 +97,7 @@ zig_version="$("${ZIG}" version)"
 # floating uv would let an unreviewed toolchain resolve and install the
 # locked Python dependencies differently locally and in CI.
 uv_version="$(uv --version)"
-[[ "$uv_version" == "uv 0.13.14 "* ]] || fail "uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml)."
+[[ "$uv_version" == "uv 0.13.14 "* ]] || fail "uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml). Install that exact uv (see https://docs.astral.sh/uv/getting-started/installation/ for the installer; avoid a floating latest), then rerun."
 
 step_start "uv sync --locked"
 uv sync --locked

@@ -51,6 +51,7 @@ zig build test -Dtest-filter="parseBool: true spellings"
 # A single file with no ../ imports in its transitive imports (verified: jsonrpc, util/sleep, server/core, store/datastore, json/value, server/enums):
 zig test -target x86_64-linux-musl src/jsonrpc.zig
 zig test -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
+zig test -target x86_64-linux-musl --test-filter "formatRequestId renders" src/jsonrpc.zig
 # NOT single-file-capable (fail "import of file outside module path"): src/config/backend.zig, src/config/confighelper.zig, src/json/params.zig (transitively import ../util/unicode_case.zig), src/store/file_store.zig (../util/dir_sync.zig), src/components/*, src/server/{connections,methods,notify,registry}.zig, src/store/sqlite_store.zig, src/oracle/*, src/testutil/*, src/transport/* — use `zig build test -Dtest-filter=...` for those. Re-verify before trusting: a transitive ../ import added later silently breaks single-file use.
 
 # Cross-compile the deploy binary:
