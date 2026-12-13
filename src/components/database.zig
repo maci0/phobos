@@ -421,7 +421,7 @@ pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // a namespace in the KV/file view and a table name here; either
     // spelling must not leak.
     if (isCredentialNamespace(table)) return error.Forbidden;
-    const rows = c.store.getTable(alloc, table) catch |err| switch (err) {
+    const rows = c.store.getTable(alloc, table, ds.max_table_rows) catch |err| switch (err) {
         error.TableNotFound => return error.NotFound,
         error.BackendError => return error.BackendError,
         error.OutOfMemory => return error.OutOfMemory,

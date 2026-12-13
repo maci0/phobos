@@ -166,6 +166,14 @@ pub const Connections = struct {
         const Target = struct { conn: *Connection, frame: []const u8 };
         var targets: std.ArrayList(Target) = .empty;
         defer targets.deinit(alloc);
+        // Filtered status frames dedupe by subscription-object set: clients
+        // subscribed to the same whole objects (`null` fields) get one
+        // shared frame instead of re-filtering + re-serializing per client.
+        // Field-filtered (`array`) subscriptions always build their own frame.
+        const StatusGroup = struct { key: []const u8, frame: []const u8 };
+        var status_groups: std.ArrayList(StatusGroup) = .empty;
+        defer status_groups.deinit(alloc);
+        defer for (status_groups.items) |group| alloc.free(group.key);
 
         // Phase 1: select + pin (refs) under the registry mutex.
         {
@@ -187,13 +195,61 @@ pub const Connections = struct {
                 }
                 if (status) |s| {
                     if (s.params != .array or s.params.array.items.len != 2) continue;
-                    const filtered = try filterStatus(alloc, conn.subs, s.params.array.items[0], false);
-                    if (filtered.object.count() == 0) continue;
-                    message = try std.json.Stringify.valueAlloc(alloc, .{
-                        .jsonrpc = "2.0",
-                        .method = s.method,
-                        .params = .{ jv.StringifyValue{ .value = filtered }, jv.StringifyValue{ .value = s.params.array.items[1] } },
-                    }, .{});
+                    // Whole-object group key: sorted object names joined
+                    // with a separator. Names on the wire contain no NUL,
+                    // so the join is unambiguous. Field filters never
+                    // group (their frame differs per client).
+                    const group_key = blk: {
+                        if (conn.subs.count() == 0) break :blk null;
+                        var names: std.ArrayList([]const u8) = .empty;
+                        defer names.deinit(alloc);
+                        var it = conn.subs.iterator();
+                        while (it.next()) |entry| {
+                            if (entry.value_ptr.* != .null) break :blk null;
+                            try names.append(alloc, entry.key_ptr.*);
+                        }
+                        std.mem.sort([]const u8, names.items, {}, struct {
+                            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                                return std.mem.lessThan(u8, a, b);
+                            }
+                        }.lessThan);
+                        var buf: std.ArrayList(u8) = .empty;
+                        for (names.items, 0..) |name, idx| {
+                            if (idx > 0) try buf.append(alloc, 0);
+                            try buf.appendSlice(alloc, name);
+                        }
+                        break :blk try buf.toOwnedSlice(alloc);
+                    };
+                    var shared: ?[]const u8 = null;
+                    var group_owned: ?[]u8 = group_key;
+                    if (group_key) |gk| {
+                        for (status_groups.items) |group| {
+                            if (std.mem.eql(u8, group.key, gk)) {
+                                shared = group.frame;
+                                break;
+                            }
+                        }
+                    }
+                    if (shared) |group_frame| {
+                        message = group_frame;
+                        if (group_owned) |owned| alloc.free(owned);
+                        group_owned = null;
+                    } else {
+                        const filtered = try filterStatus(alloc, conn.subs, s.params.array.items[0], false);
+                        if (filtered.object.count() == 0) {
+                            if (group_owned) |owned| alloc.free(owned);
+                            continue;
+                        }
+                        message = try std.json.Stringify.valueAlloc(alloc, .{
+                            .jsonrpc = "2.0",
+                            .method = s.method,
+                            .params = .{ jv.StringifyValue{ .value = filtered }, jv.StringifyValue{ .value = s.params.array.items[1] } },
+                        }, .{});
+                        if (group_owned) |owned| {
+                            try status_groups.append(alloc, .{ .key = owned, .frame = message });
+                            group_owned = null;
+                        }
+                    }
                 }
                 conn.refs += 1;
                 targets.appendAssumeCapacity(.{ .conn = conn, .frame = message });

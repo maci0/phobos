@@ -41,7 +41,12 @@
 const std = @import("std");
 const json = std.json;
 
-pub const Error = error{
+/// Row cap for the debug `get_table` read (`server.database.get_table`):
+/// a debug dump must not materialize an unbounded table (every history
+/// row, say) into one response on any backend.
+pub const max_table_rows: usize = 10000;
+
+pub const Error = error {
     InvalidKey,
     KeyNotFound,
     NamespaceNotFound,
@@ -334,7 +339,9 @@ pub const VTable = struct {
     /// synthesize `namespace_store` rows from their namespaces. Null
     /// selects the namespace fallback in `DataStore.getTable`, which
     /// serves `namespace_store` only and reports other names absent.
-    getTable: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value = null,
+    /// `row_cap` bounds the materialized rows across every backend
+    /// (0 = unbounded, used before the debug route was capped).
+    getTable: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value = null,
 };
 
 pub const DataStore = struct {
@@ -399,8 +406,12 @@ pub const DataStore = struct {
     /// `get_table`). Backends without a native table read synthesize
     /// `namespace_store` rows `{namespace, key, value}` from their
     /// namespaces and report any other name as `TableNotFound`.
-    pub fn getTable(self: DataStore, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value {
-        if (self.vtable.getTable) |op| return op(self.ctx, arena, table_name);
+    /// `row_cap` bounds the materialized rows: once the cap is hit the
+    /// read fails with `BackendError` instead of returning a partial
+    /// dump, matching the SQLite backend's `max_table_rows` refusal.
+    /// 0 means unbounded.
+    pub fn getTable(self: DataStore, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value {
+        if (self.vtable.getTable) |op| return op(self.ctx, arena, table_name, row_cap);
         if (!std.mem.eql(u8, table_name, "namespace_store")) return Error.TableNotFound;
         const namespaces = try self.listNamespaces(arena);
         var rows: std.ArrayList(json.Value) = .empty;
@@ -409,6 +420,7 @@ pub const DataStore = struct {
             if (ns_obj != .object) continue;
             var it = ns_obj.object.iterator();
             while (it.next()) |kv| {
+                if (row_cap > 0 and rows.items.len >= row_cap) return Error.BackendError;
                 var row: json.ObjectMap = .empty;
                 try row.put(arena, "namespace", .{ .string = ns });
                 try row.put(arena, "key", .{ .string = kv.key_ptr.* });

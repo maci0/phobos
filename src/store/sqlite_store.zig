@@ -33,9 +33,15 @@ const SQLITE_FLOAT: c_int = 2;
 const SQLITE_TEXT: c_int = 3;
 const SQLITE_BLOB: c_int = 4;
 
-/// Row cap for the debug `get_table` read: a debug dump of a large
-/// history table must not materialize unbounded rows into one response.
-pub const max_table_rows = 10000;
+/// Row cap for the debug `get_table` read (see `ds.max_table_rows`):
+/// a debug dump of a large history table must not materialize unbounded
+/// rows into one response.
+pub const max_table_rows = ds.max_table_rows;
+
+/// Selection-query bound for one history page. `getHistoryPage` with a
+/// positive limit returns at most `limit` rows; a descriptor query needs
+/// only `start + limit` candidate ids (skipped ids are walked past, never
+/// decoded).
 
 pub const SqliteStore = struct {
     io: std.Io,
@@ -54,9 +60,11 @@ pub const SqliteStore = struct {
     // re-prepared on every call: the sqlite history fast path alone prepares
     // four extra statements per paged list, and getNamespace prepares one.
     history_kv_keys_stmt: ?*c.sqlite3_stmt = null,
+    history_kv_desc_stmt: ?*c.sqlite3_stmt = null,
     history_keys_asc_stmt: ?*c.sqlite3_stmt = null,
     history_keys_desc_stmt: ?*c.sqlite3_stmt = null,
     history_ids_stmt: ?*c.sqlite3_stmt = null,
+    history_ids_desc_stmt: ?*c.sqlite3_stmt = null,
     history_max_keys_stmt: ?*c.sqlite3_stmt = null,
     history_job_get_stmt: ?*c.sqlite3_stmt = null,
     namespace_rows_stmt: ?*c.sqlite3_stmt = null,
@@ -224,8 +232,8 @@ pub const SqliteStore = struct {
         return self;
     }
 
-    fn allStmtSlots(self: *SqliteStore) [17]*?*c.sqlite3_stmt {
-        return .{ &self.namespace_list_stmt, &self.table_exists_stmt, &self.record_get_stmt, &self.record_put_stmt, &self.record_del_stmt, &self.history_kv_keys_stmt, &self.history_keys_asc_stmt, &self.history_keys_desc_stmt, &self.history_ids_stmt, &self.history_max_keys_stmt, &self.history_job_get_stmt, &self.namespace_rows_stmt, &self.job_history_all_stmt, &self.job_history_get_stmt, &self.job_history_delete_stmt, &self.job_totals_stmt, &self.job_history_max_stmt };
+    fn allStmtSlots(self: *SqliteStore) [19]*?*c.sqlite3_stmt {
+        return .{ &self.namespace_list_stmt, &self.table_exists_stmt, &self.record_get_stmt, &self.record_put_stmt, &self.record_del_stmt, &self.history_kv_keys_stmt, &self.history_kv_desc_stmt, &self.history_keys_asc_stmt, &self.history_keys_desc_stmt, &self.history_ids_stmt, &self.history_ids_desc_stmt, &self.history_max_keys_stmt, &self.history_job_get_stmt, &self.namespace_rows_stmt, &self.job_history_all_stmt, &self.job_history_get_stmt, &self.job_history_delete_stmt, &self.job_totals_stmt, &self.job_history_max_stmt };
     }
 
     /// Finalize and clear every cached statement. Caller holds rmw_lock
@@ -568,7 +576,7 @@ pub const SqliteStore = struct {
     /// map by storage class (BLOB to lossy UTF-8 text). Capped at
     /// `max_table_rows` so a debug dump cannot materialize an unbounded
     /// history table into one response.
-    pub fn getTable(self: *SqliteStore, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value {
+    pub fn getTable(self: *SqliteStore, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value {
         self.lockRmw();
         defer self.unlockRmw();
         if (!try self.hasTable(table_name)) return Error.TableNotFound;
@@ -589,7 +597,7 @@ pub const SqliteStore = struct {
         var rows: std.ArrayList(json.Value) = .empty;
         var rc = c.sqlite3_step(stmt);
         while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
-            if (rows.items.len >= max_table_rows) return Error.BackendError;
+            if (row_cap > 0 and rows.items.len >= row_cap) return Error.BackendError;
             var row: json.ObjectMap = .empty;
             for (names.items, 0..) |name, i| {
                 const idx: c_int = @intCast(i);
@@ -666,7 +674,26 @@ pub const SqliteStore = struct {
         defer self.unlockRmw();
         const Key = struct { id: u64, from_kv: bool = false };
         var keys: std.ArrayList(Key) = .empty;
-        const kv = try self.cachedStmt(&self.history_kv_keys_stmt, "SELECT key, value FROM namespace_store WHERE namespace='history'");
+        // Descriptor scan: fetch keys plus an integer gate flag computed
+        // from only the first value byte (`substr`/`length`), never whole
+        // record blobs. Fetching `value` pulled every job record through
+        // SQLite storage on each paged list just to check the leading
+        // `'{'`. The flag preserves the old failure mode: any non-object
+        // descriptor in the streamed order returns `null` (caller's KV
+        // fallback re-reads the full namespace), while the `LIMIT` bound
+        // keeps the scan to `start + limit` candidates for a page.
+        const desc_bound: i64 = if (page.limit > 0)
+            @max(0, page.start) +| page.limit
+        else
+            -1;
+        // Canonical keys are minimum-width-6 hex, so numeric order is
+        // (length, text): a 7-digit id (>= 0x1000000) sorts after every
+        // 6-digit one, which plain text order would invert.
+        const kv_sql = if (page.ascending)
+            "SELECT key, (hex(substr(value,1,1))='7B' AND length(value) >= 2) FROM namespace_store WHERE namespace='history' ORDER BY length(key) ASC, key ASC"
+        else
+            "SELECT key, (hex(substr(value,1,1))='7B' AND length(value) >= 2) FROM namespace_store WHERE namespace='history' ORDER BY length(key) DESC, key DESC";
+        const kv = try self.cachedStmt(if (page.ascending) &self.history_kv_keys_stmt else &self.history_kv_desc_stmt, kv_sql);
         defer resetStmt(kv);
         var rc = c.sqlite3_step(kv);
         while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(kv)) {
@@ -675,15 +702,15 @@ pub const SqliteStore = struct {
             var canonical: [16]u8 = undefined;
             const formatted = std.mem.print(&canonical, "{X:0>6}", .{id}) catch unreachable;
             if (!std.mem.eql(u8, key, formatted)) return null;
-            const size: usize = @intCast(c.sqlite3_column_bytes(kv, 1));
-            const ptr = c.sqlite3_column_blob(kv, 1) orelse return null;
-            const bytes = @as([*]const u8, @ptrCast(ptr))[0..size];
-            // Decode-on-select below re-parses selected rows, so a discarded
-            // full validation pass per KV row was pure waste (O(total bytes)).
-            if (size == 0 or bytes[0] != '{') return null;
+            if (c.sqlite3_column_int64(kv, 1) == 0) return null;
             try keys.append(arena, .{ .id = id, .from_kv = true });
+            // Page bound without a SQL LIMIT: stepping stops here, so a
+            // small page never walks the whole namespace. (A bound
+            // `LIMIT ?1` re-prepares this cached statement on every
+            // step-after-reset in the vendored SQLite.)
+            if (desc_bound >= 0 and keys.items.len >= @as(usize, @intCast(desc_bound))) break;
         }
-        if (rc != c.SQLITE_DONE) return Error.BackendError;
+        if (rc != c.SQLITE_DONE and rc != c.SQLITE_ROW) return Error.BackendError;
         const has_history_table = try self.hasTable("job_history");
         if (has_history_table and keys.items.len == 0) {
             const rows_sql = if (page.ascending)
@@ -704,24 +731,78 @@ pub const SqliteStore = struct {
             return try result.toOwnedSlice(arena);
         }
         if (has_history_table) {
-            const ids = try self.cachedStmt(&self.history_ids_stmt, if (keys.items.len == 0)
-                "SELECT job_id FROM job_history WHERE job_id >= 0"
+            // Table ids join the KV descriptors in direction order with
+            // the same page bound, so the merge below never materializes
+            // the full id space for a small page.
+            const ids_suffix_asc = " ORDER BY job_id ASC";
+            const ids_suffix_desc = " ORDER BY job_id DESC";
+            const ids_sql = if (keys.items.len == 0)
+                (if (page.ascending) "SELECT job_id FROM job_history WHERE job_id >= 0" ++ ids_suffix_asc else "SELECT job_id FROM job_history WHERE job_id >= 0" ++ ids_suffix_desc)
+            else if (page.ascending)
+                "SELECT job_id FROM job_history WHERE job_id >= 0 AND NOT EXISTS " ++
+                    "(SELECT 1 FROM namespace_store WHERE namespace='history' AND key=printf('%06llX',job_history.job_id))" ++
+                    ids_suffix_asc
             else
                 "SELECT job_id FROM job_history WHERE job_id >= 0 AND NOT EXISTS " ++
-                    "(SELECT 1 FROM namespace_store WHERE namespace='history' AND key=printf('%06llX',job_history.job_id))");
+                    "(SELECT 1 FROM namespace_store WHERE namespace='history' AND key=printf('%06llX',job_history.job_id))" ++
+                    ids_suffix_desc;
+            const ids = try self.cachedStmt(if (page.ascending) &self.history_ids_stmt else &self.history_ids_desc_stmt, ids_sql);
             defer resetStmt(ids);
             rc = c.sqlite3_step(ids);
+            var ids_seen: usize = 0;
             while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(ids)) {
                 const id: u64 = @intCast(c.sqlite3_column_int64(ids, 0));
                 try keys.append(arena, .{ .id = id });
+                ids_seen += 1;
+                if (desc_bound >= 0 and ids_seen >= @as(usize, @intCast(desc_bound))) break;
             }
-            if (rc != c.SQLITE_DONE) return Error.BackendError;
+            if (rc != c.SQLITE_DONE and rc != c.SQLITE_ROW) return Error.BackendError;
         }
-        std.sort.pdq(Key, keys.items, page.ascending, struct {
-            fn lessThan(ascending: bool, left: Key, right: Key) bool {
-                return if (ascending) left.id < right.id else left.id > right.id;
+        // Both streams arrive in direction order (KV by canonical key text,
+        // which is numeric order for fixed-width hex; ids numerically).
+        // Merge them in place instead of sorting the union: O(n) with no
+        // comparisons past the page window. Duplicate ids (a KV row
+        // shadowing a table row of the same id) resolve KV-first, as
+        // before. A page slice then walks past `start` ids without
+        // decoding any of them.
+        if (keys.items.len > 1) {
+            const kv_count = blk: {
+                var n: usize = 0;
+                for (keys.items) |k| {
+                    if (!k.from_kv) break;
+                    n += 1;
+                }
+                break :blk n;
+            };
+            const merged = try arena.alloc(Key, keys.items.len);
+            defer arena.free(merged);
+            var i: usize = 0;
+            var j: usize = kv_count;
+            var w: usize = 0;
+            while (i < kv_count and j < keys.items.len) {
+                const take_kv = if (page.ascending)
+                    keys.items[i].id <= keys.items[j].id
+                else
+                    keys.items[i].id >= keys.items[j].id;
+                if (take_kv) {
+                    merged[w] = keys.items[i];
+                    i += 1;
+                } else {
+                    merged[w] = keys.items[j];
+                    j += 1;
+                }
+                w += 1;
             }
-        }.lessThan);
+            while (i < kv_count) : (i += 1) {
+                merged[w] = keys.items[i];
+                w += 1;
+            }
+            while (j < keys.items.len) : (j += 1) {
+                merged[w] = keys.items[j];
+                w += 1;
+            }
+            @memcpy(keys.items, merged[0..w]);
+        }
         var selected = keys.items;
         if (page.limit > 0) {
             selected = selected[@min(std.math.lossyCast(usize, page.start), selected.len)..];
@@ -1473,8 +1554,8 @@ pub const SqliteStore = struct {
     fn vtRestoreDatabase(ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
         return restoreDatabase(@ptrCast(@alignCast(ctx)), arena, src_path);
     }
-    fn vtGetTable(ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8) Error![]json.Value {
-        return getTable(@ptrCast(@alignCast(ctx)), arena, table_name);
+    fn vtGetTable(ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value {
+        return getTable(@ptrCast(@alignCast(ctx)), arena, table_name, row_cap);
     }
 };
 
@@ -1749,10 +1830,10 @@ test "SqliteStore.getTable: namespace_store decodes, unknown table refused" {
     const a = arena.allocator();
     var db = try SqliteStore.open(testing.io, ":memory:");
     defer db.deinit();
-    try testing.expectError(Error.TableNotFound, db.getTable(a, "nope"));
+    try testing.expectError(Error.TableNotFound, db.getTable(a, "nope", 0));
     try db.insertItem(a, "test", "k1", .{ .integer = 42 });
     try db.insertItem(a, "test", "k2", .{ .string = "hi" });
-    const rows = try db.getTable(a, "namespace_store");
+    const rows = try db.getTable(a, "namespace_store", 0);
     try testing.expectEqual(@as(usize, 2), rows.len);
     var seen_k1 = false;
     for (rows) |row| {
@@ -1774,9 +1855,24 @@ test "SqliteStore.getTable: namespace_store never returns credential rows" {
     defer db.deinit();
     try db.insertItem(a, "authorized_users", "user", .{ .string = "private" });
     try db.insertItem(a, "myns", "k1", .{ .integer = 42 });
-    const rows = try db.getTable(a, "namespace_store");
+    const rows = try db.getTable(a, "namespace_store", 0);
     try testing.expectEqual(@as(usize, 1), rows.len);
     try testing.expectEqualStrings("myns", rows[0].object.get("namespace").?.string);
+}
+
+test "SqliteStore.getTable: row cap refuses oversized dumps on every backend" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    try db.insertItem(a, "test", "k1", .{ .integer = 42 });
+    try db.insertItem(a, "test", "k2", .{ .string = "hi" });
+    try testing.expectEqual(@as(usize, 2), (try db.getTable(a, "namespace_store", 2)).len);
+    try testing.expectError(Error.BackendError, db.getTable(a, "namespace_store", 1));
+    const store = db.dataStore();
+    try testing.expectError(Error.BackendError, store.getTable(a, "namespace_store", 1));
+    try testing.expectEqual(@as(usize, 2), (try store.getTable(a, "namespace_store", 2)).len);
 }
 
 test "fuzz SqliteStore.getTable: arbitrary table names never crash" {
@@ -1791,7 +1887,7 @@ test "fuzz SqliteStore.getTable: arbitrary table names never crash" {
             smith.bytesWithHash(&name, 0);
             for (&name) |*ch| ch.* = 'a' + ch.* % 26;
             name[smith.valueRangeAtMostWithHash(u8, 0, name.len - 1, 1)] = 34;
-            const rows = db.getTable(a, &name) catch |err| {
+            const rows = db.getTable(a, &name, 0) catch |err| {
                 try testing.expectEqual(Error.TableNotFound, err);
                 return;
             };
@@ -2686,7 +2782,7 @@ test "SqliteStore reuses history page statements across calls" {
             _ = db;
             _ = trig;
             const prepares: *usize = @ptrCast(@alignCast(context.?));
-            if (action == 21) prepares.* += 1; // SQLITE_SELECT authorizes each preparation.
+            if (action == 21) prepares.* += 1;
             return c.SQLITE_OK;
         }
     };
