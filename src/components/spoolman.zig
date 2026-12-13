@@ -1179,7 +1179,6 @@ fn wsSupFlag(_: *anyopaque, _: i64) void {
     ws_sup_deleted.store(true, .release);
 }
 
-
 test "spoolman WS supervisor: connects, receives a deletion push, shuts down cleanly" {
     const alloc = std.heap.smp_allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});

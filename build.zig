@@ -101,7 +101,11 @@ pub fn build(b: *std.Build) void {
     const float_probe = b.addExecutable(.{ .name = "float-abi-probe", .root_module = float_probe_module });
     float_probe.pie = true;
     float_probe.lto = releaseLtoMode(optimize, softfp);
-    b.step("float-abi-probe", "Build the C/Zig floating-point ABI runtime check").dependOn(&b.addInstallArtifact(float_probe, .{}).step);
+    // Named step (like local-time-probe below) so gates can compile this
+    // artifact in the unoptimized edit-loop mode directly, instead of
+    // only reaching it through the release matrix. Not a default
+    // install: `zig build` alone still installs only `phobos`.
+    b.step("float-abi-probe", "Build the C/Zig floating-point ABI runtime check (not installed by default)").dependOn(&b.addInstallArtifact(float_probe, .{}).step);
 
     // `zig build test --fuzz` runs the std.testing.fuzz harnesses in this
     // artifact with coverage-guided input.
@@ -118,19 +122,27 @@ pub fn build(b: *std.Build) void {
     test_opts.addOption([]const u8, "phobos_version", @import("build.zig.zon").version);
     test_opts.addOptionPath("local_time_probe", timezone_probe.getEmittedBin());
     const unit = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = if (test_filter) |filter| &.{filter} else &.{} });
+    // Compile-only twin of the test step: same module (incl. the
+    // local-time-probe path input), built but never run or installed.
+    // A caller needing a compile check without spending the test run
+    // (and without overwriting zig-out/) names this step; `test`
+    // stays the run-one-test path on both sides of this split.
+    const unit_check = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = &.{} });
+    b.step("test-check", "Compile the test binary without running it (installs nothing)").dependOn(&unit_check.step);
     const run_unit = b.addRunArtifact(unit);
     if (test_filter != null) {
-        // `zig build test` exits 0 having run nothing when the filter
-        // matches no test, so a typoed single-test loop reads as a pass.
-        // The filter is baked into the test binary at compile time, so run
-        // the emitted binary once under a shell guard that fails unless
-        // the runner reports at least one test ("<n>/<total> ..." line).
+        // The filter is baked into the test binary at compile time, so
+        // run the emitted binary once under a shell guard. The runner
+        // always executes main's refAllDecls sentinel (main.test_0) even
+        // when the filter matches nothing else, and exits 0 either way,
+        // so a typoed single-test loop reads as a pass. Fail unless at
+        // least one non-sentinel test line ran ("<n>/<total> ..." with
+        // n>0 and a line that is not the sentinel).
         const guard = b.addSystemCommand(&.{
             "sh", "-c",
             "out=$(mktemp) || exit 1; trap 'rm -f \"$out\"' EXIT; " ++
-                "\"$@\" --cache-dir=.zig-cache >\"$out\" 2>&1; rc=$?; cat \"$out\"; " ++
-                "test $rc -eq 0 && grep -Eq '^[1-9][0-9]*/[0-9]+ ' \"$out\" && " ++
-                "test $(grep -c 'main\\.test_0\\.\\.\\.' \"$out\") -lt $(grep -Ec '^[0-9]+/[0-9]+ ' \"$out\")",
+                "\"$@\" --cache-dir=.scratch/zig-cache >\"$out\" 2>&1; rc=$?; cat \"$out\"; " ++
+                "nonsentinel=$(grep -E '^[0-9]+/[0-9]+ ' \"$out\" | grep -vc 'main\\.test_0\\.\\.\\.' || true); test $rc -eq 0 && test ${nonsentinel:-0} -ge 1",
             "sh",
         });
         guard.addArtifactArg2(unit, .{});
@@ -144,7 +156,7 @@ pub fn build(b: *std.Build) void {
     // to grep scripts. `fmt` is check-only (CI rejects unformatted code,
     // formatting stays an explicit edit); `check` shells out to the
     // same script CI runs rather than duplicating its steps here.
-    const fmt_step = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "build.zig", "build.zig.zon", "src", "tests" });
+    const fmt_step = b.addSystemCommand(&.{ b.graph.zig_exe, "fmt", "--check", "build.zig", "build.zig.zon", "src", "tests", "examples", "tools", "conformance", "api" });
     b.step("fmt", "Check formatting (same file set as scripts/check.sh)").dependOn(&fmt_step.step);
     const check_step = b.addSystemCommand(&.{ "bash", "scripts/check.sh" });
     check_step.setEnvironmentVariable("ZIG", b.graph.zig_exe);

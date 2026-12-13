@@ -26,7 +26,6 @@ pub const JobEvent = enum(u3) {
     pub fn fromString(s: []const u8) ?JobEvent {
         return std.meta.stringToEnum(JobEvent, s);
     }
-
 };
 
 // --- JobStateCtx ---
@@ -175,7 +174,7 @@ pub const JobStateCtx = struct {
         // history treats `.standby` as a cancel, so collapsing an unrecognized
         // state onto it would silently cancel an in-progress job.
         if (emit_events and !std.mem.eql(u8, new_state_str, old_state_str)) {
-            const event: JobEvent =blk: {
+            const event: JobEvent = blk: {
                 if (std.mem.eql(u8, new_state_str, "printing")) {
                     break :blk if (checkResumed(prev_ps, new_ps)) .resumed else .started;
                 }

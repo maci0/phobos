@@ -3659,8 +3659,7 @@ test "top-level [history_field] carries AuxOptions into the registry" {
     defer alloc.free(cfg_path);
     const path = try std.Io.Dir.path.join(alloc, &.{ cfg_path, "moonraker.conf" });
     defer alloc.free(path);
-    try std.Io.Dir.writeFile(tmp.dir, io, .{ .sub_path = "moonraker.conf", .data =
-        "[history_field peak]\n" ++
+    try std.Io.Dir.writeFile(tmp.dir, io, .{ .sub_path = "moonraker.conf", .data = "[history_field peak]\n" ++
         "provider: sensor chamber\n" ++
         "parameter: temp\n" ++
         "strategy: maximum\n" ++

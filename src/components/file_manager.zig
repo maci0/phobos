@@ -3681,7 +3681,6 @@ test "file observer: external writes renames and deletes reach the websocket" {
     }
 }
 
-
 test "file observer: recursive directory creation move and deletion reach the websocket" {
     const TestServer = @import("../testutil/server.zig").TestServer;
     const ws = @import("../testutil/ws_client.zig");
@@ -3714,7 +3713,6 @@ test "file observer: recursive directory creation move and deletion reach the we
         if (index == 3) try testing.expectEqualStrings("created", change.get("source_item").?.object.get("path").?.string);
     }
 }
-
 
 test "file observer: atomic replacement emits one final file and skips thumbnails and excludes" {
     const TestServer = @import("../testutil/server.zig").TestServer;
@@ -3749,7 +3747,6 @@ test "file observer: atomic replacement emits one final file and skips thumbnail
     client.read_deadline = .fromNow(ts.io, .{ .raw = .fromMilliseconds(100), .clock = .awake });
     try testing.expectError(error.ReadFailed, client.readFrame());
 }
-
 
 test "file observer: bounded state checked links and disabled startup" {
     const io = testing.io;
@@ -3792,7 +3789,6 @@ test "file observer: bounded state checked links and disabled startup" {
     try testing.expect(observer.timeout() == .none);
 }
 
-
 test "file observer: daemon worker cancels an idle native read" {
     const TestServer = @import("../testutil/server.zig").TestServer;
     const ts = try TestServer.init(testing.allocator);
@@ -3804,7 +3800,6 @@ test "file observer: daemon worker cancels an idle native read" {
     ts.app.file_ctx.stopObserver();
     try testing.expect(file_observer.now(ts.io) - start < 1000);
 }
-
 
 test "file observer: a renamed open file notifies after its completed write" {
     const TestServer = @import("../testutil/server.zig").TestServer;
@@ -3835,7 +3830,6 @@ test "file observer: a renamed open file notifies after its completed write" {
     try testing.expectEqualStrings("finished.gcode", change.get("item").?.object.get("path").?.string);
     try testing.expectEqual(@as(i64, 8), change.get("item").?.object.get("size").?.integer);
 }
-
 
 test "file observer: live registered roots update watches and notify clients" {
     const TestServer = @import("../testutil/server.zig").TestServer;
@@ -3881,7 +3875,6 @@ test "file observer: live registered roots update watches and notify clients" {
     }
 }
 
-
 test "file observer: allocation failures release watched paths and pending sources" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3903,7 +3896,6 @@ test "file observer: allocation failures release watched paths and pending sourc
     };
     try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{&roots});
 }
-
 
 test "fuzz file observer: bounded native event decoding and coalescing" {
     const Ctx = struct {
@@ -3990,7 +3982,6 @@ test "fuzz file observer: bounded native event decoding and coalescing" {
     };
     try testing.fuzz({}, Ctx.run, .{});
 }
-
 
 test "file observer: startup watch limit fails without retaining partial state" {
     var tmp = testing.tmpDir(.{});

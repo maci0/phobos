@@ -902,9 +902,8 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
 
     var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| configLoadFail(cli.output, alloc, cli.config_path, data_path, err);
     defer startup.deinit();
-    std.log.info("bind host='{s}' port={d} version={s}", .{ startup.host, startup.port, build_options.phobos_version });
+    std.log.info("bind host='{s}' port={d} version={s} mode={s}", .{ startup.host, startup.port, build_options.phobos_version, currentOptimizeModeName() });
     std.log.info("datastore backend={s}{s}", .{ @tagName(startup.backend), startup.db_path orelse "" });
-    std.log.info("build mode={s}", .{currentOptimizeModeName()});
     if (data_path) |dp| std.log.info("data path={s}", .{dp});
     var server_app = try startup.createAppTmp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility);
     defer server_app.deinit(aio);

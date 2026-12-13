@@ -41,9 +41,9 @@ pub const Serial = struct {
         // in the backing-int width rather than assuming 32 bits. Setting
         // both keeps each platform on its documented channel.
         if (@bitSizeOf(@TypeOf(t.cflag)) == 64) {
-            t.cflag = @bitCast(@as(u64, @bitCast(t.cflag)) | @as(u64, @intCast(@intFromEnum(spd))));
+            t.cflag = @bitCast(@as(u64, @bitCast(t.cflag)) | @as(u64, @intCast(@backingInt(spd))));
         } else {
-            t.cflag = @bitCast(@as(u32, @bitCast(t.cflag)) | @as(u32, @intCast(@intFromEnum(spd))));
+            t.cflag = @bitCast(@as(u32, @bitCast(t.cflag)) | @as(u32, @intCast(@backingInt(spd))));
         }
         if (@hasField(@TypeOf(t), "ispeed")) {
             t.ispeed = spd;

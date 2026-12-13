@@ -244,7 +244,7 @@ zig fmt --check build.zig.zon "${ZIG_FILES[@]}"
 step_start "zig test build.zig (build-policy tests)"
 # --seed is a `zig build` flag only (0.17.1 `zig test` rejects it); the
 # hermetic cache-dir is the reproducibility pin that applies here.
-zig test --cache-dir .scratch/zig-cache -target native-native-musl build.zig
+zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target native-native-musl build.zig
 
 step_start "every artifact compiles in the unoptimized edit-loop mode"
 # The edit loop builds Debug; an artifact only the optimized graph
@@ -255,6 +255,15 @@ step_start "every artifact compiles in the unoptimized edit-loop mode"
 # Compile-only (--test-no-exec equivalent for build steps: no run, no
 # install into zig-out/; --prefix names the scratch output).
 zig build local-time-probe --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-probe
+# Compile-only twin of the test step for the whole test module (incl.
+# the probe path input above): a break only the edit loop's Debug
+# compile hits must fail here, not on the next person's machine.
+# --prefix names a fresh scratch dir asserted empty below, so this
+# step installing anything (its contract is install-nothing) fails.
+rm -rf -- .scratch/debug-test-check
+mkdir -p -- .scratch/debug-test-check
+zig build test-check --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-test-check
+[[ -z "$(find .scratch/debug-test-check -type f -print -quit)" ]] || fail "test-check installed files into .scratch/debug-test-check; its contract is compile-only"
 
 step_start "SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256 --check SHA256SUMS)
