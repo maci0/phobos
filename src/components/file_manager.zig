@@ -428,8 +428,15 @@ pub const FileCtx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const req = a.print("{s}/{s}", .{ root_name, rel }) catch return false;
-        const resolved = resolveRequestPath(self, a, req) catch return false;
+        // Direct root lookup + normalize the bare relative path: the old
+        // print()+resolveRequestPath() round-trip re-split the joined
+        // string and re-joined root/rel per call. history's prepJob calls
+        // this once per listed job, so it sits on the history-list path.
+        const root = self.findRoot(root_name) orelse return false;
+        const norm = normalizeRel(a, rel) catch return false;
+        if (norm.len == 0) return false;
+        const abs = std.Io.Dir.path.join(a, &.{ root.path, norm }) catch return false;
+        const resolved: Resolved = .{ .root = root, .rel = norm, .abs = abs };
         const info = resolved.stat(io, a) catch return false;
         return info.kind == .file;
     }

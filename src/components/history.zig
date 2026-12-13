@@ -967,8 +967,11 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         null;
     const all_jobs = page orelse try loadAllJobs(c, alloc);
 
-    // Filter by since/before
+    // Filter by since/before. Pre-size: with no time filter every entry
+    // passes, so the list would otherwise grow by doubling (realloc
+    // churn on the 266-job benchmark fixture) for no reason.
     var filtered: std.ArrayList(JobEntry) = .empty;
+    try filtered.ensureTotalCapacityPrecise(alloc, all_jobs.len);
     for (all_jobs) |je| {
         const job_obj = switch (je.val) {
             .object => |o| o,

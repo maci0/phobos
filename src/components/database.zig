@@ -136,6 +136,10 @@ fn requireNamespaceAccess(c: *DbCtx, alloc: std.mem.Allocator, namespace: []cons
 
 fn namespaceListed(c: *DbCtx, alloc: std.mem.Allocator, policy: []const u8, namespace: []const u8) !bool {
     const names = (try c.store.getItem(alloc, "database", policy)) orelse return false;
+    return listedIn(names, namespace);
+}
+
+fn listedIn(names: std.json.Value, namespace: []const u8) bool {
     if (names != .array) return false;
     for (names.array.items) |name| {
         if (name == .string and std.mem.eql(u8, name.string, namespace)) return true;
@@ -214,15 +218,24 @@ fn handleListImpl(
 ) anyerror!std.json.Value {
     const all_ns = try c.store.listNamespaces(alloc);
 
+    // One policy read for the whole list: namespaceListed per candidate
+    // was an N+1 (a store round-trip + decode per namespace).
+    const forbidden_names = if (is_debug) blk: {
+        break :blk .null;
+    } else blk: {
+        break :blk (try c.store.getItem(alloc, "database", "forbidden_namespaces")) orelse .null;
+    };
+
     var visible: std.ArrayList([]const u8) = .empty;
+    try visible.ensureTotalCapacity(alloc, all_ns.len + c.registered_namespaces.len);
     for (all_ns) |ns| {
         if (isCredentialNamespace(ns)) continue;
-        if (!is_debug and (isForbidden(ns) or try namespaceListed(c, alloc, "forbidden_namespaces", ns))) continue;
+        if (!is_debug and (isForbidden(ns) or listedIn(forbidden_names, ns))) continue;
         try visible.append(alloc, ns);
     }
     for (c.registered_namespaces) |ns| {
         if (isCredentialNamespace(ns)) continue;
-        if (!is_debug and (isForbidden(ns) or try namespaceListed(c, alloc, "forbidden_namespaces", ns))) continue;
+        if (!is_debug and (isForbidden(ns) or listedIn(forbidden_names, ns))) continue;
         var exists = false;
         for (visible.items) |name| if (std.mem.eql(u8, name, ns)) {
             exists = true;
