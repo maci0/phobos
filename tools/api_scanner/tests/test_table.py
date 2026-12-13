@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from api_scanner.table import generate, classify_extra, S_FULL, S_NOOP, S_PARTIAL, S_MISSING
-
+from api_scanner.table import (
+    S_FULL,
+    S_MISSING,
+    S_NOOP,
+    S_PARTIAL,
+    classify_extra,
+    generate,
+)
 
 BASELINE = {
     "summary": {
@@ -94,6 +100,7 @@ def test_extensions_section_lists_extras():
 
 def test_table_check_detects_stale(tmp_path):
     import json
+
     from api_scanner import __main__ as cli
 
     base = tmp_path / "baseline.json"

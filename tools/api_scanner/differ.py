@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Fields compared when deciding whether an endpoint "changed".  Source location
 # is intentionally excluded so that moving a registration does not register as
@@ -13,29 +16,29 @@ _ENDPOINT_CMP_FIELDS = (
 )
 
 
-def _index(items: List[Dict[str, Any]], key: Callable[[Dict[str, Any]], str]) \
-        -> Dict[str, Dict[str, Any]]:
-    out: Dict[str, Dict[str, Any]] = {}
+def _index(items: list[dict[str, Any]], key: Callable[[dict[str, Any]], str]) \
+        -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
     for it in items:
         out[key(it)] = it
     return out
 
 
-def _endpoint_key(e: Dict[str, Any]) -> str:
+def _endpoint_key(e: dict[str, Any]) -> str:
     return f"{e['path']} [{','.join(e['request_types'])}]"
 
 
 def _diff_section(
-    old_items: List[Dict[str, Any]],
-    new_items: List[Dict[str, Any]],
-    key: Callable[[Dict[str, Any]], str],
-    cmp_fields: Tuple[str, ...] = (),
-) -> Dict[str, List[Any]]:
+    old_items: list[dict[str, Any]],
+    new_items: list[dict[str, Any]],
+    key: Callable[[dict[str, Any]], str],
+    cmp_fields: tuple[str, ...] = (),
+) -> dict[str, list[Any]]:
     old = _index(old_items, key)
     new = _index(new_items, key)
     added = sorted(k for k in new if k not in old)
     removed = sorted(k for k in old if k not in new)
-    changed: List[Dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
     for k in sorted(set(old) & set(new)):
         if not cmp_fields:
             continue
@@ -48,7 +51,7 @@ def _diff_section(
     return {"added": added, "removed": removed, "changed": changed}
 
 
-def diff(baseline: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+def diff(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
     """Return a structured diff of two scan objects."""
     return {
         "endpoints": _diff_section(
@@ -72,15 +75,15 @@ def diff(baseline: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def has_drift(d: Dict[str, Any]) -> bool:
+def has_drift(d: dict[str, Any]) -> bool:
     for section in d.values():
         if section["added"] or section["removed"] or section["changed"]:
             return True
     return False
 
 
-def render(d: Dict[str, Any]) -> str:
-    lines: List[str] = []
+def render(d: dict[str, Any]) -> str:
+    lines: list[str] = []
     titles = {
         "endpoints": "HTTP/RPC ENDPOINTS",
         "jsonrpc_methods": "JSON-RPC METHODS",
@@ -96,10 +99,8 @@ def render(d: Dict[str, Any]) -> str:
             continue
         any_drift = True
         lines.append(f"== {title} ==")
-        for k in sec["added"]:
-            lines.append(f"  ADDED    {k}")
-        for k in sec["removed"]:
-            lines.append(f"  REMOVED  {k}")
+        lines.extend(f"  ADDED    {k}" for k in sec["added"])
+        lines.extend(f"  REMOVED  {k}" for k in sec["removed"])
         for ch in sec["changed"]:
             lines.append(f"  CHANGED  {ch['key']}")
             for fname, fv in ch["fields"].items():

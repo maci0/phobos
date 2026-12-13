@@ -97,7 +97,8 @@ def main(argv=None):
             "client_gaps": gaps, "matrix": rows,
         }, indent=2) + "\n")
 
-    tick = lambda b: "✅" if b else "·"
+    def tick(b: bool) -> str:
+        return "✅" if b else "·"
     out = ["# Client API coverage matrix\n"]
     out.append("Every JSON-RPC method registered by upstream Moonraker or phobos, or called by a "
                "reference client (web UIs and touchscreens). Regenerate with "

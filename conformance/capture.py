@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Dependencies (checked lazily, after argument parsing)
@@ -49,8 +49,8 @@ def _require_deps() -> tuple:
     global httpx, ws_connect
     try:
         # Availability probe only: the client symbols below are what run.
-        import websockets  # noqa: F401
         import httpx as _httpx
+        import websockets  # noqa: F401
         from websockets.asyncio.client import connect as _ws_connect
     except ImportError:
         print(_MISSING_DEPS, file=sys.stderr)
@@ -91,9 +91,9 @@ class OracleCapture:
         self.port = port
         self.workdir = workdir
         self.moonraker_dir = moonraker_dir
-        self.proc: Optional[subprocess.Popen] = None
-        self.stream: List[Dict[str, Any]] = []  # ordered capture log
-        self._ws_notifications: List[Dict[str, Any]] = []  # from WS listener
+        self.proc: subprocess.Popen | None = None
+        self.stream: list[dict[str, Any]] = []  # ordered capture log
+        self._ws_notifications: list[dict[str, Any]] = []  # from WS listener
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -160,7 +160,7 @@ class OracleCapture:
     # ------------------------------------------------------------------
     # Request helpers
     # ------------------------------------------------------------------
-    def _record(self, kind: str, request: Dict, response: Any) -> None:
+    def _record(self, kind: str, request: dict, response: Any) -> None:
         self.stream.append({
             "kind": kind,
             "request": request,
@@ -179,9 +179,9 @@ class OracleCapture:
             self._record("http_get", {"path": path}, body)
             return resp
 
-    async def http_post_jsonrpc(self, method: str, params: Any = None, req_id: int = 1) -> Dict:
+    async def http_post_jsonrpc(self, method: str, params: Any = None, req_id: int = 1) -> dict:
         """JSON-RPC over HTTP POST /server/jsonrpc, captured."""
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "jsonrpc": "2.0",
             "method": method,
             "id": req_id,
@@ -200,9 +200,9 @@ class OracleCapture:
             self._record("http_jsonrpc", payload, body)
             return body
 
-    async def ws_request(self, method: str, params: Any = None, req_id: int = 1) -> Dict:
+    async def ws_request(self, method: str, params: Any = None, req_id: int = 1) -> dict:
         """Single JSON-RPC request over WebSocket, captured."""
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "jsonrpc": "2.0",
             "method": method,
             "id": req_id,
@@ -225,7 +225,7 @@ class OracleCapture:
 
     async def ws_capture_notifications(self, duration: float) -> None:
         """Connect a WebSocket and capture all notifications for `duration` seconds."""
-        captured: List[Dict] = []
+        captured: list[dict] = []
 
         async def listener():
             _http, ws_connect = _require_deps()
@@ -253,7 +253,7 @@ class OracleCapture:
                         msg = json.loads(raw)
                         if "method" in msg and "id" not in msg:
                             captured.append(msg)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         continue
                     except Exception:
                         break
@@ -355,18 +355,22 @@ async def run_sequence(cap: OracleCapture) -> None:
         req_id += 1
 
     # ── Phase 3: HTTP JSON-RPC with params ──
-    await cap.http_post_jsonrpc("server.files.thumbnails", {"filename": ""}, req_id=req_id); req_id += 1
+    await cap.http_post_jsonrpc("server.files.thumbnails", {"filename": ""}, req_id=req_id)
+    req_id += 1
 
     # ── Phase 4: WebSocket JSON-RPC ──
     ws_req_id = 9900
-    await cap.ws_request("server.info", req_id=ws_req_id); ws_req_id += 1
+    await cap.ws_request("server.info", req_id=ws_req_id)
+    ws_req_id += 1
     await cap.ws_request("server.connection.identify", {
         "client_name": "oracle",
         "version": "1.0",
         "type": "web",
         "url": "http://localhost",
-    }, req_id=ws_req_id); ws_req_id += 1
-    await cap.ws_request("server.websocket.id", req_id=ws_req_id); ws_req_id += 1
+    }, req_id=ws_req_id)
+    ws_req_id += 1
+    await cap.ws_request("server.websocket.id", req_id=ws_req_id)
+    ws_req_id += 1
 
     # ── Phase 5: Captured notifications ──
     await cap.ws_capture_notifications(3.5)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import Any, Dict, List
+from typing import Any
 
 from . import extractor as ex
 
@@ -12,7 +12,7 @@ from . import extractor as ex
 def _read_version_literal(ver_path: str) -> Any:
     """Parse ``__version__ = "..."`` from a file without importing it."""
     try:
-        with open(ver_path, "r", encoding="utf-8") as fh:
+        with open(ver_path, encoding="utf-8") as fh:
             source = fh.read()
     except OSError:
         return None
@@ -21,13 +21,13 @@ def _read_version_literal(ver_path: str) -> Any:
     return consts.get("__version__")
 
 
-def discover_version(source_root: str) -> Dict[str, Any]:
+def discover_version(source_root: str) -> dict[str, Any]:
     """Best-effort Moonraker version/commit discovery.
 
     Reads ``__version__.py`` and the git HEAD of the source tree (or its
     parents, when ``source_root`` is ``vendor/moonraker/moonraker``).
     """
-    info: Dict[str, Any] = {"version": None, "commit": None}
+    info: dict[str, Any] = {"version": None, "commit": None}
     ver_path = os.path.join(source_root, "__version__.py")
     if os.path.isfile(ver_path):
         info["version"] = _read_version_literal(ver_path)
@@ -50,28 +50,27 @@ def discover_version(source_root: str) -> Dict[str, Any]:
     return info
 
 
-def _iter_py_files(source_root: str) -> List[str]:
-    files: List[str] = []
+def _iter_py_files(source_root: str) -> list[str]:
+    files: list[str] = []
     for dirpath, dirnames, filenames in os.walk(source_root):
         dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-        for name in filenames:
-            if name.endswith(".py"):
-                files.append(os.path.join(dirpath, name))
+        files.extend(
+            os.path.join(dirpath, name) for name in filenames if name.endswith(".py"))
     return sorted(files)
 
 
-def scan(source_root: str) -> Dict[str, Any]:
+def scan(source_root: str) -> dict[str, Any]:
     """Scan ``source_root`` and return the deterministic API-surface object."""
     source_root = os.path.abspath(source_root)
-    endpoints: List[Dict[str, Any]] = []
-    remote_methods: List[Dict[str, Any]] = []
-    static_handlers: List[Dict[str, Any]] = []
-    notifications: List[Dict[str, Any]] = []
-    router_routes: List[Dict[str, Any]] = []
+    endpoints: list[dict[str, Any]] = []
+    remote_methods: list[dict[str, Any]] = []
+    static_handlers: list[dict[str, Any]] = []
+    notifications: list[dict[str, Any]] = []
+    router_routes: list[dict[str, Any]] = []
 
     for path in _iter_py_files(source_root):
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 source = fh.read()
         except (OSError, UnicodeDecodeError):
             continue
@@ -83,7 +82,7 @@ def scan(source_root: str) -> Dict[str, Any]:
         router_routes.extend(r.to_dict() for r in v.router_routes)
 
     # JSON-RPC methods: flatten every rpc method from every endpoint.
-    rpc_seen: Dict[str, Dict[str, Any]] = {}
+    rpc_seen: dict[str, dict[str, Any]] = {}
     for e in endpoints:
         for m in e["jsonrpc_methods"]:
             if m in ("", ex.DYNAMIC):
@@ -132,16 +131,16 @@ def scan(source_root: str) -> Dict[str, Any]:
     }
 
 
-def _dedup_notifications(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    seen: Dict[str, Dict[str, Any]] = {}
+def _dedup_notifications(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: dict[str, dict[str, Any]] = {}
     for n in items:
         if n["name"] not in seen:
             seen[n["name"]] = n
     return sorted(seen.values(), key=lambda x: x["name"])
 
 
-def _dedup_router_routes(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    seen: Dict[str, Dict[str, Any]] = {}
+def _dedup_router_routes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: dict[str, dict[str, Any]] = {}
     for r in items:
         key = f"{r['kind']}:{r['path']}"
         if key not in seen:

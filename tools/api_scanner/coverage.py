@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Set
+from typing import Any
 
 
 def _norm_path(path: str) -> str:
@@ -10,7 +10,7 @@ def _norm_path(path: str) -> str:
     return path.rstrip("/") if path not in ("/", "") else path
 
 
-def _baseline_endpoint_paths(baseline: Dict[str, Any]) -> Set[str]:
+def _baseline_endpoint_paths(baseline: dict[str, Any]) -> set[str]:
     # Skip <dynamic> entries: runtime-registered variable paths (Klippy-proxied)
     # that cannot be matched statically; they are not part of the achievable surface.
     return {
@@ -21,15 +21,15 @@ def _baseline_endpoint_paths(baseline: Dict[str, Any]) -> Set[str]:
     }
 
 
-def _baseline_jsonrpc_methods(baseline: Dict[str, Any]) -> Set[str]:
+def _baseline_jsonrpc_methods(baseline: dict[str, Any]) -> set[str]:
     return {m["method"] for m in baseline.get("jsonrpc_methods", [])}
 
 
-def _baseline_notification_names(baseline: Dict[str, Any]) -> Set[str]:
+def _baseline_notification_names(baseline: dict[str, Any]) -> set[str]:
     return {n["name"] for n in baseline.get("notifications", [])}
 
 
-def _baseline_router_routes(baseline: Dict[str, Any]) -> Set[str]:
+def _baseline_router_routes(baseline: dict[str, Any]) -> set[str]:
     return {
         _norm_path(r["path"])
         for r in baseline.get("router_routes", [])
@@ -37,11 +37,11 @@ def _baseline_router_routes(baseline: Dict[str, Any]) -> Set[str]:
     }
 
 
-def _phobos_endpoint_paths(phobos: Dict[str, Any]) -> Set[str]:
+def _phobos_endpoint_paths(phobos: dict[str, Any]) -> set[str]:
     return {_norm_path(e["path"]) for e in phobos.get("endpoints", [])}
 
 
-def _phobos_jsonrpc_methods(phobos: Dict[str, Any]) -> Set[str]:
+def _phobos_jsonrpc_methods(phobos: dict[str, Any]) -> set[str]:
     # phobos dump has a flat list of method name strings
     raw = phobos.get("jsonrpc_methods", [])
     if raw and isinstance(raw[0], str):
@@ -50,14 +50,14 @@ def _phobos_jsonrpc_methods(phobos: Dict[str, Any]) -> Set[str]:
     return {m["method"] for m in raw}
 
 
-def _phobos_notification_names(phobos: Dict[str, Any]) -> Set[str]:
+def _phobos_notification_names(phobos: dict[str, Any]) -> set[str]:
     raw = phobos.get("notifications", [])
     if raw and isinstance(raw[0], str):
         return set(raw)
     return {n["name"] for n in raw}
 
 
-def _phobos_router_routes(phobos: Dict[str, Any]) -> Set[str]:
+def _phobos_router_routes(phobos: dict[str, Any]) -> set[str]:
     raw = phobos.get("router_routes", [])
     if raw and isinstance(raw[0], str):
         return {_norm_path(r) for r in raw}
@@ -65,9 +65,9 @@ def _phobos_router_routes(phobos: Dict[str, Any]) -> Set[str]:
 
 
 def compute_coverage(
-    baseline: Dict[str, Any],
-    phobos: Dict[str, Any],
-) -> Dict[str, Any]:
+    baseline: dict[str, Any],
+    phobos: dict[str, Any],
+) -> dict[str, Any]:
     """Return a coverage report dict.
 
     Keys:
@@ -87,7 +87,7 @@ def compute_coverage(
     p_notif = _phobos_notification_names(phobos)
     p_routes = _phobos_router_routes(phobos)
 
-    def cat(b: Set[str], p: Set[str]) -> Dict[str, Any]:
+    def cat(b: set[str], p: set[str]) -> dict[str, Any]:
         covered = b & p
         missing = sorted(b - p)
         return {
@@ -116,13 +116,13 @@ def compute_coverage(
     }
 
 
-def format_summary(report: Dict[str, Any]) -> str:
+def format_summary(report: dict[str, Any]) -> str:
     """One-line summary like the spec."""
     ep = report["endpoints"]
     jrpc = report["jsonrpc_methods"]
     notif = report["notifications"]
 
-    def pct(cat: Dict[str, Any]) -> str:
+    def pct(cat: dict[str, Any]) -> str:
         t = cat["total"]
         c = cat["covered"]
         p = (c / t * 100) if t > 0 else 0.0
@@ -136,9 +136,9 @@ def format_summary(report: Dict[str, Any]) -> str:
     )
 
 
-def format_missing(report: Dict[str, Any]) -> str:
+def format_missing(report: dict[str, Any]) -> str:
     """Multi-line MISSING section."""
-    lines: List[str] = []
+    lines: list[str] = []
     for category, key in (
         ("endpoints", "endpoints"),
         ("jsonrpc_methods", "jsonrpc_methods"),
@@ -148,6 +148,5 @@ def format_missing(report: Dict[str, Any]) -> str:
         missing = report[key]["missing"]
         if missing:
             lines.append(f"\nMISSING {category} ({len(missing)}):")
-            for item in missing:
-                lines.append(f"  - {item}")
+            lines.extend(f"  - {item}" for item in missing)
     return "\n".join(lines)

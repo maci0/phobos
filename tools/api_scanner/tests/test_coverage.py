@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 
-
-from api_scanner.coverage import compute_coverage, format_summary, format_missing
 from api_scanner import __main__ as cli
-
+from api_scanner.coverage import compute_coverage, format_missing, format_summary
 
 # ---------------------------------------------------------------------------
 # Fixtures

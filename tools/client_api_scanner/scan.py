@@ -128,7 +128,7 @@ def _args(call, args_field):
             if ch.type in ("arguments", "argument_list"):
                 a = ch
                 break
-    return [c for c in a.named_children] if a else []
+    return list(a.named_children) if a else []
 
 
 def _scan(spec, code, base_line, file_rel, out):

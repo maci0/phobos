@@ -239,8 +239,7 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
         "| " + " | ".join(headers) + " |",
         "|" + "|".join("---" for _ in headers) + "|",
     ]
-    for r in rows:
-        out.append("| " + " | ".join(_md_escape(c) for c in r) + " |")
+    out.extend("| " + " | ".join(_md_escape(c) for c in r) + " |" for r in rows)
     return "\n".join(out)
 
 

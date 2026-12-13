@@ -11,21 +11,23 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict
+from typing import Any
 
-from . import coverage as cov_module, differ, scanner, table as table_module
+from . import coverage as cov_module
+from . import differ, scanner
+from . import table as table_module
 
 DEFAULT_SOURCE = "vendor/moonraker/moonraker"
 DEFAULT_BASELINE = "api/api_surface.json"
 
 
-def _dump(obj: Dict[str, Any]) -> str:
+def _dump(obj: dict[str, Any]) -> str:
     # sort_keys for stable key order; the lists are already sorted by scanner.
     return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def _load(path: str) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
+def _load(path: str) -> dict[str, Any]:
+    with open(path, encoding="utf-8") as fh:
         return json.load(fh)
 
 
@@ -98,7 +100,7 @@ def cmd_table(args: argparse.Namespace) -> int:
         if not os.path.isfile(args.output):
             sys.stderr.write(f"{args.output} not found; run `table --output {args.output}`\n")
             return 1
-        with open(args.output, "r", encoding="utf-8") as fh:
+        with open(args.output, encoding="utf-8") as fh:
             current = fh.read()
         if current != rendered:
             sys.stderr.write(

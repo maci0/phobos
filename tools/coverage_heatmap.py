@@ -10,13 +10,12 @@ from __future__ import annotations
 import json
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Set
-
+from typing import Any
 
 # --- Implementation depth scores per component (0.0–1.0) ---
 # These reflect how much of the component's internals are actually implemented,
 # not just the API surface shapes.
-DEPTH_SCORES: Dict[str, float] = {
+DEPTH_SCORES: dict[str, float] = {
     # Fully implemented — real internals, production-ready
     "authorization": 0.95,
     "database": 0.95,
@@ -56,7 +55,7 @@ DEPTH_SCORES: Dict[str, float] = {
 }
 
 
-def load_json(path: str) -> Dict[str, Any]:
+def load_json(path: str) -> dict[str, Any]:
     with open(path) as f:
         return json.load(f)
 
@@ -65,18 +64,18 @@ def norm_path(path: str) -> str:
     return path.rstrip("/") if path not in ("/", "") else path
 
 
-def phobos_endpoint_set(phobos: Dict[str, Any]) -> Set[str]:
+def phobos_endpoint_set(phobos: dict[str, Any]) -> set[str]:
     return {norm_path(e["path"]) for e in phobos.get("endpoints", [])}
 
 
-def phobos_method_set(phobos: Dict[str, Any]) -> Set[str]:
+def phobos_method_set(phobos: dict[str, Any]) -> set[str]:
     raw = phobos.get("jsonrpc_methods", [])
     if raw and isinstance(raw[0], str):
         return set(raw)
     return {m["method"] for m in raw}
 
 
-def phobos_notification_set(phobos: Dict[str, Any]) -> Set[str]:
+def phobos_notification_set(phobos: dict[str, Any]) -> set[str]:
     raw = phobos.get("notifications", [])
     if raw and isinstance(raw[0], str):
         return set(raw)
@@ -84,16 +83,16 @@ def phobos_notification_set(phobos: Dict[str, Any]) -> Set[str]:
 
 
 def build_component_report(
-    baseline: Dict[str, Any],
-    phobos: Dict[str, Any],
-) -> List[Dict[str, Any]]:
+    baseline: dict[str, Any],
+    phobos: dict[str, Any],
+) -> list[dict[str, Any]]:
     """Build per-component coverage + depth report."""
     p_ep = phobos_endpoint_set(phobos)
     p_methods = phobos_method_set(phobos)
     p_notifs = phobos_notification_set(phobos)
 
     # Group baseline data by component
-    comps: Dict[str, Dict[str, Any]] = defaultdict(lambda: {
+    comps: dict[str, dict[str, Any]] = defaultdict(lambda: {
         "endpoints": [],
         "methods": set(),
         "notifications": [],
@@ -118,7 +117,7 @@ def build_component_report(
         comps[c]["notifications"].append(n["name"])
 
     # Compute coverage per component
-    report: List[Dict[str, Any]] = []
+    report: list[dict[str, Any]] = []
     for cname in sorted(comps.keys()):
         c = comps[cname]
         total_ep = len(c["endpoints"])
@@ -153,7 +152,7 @@ def build_component_report(
     return report
 
 
-def compute_weighted_progress(report: List[Dict[str, Any]]) -> float:
+def compute_weighted_progress(report: list[dict[str, Any]]) -> float:
     """Weighted average: each component weighted by its item count from baseline."""
     total_weight = sum(r["total_items"] for r in report)
     if total_weight == 0:
@@ -162,7 +161,7 @@ def compute_weighted_progress(report: List[Dict[str, Any]]) -> float:
     return (weighted_sum / total_weight) * 100.0
 
 
-def format_heatmap_markdown(report: List[Dict[str, Any]], overall_pct: float) -> str:
+def format_heatmap_markdown(report: list[dict[str, Any]], overall_pct: float) -> str:
     """Generate a markdown heatmap table."""
     lines = []
     lines.append("## API Coverage Heatmap\n")
@@ -207,7 +206,7 @@ def format_heatmap_markdown(report: List[Dict[str, Any]], overall_pct: float) ->
     return "\n".join(lines)
 
 
-def compute_progress(report: List[Dict[str, Any]]) -> float:
+def compute_progress(report: list[dict[str, Any]]) -> float:
     return compute_weighted_progress(report)
 
 

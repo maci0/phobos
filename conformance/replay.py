@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Dependencies (checked lazily, after argument parsing)
@@ -47,8 +47,8 @@ def _require_deps() -> tuple:
     global httpx, ws_connect
     try:
         # Availability probe only: the client symbols below are what run.
-        import websockets  # noqa: F401
         import httpx as _httpx
+        import websockets  # noqa: F401
         from websockets.asyncio.client import connect as _ws_connect
     except ImportError:
         print(_MISSING_DEPS, file=sys.stderr)
@@ -61,7 +61,7 @@ def _require_deps() -> tuple:
 # §8a Normalization manifest
 # ===========================================================================
 
-MANIFEST: List[Dict[str, Any]] = [
+MANIFEST: list[dict[str, Any]] = [
     # --- server.connection.identify ---
     {"method": "server.connection.identify", "field": "connection_id", "rule": "mask"},
     # --- server.websocket.id ---
@@ -306,9 +306,8 @@ def _norm_object_compare(value: Any) -> Any:
 def normalize(obj: Any, method: str, path: str = "") -> Any:
     """Recursively normalize `obj` according to the manifest for `method`."""
     # mask on container replaces whole value with sentinel.
-    if isinstance(obj, (dict, list)):
-        if _should_apply(path, method, "mask"):
-            return "MASKED"
+    if isinstance(obj, (dict, list)) and _should_apply(path, method, "mask"):
+        return "MASKED"
 
     if isinstance(obj, dict):
         # Check for structure_compare at this path (for object-level masking).
@@ -391,7 +390,7 @@ def normalized_equal(golden: Any, phobos: Any, method: str) -> bool:
         return False
 
 
-def _extract_method(req: Dict) -> str:
+def _extract_method(req: dict) -> str:
     """Extract the JSON-RPC method name from a request dict."""
     if "method" in req:
         return req["method"]
@@ -410,7 +409,7 @@ class PhobosRunner:
         self.binary = binary
         self.port = port
         self.workdir = workdir
-        self.proc: Optional[subprocess.Popen] = None
+        self.proc: subprocess.Popen | None = None
 
     def start(self) -> None:
         """Write config, start phobos, wait for it to accept and stabilize."""
@@ -490,16 +489,16 @@ class PhobosRunner:
 class ReplayEngine:
     """Replays a golden capture stream against phobos and asserts equality."""
 
-    def __init__(self, port: int, golden_stream: List[Dict], verbose: bool = False):
+    def __init__(self, port: int, golden_stream: list[dict], verbose: bool = False):
         self.port = port
         self.golden_stream = golden_stream
         self.verbose = verbose
-        self.failures: List[str] = []
+        self.failures: list[str] = []
 
     async def replay(self) -> bool:
         """Replay all events; return True if all pass."""
         ws_conn = None
-        ws_notifications: List[Dict] = []
+        ws_notifications: list[dict] = []
 
         async def ws_recv_response(ws):
             """Recv from ws until we get a JSON-RPC response (has "id").
@@ -527,7 +526,7 @@ class ReplayEngine:
                     msg = json.loads(raw)
                     if "method" in msg and "id" not in msg:
                         ws_notifications.append(msg)
-                except (asyncio.TimeoutError, Exception):
+                except (TimeoutError, Exception):
                     break
 
         idx = 0
@@ -637,8 +636,8 @@ class ReplayEngine:
             # Check that golden events are a subset (phobos may emit extra
             # notifications that were not captured in the golden window, e.g.
             # notify_klippy_disconnected).
-            golden_names = sorted(set(n.get("method", "") for n in golden_notifs))
-            phobos_names = sorted(set(n.get("method", "") for n in ws_notifications))
+            golden_names = sorted({n.get("method", "") for n in golden_notifs})
+            phobos_names = sorted({n.get("method", "") for n in ws_notifications})
             missing = [n for n in golden_names if n not in phobos_names]
             if missing:
                 self.failures.append(

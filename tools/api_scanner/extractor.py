@@ -264,7 +264,7 @@ def _flag_names(node: ts.Node) -> list[str]:
                 value = _decode_string(child) if child.type == "string" else None
                 names.append(value.upper() if value else DYNAMIC)
         elif n.type == "parenthesized_expression":
-            inner = [c for c in n.named_children]
+            inner = list(n.named_children)
             if len(inner) == 1:
                 visit(inner[0])
             else:
