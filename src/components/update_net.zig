@@ -90,7 +90,10 @@ pub const Target = struct {
 
     pub fn open(alloc: Allocator, io: Io, path: []const u8, environment: ?*const std.process.Environ.Map) !Target {
         const home: ?[]const u8 = if (environment) |env| env.get("HOME") else null;
-        const expanded = host_mod.expandHome(alloc, path, home) catch return error.InvalidPath;
+        // Accept "~<sep>..." as well as "~/...": POSIX configs keep '/' for
+        // Moonraker parity, a Windows-written config uses Dir.path.sep.
+        const home_rhs: ?[]const u8 = if (path.len >= 2 and path[0] == '~' and (path[1] == '/' or path[1] == std.Io.Dir.path.sep)) path[2..] else null;
+        const expanded = if (home_rhs) |rhs| try std.Io.Dir.path.join(alloc, &.{ home orelse return error.InvalidPath, rhs }) else host_mod.expandHome(alloc, path, home) catch return error.InvalidPath;
         const resolved = hostPath(alloc, io, expanded, forge_x_chroot) catch try Dir.cwd().realPathFileAlloc(io, expanded, alloc);
         const name = std.Io.Dir.path.basename(resolved);
         const parent_path = std.Io.Dir.path.dirname(resolved) orelse return error.InvalidPath;

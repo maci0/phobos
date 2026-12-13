@@ -954,6 +954,10 @@ fn boolWord(value: bool) []const u8 {
     return if (value) "True" else "False";
 }
 fn expandedPath(a: Allocator, path: []const u8, datadir: []const u8, home: []const u8) ![]const u8 {
+    // Accept both "~/..." (POSIX configs, Moonraker parity) and "~<sep>..."
+    // so a Windows-written config expands instead of resolving under datadir.
+    if (path.len >= 2 and path[0] == '~' and (path[1] == '/' or path[1] == std.Io.Dir.path.sep)) return std.Io.Dir.path.join(a, &.{ home, path[2..] });
+    if (std.mem.eql(u8, path, "~")) return try a.dupe(u8, home);
     const expanded = try host_mod.expandHome(a, path, home);
     if (!std.mem.eql(u8, expanded, path)) return expanded;
     return std.Io.Dir.path.resolveAlloc(a, &.{ datadir, path });

@@ -665,10 +665,22 @@ pub const App = struct {
             // dirs and a crashed run's stale dir is skipped, not reused.
             // TMPDIR override: a relative or missing value falls back to
             // /tmp (the historical default) rather than failing startup.
-            const base = if (tmpdir) |td| (if (td.len > 0 and std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/\\") else "/tmp") else "/tmp";
+            // Join with the platform separator (Dir.path.sep) instead of a
+            // hardcoded '/': TMPDIR on Windows uses '\\', and the fallback
+            // root is built from sep too so the scratch path stays native.
+            const default_tmp = comptime blk: {
+                var buf: [64]u8 = undefined;
+                buf[0] = std.Io.Dir.path.sep;
+                buf[1] = 't';
+                buf[2] = 'm';
+                buf[3] = 'p';
+                break :blk buf[0..4].*;
+            };
+            const fallback_tmp: []const u8 = &default_tmp;
+            const base = if (tmpdir) |td| (if (td.len > 0 and std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/\\") else fallback_tmp) else fallback_tmp;
             var suffix: u32 = 0;
             while (suffix < 1000) : (suffix += 1) {
-                const dd_tmp = try std.mem.print(&dd_buf, "{s}/phobos-data-{d}", .{ base, suffix });
+                const dd_tmp = try std.mem.print(&dd_buf, "{s}{c}phobos-data-{d}", .{ base, std.Io.Dir.path.sep, suffix });
                 std.Io.Dir.cwd().createDirPath(aio, dd_tmp) catch |err| switch (err) {
                     error.PathAlreadyExists => continue,
                     else => return err,

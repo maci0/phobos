@@ -610,11 +610,14 @@ fn backupFilenameValid(filename: []const u8) bool {
 /// restore point by accident.
 fn backupFileExists(io: std.Io, dir_path: []const u8, filename: []const u8, alloc: std.mem.Allocator) !bool {
     const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
+    defer alloc.free(path);
     // `Dir.statFile` stats one leaf name in a directory; split the
     // joined path so it works for relative and absolute backup dirs.
-    const sep = std.mem.findScalarLast(u8, path, '/') orelse return error.InvalidPath;
-    const parent = if (sep == 0) "/" else path[0..sep];
-    const leaf = path[sep + 1 ..];
+    // Use the platform separator (Dir.path.dirname/basename) rather
+    // than a hardcoded '/': on Windows the joined path uses '\\' and a
+    // '/' search misses the split or mangles a root-relative parent.
+    const parent = std.Io.Dir.path.dirname(path) orelse return error.InvalidPath;
+    const leaf = std.Io.Dir.path.basename(path);
     if (leaf.len == 0) return error.InvalidPath;
     var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
