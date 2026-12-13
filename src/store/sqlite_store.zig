@@ -200,6 +200,27 @@ pub const SqliteStore = struct {
             if (kept != total)
                 std.log.warn("namespace_store schema migration dropped {d} empty/invalid row(s) of {d}; remaining rows kept", .{ total - kept, total });
         }
+        // Moonraker's job_totals declares PRIMARY KEY(provider,field,
+        // instance_id), whose autoindex leads with provider — the column
+        // totalsFromTable filters on. A PK-less variant (older/hand-made
+        // schema) has no such index, so that lookup scans the table.
+        // Add a plain (non-unique) index there: it cannot fail on legacy
+        // duplicate rows the way a UNIQUE index could block open, and
+        // IF NOT EXISTS keeps it idempotent/reversible (DROP INDEX).
+        if (try self.hasTable("job_totals")) {
+            const totals_cols = try tableColumnsIn(&self, "main", "job_totals");
+            defer freeColumnNames(totals_cols);
+            const has_provider_field = containsStr(totals_cols, "provider") and containsStr(totals_cols, "field");
+            var has_pk_index = false;
+            {
+                const stmt = try self.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='job_totals' AND name='sqlite_autoindex_job_totals_1' LIMIT 1");
+                defer _ = c.sqlite3_finalize(stmt);
+                has_pk_index = c.sqlite3_step(stmt) == c.SQLITE_ROW;
+            }
+            if (has_provider_field and !has_pk_index) {
+                try self.execSql("CREATE INDEX IF NOT EXISTS idx_job_totals_provider_field ON job_totals (provider, field);");
+            }
+        }
         return self;
     }
 
@@ -422,15 +443,42 @@ pub const SqliteStore = struct {
         };
     }
 
+    /// Write transaction for a dotted read-modify-write: rmw_lock
+    /// serializes this process's threads, but the read (getRecord) and
+    /// the write (putRecordRaw) are separate statements — without
+    /// BEGIN IMMEDIATE a second connection/process interleaving between
+    /// them loses an update silently (e.g. two daemons sharing one
+    /// moonraker-sql.db), and a failure after the read leaves the
+    /// half-applied path change unrolled. IMMEDIATE takes the RESERVED
+    /// lock up front so the competing writer blocks on busy_timeout
+    /// instead of interleaving. Callers must hold no transaction
+    /// already (deleteAllHistoryJobs/restoreDatabase manage their own).
+    fn beginWriteTx(self: *SqliteStore) Error!void {
+        try self.execSql("BEGIN IMMEDIATE");
+    }
+    fn rollbackWriteTx(self: *SqliteStore) void {
+        self.execSql("ROLLBACK") catch |err|
+            std.log.warn("write transaction rollback failed: {}", .{err});
+    }
+
     pub fn insertItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
         const pk = try ds.parseKey(key);
         const segs = pk.slice();
         self.lockRmw();
         defer self.unlockRmw();
+        // Single-segment insert is a blind REPLACE (no read), so it needs
+        // no transaction; a dotted insert reads the record first.
+        if (segs.len <= 1) {
+            try self.putRecordRaw(namespace, segs[0], try encodeRecord(arena, value));
+            return;
+        }
+        try self.beginWriteTx();
+        errdefer self.rollbackWriteTx();
         var record: json.Value = .null;
         if (segs.len > 1) record = (try self.getRecord(arena, namespace, segs[0])) orelse .{ .object = .empty };
         const new_record = try ds.insertPath(arena, record, segs[1..], value);
         try self.putRecordRaw(namespace, segs[0], try encodeRecord(arena, new_record));
+        try self.execSql("COMMIT");
     }
 
     pub fn updateItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
@@ -438,9 +486,12 @@ pub const SqliteStore = struct {
         const segs = pk.slice();
         self.lockRmw();
         defer self.unlockRmw();
+        try self.beginWriteTx();
+        errdefer self.rollbackWriteTx();
         const record = (try self.getRecord(arena, namespace, segs[0])) orelse return Error.KeyNotFound;
         const new_record = try ds.updatePath(arena, record, segs[1..], value);
         try self.putRecordRaw(namespace, segs[0], try encodeRecord(arena, new_record));
+        try self.execSql("COMMIT");
     }
 
     pub fn deleteItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
@@ -448,12 +499,10 @@ pub const SqliteStore = struct {
         const segs = pk.slice();
         self.lockRmw();
         defer self.unlockRmw();
-        const migrated_history = std.mem.eql(u8, namespace, "history") or std.mem.eql(u8, namespace, "history_totals");
-        if (migrated_history) try self.execSql("BEGIN IMMEDIATE");
-        errdefer if (migrated_history) self.execSql("ROLLBACK") catch |err|
-            std.log.warn("history deletion rollback failed: {}", .{err});
+        try self.beginWriteTx();
+        errdefer self.rollbackWriteTx();
         const removed = try self.deleteRecord(arena, namespace, segs);
-        if (migrated_history) try self.execSql("COMMIT");
+        try self.execSql("COMMIT");
         return removed;
     }
 
@@ -2165,6 +2214,90 @@ test "SqliteStore: deleting the last shadow field cannot restore its migrated ro
     _ = try s.deleteItem(a, "history", "000001.only");
     try testing.expect((try s.getItem(a, "history", "000001")) == null);
     try testing.expect((try s.historyJobFromTable(a, "000001")) == null);
+}
+
+test "SqliteStore: PK-less job_totals gains provider index on open" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
+    {
+        var legacy = try SqliteStore.open(io, path);
+        try legacy.execSql(
+            \\CREATE TABLE job_totals (provider TEXT, field TEXT, maximum REAL, total REAL);
+            \\INSERT INTO job_totals VALUES ('history','total_jobs',NULL,9), ('history','total_jobs',NULL,9), ('other','reading',NULL,99);
+        );
+        legacy.deinit();
+    }
+    var s = try SqliteStore.open(io, path);
+    defer s.deinit();
+    {
+        const stmt = try s.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_job_totals_provider_field'");
+        defer _ = c.sqlite3_finalize(stmt);
+        try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const totals = try s.totalsFromTable(a);
+        try testing.expectEqual(@as(f64, 9), totals.object.get("totals").?.object.get("total_jobs").?.float);
+    }
+    s.deinit();
+    var s2 = try SqliteStore.open(io, path);
+    defer s2.deinit();
+}
+
+test "SqliteStore: concurrent dotted write does not lose a committed update" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
+    var conn1 = try SqliteStore.open(io, path);
+    defer conn1.deinit();
+    var conn2 = try SqliteStore.open(io, path);
+    defer conn2.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try conn1.insertItem(a, "test", "rec", .{ .object = .empty });
+    try conn1.insertItem(a, "test", "rec.x", .{ .integer = 1 });
+    try conn2.execSql("BEGIN IMMEDIATE;");
+    try conn2.execSql("UPDATE namespace_store SET value=x'7b2278223a312c2279223a327d' WHERE namespace='test' AND key='rec';");
+    const done = struct {
+        var flag: std.atomic.Value(bool) = .init(false);
+    };
+    const Worker = struct {
+        store: *SqliteStore,
+        alloc: std.mem.Allocator,
+        fn run(w: @This()) void {
+            w.store.insertItem(w.alloc, "test", "rec.z", .{ .integer = 3 }) catch {};
+            done.flag.store(true, .release);
+        }
+    };
+    const th = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Worker.run, .{Worker{ .store = &conn1, .alloc = a }});
+    var spins: usize = 0;
+    while (!done.flag.load(.acquire) and spins < 20000) : (spins += 1) {
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(!done.flag.load(.acquire));
+    try conn2.execSql("COMMIT;");
+    th.join();
+    try testing.expect(done.flag.load(.acquire));
+    const rec = (try conn1.getItem(a, "test", "rec")).?.object;
+    try testing.expectEqual(@as(i64, 1), rec.get("x").?.integer);
+    try testing.expectEqual(@as(i64, 2), rec.get("y").?.integer);
+    try testing.expectEqual(@as(i64, 3), rec.get("z").?.integer);
 }
 
 test "SqliteStore: migrated totals stay visible and mutations preserve other fields" {

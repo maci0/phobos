@@ -1190,7 +1190,10 @@ test "handleDeleteItem: removes key and returns removed value" {
     var ctx = makeCtx(&mem);
 
     const ns = try mem.getOrCreateNs("delns");
-    try ns.data.put(mem.alloc, try mem.alloc.dupe(u8, "k"), .{ .string = "removed_val" });
+    // Dupe the value like MemStore.put does: vtDeleteItem frees the stored
+    // value, and freeing the comptime literal itself corrupts the merged
+    // expected-string literal below (arena forwards the foreign free).
+    try ns.data.put(mem.alloc, try mem.alloc.dupe(u8, "k"), .{ .string = try mem.alloc.dupe(u8, "removed_val") });
 
     const del_params = try mkParams(a, "{\"namespace\":\"delns\",\"key\":\"k\"}");
     const del_result = try handleDeleteItem(@ptrCast(&ctx), del_params, a);
