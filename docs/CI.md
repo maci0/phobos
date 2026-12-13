@@ -55,7 +55,11 @@ the CLI schema, release asset names, ZIP metadata and the `v<VERSION>` tag all
 derive from it, and the tag check below refuses a mismatch. Pre-1.0, minor
 bumps may carry breaking changes (v0.6.0 changed `--version` text, CLI error
 shape and raised the minimum Zig to 0.17.1); patch releases are bugfixes only.
-Breaking changes must be named in the release notes. Support policy: only the
+Breaking changes must be named in the release notes. The notes' commit
+count must match history at tag time (gated by
+`test_current_notes_commit_count_matches_history`), and every versioned
+`README.md` install example must name the current version (gated by
+`test_current_version_notes_and_readme_agree`). Support policy: only the
 latest release is supported; security fixes land in a new patch release, not
 by amending a published one.
 

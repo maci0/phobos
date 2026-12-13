@@ -156,6 +156,15 @@ def test_current_version_notes_and_readme_agree() -> None:
     readme = (root / "README.md").read_text()
     assert f"[v{version}](docs/releases/v{version}.md)" in readme
     assert f"phobos-v{version}-" in readme
+    # Every versioned download/install example must name the current
+    # version: a bump that refreshes the header link but leaves an old
+    # URL or on-printer path ships a download that 404s or runs stale.
+    stale = re.findall(r"phobos-v\d+\.\d+\.\d+", readme)
+    assert stale, "README must carry a versioned install example"
+    assert all(s == f"phobos-v{version}" for s in stale), stale
+    urls = re.findall(r"releases/download/(v\d+\.\d+\.\d+)/", readme)
+    assert urls, "README must carry a versioned download URL"
+    assert all(u == f"v{version}" for u in urls), urls
     todo = (root / "TODO.md").read_text()
     assert f"[v{version}](docs/releases/v{version}.md)" in todo
 
