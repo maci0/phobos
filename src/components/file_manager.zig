@@ -3870,6 +3870,24 @@ test "fuzz file observer: bounded native event decoding and coalescing" {
             try observer.consume(&.{});
             var bytes: [512]u8 = undefined;
             smith.bytesWithHash(&bytes, 0);
+            // Half the iterations forge a well-formed record for the live
+            // watch so consume/process/queue/flush actually run; pure
+            // random bytes almost never pass Event.take + watch lookup.
+            if (smith.value(bool) and observer.watch_count > 0 and bytes.len >= 32) {
+                std.mem.writeInt(u32, bytes[0..4], @bitCast(observer.watches[0].wd), .native);
+                const masks = [_]u32{ file_observer.linux.IN.CREATE, file_observer.linux.IN.MODIFY, file_observer.linux.IN.DELETE, file_observer.linux.IN.CLOSE_WRITE, file_observer.linux.IN.MOVED_FROM, file_observer.linux.IN.MOVED_TO, file_observer.linux.IN.CREATE | file_observer.linux.IN.ISDIR };
+                std.mem.writeInt(u32, bytes[4..8], masks[smith.valueWithHash(u8, 9) % masks.len], .native);
+                const name_len: u16 = @intCast(@min(bytes.len - @sizeOf(file_observer.linux.inotify_event), 32));
+                std.mem.writeInt(u32, bytes[12..16], name_len, .native);
+                if (name_len > 0) {
+                    bytes[@sizeOf(file_observer.linux.inotify_event) + name_len - 1] = 0;
+                    std.mem.replaceScalar(u8, bytes[@sizeOf(file_observer.linux.inotify_event) .. @sizeOf(file_observer.linux.inotify_event) + name_len - 1], '/', '_');
+                }
+                observer.consume(&bytes) catch |err| switch (err) {
+                    error.InvalidEvent, error.ObserverOverflow, error.ObserverWatchLimit, error.ObserverPendingLimit, error.ObserverPathLimit => {},
+                    else => return err,
+                };
+            }
             const data = &bytes;
             var input: []const u8 = data;
             while (file_observer.Event.take(&input) catch null) |event| {

@@ -154,3 +154,34 @@ test "fuzz print scripts retain filename escaping" {
         }
     }.run, .{});
 }
+
+test "fuzz print filename sanitizer escapes backslashes before quotes" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [64]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const alloc = std.testing.allocator;
+            const sanitized = try sanitizePrintFilename(alloc, &bytes);
+            defer alloc.free(sanitized);
+            // Pair assertion: unescaping sanitized must reproduce the input
+            // minus one leading slash — a quote-escape-order bug breaks this
+            // even when the output still looks plausible.
+            const stripped = if (std.mem.startsWith(u8, &bytes, "/")) bytes[1..] else &bytes;
+            var roundtrip: [128]u8 = undefined;
+            var out: usize = 0;
+            var i: usize = 0;
+            while (i < sanitized.len) {
+                if (sanitized[i] == '\\' and i + 1 < sanitized.len) {
+                    roundtrip[out] = sanitized[i + 1];
+                    out += 1;
+                    i += 2;
+                } else {
+                    roundtrip[out] = sanitized[i];
+                    out += 1;
+                    i += 1;
+                }
+            }
+            try std.testing.expectEqualSlices(u8, stripped, roundtrip[0..out]);
+        }
+    }.run, .{});
+}

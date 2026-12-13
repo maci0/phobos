@@ -533,3 +533,45 @@ test "file observer: event decoder rejects truncated names and headers" {
     try testing.expect(!inside("dir", "directory/a"));
 }
 
+// Structure-aware harness colocated with the decoder it covers: half the
+// iterations build a well-formed inotify record (optionally lying about its
+// length/name) so `Event.take` success paths and invariants are reached,
+// not only rejection of random bytes. Names/masks are filesystem-derived
+// (untrusted uploads choose them), so a crash here is remotely reachable.
+test "fuzz file observer event decoding never crashes and stays bounded" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const testing = std.testing;
+            var bytes: [512]u8 = undefined;
+            const len = smith.valueRangeAtMostWithHash(u16, 0, bytes.len, 0);
+            smith.bytesWithHash(bytes[0..len], 1);
+            if (smith.value(bool) and len >= @sizeOf(linux.inotify_event)) {
+                std.mem.writeInt(u32, bytes[0..4], 1, .native);
+                const name_len: u16 = @intCast(@min(len - @sizeOf(linux.inotify_event), 64));
+                std.mem.writeInt(u32, bytes[12..16], name_len, .native);
+                if (name_len > 0) {
+                    bytes[@sizeOf(linux.inotify_event) + name_len - 1] = 0;
+                    std.mem.replaceScalar(u8, bytes[@sizeOf(linux.inotify_event) .. @sizeOf(linux.inotify_event) + name_len - 1], '/', '_');
+                }
+            }
+            var input: []const u8 = bytes[0..len];
+            var consumed: usize = 0;
+            while (true) {
+                const before = input.len;
+                const event = Event.take(&input) catch |err| {
+                    try testing.expectEqual(error.InvalidEvent, err);
+                    return;
+                };
+                if (event == null) {
+                    try testing.expectEqual(@as(usize, 0), input.len);
+                    break;
+                }
+                consumed += before - input.len;
+                try testing.expect(event.?.name.len <= 255);
+                try testing.expect(std.mem.findScalar(u8, event.?.name, 0) == null);
+                try testing.expect(std.mem.findScalar(u8, event.?.name, '/') == null);
+                try testing.expect(consumed <= len);
+            }
+        }
+    }.run, .{});
+}
