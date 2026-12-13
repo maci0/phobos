@@ -334,8 +334,7 @@ pub const PowerCtx = struct {
                 var template = try templates.Template.init(self.gpa, source);
                 template.deinit();
             };
-            const services = cfg.get(section, "bound_services") orelse "";
-            const service = cfg.get(section, "bound_service") orelse "";
+            const services = cfg.get(section, "bound_service") orelse cfg.get(section, "bound_services") orelse "";
             try self.addDevice(.{
                 .name = name,
                 .type_str = kind,
@@ -350,7 +349,7 @@ pub const PowerCtx = struct {
                 .off_when_shutdown = try configBool(cfg, section, "off_when_shutdown", false),
                 .off_when_shutdown_delay = shutdown_delay,
                 .on_when_job_queued = try configBool(cfg, section, if (cfg.get(section, "on_when_upload_queued") != null) "on_when_upload_queued" else "on_when_job_queued", false),
-                .bound_services = try a.print("{s},{s}", .{ services, service }),
+                .bound_services = try a.dupe(u8, services),
                 .restart_klipper_when_powered = try configBool(cfg, section, "restart_klipper_when_powered", false),
                 .restart_delay = restart_delay,
                 .restrict_action_processing = try configBool(cfg, section, "restrict_action_processing", true),
