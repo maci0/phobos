@@ -870,6 +870,17 @@ pub const SqliteStore = struct {
                 return Error.BackendError;
             }
             const dest = dest_db.?;
+            // Backups contain API keys/JWT seeds (docs/BACKUP_RESTORE.md):
+            // restrict the staging file to 0600 immediately, before the
+            // backup API writes any secrets into it. sqlite3_open_v2
+            // creates the file with umask-derived permissions (typically
+            // 0644); chmod-ing only after close (below) would leave the
+            // full secret window world-readable for the whole copy.
+            {
+                var staging = std.Io.Dir.cwd().openFile(self.io, tmp_path, .{ .mode = .write_only }) catch return Error.BackendError;
+                defer staging.close(self.io);
+                staging.setPermissions(self.io, .fromMode(0o600)) catch return Error.BackendError;
+            }
             // Close on every error path below (destOk/verifyIntegrity `try`s);
             // the success path closes explicitly and clears this guard.
             var dest_closed = false;
@@ -904,8 +915,8 @@ pub const SqliteStore = struct {
             // before the atomic rename publishes them.
             var synced = std.Io.Dir.cwd().openFile(self.io, tmp_path, .{ .mode = .write_only }) catch return Error.BackendError;
             defer synced.close(self.io);
-            // Backups contain API keys/JWT seeds (docs/BACKUP_RESTORE.md):
-            // publish 0600 regardless of umask before the rename.
+            // Re-assert 0600 before the rename (staging was already
+            // restricted above; this covers any umask/path quirk).
             synced.setPermissions(self.io, .fromMode(0o600)) catch return Error.BackendError;
             synced.sync(self.io) catch return Error.BackendError;
         }

@@ -117,7 +117,10 @@ if head == MAGIC:
             if len(payload) < byt_len:
                 fail("file-backend archive: truncated record payload")
             ns = ns_raw.decode("utf-8", "surrogateescape")
-            if "/" in ns or "\x00" in ns:
+            # Mirror FileStore.fileName: '/', '\\' (Windows-hosted tooling
+            # reading the same directory) and NUL all escape/confuse the
+            # store dir on some host, so the daemon refuses them.
+            if "/" in ns or "\\" in ns or "\x00" in ns:
                 fail(f"file-backend archive: namespace {ns!r} escapes the store dir")
             if ns in seen:
                 fail(f"file-backend archive: repeated namespace {ns!r}")
@@ -151,6 +154,16 @@ else:
         fail(f"integrity_check failed to run: {exc}")
     if rows != ["ok"]:
         fail(f"integrity_check reported problems: {rows[:3]}")
+    # Mirror SqliteStore.verifyIntegrityIn: integrity_check proves
+    # B-tree shape only. The daemon also runs foreign_key_check on the
+    # attached backup and refuses orphans before any mutation (a backup
+    # written with foreign_keys=OFF can hold them), so refuse here too.
+    try:
+        fk_rows = src.execute("PRAGMA foreign_key_check").fetchone()
+    except sqlite3.Error as exc:
+        fail(f"foreign_key_check failed to run: {exc}")
+    if fk_rows is not None:
+        fail(f"foreign_key_check reported violations: {fk_rows}; current phobos would refuse this restore")
     cols = [r[1] for r in src.execute("PRAGMA table_info(namespace_store)")]
     if cols != ["namespace", "key", "value"]:
         fail(f"namespace_store shape mismatch (columns {cols!r}); current phobos would refuse this restore")

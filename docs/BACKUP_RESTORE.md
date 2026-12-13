@@ -19,7 +19,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 | Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced, so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Neither is covered by database backup. |
 | USB device IDs cache | `misc/usb.ids` under the data directory | Downloaded snapshot published by atomic rename + file/directory fsync; re-downloadable from linux-usb.org, so loss is recoverable. **Not** covered by database backup. |
 | Job queue | persisted in the DataStore (`job_queue` namespace) | Covered by database backup; a restored queue resumes from the backed-up state, never from blank. |
-| Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` or webcam uids change after a bare-metal restore. |
+| Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` (see bare-metal step 5) or webcam uids change after a bare-metal restore. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
 
 ## Objectives
@@ -153,21 +153,30 @@ configuration files or uploaded files.
 1. Stop phobos (and Moonraker, if it also uses this data directory).
    Never run two daemons against one database.
 2. Preserve the current `moonraker-sql.db` together with any `-wal` /
-   `-shm` sidecars so the broken state remains inspectable.
-3. Move any existing `moonraker-sql.db-wal` / `-shm` sidecars aside
-   with the preserved database (step 2), then copy the chosen backup
-   over `database/moonraker-sql.db`. A backup
-   produced by the API is a checkpointed, standalone file with no
-   WAL/SHM sidecars; only a manual live copy of `moonraker-sql.db`
-   needs its matching `-wal`/`-shm` copied with it, and only while the
-   daemon is stopped (see step 2).
+   `-shm` sidecars so the broken state remains inspectable (file
+   backend: preserve the whole `database/` directory of
+   `<namespace>.json` files instead — see step 3).
+3. SQLite backend: move any existing `moonraker-sql.db-wal` / `-shm`
+   sidecars aside with the preserved database (step 2), then copy the
+   chosen backup over `database/moonraker-sql.db`. A backup produced
+   by the API is a checkpointed, standalone file with no WAL/SHM
+   sidecars; only a manual live copy of `moonraker-sql.db` needs its
+   matching `-wal`/`-shm` copied with it, and only while the daemon is
+   stopped (see step 2). File backend (`backend: file`, no `.db` file
+   exists): there is no file to copy a backup over — instead start
+   phobos once so it creates an empty `database/` directory, stop it,
+   then restore via the API (`POST /server/database/restore`, above)
+   naming the copied-in backup file, or unpack the verified archive
+   by hand only as a last resort. The API path also takes the
+   pre-restore snapshot and validates every record before mutating.
 4. Start phobos. Confirm `klippy_state: "ready"` via `/server/info`,
    then check users, temperatures and files in the UI.
 5. Recopy `<datadir>/config/`, any uploaded file roots you keep
-   (`gcodes/`, `logs/`, …), `<datadir>/moonraker.secrets` and
-   `<datadir>/moonraker.asvc` if they were not restored with the
-   database — none of them is inside a database backup, and nothing
-   regenerates `moonraker.secrets`.
+   (`gcodes/`, `logs/`, …), `<datadir>/moonraker.secrets`,
+   `<datadir>/moonraker.asvc` and `<datadir>/.moonraker.uuid` if they
+   were not restored with the database — none of them is inside a
+   database backup, and nothing regenerates `moonraker.secrets`; a
+   lost `.moonraker.uuid` mints a new one and changes webcam uids.
 
 Restoring only the `.db` file while a stale `-wal` from the broken
 database remains can resurrect unwanted state or corrupt the restore;

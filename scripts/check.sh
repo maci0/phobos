@@ -489,6 +489,29 @@ with open(os.path.join(out, "truncated-backup"), "wb") as fh:
 # must refuse it (an empty backup is not a usable restore point).
 with open(os.path.join(out, "empty-archive"), "wb") as fh:
     fh.write(b"phobos-db-backup-v1\n")
+# File-backend archive with a backslash in a namespace name: the daemon's
+# FileStore.fileName refuses it as a store-dir escape, so the verifier must.
+with open(os.path.join(out, "backslash-backup"), "wb") as fh:
+    fh.write(b"phobos-db-backup-v1\n")
+    _ns = "a\\b"
+    _payload = json.dumps({"k": 1}).encode()
+    fh.write(f"{len(_ns)} {len(_payload)}\n".encode())
+    fh.write(_ns.encode())
+    fh.write(_payload)
+# SQLite backup holding a foreign-key orphan: integrity_check passes
+# (B-tree shape is fine) but the daemon's restore also runs
+# foreign_key_check and refuses it, so the verifier must too.
+con = sqlite3.connect(os.path.join(out, "fk-orphan-backup"))
+con.execute(
+    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)",
+            (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+con.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))")
+con.execute("INSERT INTO child VALUES (1, 999)")
+con.commit()
+con.close()
 # SQLite backup whose job_history lacks columns the live read path
 # names: the daemon refuses this restore, so the verifier must too.
 con = sqlite3.connect(os.path.join(out, "bad-history-backup"))
@@ -571,6 +594,14 @@ if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/bad-history-
 fi
 if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/no-instance-backup" >/dev/null 2>&1; then
     echo "check.sh: verify-backup-restore accepted a backup missing the live job_history instance_id column" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/fk-orphan-backup" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a backup with a foreign-key orphan" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/backslash-backup" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a file-backend archive with a backslash namespace" >&2
     exit 1
 fi
 
