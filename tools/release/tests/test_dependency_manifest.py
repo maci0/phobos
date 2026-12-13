@@ -115,7 +115,7 @@ def test_every_direct_dependency_is_used() -> None:
         ), f"dependency {name} is declared but never referenced"
 
 
-def test_zig_fetcher_matches_build_zig_zon_pin() -> None:
+def test_zig_fetcher_matches_zon_pin() -> None:
     zon = _text("build.zig.zon")
     match = re.search(r'minimum_zig_version\s*=\s*"([^"]+)"', zon)
     assert match is not None, "build.zig.zon must pin minimum_zig_version"
@@ -198,7 +198,8 @@ def test_ci_apt_pins_match_local_version_gates() -> None:
     assert re.search(
         r"OpenSSL\\ " + re.escape(apt["openssl"].split("-")[0]) + r"\\ ", test
     )
-    assert re.search(r"socat\\ by\\ " + re.escape(apt["socat"].split("-")[0]), test)
+    socat_gate = r'"\$socat_version" == ' + re.escape(apt["socat"].split("-")[0]) + " "
+    assert re.search(socat_gate, test)
     assert re.search(
         r"ffmpeg\\ version\\ " + re.escape(apt["ffmpeg"].split(":", 1)[-1]) + r"\\ ",
         test,

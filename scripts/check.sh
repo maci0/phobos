@@ -191,7 +191,7 @@ TIMING_SCRIPTS=(scripts/measure-memory.sh tools/perf_harness/bench_local.sh tool
 # nothing itself (callers pin the mode), so it is non-building by role.
 # Python timing helpers (report/plot/metrics) likewise build nothing:
 # they format vegeta output captured by a pinned shell script.
-TIMING_NON_BUILDING=(tools/perf_harness/common.sh tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh tools/perf_harness/report.py tools/perf_harness/plot_perf.py tools/perf_harness/tests/test_metrics.py tools/perf_harness/tests/test_plot_perf.py)
+TIMING_NON_BUILDING=(tools/perf_harness/common.sh tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh tools/perf_harness/report.py tools/perf_harness/plot_perf.py tools/perf_harness/tests/test_metrics.py tools/perf_harness/tests/test_plot_perf.py tools/release/tests/test_dependency_manifest.py)
 mapfile -t DISCOVERED_TIMING < <(rg -l -i -g '*.sh' -g '*.py' -g '!.scratch/**' -g '!vendor/**' -g '!zig-out/**' -g '!scripts/check.sh' -- 'common\.sh|vegeta|perf (record|report)' . 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort -u || true)
 (( ${#DISCOVERED_TIMING[@]} > 0 )) || fail "timing-scripts: no scripts discovered via rg (common.sh/vegeta/perf); refusing to pass over an empty list."
 for discovered in "${DISCOVERED_TIMING[@]}"; do

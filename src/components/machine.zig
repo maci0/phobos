@@ -227,6 +227,8 @@ pub const MachineCtx = struct {
     /// Internal only: `sudo/info` reports it solely on a fresh
     /// `check_access` run (Moonraker returns null otherwise).
     sudo_validated: ?bool = null,
+    /// Command that validates the stored sudo password on stdin.
+    sudo_check_argv: []const []const u8 = &sudo_list_argv,
     /// Proc stat timer stop flag. Set by deinit, polled by the timer thread.
     proc_stat_stop: std.Io.Event = .unset,
     /// Successful keyed service actions, oldest first (see ledger above).
@@ -1962,7 +1964,6 @@ fn doServiceAction(ctx: *MachineCtx, params: std.json.Value, alloc: std.mem.Allo
     return .{ .string = "ok" };
 }
 
-
 fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Allocator, action: ServiceAction, idem_key: ?[]const u8) !void {
     ctx.lockServices();
     defer ctx.service_mutex.unlock(ctx.clock_io);
@@ -2143,7 +2144,7 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     if (check) {
         if (ctx.sudo_password) |pwd| {
             if (ctx.hostIo()) |io| {
-                const valid = runPasswordCheck(io, &sudo_list_argv, pwd);
+                const valid = runPasswordCheck(io, ctx.sudo_check_argv, pwd);
                 ctx.sudo_validated = valid;
                 if (valid) |v| sudo_access = .{ .bool = v };
             }
@@ -2214,7 +2215,7 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     // as success: the stored credential is unvalidated, so surface the
     // failure instead of claiming "successfully set".
     if (ctx.hostIo()) |io| {
-        const valid = runPasswordCheck(io, &sudo_list_argv, pwd);
+        const valid = runPasswordCheck(io, ctx.sudo_check_argv, pwd);
         ctx.sudo_validated = valid;
         if (valid == false) {
             // Clear the stored password on invalid, matching Moonraker's behaviour.
@@ -3642,7 +3643,7 @@ test "service restart: keyed replay runs the command once" {
                 if (argv.len > 1 and std.mem.eql(u8, argv[1], "show")) return .{ .stdout = try alloc.dupe(u8, "active\nrunning\n"), .stderr = &.{} };
                 if (argv.len > 1 and std.mem.eql(u8, argv[1], "list-units")) return .{ .stdout = try alloc.dupe(u8, "klipper.service loaded active running\n"), .stderr = &.{} };
             }
-            return .{ .stdout = &.{} , .stderr = &.{} };
+            return .{ .stdout = &.{}, .stderr = &.{} };
         }
     };
     var counter: Counter = .{};
@@ -4581,21 +4582,20 @@ test "handleSudoPassword: undetermined sudo check is not reported as success" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // hostIo() non-null (no mock runner). Depending on the host, sudo may
-    // be absent (undetermined -> ServiceUnavailable, password retained) or
-    // present and reject "x" (InvalidParams, password cleared). Either way
-    // it must not be reported as validated/success.
-    var c = MachineCtx{ .clock_io = io, .gpa = a, .io = io };
+    // The host's own sudo is never run: CI runners have passwordless sudo,
+    // which accepts any password. A missing binary is undetermined
+    // (ServiceUnavailable, password kept); `false` rejects (InvalidParams,
+    // password cleared). Neither is reported as success.
+    var c = MachineCtx{ .clock_io = io, .gpa = a, .io = io, .sudo_check_argv = &.{"/nonexistent/phobos-sudo"} };
     defer c.deinit();
-    const res = handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"x\"}"), a);
-    if (res) |_| {
-        return error.TestUnexpectedResult;
-    } else |err| {
-        try testing.expect(err == error.InvalidParams or err == error.ServiceUnavailable);
-    }
-    try testing.expect(c.sudo_validated == null or c.sudo_validated == false);
-    if (c.sudo_validated == null) try testing.expect(c.sudo_password != null);
-    if (c.sudo_validated == false) try testing.expect(c.sudo_password == null);
+    const params = try objParams(a, "{\"password\":\"x\"}");
+    try testing.expectError(error.ServiceUnavailable, handleSudoPassword(@ptrCast(&c), params, a));
+    try testing.expectEqual(@as(?bool, null), c.sudo_validated);
+    try testing.expectEqualStrings("x", c.sudo_password.?);
+    c.sudo_check_argv = &.{"false"};
+    try testing.expectError(error.InvalidParams, handleSudoPassword(@ptrCast(&c), params, a));
+    try testing.expectEqual(@as(?bool, false), c.sudo_validated);
+    try testing.expect(c.sudo_password == null);
 }
 
 test "peripherals: empty/default shapes with io=null" {
@@ -4631,15 +4631,15 @@ test "registerMachine: wires routes and JSON-RPC methods" {
     try registerMachine(&reg, &ctx);
 
     const get_routes = [_][]const u8{
-        "/machine/system_info", "/machine/proc_stats", "/machine/sudo/info",
-        "/machine/peripherals/usb", "/machine/peripherals/serial", "/machine/peripherals/video",
+        "/machine/system_info",        "/machine/proc_stats",         "/machine/sudo/info",
+        "/machine/peripherals/usb",    "/machine/peripherals/serial", "/machine/peripherals/video",
         "/machine/peripherals/canbus",
     };
     for (get_routes) |path| try testing.expect(reg.lookup(.GET, path) != null);
     const post_routes = [_][]const u8{
-        "/machine/reboot", "/machine/shutdown",
-        "/machine/services/restart", "/machine/services/stop", "/machine/services/start",
-        "/machine/sudo/password",
+        "/machine/reboot",           "/machine/shutdown",
+        "/machine/services/restart", "/machine/services/stop",
+        "/machine/services/start",   "/machine/sudo/password",
     };
     for (post_routes) |path| try testing.expect(reg.lookup(.POST, path) != null);
     // Wrong-verb registrations must not exist (e.g. reboot as GET).
