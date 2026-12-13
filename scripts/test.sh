@@ -144,10 +144,12 @@ echo "test.sh: $mode run finished in ${elapsed}s (rc=$rc); log: $log"
 # summary-less log must say so here instead of printing nothing (a
 # bare `|| true` grep exits 0 with no output and hides that the runner
 # never reported its skip count).
-if ! grep -a -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log"; then
+# Echoed lines carry a "test.sh: " prefix so CI's per-test tabulator,
+# which reads this output, never counts a re-printed row twice.
+if ! grep -a -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log" | sed 's/^/test.sh: summary: /' | grep -a .; then
     echo "test.sh: warning: no runner summary line in $log (see the strict-mode check below)" >&2
 fi
-grep -a -E '^.*SKIP ' "$log" || echo "test.sh: no SKIP lines in $log"
+grep -a -E '^.*SKIP ' "$log" | sed 's/^/test.sh: skip: /' | grep -a . || echo "test.sh: no SKIP lines in $log"
 # Name the count outside strict mode too, so a local run never passes
 # with skips visible only as buried log lines.
 skip_lines=$(grep -a -c 'SKIP ' "$log" || true)

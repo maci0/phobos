@@ -142,10 +142,12 @@ jobs:
             # -femit-bin only places the test binary where its run is
             # visible. --seed is a `zig build` flag (zig test rejects
             # it), so hermeticity here is the .scratch caches alone.
-            zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast --test-no-exec -femit-bin=.scratch/lane-testbin "$lane_test" 2>&1 | tee -a .scratch/tests.log
+            zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast --test-no-exec -femit-bin=.scratch/lane-testbin "$lane_test" 2>&1 | tee -a .scratch/lanes.log
             lane_log=$(mktemp .scratch/lane-log.XXXXXX)
             .scratch/lane-testbin 2>&1 | tee "$lane_log"
-            cat "$lane_log" >> .scratch/tests.log
+            # Separate from tests.log: the tabulator expects only the
+            # main suite's numbered rows there.
+            cat "$lane_log" >> .scratch/lanes.log
             # A lane binary that collected zero tests exits 0 printing
             # "All 0 tests passed." (verified locally), so an exit code
             # alone cannot prove the lanes ran. Count the runner's
@@ -161,7 +163,7 @@ jobs:
             lane_skips=$(grep -c 'SKIP ' "$lane_log" || true)
             [[ $lane_ran =~ ^[0-9]+$ ]] || lane_ran=0
             [[ $lane_skips =~ ^[0-9]+$ ]] || lane_skips=0
-            echo "ci: lane $lane_test (baseline width): $lane_ran test(s) reported, $lane_skips skip(s) (detail in .scratch/tests.log)"
+            echo "ci: lane $lane_test (baseline width): $lane_ran test(s) reported, $lane_skips skip(s) (detail in .scratch/lanes.log)"
             if (( lane_skips > 0 )); then
               grep 'SKIP ' "$lane_log" || true
             fi
@@ -196,7 +198,7 @@ jobs:
       # matrices silently without it: baseline lanes run only above.
       - if: "${{ !(startsWith(matrix.runner, 'ubuntu-24.04') && matrix.runner != 'ubuntu-24.04-arm' && matrix.mode == 'ReleaseFast') }}"
         name: JSON lanes at shipped baseline width (not this leg)
-        run: "echo ci: baseline-width lane step skipped for runner=${{ matrix.runner }} mode=${{ matrix.mode }}; it runs only in the ubuntu-24.04 ReleaseFast leg"
+        run: 'echo "ci: baseline-width lane step skipped for runner=${{ matrix.runner }} mode=${{ matrix.mode }}, it runs only in the ubuntu-24.04 ReleaseFast leg"'
       # Tabulate the saved log into one row per reported test so the
       # upload carries per-test results (status + skip reason) that
       # survive the run, not only exit codes in a terse stream. Zig's
@@ -298,6 +300,7 @@ jobs:
           path: |
             .scratch/tests.log
             .scratch/test-results.tsv
+            .scratch/lanes.log
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

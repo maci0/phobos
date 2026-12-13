@@ -46,7 +46,7 @@ const json = std.json;
 /// row, say) into one response on any backend.
 pub const max_table_rows: usize = 10000;
 
-pub const Error = error {
+pub const Error = error{
     InvalidKey,
     KeyNotFound,
     NamespaceNotFound,
