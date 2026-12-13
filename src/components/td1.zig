@@ -148,7 +148,7 @@ pub fn findTd1Devices(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8
             alloc.free(ids.serial);
             continue;
         }
-        const path = alloc.print("{s}/{s}", .{ dev_prefix, entry.name }) catch {
+        const path = std.Io.Dir.path.join(alloc, &.{ dev_prefix, entry.name }) catch {
             alloc.free(ids.serial);
             continue;
         };

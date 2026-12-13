@@ -537,7 +537,9 @@ fn inside(parent: []const u8, path: []const u8) bool {
 }
 
 fn joinPath(buffer: []u8, parent: []const u8, name: []const u8) ![]const u8 {
-    return if (parent.len == 0) std.mem.print(buffer, "{s}", .{name}) else std.mem.print(buffer, "{s}/{s}", .{ parent, name });
+    if (parent.len == 0) return std.mem.print(buffer, "{s}", .{name});
+    if (parent[parent.len - 1] == std.Io.Dir.path.sep) return std.mem.print(buffer, "{s}{s}", .{ parent, name });
+    return std.mem.print(buffer, "{s}{c}{s}", .{ parent, std.Io.Dir.path.sep, name });
 }
 
 test "file observer: event decoder rejects truncated names and headers" {

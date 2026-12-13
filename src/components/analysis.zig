@@ -176,6 +176,8 @@ fn parseOutput(alloc: std.mem.Allocator, output: []const u8) !std.json.Value {
 
 fn rootPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, root: []const u8, path: []const u8) !file_manager.Resolved {
     const files = ctx.files orelse return error.EstimatorNotAvailable;
+    // Request paths are '/'-separated wire format (resolveRequestPath
+    // splits on '/'), not host paths: keep the literal separator here.
     return file_manager.resolveRequestPath(files, alloc, try alloc.print("{s}/{s}", .{ root, std.mem.trim(u8, path, "/") }));
 }
 
@@ -183,8 +185,8 @@ fn toolPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, name: []const u8)
     if (ctx.data_path.len == 0) return error.EstimatorNotAvailable;
     return .{
         .root = .{ .name = "analysis", .path = ctx.data_path, .full_access = true },
-        .rel = try std.Io.Dir.path.join(alloc, &.{ "tools/klipper_estimator", name }),
-        .abs = try std.Io.Dir.path.join(alloc, &.{ ctx.data_path, "tools/klipper_estimator", name }),
+        .rel = try std.Io.Dir.path.join(alloc, &.{ "tools", "klipper_estimator", name }),
+        .abs = try std.Io.Dir.path.join(alloc, &.{ ctx.data_path, "tools", "klipper_estimator", name }),
     };
 }
 

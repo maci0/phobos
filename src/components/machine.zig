@@ -2542,7 +2542,7 @@ fn buildSerialDevice(
 
     var dev: std.json.ObjectMap = .empty;
     try dev.put(alloc, "device_type", .{ .string = device_type });
-    try dev.put(alloc, "device_path", .{ .string = try alloc.print("/dev/{s}", .{dev_name}) });
+    try dev.put(alloc, "device_path", .{ .string = try std.Io.Dir.path.join(alloc, &.{ "/dev", dev_name }) });
     try dev.put(alloc, "device_name", .{ .string = try alloc.dupe(u8, dev_name) });
     try dev.put(alloc, "driver_name", .{ .string = driver });
     try dev.put(alloc, "path_by_hardware", findDevLink(by_path, dev_name));
@@ -2623,7 +2623,7 @@ fn enumLibcamera(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !vo
         const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", entry_name });
         const alt = attrOrDefault(io, alloc, base, "name", null);
         if (alt == .null or alt.string.len == 0) continue;
-        const dev_path = try alloc.print("/dev/{s}", .{entry_name});
+        const dev_path = try std.Io.Dir.path.join(alloc, &.{ "/dev", entry_name });
         const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
         if (std.mem.eql(u8, alt.string, cap.card)) continue;
         const name = entry_name;
@@ -2760,7 +2760,7 @@ fn enumVideo(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        const dev_path = try alloc.print("/dev/{s}", .{entry.name});
+        const dev_path = try std.Io.Dir.path.join(alloc, &.{ "/dev", entry.name });
         const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
         if (cap.caps & V4L2_CAP_VIDEO_CAPTURE == 0) continue;
         const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", entry.name });
