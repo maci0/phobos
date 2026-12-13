@@ -23,6 +23,7 @@
 //!   Default capacity: 1200 (matches data_store.py temperature_store_size default)
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
@@ -441,11 +442,7 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
         var kit = c.sensors.keyIterator();
         while (kit.next()) |k| try names.append(alloc, k.*);
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     for (names.items) |name| {
         if (!include_monitors and c.monitors.contains(name)) continue;
         const s = c.sensors.getPtr(name).?;

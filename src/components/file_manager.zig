@@ -45,6 +45,7 @@
 //! `error.NotReady` if invoked before io is wired.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
@@ -1977,11 +1978,7 @@ fn createArchive(ctx: *FileCtx, snapshot: *const FileCtx, destination: Resolved,
                     if (sources.scanned > 65536) return error.ArchiveTooLarge;
                 }
             }
-            std.mem.sort([]const u8, names.items, {}, struct {
-                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lessThan);
+            sort_strings.sort(names.items);
             for (names.items) |entry_name| {
                 // Resolve each file independently, including in-root links.
                 // Missing, inaccessible and escaping children are omitted.

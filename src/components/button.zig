@@ -1,5 +1,6 @@
 //! GPIO buttons with debounced edge events and bounded action templates.
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const gpio = @import("gpio_input.zig");
 const templates = @import("sensor_template.zig");
 const notify = @import("../server/notify.zig");
@@ -165,11 +166,7 @@ pub const ButtonCtx = struct {
             names[i] = k.*;
             i += 1;
         }
-        std.mem.sort([]const u8, names, {}, struct {
-            fn lt(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.lt);
+        sort_strings.sort(names);
         for (names) |name| {
             const button = self.buttons.get(name).?;
             if (button.debounce_at) |deadline| {

@@ -29,6 +29,7 @@
 //! measurement; Moonraker requires the template.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const webreq = @import("../json/params.zig");
@@ -40,10 +41,6 @@ const confighelper = @import("../config/confighelper.zig");
 
 const Registry = registry.Registry;
 const NotifyBus = notify.NotifyBus;
-
-fn strLt(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
 
 /// Moonraker's `sensor_store_size` default.
 pub const default_store_size: usize = 1200;
@@ -213,7 +210,7 @@ pub const Sensor = struct {
             var kit = values.iterator();
             while (kit.next()) |entry| try sorted_keys.append(alloc, entry.key_ptr.*);
         }
-        std.mem.sort([]const u8, sorted_keys.items, {}, strLt);
+        sort_strings.sort(sorted_keys.items);
         for (sorted_keys.items) |key| {
             const lookup = values.get(key) orelse continue;
             const value: f64 = switch (lookup) {
@@ -285,7 +282,7 @@ pub const Sensor = struct {
             defer params.deinit(alloc);
             var pit = self.last_measurements.keyIterator();
             while (pit.next()) |pk| try params.append(alloc, pk.*);
-            std.mem.sort([]const u8, params.items, {}, strLt);
+            sort_strings.sort(params.items);
             for (params.items) |pname| {
                 try vals.put(alloc, pname, .{ .float = self.last_measurements.get(pname).? });
             }
@@ -329,7 +326,7 @@ pub const Sensor = struct {
             var pit = self.history.keyIterator();
             while (pit.next()) |pk| try params.append(alloc, pk.*);
         }
-        std.mem.sort([]const u8, params.items, {}, strLt);
+        sort_strings.sort(params.items);
         for (params.items) |pname| {
             const ring = self.history.getPtr(pname).?;
             var arr: std.json.Array = try .initCapacity(alloc, ring.len);
@@ -565,7 +562,7 @@ pub const SensorCtx = struct {
                 return;
             };
         }
-        std.mem.sort([]const u8, ids.items, {}, strLt);
+        sort_strings.sort(ids.items);
         for (ids.items) |id| {
             const s = self.sensors.getPtr(id) orelse continue;
             if (!s.hasChanges()) continue;
@@ -582,7 +579,7 @@ pub const SensorCtx = struct {
                 };
             }
             if (collect_failed) continue;
-            std.mem.sort([]const u8, params.items, {}, strLt);
+            sort_strings.sort(params.items);
             var put_failed = false;
             for (params.items) |pname| {
                 const v = s.last_measurements.get(pname) orelse continue;
@@ -637,7 +634,7 @@ pub fn handleSensorList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
         var kit = ctx.sensors.keyIterator();
         while (kit.next()) |k| try ids.append(alloc, k.*);
     }
-    std.mem.sort([]const u8, ids.items, {}, strLt);
+    sort_strings.sort(ids.items);
     for (ids.items) |id| {
         const info = try ctx.sensors.getPtr(id).?.getSensorInfoExtended(alloc, extended);
         try sensors_obj.put(alloc, id, info);
@@ -676,7 +673,7 @@ pub fn handleSensorMeasurements(ctx_ptr: *anyopaque, params: std.json.Value, all
         var kit = ctx.sensors.keyIterator();
         while (kit.next()) |k| try ids.append(alloc, k.*);
     }
-    std.mem.sort([]const u8, ids.items, {}, strLt);
+    sort_strings.sort(ids.items);
     for (ids.items) |id| {
         const m = try ctx.sensors.getPtr(id).?.getSensorMeasurements(alloc);
         try out.put(alloc, id, m);

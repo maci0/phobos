@@ -1,5 +1,6 @@
 //! Bounded release downloads and staged directory installation for web/ZIP sources.
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const update_source = @import("update_source.zig");
 const Source = update_source.Source;
 const http_get = @import("http_get.zig");
@@ -303,11 +304,7 @@ fn copyPersistent(io: Io, alloc: Allocator, source: Dir, target: Dir, path: []co
             }
             var iter = child.iterate();
             while (try iter.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
-            std.mem.sort([]const u8, names.items, {}, struct {
-                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lessThan);
+            sort_strings.sort(names.items);
             for (names.items) |name| try copyPersistent(io, alloc, child, output, name, budget, entries, depth + 1);
         },
         else => return error.UnsafePersistentFile,

@@ -38,6 +38,7 @@
 //!   notify_announcement_wake      [{"entry_id": str}]
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const registry = @import("../server/registry.zig");
 const clock = @import("../util/clock.zig");
 const sleep = @import("../util/sleep.zig");
@@ -835,11 +836,7 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
             due.append(arena, kv.key_ptr.*) catch continue;
         }
     }
-    std.mem.sort([]const u8, due.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    sort_strings.sort(due.items);
     for (due.items) |due_key| {
         const entry = ns.object.getPtr(due_key) orelse continue;
         const eid = stringMember(entry.*, "entry_id") orelse continue;

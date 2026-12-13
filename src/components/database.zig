@@ -34,6 +34,7 @@
 //! (SQLite VACUUM / online backup API; file-backend JSON archive).
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const jv = @import("../json/value.zig");
@@ -263,11 +264,7 @@ fn handleListImpl(
     // Sorted namespaces: listNamespaces order is backend-defined (unsorted
     // SQL without ORDER BY, or readdir order for the file backend), so an
     // unsorted response leaks storage layout into replayed bytes.
-    std.mem.sort([]const u8, visible.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(visible.items);
 
     const backups = try listBackups(c, alloc);
     return buildListResponse(alloc, visible.items, backups);

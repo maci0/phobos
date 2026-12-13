@@ -3208,3 +3208,27 @@ with a digit-adjacency reference. The optimized differential probe
 matched 100,000 deterministic byte strings and explicit boundary cases.
 Across 20 alternating pairs per workload, median elapsed time fell
 for ASCII, Unicode, malformed and long numeric inputs.
+
+## 2026-12-13 — Stable byte-string ordering
+
+Requested by the user as part of the production line-count reduction.
+Production callers share Zig's existing stable byte-string sort and
+lexicographic byte comparison. Existing unstable sorts keep their
+separate algorithm. The unit test checks prefix and unsigned-byte
+ordering and the stability of duplicate values. The fuzz test compares
+content and pointer order against stable insertion sort.
+
+Debug, ReleaseSafe and ReleaseFast passed with the pinned peers.
+The separately provisioned native Klippy test passed on both revisions.
+CI checks and release verification passed for all eight profiles, and
+both compatibility dumps matched on each profile. The conformance suite
+passed 54 events on both builds using an Ubuntu fixture with the capture's
+username and device inventory. Host conformance differed on those
+environment-dependent values.
+
+Twelve alternating ReleaseFast pairs matched database and file-list
+responses under serial and four-client load. Paired startup, throughput,
+latency, CPU and peak RSS differences stayed within baseline self-test
+variation. The optimized x86_64 executables had the same section sizes.
+Instruction addresses and opcodes matched and the differing instruction
+operands pointed at moved read-only data.

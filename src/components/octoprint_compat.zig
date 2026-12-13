@@ -26,6 +26,7 @@
 //! everything else → "Error".
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 
@@ -234,11 +235,7 @@ pub fn handlePrinter(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
                 var kit = store.sensors.keyIterator();
                 while (kit.next()) |k| try names.append(alloc, k.*);
             }
-            std.mem.sort([]const u8, names.items, {}, struct {
-                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.lessThan);
+            sort_strings.sort(names.items);
             for (names.items) |heater_name| {
                 const entry_ptr = store.sensors.getPtr(heater_name) orelse continue;
                 const heater = heater_name;

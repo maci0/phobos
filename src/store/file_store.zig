@@ -11,6 +11,7 @@
 //! `datastore.zig` (`parseKey`/`getPath`/`insertPath`/`updatePath`/`deletePath`).
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const json = std.json;
 const ds = @import("datastore.zig");
 const jv = @import("../json/value.zig");
@@ -260,11 +261,7 @@ pub const FileStore = struct {
         // Sorted: readdir order is filesystem-defined. Mirrors the SQLite
         // backend's ORDER BY so both backends return the same sequence
         // for the same logical contents.
-        std.mem.sort([]const u8, out.items, {}, struct {
-            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lessThan);
+        sort_strings.sort(out.items);
         return out.toOwnedSlice(arena);
     }
 

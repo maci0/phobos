@@ -17,6 +17,7 @@
 //!   https://www.klipper3d.org/API_Server.html
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const sleep = @import("../util/sleep.zig");
 const net = std.Io.net;
 const framing = @import("klippy_frame.zig");
@@ -455,11 +456,7 @@ pub const KlippyCtx = struct {
             defer extras.deinit(alloc);
             var it = self.extra_sub_objects.keyIterator();
             while (it.next()) |k| try extras.append(alloc, k.*);
-            std.mem.sort([]const u8, extras.items, {}, struct {
-                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.lessThan);
+            sort_strings.sort(extras.items);
             for (extras.items) |name| {
                 const owned = try alloc.dupe(u8, name);
                 errdefer alloc.free(owned);
@@ -615,11 +612,7 @@ pub const KlippyCtx = struct {
                 while (it.next()) |name| if (!registered.contains(name.*)) try names.append(alloc, try alloc.dupe(u8, name.*));
                 // Deterministic registration order: hash iteration would
                 // make the Klippy request sequence seed-dependent.
-                std.mem.sort([]const u8, names.items, {}, struct {
-                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.lessThan(u8, a, b);
-                    }
-                }.lessThan);
+                sort_strings.sort(names.items);
                 if (names.items.len == 0 or self.state != .ready) {
                     self.pending_mutex.lockUncancelable(io);
                     self.connected.store(true, .release);

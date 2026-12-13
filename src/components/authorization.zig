@@ -50,6 +50,7 @@
 //! single DataStore record keys and cannot contain dots.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
@@ -1507,11 +1508,7 @@ pub fn handleUsersList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
         var kit = c.users.keyIterator();
         while (kit.next()) |k| try names.append(alloc, k.*);
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     for (names.items) |name| {
         const u = c.users.getPtr(name).?;
         if (std.mem.eql(u8, u.username, api_user)) continue;

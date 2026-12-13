@@ -15,6 +15,7 @@
 //! Protocol tests use pseudo-terminals; physical device timing is unverified.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const serial_mod = @import("serial.zig");
@@ -624,11 +625,7 @@ pub fn handleGetData(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
         var kit = ctx.conns.keyIterator();
         while (kit.next()) |k| try serials.append(alloc, k.*);
     }
-    std.mem.sort([]const u8, serials.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(serials.items);
     for (serials.items) |serial| {
         const conn = ctx.conns.getPtr(serial).?;
         if (try conn.getData(alloc)) |dd| {

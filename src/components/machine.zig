@@ -39,6 +39,7 @@
 //! are unavailable. The SHAPE of every response matches upstream exactly.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
@@ -1343,11 +1344,7 @@ fn sortedServiceNames(ctx: *MachineCtx, alloc: std.mem.Allocator) ![][]const u8 
     var names: std.ArrayList([]const u8) = .empty;
     errdefer names.deinit(alloc);
     for (ctx.services.keys()) |name| try names.append(alloc, name);
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     return names.toOwnedSlice(alloc);
 }
 
@@ -2424,11 +2421,7 @@ fn enumUsb(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array, ids_path:
     }
     var it = dir.iterate();
     while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     for (names.items) |name| {
         const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/bus/usb/devices", name });
         if (try buildUsbDevice(io, alloc, base, ids_path)) |dev| try arr.append(dev);
@@ -2597,11 +2590,7 @@ fn enumSerial(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void 
     }
     var it = dir.iterate();
     while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     for (names.items) |name| {
         if (try buildSerialDevice(io, alloc, "/sys/class/tty", name, by_id, by_path)) |dev| try arr.append(dev);
     }
@@ -2645,11 +2634,7 @@ fn enumLibcamera(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !vo
     }
     var it = dir.iterate();
     while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     for (names.items) |entry_name| {
         const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", entry_name });
         const alt = attrOrDefault(io, alloc, base, "name", null);

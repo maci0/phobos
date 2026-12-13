@@ -10,6 +10,7 @@
 //! share the one global monotonic sequence with the rest of the server.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const Io = std.Io;
 const Core = @import("core.zig").Core;
 const jv = @import("../json/value.zig");
@@ -208,11 +209,7 @@ pub const Connections = struct {
                             if (entry.value_ptr.* != .null) break :blk null;
                             try names.append(alloc, entry.key_ptr.*);
                         }
-                        std.mem.sort([]const u8, names.items, {}, struct {
-                            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                                return std.mem.lessThan(u8, a, b);
-                            }
-                        }.lessThan);
+                        sort_strings.sort(names.items);
                         var buf: std.ArrayList(u8) = .empty;
                         for (names.items, 0..) |name, idx| {
                             if (idx > 0) try buf.append(alloc, 0);

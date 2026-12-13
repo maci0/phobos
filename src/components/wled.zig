@@ -29,6 +29,7 @@
 //! Strip-specific requests return a not-found error.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const Core = @import("../server/core.zig").Core;
@@ -433,11 +434,7 @@ pub const WledCtx = struct {
         // Sorted init order (DST): hash iteration would fire the per-strip
         // device queries in capacity-history order, so a seeded run's
         // network/log trace would not replay. Same pattern as handleStrips.
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lessThan);
+        sort_strings.sort(names.items);
         for (names.items) |name| {
             if (self.init_stop.isSet()) return;
             const strip = self.findStrip(name) orelse continue;
@@ -740,11 +737,7 @@ pub fn handleStrips(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloc
         var kit = ctx.strips.keyIterator();
         while (kit.next()) |k| try names.append(alloc, k.*);
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     for (names.items) |name| {
         const s = ctx.strips.getPtr(name).?;
         try strips_obj.put(alloc, s.name, try buildStripInfo(alloc, s));

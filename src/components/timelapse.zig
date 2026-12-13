@@ -1,5 +1,6 @@
 //! Forge-X timelapse capture and export. Workers are owned by App's remote queue.
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -900,11 +901,7 @@ pub const Timelapse = struct {
             if (entry.kind != .file or list.items.len == max_frames) return error.InvalidFrameDirectory;
             try list.append(a, try a.dupe(u8, entry.name));
         }
-        std.mem.sort([]const u8, list.items, {}, struct {
-            fn less(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.less);
+        sort_strings.sort(list.items);
         return list.toOwnedSlice(a);
     }
     fn checkSpace(self: *Timelapse, out: Io.Dir, dir: Io.Dir, frames: []const []const u8) !void {

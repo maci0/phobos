@@ -32,6 +32,7 @@
 //! info payload via `bus.emitLocked` — handlers run under the held Core lock.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const registry = @import("../server/registry.zig");
@@ -447,11 +448,7 @@ pub const PowerCtx = struct {
         }
         // Sorted tick order: hash iteration would fire scheduled device
         // actions in capacity-history order, not seed order (DST).
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lessThan);
+        sort_strings.sort(names.items);
         for (names.items) |name| {
             const dev = self.findDevice(name) orelse continue;
             const queued = dev.queued_on;
@@ -599,11 +596,7 @@ pub const PowerCtx = struct {
         defer names.deinit(alloc);
         var kit = self.devices.keyIterator();
         while (kit.next()) |k| names.append(alloc, k.*) catch return;
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lessThan);
+        sort_strings.sort(names.items);
         for (names.items) |name| {
             const dev = self.devices.getPtr(name) orelse continue;
             const target = dev.initial_state orelse continue;
@@ -1138,11 +1131,7 @@ pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
         var kit = ctx.devices.keyIterator();
         while (kit.next()) |k| try names.append(alloc, k.*);
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lessThan);
+    sort_strings.sort(names.items);
     for (names.items) |name| {
         try arr.append(try buildDeviceInfo(alloc, ctx.devices.getPtr(name).?));
     }

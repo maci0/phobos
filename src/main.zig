@@ -14,6 +14,7 @@
 //! `main` sits after the barrel because it needs the aliases; find it with
 //! `grep "pub fn main" src/main.zig`.
 const std = @import("std");
+const sort_strings = @import("util/sort_strings.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 /// Production log floor: `std.log.debug` is dev-only detail (the klippy
@@ -1189,20 +1190,20 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
     defer ep_paths.deinit(alloc);
     var ep_it = path_map.keyIterator();
     while (ep_it.next()) |k| try ep_paths.append(alloc, k.*);
-    std.mem.sort([]const u8, ep_paths.items, {}, strLt);
+    sort_strings.sort(ep_paths.items);
 
     // Sorted JSON-RPC method names from dispatcher.
     var jrpc_names: std.ArrayList([]const u8) = .empty;
     defer jrpc_names.deinit(alloc);
     var dit = server_app.dispatcher.methods.keyIterator();
     while (dit.next()) |k| try jrpc_names.append(alloc, k.*);
-    std.mem.sort([]const u8, jrpc_names.items, {}, strLt);
+    sort_strings.sort(jrpc_names.items);
 
     // Sorted notification names.
     var notif_names: std.ArrayList([]const u8) = .empty;
     defer notif_names.deinit(alloc);
     for (notify.all_names) |n| try notif_names.append(alloc, n);
-    std.mem.sort([]const u8, notif_names.items, {}, strLt);
+    sort_strings.sort(notif_names.items);
 
     // Transport routes phobos serves (sorted). These are the non-register_endpoint
     // Tornado routes (api/api_surface.json router_routes): the JSON-RPC bridge,
@@ -1266,10 +1267,6 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
     try w.endObject();
 
     return aw.toOwnedSlice();
-}
-
-fn strLt(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
 }
 
 fn rtLt(_: void, x: registry.RequestType, y: registry.RequestType) bool {

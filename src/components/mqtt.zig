@@ -30,6 +30,7 @@
 //! "payload": p}. Configuration and protocol limits are in docs/MQTT.md.
 
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const sleep = @import("../util/sleep.zig");
 const jv = @import("../json/value.zig");
@@ -391,11 +392,7 @@ pub const MqttCtx = struct {
             self.setClient(io, client);
         }
         // Deterministic resubscribe order (hash-map prefix is unordered).
-        std.mem.sort([]const u8, topics.items, {}, struct {
-            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lessThan);
+        sort_strings.sort(topics.items);
         errdefer {
             client.shutdownRecv();
             self.reader_thread.?.await(io);

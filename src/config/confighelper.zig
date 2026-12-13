@@ -29,6 +29,7 @@
 //! Moonraker's FileSourceWrapper wrapper, not by configparser itself (which
 //! has inline_comment_prefixes unset).  We match the wrapper.
 const std = @import("std");
+const sort_strings = @import("../util/sort_strings.zig");
 const backend = @import("backend.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 
@@ -610,11 +611,7 @@ fn globExpandIo(
         result.appendAssumeCapacity(try std.Io.Dir.path.join(alloc, &.{ dir_part, entry.name }));
     }
 
-    std.mem.sort([]const u8, result.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lt);
+    sort_strings.sort(result.items);
     return result;
 }
 
