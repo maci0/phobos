@@ -1332,7 +1332,9 @@ fn handleUploadStreaming(
         }
         const cd = disp orelse return bad(req, alloc, headers, "Invalid upload form");
 
-        if (extractDispositionFieldStar(alloc, cd) orelse extractDispositionField(cd, "filename")) |filename| {
+        const upload_filename = extractUploadFilename(alloc, cd) catch
+            return bad(req, alloc, headers, "Invalid upload filename encoding");
+        if (upload_filename) |filename| {
             if (file_name != null) return bad(req, alloc, headers, "Only one upload file is permitted");
             file_name = try alloc.dupe(u8, filename);
             // File part: resolve the destination from the fields seen so far and
@@ -1508,6 +1510,22 @@ fn extractDispositionFieldStar(alloc: std.mem.Allocator, headers: []const u8) ?[
     return decoded;
 }
 
+/// Upload filename from a Content-Disposition header: RFC 5987 `filename*`
+/// first, then plain `filename`. The plain form is raw header bytes with
+/// no declared encoding; only valid UTF-8 is accepted, matching the
+/// `filename*` rule. Returns error.InvalidParams when a plain `filename`
+/// is present but not valid UTF-8 (e.g. a latin-1 `caf\xe9.gcode`): such a
+/// name would create a file skipped by every listing (see
+/// file_manager.RootWalker) and stringified as a byte array in JSON, so
+/// the upload succeeded yet was unreachable. Callers reject the upload
+/// instead of treating the part as a plain form field.
+fn extractUploadFilename(alloc: std.mem.Allocator, headers: []const u8) error{InvalidParams}!?[]const u8 {
+    if (extractDispositionFieldStar(alloc, headers)) |star| return star;
+    const plain = extractDispositionField(headers, "filename") orelse return null;
+    if (!std.unicode.utf8ValidateSlice(plain)) return error.InvalidParams;
+    return plain;
+}
+
 // --- tests ---------------------------------------------------------------
 
 const methods = @import("../server/methods.zig");
@@ -1615,6 +1633,20 @@ test "extractDispositionFieldStar: RFC5987 UTF-8 filename, fallback otherwise" {
     // Language tag tolerated; plain filename still parses alongside.
     try std.testing.expectEqualStrings("x.gcode", extractDispositionFieldStar(a, "filename*=utf-8'en'x.gcode").?);
     try std.testing.expectEqualStrings("a b.gcode", extractDispositionField("filename=\"a b.gcode\"", "filename").?);
+}
+
+test "extractUploadFilename: plain filename rules and invalid UTF-8 rejection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Valid UTF-8 plain filename passes through.
+    try std.testing.expectEqualStrings("caf\xc3\xa9.gcode", (try extractUploadFilename(a, "filename=\"caf\xc3\xa9.gcode\"")).?);
+    // Latin-1 byte 0xE9 alone is invalid UTF-8: rejected, not stored raw.
+    try std.testing.expectError(error.InvalidParams, extractUploadFilename(a, "filename=\"caf\xe9.gcode\""));
+    // No filename at all: null (plain form field), not an error.
+    try std.testing.expect((try extractUploadFilename(a, "name=\"root\"")) == null);
+    // RFC 5987 star still wins over an invalid plain filename.
+    try std.testing.expectEqualStrings("ok.gcode", (try extractUploadFilename(a, "filename=\"caf\xe9.gcode\"; filename*=UTF-8''ok.gcode")).?);
 }
 
 test "extractDispositionField: parses filename and name, handles missing/oversized" {

@@ -38,6 +38,7 @@ const ds = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");
 const clock = @import("../util/clock.zig");
 const rounding = @import("../util/rounding.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -933,10 +934,12 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const since = ((try webreq.optional(f64, params, "since")) orelse -1.0);
     const before = ((try webreq.optional(f64, params, "before")) orelse -1.0);
     const order_str_raw = ((try webreq.optional([]const u8, params, "order"))) orelse "desc";
-    // Normalize: uppercase
-    var order_buf: [8]u8 = undefined;
-    const order_len = @min(order_str_raw.len, order_buf.len);
-    const order = std.ascii.upperString(&order_buf, order_str_raw[0..order_len]);
+    // Normalize: uppercase. Match Moonraker's Python `str.upper()` (full
+    // Unicode mapping, no byte truncation): `std.ascii.upperString` on an
+    // 8-byte prefix rejected e.g. "a\u{17f}c" (ſ uppercases to S), and a
+    // fixed-size cut could in principle accept a truncated token.
+    const order = try unicode_case.upper(alloc, order_str_raw);
+    defer alloc.free(order);
     if (!std.mem.eql(u8, order, "ASC") and !std.mem.eql(u8, order, "DESC")) {
         return error.InvalidParams;
     }
@@ -1743,6 +1746,29 @@ test "handleList: limit and start params" {
     try testing.expectEqual(@as(i64, 1), result.object.get("count").?.integer);
     const jobs = result.object.get("jobs").?.array;
     try testing.expectEqualStrings("000002", jobs.items[0].object.get("job_id").?.string);
+}
+
+test "handleList: order uses Unicode upper without byte truncation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    try insertJob(&mem, a, "000001", "{\"filename\":\"a.gcode\",\"status\":\"completed\",\"start_time\":1.0,\"end_time\":2.0}");
+    var core = NullCore.init();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    // U+017F LATIN SMALL LETTER LONG S uppercases to S in Python str.upper().
+    const asc = try mkParams(a, "{\"order\":\"a\\u017fc\"}");
+    _ = try handleList(@ptrCast(&ctx), asc, a);
+    // Overlong tokens must not be byte-truncated into a valid one.
+    const long = try mkParams(a, "{\"order\":\"ascxxxxxxxxx\"}");
+    try testing.expectError(error.InvalidParams, handleList(@ptrCast(&ctx), long, a));
 }
 
 test "handleGetJob: retrieves stored job" {

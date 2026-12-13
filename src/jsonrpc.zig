@@ -19,6 +19,7 @@ const jv = @import("json/value.zig");
 const Core = @import("server/core.zig").Core;
 const enums = @import("server/enums.zig");
 const clock = @import("util/clock.zig");
+const unicode_case = @import("util/unicode_case.zig");
 
 const RequestType = enums.RequestType;
 const TransportType = enums.TransportType;
@@ -291,15 +292,18 @@ pub const FaultContext = struct {
 /// Render a JSON-RPC id for a log line without allocating: integers and
 /// strings (the wire types) print directly; null/absent print as "-";
 /// anything else degrades to "?". Buffers longer than `buf` truncate.
+/// String ids truncate at a UTF-8 boundary (`truncateUtf8`): a byte cut
+/// would leave a dangling lead byte in the log line, and invalid interior
+/// bytes are cut at their position so the result always validates.
 pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
     return switch (id) {
         .null => "-",
         .integer => |n| std.mem.print(buf, "{d}", .{n}) catch buf[0..@min(buf.len, 1)],
         .float => |f| std.mem.print(buf, "{d}", .{f}) catch "-",
         .string => |s| blk: {
-            const n = @min(s.len, buf.len);
-            @memcpy(buf[0..n], s[0..n]);
-            break :blk buf[0..n];
+            const cut = unicode_case.truncateUtf8(s, buf.len);
+            @memcpy(buf[0..cut.len], cut);
+            break :blk buf[0..cut.len];
         },
         else => "?",
     };
@@ -373,6 +377,13 @@ test "formatRequestId renders wire ids and degrades safely" {
     try std.testing.expectEqualStrings("-7", formatRequestId(&buf, .{ .integer = -7 }));
     try std.testing.expectEqualStrings("abc", formatRequestId(&buf, .{ .string = "abc" }));
     try std.testing.expectEqualStrings("?", formatRequestId(&buf, .{ .bool = true }));
+    // Truncation must not split a multi-byte sequence nor keep invalid
+    // bytes: the result feeds a log line as text.
+    var small: [16]u8 = undefined;
+    const split = formatRequestId(&small, .{ .string = "123456789012345" ++ "\xc3\xa9" ++ "tail" });
+    try std.testing.expectEqualStrings("123456789012345", split);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(split));
+    try std.testing.expectEqualStrings("a", formatRequestId(&small, .{ .string = "a\xffb" }));
 }
 
 test "fuzz formatRequestId never crashes on arbitrary ids" {
@@ -383,7 +394,7 @@ test "fuzz formatRequestId never crashes on arbitrary ids" {
             _ = formatRequestId(&buf, .{ .integer = v });
             var bytes: [40]u8 = undefined;
             smith.bytesWithHash(&bytes, 3);
-            _ = formatRequestId(&buf, .{ .string = &bytes });
+            try std.testing.expect(std.unicode.utf8ValidateSlice(formatRequestId(&buf, .{ .string = &bytes })));
             _ = formatRequestId(&buf, .{ .float = @floatFromInt(v) });
         }
     }.run, .{});
