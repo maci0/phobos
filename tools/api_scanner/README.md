@@ -75,7 +75,7 @@ Defaults: `--source vendor/moonraker/moonraker`, `--baseline api/api_surface.jso
   baseline and reports the counts and anything phobos is missing. Exit 0 when
   phobos covers the whole baseline, 1 otherwise.
   ```sh
-  zig build -Doptimize=Debug --prefix .scratch/api-dump
+  zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/api-dump
   mkdir -p .scratch && .scratch/api-dump/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api > .scratch/api-dump.json
   api_scanner coverage --phobos .scratch/api-dump.json
   ```
@@ -111,7 +111,7 @@ Defaults: `--source vendor/moonraker/moonraker`, `--baseline api/api_surface.jso
 tools/coverage.sh
 ```
 
-The script builds phobos with `zig build -Doptimize=Debug`, writes `phobos --dump-api` to
+The script builds phobos with `zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug`, writes `phobos --dump-api` to
 `.scratch/api-dump.json`, and runs `api_scanner coverage` against
 `api/api_surface.json` through `uv run`.
 It prints a summary line plus the MISSING list and exits 1 below 100%. Output at

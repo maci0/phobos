@@ -9,7 +9,7 @@ against the golden stream per the §8a normalization manifest.
 This file holds the only implementation of the normalization rules.
 
 Usage:
-  zig build -Doptimize=Debug --prefix .scratch/conformance
+  zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/conformance
   python3 conformance/replay.py --phobos .scratch/conformance/bin/phobos --golden conformance/golden/capture.json
 """
 

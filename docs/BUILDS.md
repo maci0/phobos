@@ -159,7 +159,7 @@ zig build --seed=0 -Dtarget=arm-linux-musleabi -Dcpu=generic+has_v7+aclass+vfp3 
 Build-option validation has standalone unit and bounded fuzz tests:
 
 ```sh
-zig test -target native-native-musl build.zig
+zig test --seed=0 --cache-dir .scratch/zig-cache -target native-native-musl build.zig
 ```
 
 An opt-in runtime probe uses the same C flags and release LTO policy as the

@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # Shared setup for local measurement runs. Captures stay in the owned run directory.
+# Pin locale/timezone like every other build script: sort order and
+# formatted timestamps in captures must not depend on the host locale.
+export LC_ALL=C
+export TZ=UTC
 
 PERF_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 while [[ ! -f "$PERF_ROOT/build.zig.zon" ]]; do
