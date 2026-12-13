@@ -1,10 +1,28 @@
 import copy
 import json
+import re
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from tools.perf_harness import plot_perf
+
+
+def test_inline_script_pin_matches_locked_matplotlib() -> None:
+    # plot_perf.py carries a PEP 723 header so `uv run plot_perf.py` can
+    # resolve standalone; that second matplotlib pin must not drift from
+    # the exact pyproject.toml pin / uv.lock hash it duplicates.
+    repo = Path(__file__).resolve().parents[3]
+    header = (repo / "tools/perf_harness/plot_perf.py").read_text()
+    match = re.search(r'# dependencies = \["matplotlib==([^"]+)"\]', header)
+    assert match is not None
+    locked = tomllib.loads((repo / "pyproject.toml").read_text())
+    pins = {
+        dep.split("==")[0]: dep.split("==")[1]
+        for dep in locked["dependency-groups"]["dev"]
+    }
+    assert match.group(1) == pins["matplotlib"]
 
 
 def measured_trial(backend: str) -> dict[str, object]:
