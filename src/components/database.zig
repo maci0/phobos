@@ -461,13 +461,13 @@ pub const max_backups: usize = 10;
 fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
     const io = c.io orelse return &.{};
     const dir_path = backupDir(c, alloc) catch |err| {
-        std.debug.print("phobos: warning: database backup directory path allocation failed: {s}\n", .{@errorName(err)});
+        std.log.warn("database backup directory path allocation failed: {s}", .{@errorName(err)});
         return &.{};
     };
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return &.{},
         else => {
-            std.debug.print("phobos: warning: database backup directory {s} open failed: {s}\n", .{ dir_path, @errorName(err) });
+            std.log.warn("database backup directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
             return &.{};
         },
     };
@@ -476,7 +476,7 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
     errdefer out.deinit(alloc);
     var it = dir.iterate();
     while (it.next(io) catch |err| {
-        std.debug.print("phobos: warning: database backup directory {s} iteration failed: {s}; returning partial list\n", .{ dir_path, @errorName(err) });
+        std.log.warn("database backup directory {s} iteration failed: {s}; returning partial list", .{ dir_path, @errorName(err) });
         return out.toOwnedSlice(alloc);
     }) |entry| {
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
@@ -672,13 +672,13 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
 fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, protect: ?[]const u8) void {
     const io = c.io orelse return;
     const dir_path = backupDir(c, alloc) catch |err| {
-        std.debug.print("phobos: warning: database backup prune skipped, directory path allocation failed: {s}\n", .{@errorName(err)});
+        std.log.warn("database backup prune skipped, directory path allocation failed: {s}", .{@errorName(err)});
         return;
     };
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => {
-            std.debug.print("phobos: warning: database backup prune skipped, directory {s} open failed: {s}\n", .{ dir_path, @errorName(err) });
+            std.log.warn("database backup prune skipped, directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
             return;
         },
     };
@@ -710,7 +710,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             const idle_ns: i96 = @intCast((@as(i64, 3600) * std.time.ns_per_s));
             if (!own_staging and now_ns * std.time.ns_per_s - st.mtime.nanoseconds <= idle_ns) continue;
             dir.deleteFile(io, entry.name) catch |err| {
-                std.debug.print("phobos: warning: database backup prune failed to reclaim staging file {s}: {s}\n", .{ entry.name, @errorName(err) });
+                std.log.warn("database backup prune failed to reclaim staging file {s}: {s}", .{ entry.name, @errorName(err) });
                 continue;
             };
             reclaimed_staging = true;
@@ -736,7 +736,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     if (entries.items.len <= max_backups) {
         if (reclaimed_staging) {
             dir_sync.syncDir(dir_path, io) catch |err|
-                std.debug.print("phobos: warning: backup directory sync after staging reclaim failed: {}\n", .{err});
+                std.log.warn("backup directory sync after staging reclaim failed: {}", .{err});
         }
         return;
     }
@@ -758,7 +758,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             if (std.mem.eql(u8, e.name, keep)) continue;
         }
         dir.deleteFile(io, e.name) catch |err| {
-            std.debug.print("phobos: warning: database backup prune failed to delete {s}: {s}\n", .{ e.name, @errorName(err) });
+            std.log.warn("database backup prune failed to delete {s}: {s}", .{ e.name, @errorName(err) });
             continue;
         };
         deleted += 1;
@@ -766,7 +766,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     if (deleted > 0) {
         // Make the pruned entries durable; best-effort like the prune.
         dir_sync.syncDir(dir_path, io) catch |err|
-            std.debug.print("phobos: warning: backup directory sync after prune failed: {}\n", .{err});
+            std.log.warn("backup directory sync after prune failed: {}", .{err});
     }
 }
 
@@ -804,7 +804,7 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
     };
     // Make the deletion durable so a power loss cannot resurrect the file.
     dir_sync.syncDir(dir_path, io) catch |err|
-        std.debug.print("phobos: warning: backup directory sync after delete failed: {}\n", .{err});
+        std.log.warn("backup directory sync after delete failed: {}", .{err});
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, path) });

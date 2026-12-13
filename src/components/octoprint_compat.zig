@@ -312,7 +312,7 @@ pub fn handleCommand(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
         // octoprint_compat.py logs the per-command ServerError and continues.
         _ = run(ctx.run_gcode_ctx orelse continue, command.string, alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => std.debug.print("phobos: warning: octoprint gcode '{s}' failed: {}\n", .{ escapeForLog(alloc, command.string) catch "<unprintable>", err }),
+            else => std.log.warn("octoprint gcode '{s}' failed: {}", .{ escapeForLog(alloc, command.string) catch "<unprintable>", err }),
         };
     }
     return .{ .object = .empty };

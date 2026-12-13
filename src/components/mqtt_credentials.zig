@@ -73,12 +73,12 @@ fn loadSecrets(a: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]c
         else => return parseIni(a, bytes) catch |ini_err| switch (ini_err) {
             error.OutOfMemory, error.SecretsTooLarge => return ini_err,
             else => {
-                std.debug.print("phobos: warning: invalid MQTT secrets file, expected JSON or INI\n", .{});
+                std.log.warn("invalid MQTT secrets file, expected JSON or INI", .{});
                 return .{ .object = .empty };
             },
         },
     }
-    std.debug.print("phobos: warning: MQTT JSON secrets must contain an object\n", .{});
+    std.log.warn("MQTT JSON secrets must contain an object", .{});
     return .{ .object = .empty };
 }
 

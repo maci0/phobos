@@ -251,7 +251,7 @@ pub const WebcamCtx = struct {
             .cams = .{},
         };
         ctx.loadFromStore() catch |err| {
-            std.debug.print("phobos: warning: failed to load webcams from store: {} — saved webcams unavailable\n", .{err});
+            std.log.warn("failed to load webcams from store: {} — saved webcams unavailable", .{err});
         };
         return ctx;
     }
@@ -346,7 +346,7 @@ pub const WebcamCtx = struct {
             // Reconstitution must not surface state creation/update would
             // reject; skip (and free) the invalid record like a bad parse.
             cam.validate() catch {
-                std.debug.print("phobos: warning: skipping invalid persisted webcam '{s}'\n", .{uid});
+                std.log.warn("skipping invalid persisted webcam '{s}'", .{uid});
                 freeWebcam(self.gpa, &cam);
                 continue;
             };
@@ -365,11 +365,11 @@ pub const WebcamCtx = struct {
         const a = arena.allocator();
 
         const db_val = toDbValue(a, cam) catch |err| {
-            std.debug.print("phobos: warning: failed to persist webcam '{s}': {} — change will be lost on restart\n", .{ cam.uid, err });
+            std.log.warn("failed to persist webcam '{s}': {} — change will be lost on restart", .{ cam.uid, err });
             return;
         };
         self.store.insertItem(a, ns, cam.uid, db_val) catch |err| {
-            std.debug.print("phobos: warning: failed to persist webcam '{s}': {} — change will be lost on restart\n", .{ cam.uid, err });
+            std.log.warn("failed to persist webcam '{s}': {} — change will be lost on restart", .{ cam.uid, err });
         };
     }
 
@@ -380,7 +380,7 @@ pub const WebcamCtx = struct {
         const a = arena.allocator();
         _ = self.store.deleteItem(a, ns, uid) catch |err| switch (err) {
             error.KeyNotFound => {}, // idempotent delete — nothing persisted
-            else => std.debug.print("phobos: warning: failed to delete webcam '{s}' from store: {} — may reappear on restart\n", .{ uid, err }),
+            else => std.log.warn("failed to delete webcam '{s}' from store: {} — may reappear on restart", .{ uid, err }),
         };
     }
 

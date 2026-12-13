@@ -493,7 +493,7 @@ pub const Observer = struct {
     fn run(self: *Observer) void {
         defer self.active.store(false, .release);
         self.loop() catch |err| {
-            if (err != error.Canceled) std.debug.print("phobos: file observer stopped: {}\n", .{err});
+            if (err != error.Canceled) std.log.warn("file observer stopped: {}", .{err});
         };
     }
 };

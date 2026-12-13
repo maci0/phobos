@@ -266,10 +266,12 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
 }
 
 /// Handler executions at/above this duration log one warn line. A slow
-/// handler is the latency signal for both transports (WS and HTTP share
-/// this dispatcher); fast handlers stay silent so there is no per-request
-/// log volume. 1 s is well above healthy handlers and well below a
-/// client-visible stall.
+/// handler is the latency signal for both transports; fast handlers stay
+/// silent so there is no per-request log volume. 1 s is well above healthy
+/// handlers and well below a client-visible stall. The JSON-RPC dispatcher
+/// (`processObject`) and the REST transport (`routeResponse`) both report
+/// through `logSlowDispatch`, so a slow REST handler answers the same
+/// "which method, how long" question as a slow WS one.
 pub const slow_dispatch_ms: u64 = 1_000;
 
 /// Testable slow-check: true when `elapsed_ms` clears the threshold.
@@ -277,13 +279,21 @@ pub fn isSlowDispatch(elapsed_ms: u64) bool {
     return elapsed_ms >= slow_dispatch_ms;
 }
 
-fn logSlowDispatch(transport: TransportType, method: []const u8, conn_id: ?u64, started_ns: u64, io: std.Io) void {
+/// Correlation context for `logSlowDispatch`: the JSON-RPC `id` rendered
+/// caller-side (REST has none, so it stays "-"), plus the WS connection id
+/// when the caller has one.
+pub const SlowContext = struct {
+    request_id: ?[]const u8 = null,
+    connection_id: ?u64 = null,
+};
+
+pub fn logSlowDispatch(transport: TransportType, method: []const u8, started_ns: u64, io: std.Io, ctx: SlowContext) void {
     const elapsed_ms = (clock.monotonicNanos(io) -| started_ns) / std.time.ns_per_ms;
     if (!isSlowDispatch(elapsed_ms)) return;
-    if (conn_id) |cid| {
-        std.log.warn("{t} {s} (connection {d}) took {d} ms", .{ transport, method, cid, elapsed_ms });
+    if (ctx.connection_id) |cid| {
+        std.log.warn("{t} {s} (connection {d}, request {s}) took {d} ms", .{ transport, method, cid, ctx.request_id orelse "-", elapsed_ms });
     } else {
-        std.log.warn("{t} {s} took {d} ms", .{ transport, method, elapsed_ms });
+        std.log.warn("{t} {s} (request {s}) took {d} ms", .{ transport, method, ctx.request_id orelse "-", elapsed_ms });
     }
 }
 
@@ -622,7 +632,7 @@ pub const Dispatcher = struct {
         // is the queueing an operator sees as a stalled request.
         const dispatch_io = self.io;
         const started_ns: u64 = if (dispatch_io) |dio| clock.monotonicNanos(dio) else 0;
-        defer if (dispatch_io) |dio_| if (started_ns != 0) logSlowDispatch(caller.transport, method, caller.connection_id, started_ns, dio_);
+        defer if (dispatch_io) |dio_| if (started_ns != 0) logSlowDispatch(caller.transport, method, started_ns, dio_, .{ .request_id = fmt_id, .connection_id = caller.connection_id });
         if (!entry.off_core) if (self.core) |core| core.lock(self.io.?);
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);
         const result = entry.handler(entry.ctx, params, handler_alloc) catch |err| {

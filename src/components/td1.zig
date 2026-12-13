@@ -557,11 +557,11 @@ pub const Td1Ctx = struct {
                 existing.release();
             } else core.unlock(io);
             const reader = DeviceReader.create(self, io, core, device) catch |err| {
-                std.debug.print("phobos: warning: TD1 reader for {s} ({s}) not created: {}\n", .{ device.serial, device.path, err });
+                std.log.warn("TD1 reader for {s} ({s}) not created: {}", .{ device.serial, device.path, err });
                 continue;
             };
             const added = core.run(io, addReader, .{ self, reader }) catch |err| {
-                std.debug.print("phobos: warning: TD1 reader for {s} not registered: {}\n", .{ device.serial, err });
+                std.log.warn("TD1 reader for {s} not registered: {}", .{ device.serial, err });
                 reader.release();
                 continue;
             };
@@ -570,7 +570,7 @@ pub const Td1Ctx = struct {
                 continue;
             }
             reader.start() catch |err| {
-                std.debug.print("phobos: warning: TD1 reader {s} failed: {}\n", .{ reader.serial, err });
+                std.log.warn("TD1 reader {s} failed: {}", .{ reader.serial, err });
                 reader.finished.set(io);
             };
         }

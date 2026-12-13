@@ -493,6 +493,13 @@ fn routeResponse(
     // comptime-known function, so dispatch the runtime handler pointer through a
     // fixed trampoline. `off_core` read routes skip the lock and run in parallel
     // (same decision the JSON-RPC dispatcher makes, so both transports agree).
+    // Timing starts before the lock so Core contention counts toward latency,
+    // matching the JSON-RPC dispatcher: without this, a slow REST handler
+    // (e.g. a Klippy round-trip stall) left no line at all -- its 200 stayed
+    // silent and `logAccess` drops 2xx -- while the same method via
+    // JSON-RPC logged.
+    const started_ns = clock.monotonicNanos(srv.io);
+    defer jsonrpc.logSlowDispatch(transport, path, started_ns, srv.io, .{});
     if (!route.off_core) srv.core.lock(srv.io);
     defer if (!route.off_core) srv.core.unlock(srv.io);
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {

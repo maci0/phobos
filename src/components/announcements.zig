@@ -152,9 +152,9 @@ pub const AnnouncementsCtx = struct {
         errdefer ctx.deinit();
         for (builtin_feeds) |f| try appendOwned(alloc, &ctx.configured, f);
         ctx.loadStoredFeeds() catch |err|
-            std.debug.print("phobos: warning: failed to load stored announcement feeds: {}\n", .{err});
+            std.log.warn("failed to load stored announcement feeds: {}", .{err});
         ctx.scanEntries() catch |err|
-            std.debug.print("phobos: warning: failed to read announcements: {}\n", .{err});
+            std.log.warn("failed to read announcements: {}", .{err});
         return ctx;
     }
 
@@ -230,7 +230,7 @@ pub const AnnouncementsCtx = struct {
         var arr: std.json.Array = .init(arena);
         for (self.stored.items) |f| try arr.append(.{ .string = f });
         self.store.insertItem(arena, ns_moonraker, stored_feeds_key, .{ .array = arr }) catch |err|
-            std.debug.print("phobos: warning: failed to persist announcement feeds: {}, feed list lost on restart\n", .{err});
+            std.log.warn("failed to persist announcement feeds: {}, feed list lost on restart", .{err});
     }
 
     fn nextKeyStr(self: *AnnouncementsCtx, buf: *[16]u8) []u8 {
@@ -325,7 +325,7 @@ pub const AnnouncementsCtx = struct {
             self.storeEtag(arena, d.name, resp.etag);
             if (index == null) index = try EntryIndex.load(self, arena);
             changed = (self.applyFeed(arena, &index.?, d.name, resp.body) catch |err| blk: {
-                std.debug.print("phobos: warning: failed to apply announcement feed '{s}': {}\n", .{ d.name, err });
+                std.log.warn("failed to apply announcement feed '{s}': {}", .{ d.name, err });
                 break :blk false;
             }) or changed;
         }
@@ -379,7 +379,7 @@ pub const AnnouncementsCtx = struct {
                 }
                 if (index == null) index = try EntryIndex.load(self, arena);
                 changed = (self.applyFeed(arena, &index.?, name, body) catch |err| blk: {
-                    std.debug.print("phobos: warning: failed to apply announcement feed '{s}': {}\n", .{ name, err });
+                    std.log.warn("failed to apply announcement feed '{s}': {}", .{ name, err });
                     break :blk false;
                 }) or changed;
             }
@@ -403,19 +403,19 @@ pub const AnnouncementsCtx = struct {
     /// (announcements.py `_fetch_moonlight`).
     fn storeEtag(self: *AnnouncementsCtx, arena: std.mem.Allocator, feed_name: []const u8, etag: ?[]const u8) void {
         const key = etagKey(arena, feed_name) catch |err| {
-            std.debug.print("phobos: warning: failed to persist ETag for feed '{s}': {}\n", .{ feed_name, err });
+            std.log.warn("failed to persist ETag for feed '{s}': {}", .{ feed_name, err });
             return;
         };
         if (etag) |e| {
             self.store.insertItem(arena, ns_moonraker, key, .{ .string = e }) catch |err|
-                std.debug.print("phobos: warning: failed to persist ETag for feed '{s}': {}\n", .{ feed_name, err });
+                std.log.warn("failed to persist ETag for feed '{s}': {}", .{ feed_name, err });
         } else {
             _ = self.store.deleteItem(arena, ns_moonraker, key) catch |err| switch (err) {
                 // Absent entry/namespace is the expected no-op; anything
                 // else leaves a stale ETag that must not be mistaken for
                 // "nothing to delete" in logs or debugging.
                 error.NamespaceNotFound, error.KeyNotFound => {},
-                else => std.debug.print("phobos: warning: failed to delete ETag for feed '{s}': {}\n", .{ feed_name, err }),
+                else => std.log.warn("failed to delete ETag for feed '{s}': {}", .{ feed_name, err }),
             };
         }
     }
@@ -458,7 +458,7 @@ pub const AnnouncementsCtx = struct {
             var key_buf: [16]u8 = undefined;
             const key = try arena.dupe(u8, self.nextKeyStr(&key_buf));
             self.store.insertItem(arena, ns_entries, key, .{ .object = entry_obj }) catch |err| {
-                std.debug.print("phobos: warning: failed to store announcement '{s}': {}\n", .{ item.guid, err });
+                std.log.warn("failed to store announcement '{s}': {}", .{ item.guid, err });
                 continue;
             };
             try index.keys.put(arena, item.guid, key);
@@ -475,7 +475,7 @@ pub const AnnouncementsCtx = struct {
             for (stale.items) |entry_id| {
                 const key = index.keys.fetchSwapRemove(entry_id).?.value;
                 _ = self.store.deleteItem(arena, ns_entries, key) catch |err|
-                    std.debug.print("phobos: warning: failed to remove stale announcement '{s}': {}\n", .{ key, err });
+                    std.log.warn("failed to remove stale announcement '{s}': {}", .{ key, err });
                 changed = true;
             }
         }
@@ -518,7 +518,7 @@ pub const AnnouncementsCtx = struct {
         var removed = false;
         for (evict.items) |key| {
             _ = self.store.deleteItem(arena, ns_entries, key) catch |err| {
-                std.debug.print("phobos: warning: failed to prune excess announcement '{s}': {}\n", .{ key, err });
+                std.log.warn("failed to prune excess announcement '{s}': {}", .{ key, err });
                 continue;
             };
             var kit = index.iterator();
@@ -537,33 +537,33 @@ pub const AnnouncementsCtx = struct {
     fn notifyUpdate(self: *AnnouncementsCtx, arena: std.mem.Allocator, delayed: bool) void {
         const io = self.io orelse return;
         const entries = self.listEntries(arena, true) catch |err| {
-            std.debug.print("phobos: warning: announcement update not emitted, entries unreadable: {}\n", .{err});
+            std.log.warn("announcement update not emitted, entries unreadable: {}", .{err});
             return;
         };
         var map: std.json.ObjectMap = .empty;
         map.put(arena, "entries", .{ .array = entries }) catch |err| {
-            std.debug.print("phobos: warning: announcement update not emitted, payload assembly failed: {}\n", .{err});
+            std.log.warn("announcement update not emitted, payload assembly failed: {}", .{err});
             return;
         };
         var params: std.json.Array = .init(arena);
         params.append(.{ .object = map }) catch |err| {
-            std.debug.print("phobos: warning: announcement update not emitted, payload assembly failed: {}\n", .{err});
+            std.log.warn("announcement update not emitted, payload assembly failed: {}", .{err});
             return;
         };
         if (delayed) self.queueNotification(notify.names.announcement_update, .{ .array = params }) else self.bus.emitLocked(io, notify.names.announcement_update, .{ .array = params }) catch |err| {
-            std.debug.print("phobos: warning: announcement update notification failed: {}\n", .{err});
+            std.log.warn("announcement update notification failed: {}", .{err});
         };
     }
 
     fn queueNotification(self: *AnnouncementsCtx, method: []const u8, params: std.json.Value) void {
         const io = self.io orelse return;
         if (self.pending.items.len >= max_pending_notifications) {
-            std.debug.print("phobos: warning: announcement notification queue full\n", .{});
+            std.log.warn("announcement notification queue full", .{});
             return;
         }
         if (json_value.exceedsDepth(params, json_value.max_value_depth)) return;
         const owned = json_value.deepCopy(self.gpa, params) catch |err| {
-            std.debug.print("phobos: warning: announcement notification '{s}' not queued, copy failed: {}\n", .{ method, err });
+            std.log.warn("announcement notification '{s}' not queued, copy failed: {}", .{ method, err });
             return;
         };
         self.pending.append(self.gpa, .{
@@ -572,7 +572,7 @@ pub const AnnouncementsCtx = struct {
             .params = owned,
         }) catch |err| {
             json_value.free(self.gpa, owned);
-            std.debug.print("phobos: warning: announcement notification '{s}' not queued: {}\n", .{ method, err });
+            std.log.warn("announcement notification '{s}' not queued: {}", .{ method, err });
             return;
         };
         self.notification_wake.set(io);
@@ -591,7 +591,7 @@ pub const AnnouncementsCtx = struct {
         for (drained) |*event| {
             defer json_value.free(self.gpa, event.params);
             self.bus.emitLocked(io, event.method, event.params) catch |err| {
-                std.debug.print("phobos: warning: queued announcement notification '{s}' failed: {}\n", .{ event.method, err });
+                std.log.warn("queued announcement notification '{s}' failed: {}", .{ event.method, err });
             };
         }
         std.mem.copyForwards(PendingNotification, self.pending.items[0..], self.pending.items[due..]);
@@ -656,7 +656,7 @@ const Download = struct {
         var task = io.concurrent(Task.run, .{ arena, io, url, self.etag, &done }) catch return;
         _ = sleep.untilStopped(io, timeout, &done);
         self.response = task.cancel(io) catch |err| {
-            std.debug.print("phobos: announcements: failed to update subscription '{s}': {}\n", .{ self.name, err });
+            std.log.warn("failed to update subscription '{s}': {}", .{ self.name, err });
             return;
         };
     }
@@ -758,7 +758,7 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
         entry.object.put(arena, "date_dismissed", .null) catch continue;
         entry.object.put(arena, "dismiss_wake", .null) catch continue;
         self.store.insertItem(arena, ns_entries, due_key, entry.*) catch |err| {
-            std.debug.print("phobos: warning: failed to persist announcement '{s}': {}, dismiss state lost on restart\n", .{ due_key, err });
+            std.log.warn("failed to persist announcement '{s}': {}, dismiss state lost on restart", .{ due_key, err });
         };
 
         var inner: std.json.ObjectMap = .empty;
@@ -766,7 +766,7 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
         var params: std.json.Array = .init(arena);
         params.append(.{ .object = inner }) catch continue;
         self.bus.emitLocked(io, notify.names.announcement_wake, .{ .array = params }) catch |err| {
-            std.debug.print("phobos: warning: announcement wake notification failed: {}\n", .{err});
+            std.log.warn("announcement wake notification failed: {}", .{err});
         };
     }
     self.wake_at.store(earliestWake(ns.object), .monotonic);
@@ -775,11 +775,11 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
 /// Refresh every subscription and notify on change. Runs under the Core lock.
 fn refreshAll(self: *AnnouncementsCtx, arena: std.mem.Allocator) void {
     const names = self.feedNames(arena) catch |err| {
-        std.debug.print("phobos: warning: announcement refresh skipped, feeds unreadable: {}\n", .{err});
+        std.log.warn("announcement refresh skipped, feeds unreadable: {}", .{err});
         return;
     };
     const changed = self.refreshFeeds(arena, names) catch |err| {
-        std.debug.print("phobos: warning: announcement refresh failed: {}\n", .{err});
+        std.log.warn("announcement refresh failed: {}", .{err});
         return;
     };
     if (changed) self.notifyUpdate(arena, false);
@@ -795,7 +795,7 @@ fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
             var wa = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer wa.deinit();
             self.bus.core.run(io, checkWakes, .{ self, wa.allocator() }) catch |err|
-                std.debug.print("phobos: warning: announcement wake check failed: {}\n", .{err});
+                std.log.warn("announcement wake check failed: {}", .{err});
         }
 
         elapsed += 1;
@@ -879,7 +879,7 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     }
 
     c.store.insertItem(alloc, ns_entries, key, entry) catch |err| {
-        std.debug.print("phobos: warning: failed to persist dismissed announcement '{s}': {}, dismiss state lost on restart\n", .{ key, err });
+        std.log.warn("failed to persist dismissed announcement '{s}': {}, dismiss state lost on restart", .{ key, err });
     };
 
     // Emit notify_announcement_dismissed (uses emitLocked — handler runs under Core lock).
@@ -966,7 +966,7 @@ fn pruneEntriesByFeed(c: *AnnouncementsCtx, alloc: std.mem.Allocator, feed_name:
         const lowered = unicode_case.lower(alloc, efeed) catch continue;
         if (!std.mem.eql(u8, lowered, feed_name)) continue;
         _ = c.store.deleteItem(alloc, ns_entries, kv.key_ptr.*) catch |err| {
-            std.debug.print("phobos: warning: failed to remove announcement '{s}': {}\n", .{ kv.key_ptr.*, err });
+            std.log.warn("failed to remove announcement '{s}': {}", .{ kv.key_ptr.*, err });
             continue;
         };
         removed = true;

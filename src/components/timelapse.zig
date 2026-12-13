@@ -306,7 +306,7 @@ pub const Timelapse = struct {
     }
     fn enqueue(self: *Timelapse, method: []const u8) void {
         const callback = self.queue orelse return;
-        callback(self.queue_ctx orelse return, method) catch |err| std.debug.print("phobos: timelapse queue: {}\n", .{err});
+        callback(self.queue_ctx orelse return, method) catch |err| std.log.warn("timelapse queue: {}", .{err});
     }
     fn call(self: *Timelapse, a: Allocator, method: []const u8, args: Value) !Value {
         return (self.rpc orelse return error.KlippyDisconnected)(self.rpc_ctx orelse return error.KlippyDisconnected, a, method, args);
@@ -322,13 +322,13 @@ pub const Timelapse = struct {
         const bus = self.bus orelse return;
         var args: std.json.Array = .init(a);
         args.append(value) catch return;
-        bus.emit(self.io, notify.names.timelapse_event, .{ .array = args }) catch |err| std.debug.print("phobos: timelapse notification: {}\n", .{err});
+        bus.emit(self.io, notify.names.timelapse_event, .{ .array = args }) catch |err| std.log.warn("timelapse notification: {}", .{err});
     }
     fn console(self: *Timelapse, a: Allocator, text: []const u8) void {
         const bus = self.bus orelse return;
         var args: std.json.Array = .init(a);
         args.append(.{ .string = text }) catch return;
-        bus.emit(self.io, notify.names.gcode_response, .{ .array = args }) catch |err| std.debug.print("phobos: timelapse console: {}\n", .{err});
+        bus.emit(self.io, notify.names.gcode_response, .{ .array = args }) catch |err| std.log.warn("timelapse console: {}", .{err});
     }
     fn result(self: *Timelapse, a: Allocator, action: []const u8, status: []const u8, msg: []const u8) !Value {
         const value = try json(a, .{ .action = action, .status = status, .msg = msg });
@@ -404,7 +404,7 @@ pub const Timelapse = struct {
                 self.mutex.lockUncancelable(self.io);
                 if (generation == self.generation) self.finalizing = false;
                 self.mutex.unlock(self.io);
-                std.debug.print("phobos: timelapse finalization queue: {}\n", .{err});
+                std.log.warn("timelapse finalization queue: {}", .{err});
             };
         }
     }
@@ -477,7 +477,7 @@ pub const Timelapse = struct {
         return self.captureOwned(a, s, generation) catch |err| self.result(a, "newframe", if (err == error.Canceled) "skipped" else "error", @errorName(err));
     }
     fn releaseParked(self: *Timelapse, a: Allocator) void {
-        self.gcode(a, "SET_GCODE_VARIABLE MACRO=TIMELAPSE_TAKE_FRAME VARIABLE=takingframe VALUE=False") catch |err| std.debug.print("phobos: timelapse parked acknowledgement: {}\n", .{err});
+        self.gcode(a, "SET_GCODE_VARIABLE MACRO=TIMELAPSE_TAKE_FRAME VARIABLE=takingframe VALUE=False") catch |err| std.log.warn("timelapse parked acknowledgement: {}", .{err});
     }
     fn captureOwned(self: *Timelapse, a: Allocator, s: Settings, generation: u32) !Value {
         self.mutex.lockUncancelable(self.io);
@@ -511,7 +511,7 @@ pub const Timelapse = struct {
         try atomic.link(self.io);
         // Publish must survive power loss, not just the frame bytes.
         dir_sync.syncHandle(dir, self.io) catch |err|
-            std.debug.print("phobos: warning: timelapse frame directory sync failed: {}\n", .{err});
+            std.log.warn("timelapse frame directory sync failed: {}", .{err});
         self.framecount += 1;
         self.lastframe = next;
         const value = try json(a, .{ .action = "newframe", .status = "success", .frame = try a.print("{d}", .{self.framecount}), .framefile = name });
@@ -536,7 +536,7 @@ pub const Timelapse = struct {
 
     pub fn render(self: *Timelapse, a: Allocator, args: Value) !Value {
         const macro = truth(field(args, "byrendermacro"));
-        defer if (macro) self.gcode(a, "SET_GCODE_VARIABLE MACRO=TIMELAPSE_RENDER VARIABLE=render VALUE=False") catch |err| std.debug.print("phobos: timelapse render acknowledgement: {}\n", .{err});
+        defer if (macro) self.gcode(a, "SET_GCODE_VARIABLE MACRO=TIMELAPSE_RENDER VARIABLE=render VALUE=False") catch |err| std.log.warn("timelapse render acknowledgement: {}", .{err});
         const generation = self.claim(.render) orelse return self.result(a, "render", "running", "Capture or export is running");
         defer self.release();
         return self.renderOwned(a, generation) catch |err| blk: {
@@ -572,7 +572,7 @@ pub const Timelapse = struct {
         }
         var duplicates: std.ArrayList([]const u8) = .empty;
         defer for (duplicates.items) |name| {
-            dir.deleteFile(self.io, name) catch |err| std.debug.print("phobos: timelapse duplicate cleanup: {}\n", .{err});
+            dir.deleteFile(self.io, name) catch |err| std.log.warn("timelapse duplicate cleanup: {}", .{err});
         };
         for (0..@intCast(s.duplicatelastframe)) |index| {
             if (!self.validGeneration(generation)) return error.Canceled;
@@ -639,12 +639,12 @@ pub const Timelapse = struct {
             return err;
         };
         video.link(self.io) catch |err| {
-            out.deleteFile(self.io, preview_name) catch |cleanup| std.debug.print("phobos: timelapse preview cleanup: {}\n", .{cleanup});
+            out.deleteFile(self.io, preview_name) catch |cleanup| std.log.warn("timelapse preview cleanup: {}", .{cleanup});
             self.mutex.unlock(self.io);
             return err;
         };
         dir_sync.syncHandle(out, self.io) catch |err|
-            std.debug.print("phobos: warning: timelapse output directory sync failed: {}\n", .{err});
+            std.log.warn("timelapse output directory sync failed: {}", .{err});
         const printfile = blk: {
             defer self.mutex.unlock(self.io);
             break :blk try a.dupe(u8, if (self.finalizing and self.final_filename_len != 0) self.final_filename[0..self.final_filename_len] else string(field(field(status, "print_stats"), "filename")));

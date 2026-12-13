@@ -171,7 +171,7 @@ pub const FileCtx = struct {
             if (std.mem.eql(u8, root.name, name)) {
                 observer.updateRoot(index) catch |err| {
                     observer.active.store(false, .release);
-                    std.debug.print("phobos: file observer root update failed: {}\n", .{err});
+                    std.log.warn("file observer root update failed: {}", .{err});
                 };
                 return;
             }
@@ -434,7 +434,7 @@ pub const FileCtx = struct {
     pub fn promptUpload(self: *const FileCtx, alloc: std.mem.Allocator, stage: []const u8, filename: []const u8, detail: []const u8) void {
         const send = self.upload_prompt orelse return;
         send(self.upload_prompt_ctx orelse return, alloc, stage, filename, detail) catch |err|
-            std.debug.print("phobos: upload prompt failed: {}\n", .{err});
+            std.log.warn("upload prompt failed: {}", .{err});
     }
 
     /// Upload and OctoPrint select share Moonraker's start-or-queue behavior.

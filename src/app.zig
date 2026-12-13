@@ -218,14 +218,14 @@ fn onKlippyRemoteMethod(ctx: *anyopaque, alloc: std.mem.Allocator, method: []con
     const queued = app.remote_calls.put(io, &.{req}, 0) catch 0;
     if (queued == 0) {
         app.alloc.free(req);
-        std.debug.print("phobos: warning: Klipper remote method {s} dropped: queue full\n", .{method});
+        std.log.warn("Klipper remote method {s} dropped: queue full", .{method});
     }
 }
 
 fn onKlippyState(ctx: *anyopaque, aio: std.Io, state: klippy_connection_component.State) void {
     const app: *App = @ptrCast(@alignCast(ctx));
     app.mqtt_ctx.klippyState(state != .disconnected) catch |err|
-        std.debug.print("phobos: warning: MQTT Klippy state: {}\n", .{err});
+        std.log.warn("MQTT Klippy state: {}", .{err});
     app.spoolman_ctx.onKlippyStateLocked(state == .ready and app.spoolman_ctx.api_url != null);
     app.analysis_ctx.klippy_ready.store(state == .ready, .release);
     app.paneldue.onState(state);
@@ -234,7 +234,7 @@ fn onKlippyState(ctx: *anyopaque, aio: std.Io, state: klippy_connection_componen
         .ready => {
             app.job_queue_ctx.onKlippyReady();
             if (app.timelapse_ctx.enabled) timelapseQueue(app, "_timelapse_setup") catch |err|
-                std.debug.print("phobos: timelapse setup queue: {}\n", .{err});
+                std.log.warn("timelapse setup queue: {}", .{err});
         },
         .disconnected => {
             app.octoprint_ctx.setKlippyDisconnected();
@@ -249,12 +249,12 @@ fn onKlippyStatus(ctx: *anyopaque, _: std.Io, status: std.json.Value, eventtime:
     const app: *App = @ptrCast(@alignCast(ctx));
     // The initial subscription snapshot precedes the completed-handshake event.
     app.mqtt_ctx.klippyState(app.klippy_ctx.state != .disconnected) catch |err|
-        std.debug.print("phobos: warning: MQTT Klippy state: {}\n", .{err});
+        std.log.warn("MQTT Klippy state: {}", .{err});
     app.mqtt_ctx.klippyStatus(status, eventtime) catch |err|
-        std.debug.print("phobos: warning: MQTT Klippy status: {}\n", .{err});
+        std.log.warn("MQTT Klippy status: {}", .{err});
     app.spoolman_ctx.onKlippyStateLocked(app.klippy_ctx.state == .ready and app.spoolman_ctx.api_url != null);
     app.spoolman_ctx.onKlippyStatusLocked(status, eventtime) catch |err|
-        std.debug.print("phobos: warning: Spoolman Klippy status: {}\n", .{err});
+        std.log.warn("Spoolman Klippy status: {}", .{err});
     app.paneldue.statusUpdate(status);
     app.timelapse_ctx.statusUpdate(status);
     if (status == .object) if (status.object.get("print_stats")) |ps| app.octoprint_ctx.statusUpdate(ps);
@@ -379,7 +379,7 @@ fn remoteWorker(app: *App, io: std.Io) void {
         group.concurrent(io, runRemoteCallBounded, .{ app, io, req, &permits }) catch |err| {
             app.alloc.free(req);
             permits.post(io);
-            std.debug.print("phobos: warning: Klipper remote method dropped: {}\n", .{err});
+            std.log.warn("Klipper remote method dropped: {}", .{err});
         };
     }
 }
@@ -403,20 +403,20 @@ fn runRemoteCall(app: *App, _: std.Io, req: []u8) void {
     for (timelapse_component.remote_methods ++ timelapse_component.internal_methods) |name| {
         if (std.mem.eql(u8, method, name)) {
             app.timelapse_ctx.remote(a, method, root.object.get("params").?) catch |err|
-                std.debug.print("phobos: timelapse method {s}: {}\n", .{ method, err });
+                std.log.warn("timelapse method {s}: {}", .{ method, err });
             return;
         }
     }
     if (featherMethod(method)) {
         feather_updates_component.onKlippyMethod(&app.feather, app.alloc, method, root.object.get("params").?) catch |err|
-            std.debug.print("phobos: warning: Klipper remote method {s} failed: {}\n", .{ method, err });
+            std.log.warn("Klipper remote method {s} failed: {}", .{ method, err });
         return;
     }
     const out = app.dispatcher.handleParsedRoot(.{ .transport = .INTERNAL }, root, a) catch |err| {
-        std.debug.print("phobos: warning: Klipper remote method failed: {s}: {}\n", .{ method, err });
+        std.log.warn("Klipper remote method failed: {s}: {}", .{ method, err });
         return;
     };
-    if (std.mem.find(u8, out, "\"error\"") != null) std.debug.print("phobos: warning: Klipper remote method failed: {s}\n", .{out});
+    if (std.mem.find(u8, out, "\"error\"") != null) std.log.warn("Klipper remote method failed: {s}", .{out});
 }
 
 const Registry = registry.Registry;
@@ -753,7 +753,7 @@ pub const App = struct {
 
         // Mark any jobs left "in_progress" from a previous run as interrupted.
         history_ctx.markInterruptedJobs() catch |err|
-            std.debug.print("phobos: warning: failed to mark interrupted jobs on startup: {} — stale 'in_progress' jobs may remain\n", .{err});
+            std.log.warn("failed to mark interrupted jobs on startup: {} — stale 'in_progress' jobs may remain", .{err});
 
         // --- Announcements context ---
         const announcements_ctx = try alloc.create(AnnouncementsCtx);
@@ -1153,7 +1153,7 @@ pub const App = struct {
         if (cfg.get("machine", "provider")) |p| {
             if (machine_component.parseProvider(p) == null) return error.InvalidValue;
             self.machine_ctx.setProvider(p) catch |err| {
-                std.debug.print("phobos: warning: failed to set machine provider '{s}': {}\n", .{ p, err });
+                std.log.warn("failed to set machine provider '{s}': {}", .{ p, err });
             };
         }
         if (cfg.get("machine", "supervisord_config_path")) |path| try self.machine_ctx.setSupervisordConfigPath(path);
@@ -1161,7 +1161,7 @@ pub const App = struct {
         // reboot and shutdown stay no-ops; this path is only a service script.
         if (cfg.get("machine", "script_path")) |p| {
             self.machine_ctx.setScriptPath(p) catch |err| {
-                std.debug.print("phobos: warning: failed to set machine script_path: {}\n", .{err});
+                std.log.warn("failed to set machine script_path: {}", .{err});
             };
         }
         if (cfg.getFloat("machine", "script_timeout")) |t| {
@@ -1216,7 +1216,7 @@ pub const App = struct {
             }
             if (cfg.get("authorization", "trusted_clients")) |raw| {
                 self.auth_ctx.setTrustedClients(raw) catch |err| {
-                    std.debug.print("phobos: warning: trusted_clients not applied: {}\n", .{err});
+                    std.log.warn("trusted_clients not applied: {}", .{err});
                 };
             }
         }
@@ -1249,7 +1249,7 @@ pub const App = struct {
                 var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
                 while (it.next()) |name| {
                     self.announcements_ctx.addSubscription(name) catch |err| {
-                        std.debug.print("phobos: warning: announcement subscription '{s}' not added: {}\n", .{ name, err });
+                        std.log.warn("announcement subscription '{s}' not added: {}", .{ name, err });
                     };
                 }
             }
@@ -1266,14 +1266,14 @@ pub const App = struct {
                 if (n < 0) return error.InvalidValue;
                 if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
                     if (err == error.InvalidCapacity) return error.InvalidValue;
-                    std.debug.print("phobos: warning: gcode_store_size not applied: {}\n", .{err});
+                    std.log.warn("gcode_store_size not applied: {}", .{err});
                 };
             } else |err| if (err != error.NoOption) return err;
             if (cfg.getInt("data_store", "temperature_store_size")) |n| {
                 if (n < 0) return error.InvalidValue;
                 if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
                     if (err == error.InvalidCapacity) return error.InvalidValue;
-                    std.debug.print("phobos: warning: temperature_store_size not applied: {}\n", .{err});
+                    std.log.warn("temperature_store_size not applied: {}", .{err});
                 };
             } else |err| if (err != error.NoOption) return err;
         }
@@ -1316,18 +1316,18 @@ pub const App = struct {
         if (cfg.get("file_manager", "file_system_observer")) |raw| {
             self.file_ctx.observer_kind = if (std.ascii.eqlIgnoreCase(raw, "inotify")) .inotify else .none;
             if (!std.ascii.eqlIgnoreCase(raw, "none") and self.file_ctx.observer_kind == .none)
-                std.debug.print("phobos: warning: invalid file_system_observer '{s}', using none\n", .{raw});
+                std.log.warn("invalid file_system_observer '{s}', using none", .{raw});
         }
 
         if (cfg.get("file_manager", "excludes")) |raw| {
             self.file_ctx.setExcludes(raw) catch |err| {
-                std.debug.print("phobos: warning: file excludes not applied: {}\n", .{err});
+                std.log.warn("file excludes not applied: {}", .{err});
             };
         }
 
         if (cfg.get("klippy_apis", "hidden_objects")) |raw| {
             self.printer_ctx.setHiddenObjects(self.alloc, raw) catch |err| {
-                std.debug.print("phobos: warning: hidden_objects not applied: {}\n", .{err});
+                std.log.warn("hidden_objects not applied: {}", .{err});
             };
         }
 
@@ -1396,7 +1396,7 @@ pub const App = struct {
         // [mqtt] (mqtt.py MQTTClient). Moonraker fails the component on a bad
         // option; phobos warns and leaves MQTT unconfigured.
         if (cfg.hasSection("mqtt")) self.applyMqttConfig(aio, cfg) catch |err|
-            std.debug.print("phobos: warning: invalid [mqtt] config: {}, MQTT disabled\n", .{err});
+            std.log.warn("invalid [mqtt] config: {}, MQTT disabled", .{err});
 
         try self.power_ctx.configure(cfg);
         try self.button_ctx.configure(cfg);
@@ -1413,7 +1413,7 @@ pub const App = struct {
                     const url = cfg.get(sect, "url");
                     const events = cfg.get(sect, "events");
                     if (url == null or events == null) {
-                        std.debug.print("phobos: warning: [{s}] needs url and events, notifier skipped\n", .{sect});
+                        std.log.warn("[{s}] needs url and events, notifier skipped", .{sect});
                         continue;
                     }
                     self.notifier_ctx.addNotifier(self.alloc, .{
@@ -1424,7 +1424,7 @@ pub const App = struct {
                         .body_format = cfg.get(sect, "body_format"),
                         .events = events.?,
                     }) catch |err| {
-                        std.debug.print("phobos: warning: failed to add notifier '{s}': {}\n", .{ nname, err });
+                        std.log.warn("failed to add notifier '{s}': {}", .{ nname, err });
                     };
                     continue;
                 }
@@ -1432,31 +1432,31 @@ pub const App = struct {
                     const cam_name = sect["webcam ".len..];
                     if (cam_name.len == 0) continue;
                     const stream = cfg.get(sect, "stream_url") orelse {
-                        std.debug.print("phobos: warning: webcam '{s}': stream_url required, webcam not added\n", .{cam_name});
+                        std.log.warn("webcam '{s}': stream_url required, webcam not added", .{cam_name});
                         continue;
                     };
                     const enabled = cfg.getBoolean(sect, "enabled") catch |err| if (err == config_helper.ConfigError.NoOption) true else {
-                        std.debug.print("phobos: warning: webcam '{s}': invalid enabled, webcam not added\n", .{cam_name});
+                        std.log.warn("webcam '{s}': invalid enabled, webcam not added", .{cam_name});
                         continue;
                     };
                     const target_fps = cfg.getInt(sect, "target_fps") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 15) else {
-                        std.debug.print("phobos: warning: webcam '{s}': invalid target_fps, webcam not added\n", .{cam_name});
+                        std.log.warn("webcam '{s}': invalid target_fps, webcam not added", .{cam_name});
                         continue;
                     };
                     const target_fps_idle = cfg.getInt(sect, "target_fps_idle") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 5) else {
-                        std.debug.print("phobos: warning: webcam '{s}': invalid target_fps_idle, webcam not added\n", .{cam_name});
+                        std.log.warn("webcam '{s}': invalid target_fps_idle, webcam not added", .{cam_name});
                         continue;
                     };
                     const flip_horizontal = cfg.getBoolean(sect, "flip_horizontal") catch |err| if (err == config_helper.ConfigError.NoOption) false else {
-                        std.debug.print("phobos: warning: webcam '{s}': invalid flip_horizontal, webcam not added\n", .{cam_name});
+                        std.log.warn("webcam '{s}': invalid flip_horizontal, webcam not added", .{cam_name});
                         continue;
                     };
                     const flip_vertical = cfg.getBoolean(sect, "flip_vertical") catch |err| if (err == config_helper.ConfigError.NoOption) false else {
-                        std.debug.print("phobos: warning: webcam '{s}': invalid flip_vertical, webcam not added\n", .{cam_name});
+                        std.log.warn("webcam '{s}': invalid flip_vertical, webcam not added", .{cam_name});
                         continue;
                     };
                     const rotation = cfg.getInt(sect, "rotation") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 0) else {
-                        std.debug.print("phobos: warning: webcam '{s}': invalid rotation, webcam not added\n", .{cam_name});
+                        std.log.warn("webcam '{s}': invalid rotation, webcam not added", .{cam_name});
                         continue;
                     };
                     self.webcam_ctx.addFromConfig(.{
@@ -1474,7 +1474,7 @@ pub const App = struct {
                         .flip_vertical = flip_vertical,
                         .rotation = rotation,
                     }) catch |err| {
-                        std.debug.print("phobos: warning: failed to add webcam '{s}': {}\n", .{ cam_name, err });
+                        std.log.warn("failed to add webcam '{s}': {}", .{ cam_name, err });
                     };
                     continue;
                 }
@@ -1487,73 +1487,73 @@ pub const App = struct {
                 var url_buf: [512]u8 = undefined;
                 const transport: wled_component.Transport = if (std.ascii.eqlIgnoreCase(strip_type, "http")) http: {
                     const address = cfg.get(sect, "address") orelse {
-                        std.debug.print("phobos: warning: wled strip '{s}': address required, strip not added\n", .{strip_name});
+                        std.log.warn("wled strip '{s}': address required, strip not added", .{strip_name});
                         continue;
                     };
                     const port_raw = cfg.getInt(sect, "port") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 80) else {
-                        std.debug.print("phobos: warning: wled strip '{s}': invalid port, strip not added\n", .{strip_name});
+                        std.log.warn("wled strip '{s}': invalid port, strip not added", .{strip_name});
                         continue;
                     };
                     if (port_raw < 1 or port_raw > 65535) {
-                        std.debug.print("phobos: warning: wled strip '{s}': invalid port, strip not added\n", .{strip_name});
+                        std.log.warn("wled strip '{s}': invalid port, strip not added", .{strip_name});
                         continue;
                     }
                     const port: u16 = @intCast(port_raw);
                     const protocol = cfg.get(sect, "protocol") orelse "http";
                     break :http .{ .http = std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ protocol, address, port }) catch {
-                        std.debug.print("phobos: warning: wled strip '{s}': address too long, strip not added\n", .{strip_name});
+                        std.log.warn("wled strip '{s}': address too long, strip not added", .{strip_name});
                         continue;
                     } };
                 } else if (std.ascii.eqlIgnoreCase(strip_type, "serial")) serial: {
                     const path = cfg.get(sect, "serial") orelse {
-                        std.debug.print("phobos: warning: wled strip '{s}': serial required, strip not added\n", .{strip_name});
+                        std.log.warn("wled strip '{s}': serial required, strip not added", .{strip_name});
                         continue;
                     };
                     const baud_raw = cfg.getInt(sect, "baud") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, wled_component.default_baud) else {
-                        std.debug.print("phobos: warning: wled strip '{s}': invalid baud, strip not added\n", .{strip_name});
+                        std.log.warn("wled strip '{s}': invalid baud, strip not added", .{strip_name});
                         continue;
                     };
                     const baud = std.math.cast(u32, baud_raw) orelse {
-                        std.debug.print("phobos: warning: wled strip '{s}': invalid baud, strip not added\n", .{strip_name});
+                        std.log.warn("wled strip '{s}': invalid baud, strip not added", .{strip_name});
                         continue;
                     };
                     break :serial .{ .serial = .{ .path = path, .baud = baud } };
                 } else {
-                    std.debug.print("phobos: warning: wled strip '{s}': unsupported type '{s}', strip not added\n", .{ strip_name, strip_type });
+                    std.log.warn("wled strip '{s}': unsupported type '{s}', strip not added", .{ strip_name, strip_type });
                     continue;
                 };
                 const timeout_s = cfg.getFloat(sect, "timeout") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 2.0) else {
-                    std.debug.print("phobos: warning: wled strip '{s}': invalid timeout, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': invalid timeout, strip not added", .{strip_name});
                     continue;
                 };
                 const timeout_ms = std.math.lossyCast(i64, timeout_s * std.time.ms_per_s);
                 const chain_raw = cfg.getInt(sect, "chain_count") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 1) else {
-                    std.debug.print("phobos: warning: wled strip '{s}': invalid chain_count, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': invalid chain_count, strip not added", .{strip_name});
                     continue;
                 };
                 const chain_count = std.math.cast(usize, chain_raw) orelse 0;
                 if (timeout_ms <= 0 or chain_count == 0) {
-                    std.debug.print("phobos: warning: wled strip '{s}': chain_count and timeout must be positive, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': chain_count and timeout must be positive, strip not added", .{strip_name});
                     continue;
                 }
                 const initial_preset = cfg.getInt(sect, "initial_preset") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, -1) else {
-                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_preset, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': invalid initial_preset, strip not added", .{strip_name});
                     continue;
                 };
                 const initial_red = cfg.getFloat(sect, "initial_red") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_red, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': invalid initial_red, strip not added", .{strip_name});
                     continue;
                 };
                 const initial_green = cfg.getFloat(sect, "initial_green") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_green, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': invalid initial_green, strip not added", .{strip_name});
                     continue;
                 };
                 const initial_blue = cfg.getFloat(sect, "initial_blue") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_blue, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': invalid initial_blue, strip not added", .{strip_name});
                     continue;
                 };
                 const initial_white = cfg.getFloat(sect, "initial_white") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.debug.print("phobos: warning: wled strip '{s}': invalid initial_white, strip not added\n", .{strip_name});
+                    std.log.warn("wled strip '{s}': invalid initial_white, strip not added", .{strip_name});
                     continue;
                 };
                 self.wled_ctx.addStrip(.{
@@ -1569,7 +1569,7 @@ pub const App = struct {
                     .transport = transport,
                     .timeout = .fromMilliseconds(timeout_ms),
                 }) catch |err| {
-                    std.debug.print("phobos: warning: failed to add wled strip '{s}': {}\n", .{ strip_name, err });
+                    std.log.warn("failed to add wled strip '{s}': {}", .{ strip_name, err });
                 };
             }
         } else |_| {}
@@ -1589,16 +1589,16 @@ pub const App = struct {
                     const field_name = sect["history_field ".len..];
                     if (field_name.len == 0) continue;
                     const provider = cfg.get(sect, "provider") orelse {
-                        std.debug.print("phobos: warning: history_field '{s}': provider required, field not added\n", .{field_name});
+                        std.log.warn("history_field '{s}': provider required, field not added", .{field_name});
                         continue;
                     };
                     const parameter = cfg.get(sect, "parameter") orelse {
-                        std.debug.print("phobos: warning: history_field '{s}': parameter required, field not added\n", .{field_name});
+                        std.log.warn("history_field '{s}': parameter required, field not added", .{field_name});
                         continue;
                     };
                     const units = cfg.get(sect, "units");
                     const strategy = history_component.AuxStrategy.parse(cfg.get(sect, "strategy") orelse "basic") catch {
-                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid strategy\n", .{field_name});
+                        std.log.warn("failed to add history_field '{s}': invalid strategy", .{field_name});
                         continue;
                     };
                     // Same AuxOptions the [sensor] subsections carry
@@ -1614,26 +1614,26 @@ pub const App = struct {
                         }
                     }.f;
                     const init_tracker = boolOpt(cfg, sect, "init_tracker", false) catch {
-                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid init_tracker\n", .{field_name});
+                        std.log.warn("failed to add history_field '{s}': invalid init_tracker", .{field_name});
                         continue;
                     };
                     const exclude_paused = boolOpt(cfg, sect, "exclude_paused", false) catch {
-                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid exclude_paused\n", .{field_name});
+                        std.log.warn("failed to add history_field '{s}': invalid exclude_paused", .{field_name});
                         continue;
                     };
                     const report_total = boolOpt(cfg, sect, "report_total", true) catch {
-                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid report_total\n", .{field_name});
+                        std.log.warn("failed to add history_field '{s}': invalid report_total", .{field_name});
                         continue;
                     };
                     const report_maximum = boolOpt(cfg, sect, "report_maximum", false) catch {
-                        std.debug.print("phobos: warning: failed to add history_field '{s}': invalid report_maximum\n", .{field_name});
+                        std.log.warn("failed to add history_field '{s}': invalid report_maximum", .{field_name});
                         continue;
                     };
                     const precision: ?i64 = blk: {
                         break :blk cfg.getInt(sect, "precision") catch |err| switch (err) {
                             error.NoOption => null,
                             else => {
-                                std.debug.print("phobos: warning: failed to add history_field '{s}': invalid precision\n", .{field_name});
+                                std.log.warn("failed to add history_field '{s}': invalid precision", .{field_name});
                                 continue;
                             },
                         };
@@ -1646,7 +1646,7 @@ pub const App = struct {
                         .report_maximum = report_maximum,
                         .precision = precision,
                     }) catch |err| {
-                        std.debug.print("phobos: warning: failed to add history_field '{s}': {}\n", .{ field_name, err });
+                        std.log.warn("failed to add history_field '{s}': {}", .{ field_name, err });
                     };
                 } else if (std.mem.startsWith(u8, sect, "sensor ")) {
                     // [sensor <name>]: register the sensor + its MQTT topic and
@@ -1672,7 +1672,7 @@ pub const App = struct {
                         .config = cfg,
                         .section = sect,
                     }) catch |err| {
-                        std.debug.print("phobos: warning: failed to add sensor '{s}': {}\n", .{ sname, err });
+                        std.log.warn("failed to add sensor '{s}': {}", .{ sname, err });
                         continue;
                     };
                 }
@@ -2220,7 +2220,7 @@ pub const App = struct {
             self.remote_calls = .init(&self.remote_call_buf);
             self.remote_worker = io.concurrent(remoteWorker, .{ self, io }) catch |err| blk: {
                 self.remote_calls.close(io);
-                std.debug.print("phobos: warning: Klipper remote methods disabled: {}\n", .{err});
+                std.log.warn("Klipper remote methods disabled: {}", .{err});
                 break :blk null;
             };
         }
@@ -2243,7 +2243,7 @@ pub const App = struct {
         self.td1_ctx.setIo(io);
         self.td1_ctx.setCore(self.core);
         if (self.cfg != null and self.cfg.?.hasSection("td1")) self.td1_ctx.startPolling() catch |err|
-            std.debug.print("phobos: warning: TD1 discovery disabled: {}\n", .{err});
+            std.log.warn("TD1 discovery disabled: {}", .{err});
         // Wire io into the file manager so it can emit notify_filelist_changed.
         self.file_ctx.setIo(io);
         self.analysis_ctx.io = io;
@@ -2253,7 +2253,7 @@ pub const App = struct {
         // Wire io into the machine component for /proc & /sys reads.
         self.machine_ctx.core = self.core;
         self.machine_ctx.setIo(io) catch |err|
-            std.debug.print("phobos: warning: machine proc_stat worker not started: {}\n", .{err});
+            std.log.warn("machine proc_stat worker not started: {}", .{err});
         // Wire io into the update manager so it can emit notify_update_response /
         // notify_update_refreshed to connected WebSocket clients.
         self.update_ctx.setIo(io);
@@ -2266,7 +2266,7 @@ pub const App = struct {
         self.wled_ctx.setIo(io);
         self.wled_ctx.core = self.core;
         self.wled_ctx.startInitialization() catch |err|
-            std.debug.print("phobos: warning: WLED initialization disabled: {}\n", .{err});
+            std.log.warn("WLED initialization disabled: {}", .{err});
         self.sensor_ctx.setIo(io);
         // Wire io into the job queue so it can emit notify_job_queue_changed.
         self.job_queue_ctx.setIo(io);
@@ -2279,9 +2279,9 @@ pub const App = struct {
         // Wire io into the klippy connection so it can connect and handshake.
         self.klippy_ctx.setIo(io);
         if (self.timelapse_ctx.enabled) self.klippy_ctx.addSubscriptionObject("gcode_macro _START_PRINT") catch |err|
-            std.debug.print("phobos: timelapse subscription: {}\n", .{err});
+            std.log.warn("timelapse subscription: {}", .{err});
         self.paneldue.bind(io, self.alloc, self.core, self.klippy_ctx, self.file_ctx);
-        self.paneldue.start() catch |err| std.debug.print("phobos: PanelDue startup: {}\n", .{err});
+        self.paneldue.start() catch |err| std.log.warn("PanelDue startup: {}", .{err});
         // Wire io into MQTT and, when a broker is configured, connect to it in
         // the background (a slow/unreachable broker must not stall startup).
         self.mqtt_ctx.io = io;
@@ -2302,11 +2302,11 @@ pub const App = struct {
         var subscription_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer subscription_arena.deinit();
         const selectors = self.mqtt_ctx.statusSubscription(subscription_arena.allocator()) catch |err| blk: {
-            std.debug.print("phobos: warning: MQTT Klippy subscription: {}\n", .{err});
+            std.log.warn("MQTT Klippy subscription: {}", .{err});
             break :blk std.json.Value{ .object = .empty };
         };
         for (selectors.object.keys()) |name| self.klippy_ctx.addSubscriptionObject(name) catch |err|
-            std.debug.print("phobos: warning: MQTT Klippy subscription '{s}': {}\n", .{ name, err });
+            std.log.warn("MQTT Klippy subscription '{s}': {}", .{ name, err });
         // Wire connections and io into ServerInfo so server.info reports live
         // websocket_count.
         self.info.conns = self.conns;
@@ -2366,7 +2366,7 @@ fn spoolmanSpoolDeleted(ctx: *anyopaque, spool_id: i64) void {
     const app: *App = @ptrCast(@alignCast(ctx));
     const io = app.spoolman_ctx.io orelse return;
     app.core.run(io, SpoolmanCtx.handleSpoolDeletedLocked, .{ app.spoolman_ctx, spool_id }) catch |err|
-        std.debug.print("phobos: failed to clear deleted spool {d}: {}\n", .{ spool_id, err });
+        std.log.warn("failed to clear deleted spool {d}: {}", .{ spool_id, err });
 }
 
 /// Glue between the MQTT reader thread and the sensor component. Inbound
@@ -2400,7 +2400,7 @@ pub const SensorMqttBridge = struct {
         var arena = std.heap.ArenaAllocator.init(app.alloc);
         defer arena.deinit();
         const topics = app.core.run(io, copyTopics, .{ self, arena.allocator() }) catch |err| {
-            std.debug.print("phobos: warning: sensor topics not subscribed: {}\n", .{err});
+            std.log.warn("sensor topics not subscribed: {}", .{err});
             return;
         };
         for (topics) |topic| app.mqtt_ctx.subscribeTopicLive(topic, null);

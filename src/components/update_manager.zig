@@ -264,14 +264,14 @@ fn autoRefreshThread(ctx: *UpdateCtx) void {
         if (sleep.untilStopped(io, .fromSeconds(3600), &ctx.refresh_stop)) break;
         const now = clock.wallSecondsInt(ctx.clock_io);
         const hour = localHour(now) catch |err| {
-            std.debug.print("phobos: update refresh time unavailable: {}\n", .{err});
+            std.log.warn("update refresh time unavailable: {}", .{err});
             continue;
         };
         if (!bus.core.run(io, UpdateCtx.tickAutoRefresh, .{ ctx, hour })) continue;
         var request_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer request_arena.deinit();
         _ = refreshSources(ctx, .null, request_arena.allocator(), true) catch |err|
-            std.debug.print("phobos: automatic update refresh failed: {}\n", .{err});
+            std.log.warn("automatic update refresh failed: {}", .{err});
     }
 }
 
@@ -865,7 +865,7 @@ fn emitResponse(
 ) void {
     if (ctx.response_handler) |handler| if (ctx.response_ctx) |raw| {
         handler(raw, alloc, notification) catch |err|
-            std.debug.print("phobos: update progress forwarding failed: {}\n", .{err});
+            std.log.warn("update progress forwarding failed: {}", .{err});
     };
     const bus = ctx.bus orelse return;
     const io = ctx.io orelse return;

@@ -366,7 +366,7 @@ pub const PanelDue = struct {
                 self.last_status = 'O';
                 var storage: [128]u8 = undefined;
                 var fixed = std.heap.FixedBufferAllocator.init(&storage);
-                self.respond(fixed.allocator(), .{ .status = "O" }) catch |err| std.debug.print("phobos: PanelDue disconnect response: {}\n", .{err});
+                self.respond(fixed.allocator(), .{ .status = "O" }) catch |err| std.log.warn("PanelDue disconnect response: {}", .{err});
             },
             .startup, .@"error" => self.ready = false,
         }
@@ -598,7 +598,7 @@ pub const PanelDue = struct {
             if (self.core.?.run(io, takeInitialization, .{self})) {
                 self.initializeWithRetries() catch |err| {
                     if (err == error.Canceled) return;
-                    std.debug.print("phobos: PanelDue initialization: {}\n", .{err});
+                    std.log.warn("PanelDue initialization: {}", .{err});
                 };
             }
             switch (work) {
@@ -726,7 +726,7 @@ pub const PanelDue = struct {
         const io = self.io.?;
         while (true) {
             var serial = Serial.open(io, self.serial_path.?, self.baud) catch |err| {
-                std.debug.print("phobos: PanelDue serial open failed for {s}: {}\n", .{ self.serial_path.?, err });
+                std.log.warn("PanelDue serial open failed for {s}: {}", .{ self.serial_path.?, err });
                 io.sleep(reconnect_delay, .awake) catch return;
                 continue;
             };
@@ -735,7 +735,7 @@ pub const PanelDue = struct {
                     serial.close();
                     return;
                 }
-                std.debug.print("phobos: PanelDue serial: {}\n", .{err});
+                std.log.warn("PanelDue serial: {}", .{err});
             };
             serial.close();
             self.core.?.run(io, resetSerial, .{self});
@@ -787,7 +787,7 @@ pub const PanelDue = struct {
                             defer arena.deinit();
                             _ = self.request("emergency_stop", .null, arena.allocator()) catch |err| {
                                 if (err == error.Canceled) return err;
-                                std.debug.print("phobos: PanelDue emergency stop: {}\n", .{err});
+                                std.log.warn("PanelDue emergency stop: {}", .{err});
                                 continue;
                             };
                         }

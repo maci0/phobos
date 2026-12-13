@@ -283,7 +283,7 @@ pub const JobQueueCtx = struct {
         self.delay_cancel.reset();
         self.delay_thread = self.clock_io.concurrent(transitionDelayCallback, .{ self, reason }) catch |err| {
             self.delay_thread = null;
-            std.debug.print("phobos: warning: job queue paused, dispatch worker not started: {}\n", .{err});
+            std.log.warn("job queue paused, dispatch worker not started: {}", .{err});
             self.setQueueState("paused");
             return false;
         };
@@ -299,7 +299,7 @@ pub const JobQueueCtx = struct {
         defer arena.deinit();
         const a = arena.allocator();
         self.loadNextJob(a, need_transition) catch |err| {
-            std.debug.print("phobos: warning: job queue paused, next job not loaded: {}\n", .{err});
+            std.log.warn("job queue paused, next job not loaded: {}", .{err});
             self.setQueueState("paused");
         };
     }
@@ -390,11 +390,11 @@ pub const JobQueueCtx = struct {
         self.save_mutex.lockUncancelable(self.clock_io);
         defer self.save_mutex.unlock(self.clock_io);
         const queue = buildResponse(self, arena) catch |err| {
-            std.debug.print("phobos: warning: failed to persist job queue: {} — queued jobs may be lost on restart\n", .{err});
+            std.log.warn("failed to persist job queue: {} — queued jobs may be lost on restart", .{err});
             return;
         };
         self.store.insertItem(arena, ns_queue, queue_key, queue) catch |err|
-            std.debug.print("phobos: warning: failed to persist job queue: {} — queued jobs may be lost on restart\n", .{err});
+            std.log.warn("failed to persist job queue: {} — queued jobs may be lost on restart", .{err});
     }
 
     /// Load persisted jobs from store. The persisted `queue_state` is ignored:

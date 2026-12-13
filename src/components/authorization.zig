@@ -751,7 +751,7 @@ pub const AuthCtx = struct {
         var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
         while (it.next()) |entry| {
             const parsed = parseTrustedEntry(entry) catch {
-                std.debug.print("phobos: warning: [authorization]: invalid trusted_clients entry '{s}' skipped\n", .{entry});
+                std.log.warn("[authorization]: invalid trusted_clients entry '{s}' skipped", .{entry});
                 continue;
             };
             switch (parsed) {
@@ -760,7 +760,7 @@ pub const AuthCtx = struct {
                 // A hostname entry looks configured but can never match:
                 // warn (like an invalid entry) instead of silently
                 // dropping a trust the operator believes is in effect.
-                .domain => std.debug.print("phobos: warning: [authorization]: trusted_clients domain '{s}' ignored (hostnames are not resolved)\n", .{entry}),
+                .domain => std.log.warn("[authorization]: trusted_clients domain '{s}' ignored (hostnames are not resolved)", .{entry}),
             }
         }
         const ip_slice = try ips.toOwnedSlice(self.gpa);

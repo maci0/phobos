@@ -93,7 +93,7 @@ pub const SqliteStore = struct {
         // Moonraker's schema (the `record` declared type drives no behaviour here
         // — we encode/decode the blobs ourselves — but keeps the schema identical).
         self.execSql("PRAGMA journal_mode=WAL;") catch |err|
-            std.debug.print("phobos: warning: sqlite PRAGMA journal_mode=WAL failed: {} — reduced crash-safety\n", .{err});
+            std.log.warn("sqlite PRAGMA journal_mode=WAL failed: {} — reduced crash-safety", .{err});
         const wal_ok = blk: {
             const stmt = (self.prepare("PRAGMA journal_mode") catch break :blk false);
             defer _ = c.sqlite3_finalize(stmt);
@@ -103,30 +103,30 @@ pub const SqliteStore = struct {
         };
         if (wal_ok) {
             self.execSql("PRAGMA synchronous=NORMAL;") catch |err|
-                std.debug.print("phobos: warning: sqlite PRAGMA synchronous=NORMAL failed: {}\n", .{err});
+                std.log.warn("sqlite PRAGMA synchronous=NORMAL failed: {}", .{err});
         } else {
             // Without WAL, synchronous=NORMAL can lose committed transactions
             // on power loss; FULL is the rollback-journal durability mode.
-            std.debug.print("phobos: warning: sqlite WAL unavailable \u{2014} using synchronous=FULL\n", .{});
+            std.log.warn("sqlite WAL unavailable \u{2014} using synchronous=FULL", .{});
             self.execSql("PRAGMA synchronous=FULL;") catch |err|
-                std.debug.print("phobos: warning: sqlite PRAGMA synchronous=FULL failed: {}\n", .{err});
+                std.log.warn("sqlite PRAGMA synchronous=FULL failed: {}", .{err});
         }
         // Block (up to 5s) on a contended lock instead of failing a write
         // immediately with SQLITE_BUSY → BackendError. Covers WAL checkpoints
         // and any concurrent reader holding the DB momentarily.
         self.execSql("PRAGMA busy_timeout=5000;") catch |err|
-            std.debug.print("phobos: warning: sqlite PRAGMA busy_timeout failed: {} — writes may fail under contention\n", .{err});
+            std.log.warn("sqlite PRAGMA busy_timeout failed: {} — writes may fail under contention", .{err});
         // Bound WAL growth on a long-lived database: the default 1000-page
         // autocheckpoint bounds it only when WAL mode was actually granted.
         if (wal_ok) {
             self.execSql("PRAGMA wal_autocheckpoint=1000;") catch |err|
-                std.debug.print("phobos: warning: sqlite PRAGMA wal_autocheckpoint failed: {}\n", .{err});
+                std.log.warn("sqlite PRAGMA wal_autocheckpoint failed: {}", .{err});
         }
         // Enforce FOREIGN KEY constraints on migrated Moonraker tables;
         // SQLite defaults this off per-connection, so a stray FK clause
         // would silently not constrain anything.
         self.execSql("PRAGMA foreign_keys=ON;") catch |err|
-            std.debug.print("phobos: warning: sqlite PRAGMA foreign_keys=ON failed: {}\n", .{err});
+            std.log.warn("sqlite PRAGMA foreign_keys=ON failed: {}", .{err});
         try self.execSql(
             \\CREATE TABLE IF NOT EXISTS namespace_store (
             \\    namespace TEXT NOT NULL CHECK (length(namespace) > 0),
@@ -172,7 +172,7 @@ pub const SqliteStore = struct {
             _ = c.sqlite3_finalize(total_stmt);
             try self.execSql("BEGIN IMMEDIATE;");
             errdefer self.execSql("ROLLBACK;") catch |err|
-                std.debug.print("phobos: warning: namespace_store rebuild rollback failed: {}\n", .{err});
+                std.log.warn("namespace_store rebuild rollback failed: {}", .{err});
             try self.execSql(
                 \\CREATE TABLE namespace_store_new (
                 \\    namespace TEXT NOT NULL CHECK (length(namespace) > 0),
@@ -197,7 +197,7 @@ pub const SqliteStore = struct {
             try self.execSql("ALTER TABLE namespace_store_new RENAME TO namespace_store;");
             try self.execSql("COMMIT;");
             if (kept != total)
-                std.debug.print("phobos: warning: namespace_store schema migration dropped {d} empty/invalid row(s) of {d}; remaining rows kept\n", .{ total - kept, total });
+                std.log.warn("namespace_store schema migration dropped {d} empty/invalid row(s) of {d}; remaining rows kept", .{ total - kept, total });
         }
         return self;
     }
@@ -450,7 +450,7 @@ pub const SqliteStore = struct {
         const migrated_history = std.mem.eql(u8, namespace, "history") or std.mem.eql(u8, namespace, "history_totals");
         if (migrated_history) try self.execSql("BEGIN IMMEDIATE");
         errdefer if (migrated_history) self.execSql("ROLLBACK") catch |err|
-            std.debug.print("phobos: warning: history deletion rollback failed: {}\n", .{err});
+            std.log.warn("history deletion rollback failed: {}", .{err});
         const removed = try self.deleteRecord(arena, namespace, segs);
         if (migrated_history) try self.execSql("COMMIT");
         return removed;
@@ -466,7 +466,7 @@ pub const SqliteStore = struct {
         defer self.unlockRmw();
         try self.execSql("BEGIN IMMEDIATE");
         errdefer self.execSql("ROLLBACK") catch |err|
-            std.debug.print("phobos: warning: history deletion rollback failed: {}\n", .{err});
+            std.log.warn("history deletion rollback failed: {}", .{err});
         try self.execSql("DELETE FROM namespace_store WHERE namespace='history'");
         // Drop-in rows only exist in a migrated Moonraker db; a fresh
         // phobos db has no such table and must not error (mirrors the
@@ -867,11 +867,11 @@ pub const SqliteStore = struct {
         const tmp_z = try arena.dupeSentinel(u8, tmp_path, 0);
         std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => std.debug.print("phobos: warning: sqlite backup staging {s} removal failed: {s}\n", .{ tmp_path, @errorName(err) }),
+            else => std.log.warn("sqlite backup staging {s} removal failed: {s}", .{ tmp_path, @errorName(err) }),
         };
         errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => std.debug.print("phobos: warning: sqlite backup staging {s} cleanup failed: {s}\n", .{ tmp_path, @errorName(err) }),
+            else => std.log.warn("sqlite backup staging {s} cleanup failed: {s}", .{ tmp_path, @errorName(err) }),
         };
         {
             var dest_db: ?*c.sqlite3 = null;
@@ -1074,7 +1074,7 @@ pub const SqliteStore = struct {
         const ns_kept = c.sqlite3_column_int64(ns_kept_stmt, 0);
         _ = c.sqlite3_finalize(ns_kept_stmt);
         if (ns_kept != ns_total)
-            std.debug.print("phobos: warning: database restore skipped {d} empty/invalid namespace_store row(s) of {d}; remaining rows kept\n", .{ ns_total - ns_kept, ns_total });
+            std.log.warn("database restore skipped {d} empty/invalid namespace_store row(s) of {d}; remaining rows kept", .{ ns_total - ns_kept, ns_total });
         // Whole-database restore must also revert Moonraker's migrated
         // job_history/job_totals tables; leaving them would resurrect
         // post-backup jobs the restore was taken to undo (see

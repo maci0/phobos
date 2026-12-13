@@ -538,7 +538,7 @@ pub const HistoryCtx = struct {
                 // Finish any previous in-progress job.
                 if (self.getCurrentJobId() != null) self.finishOrWarn("cancelled", prev_ps);
                 self.addJob(new_ps) catch |err|
-                    std.debug.print("phobos: warning: history could not add the started job: {}\n", .{err});
+                    std.log.warn("history could not add the started job: {}", .{err});
             },
             .complete => self.finishOrWarn("completed", new_ps),
             .@"error" => self.finishOrWarn("error", new_ps),
@@ -551,7 +551,7 @@ pub const HistoryCtx = struct {
     /// "in_progress" until the next startup marks it interrupted).
     fn finishOrWarn(self: *HistoryCtx, status: []const u8, ps: std.json.ObjectMap) void {
         self.finishJob(status, ps) catch |err|
-            std.debug.print("phobos: warning: history could not finish the job as {s}: {}\n", .{ status, err });
+            std.log.warn("history could not finish the job as {s}: {}", .{ status, err });
     }
 
     pub fn handleKlippyShutdown(self: *HistoryCtx, last_ps: std.json.ObjectMap) void {
@@ -636,7 +636,7 @@ pub const HistoryCtx = struct {
 
         // Update totals.
         self.incrementTotalJobs(a) catch |err|
-            std.debug.print("phobos: warning: history total_jobs update failed: {}\n", .{err});
+            std.log.warn("history total_jobs update failed: {}", .{err});
 
         // Emit.
         const prepped = try prepJob(self, a, .{ .object = job_obj }, job_id_str);
@@ -741,7 +741,7 @@ pub const HistoryCtx = struct {
         // Update totals: total_time += total_duration, total_print_time += print_duration,
         // total_filament_used += filament_used, longest_job/longest_print = max.
         self.updateTotalsOnFinish(a, total_duration, print_duration, filament_used) catch |err|
-            std.debug.print("phobos: warning: history totals update failed: {}\n", .{err});
+            std.log.warn("history totals update failed: {}", .{err});
 
         // Emit.
         const prepped = try prepJob(self, a, .{ .object = job_obj }, job_id_str);

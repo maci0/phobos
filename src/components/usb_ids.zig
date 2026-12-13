@@ -347,7 +347,7 @@ pub const Ctx = struct {
         try pending.replace(self.io);
         // fsync the destination directory so the rename survives power loss.
         dir_sync.syncHandle(directory, self.io) catch |err|
-            std.debug.print("phobos: warning: usb.ids directory sync failed: {} — download may vanish on power loss\n", .{err});
+            std.log.warn("usb.ids directory sync failed: {} — download may vanish on power loss", .{err});
         try self.store.insertItem(alloc, "moonraker", "usb_id_req_info", .{ .object = new_metadata });
     }
 };

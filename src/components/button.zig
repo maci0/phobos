@@ -170,7 +170,7 @@ pub const ButtonCtx = struct {
                 try vars.put(alloc, "user_data", .{ .object = user_data });
                 var rendering = Render{ .ctx = self, .button = button };
                 _ = template.renderText(alloc, vars, .{ .ctx = &rendering, .call = Render.call }) catch |err|
-                    std.debug.print("phobos: warning: button '{s}' template failed: {}\n", .{ button.name, err });
+                    std.log.warn("button '{s}' template failed: {}", .{ button.name, err });
             }
         }
     }
@@ -237,13 +237,13 @@ fn readEdges(button: *Button) void {
     const input = button.input orelse return;
     while (!ctx.stopped.isSet()) {
         const pressed = input.read(io) catch |err| {
-            if (err != error.Canceled) std.debug.print("phobos: warning: button '{s}' GPIO read failed: {}\n", .{ button.name, err });
+            if (err != error.Canceled) std.log.warn("button '{s}' GPIO read failed: {}", .{ button.name, err });
             return;
         };
         if (ctx.core) |core| core.lock(io);
         defer if (ctx.core) |core| core.unlock(io);
         ctx.edge(button.name, pressed, clock.monotonicSeconds(io)) catch |err|
-            std.debug.print("phobos: warning: button '{s}' edge failed: {}\n", .{ button.name, err });
+            std.log.warn("button '{s}' edge failed: {}", .{ button.name, err });
     }
 }
 
@@ -255,7 +255,7 @@ fn timerWorker(ctx: *ButtonCtx) void {
         if (ctx.core) |core| core.lock(io);
         defer if (ctx.core) |core| core.unlock(io);
         ctx.tick(clock.monotonicSeconds(io), arena.allocator()) catch |err|
-            std.debug.print("phobos: warning: button timer failed: {}\n", .{err});
+            std.log.warn("button timer failed: {}", .{err});
     }
 }
 

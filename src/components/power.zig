@@ -284,7 +284,7 @@ pub const PowerCtx = struct {
             if (name.len == 0) return error.InvalidValue;
             const kind = cfg.get(section, "type") orelse "gpio";
             const pin = if (cfg.get(section, "pin")) |spec| gpio_sysfs.parsePin(spec) orelse {
-                std.debug.print("phobos: warning: power device '{s}': invalid pin, device not added\n", .{name});
+                std.log.warn("power device '{s}': invalid pin, device not added", .{name});
                 continue;
             } else null;
             var urls: ?ProtoUrls = null;
@@ -434,7 +434,7 @@ pub const PowerCtx = struct {
             }
             const restart = if (dev.restart_at) |at| at <= now_seconds else false;
             if (off or queued) _ = self.processDevice(name, if (off) "off" else "on", false, alloc) catch |err| {
-                std.debug.print("phobos: warning: power device '{s}' scheduled request failed: {}\n", .{ name, err });
+                std.log.warn("power device '{s}' scheduled request failed: {}", .{ name, err });
                 // Keep the scheduled actions pending so they retry next tick
                 // instead of being silently dropped.
                 continue;
@@ -477,7 +477,7 @@ pub const PowerCtx = struct {
             if (prior.found_existing) continue;
             const run = self.service_action orelse return error.NotReady;
             run(self.action_ctx orelse return error.NotReady, alloc, if (std.mem.eql(u8, state, "on")) "start" else "stop", service) catch |err|
-                std.debug.print("phobos: warning: bound service '{s}' action failed: {}\n", .{ service, err });
+                std.log.warn("bound service '{s}' action failed: {}", .{ service, err });
         }
     }
 
@@ -519,9 +519,9 @@ pub const PowerCtx = struct {
             const on = std.mem.eql(u8, target, "on");
             if (!on and !std.mem.eql(u8, target, "off")) continue;
             self.setPower(alloc, dev.name, on) catch |err|
-                std.debug.print("phobos: warning: power device '{s}' initial state failed: {}\n", .{ dev.name, err });
+                std.log.warn("power device '{s}' initial state failed: {}", .{ dev.name, err });
             self.processServices(dev.name, alloc) catch |err|
-                std.debug.print("phobos: warning: power device '{s}' initial services failed: {}\n", .{ dev.name, err });
+                std.log.warn("power device '{s}' initial services failed: {}", .{ dev.name, err });
         }
     }
 
@@ -558,7 +558,7 @@ pub const PowerCtx = struct {
         const owned_url = if (url) |u| try alloc.dupe(u8, u) else null;
         const ok = blk: {
             self.driveGpio(dev, on) catch |err| {
-                std.debug.print("phobos: warning: power device '{s}' gpio drive failed: {}\n", .{ name, err });
+                std.log.warn("power device '{s}' gpio drive failed: {}", .{ name, err });
                 try self.recordError(name, err);
                 break :blk false;
             };
@@ -572,7 +572,7 @@ pub const PowerCtx = struct {
                 updated.auto_off_at = if (std.mem.eql(u8, result, "on")) if (updated.timer) |timer| self.now() + timer else null else null;
                 return;
             } else if (owned_url) |u| _ = self.deviceGet(alloc, u) catch |err| {
-                std.debug.print("phobos: warning: power device '{s}' http request failed: {}\n", .{ name, err });
+                std.log.warn("power device '{s}' http request failed: {}", .{ name, err });
                 try self.recordError(name, err);
                 break :blk false;
             };
@@ -795,7 +795,7 @@ fn timerWorker(ctx: *PowerCtx) void {
         if (ctx.core) |core| core.lock(io);
         defer if (ctx.core) |core| core.unlock(io);
         ctx.tick(clock.monotonicSeconds(io), arena.allocator()) catch |err|
-            std.debug.print("phobos: warning: power timer failed: {}\n", .{err});
+            std.log.warn("power timer failed: {}", .{err});
     }
 }
 

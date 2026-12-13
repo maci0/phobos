@@ -276,12 +276,12 @@ pub const SpoolmanCtx = struct {
         const io = self.io orelse return;
         self.ws_stop.reset();
         self.ws_thread = io.concurrent(wsSupervisor, .{self}) catch |err| {
-            std.debug.print("phobos: warning: Spoolman worker not started: {}\n", .{err});
+            std.log.warn("Spoolman worker not started: {}", .{err});
             return;
         };
         self.report_thread = io.concurrent(reportSupervisor, .{self}) catch |err| {
             self.stopWs();
-            std.debug.print("phobos: warning: Spoolman reporting worker not started: {}\n", .{err});
+            std.log.warn("Spoolman reporting worker not started: {}", .{err});
             return;
         };
     }
@@ -326,7 +326,7 @@ pub const SpoolmanCtx = struct {
             const ws_timeout: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = proxy_timeout, .clock = .awake }) };
             const w = ws_client_mod.WsClient.connectBounded(self.gpa, io, ws_timeout, host, self.ws_port, self.ws_path.?, if (self.ws_tls) .{ .host = host } else null) catch |err| {
                 if (self.ws_stop.isSet()) break;
-                std.debug.print("phobos: warning: Spoolman websocket connect to {s}:{d} failed, will reconnect: {}\n", .{ host, self.ws_port, err });
+                std.log.warn("Spoolman websocket connect to {s}:{d} failed, will reconnect: {}", .{ host, self.ws_port, err });
                 if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
                 backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
                 continue;
@@ -346,7 +346,7 @@ pub const SpoolmanCtx = struct {
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
                 defer arena.deinit();
                 const msg = w.readMessage(arena.allocator()) catch |err| {
-                    if (!self.ws_stop.isSet()) std.debug.print("phobos: warning: Spoolman websocket read failed, will reconnect: {}\n", .{err});
+                    if (!self.ws_stop.isSet()) std.log.warn("Spoolman websocket read failed, will reconnect: {}", .{err});
                     break;
                 };
                 if (msg.opcode == .text) self.handleWsMessage(msg.data);
@@ -400,7 +400,7 @@ pub const SpoolmanCtx = struct {
 
     fn logReportError(self: *SpoolmanCtx, err: anyerror) void {
         if (!self.report_error_logged and !self.ws_stop.isSet()) {
-            std.debug.print("phobos: Spoolman filament report failed: {}\n", .{err});
+            std.log.warn("Spoolman filament report failed: {}", .{err});
             self.report_error_logged = true;
         }
     }

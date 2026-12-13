@@ -258,13 +258,13 @@ pub const MqttCtx = struct {
         if (self.config == null or self.connect_thread != null) return;
         const io = self.io orelse return;
         if (self.status) |*status| status.start(publishStatus, self) catch |err| {
-            std.debug.print("phobos: warning: MQTT status worker not started: {}\n", .{err});
+            std.log.warn("MQTT status worker not started: {}", .{err});
             return;
         };
         self.reader_stop.reset();
         self.connect_thread = io.concurrent(supervise, .{self}) catch |err| {
             if (self.status) |*status| status.stop();
-            std.debug.print("phobos: warning: MQTT worker not started: {}\n", .{err});
+            std.log.warn("MQTT worker not started: {}", .{err});
             return;
         };
     }
@@ -577,7 +577,7 @@ pub const MqttCtx = struct {
         } else {
             if (self.permanent_topics.count() == max_permanent_topics or topic.len > max_permanent_topic_bytes - self.permanent_topic_bytes) {
                 self.waiters_mutex.unlock(io);
-                std.debug.print("phobos: warning: MQTT sensor subscription limit exceeded\n", .{});
+                std.log.warn("MQTT sensor subscription limit exceeded", .{});
                 return;
             }
             const owned = self.gpa.dupe(u8, topic) catch {

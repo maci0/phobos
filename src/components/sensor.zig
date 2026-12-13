@@ -401,7 +401,7 @@ pub const SensorCtx = struct {
     pub fn sampleSensors(self: *SensorCtx, a: std.mem.Allocator) void {
         var sensors = self.sensors.valueIterator();
         while (sensors.next()) |s| s.sampleHistory(self.gpa) catch |err|
-            std.debug.print("phobos: warning: sensor '{s}' sample dropped: {}\n", .{ s.id, err });
+            std.log.warn("sensor '{s}' sample dropped: {}", .{ s.id, err });
         self.emitSensorUpdate(a);
     }
 

@@ -418,11 +418,11 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
     return switch (default_val) {
         .bool => .{ .bool = std.ascii.eqlIgnoreCase(s, "true") or std.mem.eql(u8, s, "1") },
         .integer => .{ .integer = if (!config_mod.validSeparators(s)) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseInt(i64, s, 10) catch |e| {
-            std.debug.print("phobos: warning: cannot coerce '{s}' to integer: {} — keeping string\n", .{ s, e });
+            std.log.warn("cannot coerce '{s}' to integer: {} — keeping string", .{ s, e });
             return .{ .string = try alloc.dupe(u8, s) };
         } },
         .float => .{ .float = if (!config_mod.validSeparators(s) or config_mod.isHexFloat(s)) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseFloat(f64, s) catch |e| {
-            std.debug.print("phobos: warning: cannot coerce '{s}' to float: {} — keeping string\n", .{ s, e });
+            std.log.warn("cannot coerce '{s}' to float: {} — keeping string", .{ s, e });
             return .{ .string = try alloc.dupe(u8, s) };
         } },
         .null => .null,
