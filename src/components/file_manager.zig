@@ -66,6 +66,7 @@ const file_roots = @import("file_roots.zig");
 const gcode_3mf = @import("gcode_3mf.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const clock = @import("../util/clock.zig");
+const jsonrpc = @import("../jsonrpc.zig");
 
 const Registry = registry.Registry;
 const Dir = std.Io.Dir;
@@ -110,6 +111,17 @@ const MetaEntry = struct {
 const metadata_cache_cap = 256;
 const metadata_cache_max_bytes = 512 * 1024;
 
+/// Bounded FIFO replay ledger for `POST /server/files/directory` (mkdir).
+/// Mirrors the power/wled toggle ledgers: a transport-injected
+/// `_idempotency_key` lets a lost-response retry of the same logical mkdir
+/// succeed instead of failing with `PathAlreadyExists`, and suppresses the
+/// duplicate `create_dir` notification. Keys without one keep Moonraker's
+/// exact os.mkdir semantics (existing entry is a 400). Bounded so the
+/// ledger cannot grow without limit; same retention as power/wled.
+const max_mkdir_replays: usize = 128;
+
+const MkdirReplay = struct { key: []const u8, root: []const u8, rel: []const u8 };
+
 pub const FileCtx = struct {
     gpa: std.mem.Allocator,
     /// Configured roots. Borrowed; owned by the App.
@@ -143,6 +155,9 @@ pub const FileCtx = struct {
     klippy: ?*KlippyCtx = null,
     observer_kind: file_observer.Kind = .inotify,
     observer: ?*file_observer.Observer = null,
+    /// Applied mkdir idempotency keys (FIFO, bounded, gpa-owned). Handlers
+    /// run under Core, so no extra lock is needed here.
+    mkdir_replays: std.ArrayList(MkdirReplay) = .empty,
 
     pub fn startObserver(self: *FileCtx) !void {
         if (self.observer_kind == .none) return;
@@ -286,6 +301,43 @@ pub const FileCtx = struct {
         defer self.unlockMeta();
         self.evictMetadata();
         self.metadata_cache.deinit(self.gpa);
+        for (self.mkdir_replays.items) |r| {
+            self.gpa.free(r.key);
+            self.gpa.free(r.root);
+            self.gpa.free(r.rel);
+        }
+        self.mkdir_replays.deinit(self.gpa);
+    }
+
+    fn mkdirSeen(self: *FileCtx, key: ?[]const u8, root_name: []const u8, rel: []const u8) bool {
+        const k = key orelse return false;
+        if (k.len == 0) return false;
+        for (self.mkdir_replays.items) |r| {
+            if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.root, root_name) and std.mem.eql(u8, r.rel, rel)) return true;
+        }
+        return false;
+    }
+
+    fn recordMkdir(self: *FileCtx, key: ?[]const u8, root_name: []const u8, rel: []const u8) void {
+        const k = key orelse return;
+        if (k.len == 0) return;
+        const key_copy = self.gpa.dupe(u8, k) catch return;
+        errdefer self.gpa.free(key_copy);
+        const root_copy = self.gpa.dupe(u8, root_name) catch return;
+        errdefer self.gpa.free(root_copy);
+        const rel_copy = self.gpa.dupe(u8, rel) catch return;
+        errdefer self.gpa.free(rel_copy);
+        self.mkdir_replays.append(self.gpa, .{ .key = key_copy, .root = root_copy, .rel = rel_copy }) catch return;
+        if (self.mkdir_replays.items.len > max_mkdir_replays) {
+            const excess = self.mkdir_replays.items.len - max_mkdir_replays;
+            for (self.mkdir_replays.items[0..excess]) |old| {
+                self.gpa.free(old.key);
+                self.gpa.free(old.root);
+                self.gpa.free(old.rel);
+            }
+            std.mem.copyForwards(MkdirReplay, self.mkdir_replays.items[0..max_mkdir_replays], self.mkdir_replays.items[excess..]);
+            self.mkdir_replays.shrinkRetainingCapacity(max_mkdir_replays);
+        }
     }
 
     fn lockMeta(self: *FileCtx) void {
@@ -1119,6 +1171,15 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     if (!resolved.root.full_access) return error.Forbidden;
     if (resolved.rel.len == 0) return error.Forbidden; // cannot recreate the root
 
+    // Lost-response retry of the same logical mkdir: the directory already
+    // exists because the first attempt applied it. A keyed replay reports
+    // success without re-creating or re-notifying; an unkeyed replay keeps
+    // Moonraker os.mkdir semantics below (400 on existing entry).
+    const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
+    if (ctx.mkdirSeen(idem_key, resolved.root.name, resolved.rel)) {
+        return buildNotifyInfo(io, alloc, "create_dir", resolved.root, resolved.rel, resolved.abs, null);
+    }
+
     // os.mkdir: a missing parent or an existing entry is a 400 error.
     var parent = resolved.parent(io, alloc, .{}) catch |err| return switch (accessError(err)) {
         error.NotFound => error.InvalidParams,
@@ -1127,6 +1188,7 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     defer parent.close(io);
     parent.dir.createDir(io, parent.name, .default_dir) catch |err| return accessError(err);
     parent.sync(io) catch |err| return accessError(err);
+    ctx.recordMkdir(idem_key, resolved.root.name, resolved.rel);
 
     const info = try buildNotifyInfo(io, alloc, "create_dir", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -2519,6 +2581,30 @@ test "handlePostDirectory: mkdir then notify info shape" {
     try testing.expectEqual(StatKind.missing, tr.exists("gcodes/missing"));
 }
 
+test "handlePostDirectory: keyed retry of applied mkdir succeeds, unkeyed still errors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var c = tr.ctx();
+    defer c.deinit();
+
+    const first = try handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/keyed\",\"_idempotency_key\":\"mk1\"}"), a);
+    try testing.expectEqualStrings("create_dir", first.object.get("action").?.string);
+    // Lost-response retry with the same key: same success result, no error.
+    const retry = try handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/keyed\",\"_idempotency_key\":\"mk1\"}"), a);
+    try testing.expectEqualStrings("create_dir", retry.object.get("action").?.string);
+    try testing.expectEqualStrings("keyed", retry.object.get("item").?.object.get("path").?.string);
+    try testing.expectEqual(StatKind.dir, tr.exists("gcodes/keyed"));
+    // A different key is a new logical mkdir: existing entry still errors.
+    try testing.expectError(error.InvalidParams, handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/keyed\",\"_idempotency_key\":\"mk2\"}"), a));
+    // Same key, different path: not a replay of mk1.
+    const other = try handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/other\",\"_idempotency_key\":\"mk1\"}"), a);
+    try testing.expectEqualStrings("other", other.object.get("item").?.object.get("path").?.string);
+    try testing.expectEqual(StatKind.dir, tr.exists("gcodes/other"));
+}
+
 test "startOrQueue: retried upload queues the file only once" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -3003,7 +3089,6 @@ test "handleMetadata: missing file → MetadataNotAvailable" {
     try testing.expectError(error.MetadataNotAvailable, handleMetadata(@ptrCast(&c), try objParams(a, "{\"filename\":\"none.gcode\"}"), a));
 
     // file_manager.py: 404 "Metadata not available for <name>", -32601 over JSON-RPC.
-    const jsonrpc = @import("../jsonrpc.zig");
     var d = jsonrpc.Dispatcher.init(testing.allocator);
     defer d.deinit();
     var reg = Registry.init(testing.allocator, &d);
@@ -3494,7 +3579,6 @@ test "isGcodeExt: recognizes valid extensions" {
 
 test "registerFileManager: wires routes and JSON-RPC methods" {
     const alloc = testing.allocator;
-    const jsonrpc = @import("../jsonrpc.zig");
     var d = jsonrpc.Dispatcher.init(alloc);
     defer d.deinit();
     var reg = Registry.init(alloc, &d);
