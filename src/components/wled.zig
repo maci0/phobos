@@ -35,6 +35,7 @@ const Core = @import("../server/core.zig").Core;
 const power = @import("power.zig");
 const serial_mod = @import("serial.zig");
 const sleep = @import("../util/sleep.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 
 const Registry = registry.Registry;
@@ -754,7 +755,16 @@ pub fn handleSingleStrip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std
     const is_post = if ((try webreq.optional([]const u8, params, "_method"))) |m| std.mem.eql(u8, m, "POST") else false;
     if (is_post) {
         const a = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
-        const action = try std.ascii.allocLowerString(alloc, a);
+        // Canonicalize with the protocol-token fold (either Python case
+        // direction, as `eqlFoldToken`): ASCII folding rejects spellings
+        // like "oﬀ" (ﬀ ↔ FF) that Moonraker's case ops accept.
+        const action: []const u8 = blk: {
+            if (unicode_case.eqlFoldToken(a, "on")) break :blk "on";
+            if (unicode_case.eqlFoldToken(a, "off")) break :blk "off";
+            if (unicode_case.eqlFoldToken(a, "toggle")) break :blk "toggle";
+            if (unicode_case.eqlFoldToken(a, "control")) break :blk "control";
+            break :blk a;
+        };
         if (!std.mem.eql(u8, action, "on") and
             !std.mem.eql(u8, action, "off") and
             !std.mem.eql(u8, action, "toggle") and
@@ -859,8 +869,15 @@ pub fn handleSetWledState(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     if (params == .object) if (params.object.get("state")) |sv| switch (sv) {
         .bool => |b| status = if (b) "on" else "off",
         .string => |s| {
-            const sl = try std.ascii.allocLowerString(alloc, s);
-            status = if (std.mem.eql(u8, sl, "true")) "on" else if (std.mem.eql(u8, sl, "false")) "off" else sl;
+            // Protocol-token fold: "falſe" (long s) is "false" to Python.
+            if (unicode_case.eqlFoldToken(s, "true")) {
+                status = "on";
+            } else if (unicode_case.eqlFoldToken(s, "false")) {
+                status = "off";
+            } else {
+                const sl = try unicode_case.lower(alloc, s);
+                status = sl;
+            }
         },
         else => {},
     };
@@ -1013,6 +1030,24 @@ test "handleSingleStrip: unknown strip, GET is read-only, invalid action" {
     const v = try handleSingleStrip(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"action\":\"on\",\"_method\":\"GET\"}"), a);
     try testing.expectEqualStrings("off", v.object.get("s").?.object.get("status").?.string);
     try testing.expectError(error.InvalidParams, handleSingleStrip(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"action\":\"dance\",\"_method\":\"POST\"}"), a));
+}
+
+test "handleSingleStrip: actions fold full Unicode like Moonraker lower()" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.addStrip(.{ .name = "s" });
+    // "oﬀ" -> "off" (ﬀ uppercases to FF); ASCII folding rejected it.
+    const v = try handleSingleStrip(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"action\":\"o\\uFB00\",\"_method\":\"POST\"}"), a);
+    try testing.expectEqualStrings("off", v.object.get("s").?.object.get("status").?.string);
+    // "falſe" as a WLED state is "false" -> off (long s). The reply is
+    // {"status":"ok"}; the strip state is the observable.
+    _ = try handleSetWledState(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"state\":\"on\"}"), a);
+    try testing.expect(ctx.findStrip("s").?.on);
+    _ = try handleSetWledState(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"state\":\"fal\\u017Fe\"}"), a);
+    try testing.expect(!ctx.findStrip("s").?.on);
 }
 
 test "POST on with a preset sends ps; on without one restores the initial colours" {

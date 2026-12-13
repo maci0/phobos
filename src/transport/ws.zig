@@ -34,6 +34,7 @@ const authz = @import("../components/authorization.zig");
 const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
 const MessageBuffer = @import("../util/ws_message.zig").MessageBuffer;
 const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
+const unicode_case = @import("../util/unicode_case.zig");
 const max_agent_request_tasks = 16;
 
 const Connections = connections.Connections;
@@ -179,7 +180,9 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
             try srv.conns.setUser(srv.io, conn, authz.api_user);
         } else if (conn.need_auth.load(.acquire)) return error.Unauthorized;
     }
-    const client_type = try std.ascii.allocLowerString(alloc, getStr(params, "type"));
+    // Full Unicode lower (Moonraker `type.lower()`): an "agent" spelled
+    // with folds Python accepts (e.g. dotless ı) must not split identity.
+    const client_type = try unicode_case.lower(alloc, getStr(params, "type"));
     defer alloc.free(client_type);
     if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| {
         _ = try webreq.required([]const u8, params, "client_name");

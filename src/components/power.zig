@@ -1066,7 +1066,15 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     const is_post = if ((try webreq.optional([]const u8, params, "_method"))) |m| std.mem.eql(u8, m, "POST") else false;
     const action: []const u8 = if (is_post) blk: {
         const a = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
-        const al = std.ascii.allocLowerString(alloc, a) catch a;
+        // Canonicalize with the protocol-token fold (either Python case
+        // direction), as the response checks above: ASCII folding
+        // rejects "oﬀ"/"falſe" spellings Moonraker accepts.
+        const al: []const u8 = canon: {
+            if (unicode_case.eqlFoldToken(a, "on")) break :canon "on";
+            if (unicode_case.eqlFoldToken(a, "off")) break :canon "off";
+            if (unicode_case.eqlFoldToken(a, "toggle")) break :canon "toggle";
+            break :canon a;
+        };
         if (!std.mem.eql(u8, al, "on") and !std.mem.eql(u8, al, "off") and !std.mem.eql(u8, al, "toggle")) {
             return error.InvalidParams;
         }
@@ -1161,11 +1169,11 @@ pub fn handleRemotePower(raw: *anyopaque, params: std.json.Value, alloc: std.mem
     const name = try webreq.required([]const u8, params, "device");
     const state = if (params == .object) params.object.get("state") orelse return .null else return error.InvalidParams;
     const action: []const u8 = if (state == .bool) (if (state.bool) "on" else "off") else if (state == .string) blk: {
-        const lower = try std.ascii.allocLowerString(alloc, state.string);
-        if (std.mem.eql(u8, lower, "true")) break :blk "on";
-        if (std.mem.eql(u8, lower, "false")) break :blk "off";
-        if (!std.mem.eql(u8, lower, "on") and !std.mem.eql(u8, lower, "off") and !std.mem.eql(u8, lower, "toggle")) return .null;
-        break :blk lower;
+        const sv = state.string;
+        if (unicode_case.eqlFoldToken(sv, "true") or unicode_case.eqlFoldToken(sv, "on")) break :blk "on";
+        if (unicode_case.eqlFoldToken(sv, "false") or unicode_case.eqlFoldToken(sv, "off")) break :blk "off";
+        if (unicode_case.eqlFoldToken(sv, "toggle")) break :blk "toggle";
+        return .null;
     } else return .null;
     _ = try ctx.processDevice(name, action, (try webreq.optional(bool, params, "force")) orelse false, alloc);
     return .null;
@@ -1592,6 +1600,22 @@ test "handleSingleDevice: POST action=invalid returns InvalidParams" {
     defer ctx.deinit();
     try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .locked_while_printing = false });
     try testing.expectError(error.InvalidParams, handleSingleDevice(@ptrCast(&ctx), try objParams(a, "{\"device\":\"psu\",\"action\":\"banana\",\"_method\":\"POST\"}"), a));
+}
+
+test "handleSingleDevice: actions fold full Unicode like Moonraker lower()" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testCtx(a);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .locked_while_printing = false });
+    // "oﬀ" ligature action is "off" to Python lower(); ASCII folding rejected it.
+    const v = try handleSingleDevice(@ptrCast(&ctx), try objParams(a, "{\"device\":\"psu\",\"action\":\"o\\uFB00\",\"_method\":\"POST\"}"), a);
+    try testing.expectEqualStrings("off", v.object.get("psu").?.string);
+    // Remote state "falſe" (long s) is "false" -> off.
+    try ctx.addDevice(.{ .name = "psu2", .type_str = "gpio", .state = "on", .locked_while_printing = false });
+    _ = try handleRemotePower(@ptrCast(&ctx), try objParams(a, "{\"device\":\"psu2\",\"state\":\"fal\\u017Fe\"}"), a);
+    try testing.expectEqualStrings("off", ctx.findDevice("psu2").?.state);
 }
 
 test "handleSingleDevice: locked_while_printing blocks mutating actions while printing" {

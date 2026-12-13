@@ -138,8 +138,14 @@ const item_fields = std.StaticStringMap(Field).initComptime(.{
 
 /// Parse UTF-8 RSS 2.0 XML. Caller owns the result (free with `Feed.deinit`).
 pub fn parse(alloc: std.mem.Allocator, xml: []const u8) !Feed {
-    if (!std.unicode.utf8ValidateSlice(xml)) return error.InvalidUtf8;
-    var tok = Tokenizer.init(xml);
+    // Honor a declared ISO-8859-1/windows-1252 encoding (ElementTree
+    // decodes it): transcode to UTF-8 first. Undeclared or UTF-8 input
+    // must already be valid UTF-8, as before.
+    const owned = try transcodeDeclaredLatin1(alloc, xml);
+    defer if (owned) |buf| alloc.free(buf);
+    const text = owned orelse xml;
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+    var tok = Tokenizer.init(text);
 
     var depth: u8 = 0; // 0=root, 1=in channel, 2=in item
     var items: std.ArrayList(RssItem) = .empty;
@@ -199,6 +205,64 @@ pub fn parse(alloc: std.mem.Allocator, xml: []const u8) !Feed {
     const title = try alloc.dupe(u8, channel_title.items);
     errdefer alloc.free(title);
     return .{ .title = title, .items = try items.toOwnedSlice(alloc) };
+}
+
+/// If the XML declaration names ISO-8859-1 or windows-1252, transcode the
+/// body to UTF-8 (caller frees the result). Any other declaration (or none)
+/// returns null and the caller validates UTF-8 itself. Bytes undefined in
+/// windows-1252 reject the feed, as Python's decoder would.
+fn transcodeDeclaredLatin1(alloc: std.mem.Allocator, xml: []const u8) !?[]u8 {
+    const decl_end = std.mem.findPos(u8, xml, 0, "?>") orelse return null;
+    const decl = xml[0..decl_end];
+    if (!std.mem.startsWith(u8, decl, "<?xml")) return null;
+    const enc_at = std.mem.find(u8, decl, "encoding") orelse return null;
+    var rest = decl[enc_at + "encoding".len ..];
+    while (rest.len > 0 and std.mem.indexOfScalar(u8, " \t\r\n", rest[0]) != null) rest = rest[1..];
+    if (rest.len == 0 or rest[0] != '=') return null;
+    rest = rest[1..];
+    while (rest.len > 0 and std.mem.indexOfScalar(u8, " \t\r\n", rest[0]) != null) rest = rest[1..];
+    if (rest.len < 2 or (rest[0] != '"' and rest[0] != '\'')) return null;
+    const quote = rest[0];
+    const name_end = std.mem.findScalarPos(u8, rest, 1, quote) orelse return null;
+    const name = rest[1..name_end];
+    const is_latin1 = std.ascii.eqlIgnoreCase(name, "ISO-8859-1") or std.ascii.eqlIgnoreCase(name, "ISO88591") or
+        std.ascii.eqlIgnoreCase(name, "iso_8859-1") or std.ascii.eqlIgnoreCase(name, "latin1") or
+        std.ascii.eqlIgnoreCase(name, "l1");
+    const is_cp1252 = std.ascii.eqlIgnoreCase(name, "windows-1252") or std.ascii.eqlIgnoreCase(name, "cp1252") or
+        std.ascii.eqlIgnoreCase(name, "CP-1252");
+    if (!is_latin1 and !is_cp1252) return null;
+    // Worst case every byte becomes a 3-byte UTF-8 sequence (cp1252
+    // specials in 0x80..0x9F are ≤ U+2122).
+    const out = try alloc.alloc(u8, xml.len * 3);
+    errdefer alloc.free(out);
+    var w: usize = 0;
+    for (xml) |byte| {
+        const cp: u21 = if (byte < 0x80)
+            byte
+        else if (is_cp1252)
+            cp1252High(byte) orelse return error.InvalidUtf8
+        else
+            byte;
+        w += std.unicode.utf8Encode(cp, out[w..]) catch unreachable;
+    }
+    const exact = try alloc.dupe(u8, out[0..w]);
+    alloc.free(out);
+    return exact;
+}
+
+fn cp1252High(byte: u8) ?u21 {
+    // windows-1252 map for 0x80..0x9F; 0x81/0x8D/0x8F/0x90/0x9D undefined.
+    return switch (byte) {
+        0x80 => 0x20AC, 0x82 => 0x201A, 0x83 => 0x0192, 0x84 => 0x201E,
+        0x85 => 0x2026, 0x86 => 0x2020, 0x87 => 0x2021, 0x88 => 0x02C6,
+        0x89 => 0x2030, 0x8A => 0x0160, 0x8B => 0x2039, 0x8C => 0x0152,
+        0x8E => 0x017D, 0x91 => 0x2018, 0x92 => 0x2019, 0x93 => 0x201C,
+        0x94 => 0x201D, 0x95 => 0x2022, 0x96 => 0x2013, 0x97 => 0x2014,
+        0x98 => 0x02DC, 0x99 => 0x2122, 0x9A => 0x0161, 0x9B => 0x203A,
+        0x9C => 0x0153, 0x9E => 0x017E, 0x9F => 0x0178,
+        0xA0...0xFF => byte,
+        else => null,
+    };
 }
 
 fn finalize(alloc: std.mem.Allocator, fields: *const std.EnumArray(Field, std.ArrayList(u8))) !RssItem {
@@ -588,6 +652,29 @@ test "parseRfc2822: optional seconds and two-digit years" {
 test "parseRfc2822: invalid returns null" {
     try testing.expectEqual(@as(?f64, null), parseRfc2822("not a date"));
     try testing.expectEqual(@as(?f64, null), parseRfc2822(""));
+}
+
+test "parse: declared ISO-8859-1 and windows-1252 bodies transcode to UTF-8" {
+    const alloc = testing.allocator;
+    // Latin-1 0xE9 is invalid UTF-8 alone; ElementTree decodes it via the
+    // declaration, and the feed must not be skipped.
+    {
+        const feed = try parse(alloc, "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss><channel><title>caf\xe9</title><item><guid>g1</guid><title>caf\xe9 \x93x\x94</title></item></channel></rss>");
+        defer feed.deinit(alloc);
+        try testing.expectEqualStrings("caf\u{e9}", feed.title);
+        try testing.expectEqual(@as(usize, 1), feed.items.len);
+        // In Latin-1, 0x93/0x94 are C1 controls (U+0093/U+0094), kept as-is.
+        try testing.expectEqualStrings("caf\u{e9} \u{93}x\u{94}", feed.items[0].title);
+    }
+    {
+        const feed = try parse(alloc, "<?xml version=\"1.0\" encoding=\"windows-1252\"?><rss><channel><title>t</title><item><guid>g1</guid><title>\x93caf\xe9\x94 \x85</title></item></channel></rss>");
+        defer feed.deinit(alloc);
+        try testing.expectEqualStrings("\u{201c}caf\u{e9}\u{201d} \u{2026}", feed.items[0].title);
+    }
+    // Undeclared Latin-1 bytes still reject, as before.
+    try testing.expectError(error.InvalidUtf8, parse(alloc, "<rss><channel><title>caf\xe9</title></channel></rss>"));
+    // Undefined windows-1252 byte (0x81) rejects the feed.
+    try testing.expectError(error.InvalidUtf8, parse(alloc, "<?xml version=\"1.0\" encoding=\"windows-1252\"?><rss><channel><title>\x81</title></channel></rss>"));
 }
 
 test "fuzz parse: random bytes never crash" {

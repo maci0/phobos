@@ -124,7 +124,7 @@ fn truth(value: Value) bool {
     return switch (value) {
         .bool => value.bool,
         .integer => value.integer != 0,
-        .string => std.ascii.eqlIgnoreCase(value.string, "true"),
+        .string => unicode_case.eqlFoldToken(value.string, "true"),
         else => false,
     };
 }
