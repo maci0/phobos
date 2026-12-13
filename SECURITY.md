@@ -28,5 +28,10 @@ clears it). Unauthenticated network RPC callers are
 default-denied for auth-required methods even if a future transport omits
 its auth flag (`src/jsonrpc.zig` dispatcher); only in-process callers are
 implicitly trusted. Slow HTTP headers are bounded by a 60 s default
-deadline (`[server] http_header_timeout`, 1–3600 s). See
+deadline (`[server] http_header_timeout`, 1–3600 s), and stalled request
+bodies by a 60 s per-read idle deadline (`[server] http_body_timeout`,
+1–3600 s). Account creation is per-IP throttled. Database backup
+creation, deletion, restore and compaction require a privileged
+principal (API key or trusted-IP identity), not a regular password JWT
+(`src/components/database.zig` `requirePrivilegedForDestructive`). See
 `docs/THREAT_MODEL.md`.
