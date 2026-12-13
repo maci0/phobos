@@ -180,21 +180,27 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
 /// authenticated user via `server.config`/`orig`. Option-name match is
 /// case-insensitive on the lowercased parsed name.
 fn isCredentialOption(name: []const u8) bool {
-    // Fast path avoids a buffer for the common non-credential names.
-    if (std.ascii.eqlIgnoreCase(name, "username") or std.ascii.eqlIgnoreCase(name, "address") or
-        std.ascii.eqlIgnoreCase(name, "port") or std.ascii.eqlIgnoreCase(name, "plain"))
-        return false;
     if (name.len == 0) return false;
-    var buf: [256]u8 = undefined;
-    if (name.len > buf.len) return false;
-    const lower = std.ascii.lowerString(&buf, name);
+    // Match under Unicode case folding (allocation-free, no length cap):
+    // a fixed ASCII-lower buffer missed spellings Python's `str.lower`
+    // maps onto a needle (Kelvin sign U+212A -> "k", so "api_<K>ey" is
+    // "api_key") and returned false for names over 256 bytes, echoing
+    // plaintext credentials. '_' is ASCII and cannot occur inside a
+    // multi-byte UTF-8 sequence, so byte scans for it stay sound.
+    inline for (.{ "username", "address", "port", "plain" }) |excluded| {
+        if (unicode_case.eqlFoldToken(name, excluded)) return false;
+    }
     inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "credential", "auth_key", "private_key" }) |needle| {
-        if (std.mem.eql(u8, lower, needle)) return true;
-        if (std.mem.endsWith(u8, lower, "_" ++ needle)) return true;
-        if (std.mem.startsWith(u8, lower, needle ++ "_")) return true;
+        if (unicode_case.eqlFoldToken(name, needle)) return true;
+        var pos: usize = 0;
+        while (std.mem.findScalarPos(u8, name, pos, '_')) |underscore| {
+            if (unicode_case.eqlFoldToken(name[0..underscore], needle)) return true;
+            if (unicode_case.eqlFoldToken(name[underscore + 1 ..], needle)) return true;
+            pos = underscore + 1;
+        }
     }
     // Value-holding file options that name a secret on disk.
-    if (std.mem.eql(u8, lower, "password_file") or std.mem.eql(u8, lower, "secrets_path")) return true;
+    if (unicode_case.eqlFoldToken(name, "password_file") or unicode_case.eqlFoldToken(name, "secrets_path")) return true;
     return false;
 }
 
@@ -686,6 +692,23 @@ test "buildServerConfig: credential options are redacted, others pass" {
     try std.testing.expectEqualStrings("********", orig.get("power tasmota").?.object.get("password").?.string);
     try std.testing.expectEqualStrings("********", orig.get("custom").?.object.get("api_token").?.string);
     try std.testing.expectEqualStrings("visible", orig.get("custom").?.object.get("plain").?.string);
+}
+
+test "isCredentialOption: long and non-ASCII spellings still redact" {
+    // A >256-byte name ending in `_password` and Kelvin-sign spellings of
+    // `api_key`/`token` must redact. The old fixed 256-byte ASCII-lower
+    // buffer returned false for both, echoing plaintext credentials.
+    var long_name: [259]u8 = @splat('x');
+    @memcpy(long_name[250..], "_password");
+    try std.testing.expect(isCredentialOption(&long_name));
+    try std.testing.expect(isCredentialOption("api_\u{212a}ey"));
+    try std.testing.expect(isCredentialOption("to\u{212a}en_value"));
+    try std.testing.expect(!isCredentialOption("username"));
+    try std.testing.expect(!isCredentialOption("plain"));
+    try std.testing.expect(!isCredentialOption("caf\u{e9}_setting"));
+    // Long non-credential names still pass through (no buffer cap false hit).
+    var long_plain: [300]u8 = @splat('y');
+    try std.testing.expect(!isCredentialOption(&long_plain));
 }
 
 test "buildServerConfig: shape" {

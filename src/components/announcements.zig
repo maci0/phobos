@@ -54,6 +54,21 @@ const DataStore = ds.DataStore;
 const NotifyBus = notify.NotifyBus;
 
 const MOONLIGHT_BASE_URL = "https://arksine.github.io/moonlight";
+
+/// Moonlight fetch URL for a validated feed name. The name is a single
+/// path segment: percent-encode it as raw UTF-8 (RFC 3986) so non-ASCII
+/// names such as "café" travel as `caf%C3%A9` instead of raw bytes in
+/// the request-target, which strict servers reject (400) or mojibake.
+/// ASCII slug characters pass through unchanged.
+fn feedUrl(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    try aw.writer.writeAll(MOONLIGHT_BASE_URL ++ "/assets/");
+    try (std.Uri.Component{ .raw = name }).formatPath(&aw.writer);
+    try aw.writer.writeAll(".xml");
+    return aw.toOwnedSlice();
+}
+
 /// Moonraker's announcements update interval: 1800 seconds = 30 minutes.
 const UPDATE_CHECK_TIME: u64 = 1800;
 /// Bound on one feed download: Moonraker's http_client defaults,
@@ -83,7 +98,14 @@ pub fn validFeedName(name: []const u8) bool {
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
     // ASCII URL/path structure, controls, and bidi controls can never
     // appear in a slug; other non-ASCII text (letters such as the tested
-    // "café") stays allowed verbatim in the path/filename.
+    // "café") stays allowed (percent-encoded on the wire by feedUrl).
+    // Invisible format characters (zero-width space/joiner/non-joiner,
+    // word joiner and other Cf, variation selectors, soft hyphen) are
+    // also rejected: they render identically to the bare name in a
+    // subscriptions list while fetching/storing a different identity,
+    // the same policy as authorization.validateUsername. Combining
+    // marks (NFD spellings) stay allowed; no normalization is applied,
+    // matching Moonraker/Python byte-exact name handling.
     if (std.mem.findAny(u8, name, "/\\?#% \t\r\n\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") != null) return false;
     if (!std.unicode.utf8ValidateSlice(name)) return false;
     var view = std.unicode.Utf8View.init(name) catch return false;
@@ -91,6 +113,30 @@ pub fn validFeedName(name: []const u8) bool {
     while (it.nextCodepoint()) |cp| {
         if (unicode_case.isBidiControl(cp)) return false;
         if (cp >= 0x80 and cp <= 0x9F) return false; // C1 controls
+        if (switch (cp) {
+            0x00AD, // soft hyphen (format)
+            0x0600...0x0605,
+            0x06DD,
+            0x070F,
+            0x0890...0x0891,
+            0x08E2,
+            0x180E,
+            0x200B...0x200F,
+            0x202A...0x202E,
+            0x2060...0x206F,
+            0xFE00...0xFE0F, // variation selectors
+            0xFFF9...0xFFFB,
+            0x110BD,
+            0x110CD,
+            0x13430...0x13438,
+            0x1BCA0...0x1BCA3,
+            0x1D173...0x1D182,
+            0xE0001,
+            0xE0020...0xE007F,
+            0xE0100...0xE01EF, // variation selectors supplement
+            => true,
+            else => false,
+        }) return false;
     }
     return true;
 }
@@ -338,7 +384,7 @@ pub const AnnouncementsCtx = struct {
                 continue;
             }
             d.* = .{ .name = try arena.dupe(u8, name), .etag = try self.loadEtag(arena, name) };
-            url.* = try arena.print(MOONLIGHT_BASE_URL ++ "/assets/{s}.xml", .{name});
+            url.* = try feedUrl(arena, name);
         }
         {
             self.bus.core.unlock(io);
@@ -1299,6 +1345,34 @@ test "handleList: include_dismissed=false filters dismissed entries" {
     try testing.expectEqual(@as(usize, 1), result.object.get("entries").?.array.items.len);
 }
 
+test "feedUrl percent-encodes non-ASCII feed names" {
+    const a = std.testing.allocator;
+    const nfc = try feedUrl(a, "caf\u{e9}");
+    defer a.free(nfc);
+    try std.testing.expectEqualStrings(
+        "https://arksine.github.io/moonlight/assets/caf%C3%A9.xml",
+        nfc,
+    );
+    const nfd = try feedUrl(a, "cafe\u{301}");
+    defer a.free(nfd);
+    try std.testing.expectEqualStrings(
+        "https://arksine.github.io/moonlight/assets/cafe%CC%81.xml",
+        nfd,
+    );
+    const ascii = try feedUrl(a, "fluidd");
+    defer a.free(ascii);
+    try std.testing.expectEqualStrings(
+        "https://arksine.github.io/moonlight/assets/fluidd.xml",
+        ascii,
+    );
+    const emoji = try feedUrl(a, "\u{1f600}");
+    defer a.free(emoji);
+    try std.testing.expectEqualStrings(
+        "https://arksine.github.io/moonlight/assets/%F0%9F%98%80.xml",
+        emoji,
+    );
+}
+
 test "handlePostFeed: adds new feed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1330,7 +1404,15 @@ test "handlePostFeed: adds new feed" {
     try testing.expect(validFeedName("fluidd"));
     try testing.expect(validFeedName("my-app_2.0"));
     try testing.expect(validFeedName("caf\u{e9}"));
+    try testing.expect(validFeedName("cafe\u{301}")); // NFD combining mark stays allowed
     try testing.expect(!validFeedName("evil\u{202e}name"));
+    // Invisible format characters render as the bare name but are a
+    // different identity/feed: rejected like bidi controls.
+    try testing.expect(!validFeedName("fluidd\u{200b}")); // zero-width space
+    try testing.expect(!validFeedName("fluidd\u{200d}")); // zero-width joiner
+    try testing.expect(!validFeedName("fluidd\u{2060}")); // word joiner
+    try testing.expect(!validFeedName("fluidd\u{fe0f}")); // variation selector
+    try testing.expect(!validFeedName("fluidd\u{ad}")); // soft hyphen
 }
 
 test "handlePostFeed: stored feeds are capped" {

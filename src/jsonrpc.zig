@@ -391,7 +391,10 @@ pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, rep
     writeLogEscaped(&w, rid) catch {};
     w.print(") failed ({s}): ", .{@errorName(err)}) catch {};
     writeLogEscaped(&w, reply.message) catch {};
-    std.log.warn("{s}", .{w.buffered()});
+    // The fixed buffer can end mid-sequence (a multi-byte code point
+    // straddling byte 1024 leaves a dangling lead byte); cut the
+    // finished line back to a UTF-8 boundary, as formatRequestId does.
+    std.log.warn("{s}", .{unicode_case.truncateUtf8(w.buffered(), w.buffered().len)});
 }
 
 /// Write `s`, replacing C0 controls and DEL with `\xNN` escapes.
@@ -441,6 +444,13 @@ test "a 5xx handler fault is logged with method and error; a 4xx is not" {
     const reply5 = try errorReply(error.BackendBoom, .null, a);
     try std.testing.expectEqual(std.http.Status.internal_server_error, reply5.status);
     try std.testing.expectEqual(@as(i64, 500), reply5.rpc_code);
+    logFault(.INTERNAL, "bang", error.InvalidParams, .{ .status = .bad_request, .rpc_code = 400, .message = "Invalid params" }, .{});
+    logFault(.INTERNAL, "bang", error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "Internal Server Error" }, .{});
+    // A line-filling multi-byte method must not panic or split: the
+    // fixed log buffer cuts the finished line at a UTF-8 boundary.
+    var long_method: [2048]u8 = @splat('m');
+    @memcpy(long_method[1500..1502], "\u{e9}");
+    logFault(.INTERNAL, &long_method, error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "x" }, .{});
 }
 
 test "formatRequestId renders wire ids and degrades safely" {
