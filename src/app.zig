@@ -516,7 +516,6 @@ const StoreHolder = union(StoreBackend) {
 /// owned by this struct; call `deinit` to release them.
 pub const App = struct {
     alloc: std.mem.Allocator,
-    compatibility: compat.Profile = .moonraker,
 
     core: *Core,
     dispatcher: *Dispatcher,
@@ -1043,7 +1042,6 @@ pub const App = struct {
 
     pub fn setCompatibility(self: *App, profile: compat.Profile) void {
         std.debug.assert(self.cfg == null);
-        self.compatibility = profile;
         self.update_ctx.compatibility = profile;
         const gcodes = for (self.file_roots) |root| {
             if (std.mem.eql(u8, root.name, "gcodes")) break root.path;

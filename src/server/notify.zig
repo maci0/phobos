@@ -83,21 +83,12 @@ pub const names = struct {
 };
 
 /// Flat list of every notification name, for validation / iteration.
-pub const all_names = [_][]const u8{
-    names.active_spool_set,        names.agent_event,
-    names.announcement_dismissed,  names.announcement_update,
-    names.announcement_wake,       names.button_event,
-    names.cpu_throttled,           names.filelist_changed,
-    names.gcode_response,          names.history_changed,
-    names.job_queue_changed,       names.klippy_disconnected,
-    names.klippy_ready,            names.klippy_shutdown,
-    names.power_changed,           names.proc_stat_update,
-    names.sensor_update,           names.service_state_changed,
-    names.spoolman_status_changed, names.status_update,
-    names.sudo_alert,              names.update_refreshed,
-    names.update_response,         names.user_created,
-    names.user_deleted,            names.user_logged_out,
-    names.webcams_changed,         names.timelapse_event,
+/// Derived from `names` fields at comptime so the list cannot drift.
+pub const all_names: []const []const u8 = blk: {
+    const fnames = @typeInfo(names).@"struct".field_names;
+    var list: [fnames.len][]const u8 = undefined;
+    for (fnames, 0..) |name, i| list[i] = @field(names, name);
+    break :blk &list;
 };
 
 /// Build the JSON-RPC notification wire bytes for `method` + `params`.
@@ -271,10 +262,13 @@ test "buildFrame: empty array params omits the params key (falsy data)" {
     , out);
 }
 
-test "all_names has 27 entries" {
-    try std.testing.expectEqual(@as(usize, 28), all_names.len);
-    // Every symbol begins with the notify_ prefix.
-    for (all_names) |n| try std.testing.expect(std.mem.startsWith(u8, n, "notify_"));
+test "all_names mirrors every names field" {
+    const fnames = @typeInfo(names).@"struct".field_names;
+    try std.testing.expectEqual(fnames.len, all_names.len);
+    inline for (fnames, all_names) |fname, n| {
+        try std.testing.expectEqualStrings(@field(names, fname), n);
+        try std.testing.expect(std.mem.startsWith(u8, n, "notify_"));
+    }
 }
 
 const RecordWriter = struct {

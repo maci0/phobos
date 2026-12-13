@@ -59,9 +59,6 @@ const max_extra_components = 4;
 /// `server.info` payload needs (websocket count, warnings). Allocated and held
 /// by the application for the lifetime of the process.
 pub const ServerInfo = struct {
-    /// Number of currently-connected websocket clients. Updated from the
-    /// live Connections registry when available; falls back to 0 in tests.
-    websocket_count: u64 = 0,
     /// Startup/runtime warning strings (may contain '\n', substituted with
     /// "<br/>" unless `raw` is requested).
     warnings: []const []const u8 = &.{},
@@ -126,7 +123,9 @@ fn substituteNewlines(alloc: std.mem.Allocator, w: []const u8) ![]const u8 {
 
 /// Build the `server.info` payload as an `std.json.Value`. Allocations are made
 /// in `alloc` (caller owns; in production this is the per-request arena).
-pub fn buildServerInfo(info: *const ServerInfo, raw: bool, alloc: std.mem.Allocator) !std.json.Value {
+/// `websocket_count` is the live Connections count (0 when no registry is
+/// wired, e.g. tests/dump-api).
+pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
 
     try obj.put(alloc, "klippy_connected", .{ .bool = info.klippy_connected });
@@ -153,7 +152,7 @@ pub fn buildServerInfo(info: *const ServerInfo, raw: bool, alloc: std.mem.Alloca
     }
     try obj.put(alloc, "warnings", .{ .array = warns });
 
-    try obj.put(alloc, "websocket_count", .{ .integer = @intCast(info.websocket_count) });
+    try obj.put(alloc, "websocket_count", .{ .integer = @intCast(websocket_count) });
     try obj.put(alloc, "moonraker_version", .{ .string = build_options.moonraker_version });
     try obj.put(alloc, "missing_klippy_requirements", .{ .array = .init(alloc) });
 
@@ -484,6 +483,7 @@ pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
         .extra_components = info.extra_components,
         .extra_count = info.extra_count,
     };
+    var websocket_count: u64 = 0;
     if (info.io) |io| {
         info.state_mutex.lockUncancelable(io);
         snap.klippy_connected = info.klippy_connected;
@@ -491,15 +491,14 @@ pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
         snap.directory_count = info.directory_count;
         snap.directory_names = info.directory_names;
         info.state_mutex.unlock(io);
-        if (info.conns) |c| snap.websocket_count = @intCast(c.count(io));
+        if (info.conns) |c| websocket_count = @intCast(c.count(io));
     } else {
         snap.klippy_connected = info.klippy_connected;
         snap.klippy_state = info.klippy_state;
-        snap.websocket_count = info.websocket_count;
         snap.directory_count = info.directory_count;
         snap.directory_names = info.directory_names;
     }
-    return buildServerInfo(&snap, (try webreq.optional(bool, params, "raw")) orelse false, alloc);
+    return buildServerInfo(&snap, websocket_count, (try webreq.optional(bool, params, "raw")) orelse false, alloc);
 }
 
 pub fn serverConfigHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -531,7 +530,7 @@ test "buildServerInfo: disconnected shape and keys" {
     const a = arena.allocator();
 
     var info = ServerInfo{};
-    const v = try buildServerInfo(&info, false, a);
+    const v = try buildServerInfo(&info, 0, false, a);
     const o = v.object;
 
     try std.testing.expectEqual(false, o.get("klippy_connected").?.bool);
@@ -567,8 +566,8 @@ test "buildServerInfo: disconnected shape and keys" {
 test "buildServerInfo: websocket count reflected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var info = ServerInfo{ .websocket_count = 3 };
-    const v = try buildServerInfo(&info, false, arena.allocator());
+    const info = ServerInfo{};
+    const v = try buildServerInfo(&info, 3, false, arena.allocator());
     try std.testing.expectEqual(@as(i64, 3), v.object.get("websocket_count").?.integer);
 }
 
@@ -580,10 +579,10 @@ test "buildServerInfo: raw=false substitutes newlines, raw=true preserves" {
     const warns = [_][]const u8{"line one\nline two"};
     var info = ServerInfo{ .warnings = &warns };
 
-    const cooked = try buildServerInfo(&info, false, a);
+    const cooked = try buildServerInfo(&info, 0, false, a);
     try std.testing.expectEqualStrings("line one<br/>line two", cooked.object.get("warnings").?.array.items[0].string);
 
-    const rawv = try buildServerInfo(&info, true, a);
+    const rawv = try buildServerInfo(&info, 0, true, a);
     try std.testing.expectEqualStrings("line one\nline two", rawv.object.get("warnings").?.array.items[0].string);
 }
 
@@ -765,10 +764,10 @@ test "fuzz_methods: buildServerInfo never crashes for arbitrary warnings/raw" {
             const n = @as(usize, raw_bytes[0]) % raw_bytes.len;
             const warn = raw_bytes[0..n];
             const warns = [_][]const u8{warn};
-            var info = ServerInfo{ .warnings = &warns, .websocket_count = raw_bytes[1] };
+            const info = ServerInfo{ .warnings = &warns };
 
             const raw_flag = (raw_bytes[1] & 1) == 0;
-            const v = try buildServerInfo(&info, raw_flag, a);
+            const v = try buildServerInfo(&info, raw_bytes[1], raw_flag, a);
 
             // Must serialize without error, and carry the exact inputs:
             // websocket_count, klippy spine, api version, components, and
