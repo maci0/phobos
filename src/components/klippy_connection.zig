@@ -343,9 +343,14 @@ pub const KlippyCtx = struct {
     /// Filename of the latest accepted print start, and its monotonic time.
     /// A second start of that file, or of the `.gcode.3mf` it was extracted
     /// from, arrives before print_stats leaves its previous state.
+    /// Guarded by `recent_print_mutex`: a Core-holding start releases Core
+    /// for its Klippy round-trip, so a second start (or the same call's
+    /// `repeatPrint` after the reply) can run concurrently with the first
+    /// call's `notePrint`; `repeatPrint` also expires the entry in place.
     recent_print: [256]u8 = undefined,
     recent_print_len: usize = 0,
     recent_print_at: u64 = 0,
+    recent_print_mutex: std.Io.Mutex = .init,
 
     pub fn init(gpa: std.mem.Allocator, bus: *notify.NotifyBus) !KlippyCtx {
         return KlippyCtx{
@@ -988,14 +993,17 @@ pub const KlippyCtx = struct {
     /// the job is printing or paused, and for two seconds before print_stats
     /// moves. The `.gcode.3mf` archive name matches the extracted gcode.
     pub fn repeatPrint(self: *KlippyCtx, filename: []const u8) bool {
+        const io = self.io orelse return false;
+        self.recent_print_mutex.lockUncancelable(io);
+        defer self.recent_print_mutex.unlock(io);
         const recent = self.recent_print[0..self.recent_print_len];
         if (recent.len == 0) return false;
         const same = std.mem.eql(u8, recent, filename) or
             (std.ascii.endsWithIgnoreCase(filename, ".gcode.3mf") and filename.len > 4 and std.mem.eql(u8, recent, filename[0 .. filename.len - 4]));
         if (!same) return false;
         if (self.job_state) |state| if (state.isActive()) return true;
-        if (self.recent_print_at == 0 or self.io == null) return false;
-        const now = clock.monotonicNanos(self.io.?);
+        if (self.recent_print_at == 0) return false;
+        const now = clock.monotonicNanos(io);
         if (now -| self.recent_print_at > 2 * std.time.ns_per_s) {
             self.recent_print_len = 0;
             self.recent_print_at = 0;
@@ -1006,9 +1014,17 @@ pub const KlippyCtx = struct {
 
     pub fn notePrint(self: *KlippyCtx, filename: []const u8) void {
         const stored = unicode_case.truncateUtf8(filename, self.recent_print.len);
-        @memcpy(self.recent_print[0..stored.len], stored);
-        self.recent_print_len = stored.len;
-        self.recent_print_at = if (self.io) |io| clock.monotonicNanos(io) else 0;
+        if (self.io) |io| {
+            self.recent_print_mutex.lockUncancelable(io);
+            defer self.recent_print_mutex.unlock(io);
+            @memcpy(self.recent_print[0..stored.len], stored);
+            self.recent_print_len = stored.len;
+            self.recent_print_at = clock.monotonicNanos(io);
+        } else {
+            @memcpy(self.recent_print[0..stored.len], stored);
+            self.recent_print_len = stored.len;
+            self.recent_print_at = 0;
+        }
     }
 
     /// Send a request from a handler that holds Core and return the result.
@@ -1254,6 +1270,48 @@ test "rejectClient: concurrent takers claim the pending error exactly once" {
     for (&futs) |*f| f.await(io);
     const total_wins: u32 = @intFromBool(flags[0].load(.acquire)) + @intFromBool(flags[1].load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), total_wins);
+}
+
+test "repeatPrint/notePrint: concurrent starts never tear the recent-print entry" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = std.testing.allocator;
+    var core = @import("../server/core.zig").Core.init();
+    var conns = @import("../server/connections.zig").Connections.init(alloc, &core);
+    defer conns.deinit(io);
+    var bus = @import("../server/notify.zig").NotifyBus.init(&core, &conns);
+    var ctx = try KlippyCtx.init(alloc, &bus);
+    defer ctx.deinit();
+    ctx.io = io;
+    const Worker = struct {
+        ctx: *KlippyCtx,
+        names: []const []const u8,
+        bad: *std.atomic.Value(bool),
+        fn run(self: *@This()) void {
+            var i: usize = 0;
+            while (i < 2000) : (i += 1) {
+                const name = self.names[i % self.names.len];
+                self.ctx.notePrint(name);
+                if (self.ctx.repeatPrint(name)) {
+                    const stored = self.ctx.recent_print[0..self.ctx.recent_print_len];
+                    if (!std.unicode.utf8ValidateSlice(stored)) self.bad.store(true, .release);
+                }
+            }
+        }
+    };
+    const names = [_][]const u8{ "a.gcode", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.gcode", "b.gcode.3mf", "c.gcode" };
+    var bad = std.atomic.Value(bool).init(false);
+    const workers = 4;
+    var ws: [workers]Worker = undefined;
+    for (&ws) |*w| w.* = .{ .ctx = &ctx, .names = &names, .bad = &bad };
+    var futs: [workers]@TypeOf(io.async(Worker.run, .{&ws[0]})) = undefined;
+    for (&futs, 0..) |*f, i| f.* = try io.concurrent(Worker.run, .{&ws[i]});
+    for (&futs) |*f| f.await(io);
+    try std.testing.expect(!bad.load(.acquire));
+    ctx.notePrint("final.gcode");
+    try std.testing.expect(ctx.repeatPrint("final.gcode"));
+    try std.testing.expect(!ctx.repeatPrint("other.gcode"));
 }
 
 test "KlippyCtx notePrint truncates on a UTF-8 boundary" {
