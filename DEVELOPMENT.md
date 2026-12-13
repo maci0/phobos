@@ -46,13 +46,13 @@ scripts/test.sh ReleaseSafe
 scripts/test.sh ReleaseFast
 
 # Run only the tests whose name contains this text (any file, incl. src/components/):
-zig build test --seed=0 --cache-dir .scratch/zig-cache -Dtest-filter="parseBool: true spellings"
+zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-filter="parseBool: true spellings"
 
 # A single file with no ../ imports in its transitive imports (verified: jsonrpc, util/sleep, server/core, store/datastore, json/value, server/enums):
 zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl src/jsonrpc.zig
 zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
 zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "formatRequestId renders" src/jsonrpc.zig
-# NOT single-file-capable (fail "import of file outside module path"): src/config/backend.zig, src/config/confighelper.zig, src/json/params.zig (transitively import ../util/unicode_case.zig), src/store/file_store.zig (../util/dir_sync.zig), src/components/*, src/server/{connections,methods,notify,registry}.zig, src/store/sqlite_store.zig, src/oracle/*, src/testutil/*, src/transport/* — use `zig build test -Dtest-filter=...` for those. Re-verify before trusting: a transitive ../ import added later silently breaks single-file use.
+# NOT single-file-capable (fail "import of file outside module path"): src/config/backend.zig, src/config/confighelper.zig, src/json/params.zig (transitively import ../util/unicode_case.zig), src/store/file_store.zig (../util/dir_sync.zig), src/components/*, src/server/{connections,methods,notify,registry}.zig, src/store/sqlite_store.zig, src/oracle/*, src/testutil/*, src/transport/* — use `zig build test -Doptimize=Debug -Dtest-filter=...` for those. Re-verify before trusting: a transitive ../ import added later silently breaks single-file use.
 
 # Cross-compile the deploy binary (own prefix, zig-out unchanged):
 zig build --seed=0 --cache-dir .scratch/zig-cache -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast --prefix .scratch/cortex-a7
@@ -64,7 +64,7 @@ scripts/build-release.sh --verify-only
 ```
 
 Notes:
-- `zig build test -Dtest-filter=<text>` runs only tests whose name contains
+- `zig build test -Doptimize=Debug -Dtest-filter=<text>` runs only tests whose name contains
   `<text>` (substring match, same semantics as `zig test --test-filter`).
   The standalone test binary rejects `--test-filter` at runtime; filter at
   build time instead. `scripts/test.sh` warns locally when
@@ -86,7 +86,7 @@ Notes:
   Cross builds use their own `--prefix .scratch/...` (above), so they never
   overwrite the host `zig-out/bin/phobos`; no restore build is needed.
 - Files under `src/components/`, `src/testutil/`, `src/transport/`, `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`, use `../`
-  imports and **build only via `zig build test`** (the module root is
+  imports and **build only via `zig build test -Doptimize=Debug`** (the module root is
   `src/main.zig`). Single-file `zig test` fails on them with "import of file
   outside module path". Rule of thumb: single-file `zig test` works only when
   the file's transitive imports contain no `../`.

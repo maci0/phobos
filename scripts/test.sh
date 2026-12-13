@@ -67,7 +67,7 @@ Usage: scripts/test.sh [Debug|ReleaseSafe|ReleaseFast]
 Build the standalone test artifact in the named mode (default Debug)
 and run it. Preflight names a missing or wrong-version zig and, in
 strict mode (CI or PHOBOS_TEST_STRICT=1), a missing openssl/socat/ffmpeg.
-Single test while editing: zig build test -Dtest-filter="<text>"
+Single test while editing: zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-filter="<text>" (fast loop only: a test that needs the shipped mode must not pass with nothing run there)
 USAGE
 }
 if (($#)); then

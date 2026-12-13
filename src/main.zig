@@ -734,8 +734,8 @@ fn specCmds() [4]SpecCmd {
         .{
             .name = "version",
             .effects = "read_only",
-            .description = "Print the phobos release: phobos <version> (<build mode>) as text, or the version field as JSON. Typed as --version.",
-            .body = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"}],\"args\":[" ++ version_arg ++ "," ++ help_arg ++ "]",
+            .description = "Print the phobos release: phobos <version> (<build mode>) as text, or version and build_mode fields as JSON. Typed as --version.",
+            .body = "\"cardinality\":\"single\",\"output_fields\":[{\"name\":\"version\",\"type\":\"string\"},{\"name\":\"build_mode\",\"type\":\"string\"}],\"args\":[" ++ version_arg ++ "," ++ help_arg ++ "]",
         },
         .{
             .name = "dump-api",
@@ -889,7 +889,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     if (cli.help) return writeStdout(aio, usage_text);
     if (cli.version) {
         return switch (cli.output) {
-            .json => writeStdout(aio, "{\"version\":\"" ++ build_options.phobos_version ++ "\"}\n"),
+            .json => writeStdout(aio, "{\"version\":\"" ++ build_options.phobos_version ++ "\",\"build_mode\":\"" ++ currentOptimizeModeName() ++ "\"}\n"),
             .auto, .text => writeStdout(aio, comptime "phobos " ++ build_options.phobos_version ++ " (" ++ currentOptimizeModeName() ++ ")\n"),
         };
     }
@@ -1080,12 +1080,15 @@ test "CLI output chunks append to redirected regular files" {
     defer file.close(aio);
     try writeOutput(file, aio, "{\"version\":\"");
     try writeOutput(file, aio, build_options.phobos_version);
+    try writeOutput(file, aio, "\",\"build_mode\":\"");
+    try writeOutput(file, aio, currentOptimizeModeName());
     try writeOutput(file, aio, "\"}\n");
     const text = try tmp.dir.readFileAlloc(aio, "stdout", std.testing.allocator, .limited(1024));
     defer std.testing.allocator.free(text);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings(build_options.phobos_version, parsed.value.object.get("version").?.string);
+    try std.testing.expectEqualStrings(currentOptimizeModeName(), parsed.value.object.get("build_mode").?.string);
     try std.testing.expectEqual(@as(u8, '\n'), text[text.len - 1]);
 }
 
