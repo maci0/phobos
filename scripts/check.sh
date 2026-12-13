@@ -279,11 +279,36 @@ mkdir -p -- .scratch
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target native-native-musl build.zig 2>&1 | tee "$policy_log"
 policy_ran=$(grep -Ec '^[0-9]+/[0-9]+ ' "$policy_log" || true)
 [[ $policy_ran =~ ^[0-9]+$ ]] || policy_ran=0
-echo "check.sh: build-policy tests reported: $policy_ran (log: $policy_log)"
+policy_skips=$(grep -c 'SKIP ' "$policy_log" || true)
+[[ $policy_skips =~ ^[0-9]+$ ]] || policy_skips=0
+policy_total=$(grep -Eo '^[0-9]+/[0-9]+' "$policy_log" | head -n 1 | cut -d/ -f2)
+policy_missing=$(python3 - "$policy_log" "$policy_total" <<'POLICOPY'
+import re, sys
+nums = []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    m = re.match(r"^(\d+)/", line)
+    if m:
+        nums.append(int(m.group(1)))
+total = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
+print(" ".join(str(n) for n in range(1, total + 1) if n not in set(nums)) if nums != list(range(1, total + 1)) else "")
+POLICOPY
+)
+echo "check.sh: build-policy tests reported: $policy_ran of ${policy_total:-?} (log: $policy_log)"
 # A zero-test zig test exits 0 printing "All 0 tests passed." — prove
 # the declared build-policy tests actually ran instead of trusting the
-# exit code alone.
+# exit code alone. Require every number 1..total exactly once (a
+# truncated log loses trailing tests silently) and zero skips: a
+# skipped policy test is a gate that did not run, and build.zig's
+# tests have no documented skip gate to allow here.
 (( policy_ran >= 1 )) || fail "zig test build.zig reported $policy_ran test(s); refusing a zero-test pass (build-policy tests may have been lost)"
+[[ $policy_total =~ ^[0-9]+$ ]] || fail "zig test build.zig log has no numbered tests (total='${policy_total}'); refusing a zero-test pass"
+if [[ -n $policy_missing ]]; then
+    fail "zig test build.zig is missing numbered test(s): $policy_missing (reported $policy_ran of $policy_total); refusing an incomplete pass"
+fi
+if (( policy_skips > 0 )); then
+    grep 'SKIP ' "$policy_log" || true
+    fail "zig test build.zig skipped $policy_skips test(s); a skipped policy test is a gate that did not run"
+fi
 
 step_start "every artifact compiles in the unoptimized edit-loop mode"
 # The edit loop builds Debug; an artifact only the optimized graph

@@ -149,8 +149,14 @@ jobs:
             # A lane binary that collected zero tests exits 0 printing
             # "All 0 tests passed." (verified locally), so an exit code
             # alone cannot prove the lanes ran. Count the runner's
-            # per-test lines and fail on zero; print the skip count so
-            # a skipped lane test is named, not buried in the log.
+            # numbered lines, require every number 1..total present
+            # exactly once (a crashed or truncated run loses trailing
+            # tests silently), and require the runner's own summary
+            # line. Any skip fails here: this leg is the only leg that
+            # runs the lanes at shipped width, so a skip here (e.g. a
+            # test gating on SIMD width) would mean that width ran
+            # nowhere — the same fail-closed rule test.sh applies to
+            # the full suite. Skipped-test names print before failing.
             lane_ran=$(grep -Ec '^[0-9]+/[0-9]+ ' "$lane_log" || true)
             lane_skips=$(grep -c 'SKIP ' "$lane_log" || true)
             [[ $lane_ran =~ ^[0-9]+$ ]] || lane_ran=0
@@ -159,8 +165,32 @@ jobs:
             if (( lane_skips > 0 )); then
               grep 'SKIP ' "$lane_log" || true
             fi
+            lane_total=$(grep -Eo '^[0-9]+/[0-9]+' "$lane_log" | head -n 1 | cut -d/ -f2)
+            lane_missing=$(python3 - "$lane_log" "$lane_total" <<'LANEPY'
+          import re, sys
+          nums = []
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              m = re.match(r"^(\d+)/", line)
+              if m:
+                  nums.append(int(m.group(1)))
+          total = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
+          print(" ".join(str(n) for n in range(1, total + 1) if n not in set(nums)) if nums != list(range(1, total + 1)) else "")
+          LANEPY
+            )
+            if [[ ! $lane_total =~ ^[0-9]+$ ]] || (( lane_total < 1 )); then
+              echo "ci: error: lane $lane_test log has no numbered tests (total='$lane_total'); refusing a zero-test pass" >&2; rm -f -- "$lane_log"; exit 1
+            fi
+            if [[ -n $lane_missing ]]; then
+              echo "ci: error: lane $lane_test (baseline width) is missing numbered test(s): $lane_missing (reported $lane_ran of $lane_total); refusing an incomplete pass" >&2; rm -f -- "$lane_log"; exit 1
+            fi
+            if ! grep -Eq '^[0-9]+/[0-9]+ .*\.\.\.(OK|SKIP|FAIL)|^All [0-9]+ tests passed\.|^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$lane_log"; then
+              echo "ci: error: lane $lane_test log has no runner verdict/summary line; cannot prove its tests ran at baseline width" >&2; rm -f -- "$lane_log"; exit 1
+            fi
+            if (( lane_skips > 0 )); then
+              echo "ci: error: lane $lane_test (baseline width) skipped $lane_skips test(s); this is the only leg running these lanes at shipped width, so a skip here runs nowhere. Refusing a masked skip." >&2; rm -f -- "$lane_log"; exit 1
+            fi
+            (( lane_ran >= 1 )) || { echo "ci: error: lane $lane_test ran $lane_ran tests at baseline width; refusing a zero-test pass (tests may have been lost from the lane binary)" >&2; rm -f -- "$lane_log"; exit 1; }
             rm -f -- "$lane_log"
-            (( lane_ran >= 1 )) || { echo "ci: error: lane $lane_test ran $lane_ran tests at baseline width; refusing a zero-test pass (tests may have been lost from the lane binary)" >&2; exit 1; }
           done
       # Say which legs skip the lane step instead of leaving four
       # matrices silently without it: baseline lanes run only above.
@@ -173,11 +203,19 @@ jobs:
       # test runner emits no per-test durations (an unknown flag
       # panics), so rows are name+status from the runner's own lines:
       # "N/total <name>...OK|SKIP ...|FAIL", plus summary/skip counts.
-      # Fail closed on a log with no rows or no summary: a run that
-      # produced neither must not upload an empty verdict. Runs
-      # always() so a failed suite still uploads its evidence; the
-      # step fails the job only on an unparseable log, which a failed
-      # suite's log is not (its rows and summary are still present).
+      # A test whose body logs between "..." and its verdict puts the
+      # verdict on a later line by itself (a bare "OK"/"SKIP ..."/"FAIL
+      # ..." line, proven on a held 2154-test log: 152 such tests), so
+      # a verdict counts when it immediately follows its "N/total ..."
+      # line or stands alone after that test's log lines; every number
+      # 1..total must be accounted for exactly once, or the step fails
+      # closed. The row count is then checked against the summary's
+      # passed+skipped+failed, so a test missing from every row — or a
+      # summary the rows cannot reproduce — cannot upload a clean
+      # looking verdict. Runs always() so a failed suite still uploads
+      # its evidence; the step fails the job only on an unparseable
+      # log, which a failed suite's log is not (its tests are still
+      # numbered and its verdicts still present).
       - if: always()
         name: Tabulate per-test results from test log
         run: |
@@ -189,13 +227,63 @@ jobs:
           except OSError as exc:
               print(f"ci: error: cannot read {src}: {exc}. Failing closed.", file=sys.stderr)
               sys.exit(1)
-          row = re.compile(r"^(\d+)/(\d+) (.+?)\.\.\.(OK|SKIP(?:\s+.*)?|FAIL.*)$", re.M)
-          rows = [(m.group(3).strip(), m.group(4).strip()) for m in row.finditer(text)]
+          lines = text.splitlines()
+          num_re = re.compile(r"^(\d+)/(\d+) ")
+          verdict_re = re.compile(r"^(OK|SKIP(?:\s+.*)?|FAIL.*)$")
+          rows = []
+          errors = []
+          pending = None
+          seen = []
+          total = None
+          for line in lines:
+              m = num_re.match(line)
+              if m:
+                  if pending is not None:
+                      errors.append(f"test {pending[0]} ({pending[1]}) has no verdict before test {m.group(1)} starts")
+                  num, tot = int(m.group(1)), int(m.group(2))
+                  if total is None:
+                      total = tot
+                  elif tot != total:
+                      errors.append(f"test {num} reports total {tot}, earlier tests report {total}")
+                  body = line[m.end():]
+                  matched = re.match(r"^(.*)\.\.\.(OK|SKIP(?:\s+.*)?|FAIL.*)$", body) if "..." in body else None
+                  vm = matched is not None and verdict_re.match(matched.group(2))
+                  if vm:
+                      rows.append((matched.group(1).strip(), vm.group(1).strip()))
+                      seen.append(num)
+                      pending = None
+                  else:
+                      pending = (num, body.partition("...")[0].strip())
+                  continue
+              vm = verdict_re.match(line)
+              if vm and pending is not None:
+                  rows.append((pending[1], vm.group(1).strip()))
+                  seen.append(pending[0])
+                  pending = None
+          if pending is not None:
+              errors.append(f"test {pending[0]} ({pending[1]}) has no verdict before end of log")
           summary = re.search(r"(\d+) passed; (\d+) skipped; (\d+) failed\.", text)
-          skips = [n for n, s in rows if s.startswith("SKIP")]
-          if not rows or summary is None:
-              print(f"ci: error: {src} has {len(rows)} per-test rows and summary={'yes' if summary else 'no'}; cannot prove a tabulated verdict. Failing closed.", file=sys.stderr)
+          if summary is None:
+              errors.append("no runner summary line")
+          if total is None:
+              errors.append("no numbered test lines")
+          elif seen != list(range(1, total + 1)):
+              missing = [n for n in range(1, total + 1) if n not in set(seen)]
+              errors.append(f"numbered tests do not cover 1..{total} exactly once: missing={missing[:20]} rows={len(rows)} verdicts={len(seen)}")
+          if summary is not None:
+              want = tuple(int(summary.group(i)) for i in (1, 2, 3))
+              got = (sum(1 for _, s in rows if s == "OK"),
+                     sum(1 for _, s in rows if s.startswith("SKIP")),
+                     sum(1 for _, s in rows if s.startswith("FAIL")))
+              if total is not None and sum(want) != total:
+                  errors.append(f"summary counts {want} sum to {sum(want)}, runner total is {total}")
+              if got != want:
+                  errors.append(f"tabulated counts (passed, skipped, failed) {got} != summary {want}")
+          if errors:
+              for e in errors:
+                  print(f"ci: error: cannot prove a complete per-test verdict from {src}: {e}. Failing closed.", file=sys.stderr)
               sys.exit(1)
+          skips = [n for n, s in rows if s.startswith("SKIP")]
           with open(dst, "w", encoding="utf-8") as fh:
               fh.write("# per-test results tabulated from " + src + ": name<TAB>status (skip reason retained)\n")
               for name, status in rows:
