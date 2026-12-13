@@ -794,6 +794,80 @@ export PYTHONPATH="$REPO_ROOT/tools"
 # The Debug dump build installs into an owned prefix, never zig-out: a
 # plain `zig build` here overwrote whatever mode a developer had launched
 # from zig-out with a Debug binary they then measured as shipped.
+step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM, scalar tail)"
+# Shipped-level exactness: the Debug builds below and scripts/test.sh
+# compile the JSON SIMD lanes at the host width (32 on x86_64/aarch64
+# hosts), while release assets ship at baseline (width 16) on
+# x86_64/aarch64/cortex_a7 and with no vector (suggestVectorLength ==
+# null, scalar tail only) on armv7-hardfp/armv7-soft/armv6/mipsel
+# (scripts/build-release.sh profiles; verified by comptime probe:
+# x86_64-baseline=16, aarch64-baseline=16, cortex_a7=16, all other
+# shipped profiles=null). A width-16-only or scalar-tail-only lane
+# fault would pass the host-width suite and fault the shipped
+# binary, so re-run the lane tests compiled for each shipped level.
+# x86_64-baseline binaries run anywhere; the no-vector level is
+# compiled for armv7-hardfp (and run only on a matching ARM host),
+# so on x86 hosts it is a compile check plus, where qemu-arm is
+# present, a run — never a silent skip. The lanes are integer-only
+# (no float reassociation/FMA surface), so exact vs std.json is the
+# contract on every level. Mirror of the CI step in
+# .github/workflows/ci.yml (keep the two in step).
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
+mkdir -p -- "$XDG_CACHE_HOME"
+lane_level() {
+  local label=$1 target=$2 cpu=$3 run_bin=${4:-}
+  for lane_test in src/json/value.zig src/json/parse.zig; do
+    lane_log=$(mktemp .scratch/lane-log.XXXXXX)
+    zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target "$target" -mcpu="$cpu" -O ReleaseFast --test-no-exec -femit-bin=.scratch/lane-testbin "$lane_test" > "$lane_log" 2>&1 || { cat "$lane_log"; rm -f -- "$lane_log"; fail "lane compile failed for $lane_test at $label ($target/-mcpu=$cpu)"; }
+    if [[ -n $run_bin ]]; then
+      if [[ $run_bin == identity ]]; then
+        .scratch/lane-testbin >> "$lane_log" 2>&1 || { cat "$lane_log"; rm -f -- "$lane_log"; fail "lane tests failed for $lane_test at $label"; }
+      else
+        "$run_bin" .scratch/lane-testbin >> "$lane_log" 2>&1 || { cat "$lane_log"; rm -f -- "$lane_log"; fail "lane tests failed for $lane_test at $label under $run_bin"; }
+      fi
+      lane_ran=$(grep -Ec '^[0-9]+/[0-9]+ ' "$lane_log" || true)
+      lane_skips=$(grep -c 'SKIP ' "$lane_log" || true)
+      [[ $lane_ran =~ ^[0-9]+$ ]] || lane_ran=0
+      [[ $lane_skips =~ ^[0-9]+$ ]] || lane_skips=0
+      echo "check.sh: lane $lane_test ($label): $lane_ran test(s) reported, $lane_skips skip(s) (log: $lane_log)"
+      if (( lane_skips > 0 )); then
+        grep 'SKIP ' "$lane_log" || true
+        fail "lane tests skipped at $label ($lane_test): $lane_skips skip(s); a skipped lane test is not a pass"
+      fi
+      # A lane binary that collected zero tests exits 0 printing
+      # "All 0 tests passed." (verified locally), so an exit code
+      # alone cannot prove the lanes ran. Count per-test lines.
+      (( lane_ran >= 1 )) || fail "lane $lane_test ran $lane_ran tests at $label; refusing a zero-test pass (tests may have been lost from the lane binary)"
+    else
+      echo "check.sh: lane $lane_test ($label): compiled at shipped level ($target); run requires matching hardware or qemu (not executed here)"
+    fi
+    rm -f -- "$lane_log"
+  done
+}
+# Shipped width-16 levels: x86_64-baseline runs on this host when it
+# is x86_64; aarch64-baseline has no qemu-user on most hosts, so it
+# is compile-only here (CI aarch64 leg runs it natively) and run
+# under qemu-aarch64 when present. cortex_a7 (width 16) likewise.
+case "$(uname -m)" in
+  x86_64|amd64) lane_level "x86_64 baseline width 16" x86_64-linux-musl baseline identity ;;
+  *) echo "check.sh: lane x86_64 baseline width 16: not executed ($(uname -m) host); compile-only below" ;;
+esac
+if command -v qemu-aarch64 >/dev/null 2>&1; then
+  lane_level "aarch64 baseline width 16" aarch64-linux-musl baseline qemu-aarch64
+elif command -v qemu-aarch64-static >/dev/null 2>&1; then
+  lane_level "aarch64 baseline width 16" aarch64-linux-musl baseline qemu-aarch64-static
+else
+  lane_level "aarch64 baseline width 16" aarch64-linux-musl baseline ""
+fi
+if command -v qemu-arm >/dev/null 2>&1; then
+  lane_level "no-vector scalar tail (armv7-hardfp)" arm-linux-musleabihf "generic+has_v7+aclass+vfp3d16" qemu-arm
+elif command -v qemu-arm-static >/dev/null 2>&1; then
+  lane_level "no-vector scalar tail (armv7-hardfp)" arm-linux-musleabihf "generic+has_v7+aclass+vfp3d16" qemu-arm-static
+else
+  lane_level "no-vector scalar tail (armv7-hardfp)" arm-linux-musleabihf "generic+has_v7+aclass+vfp3d16" ""
+fi
+unset -f lane_level
+
 step_start "every artifact compiles in Debug (float-abi probe included)"
 # The float-abi probe is off the default target (only the release matrix
 # builds it, in ReleaseFast); compile it here in Debug too so an error
