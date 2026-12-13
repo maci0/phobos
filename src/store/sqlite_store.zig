@@ -80,8 +80,23 @@ pub const SqliteStore = struct {
         self.rmw_lock.unlock(self.io);
     }
 
-    pub fn open(io: std.Io, path: [:0]const u8) Error!SqliteStore {
-        if (std.mem.findScalar(u8, path, 0) != null) return Error.BackendError;
+    pub fn open(io: std.Io, raw_path: [:0]const u8) Error!SqliteStore {
+        if (std.mem.findScalar(u8, raw_path, 0) != null) return Error.BackendError;
+        // Resolve relative stores (`[database] path` is relative to the
+        // config dir's parent — the datadir — or cwd) to absolute so the
+        // chmod below (openFileAbsolute) cannot assert on them.
+        var owned_path: ?[:0]const u8 = null;
+        defer if (owned_path) |p| std.heap.smp_allocator.free(p);
+        const path: [:0]const u8 = if (std.mem.eql(u8, raw_path, ":memory:") or std.mem.startsWith(u8, raw_path, "file:") or std.Io.Dir.path.isAbsolute(raw_path))
+            raw_path
+        else blk: {
+            // smp_allocator: SqliteStore owns no allocator; path must outlive open only.
+            const abs = std.Io.Dir.cwd().realPathFileAlloc(io, ".", std.heap.smp_allocator) catch return Error.BackendError;
+            defer std.heap.smp_allocator.free(abs);
+            const joined = std.Io.Dir.path.joinZ(std.heap.smp_allocator, &.{ abs, raw_path }) catch return Error.BackendError;
+            owned_path = joined;
+            break :blk joined;
+        };
         if (std.Io.Dir.path.dirname(path)) |parent| {
             var parent_dir = std.Io.Dir.cwd().createDirPathOpen(io, parent, .{}) catch return Error.BackendError;
             parent_dir.close(io);
@@ -102,7 +117,7 @@ pub const SqliteStore = struct {
         // Restrict before any WAL pragma writes secrets into sidecars.
         // Best-effort: :memory:/URI paths have no named file; a stat
         // failure on a real path still fails open below via sqlite.
-        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:")) {
+        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:") and std.Io.Dir.path.isAbsolute(path)) {
             if (std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only })) |f| {
                 defer f.close(io);
                 f.setPermissions(io, .fromMode(0o600)) catch |err| {
@@ -269,7 +284,7 @@ pub const SqliteStore = struct {
         }
         // WAL pass above may have created -wal/-shm sidecars with umask
         // permissions; restrict them too before returning the live handle.
-        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:")) {
+        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:") and std.Io.Dir.path.isAbsolute(path)) {
             for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
                 var sbuf: [1024]u8 = undefined;
                 const side = std.mem.printSentinel(&sbuf, "{s}{s}", .{ std.mem.sliceTo(path, 0), suffix }, 0) catch {

@@ -621,7 +621,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         // passes; safe methods and preflight are unaffected.
         switch (req.head.method) {
             .POST, .PUT, .DELETE, .PATCH => {
-                if (!originAllowedMode(srv.cors_domains, creds.origin, creds.host, srv.auth, false)) {
+                if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, false)) {
                     req.head.expect = null;
                     const eb = try errorBody(alloc, 403, "Cross origin requests not allowed");
                     req.respond(eb, .{ .status = .forbidden, .extra_headers = headers, .keep_alive = false }) catch {};
@@ -907,7 +907,7 @@ fn serveUpgrade(
             r.respond(b, .{ .status = status, .extra_headers = h, .keep_alive = false }) catch {};
         }
     }.f;
-    if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth)) return refuse(req, alloc, headers, .forbidden, "Cross origin websockets not allowed");
+    if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, true)) return refuse(req, alloc, headers, .forbidden, "Cross origin websockets not allowed");
     const conns = srv.conns orelse return refuse(req, alloc, headers, .bad_request, "WebSocket unsupported");
     if (std.mem.eql(u8, path, "/klippysocket")) {
         if (conns.count(srv.io) >= srv.max_websocket_connections) return refuse(req, alloc, headers, .service_unavailable, "Maximum Number of Websocket Connections Reached");
@@ -1023,16 +1023,12 @@ test "fuzz WebSocket preparation respects capacity across removals" {
 /// Tornado `WebSocketHandler.check_origin` with Moonraker's CORS fallback: no
 /// origin, or one whose host[:port] equals the Host header, is allowed;
 /// otherwise CORS patterns or trusted Origin IPs must allow it.
-fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx) bool {
-    return originAllowedMode(cors_domains, origin, host, auth, true);
-}
-
-fn originAllowedMode(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
+fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     const o = origin orelse return true;
     const rest = if (std.mem.find(u8, o, "://")) |i| o[i + 3 ..] else o;
     const netloc = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
     if (host) |h| if (std.ascii.eqlIgnoreCase(netloc, h)) return true;
-    return corsOriginAllowedInternal(cors_domains, o, auth, allow_wildcard);
+    return corsOriginAllowed(cors_domains, o, auth, allow_wildcard);
 }
 
 /// Parsed single `Range: bytes=` request: `.satisfiable(start, end_incl)`,
@@ -1182,11 +1178,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
 /// True if `origin` is permitted by `cors_domains` (Moonraker rules): `*` allows
 /// any; `*.example.com` matches subdomains; otherwise an exact origin or host match.
 /// A nonempty list also enables the trusted-Origin-IP fallback.
-fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx) bool {
-    return corsOriginAllowedInternal(cors_domains, origin, auth, true);
-}
-
-fn corsOriginAllowedInternal(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
+fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     if (origin.len == 0) return false;
     const host = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
     for (cors_domains) |d| {
@@ -1240,7 +1232,7 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
             for (o) |c| if (c < 0x20 or c == 0x7f) break :blk false;
             break :blk true;
         };
-        if (origin_clean and corsOriginAllowed(cors_domains, o, auth)) {
+        if (origin_clean and corsOriginAllowed(cors_domains, o, auth, true)) {
             // A wildcard cors_domain must never be combined with credentialed
             // reflection: `Access-Control-Allow-Origin: <any-origin>` plus
             // `Allow-Credentials: true` lets any website read authenticated
@@ -2230,18 +2222,18 @@ test "allowedMethodsForPath: HTTP verbs only, WS-only route is empty, multi-verb
 
 test "corsOriginAllowed: wildcard, exact, subdomain, host" {
     const star = [_][]const u8{"*"};
-    try std.testing.expect(corsOriginAllowed(&star, "http://anything.com", null));
+    try std.testing.expect(corsOriginAllowed(&star, "http://anything.com", null, true));
     const exact = [_][]const u8{"http://app.example.com"};
-    try std.testing.expect(corsOriginAllowed(&exact, "http://app.example.com", null));
-    try std.testing.expect(!corsOriginAllowed(&exact, "http://evil.com", null));
+    try std.testing.expect(corsOriginAllowed(&exact, "http://app.example.com", null, true));
+    try std.testing.expect(!corsOriginAllowed(&exact, "http://evil.com", null, true));
     const sub = [_][]const u8{"*.local"};
-    try std.testing.expect(corsOriginAllowed(&sub, "http://printer.local", null));
-    try std.testing.expect(!corsOriginAllowed(&sub, "http://printer.remote", null));
+    try std.testing.expect(corsOriginAllowed(&sub, "http://printer.local", null, true));
+    try std.testing.expect(!corsOriginAllowed(&sub, "http://printer.remote", null, true));
     const host = [_][]const u8{"192.168.0.150:7199"};
-    try std.testing.expect(corsOriginAllowed(&host, "http://192.168.0.150:7199", null));
+    try std.testing.expect(corsOriginAllowed(&host, "http://192.168.0.150:7199", null, true));
     // Empty origin / empty list never allowed.
-    try std.testing.expect(!corsOriginAllowed(&star, "", null));
-    try std.testing.expect(!corsOriginAllowed(&.{}, "http://x", null));
+    try std.testing.expect(!corsOriginAllowed(&star, "", null, true));
+    try std.testing.expect(!corsOriginAllowed(&.{}, "http://x", null, true));
 }
 
 test "buildResponseHeaders: CORS headers only when origin allowed" {
@@ -2766,11 +2758,11 @@ test "cross-origin state-changing HTTP requests are refused (CSRF guard)" {
 
 test "originAllowed matches the Host header or cors_domains" {
     const cors = [_][]const u8{"*.example.com"};
-    try std.testing.expect(originAllowed(&.{}, null, "h:1", null));
-    try std.testing.expect(originAllowed(&.{}, "http://Printer.local:7125/path", "printer.local:7125", null));
-    try std.testing.expect(!originAllowed(&.{}, "http://evil.example", "printer.local:7125", null));
-    try std.testing.expect(!originAllowed(&.{}, "http://printer.local", "printer.local:7125", null));
-    try std.testing.expect(originAllowed(&cors, "https://ui.example.com", "printer.local", null));
+    try std.testing.expect(originAllowed(&.{}, null, "h:1", null, true));
+    try std.testing.expect(originAllowed(&.{}, "http://Printer.local:7125/path", "printer.local:7125", null, true));
+    try std.testing.expect(!originAllowed(&.{}, "http://evil.example", "printer.local:7125", null, true));
+    try std.testing.expect(!originAllowed(&.{}, "http://printer.local", "printer.local:7125", null, true));
+    try std.testing.expect(originAllowed(&cors, "https://ui.example.com", "printer.local", null, true));
 }
 
 test "fuzz originAllowed never crashes and allows a missing origin" {
@@ -2782,8 +2774,8 @@ test "fuzz originAllowed never crashes and allows a missing origin" {
             const hl = smith.valueRangeAtMostWithHash(u8, 0, h.len, 1);
             smith.bytesWithHash(o[0..ol], 2);
             smith.bytesWithHash(h[0..hl], 3);
-            _ = originAllowed(&.{"*.x"}, o[0..ol], h[0..hl], null);
-            try std.testing.expect(originAllowed(&.{}, null, h[0..hl], null));
+            _ = originAllowed(&.{"*.x"}, o[0..ol], h[0..hl], null, true);
+            try std.testing.expect(originAllowed(&.{}, null, h[0..hl], null, true));
         }
     }.run, .{});
 }
