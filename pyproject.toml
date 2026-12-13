@@ -21,6 +21,16 @@ dev = [
 [tool.uv]
 package = false
 
+# Single public index, named explicitly: an ambient UV_EXTRA_INDEX_URL,
+# user-level uv.toml index, or a future extra index must not silently
+# turn resolution into dependency-confusion fallthrough. The exact
+# pins above plus the hashed uv.lock remain the integrity guarantee;
+# this only fixes which registry may serve candidates on re-lock.
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
 [tool.ruff]
 line-length = 88
 target-version = "py312"
