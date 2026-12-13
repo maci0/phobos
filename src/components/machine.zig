@@ -635,7 +635,7 @@ fn procCpuUsage(self: *MachineCtx, io: std.Io) f64 {
     const usage: f64 = if (self.proc_cpu_wall > 0 and wall_now > self.proc_cpu_wall) blk: {
         const wall_diff = wall_now - self.proc_cpu_wall;
         const proc_diff = proc_now - self.proc_cpu_time;
-        break :blk if (wall_diff > 0) @round(100.0 * (proc_diff / wall_diff) * 100.0) / 100.0 else 0.0;
+        break :blk if (wall_diff > 0) rounding.roundHalfEven(100.0 * (proc_diff / wall_diff), 2) else 0.0;
     } else 0.0;
 
     self.proc_cpu_wall = wall_now;
@@ -4776,6 +4776,11 @@ test "process CPU samples belong to each machine context" {
     state.cpu += std.time.ns_per_s / 4;
     try std.testing.expectEqual(@as(f64, 25), procCpuUsage(&first, io));
     try std.testing.expectEqual(@as(f64, 0), procCpuUsage(&second, io));
+    // Exact tie at the 2nd decimal: 1/800 s of CPU in 1 s = 0.125% must
+    // round half-even to 0.12 like Python, not half-away to 0.13.
+    state.wall += std.time.ns_per_s;
+    state.cpu += std.time.ns_per_s / 800;
+    try std.testing.expectEqual(@as(f64, 0.12), procCpuUsage(&first, io));
 }
 
 test "fuzz process CPU sample starts independently of other contexts" {

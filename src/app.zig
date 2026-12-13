@@ -1527,6 +1527,13 @@ pub const App = struct {
                     std.log.warn("wled strip '{s}': invalid timeout, strip not added", .{strip_name});
                     continue;
                 };
+                // NaN/inf/huge finite timeouts saturate via lossyCast to a
+                // positive max, slipping past the <=0 check below as a
+                // ~292-year strip timeout. Reject non-finite up front.
+                if (!std.math.isFinite(timeout_s)) {
+                    std.log.warn("wled strip '{s}': invalid timeout, strip not added", .{strip_name});
+                    continue;
+                }
                 const timeout_ms = std.math.lossyCast(i64, timeout_s * std.time.ms_per_s);
                 const chain_raw = cfg.getInt(sect, "chain_count") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 1) else {
                     std.log.warn("wled strip '{s}': invalid chain_count, strip not added", .{strip_name});

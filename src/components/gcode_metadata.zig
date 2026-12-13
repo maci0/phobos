@@ -338,6 +338,7 @@ fn findBuildTime(text: []const u8) ?f64 {
     if (std.mem.find(u8, rest, "hours")) |hpos| {
         const num_str = std.mem.trim(u8, rest[0..hpos], " \t");
         const h = std.fmt.parseFloat(f64, num_str) catch return null;
+        if (!std.math.isFinite(h) or h < 0) return null;
         total += h * 3600.0;
         rest = rest[hpos + 5 ..];
     }
@@ -349,14 +350,16 @@ fn findBuildTime(text: []const u8) ?f64 {
         const mpos = std.mem.find(u8, after_hours, "minutes") orelse return null;
         const num_str = std.mem.trim(u8, after_hours[0..mpos], " \t");
         const m = std.fmt.parseFloat(f64, num_str) catch return null;
+        if (!std.math.isFinite(m) or m < 0) return null;
         total += m * 60.0;
     } else if (total == 0) {
         // Just minutes: "<N> minutes"
         const m_str = std.mem.trim(u8, rest, " \t");
         const m = std.fmt.parseFloat(f64, m_str) catch return null;
+        if (!std.math.isFinite(m) or m < 0) return null;
         total = m * 60.0;
     }
-    return if (total > 0) total else null;
+    return if (std.math.isFinite(total) and total > 0) total else null;
 }
 
 /// Scan for total filament used in mm.
@@ -482,8 +485,14 @@ fn sumFloatList(list: []const u8) ?f64 {
     while (tok_it.next()) |tok| {
         const trimmed = std.mem.trim(u8, tok, " \t");
         if (std.fmt.parseFloat(f64, trimmed)) |f| {
+            // Filament weights/lengths are non-negative quantities; a
+            // negative or non-finite token is corrupt slicer data. The
+            // final dropNonFinite would only catch a negative total, so
+            // [-5, 10] would otherwise persist as a plausible 5 g.
+            if (!std.math.isFinite(f) or f < 0) return null;
             sum += f;
             count += 1;
+            if (!std.math.isFinite(sum)) return null;
         } else |_| {}
     }
     return if (count > 0) sum else null;
@@ -924,6 +933,12 @@ test "findEstimatedTime: Build time format" {
     try testing.expectEqual(@as(?f64, 9000), findEstimatedTime(text).?);
 }
 
+test "findBuildTime: negative hours or overflow to inf is absent, not a time" {
+    try testing.expectEqual(@as(?f64, null), findBuildTime(";Build time: -2 hours 30 minutes\n"));
+    try testing.expectEqual(@as(?f64, null), findBuildTime(";Build time: 1e308 hours\n"));
+    try testing.expectEqual(@as(?f64, null), findBuildTime(";Build time: inf hours\n"));
+}
+
 test "findFilamentTotal: PrusaSlicer format" {
     const text = "; filament used [mm] = 12345.6\n";
     try testing.expectEqual(@as(?f64, 12345.6), findFilamentTotal(text).?);
@@ -1205,6 +1220,14 @@ test "findSumFloatsAfterPrefix: single value" {
 test "findBracketedSumFloats: basic" {
     const text = ";Filament weight = [10.0, 20.0, 30.0]\n";
     try testing.expectEqual(@as(?f64, 60.0), findBracketedSumFloats(text, ";Filament weight ="));
+}
+
+test "sumFloatList: negative or non-finite tokens are corrupt, not summed" {
+    try testing.expectEqual(@as(?f64, null), sumFloatList("-5, 10"));
+    try testing.expectEqual(@as(?f64, null), sumFloatList("10, -1"));
+    try testing.expectEqual(@as(?f64, null), sumFloatList("1e308, 1e308"));
+    try testing.expectEqual(@as(?f64, null), sumFloatList("inf, 1"));
+    try testing.expectEqual(@as(?f64, 15.0), sumFloatList("10, 5"));
 }
 
 test "parse: full header with new fields" {
