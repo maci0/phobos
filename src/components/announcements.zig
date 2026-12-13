@@ -66,6 +66,11 @@ const max_pending_notifications = 128;
 const max_feed_bytes = 16 * 1024 * 1024;
 /// Cap on stored+configured feed names; post_feed is per-request growth persisted to the store.
 pub const max_feeds: usize = 64;
+/// Cap on stored announcement entries. applyFeed only prunes ids that
+/// vanish from a feed's current body under its channel prefix, so entries
+/// from feeds that stop publishing (or drop their channel title) would
+/// otherwise accumulate in the datastore without bound.
+pub const max_entries: usize = 1024;
 
 const PendingNotification = struct {
     deadline: i96,
@@ -470,10 +475,61 @@ pub const AnnouncementsCtx = struct {
                 changed = true;
             }
         }
+        changed = (try pruneExcessEntries(self, arena, &index.keys)) or changed;
         return changed;
     }
 
-    /// Emit notify_announcement_update with current entries. Core must be held.
+    /// Delete oldest dismissed entries (then oldest overall) until the
+    /// store holds at most `max_entries`. Live (undismissed) entries are
+    /// evicted only when dismissed ones cannot bring the count down.
+    /// Returns true when anything was removed.
+    fn pruneExcessEntries(self: *AnnouncementsCtx, arena: std.mem.Allocator, index: *std.array_hash_map.String([]const u8)) !bool {
+        if (index.count() <= max_entries) return false;
+        const ns_obj = try self.store.getNamespace(arena, ns_entries);
+        if (ns_obj != .object) return false;
+        const excess = index.count() - max_entries;
+        var evict: std.ArrayList([]const u8) = .empty;
+        defer evict.deinit(arena);
+        const Cand = struct { key: []const u8, date: f64, dismissed: bool };
+        var pool: std.ArrayList(Cand) = .empty;
+        defer pool.deinit(arena);
+        var it = ns_obj.object.iterator();
+        while (it.next()) |kv| {
+            try pool.append(arena, .{
+                .key = kv.key_ptr.*,
+                .date = floatMember(kv.value_ptr.*, "date") orelse 0,
+                .dismissed = boolMember(kv.value_ptr.*, "dismissed"),
+            });
+        }
+        std.mem.sort(Cand, pool.items, {}, struct {
+            fn lessThan(_: void, a: Cand, b: Cand) bool {
+                if (a.dismissed != b.dismissed) return a.dismissed;
+                if (a.date != b.date) return a.date < b.date;
+                return std.mem.lessThan(u8, a.key, b.key);
+            }
+        }.lessThan);
+        for (pool.items[0..@min(excess, pool.items.len)]) |cand| {
+            try evict.append(arena, cand.key);
+        }
+        var removed = false;
+        for (evict.items) |key| {
+            _ = self.store.deleteItem(arena, ns_entries, key) catch |err| {
+                std.debug.print("phobos: warning: failed to prune excess announcement '{s}': {}\n", .{ key, err });
+                continue;
+            };
+            var kit = index.iterator();
+            while (kit.next()) |e| {
+                if (std.mem.eql(u8, e.value_ptr.*, key)) {
+                    _ = index.swapRemove(e.key_ptr.*);
+                    break;
+                }
+            }
+            removed = true;
+        }
+        return removed;
+    }
+
+    /// Emit notify_announcement_update. Core must be held.
     fn notifyUpdate(self: *AnnouncementsCtx, arena: std.mem.Allocator, delayed: bool) void {
         const io = self.io orelse return;
         const entries = self.listEntries(arena, true) catch |err| {
@@ -1960,6 +2016,33 @@ test "applyFeed: without a channel title the prefix is the first two guid segmen
     const ns = (try env.mem.dataStore().getNamespace(a, ns_entries)).object;
     try testing.expect(ns.get("000001") == null);
     try testing.expect(ns.get("000002") != null);
+}
+
+test "applyFeed: entries over max_entries are pruned oldest dismissed first" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    var env: TestEnv = undefined;
+    try env.init(a, threaded.io());
+    defer env.deinit(threaded.io());
+    var buf: [64]u8 = undefined;
+    var i: usize = 0;
+    while (i < max_entries + 5) : (i += 1) {
+        const key = try std.fmt.bufPrint(&buf, "{X:0>6}", .{i});
+        const body = try std.fmt.allocPrint(a, "{{\"entry_id\":\"old/{d}\",\"dismissed\":{},\"date\":{d}.0,\"feed\":\"other\"}}", .{ i, i < 5, i });
+        try insertEntry(&env.mem, a, try a.dupe(u8, key), body);
+    }
+    try env.ctx.scanEntries();
+    var index = try EntryIndex.load(&env.ctx, a);
+    try testing.expectEqual(@as(usize, max_entries + 5), index.keys.count());
+    try testing.expect(try env.ctx.applyFeed(a, &index, "moonraker", feed_xml));
+    const ns = (try env.mem.dataStore().getNamespace(a, ns_entries)).object;
+    try testing.expect(ns.count() <= max_entries);
+    try testing.expectEqual(ns.count(), index.keys.count());
+    try testing.expect(ns.get("000000") == null);
+    try testing.expect(ns.get("000007") != null); // excess is 7: 5 dismissed + 2 oldest live evicted
 }
 
 test "fuzz applyFeed: arbitrary feed bodies never crash" {
