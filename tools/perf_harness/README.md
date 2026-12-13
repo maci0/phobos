@@ -107,7 +107,8 @@ records the actual Forge-X comparison and this kernel's disabled perf events.
 
 ## Helper checks
 
-`timeout 90 bash tools/perf_harness/tests/smoke.sh` checks setup, capture paths,
+`timeout 90 bash tools/perf_harness/tests/smoke.sh` (on BSD/macOS use
+`gtimeout` from Homebrew coreutils where `timeout` is absent) checks setup, capture paths,
 failure propagation and owned-process cleanup with command doubles. It runs no
 load or privileged profiler. The Python checks are
 `uv run --locked python -m pytest tools/perf_harness/tests --basetemp=.scratch/metrics-tests`.

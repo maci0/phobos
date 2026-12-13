@@ -36,7 +36,16 @@ LOAD_PID=$PERF_CHILD_PID
 sleep 2
 
 if [[ ${USE_BPFTRACE:-0} == 1 ]]; then
-    if timeout --signal=INT "$SECONDS_TO_SAMPLE" bpftrace -e "profile:hz:99 /pid == $SERVER_PID/ { @[ustack] = count(); }" -o "$PERF_RUN/bpf.out"; then
+    # GNU timeout is absent on some BSD/macOS hosts (Homebrew: gtimeout);
+    # probe both spellings like test.sh/build-release.sh, else run unbounded.
+    TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
+    if [[ -n $TIMEOUT_CMD ]]; then
+        run_bpftrace() { "$TIMEOUT_CMD" --signal=INT "$SECONDS_TO_SAMPLE" bpftrace -e "profile:hz:99 /pid == $SERVER_PID/ { @[ustack] = count(); }" -o "$PERF_RUN/bpf.out"; }
+    else
+        echo 'profile.sh: warning: timeout (or gtimeout) not found; bpftrace sampling will run unbounded' >&2
+        run_bpftrace() { bpftrace -e "profile:hz:99 /pid == $SERVER_PID/ { @[ustack] = count(); }" -o "$PERF_RUN/bpf.out"; }
+    fi
+    if run_bpftrace; then
         :
     else
         result=$?

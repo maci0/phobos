@@ -272,7 +272,7 @@ zig build local-time-probe --seed=0 --cache-dir .scratch/zig-cache -Doptimize=De
 rm -rf -- .scratch/debug-test-check
 mkdir -p -- .scratch/debug-test-check
 zig build test-check --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-test-check
-[[ -z "$(find .scratch/debug-test-check -type f -print -quit)" ]] || fail "test-check installed files into .scratch/debug-test-check; its contract is compile-only"
+[[ -z "$(find .scratch/debug-test-check -type f -print 2>/dev/null | head -n 1)" ]] || fail "test-check installed files into .scratch/debug-test-check; its contract is compile-only"
 
 step_start "SQLite amalgamation hashes"
 (cd vendor/sqlite && sha256 --check SHA256SUMS)
