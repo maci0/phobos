@@ -349,10 +349,10 @@ pub const PowerCtx = struct {
     pub fn stopTimerWorker(self: *PowerCtx) void {
         const io = self.io orelse return;
         self.timer_stop.set(io);
-        if (self.timer_worker) |*worker| {
-            worker.cancel(io);
-            self.timer_worker = null;
-        }
+        // `cancel` joins; `deinit` frees `devices` right after, so the timer
+        // worker must not still be inside `tick` when this returns.
+        if (self.timer_worker) |*worker| _ = worker.cancel(io);
+        self.timer_worker = null;
     }
 
     fn now(self: *const PowerCtx) f64 {

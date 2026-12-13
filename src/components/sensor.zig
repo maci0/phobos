@@ -382,7 +382,9 @@ pub const SensorCtx = struct {
     pub fn stopSampler(self: *SensorCtx) void {
         const io = self.io orelse return;
         self.sampler_stop.set(io);
-        if (self.sampler_thread) |*worker| worker.cancel(io);
+        // `cancel` joins; `deinit` frees the sensors map right after, so the
+        // sampler must not still be inside `sampleSensors` when it returns.
+        if (self.sampler_thread) |*worker| _ = worker.cancel(io);
         self.sampler_thread = null;
     }
 

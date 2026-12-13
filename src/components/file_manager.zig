@@ -285,6 +285,10 @@ pub const FileCtx = struct {
             self.excludes = &.{};
             self.excludes_owned = false;
         }
+        // Observer is stopped+joined above; take the cache lock so a metadata
+        // reader still in flight cannot race the evict/deinit below.
+        self.lockMeta();
+        defer self.unlockMeta();
         self.evictMetadata();
         self.metadata_cache.deinit(self.gpa);
     }

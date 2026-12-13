@@ -117,14 +117,14 @@ pub const ButtonCtx = struct {
         const io = self.io orelse return;
         self.stopped.set(io);
         if (self.worker) |*worker| {
-            worker.cancel(io);
+            _ = worker.cancel(io);
             self.worker = null;
         }
         var it = self.buttons.valueIterator();
         while (it.next()) |item| {
             const button = item.*;
             if (button.reader) |*reader| {
-                reader.cancel(io);
+                _ = reader.cancel(io);
                 button.reader = null;
             }
             if (button.input) |input| {

@@ -332,6 +332,8 @@ pub const HistoryCtx = struct {
     /// removed prior fields before registering; clamp instead of slicing
     /// past the end.
     pub fn truncateAuxFields(self: *HistoryCtx, count: usize) void {
+        self.lockAux();
+        defer self.unlockAux();
         const keep = @min(count, self.aux_fields.items.len);
         for (self.aux_fields.items[keep..]) |f| self.freeAuxField(f);
         self.aux_fields.shrinkRetainingCapacity(keep);
@@ -358,6 +360,12 @@ pub const HistoryCtx = struct {
     }
 
     pub fn registerAuxFieldOptions(self: *HistoryCtx, provider: []const u8, name: []const u8, field: []const u8, units: ?[]const u8, strategy: AuxStrategy, options: AuxOptions) !void {
+        // Hold aux_mutex across the duplicate/cap check and the append:
+        // `recordAuxValue`/`resetAuxFields` iterate `aux_fields` under it on
+        // the sampler thread, and an unsynchronized append reallocating the
+        // list (or a concurrent register racing this one) corrupts the read.
+        self.lockAux();
+        defer self.unlockAux();
         for (self.aux_fields.items) |registered| if (std.mem.eql(u8, registered.provider, provider) and std.mem.eql(u8, registered.name, name)) return error.DuplicateField;
         if (self.aux_fields.items.len >= max_aux_fields) return error.TooManyAuxFields;
         const owned_provider = try self.gpa.dupe(u8, provider);

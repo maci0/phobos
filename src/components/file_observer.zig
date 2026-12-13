@@ -144,7 +144,11 @@ pub const Observer = struct {
 
     pub fn stop(self: *Observer) void {
         self.active.store(false, .release);
+        // `cancel` joins: the worker must not touch `self` (watches, pending,
+        // file) after we free it below. The worker may be parked acquiring
+        // Core; callers must not hold Core here (App.deinit does not).
         if (self.future) |*future| future.cancel(self.io);
+        self.future = null;
         const alloc = self.host.gpa;
         self.deinit();
         alloc.destroy(self);

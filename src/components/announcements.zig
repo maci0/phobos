@@ -156,10 +156,12 @@ pub const AnnouncementsCtx = struct {
     pub fn deinit(self: *AnnouncementsCtx) void {
         self.refresh_stop.set(self.clock_io);
         self.notification_wake.set(self.clock_io);
-        if (self.notification_thread) |*worker| worker.cancel(self.clock_io);
+        // `cancel` joins; the feed lists below are freed right after, so a
+        // worker still iterating them would read freed memory.
+        if (self.notification_thread) |*worker| _ = worker.cancel(self.clock_io);
         self.notification_thread = null;
         if (self.refresh_thread) |*th| {
-            th.cancel(self.io.?);
+            _ = th.cancel(self.io.?);
             self.refresh_thread = null;
         }
         self.io = null;

@@ -239,7 +239,7 @@ pub const StatusCtx = struct {
                 error.Timeout => std.log.warn("MQTT status worker did not stop within {d}s; cancelling", .{@divTrunc(shutdown_timeout.nanoseconds, std.time.ns_per_s)}),
                 error.Canceled => {},
             };
-            worker.cancel(self.io);
+            _ = worker.cancel(self.io);
             self.worker = null;
         }
     }

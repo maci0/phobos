@@ -216,7 +216,7 @@ pub const JobQueueCtx = struct {
         // breaks any in-progress transition-delay sleep so the join is prompt.
         self.delay_cancel.set(self.clock_io);
         if (self.delay_thread) |*th| {
-            th.cancel(self.clock_io);
+            _ = th.cancel(self.clock_io);
             self.delay_thread = null;
         }
         self.klippy = null;
@@ -234,7 +234,7 @@ pub const JobQueueCtx = struct {
     pub fn cancelDelayTimer(self: *JobQueueCtx) void {
         self.delay_cancel.set(self.clock_io);
         if (self.delay_thread) |*th| {
-            th.cancel(self.clock_io);
+            _ = th.cancel(self.clock_io);
             self.delay_thread = null;
         }
     }

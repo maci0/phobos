@@ -215,8 +215,9 @@ pub const Ctx = struct {
     pub fn stop(self: *Ctx) void {
         self.stopping.store(true, .release);
         self.done.set(self.io);
+        // `cancel` joins; `deinit` frees `path` right after.
         if (self.worker) |*worker| {
-            worker.cancel(self.io);
+            _ = worker.cancel(self.io);
             self.worker = null;
         }
     }
