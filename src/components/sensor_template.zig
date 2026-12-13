@@ -358,7 +358,7 @@ fn bindLoop(ctx: *Ctx, nf: anytype, item: Value, idx: usize, total: usize) Rende
 fn evalExprSrc(ctx: *Ctx, src: []const u8) RenderError!Value {
     var p = Parser{ .src = src, .ctx = ctx };
     const v = try p.parseExpr();
-    try p.expectEnd();
+    if (p.peek() != null) return error.ParseError;
     return v;
 }
 
@@ -402,9 +402,6 @@ const Parser = struct {
     fn peek(self: *Parser) ?u8 {
         self.skipWs();
         return if (self.pos < self.src.len) self.src[self.pos] else null;
-    }
-    fn expectEnd(self: *Parser) RenderError!void {
-        if (self.peek() != null) return error.ParseError;
     }
     /// Match a keyword/operator token at the cursor (word-bounded for alpha ops).
     fn match(self: *Parser, tok: []const u8) bool {
@@ -943,9 +940,9 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         }
         return .{ .string = unicode_case.trim(s) };
     } else if (std.mem.eql(u8, name, "capitalize")) {
-        return .{ .string = try capitalize(arena, try toString(arena, v)) };
+        return .{ .string = try (unicode_case.capitalize(arena, try toString(arena, v)) catch error.OutOfMemory) };
     } else if (std.mem.eql(u8, name, "title")) {
-        return .{ .string = try titleCase(arena, try toString(arena, v)) };
+        return .{ .string = try (unicode_case.title(arena, try toString(arena, v)) catch error.OutOfMemory) };
     } else if (std.mem.eql(u8, name, "replace")) {
         const s = try toString(arena, v);
         const from = try toString(arena, arg orelse return error.EvalError);
@@ -1265,14 +1262,6 @@ fn toString(arena: std.mem.Allocator, v: Value) RenderError![]const u8 {
         .null => "",
         else => error.EvalError,
     };
-}
-
-fn capitalize(arena: std.mem.Allocator, s: []const u8) RenderError![]u8 {
-    return unicode_case.capitalize(arena, s) catch error.OutOfMemory;
-}
-
-fn titleCase(arena: std.mem.Allocator, s: []const u8) RenderError![]u8 {
-    return unicode_case.title(arena, s) catch error.OutOfMemory;
 }
 
 /// Python `str.strip(chars)`: strip leading/trailing code points in chars.

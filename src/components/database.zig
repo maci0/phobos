@@ -404,8 +404,10 @@ pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     try requireDebugEnabled(c);
     const table = try webreq.required([]const u8, params, "table");
     // Credential material never crosses the API, even on debug routes
-    // (see isCredentialNamespace on the list path).
-    if (isCredentialTable(table)) return error.Forbidden;
+    // (see isCredentialNamespace on the list path). `authorized_users` is
+    // a namespace in the KV/file view and a table name here; either
+    // spelling must not leak.
+    if (isCredentialNamespace(table)) return error.Forbidden;
     const rows = c.store.getTable(alloc, table) catch |err| switch (err) {
         error.TableNotFound => return error.NotFound,
         error.BackendError => return error.BackendError,
@@ -428,12 +430,6 @@ pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     try obj.put(alloc, "table_name", .{ .string = table });
     try obj.put(alloc, "rows", .{ .array = arr });
     return .{ .object = obj };
-}
-
-/// `authorized_users` is a namespace in the KV/file view and a table
-/// name in Moonraker's debug route; either spelling must not leak.
-fn isCredentialTable(table: []const u8) bool {
-    return isCredentialNamespace(table);
 }
 
 extern "c" fn phobos_local_strftime(seconds: i64, buffer: [*]u8, capacity: usize, format: [*:0]const u8) usize;

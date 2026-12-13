@@ -262,12 +262,17 @@ pub const Timelapse = struct {
         return Io.Dir.cwd().openDir(self.io, self.frame_path, .{ .iterate = true });
     }
     fn settingsCopy(self: *Timelapse, a: Allocator) !Settings {
-        self.mutex.lockUncancelable(self.io);
-        const copied = blk: {
+        var s: Settings = blk: {
+            self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            break :blk try std.json.parseFromSliceLeaky(Settings, a, try std.json.Stringify.valueAlloc(a, self.settings, .{}), .{});
+            break :blk self.settings;
         };
-        var s = copied;
+        // String fields point into settings_arena, which a later
+        // handleSettings replaces; dupe them into the caller's arena so
+        // the copy (sometimes retained as the new settings) stays valid.
+        inline for (@typeInfo(Settings).@"struct".field_names) |name| {
+            if (@FieldType(Settings, name) == []const u8) @field(s, name) = try a.dupe(u8, @field(s, name));
+        }
         if (self.bus) |bus| try bus.core.run(self.io, applyCamera, .{ self, a, &s }) else try self.applyCamera(a, &s);
         return s;
     }

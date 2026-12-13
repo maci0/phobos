@@ -9,6 +9,7 @@ const std = @import("std");
 const net = std.Io.net;
 const Io = std.Io;
 const tls_transport = @import("../util/tls.zig");
+const ws_test_util = @import("../testutil/ws_client.zig");
 
 const WebSocket = std.http.Server.WebSocket;
 const socket_deadline = @import("../util/socket_deadline.zig");
@@ -328,23 +329,8 @@ fn readFrameHeader(r: *Io.Reader) !struct { op: Opcode, fin: bool, len: usize } 
 
 const testing = std.testing;
 
-/// Send a message through the standard server handshake and frame writer.
 fn testServer(server: *net.Server, io: Io, payload: []const u8) void {
-    const stream = server.accept(io) catch return;
-    defer stream.close(io);
-    var rbuf: [2048]u8 = undefined;
-    var wbuf: [512]u8 = undefined;
-    var r = stream.reader(io, &rbuf);
-    var w = stream.writer(io, &wbuf);
-    var http = std.http.Server.init(&r.interface, &w.interface);
-    var request = http.receiveHead() catch return;
-    const key = switch (request.upgradeRequested()) {
-        .websocket => |key| key orelse return,
-        else => return,
-    };
-    var ws = request.respondWebSocket(.{ .key = key }) catch return;
-    ws.writeMessage(payload, .text) catch return;
-    while (true) _ = r.interface.takeByte() catch break;
+    ws_test_util.servePayload(server, io, payload);
 }
 
 fn testServerPort(server: *net.Server) u16 {

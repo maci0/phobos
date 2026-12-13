@@ -148,7 +148,7 @@ pub const SqliteStore = struct {
             defer _ = c.sqlite3_finalize(stmt);
             if (c.sqlite3_step(stmt) != c.SQLITE_ROW) break :blk false;
             const sql = colTextRaw(stmt, 0) orelse break :blk false;
-            if (hasAllRecordChecks(sql)) break :blk false;
+            if (containsCi(sql, "length(namespace)") and containsCi(sql, "length(key)") and containsCi(sql, "length(value)")) break :blk false;
             // Exact shape only: a wrong-shape table (restore tests/models
             // recreate it, extra columns included) must not be rebuilt —
             // the copy names only namespace/key/value, so rebuilding
@@ -1174,11 +1174,6 @@ pub const SqliteStore = struct {
             if (ok) return true;
         }
         return false;
-    }
-
-    /// True when `sql` carries all three namespace_store length CHECKs.
-    fn hasAllRecordChecks(sql: []const u8) bool {
-        return containsCi(sql, "length(namespace)") and containsCi(sql, "length(key)") and containsCi(sql, "length(value)");
     }
 
     fn freeColumnNames(names: []const []const u8) void {

@@ -187,6 +187,27 @@ pub const WsTestConn = struct {
     }
 };
 
+/// Accept one WebSocket upgrade, send `payload` as one text frame, then
+/// drain until the peer closes. Best-effort: any failure ends it. Shared
+/// by component tests that need a minimal scripted WS peer.
+pub fn servePayload(server: *net.Server, io: Io, payload: []const u8) void {
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var rbuf: [2048]u8 = undefined;
+    var wbuf: [512]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    var w = stream.writer(io, &wbuf);
+    var http = std.http.Server.init(&r.interface, &w.interface);
+    var request = http.receiveHead() catch return;
+    const key = switch (request.upgradeRequested()) {
+        .websocket => |key| key orelse return,
+        else => return,
+    };
+    var ws = request.respondWebSocket(.{ .key = key }) catch return;
+    ws.writeMessage(payload, .text) catch return;
+    while (true) _ = r.interface.takeByte() catch break;
+}
+
 /// Open a WebSocket connection to `ts` and complete the handshake.
 pub fn connect(ts: *TestServer, alloc: std.mem.Allocator) !*WsTestConn {
     const io = ts.io;

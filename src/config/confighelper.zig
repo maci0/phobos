@@ -210,7 +210,7 @@ pub const ConfigParser = struct {
             defer if (icom_heap) |h| self.alloc.free(h);
             const processed = if (self.inline_comments) stripInlineComment(line_exp, icom_heap orelse &icom_stack) else line_exp;
 
-            const line_indent = countLeadingSpaces(processed);
+            const line_indent = std.mem.findNone(u8, processed, " ") orelse processed.len;
 
             // Multi-line continuation: more indented than the key line.
             if (current_key != null and line_indent > current_indent) {
@@ -272,7 +272,7 @@ pub const ConfigParser = struct {
             // an option before any header (also after an include) and
             // ParsingError for a line without a separator.
             if (current_section == null) return ConfigError.ParseError;
-            const sep_idx = findSeparator(stripped) orelse return ConfigError.ParseError;
+            const sep_idx = std.mem.findAny(u8, stripped, ":=") orelse return ConfigError.ParseError;
             const key = unicode_case.trim(stripped[0..sep_idx]);
             if (key.len == 0) return ConfigError.ParseError;
             const val = unicode_case.trim(stripped[sep_idx + 1 ..]);
@@ -583,14 +583,6 @@ fn stripInlineComment(src: []const u8, buf: []u8) []const u8 {
         }
     }
     return buf[0..wi];
-}
-
-fn countLeadingSpaces(s: []const u8) usize {
-    return std.mem.findNone(u8, s, " ") orelse s.len;
-}
-
-fn findSeparator(s: []const u8) ?usize {
-    return std.mem.findAny(u8, s, ":=");
 }
 
 /// Glob expander using std.Io.Dir.  Returns sorted owned paths.

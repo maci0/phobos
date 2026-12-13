@@ -63,11 +63,6 @@ fn inRanges(table: []const Range2, cp: u21) bool {
     return cp <= table[i].hi;
 }
 
-/// True for Unicode letters (general category L*), as Python `str.isalpha`.
-fn isAlpha(cp: u21) bool {
-    return inRanges(&alpha_ranges, cp);
-}
-
 /// True for cased characters in sigma-final context scans (L* and Nl).
 fn isCased(cp: u21) bool {
     return inRanges(&cased_ranges, cp);
@@ -151,7 +146,8 @@ fn appendMapped(list: *std.ArrayList(u8), alloc: std.mem.Allocator, text: []cons
                 }
             },
         }
-        at_start = !isAlpha(cp);
+        // Python `str.isalpha` (category L*) drives titlecase word starts.
+        at_start = !inRanges(&alpha_ranges, cp);
     }
 }
 
