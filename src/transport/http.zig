@@ -480,8 +480,10 @@ fn routeResponse(
     }
     // `_method` for every route; the caller's identity for access.* and for
     // the privileged-principal handlers (database backup/restore lifecycle,
-    // machine.sudo.password, machine.sudo.info).
+    // debug.database.* namespace-guard bypasses, machine.sudo.password,
+    // machine.sudo.info).
     const injects_identity = std.mem.startsWith(u8, path, "/access/") or
+        std.mem.startsWith(u8, path, "/debug/database/") or
         std.mem.eql(u8, path, "/server/database/backup") or
         std.mem.eql(u8, path, "/server/database/restore") or
         std.mem.eql(u8, path, "/server/database/compact") or

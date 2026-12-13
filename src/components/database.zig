@@ -196,9 +196,23 @@ fn requireDebugEnabled(c: *DbCtx) !void {
     if (!c.enable_database_debug) return error.Forbidden;
 }
 
+/// Debug twins bypass the forbidden/protected namespace guards, so they
+/// are privileged-only: a regular authenticated user must not read
+/// operator-hidden namespaces or write the protected `moonraker`
+/// namespace just because debug was enabled for inspection. Same
+/// absent-identity-is-internal convention as
+/// `requirePrivilegedForDestructive` (transports inject identity for
+/// `debug.database.*`).
+fn requirePrivilegedForDebug(params: std.json.Value) !void {
+    if (authorization.currentUser(params)) |cur| {
+        if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
+    }
+}
+
 pub fn handleListDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
     try requireDebugEnabled(c);
+    try requirePrivilegedForDebug(params);
     return handleListImpl(c, params, alloc, true);
 }
 
@@ -270,6 +284,7 @@ pub fn handleGetItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 pub fn handleGetItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
     try requireDebugEnabled(c);
+    try requirePrivilegedForDebug(params);
     return handleItemGet(c, params, alloc, true);
 }
 
@@ -322,6 +337,7 @@ pub fn handlePostItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
 pub fn handlePostItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
     try requireDebugEnabled(c);
+    try requirePrivilegedForDebug(params);
     return handleItemPost(c, params, alloc, true);
 }
 
@@ -361,6 +377,7 @@ pub fn handleDeleteItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 pub fn handleDeleteItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
     try requireDebugEnabled(c);
+    try requirePrivilegedForDebug(params);
     return handleItemDelete(c, params, alloc, true);
 }
 
@@ -415,6 +432,7 @@ fn requestKey(value: std.json.Value, segments: *[ds.max_key_segments][]const u8)
 pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
     try requireDebugEnabled(c);
+    try requirePrivilegedForDebug(params);
     const table = try webreq.required([]const u8, params, "table");
     // Credential material never crosses the API, even on debug routes
     // (see isCredentialNamespace on the list path). `authorized_users` is
@@ -1069,6 +1087,16 @@ test "database policies hide auth records and honor persisted namespace access" 
     try testing.expectError(error.Forbidden, handlePostItemDebug(&ctx, params, a));
     try testing.expectError(error.Forbidden, handleGetItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"secret\"}"), a));
     ctx.enable_database_debug = true;
+    // A regular authenticated user stays refused on every debug twin
+    // even with debug enabled; only privileged principals bypass.
+    const regular = try mkParams(a, "{\"namespace\":\"announcements\",\"key\":\"one\",\"value\":1,\"_current_user\":\"alice\"}");
+    try testing.expectError(error.Forbidden, handlePostItemDebug(&ctx, regular, a));
+    try testing.expectError(error.Forbidden, handleGetItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"secret\",\"key\":\"key\",\"_current_user\":\"alice\"}"), a));
+    try testing.expectError(error.Forbidden, handleDeleteItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"announcements\",\"key\":\"one\",\"_current_user\":\"alice\"}"), a));
+    try testing.expectError(error.Forbidden, handleListDebug(&ctx, try mkParams(a, "{\"_current_user\":\"alice\"}"), a));
+    try testing.expectError(error.Forbidden, handleTableDebug(&ctx, try mkParams(a, "{\"table\":\"namespace_store\",\"_current_user\":\"alice\"}"), a));
+    const privileged = try mkParams(a, "{\"namespace\":\"announcements\",\"key\":\"one\",\"value\":1,\"_current_user\":\"_API_KEY_USER_\"}");
+    _ = try handlePostItemDebug(&ctx, privileged, a);
     _ = try handlePostItemDebug(&ctx, params, a);
     _ = try handleGetItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"secret\"}"), a);
     // Credential material stays unreachable even with debug enabled.
