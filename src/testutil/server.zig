@@ -846,6 +846,43 @@ test "database: POST /server/database/compact returns previous_size and new_size
     try std.testing.expect(result.get("old_size") == null);
 }
 
+test "database: regular JWT user cannot run backup lifecycle over HTTP" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+
+    const cb = try ts.postJson(alloc, "/access/user",
+        \\{"username":"backup_denied","password":"pw"}
+    );
+    defer alloc.free(cb);
+    const cp = try std.json.parseFromSlice(std.json.Value, alloc, cb, .{});
+    defer cp.deinit();
+    const token = cp.value.object.get("result").?.object.get("token").?.string;
+
+    var auth_buf: [4096]u8 = undefined;
+    const auth_value = try std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token});
+    const hdrs = [_]std.http.Header{.{ .name = "Authorization", .value = auth_value }};
+
+    // Identity must be injected on these REST paths (http.zig) so the
+    // handler's privileged gate denies; a transport bypass would surface
+    // as a success result instead of the 403 envelope.
+    const denied_posts = [_][]const u8{
+        "/server/database/backup",
+        "/server/database/restore",
+        "/server/database/compact",
+    };
+    for (denied_posts) |path| {
+        const body = try ts.postJsonWithHeaders(alloc, path,
+            \\{"filename":"bak1"}
+        , &hdrs);
+        defer alloc.free(body);
+        const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer p.deinit();
+        try std.testing.expect(p.value.object.get("error") != null);
+        try std.testing.expectEqual(@as(i64, 403), p.value.object.get("error").?.object.get("code").?.integer);
+    }
+}
+
 // --- Data store component integration tests ---
 
 test "data_store: GET /server/gcode_store returns gcode_store array" {
