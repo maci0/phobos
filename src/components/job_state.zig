@@ -26,17 +26,6 @@ pub const JobEvent = enum(u3) {
         return std.meta.stringToEnum(JobEvent, s) orelse .standby;
     }
 
-    pub fn finished(self: JobEvent) bool {
-        return @backingInt(self) >= 5;
-    }
-
-    pub fn aborted(self: JobEvent) bool {
-        return @backingInt(self) >= 6;
-    }
-
-    pub fn isPrinting(self: JobEvent) bool {
-        return self == .started or self == .resumed;
-    }
 };
 
 // --- JobStateCtx ---
@@ -281,30 +270,6 @@ test "JobEvent fromString" {
     try testing.expectEqual(JobEvent.@"error", JobEvent.fromString("error"));
     try testing.expectEqual(JobEvent.cancelled, JobEvent.fromString("cancelled"));
     try testing.expectEqual(JobEvent.standby, JobEvent.fromString("garbage"));
-}
-
-test "JobEvent finished" {
-    try testing.expect(!JobEvent.standby.finished());
-    try testing.expect(!JobEvent.started.finished());
-    try testing.expect(!JobEvent.paused.finished());
-    try testing.expect(!JobEvent.resumed.finished());
-    try testing.expect(JobEvent.complete.finished());
-    try testing.expect(JobEvent.@"error".finished());
-    try testing.expect(JobEvent.cancelled.finished());
-}
-
-test "JobEvent aborted" {
-    try testing.expect(!JobEvent.complete.aborted());
-    try testing.expect(JobEvent.@"error".aborted());
-    try testing.expect(JobEvent.cancelled.aborted());
-}
-
-test "JobEvent isPrinting" {
-    try testing.expect(!JobEvent.standby.isPrinting());
-    try testing.expect(JobEvent.started.isPrinting());
-    try testing.expect(!JobEvent.paused.isPrinting());
-    try testing.expect(JobEvent.resumed.isPrinting());
-    try testing.expect(!JobEvent.complete.isPrinting());
 }
 
 test "checkIdle" {
@@ -783,26 +748,6 @@ test "fuzz checkResumed" {
                 }
             }
         }
-    }
-}
-
-test "fuzz JobEvent methods" {
-    // common.JobEvent: finished = complete/error/cancelled, aborted =
-    // error/cancelled, is_printing = started/resumed.
-    const Row = struct { e: JobEvent, finished: bool, aborted: bool, printing: bool };
-    const rows = [_]Row{
-        .{ .e = .standby, .finished = false, .aborted = false, .printing = false },
-        .{ .e = .started, .finished = false, .aborted = false, .printing = true },
-        .{ .e = .paused, .finished = false, .aborted = false, .printing = false },
-        .{ .e = .resumed, .finished = false, .aborted = false, .printing = true },
-        .{ .e = .complete, .finished = true, .aborted = false, .printing = false },
-        .{ .e = .@"error", .finished = true, .aborted = true, .printing = false },
-        .{ .e = .cancelled, .finished = true, .aborted = true, .printing = false },
-    };
-    for (rows) |r| {
-        try testing.expectEqual(r.finished, r.e.finished());
-        try testing.expectEqual(r.aborted, r.e.aborted());
-        try testing.expectEqual(r.printing, r.e.isPrinting());
     }
 }
 

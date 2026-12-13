@@ -273,11 +273,6 @@ pub const FileCtx = struct {
         self.excludes_owned = true;
     }
 
-    /// True when `root/rel` is an exclude or sits under one.
-    pub fn pathExcluded(excludes: []const []const u8, root: []const u8, rel: []const u8) bool {
-        return file_roots.pathExcluded(excludes, root, rel);
-    }
-
     pub fn deinit(self: *FileCtx) void {
         self.stopObserver();
         if (self.excludes_owned) {

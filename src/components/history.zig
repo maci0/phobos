@@ -357,11 +357,6 @@ pub const HistoryCtx = struct {
         }
     }
 
-    /// Register a sensor-provided auxiliary history field.
-    pub fn registerAuxField(self: *HistoryCtx, provider: []const u8, name: []const u8, field: []const u8, units: ?[]const u8, strategy: AuxStrategy) !void {
-        return self.registerAuxFieldOptions(provider, name, field, units, strategy, .{});
-    }
-
     pub fn registerAuxFieldOptions(self: *HistoryCtx, provider: []const u8, name: []const u8, field: []const u8, units: ?[]const u8, strategy: AuxStrategy, options: AuxOptions) !void {
         // Hold aux_mutex across the duplicate/cap check and the append:
         // `recordAuxValue`/`resetAuxFields` iterate `aux_fields` under it on
@@ -1343,7 +1338,7 @@ test "history aux fields: non-finite values via recordAuxValue never reach total
     var bus: NotifyBus = undefined;
     var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 1, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
-    try ctx.registerAuxField("chamber", "max_temp", "temperature", "C", .maximum);
+    try ctx.registerAuxFieldOptions("chamber", "max_temp", "temperature", "C", .maximum, .{});
     ctx.recordAuxValue("chamber", "temperature", std.math.nan(f64));
     ctx.recordAuxValue("chamber", "temperature", std.math.inf(f64));
     try testing.expect(!ctx.aux_fields.items[0].has_value);
@@ -1546,7 +1541,7 @@ test "history aux fields: record → job auxiliary_data → totals" {
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
 
-    try ctx.registerAuxField("chamber", "max_temp", "temperature", "C", .maximum);
+    try ctx.registerAuxFieldOptions("chamber", "max_temp", "temperature", "C", .maximum, .{});
     ctx.resetAuxJob();
     ctx.recordAuxValue("chamber", "temperature", 40);
     ctx.recordAuxValue("chamber", "temperature", 55);
@@ -1599,8 +1594,8 @@ test "history auxiliary allocation failures preserve complete totals" {
             var bus: NotifyBus = undefined;
             var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
             defer ctx.deinit();
-            try ctx.registerAuxField("one", "reading", "temperature", "C", .accumulate);
-            try ctx.registerAuxField("two", "reading", "temperature", null, .maximum);
+            try ctx.registerAuxFieldOptions("one", "reading", "temperature", "C", .accumulate, .{});
+            try ctx.registerAuxFieldOptions("two", "reading", "temperature", null, .maximum, .{});
             ctx.recordAuxValue("one", "temperature", 3);
             ctx.recordAuxValue("two", "temperature", 8);
             ctx.accumulateAux();
@@ -2343,7 +2338,7 @@ test "finishJob is idempotent: a second finish does not double-count totals" {
     var bus: NotifyBus = undefined;
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
-    try ctx.registerAuxField("chamber", "energy", "power", "W", .accumulate);
+    try ctx.registerAuxFieldOptions("chamber", "energy", "power", "W", .accumulate, .{});
     var ps_start: std.json.ObjectMap = .empty;
     try ps_start.put(a, "filename", .{ .string = "twice.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps_start);
@@ -2372,7 +2367,7 @@ test "started replay: duplicate started for same job does not cancel, recount or
     var bus: NotifyBus = undefined;
     var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
-    try ctx.registerAuxField("chamber", "energy", "power", "W", .accumulate);
+    try ctx.registerAuxFieldOptions("chamber", "energy", "power", "W", .accumulate, .{});
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "twice.gcode" });
     try ps.put(a, "state", .{ .string = "printing" });
@@ -3044,7 +3039,7 @@ test "auxiliary field registration cleans up every allocation failure" {
             var bus: NotifyBus = undefined;
             var ctx: HistoryCtx = .{ .clock_io = testing.io, .gpa = alloc, .store = store, .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
             defer ctx.deinit();
-            try ctx.registerAuxField("sensor", "weight", "value", "g", .average);
+            try ctx.registerAuxFieldOptions("sensor", "weight", "value", "g", .average, .{});
         }
     }.register, .{db.dataStore()});
 }
