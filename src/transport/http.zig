@@ -30,6 +30,7 @@ const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
 const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
 const SocketDeadline = @import("../util/socket_deadline.zig").SocketDeadline;
 const clock = @import("../util/clock.zig");
+const decodeUriPart = @import("../util/uri_decode.zig").decodeUriPart;
 
 const Registry = registry.Registry;
 const RequestType = registry.RequestType;
@@ -195,18 +196,6 @@ pub fn queryParams(alloc: std.mem.Allocator, target: []const u8) !std.json.Value
     }
     if (obj.count() == 0) return .null;
     return .{ .object = obj };
-}
-
-/// Returned storage belongs to the request arena or borrows `encoded`.
-fn decodeUriPart(alloc: std.mem.Allocator, encoded: []const u8, form: bool) ![]const u8 {
-    const text = if (form and std.mem.findScalar(u8, encoded, '+') != null) blk: {
-        const copy = try alloc.dupe(u8, encoded);
-        std.mem.replaceScalar(u8, copy, '+', ' ');
-        break :blk copy;
-    } else encoded;
-    const decoded = try (std.Uri.Component{ .percent_encoded = text }).toRawMaybeAlloc(alloc);
-    if (!std.unicode.utf8ValidateSlice(decoded)) return error.InvalidParams;
-    return decoded;
 }
 
 /// Build a Moonraker-shaped error body `{"error":{"code":<code>,"message":<m>}}`.
@@ -1368,14 +1357,6 @@ pub fn isFileServePath(path: []const u8) bool {
         if (std.mem.eql(u8, r, first)) return false;
     }
     return true;
-}
-
-/// Percent-decode a file-serve sub-path exactly as `handleFileServe` does
-/// (literal '+' preserved; decoded bytes must be valid UTF-8). Exposed for
-/// the file_manager containment fuzz harness so the decode step itself --
-/// not only `resolveRequestPath` -- is exercised against untrusted bytes.
-pub fn decodeFileServePathForTest(alloc: std.mem.Allocator, encoded: []const u8) ![]const u8 {
-    return decodeUriPart(alloc, encoded, false);
 }
 
 /// Serve GET (download) / DELETE for /server/files/<root>/<path...>.
