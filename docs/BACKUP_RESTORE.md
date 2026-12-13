@@ -109,12 +109,28 @@ copies a files bundle (`config/`, `logs/`, `gcodes/`, `.moonraker.uuid`,
 the live database directory — the API backup is its consistent copy)
 so a bare-metal restore is one bundle plus one database backup. A root
 missing under `PHOBOS_DATADIR` is warned about and omitted from the
-bundle rather than failing the whole backup, and a datadir with none
-of the bundle members fails loudly. The bundle is verified after
+bundle rather than failing the whole backup — except `config/`, whose
+absence fails the run before anything ships, since a bundle without it
+is not a restore point — and a datadir with none of the bundle members
+fails loudly. Set `PHOBOS_SECRETS_FILE` to a `[secrets]` `secrets_path`
+override outside the datadir (any name/location; `~` expands) to bundle
+it as `secrets-override/<basename>` (fail-loudly if missing; deduped by
+resolved path when it is already a covered datadir-root file).
+Symlinked bundle roots (Forge-X `config`/`logs`/`gcodes`) are
+dereferenced (`tar -h`), so the bundle holds their targets' content,
+not dangling host-path symlinks. Every `ssh`/`scp` leg carries
+`ConnectTimeout=15`, so a hung backup host fails the run instead of
+holding the cron/systemd slot indefinitely (set a job timeout too for
+the bulk transfer). The bundle is verified after
 upload the same way the database copy is: pulled back (or
 checksum-compared under `PHOBOS_NO_PULLBACK=1`) and required to list
 as a readable tar holding `config/`, so a truncated `scp` fails the
-schedule instead of landing a silently short bundle. A `[timelapse]`
+schedule instead of landing a silently short bundle. The local tar is
+checked for `config/` content before upload as well, so a mispointed
+`PHOBOS_DATADIR` fails fast with nothing shipped off-device. For a
+local-path destination the pulled-back verification copy is taken
+from the file that landed at the destination, not the staging
+original. A `[timelapse]`
 `output_path` kept **under** the datadir (e.g. `output_path: timelapse/`)
 is bundled with its finished videos/frame archives (capture
 `frame*.jpg` files are excluded); the default `~/timelapse/` outside
@@ -242,8 +258,11 @@ configuration files or uploaded files.
    diverges from the restored backup it was paired with. The files
    bundle from `backup-offdevice.sh` unpacks to exactly these paths
    (extract it here, not after first start). A `[secrets]`
-   `secrets_path` override outside the datadir is not in the bundle —
-   copy that file too. `<datadir>/tools/klipper_estimator/` is
+   `secrets_path` override outside the default datadir globs is in the
+   bundle only when `PHOBOS_SECRETS_FILE` was set for the run — extract
+   `secrets-override/<basename>` back to the configured `secrets_path`
+   (absolute, `~` from the config) before first start; otherwise copy
+   that file separately. `<datadir>/tools/klipper_estimator/` is
    re-downloadable, so it need not be recopied. Spoolman pending
    usage reports are unsettled usage already claimed by an in-flight
    sync; a restore returns to the last persisted pending state (see
@@ -275,6 +294,16 @@ remove or preserve sidecars deliberately, as in step 2.
 
 ## Failure domains — accepted risks
 
+- **RPO/RTO for off-device copies:** the Objectives above state the
+  daemon-side bounds; the off-device copies inherit the scheduler's
+  bounds. RPO is the interval since the last run that logged `OK`
+  (schedule, `ConnectTimeout`, and job timeout together bound how
+  stale that can silently get — a missed run is silent in phobos, so
+  alert on absence of `OK`, per Alerting above). RTO for instance
+  loss is the bare-metal steps below plus transfer time for the
+  bundle + API backup at hand; measure that transfer on your link
+  and bundle size (`gcodes/`, timelapse videos) and record both next
+  to the cron/systemd unit.
 - **Same disk:** live database, backups, config and uploaded files all
   live on the printer's storage. Instance/disk loss destroys live data
   and every local backup together. The mitigation is operator copying
@@ -337,7 +366,12 @@ script in CI against freshly fabricated backups of both backends
 verifier regression fails the build rather than surfacing during
 an incident. Schedule it after every backup you
 take off-device (copying is where truncation happens) and after every
-upgrade. The script needs only `python3`, so it also runs on the
+upgrade. `backup-offdevice.sh` already runs it on the pulled-back
+off-device copy of the database backup; run it by hand against the
+newest off-device copies periodically as the drill of record, and
+treat a missed schedule the same as a failed backup — if the script
+has not logged `OK` within its interval, page on the absence, not
+just on a non-zero exit. The script needs only `python3`, so it also runs on the
 printer. Before relying on a backup in an incident, also sample
 restore the newest backup into a scratch data directory on a stopped
 daemon and confirm `/server/info` reports ready with the expected

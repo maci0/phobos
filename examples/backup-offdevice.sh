@@ -50,6 +50,20 @@
 #                      The live database directory is excluded from the
 #                      bundle — the API backup above is its consistent
 #                      copy; never tar a live SQLite db/WAL by hand.
+#                      Symlinked roots (Forge-X points config/logs/gcodes
+#                      outside the datadir): tar -h dereferences them, so
+#                      the bundle holds the target content, not a dangling
+#                      symlink to a host path the restore host lacks.
+#   PHOBOS_SECRETS_FILE
+#                      optional [secrets] secrets_path override file
+#                      (any name/location; ~ expands to $HOME). When set,
+#                      it is bundled as secrets-override/<basename> -- the
+#                      default globs only match moonraker.*cr*ts names, so
+#                      a custom-named override would otherwise be silently
+#                      lost (nothing regenerates it). Fails loudly when
+#                      the path is missing. An override inside the datadir
+#                      already covered by the default globs is skipped
+#                      (dedupe by resolved path).
 #   PHOBOS_NO_PULLBACK=1
 #                      skip pulling the copy back; verify by remote
 #                      SHA-256 instead (needs sha256sum on the remote).
@@ -96,6 +110,13 @@ fi
 [[ -n "${PHOBOS_API_KEY:-}" ]] && api_key="$PHOBOS_API_KEY"
 [[ -n "$api_key" ]] || fail "PHOBOS_API_KEY or PHOBOS_API_KEY_FILE is required (privileged API key; keep the key file 0600)"
 [[ -n "${PHOBOS_BACKUP_DEST:-}" ]] || fail "PHOBOS_BACKUP_DEST is required (e.g. user@host:/backups/phobos/)"
+# Bound every network leg: an unbounded ssh/scp against a hung host
+# would hold the cron/systemd slot forever, and each later missed run
+# is silent. Connect timeout covers TCP/auth stalls; the outer
+# schedule should also set a job timeout (systemd TimeoutStartSec /
+# cron `timeout`) for the bulk transfer itself.
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
+SCP_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
 curl_cfg="$(mktemp)" || fail "cannot create temp curl config"
 # Install the cleanup trap before writing the key: every fail() exit
 # after this point (bad verifier, refused backup, ...) must remove the
@@ -151,15 +172,15 @@ case "$PHOBOS_BACKUP_DEST" in
     remote_host="${PHOBOS_BACKUP_DEST%%:*}"
     remote_dir="${PHOBOS_BACKUP_DEST#*:}"
     [[ -n "$remote_dir" ]] || fail "PHOBOS_BACKUP_DEST has no remote path: $PHOBOS_BACKUP_DEST"
-    ssh -o BatchMode=yes -- "$remote_host" "mkdir -p -- $(printf '%q' "${remote_dir%/}")" \
+    ssh "${SSH_OPTS[@]}" -- "$remote_host" "mkdir -p -- $(printf '%q' "${remote_dir%/}")" \
       || fail "cannot create remote backup dir on $remote_host"
-    scp -q -- "$backup_path" "$remote_host:${remote_dir%/}/.$base_name.incomplete" \
+    scp "${SCP_OPTS[@]}" -q -- "$backup_path" "$remote_host:${remote_dir%/}/.$base_name.incomplete" \
       || fail "off-device copy failed: $backup_path -> $PHOBOS_BACKUP_DEST"
-    ssh -o BatchMode=yes -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.$base_name.incomplete") $(printf '%q' "${remote_dir%/}/$base_name")" \
+    ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.$base_name.incomplete") $(printf '%q' "${remote_dir%/}/$base_name")" \
       || fail "remote rename failed for $base_name on $remote_host"
     ;;
   *)
-    scp -q -- "$backup_path" "$PHOBOS_BACKUP_DEST" \
+    scp "${SCP_OPTS[@]}" -q -- "$backup_path" "$PHOBOS_BACKUP_DEST" \
       || fail "off-device copy failed: $backup_path -> $PHOBOS_BACKUP_DEST"
     ;;
 esac
@@ -168,7 +189,7 @@ esac
 if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
   case "$dest_file" in
     *:*)
-      scp -q -- "$dest_file" "$remote_copy" \
+      scp "${SCP_OPTS[@]}" -q -- "$dest_file" "$remote_copy" \
         || fail "pull-back of off-device copy failed: $dest_file"
       ;;
     *)
@@ -183,7 +204,7 @@ else
   case "$PHOBOS_BACKUP_DEST" in
     *:*)
       local_hash="$(sha256sum -- "$backup_path" | awk '{print $1}')"
-      remote_hash="$(ssh -o BatchMode=yes -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$base_name")" | awk '{print $1}')" \
+      remote_hash="$(ssh "${SSH_OPTS[@]}" -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$base_name")" | awk '{print $1}')" \
         || fail "remote checksum failed for $dest_file"
       [[ -n "$remote_hash" && "$local_hash" == "$remote_hash" ]] \
         || fail "off-device copy checksum mismatch: local $local_hash remote ${remote_hash:-<empty>} ($dest_file)"
@@ -214,6 +235,11 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       echo "backup-offdevice: warning: $PHOBOS_DATADIR/$bundle_member missing; omitting from files bundle" >&2
     fi
   done
+  # config/ is the irreplaceable member (moonraker.conf lives there or in
+  # the directory named by --config). Fail before tar/upload, not after
+  # the bundle lands off-device under its final name.
+  [[ -e "$PHOBOS_DATADIR/config" ]] \
+    || fail "files bundle: $PHOBOS_DATADIR/config missing; refusing to ship a bundle without config/ (point PHOBOS_DATADIR at the real datadir, or bundle the --config directory separately)" 
   if [[ -e "$PHOBOS_DATADIR/moonraker.asvc" ]]; then
     bundle_tar_members+=(moonraker.asvc)
   fi
@@ -229,6 +255,46 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     seen_secret=1
     bundle_tar_members+=("$(basename -- "$secret_file")")
   done
+  secrets_staged=0
+  # [secrets] secrets_path override outside the default globs (any file
+  # name, any directory): bundle it under secrets-override/<basename> so
+  # a restore can place it back at the configured path. Dedupe against
+  # files already bundled from the datadir root by resolved path.
+  if [[ -n "${PHOBOS_SECRETS_FILE:-}" ]]; then
+    secrets_src="$PHOBOS_SECRETS_FILE"
+    # shellcheck disable=SC2088 # pattern below matches a literal leading ~, it does not expand
+    case "$secrets_src" in
+      '~') secrets_src="$HOME" ;;
+      '~/'*) secrets_src="$HOME/${secrets_src#'~/'}" ;;
+    esac
+    [[ -f "$secrets_src" ]] \
+      || fail "PHOBOS_SECRETS_FILE is not a file: $PHOBOS_SECRETS_FILE"
+    secrets_src_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$secrets_src")" \
+      || fail "cannot resolve PHOBOS_SECRETS_FILE: $PHOBOS_SECRETS_FILE"
+    secrets_dup=0
+    for bundle_member in "${bundle_tar_members[@]}"; do
+      # Only top-level files can already cover the override (dirs and
+      # nested members like development/announcements cannot); restrict
+      # the dedupe scan to regular roots so a datadir root that resolves
+      # to a parent of the override is not mistaken for the override.
+      [[ "$bundle_member" != */* ]] || continue
+      [[ -f "$PHOBOS_DATADIR/$bundle_member" ]] || continue
+      member_abs="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' -- "$PHOBOS_DATADIR/$bundle_member")" || continue
+      if [[ "$member_abs" == "$secrets_src_abs" ]]; then
+        secrets_dup=1
+        break
+      fi
+    done
+    if [[ "$secrets_dup" -eq 0 ]]; then
+      mkdir -p -- "$bundle/secrets-override" \
+        || fail "cannot create secrets-override staging dir"
+      cp -p -- "$secrets_src" "$bundle/secrets-override/$(basename -- "$secrets_src")" \
+        || fail "cannot stage PHOBOS_SECRETS_FILE into bundle: $PHOBOS_SECRETS_FILE"
+      secrets_staged=1
+    else
+      echo "backup-offdevice: PHOBOS_SECRETS_FILE already bundled from datadir root; skipping duplicate" >&2
+    fi
+  fi
   # Timelapse renders under the datadir: bundle the finished videos
   # and frame archives, but never frameNNNNNN.jpg capture frames
   # mid-print (regenerable, ephemeral, up to ~136 MiB). The excludes
@@ -240,7 +306,9 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   fi
   [[ ${#bundle_tar_members[@]} -gt 0 ]] \
     || fail "files bundle: nothing to bundle under $PHOBOS_DATADIR (no config/, logs/, gcodes/, .moonraker.uuid, moonraker.asvc, MQTT secrets, development/announcements, misc/, or timelapse/)"
-  tar -C "$PHOBOS_DATADIR" \
+  # -h: dereference symlinked roots (Forge-X config/logs/gcodes point
+  # outside the datadir) so the bundle holds real content.
+  tar -h -C "$PHOBOS_DATADIR" \
       --exclude='database' --exclude='database/*' \
       --exclude='backup' --exclude='backup/*' \
       --exclude='timelapse/frame*.jpg' \
@@ -248,16 +316,29 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
       -cf "$bundle/files-$stamp.tar" \
       "${bundle_tar_members[@]}" \
     || fail "files bundle tar failed under $PHOBOS_DATADIR (members: ${bundle_tar_members[*]})"
+  if [[ "$secrets_staged" -eq 1 ]]; then
+    tar -rf "$bundle/files-$stamp.tar" -C "$bundle" secrets-override \
+      || fail "files bundle append of secrets-override failed"
+  fi
   chmod 0600 "$bundle/files-$stamp.tar" || fail "cannot restrict files bundle to 0600"
+  # Fail fast, before anything ships off-device: the local tar must list
+  # readable and hold config/ content. The post-upload pull-back check
+  # below still verifies what actually arrived.
+  local_bundle_listing="$(tar -tf "$bundle/files-$stamp.tar" 2>/dev/null)" \
+    || fail "files bundle is not a readable tar before upload: files-$stamp.tar"
+  case "$local_bundle_listing" in
+    *$'\n'"config/"*|config/*) ;;
+    *) fail "files bundle does not hold config/ before upload: files-$stamp.tar" ;;
+  esac
   case "$PHOBOS_BACKUP_DEST" in
     *:*)
-      scp -q -- "$bundle/files-$stamp.tar" "$remote_host:${remote_dir%/}/.files-$stamp.tar.incomplete" \
+      scp "${SCP_OPTS[@]}" -q -- "$bundle/files-$stamp.tar" "$remote_host:${remote_dir%/}/.files-$stamp.tar.incomplete" \
         || fail "files bundle copy failed"
-      ssh -o BatchMode=yes -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.files-$stamp.tar.incomplete") $(printf '%q' "${remote_dir%/}/files-$stamp.tar")" \
+      ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.files-$stamp.tar.incomplete") $(printf '%q' "${remote_dir%/}/files-$stamp.tar")" \
         || fail "files bundle remote rename failed"
       ;;
     *)
-      scp -q -- "$bundle/files-$stamp.tar" "$PHOBOS_BACKUP_DEST" \
+      scp "${SCP_OPTS[@]}" -q -- "$bundle/files-$stamp.tar" "$PHOBOS_BACKUP_DEST" \
         || fail "files bundle copy failed"
       ;;
   esac
@@ -271,11 +352,12 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
     case "$PHOBOS_BACKUP_DEST" in
       *:*)
-        scp -q -- "$remote_host:${remote_dir%/}/$bundle_name" "$bundle_copy" \
+        scp "${SCP_OPTS[@]}" -q -- "$remote_host:${remote_dir%/}/$bundle_name" "$bundle_copy" \
           || fail "pull-back of off-device files bundle failed: $bundle_name"
         ;;
       *)
-        cp -p -- "$bundle/files-$stamp.tar" "$bundle_copy" \
+        bundle_dest="${PHOBOS_BACKUP_DEST%/}/$bundle_name"
+        cp -p -- "$bundle_dest" "$bundle_copy" \
           || fail "cannot copy files bundle for verification: $bundle_name"
         ;;
     esac
@@ -286,7 +368,7 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     case "$PHOBOS_BACKUP_DEST" in
       *:*)
         local_hash="$(sha256sum -- "$bundle/files-$stamp.tar" | awk '{print $1}')"
-        remote_hash="$(ssh -o BatchMode=yes -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$bundle_name")" | awk '{print $1}')" \
+        remote_hash="$(ssh "${SSH_OPTS[@]}" -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$bundle_name")" | awk '{print $1}')" \
           || fail "remote bundle checksum failed for $bundle_name"
         [[ -n "$remote_hash" && "$local_hash" == "$remote_hash" ]] \
           || fail "off-device bundle checksum mismatch: local $local_hash remote ${remote_hash:-<empty>} ($bundle_name)"

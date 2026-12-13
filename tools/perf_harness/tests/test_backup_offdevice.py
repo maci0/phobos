@@ -23,6 +23,9 @@ def _run(
     datadir: Path | None = None,
     capture_tar: bool = False,
     datadir_defaults: bool = True,
+    secrets_file: Path | None = None,
+    secrets_file_missing: bool = False,
+    dest: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     captured: dict[str, str | None] = {}
     backup = tmp_path / "backup.db"
@@ -53,21 +56,30 @@ def _run(
     capdir = tmp_path / "captured"
     capdir.mkdir(exist_ok=True)
     (bindir / "scp").write_text(
-        '#!/bin/sh\n'
+        "#!/bin/sh\n"
         'dest=""\n'
         'for a in "$@"; do dest="$a"; done\n'
         'for a in "$@"; do\n'
         '  case "$a" in\n'
-        '    *:*)\n'
+        "    *:*)\n"
         '      base=$(basename -- "$a")\n'
-        '      if [ -f "' + str(capdir) + '/$base" ]; then cp -- "' + str(capdir) + '/$base" "$dest" || true; fi\n'
-        '      ;;\n'
-        '    *)\n'
-        '      if [ -f "$a" ]; then cp -- "$a" "' + str(capdir) + '/$(basename -- "$a")" || true; fi\n'
-        '      ;;\n'
-        '  esac\n'
-        'done\n'
-        'exit 0\n'
+        '      if [ -f "'
+        + str(capdir)
+        + '/$base" ]; then cp -- "'
+        + str(capdir)
+        + '/$base" "$dest" || true; fi\n'
+        "      ;;\n"
+        "    *)\n"
+        '      if [ -f "$a" ]; then cp -- "$a" "'
+        + str(capdir)
+        + '/$(basename -- "$a")" || true; fi\n'
+        '      if [ "$a" != "$dest" ] && [ -f "$a" ] && [ -d "$dest" ]; then\n'
+        '        cp -- "$a" "$dest/$(basename -- "$a")" || true\n'
+        "      fi\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n"
+        "exit 0\n"
     )
     (bindir / "scp").chmod(0o755)
     (bindir / "ssh").write_text("#!/bin/sh\nexit 0\n")
@@ -82,7 +94,13 @@ def _run(
     verify.chmod(0o755)
     env = dict(os.environ)
     env["PATH"] = f"{bindir}:{env['PATH']}"
-    env["PHOBOS_BACKUP_DEST"] = "u@h:/b/"
+    env["PHOBOS_BACKUP_DEST"] = dest if dest is not None else "u@h:/b/"
+    if secrets_file is not None:
+        env["PHOBOS_SECRETS_FILE"] = str(secrets_file)
+    elif secrets_file_missing:
+        env["PHOBOS_SECRETS_FILE"] = str(tmp_path / "no-such-secrets.json")
+    else:
+        env.pop("PHOBOS_SECRETS_FILE", None)
     env["PHOBOS_URL"] = f"http://127.0.0.1:{port}"
     env["PHOBOS_VERIFY"] = str(verify)
     if datadir is not None:
@@ -242,3 +260,97 @@ def test_early_failure_removes_key_bearing_curl_config(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "verifier not executable" in result.stderr
     assert list(tmpdir.iterdir()) == []
+
+
+def test_secrets_override_outside_datadir_is_bundled(tmp_path: Path) -> None:
+    datadir = tmp_path / "datadir"
+    (datadir / "config").mkdir(parents=True)
+    (datadir / "config" / "moonraker.conf").write_text("x")
+    override = tmp_path / "elsewhere" / "custom-creds.json"
+    override.parent.mkdir(parents=True)
+    override.write_text("sec\n")
+    result, _ = _run(
+        tmp_path,
+        datadir=datadir,
+        capture_tar=True,
+        datadir_defaults=False,
+        secrets_file=override,
+    )
+    assert result.returncode == 0, result.stderr
+    tars = sorted((tmp_path / "captured").glob("files-*.tar"))
+    assert len(tars) == 1
+    with tarfile.open(tars[0]) as tf:
+        names = tf.getnames()
+    assert "secrets-override/custom-creds.json" in names, names
+
+
+def test_secrets_override_missing_path_fails_loudly(tmp_path: Path) -> None:
+    datadir = tmp_path / "datadir"
+    (datadir / "config").mkdir(parents=True)
+    (datadir / "config" / "moonraker.conf").write_text("x")
+    result, _ = _run(
+        tmp_path,
+        datadir=datadir,
+        datadir_defaults=False,
+        secrets_file_missing=True,
+    )
+    assert result.returncode != 0
+    assert "PHOBOS_SECRETS_FILE is not a file" in result.stderr
+    # Nothing may ship off-device when the override is missing.
+    assert not list((tmp_path / "captured").glob("files-*.tar"))
+
+
+def test_missing_config_fails_before_any_upload(tmp_path: Path) -> None:
+    datadir = tmp_path / "datadir"
+    (datadir / "gcodes").mkdir(parents=True)
+    (datadir / "gcodes" / "a.gcode").write_text("x")
+    result, _ = _run(
+        tmp_path, datadir=datadir, capture_tar=True, datadir_defaults=False
+    )
+    assert result.returncode != 0
+    assert "config missing" in result.stderr
+    assert not list((tmp_path / "captured").glob("files-*.tar"))
+
+
+def test_symlinked_config_root_is_dereferenced(tmp_path: Path) -> None:
+    # Forge-X style: datadir/config is a symlink out of the datadir.
+    real_cfg = tmp_path / "real-config"
+    real_cfg.mkdir(parents=True)
+    (real_cfg / "moonraker.conf").write_text("x")
+    datadir = tmp_path / "datadir"
+    datadir.mkdir(parents=True)
+    (datadir / "config").symlink_to(real_cfg, target_is_directory=True)
+    result, _ = _run(
+        tmp_path, datadir=datadir, capture_tar=True, datadir_defaults=False
+    )
+    assert result.returncode == 0, result.stderr
+    tars = sorted((tmp_path / "captured").glob("files-*.tar"))
+    assert len(tars) == 1
+    with tarfile.open(tars[0]) as tf:
+        names = tf.getnames()
+        member = tf.getmember("config/moonraker.conf")
+        extracted = tf.extractfile(member)
+        assert extracted is not None
+        data = extracted.read()
+        symlinks = [m.name for m in tf.getmembers() if m.issym()]
+    assert data == b"x"
+    assert symlinks == [], names
+
+
+def test_local_dest_bundle_pullback_verifies_shipped_copy(tmp_path: Path) -> None:
+    # Local-path dest: the bundle pull-back must copy the file that
+    # actually landed at PHOBOS_BACKUP_DEST, not the staging original.
+    datadir = tmp_path / "datadir"
+    (datadir / "config").mkdir(parents=True)
+    (datadir / "config" / "moonraker.conf").write_text("x")
+    dest_dir = tmp_path / "offdevice"
+    dest_dir.mkdir()
+    result, _ = _run(
+        tmp_path,
+        datadir=datadir,
+        datadir_defaults=False,
+        dest=str(dest_dir) + "/",
+    )
+    assert result.returncode == 0, result.stderr
+    assert list(dest_dir.glob("files-*.tar"))
+    assert list(dest_dir.glob("*.db")) or list(dest_dir.glob("backup.db"))
