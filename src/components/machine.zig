@@ -52,10 +52,23 @@ const Core = @import("../server/core.zig").Core;
 const video_modes = @import("video_modes.zig");
 const canbus = @import("canbus.zig");
 const authorization = @import("authorization.zig");
+const jsonrpc = @import("../jsonrpc.zig");
 
 const Registry = registry.Registry;
 const NotifyBus = notify.NotifyBus;
 const Dir = std.Io.Dir;
+/// Bounded FIFO replay ledger for service actions under an HTTP
+/// Idempotency-Key (transport-injected key). Restart is relative
+/// (stop+start), not set-to-state: a lost-response retry must not
+/// bounce the service again. Keys older than the newest 128 logical
+/// operations may be forgotten; a replay after that window restarts
+/// again (documented retention ceiling, same as power ledgers).
+const max_service_action_replays: usize = 128;
+const ServiceActionReplay = struct {
+    key: []const u8,
+    action: ServiceAction,
+    service: []const u8,
+};
 
 // --- File paths (mirrors machine.py / proc_stats.py constants) ---
 
@@ -211,6 +224,9 @@ pub const MachineCtx = struct {
     sudo_validated: ?bool = null,
     /// Proc stat timer stop flag. Set by deinit, polled by the timer thread.
     proc_stat_stop: std.Io.Event = .unset,
+    /// Successful keyed service actions, oldest first (see ledger above).
+    /// Guarded by service_mutex: check+record bracket the command run.
+    service_action_replays: std.ArrayList(ServiceActionReplay) = .empty,
     /// Handle for the proc_stat timer thread, joined in deinit.
     proc_stat_thread: ?std.Thread = null,
     /// Rolling sample buffer for moonraker_stats (length `moonraker_stats_len`).
@@ -376,7 +392,13 @@ pub const MachineCtx = struct {
 
     /// Call under Core when runtime is wired, or before runtime starts.
     pub fn serviceActionLocked(self: *MachineCtx, alloc: std.mem.Allocator, action: ServiceAction, name: []const u8) !void {
-        try performServiceAction(self, name, alloc, action);
+        try performServiceAction(self, name, alloc, action, null);
+    }
+
+    /// Keyed variant: replay of (idem_key, action, service) is a no-op
+    /// success. Caller holds Core (see serviceActionLocked).
+    pub fn serviceActionKeyedLocked(self: *MachineCtx, alloc: std.mem.Allocator, action: ServiceAction, name: []const u8, idem_key: ?[]const u8) !void {
+        try performServiceAction(self, name, alloc, action, idem_key);
     }
 
     /// Forge-X updater preflight. This action is never exposed as a public verb.
@@ -508,6 +530,11 @@ pub const MachineCtx = struct {
             self.gpa.free(services);
         }
         self.sudo_password = null;
+        for (self.service_action_replays.items) |r| {
+            self.gpa.free(r.key);
+            self.gpa.free(r.service);
+        }
+        self.service_action_replays.deinit(self.gpa);
         for (self.services.keys()) |key| self.gpa.free(key);
         self.services.deinit(self.gpa);
     }
@@ -1890,13 +1917,24 @@ fn runDiscardingOutput(ctx: *MachineCtx, alloc: std.mem.Allocator, argv: []const
 /// `ServiceAction` and no allowed name is a host power word.
 fn doServiceAction(ctx: *MachineCtx, params: std.json.Value, alloc: std.mem.Allocator, action: ServiceAction) !std.json.Value {
     const name = try webreq.required([]const u8, params, "service");
-    try ctx.serviceActionLocked(alloc, action, name);
+    // Lost-response retry under the same Idempotency-Key must not re-run:
+    // restart is relative, and every action re-emits state changed. The
+    // check and the record run under service_mutex inside perform*, so
+    // concurrent duplicates cannot both proceed. Keyless calls unguarded.
+    const idem = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
+    try ctx.serviceActionKeyedLocked(alloc, action, name, idem);
     return .{ .string = "ok" };
 }
 
-fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Allocator, action: ServiceAction) !void {
+
+fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Allocator, action: ServiceAction, idem_key: ?[]const u8) !void {
     ctx.lockServices();
     defer ctx.service_mutex.unlock(ctx.clock_io);
+    if (idem_key) |k| {
+        for (ctx.service_action_replays.items) |r| {
+            if (r.action == action and std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.service, name)) return;
+        }
+    }
     if (!ctx.serviceAllowed(name)) return error.ServiceNotAllowed;
     const provider = providerKind(ctx.provider_name);
     if ((provider == .systemd or provider == .supervisord) and (ctx.io != null or ctx.run_cmd_fn != null)) {
@@ -1953,7 +1991,43 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
         try ctx.services.put(ctx.gpa, key, entry);
     }
 
+    // Record before notifying: a notify failure must not leave a completed
+    // action re-runnable under the same key. Recording is best-effort — a
+    // failed dupe logs and proceeds (keyless behaviour), never fails a
+    // command that already ran. Runs under service_mutex, so the check at
+    // entry and this record bracket the whole command.
+    if (idem_key) |k| recordServiceActionReplay(ctx, k, action, name);
+
     try emitServiceState(ctx, alloc, name, entry);
+}
+
+/// Best-effort ledger append (caller holds service_mutex): a failed dupe
+/// logs and proceeds as keyless, never fails a command that already ran.
+fn recordServiceActionReplay(ctx: *MachineCtx, k: []const u8, action: ServiceAction, name: []const u8) void {
+    const key_copy = ctx.gpa.dupe(u8, k) catch |err| {
+        std.log.warn("service action replay record dropped (key dupe failed: {s})", .{@errorName(err)});
+        return;
+    };
+    const svc_copy = ctx.gpa.dupe(u8, name) catch |err| {
+        std.log.warn("service action replay record dropped (service dupe failed: {s})", .{@errorName(err)});
+        ctx.gpa.free(key_copy);
+        return;
+    };
+    ctx.service_action_replays.append(ctx.gpa, .{ .key = key_copy, .action = action, .service = svc_copy }) catch |err| {
+        std.log.warn("service action replay record dropped (append failed: {s})", .{@errorName(err)});
+        ctx.gpa.free(key_copy);
+        ctx.gpa.free(svc_copy);
+        return;
+    };
+    if (ctx.service_action_replays.items.len > max_service_action_replays) {
+        const excess = ctx.service_action_replays.items.len - max_service_action_replays;
+        for (ctx.service_action_replays.items[0..excess]) |*old| {
+            ctx.gpa.free(old.key);
+            ctx.gpa.free(old.service);
+        }
+        std.mem.copyForwards(ServiceActionReplay, ctx.service_action_replays.items[0..max_service_action_replays], ctx.service_action_replays.items[excess..]);
+        ctx.service_action_replays.shrinkRetainingCapacity(max_service_action_replays);
+    }
 }
 
 fn emitServiceState(ctx: *MachineCtx, alloc: std.mem.Allocator, name: []const u8, entry: MachineCtx.ServiceEntry) !void {
@@ -3517,6 +3591,43 @@ test "handleReboot/handleShutdown: ack ok (io null)" {
     try testing.expectEqualStrings("ok", (try handleShutdown(@ptrCast(&c), .null, a)).string);
 }
 
+test "service restart: keyed replay runs the command once" {
+    const Counter = struct {
+        starts: usize = 0,
+        stops: usize = 0,
+        fn run(raw: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !MachineCtx.RunCmdResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, argv[0], "systemctl")) {
+                if (argv.len > 1 and std.mem.eql(u8, argv[1], "restart")) self.starts += 1;
+                if (argv.len > 1 and std.mem.eql(u8, argv[1], "stop")) self.stops += 1;
+                if (argv.len > 1 and std.mem.eql(u8, argv[1], "show")) return .{ .stdout = try alloc.dupe(u8, "active\nrunning\n"), .stderr = &.{} };
+                if (argv.len > 1 and std.mem.eql(u8, argv[1], "list-units")) return .{ .stdout = try alloc.dupe(u8, "klipper.service loaded active running\n"), .stderr = &.{} };
+            }
+            return .{ .stdout = &.{} , .stderr = &.{} };
+        }
+    };
+    var counter: Counter = .{};
+    var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .provider_name = "systemd_cli" };
+    defer c.deinit();
+    c.setRunCmdFn(Counter.run, &counter);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keyed = "{\"service\":\"klipper\",\"_idempotency_key\":\"svc-key-1\"}";
+    _ = try handleServiceRestart(@ptrCast(&c), try objParams(a, keyed), a);
+    _ = try handleServiceRestart(@ptrCast(&c), try objParams(a, keyed), a);
+    try testing.expectEqual(@as(usize, 1), counter.starts);
+    // Different key = new logical operation.
+    _ = try handleServiceRestart(@ptrCast(&c), try objParams(a, "{\"service\":\"klipper\",\"_idempotency_key\":\"svc-key-2\"}"), a);
+    try testing.expectEqual(@as(usize, 2), counter.starts);
+    // Keyless calls stay unguarded.
+    _ = try handleServiceRestart(@ptrCast(&c), try objParams(a, "{\"service\":\"klipper\"}"), a);
+    try testing.expectEqual(@as(usize, 3), counter.starts);
+    // Same key, different action = different operation.
+    _ = try handleServiceStop(@ptrCast(&c), try objParams(a, "{\"service\":\"klipper\",\"_idempotency_key\":\"svc-key-1\"}"), a);
+    try testing.expectEqual(@as(usize, 1), counter.stops);
+}
+
 test "service handlers: start/stop/restart update state; disallowed names refused" {
     var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
     defer c.deinit();
@@ -4460,7 +4571,6 @@ test "peripherals: empty/default shapes with io=null" {
 }
 
 test "registerMachine: wires routes and JSON-RPC methods" {
-    const jsonrpc = @import("../jsonrpc.zig");
     var d = jsonrpc.Dispatcher.init(testing.allocator);
     defer d.deinit();
     var reg = Registry.init(testing.allocator, &d);
