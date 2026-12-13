@@ -221,7 +221,7 @@ pub fn updatePath(
     switch (cur.*) {
         .object => |*obj| {
             const last = segments[segments.len - 1];
-            const existing = obj.getPtr(last) orelse return Error.NotAnObject;
+            const existing = obj.getPtr(last) orelse return Error.KeyNotFound;
             if (existing.* == .object and value == .object) {
                 try mergeInto(alloc, &existing.object, value.object);
             } else {
@@ -602,7 +602,7 @@ test "updatePath: nested requires existing leaf" {
     try testing.expectEqual(@as(i64, 5), (try getPath(rec, &.{ "b", "c" })).integer);
 
     const base2 = try parseJson(a, "{\"b\":{\"c\":1}}");
-    try testing.expectError(Error.NotAnObject, updatePath(a, base2.value, &.{ "b", "missing" }, .{ .integer = 5 }));
+    try testing.expectError(Error.KeyNotFound, updatePath(a, base2.value, &.{ "b", "missing" }, .{ .integer = 5 }));
 }
 
 test "deletePath: nested delete keeps record, returns removed value" {

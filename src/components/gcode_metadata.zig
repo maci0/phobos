@@ -657,19 +657,19 @@ fn scanLineEnd(text: []const u8, start: usize) usize {
     return std.mem.findAnyPos(u8, text, start, "\r\n") orelse text.len;
 }
 
-fn findIntAfterPrefix(text: []const u8, prefix: []const u8) ?i64 {
+fn fieldAfterPrefix(text: []const u8, prefix: []const u8) ?[]const u8 {
     const idx = std.mem.find(u8, text, prefix) orelse return null;
     const start = idx + prefix.len;
-    const line_end = scanLineEnd(text, start);
-    const num_str = std.mem.trim(u8, text[start..line_end], " \t\r");
+    return text[start..scanLineEnd(text, start)];
+}
+
+fn findIntAfterPrefix(text: []const u8, prefix: []const u8) ?i64 {
+    const num_str = std.mem.trim(u8, fieldAfterPrefix(text, prefix) orelse return null, " \t\r");
     return std.fmt.parseInt(i64, num_str, 10) catch null;
 }
 
 fn findFloatAfterPrefix(text: []const u8, prefix: []const u8) ?f64 {
-    const idx = std.mem.find(u8, text, prefix) orelse return null;
-    const start = idx + prefix.len;
-    const line_end = scanLineEnd(text, start);
-    const num_str = std.mem.trim(u8, text[start..line_end], " \t\rs");
+    const num_str = std.mem.trim(u8, fieldAfterPrefix(text, prefix) orelse return null, " \t\rs");
     // Strip trailing 's' (seconds) or 'm' (meters) suffix.
     var n = num_str;
     if (n.len > 0 and (n[n.len - 1] == 's' or n[n.len - 1] == 'm')) {

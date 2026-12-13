@@ -919,7 +919,7 @@ pub fn parseLine(line: []const u8, enable_checksum: bool, out: [][]const u8) Par
         for (line[0..cs_index]) |c| sum ^= c;
         const cs_text = std.mem.trim(u8, line[cs_index + 1 ..], " \r\n");
         const checksum = std.fmt.parseInt(u32, cs_text, 10) catch return error.InvalidChecksum;
-        if ((sum & 0xFF) != checksum) return error.InvalidChecksum;
+        if (sum != checksum) return error.InvalidChecksum;
         const raw = if (start <= cs_index) line[start..cs_index] else line[0..0];
         break :blk std.mem.trim(u8, raw, " \t\r\n");
     } else line;

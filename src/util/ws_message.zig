@@ -106,6 +106,7 @@ pub const MessageBuffer = struct {
 
     fn replace(self: *MessageBuffer, buffer: []u8) void {
         const remaining = self.reader.buffered();
+        std.debug.assert(remaining.len <= buffer.len);
         @memcpy(buffer[0..remaining.len], remaining);
         self.reader.buffer = buffer;
         self.reader.seek = 0;
