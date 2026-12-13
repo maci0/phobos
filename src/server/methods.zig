@@ -760,9 +760,30 @@ test "fuzz_methods: buildServerInfo never crashes for arbitrary warnings/raw" {
             const raw_flag = (raw_bytes[1] & 1) == 0;
             const v = try buildServerInfo(&info, raw_flag, a);
 
-            // Must serialize without error.
+            // Must serialize without error, and carry the exact inputs:
+            // websocket_count, klippy spine, api version, components, and
+            // the warning verbatim (raw) or newline-substituted (cooked).
+            // `s.len > 0` alone let a dropped/renamed key or a swallowed
+            // warning pass, since any non-empty object serializes.
             const s = try std.json.Stringify.valueAlloc(a, v, .{});
             try std.testing.expect(s.len > 0);
+            const o = v.object;
+            try std.testing.expectEqual(@as(i64, raw_bytes[1]), o.get("websocket_count").?.integer);
+            try std.testing.expectEqual(false, o.get("klippy_connected").?.bool);
+            try std.testing.expectEqualStrings("disconnected", o.get("klippy_state").?.string);
+            try std.testing.expectEqualStrings(api_version_string, o.get("api_version_string").?.string);
+            try std.testing.expectEqual(@as(usize, 3), o.get("api_version").?.array.items.len);
+            try std.testing.expectEqual(components.len, o.get("components").?.array.items.len);
+            try std.testing.expectEqualStrings(components[0], o.get("components").?.array.items[0].string);
+            const warnings = o.get("warnings").?.array;
+            try std.testing.expectEqual(@as(usize, 1), warnings.items.len);
+            if (raw_flag) {
+                try std.testing.expectEqualStrings(warn, warnings.items[0].string);
+            } else {
+                try std.testing.expect(std.mem.findScalar(u8, warnings.items[0].string, '\n') == null);
+                if (std.mem.findScalar(u8, warn, '\n') == null)
+                    try std.testing.expectEqualStrings(warn, warnings.items[0].string);
+            }
         }
     }.run, .{});
 }
@@ -778,6 +799,20 @@ test "fuzz_methods: buildServerConfig always serializes" {
             const v = try buildServerConfig(a, null, null);
             const s = try std.json.Stringify.valueAlloc(a, v, .{});
             try std.testing.expect(s.len > 0);
+            // Exact shape, not just non-empty: defaults carry the known
+            // sections, an empty files array, and the Moonraker 0.11
+            // defaults. A dropped/renamed section serializes fine and
+            // would pass `s.len > 0` while breaking server.config clients.
+            const o = v.object;
+            try std.testing.expect(o.get("config").? == .object);
+            try std.testing.expect(o.get("orig").? == .object);
+            try std.testing.expectEqual(@as(usize, 0), o.get("files").?.array.items.len);
+            const config_obj = o.get("config").?.object;
+            for ([_][]const u8{ "server", "announcements", "authorization", "file_manager", "history" }) |sec| {
+                try std.testing.expect(config_obj.get(sec).? == .object);
+            }
+            try std.testing.expectEqual(true, config_obj.get("server").?.object.get("use_xheaders").?.bool);
+            try std.testing.expectEqual(true, config_obj.get("announcements").?.object.get("enable_moonlight").?.bool);
         }
     }.run, .{});
 }

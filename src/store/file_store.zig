@@ -507,7 +507,7 @@ test "FileStore: insert / get / update / delete round-trip + persistence" {
         // a string record + a whole-namespace read
         try fs.insertItem(a, "moonraker", "instance_id", .{ .string = "abc123" });
         const ns = try fs.getNamespace(a, "moonraker");
-        try testing.expect(ns.object.get("instance_id") != null);
+        try testing.expectEqualStrings("abc123", ns.object.get("instance_id").?.string);
         // Live namespace files are secret-bearing (same contents as a
         // backup), so they publish owner-only regardless of umask.
         const st = try fs.dir.statFile(io, "moonraker.json", .{});

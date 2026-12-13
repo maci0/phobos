@@ -1828,9 +1828,12 @@ test "i64.min edge cases don't overflow (abs, range, // -1, % -1)" {
     defer arena.deinit();
     const a = arena.allocator();
     const min = std.math.minInt(i64);
-    // abs(i64.min) promotes to float instead of overflowing.
+    // abs(i64.min) promotes to float instead of overflowing. Exact value,
+    // not just non-empty: a wrapped i64 abs would print the negative min
+    // (still non-empty) and pass `s.len > 0`; the float promotion must
+    // print exactly 2^63.
     const s = try renderTextForTest(a, "{ x|abs }", &.{.{ "x", .{ .integer = min } }});
-    try testing.expect(s.len > 0);
+    try testing.expectEqualStrings("9223372036854776000.0", s);
     // range with i64.min lower bound is rejected by the bound check, not a crash.
     try testing.expectError(error.EvalError, renderToMap(a, "{ set_result(\"r\", range(-9223372036854775807 - 1, 1)|length) }", "{}"));
     // Integer overflow must error, not wrap to the opposite sign.
