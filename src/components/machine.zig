@@ -2017,6 +2017,16 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
 
     var sudo_access: std.json.Value = .null;
     const check = (try webreq.optional(bool, params, "check_access")) orelse false;
+    // Running `sudo -S -l` spends the stored host credential: only the
+    // privileged principals may trigger it (mirror of
+    // handleSudoPassword). The plain info read stays open to any
+    // authenticated user, as in Moonraker. An absent identity is an
+    // internal caller (transports inject `_current_user` for this method).
+    if (check) {
+        if (authorization.currentUser(params)) |cur| {
+            if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
+        }
+    }
     if (check) {
         if (ctx.sudo_password) |pwd| {
             if (ctx.hostIo()) |io| {
@@ -4131,6 +4141,27 @@ test "simple provider: script_timeout kills a hung script" {
     const start = std.Io.Clock.Timestamp.now(io, .awake);
     try testing.expectError(error.Timeout, handleServiceRestart(@ptrCast(&c), try objParams(arena.allocator(), "{\"service\":\"klipper\"}"), arena.allocator()));
     try testing.expect(start.untilNow(io).raw.toMilliseconds() < 3000);
+}
+
+test "handleSudoInfo: check_access is privileged-only; plain read stays open" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = testCtx(a);
+    defer c.deinit();
+    // A regular user must not spend the stored credential via
+    // `sudo -S -l` (function-level twin of sudo.password).
+    try testing.expectError(error.Forbidden, handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":true,\"_current_user\":\"alice\"}"), a));
+    // Plain info read still works for a regular user.
+    const plain = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"_current_user\":\"alice\"}"), a);
+    try testing.expect(plain.object.get("linux_user") != null);
+    const unchecked = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":false,\"_current_user\":\"alice\"}"), a);
+    try testing.expect(unchecked.object.get("sudo_access").? == .null);
+    // Privileged principals may check (no stored password here -> null, no error).
+    const priv = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":true,\"_current_user\":\"_TRUSTED_USER_\"}"), a);
+    try testing.expect(priv.object.get("sudo_access").? == .null);
+    const api = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":true,\"_current_user\":\"_API_KEY_USER_\"}"), a);
+    try testing.expect(api.object.get("sudo_access").? == .null);
 }
 
 test "handleSudoInfo: shape" {

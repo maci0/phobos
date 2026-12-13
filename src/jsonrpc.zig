@@ -642,14 +642,15 @@ pub const Dispatcher = struct {
         if (!std.mem.startsWith(u8, method, "connection.")) scoped_caller.connection_id = null;
         // Identity is injected for access.* plus the handlers that gate on
         // the privileged principals (database backup/restore lifecycle and
-        // machine.sudo.password). Every other method gets the key stripped,
-        // so a client cannot spoof it: requestParams always drops the
-        // client-supplied value first.
+        // machine.sudo.password/machine.sudo.info). Every other method gets
+        // the key stripped, so a client cannot spoof it: requestParams
+        // always drops the client-supplied value first.
         const injects_identity = std.mem.startsWith(u8, method, "access.") or
             std.mem.eql(u8, method, "server.database.post_backup") or
             std.mem.eql(u8, method, "server.database.delete_backup") or
             std.mem.eql(u8, method, "server.database.restore") or
             std.mem.eql(u8, method, "server.database.compact") or
+            std.mem.eql(u8, method, "machine.sudo.info") or
             std.mem.eql(u8, method, "machine.sudo.password");
         var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, injects_identity);
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {

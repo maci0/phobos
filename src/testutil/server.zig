@@ -1931,6 +1931,42 @@ test "machine: POST /machine/sudo/password denies a regular JWT user" {
     try std.testing.expectEqual(@as(i64, 403), p.value.object.get("error").?.object.get("code").?.integer);
 }
 
+test "machine: GET /machine/sudo/info?check_access denies a regular JWT user" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+
+    const cb = try ts.postJson(alloc, "/access/user",
+        \\{"username":"sudo_info_denied","password":"pw"}
+    );
+    defer alloc.free(cb);
+    const cp = try std.json.parseFromSlice(std.json.Value, alloc, cb, .{});
+    defer cp.deinit();
+    const token = cp.value.object.get("result").?.object.get("token").?.string;
+
+    var auth_buf: [4096]u8 = undefined;
+    const auth_value = try std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token});
+    const hdrs = [_]std.http.Header{.{ .name = "Authorization", .value = auth_value }};
+
+    // Twin-path guard: HTTP injection must carry the JWT identity to
+    // handleSudoInfo, so check_access (sudo -S -l) is refused here even
+    // though the plain info read above stays open.
+    const body = try ts.getWithHeaders(alloc, "/machine/sudo/info?check_access=true", &hdrs);
+    defer alloc.free(body);
+    const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer p.deinit();
+    try std.testing.expect(p.value.object.get("error") != null);
+    try std.testing.expectEqual(@as(i64, 403), p.value.object.get("error").?.object.get("code").?.integer);
+
+    // The plain read (no check_access) stays available to the same user.
+    const plain = try ts.getWithHeaders(alloc, "/machine/sudo/info", &hdrs);
+    defer alloc.free(plain);
+    const pp = try std.json.parseFromSlice(std.json.Value, alloc, plain, .{});
+    defer pp.deinit();
+    try std.testing.expect(pp.value.object.get("error") == null);
+    try std.testing.expect(pp.value.object.get("result").?.object.get("linux_user") != null);
+}
+
 test "machine: GET /machine/peripherals/* return correct list shapes" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);
