@@ -1786,6 +1786,33 @@ pub fn validateApiKey(c: *AuthCtx, key: []const u8) bool {
     return c.enable_api_key and constEql(32, key, &c.api_key);
 }
 
+/// WS identify credential probe with login-throttle accounting: a failed
+/// JWT/API-key guess at identify counts as a failed login from `remote_ip`
+/// (username bucket unknown, so IP bucket only), and a throttled IP is
+/// refused before the constant-time compare. Without this, a WS client
+/// could brute-force the 32-hex api key at line rate on a fresh socket per
+/// guess, bypassing the /access/login throttle entirely. `remote_ip`
+/// null (in-memory/tests) falls back to the unthrottled check.
+pub fn validateIdentifyCredential(c: *AuthCtx, alloc: std.mem.Allocator, remote_ip: ?[]const u8, jwt_token: ?[]const u8, api_key: ?[]const u8) ?[]const u8 {
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    const now = nowSecondsInt(c.io);
+    if (remote_ip) |ip| {
+        if (ipThrottled(c, ip, now)) return null;
+    }
+    if (jwt_token) |tok| {
+        if (jwtUser(c, alloc, tok, now, true)) |u| return u;
+        if (remote_ip) |ip| recordLoginFailure(c, "", ip, now);
+        return null;
+    }
+    if (api_key) |key| {
+        if (c.enable_api_key and constEql(32, key, &c.api_key)) return api_user;
+        if (remote_ip) |ip| recordLoginFailure(c, "", ip, now);
+        return null;
+    }
+    return null;
+}
+
 /// Authentication chain, mirroring authorization.py `authenticate_request`:
 /// JWT → oneshot → API key → trusted IP → fail. `transport == INTERNAL`
 /// bypasses. `auth_required` gates the final fall-through. A returned user
@@ -2585,6 +2612,22 @@ test "login: unknown user indistinguishable from wrong password; throttle engage
         try mkParams(a, "{\"username\":\"nosuch2\",\"password\":\"bad\"}"),
         a,
     ));
+}
+
+test "validateIdentifyCredential: failed WS guesses count toward login throttle" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+    try testing.expect(validateIdentifyCredential(&ctx, a, "203.0.113.9", null, &ctx.api_key) != null);
+    for (0..max_login_failures) |_| {
+        try testing.expect(validateIdentifyCredential(&ctx, a, "203.0.113.9", null, "00000000000000000000000000000000") == null);
+    }
+    try testing.expect(validateIdentifyCredential(&ctx, a, "203.0.113.9", null, &ctx.api_key) == null);
+    try testing.expect(validateIdentifyCredential(&ctx, a, "203.0.113.10", null, &ctx.api_key) != null);
 }
 
 test "login-failure eviction breaks oldest ties by key (seeded replay)" {

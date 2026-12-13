@@ -159,6 +159,8 @@ pub const HttpCreds = struct {
     /// `Idempotency-Key` header. Empty value is treated as absent.
     idempotency_key: ?[]const u8 = null,
     host: ?[]const u8 = null,
+    /// `Content-Type` header.
+    content_type: ?[]const u8 = null,
 };
 
 /// Shared dispatch trampoline (see jsonrpc.callHandlerTramp) — one definition
@@ -652,6 +654,33 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                 logAccess(.ok, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
                 return;
             }
+        }
+
+        // Content-Type gate: JSON-RPC and form bodies are parsed as JSON
+        // below. A browser "simple request" (no preflight) can send
+        // text/plain; requiring application/json for a nonempty JSON-RPC
+        // body forces a preflight cross-origin, defence in depth beside
+        // the Origin guard above. GET/HEAD/OPTIONS and empty bodies pass;
+        // curl-style clients that omit the header on an empty body still work.
+        const has_body = req.head.transfer_encoding != .none or (req.head.content_length orelse 0) != 0;
+        if (has_body and req.head.method == .POST and std.mem.eql(u8, path, "/server/jsonrpc") and
+            !contentTypeIs(creds.content_type, "application/json"))
+        {
+            req.head.expect = null;
+            const eb = try errorBody(alloc, 415, "Unsupported Media Type");
+            req.respond(eb, .{ .status = .unsupported_media_type, .extra_headers = headers, .keep_alive = false }) catch {};
+            logAccess(.unsupported_media_type, req.head.method, target, creds, null, started_ns, io);
+            return;
+        }
+        // Uploads must be multipart/form-data; reject before streaming.
+        if (req.head.method == .POST and (std.mem.eql(u8, path, "/server/files/upload") or std.mem.eql(u8, path, "/api/files/local")) and
+            !contentTypeIs(creds.content_type, "multipart/form-data"))
+        {
+            req.head.expect = null;
+            const eb = try errorBody(alloc, 415, "Unsupported Media Type");
+            req.respond(eb, .{ .status = .unsupported_media_type, .extra_headers = headers, .keep_alive = false }) catch {};
+            logAccess(.unsupported_media_type, req.head.method, target, creds, null, started_ns, io);
+            return;
         }
 
         const body = readBody(&req, alloc) catch |err| {
@@ -1205,9 +1234,9 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
 /// headers (echoing `origin`) when it is permitted. Arena-allocated.
 fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) []const std.http.Header {
     var list: std.ArrayList(std.http.Header) = .empty;
-    // 4 base headers + up to 4 CORS headers: one allocation instead of
+    // 5 base headers + up to 4 CORS headers: one allocation instead of
     // recompaction on every request.
-    list.ensureTotalCapacityPrecise(alloc, 8) catch {};
+    list.ensureTotalCapacityPrecise(alloc, 9) catch {};
     list.append(alloc, .{ .name = "content-type", .value = "application/json" }) catch |err| {
         std.log.warn("response header assembly failed (content-type): {s}", .{@errorName(err)});
         return &.{};
@@ -1224,6 +1253,11 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
         std.log.warn("response header assembly failed (X-Frame-Options): {s}", .{@errorName(err)});
     list.append(alloc, .{ .name = "Referrer-Policy", .value = "no-referrer" }) catch |err|
         std.log.warn("response header assembly failed (Referrer-Policy): {s}", .{@errorName(err)});
+    // ACAO varies by Origin: tell shared caches not to serve one origin's
+    // grant to another. Without it a proxy/CDN can cache an allowed
+    // reflection (or a missing ACAO) across origins.
+    list.append(alloc, .{ .name = "Vary", .value = "Origin" }) catch |err|
+        std.log.warn("response header assembly failed (Vary): {s}", .{@errorName(err)});
     if (origin) |o| {
         // Never reflect an Origin carrying CR/LF (or other controls) into a
         // response header value: that is response splitting. std.http would
@@ -1286,6 +1320,8 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             creds.host = try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key")) {
             if (h.value.len != 0) creds.idempotency_key = try alloc.dupe(u8, h.value);
+        } else if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+            creds.content_type = try alloc.dupe(u8, h.value);
         }
     }
 
@@ -1335,6 +1371,23 @@ fn readBody(req: *std.http.Server.Request, alloc: std.mem.Allocator) ![]const u8
     var rbuf: [16 * 1024]u8 = undefined;
     const reader = try req.readerExpectContinue(&rbuf);
     return reader.allocRemaining(alloc, .limited(max_request_body));
+}
+
+/// True when `content_type` is `media_type` optionally followed by `; params`
+/// (case-insensitive on the media type). A missing header is false.
+fn contentTypeIs(content_type: ?[]const u8, media_type: []const u8) bool {
+    const ct = std.mem.trim(u8, content_type orelse return false, " \t");
+    const semi = std.mem.findScalar(u8, ct, ';') orelse ct.len;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, ct[0..semi], " \t"), media_type);
+}
+
+test "contentTypeIs: media type with optional parameters" {
+    try std.testing.expect(contentTypeIs("application/json", "application/json"));
+    try std.testing.expect(contentTypeIs("Application/JSON; charset=utf-8", "application/json"));
+    try std.testing.expect(contentTypeIs(" multipart/form-data ; boundary=x", "multipart/form-data"));
+    try std.testing.expect(!contentTypeIs("text/plain", "application/json"));
+    try std.testing.expect(!contentTypeIs("application/jsonx", "application/json"));
+    try std.testing.expect(!contentTypeIs(null, "application/json"));
 }
 
 // --- File manager upload / download / delete wiring ---
@@ -2265,11 +2318,13 @@ test "buildResponseHeaders: CORS headers only when origin allowed" {
     // Hardening headers ride on every response, CORS or not.
     var nosniff = false;
     var framed = false;
+    var varied = false;
     for (h2) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "X-Content-Type-Options") and std.mem.eql(u8, h.value, "nosniff")) nosniff = true;
         if (std.ascii.eqlIgnoreCase(h.name, "X-Frame-Options") and std.mem.eql(u8, h.value, "DENY")) framed = true;
+        if (std.ascii.eqlIgnoreCase(h.name, "Vary") and std.mem.eql(u8, h.value, "Origin")) varied = true;
     }
-    try std.testing.expect(nosniff and framed);
+    try std.testing.expect(nosniff and framed and varied);
 }
 
 test "CORS responses and WebSocket upgrades accept trusted Origin IPs only with configured domains" {
@@ -2392,7 +2447,7 @@ test "HTTP header deadline does not limit a request body" {
     var wb: [512]u8 = undefined;
     var writer = stream.writer(deadline.io(), &wb);
     const payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server.info\"}";
-    try writer.interface.print("POST /server/jsonrpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len});
+    try writer.interface.print("POST /server/jsonrpc HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len});
     try writer.interface.flush();
     try ts.io.sleep(.fromMilliseconds(200), .awake);
     try writer.interface.writeAll(payload);
@@ -2410,7 +2465,7 @@ test "HTTP body idle timeout closes a stalled request body" {
     defer stream.close(ts.io);
     var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
     var writer = stream.writer(deadline.io(), &.{});
-    try writer.interface.writeAll("POST /server/jsonrpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n");
+    try writer.interface.writeAll("POST /server/jsonrpc HTTP/1.1\r\nHost: localhost\r\ncontent-type: application/json\r\nContent-Length: 10\r\n\r\n");
     try writer.interface.flush();
     var rb: [128]u8 = undefined;
     var reader = stream.reader(deadline.io(), &rb);

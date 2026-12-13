@@ -398,8 +398,26 @@ pub const TestServer = struct {
     }
 
     fn fetchResponse(client: *std.http.Client, method: std.http.Method, full: []const u8, body: ?[]const u8, headers: []const std.http.Header, writer: *Io.Writer) !void {
+        // JSON bodies carry their media type (the server gates
+        // /server/jsonrpc on it); multipart uploads carry theirs.
+        var merged: ?[]std.http.Header = null;
+        defer if (merged) |m| std.heap.smp_allocator.free(m);
+        var send_headers: []const std.http.Header = headers;
+        if (body != null and method == .POST) {
+            var has_ct = false;
+            for (headers) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "content-type")) has_ct = true;
+            }
+            if (!has_ct) {
+                const is_upload = std.mem.find(u8, full, "/server/files/upload") != null or std.mem.find(u8, full, "/api/files/local") != null;
+                merged = try std.heap.smp_allocator.alloc(std.http.Header, headers.len + 1);
+                @memcpy(merged.?[0..headers.len], headers);
+                merged.?[headers.len] = .{ .name = "content-type", .value = if (is_upload) "multipart/form-data; boundary=----phobostestboundary" else "application/json" };
+                send_headers = merged.?;
+            }
+        }
         var req = try client.request(method, try std.Uri.parse(full), .{
-            .extra_headers = headers,
+            .extra_headers = send_headers,
             .redirect_behavior = if (body == null) @fromBackingInt(3) else .unhandled,
             .keep_alive = false,
             .headers = http_get.identity_headers,

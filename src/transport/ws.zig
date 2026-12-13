@@ -184,10 +184,11 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
         const api_key = params.object.get("api_key");
         if (token) |t| {
             if (t != .string) return error.Unauthorized;
-            const user = authz.validateJwt(auth, alloc, t.string) orelse return error.Unauthorized;
+            const user = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, t.string, null) orelse return error.Unauthorized;
             try srv.conns.setUser(srv.io, conn, user);
         } else if (api_key != null and (conn.user == null or conn.need_auth.load(.acquire))) {
-            if (api_key.? != .string or !authz.validateApiKey(auth, api_key.?.string)) return error.Unauthorized;
+            if (api_key.? != .string) return error.Unauthorized;
+            _ = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, null, api_key.?.string) orelse return error.Unauthorized;
             try srv.conns.setUser(srv.io, conn, authz.api_user);
         } else if (conn.need_auth.load(.acquire)) return error.Unauthorized;
     }
