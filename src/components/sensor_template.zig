@@ -128,7 +128,7 @@ fn tokenize(arena: std.mem.Allocator, src: []const u8) RenderError![]Token {
         const c1: u8 = if (i + 1 < src.len) src[i + 1] else 0;
         if (c1 == '%') {
             const end = std.mem.findPos(u8, src, i + 2, "%}") orelse return error.ParseError;
-            try list.append(arena, .{ .stmt = std.mem.trim(u8, src[i + 2 .. end], " \t\r\n") });
+            try list.append(arena, .{ .stmt = unicode_case.trim(src[i + 2 .. end]) });
             i = end + 2;
         } else if (c1 == '#') {
             const end = std.mem.findPos(u8, src, i + 2, "#}") orelse return error.ParseError;
@@ -136,7 +136,7 @@ fn tokenize(arena: std.mem.Allocator, src: []const u8) RenderError![]Token {
         } else {
             // Variable `{ ... }` (Moonraker single-brace), ends at first '}'.
             const end = std.mem.findScalarPos(u8, src, i + 1, '}') orelse return error.ParseError;
-            try list.append(arena, .{ .output = std.mem.trim(u8, src[i + 1 .. end], " \t\r\n") });
+            try list.append(arena, .{ .output = unicode_case.trim(src[i + 1 .. end]) });
             i = end + 1;
         }
         text_start = i;
@@ -179,7 +179,7 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
                     if (tl.depth > Ctx.max_depth) return error.ParseError;
                     try nodes.append(arena, try if (std.mem.eql(u8, kw, "if")) parseIf(arena, tl, s) else parseFor(arena, tl, s));
                 } else {
-                    try nodes.append(arena, .{ .expr_stmt = if (std.mem.eql(u8, kw, "do")) std.mem.trim(u8, s[2..], " \t") else s });
+                    try nodes.append(arena, .{ .expr_stmt = if (std.mem.eql(u8, kw, "do")) unicode_case.trim(s[2..]) else s });
                 }
             },
         }
@@ -188,17 +188,17 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
 }
 
 fn parseSet(s: []const u8) RenderError!Node {
-    const rest = std.mem.trim(u8, s[3..], " \t");
+    const rest = unicode_case.trim(s[3..]);
     const eq = std.mem.findScalar(u8, rest, '=') orelse return error.ParseError;
     return .{ .set = .{
-        .name = std.mem.trim(u8, rest[0..eq], " \t"),
-        .expr = std.mem.trim(u8, rest[eq + 1 ..], " \t"),
+        .name = unicode_case.trim(rest[0..eq]),
+        .expr = unicode_case.trim(rest[eq + 1 ..]),
     } };
 }
 
 fn parseIf(arena: std.mem.Allocator, tl: *TokList, first_stmt: []const u8) RenderError!Node {
     var branches: std.ArrayList(Branch) = .empty;
-    var cond = std.mem.trim(u8, first_stmt[2..], " \t");
+    var cond = unicode_case.trim(first_stmt[2..]);
     const stops = [_][]const u8{ "elif", "else", "endif" };
     while (true) {
         const body = try parseNodes(arena, tl, &stops);
@@ -207,7 +207,7 @@ fn parseIf(arena: std.mem.Allocator, tl: *TokList, first_stmt: []const u8) Rende
         const kw = firstWord(closer);
         tl.pos += 1;
         if (std.mem.eql(u8, kw, "elif")) {
-            cond = std.mem.trim(u8, closer[4..], " \t");
+            cond = unicode_case.trim(closer[4..]);
             continue;
         }
         if (std.mem.eql(u8, kw, "else")) {
@@ -223,16 +223,16 @@ fn parseIf(arena: std.mem.Allocator, tl: *TokList, first_stmt: []const u8) Rende
 
 fn parseFor(arena: std.mem.Allocator, tl: *TokList, stmt: []const u8) RenderError!Node {
     // for VAR [, VAR2] in EXPR
-    const rest = std.mem.trim(u8, stmt[3..], " \t");
-    const in_idx = std.mem.find(u8, rest, " in ") orelse return error.ParseError;
-    const vars_src = std.mem.trim(u8, rest[0..in_idx], " \t");
-    const seq = std.mem.trim(u8, rest[in_idx + 4 ..], " \t");
+    const rest = unicode_case.trim(stmt[3..]);
+    const sep = findInSeparator(rest) orelse return error.ParseError;
+    const vars_src = unicode_case.trim(rest[0..sep.vars_end]);
+    const seq = unicode_case.trim(rest[sep.seq_start..]);
     var vnames: [2][]const u8 = .{ "", "" };
     var nv: u8 = 0;
     var vit = std.mem.splitScalar(u8, vars_src, ',');
     while (vit.next()) |v| {
         if (nv >= 2) return error.ParseError;
-        vnames[nv] = std.mem.trim(u8, v, " \t");
+        vnames[nv] = unicode_case.trim(v);
         nv += 1;
     }
     const body = try parseNodes(arena, tl, &[_][]const u8{ "else", "endfor" });
@@ -247,6 +247,27 @@ fn parseFor(arena: std.mem.Allocator, tl: *TokList, stmt: []const u8) RenderErro
     return .{ .for_ = .{ .vars = vnames, .nvars = nv, .seq = seq, .body = body, .else_body = else_body } };
 }
 
+/// Span of the `in` keyword in a for-header: whitespace code point,
+/// "in", whitespace code point (any Unicode space qualifies, as in Jinja).
+fn findInSeparator(rest: []const u8) ?struct { vars_end: usize, seq_start: usize } {
+    var i: usize = 0;
+    while (i + 2 <= rest.len) {
+        const d = unicode_case.decodeCodepointAt(rest, i) orelse break;
+        if (unicode_case.isWhitespace(d.cp) and i + d.len + 2 <= rest.len and
+            std.mem.eql(u8, rest[i + d.len ..][0..2], "in"))
+        {
+            const after = i + d.len + 2;
+            if (after < rest.len) {
+                if (unicode_case.decodeCodepointAt(rest, after)) |w| {
+                    if (unicode_case.isWhitespace(w.cp)) return .{ .vars_end = i, .seq_start = after + w.len };
+                }
+            }
+        }
+        i += d.len;
+    }
+    return null;
+}
+
 fn currentStmt(tl: *TokList) ?[]const u8 {
     if (tl.pos >= tl.items.len) return null;
     return switch (tl.items[tl.pos]) {
@@ -256,9 +277,8 @@ fn currentStmt(tl: *TokList) ?[]const u8 {
 }
 
 fn firstWord(s: []const u8) []const u8 {
-    const t = std.mem.trimStart(u8, s, " \t");
-    const end = std.mem.findAny(u8, t, " \t") orelse t.len;
-    return t[0..end];
+    const t = unicode_case.trimStartWhere(s, unicode_case.isWhitespace);
+    return t[0..unicode_case.findWhere(t, unicode_case.isWhitespace)];
 }
 
 // ===========================================================================
@@ -398,7 +418,13 @@ const Parser = struct {
     skip: u16 = 0,
 
     fn skipWs(self: *Parser) void {
-        self.pos = std.mem.findNonePos(u8, self.src, self.pos, " \t") orelse self.src.len;
+        // Jinja/Python `\s` between tokens: newlines and Unicode spaces,
+        // not just ' ' and '\t' (multiline and NBSP-padded expressions).
+        while (self.pos < self.src.len) {
+            const d = unicode_case.decodeCodepointAt(self.src, self.pos) orelse break;
+            if (!unicode_case.isWhitespace(d.cp)) break;
+            self.pos += d.len;
+        }
     }
     fn peek(self: *Parser) ?u8 {
         self.skipWs();
@@ -409,10 +435,16 @@ const Parser = struct {
         self.skipWs();
         if (self.pos + tok.len > self.src.len) return false;
         if (!std.mem.eql(u8, self.src[self.pos .. self.pos + tok.len], tok)) return false;
-        // Alphabetic operators (and/or/not/in/is) must be word-bounded.
+        // Alphabetic operators (and/or/not/in/is) must be word-bounded:
+        // a Unicode identifier-continue char (e.g. `in` in `in\u{e9}`) keeps
+        // the preceding name a single identifier, exactly as Jinja lexes it.
         if (std.ascii.isAlphabetic(tok[0])) {
             const after = self.pos + tok.len;
-            if (after < self.src.len and (std.ascii.isAlphanumeric(self.src[after]) or self.src[after] == '_')) return false;
+            if (after < self.src.len) {
+                if (unicode_case.decodeCodepointAt(self.src, after)) |d| {
+                    if (unicode_case.isIdentifierContinue(d.cp)) return false;
+                }
+            }
         }
         self.pos += tok.len;
         return true;
@@ -715,9 +747,16 @@ const Parser = struct {
     fn parseIdent(self: *Parser) RenderError![]const u8 {
         self.skipWs();
         const start = self.pos;
+        // Jinja/Python identifiers (`str.isidentifier`): Unicode letters may
+        // start a name, digits/marks/connectors may continue it. An
+        // ASCII-only scan truncated `caf\u{e9}` to `caf` and then choked.
+        var first = true;
         while (self.pos < self.src.len) {
-            const ch = self.src[self.pos];
-            if (std.ascii.isAlphanumeric(ch) or ch == '_') self.pos += 1 else break;
+            const d = unicode_case.decodeCodepointAt(self.src, self.pos) orelse break;
+            const ok = if (first) unicode_case.isIdentifierStart(d.cp) else unicode_case.isIdentifierContinue(d.cp);
+            if (!ok) break;
+            first = false;
+            self.pos += d.len;
         }
         if (self.pos == start) return error.ParseError;
         return self.src[start..self.pos];
@@ -1810,6 +1849,45 @@ test "filters: upper, lower, title, length, first and last handle non-ASCII" {
     // parsing returned the 0 default for e.g. an Arabic-Indic payload.
     try testing.expectEqualStrings("123", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{661}\u{662}\u{663}" } }}));
     try testing.expectEqualStrings("1.5", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{ff11}.5" } }}));
+}
+
+test "template whitespace: newlines and Unicode spaces separate tokens like Jinja" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const x = [_]struct { []const u8, Value }{
+        .{ "x", .{ .integer = 41 } },
+        .{ "s", .{ .string = "caf\u{e9}" } },
+    };
+    // Jinja/Python `\s` in expressions covers newlines/tabs and Unicode
+    // spaces; an ASCII-space-only skip left real multiline templates and
+    // NBSP-padded expressions unparseable. (Statement/output edges already
+    // trim `\r\n`; interior token gaps are the parser's job.)
+    try testing.expectEqualStrings("42", try renderTextForTest(a, "{ x +\n1 }", &x));
+    try testing.expectEqualStrings("41", try renderTextForTest(a, "{\nx\n}", &x));
+    try testing.expectEqualStrings("41", try renderTextForTest(a, "{x\u{a0}+\u{2003}0}", &x));
+    try testing.expectEqualStrings("caf\u{e9}", try renderTextForTest(a, "{ s\u{3000}|\u{85}trim }", &x));
+    try testing.expectEqualStrings("\u{a0}ok", try renderTextForTest(a, "{% if x %}\u{a0}ok{% endif %}", &x));
+}
+
+test "template identifiers accept Unicode names like Jinja" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Jinja2 NAME tokens follow Python `str.isidentifier`: `caf\u{e9}`,
+    // `\u{3bc}`, `_x`, and `e` + combining acute all resolve; a leading
+    // combining mark or a digit does not start a name.
+    try testing.expectEqualStrings("42", try renderTextForTest(a, "{ caf\u{e9} }", &.{.{ "caf\u{e9}", .{ .integer = 42 } }}));
+    try testing.expectEqualStrings("9", try renderTextForTest(a, "{ \u{3bc} }", &.{.{ "\u{3bc}", .{ .integer = 9 } }}));
+    try testing.expectEqualStrings("11", try renderTextForTest(a, "{ e\u{301} }", &.{.{ "e\u{301}", .{ .integer = 11 } }}));
+    try testing.expectEqualStrings("18", try renderTextForTest(a, "{ x\u{660} }", &.{.{ "x\u{660}", .{ .integer = 18 } }}));
+    try testing.expectEqualStrings("1", try renderTextForTest(a, "{ d.caf\u{e9} }", &.{.{ "d", .{ .object = blk: {
+        var m = std.json.ObjectMap.empty;
+        try m.put(a, "caf\u{e9}", .{ .integer = 1 });
+        break :blk m;
+    } } }}));
+    try testing.expectError(error.ParseError, renderTextForTest(a, "{ \u{301}e }", &.{}));
+    try testing.expectError(error.ParseError, renderTextForTest(a, "{ 9x }", &.{}));
 }
 
 test "string indexing counts code points, not UTF-8 bytes" {

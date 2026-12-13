@@ -318,6 +318,87 @@ pub fn isBidiControl(cp: u21) bool {
     };
 }
 
+/// Code point at `offset` as `(cp, byte_len)`, or null when the bytes
+/// there are not valid UTF-8 (invalid bytes are never whitespace/separators).
+pub fn decodeCodepointAt(text: []const u8, offset: usize) ?struct { cp: u21, len: usize } {
+    if (offset >= text.len) return null;
+    const d = decodeAt(text, offset) orelse return null;
+    return .{ .cp = d.cp, .len = d.len };
+}
+
+/// Start offset of the code point ending at `end`, or null when the bytes
+/// before `end` are not one valid UTF-8 sequence.
+pub fn prevCodepointStart(text: []const u8, end: usize) ?usize {
+    const prev = prevCodepoint(text, end) orelse return null;
+    return prev.start;
+}
+
+// Identifier tables (Unicode 15.0 categories Nd/Mn/Mc/Pc, matching the
+// case tables above): Python `str.isidentifier` / Jinja NAME tokens.
+const decimal_digit_ranges = [_]Range2{ .{ .lo = 48, .hi = 57 }, .{ .lo = 1632, .hi = 1641 }, .{ .lo = 1776, .hi = 1785 }, .{ .lo = 1984, .hi = 1993 }, .{ .lo = 2406, .hi = 2415 }, .{ .lo = 2534, .hi = 2543 }, .{ .lo = 2662, .hi = 2671 }, .{ .lo = 2790, .hi = 2799 }, .{ .lo = 2918, .hi = 2927 }, .{ .lo = 3046, .hi = 3055 }, .{ .lo = 3174, .hi = 3183 }, .{ .lo = 3302, .hi = 3311 }, .{ .lo = 3430, .hi = 3439 }, .{ .lo = 3558, .hi = 3567 }, .{ .lo = 3664, .hi = 3673 }, .{ .lo = 3792, .hi = 3801 }, .{ .lo = 3872, .hi = 3881 }, .{ .lo = 4160, .hi = 4169 }, .{ .lo = 4240, .hi = 4249 }, .{ .lo = 6112, .hi = 6121 }, .{ .lo = 6160, .hi = 6169 }, .{ .lo = 6470, .hi = 6479 }, .{ .lo = 6608, .hi = 6617 }, .{ .lo = 6784, .hi = 6793 }, .{ .lo = 6800, .hi = 6809 }, .{ .lo = 6992, .hi = 7001 }, .{ .lo = 7088, .hi = 7097 }, .{ .lo = 7232, .hi = 7241 }, .{ .lo = 7248, .hi = 7257 }, .{ .lo = 42528, .hi = 42537 }, .{ .lo = 43216, .hi = 43225 }, .{ .lo = 43264, .hi = 43273 }, .{ .lo = 43472, .hi = 43481 }, .{ .lo = 43504, .hi = 43513 }, .{ .lo = 43600, .hi = 43609 }, .{ .lo = 44016, .hi = 44025 }, .{ .lo = 65296, .hi = 65305 }, .{ .lo = 66720, .hi = 66729 }, .{ .lo = 68912, .hi = 68921 }, .{ .lo = 69734, .hi = 69743 }, .{ .lo = 69872, .hi = 69881 }, .{ .lo = 69942, .hi = 69951 }, .{ .lo = 70096, .hi = 70105 }, .{ .lo = 70384, .hi = 70393 }, .{ .lo = 70736, .hi = 70745 }, .{ .lo = 70864, .hi = 70873 }, .{ .lo = 71248, .hi = 71257 }, .{ .lo = 71360, .hi = 71369 }, .{ .lo = 71472, .hi = 71481 }, .{ .lo = 71904, .hi = 71913 }, .{ .lo = 72016, .hi = 72025 }, .{ .lo = 72784, .hi = 72793 }, .{ .lo = 73040, .hi = 73049 }, .{ .lo = 73120, .hi = 73129 }, .{ .lo = 73552, .hi = 73561 }, .{ .lo = 92768, .hi = 92777 }, .{ .lo = 92864, .hi = 92873 }, .{ .lo = 93008, .hi = 93017 }, .{ .lo = 120782, .hi = 120831 }, .{ .lo = 123200, .hi = 123209 }, .{ .lo = 123632, .hi = 123641 }, .{ .lo = 124144, .hi = 124153 }, .{ .lo = 125264, .hi = 125273 }, .{ .lo = 130032, .hi = 130041 } };
+const mark_ranges = [_]Range2{ .{ .lo = 768, .hi = 879 }, .{ .lo = 1155, .hi = 1159 }, .{ .lo = 1425, .hi = 1469 }, .{ .lo = 1471, .hi = 1471 }, .{ .lo = 1473, .hi = 1474 }, .{ .lo = 1476, .hi = 1477 }, .{ .lo = 1479, .hi = 1479 }, .{ .lo = 1552, .hi = 1562 }, .{ .lo = 1611, .hi = 1631 }, .{ .lo = 1648, .hi = 1648 }, .{ .lo = 1750, .hi = 1756 }, .{ .lo = 1759, .hi = 1764 }, .{ .lo = 1767, .hi = 1768 }, .{ .lo = 1770, .hi = 1773 }, .{ .lo = 1809, .hi = 1809 }, .{ .lo = 1840, .hi = 1866 }, .{ .lo = 1958, .hi = 1968 }, .{ .lo = 2027, .hi = 2035 }, .{ .lo = 2045, .hi = 2045 }, .{ .lo = 2070, .hi = 2073 }, .{ .lo = 2075, .hi = 2083 }, .{ .lo = 2085, .hi = 2087 }, .{ .lo = 2089, .hi = 2093 }, .{ .lo = 2137, .hi = 2139 }, .{ .lo = 2200, .hi = 2207 }, .{ .lo = 2250, .hi = 2273 }, .{ .lo = 2275, .hi = 2307 }, .{ .lo = 2362, .hi = 2364 }, .{ .lo = 2366, .hi = 2383 }, .{ .lo = 2385, .hi = 2391 }, .{ .lo = 2402, .hi = 2403 }, .{ .lo = 2433, .hi = 2435 }, .{ .lo = 2492, .hi = 2492 }, .{ .lo = 2494, .hi = 2500 }, .{ .lo = 2503, .hi = 2504 }, .{ .lo = 2507, .hi = 2509 }, .{ .lo = 2519, .hi = 2519 }, .{ .lo = 2530, .hi = 2531 }, .{ .lo = 2558, .hi = 2558 }, .{ .lo = 2561, .hi = 2563 }, .{ .lo = 2620, .hi = 2620 }, .{ .lo = 2622, .hi = 2626 }, .{ .lo = 2631, .hi = 2632 }, .{ .lo = 2635, .hi = 2637 }, .{ .lo = 2641, .hi = 2641 }, .{ .lo = 2672, .hi = 2673 }, .{ .lo = 2677, .hi = 2677 }, .{ .lo = 2689, .hi = 2691 }, .{ .lo = 2748, .hi = 2748 }, .{ .lo = 2750, .hi = 2757 }, .{ .lo = 2759, .hi = 2761 }, .{ .lo = 2763, .hi = 2765 }, .{ .lo = 2786, .hi = 2787 }, .{ .lo = 2810, .hi = 2815 }, .{ .lo = 2817, .hi = 2819 }, .{ .lo = 2876, .hi = 2876 }, .{ .lo = 2878, .hi = 2884 }, .{ .lo = 2887, .hi = 2888 }, .{ .lo = 2891, .hi = 2893 }, .{ .lo = 2901, .hi = 2903 }, .{ .lo = 2914, .hi = 2915 }, .{ .lo = 2946, .hi = 2946 }, .{ .lo = 3006, .hi = 3010 }, .{ .lo = 3014, .hi = 3016 }, .{ .lo = 3018, .hi = 3021 }, .{ .lo = 3031, .hi = 3031 }, .{ .lo = 3072, .hi = 3076 }, .{ .lo = 3132, .hi = 3132 }, .{ .lo = 3134, .hi = 3140 }, .{ .lo = 3142, .hi = 3144 }, .{ .lo = 3146, .hi = 3149 }, .{ .lo = 3157, .hi = 3158 }, .{ .lo = 3170, .hi = 3171 }, .{ .lo = 3201, .hi = 3203 }, .{ .lo = 3260, .hi = 3260 }, .{ .lo = 3262, .hi = 3268 }, .{ .lo = 3270, .hi = 3272 }, .{ .lo = 3274, .hi = 3277 }, .{ .lo = 3285, .hi = 3286 }, .{ .lo = 3298, .hi = 3299 }, .{ .lo = 3315, .hi = 3315 }, .{ .lo = 3328, .hi = 3331 }, .{ .lo = 3387, .hi = 3388 }, .{ .lo = 3390, .hi = 3396 }, .{ .lo = 3398, .hi = 3400 }, .{ .lo = 3402, .hi = 3405 }, .{ .lo = 3415, .hi = 3415 }, .{ .lo = 3426, .hi = 3427 }, .{ .lo = 3457, .hi = 3459 }, .{ .lo = 3530, .hi = 3530 }, .{ .lo = 3535, .hi = 3540 }, .{ .lo = 3542, .hi = 3542 }, .{ .lo = 3544, .hi = 3551 }, .{ .lo = 3570, .hi = 3571 }, .{ .lo = 3633, .hi = 3633 }, .{ .lo = 3636, .hi = 3642 }, .{ .lo = 3655, .hi = 3662 }, .{ .lo = 3761, .hi = 3761 }, .{ .lo = 3764, .hi = 3772 }, .{ .lo = 3784, .hi = 3790 }, .{ .lo = 3864, .hi = 3865 }, .{ .lo = 3893, .hi = 3893 }, .{ .lo = 3895, .hi = 3895 }, .{ .lo = 3897, .hi = 3897 }, .{ .lo = 3902, .hi = 3903 }, .{ .lo = 3953, .hi = 3972 }, .{ .lo = 3974, .hi = 3975 }, .{ .lo = 3981, .hi = 3991 }, .{ .lo = 3993, .hi = 4028 }, .{ .lo = 4038, .hi = 4038 }, .{ .lo = 4139, .hi = 4158 }, .{ .lo = 4182, .hi = 4185 }, .{ .lo = 4190, .hi = 4192 }, .{ .lo = 4194, .hi = 4196 }, .{ .lo = 4199, .hi = 4205 }, .{ .lo = 4209, .hi = 4212 }, .{ .lo = 4226, .hi = 4237 }, .{ .lo = 4239, .hi = 4239 }, .{ .lo = 4250, .hi = 4253 }, .{ .lo = 4957, .hi = 4959 }, .{ .lo = 5906, .hi = 5909 }, .{ .lo = 5938, .hi = 5940 }, .{ .lo = 5970, .hi = 5971 }, .{ .lo = 6002, .hi = 6003 }, .{ .lo = 6068, .hi = 6099 }, .{ .lo = 6109, .hi = 6109 }, .{ .lo = 6155, .hi = 6157 }, .{ .lo = 6159, .hi = 6159 }, .{ .lo = 6277, .hi = 6278 }, .{ .lo = 6313, .hi = 6313 }, .{ .lo = 6432, .hi = 6443 }, .{ .lo = 6448, .hi = 6459 }, .{ .lo = 6679, .hi = 6683 }, .{ .lo = 6741, .hi = 6750 }, .{ .lo = 6752, .hi = 6780 }, .{ .lo = 6783, .hi = 6783 }, .{ .lo = 6832, .hi = 6845 }, .{ .lo = 6847, .hi = 6862 }, .{ .lo = 6912, .hi = 6916 }, .{ .lo = 6964, .hi = 6980 }, .{ .lo = 7019, .hi = 7027 }, .{ .lo = 7040, .hi = 7042 }, .{ .lo = 7073, .hi = 7085 }, .{ .lo = 7142, .hi = 7155 }, .{ .lo = 7204, .hi = 7223 }, .{ .lo = 7376, .hi = 7378 }, .{ .lo = 7380, .hi = 7400 }, .{ .lo = 7405, .hi = 7405 }, .{ .lo = 7412, .hi = 7412 }, .{ .lo = 7415, .hi = 7417 }, .{ .lo = 7616, .hi = 7679 }, .{ .lo = 8400, .hi = 8412 }, .{ .lo = 8417, .hi = 8417 }, .{ .lo = 8421, .hi = 8432 }, .{ .lo = 11503, .hi = 11505 }, .{ .lo = 11647, .hi = 11647 }, .{ .lo = 11744, .hi = 11775 }, .{ .lo = 12330, .hi = 12335 }, .{ .lo = 12441, .hi = 12442 }, .{ .lo = 42607, .hi = 42607 }, .{ .lo = 42612, .hi = 42621 }, .{ .lo = 42654, .hi = 42655 }, .{ .lo = 42736, .hi = 42737 }, .{ .lo = 43010, .hi = 43010 }, .{ .lo = 43014, .hi = 43014 }, .{ .lo = 43019, .hi = 43019 }, .{ .lo = 43043, .hi = 43047 }, .{ .lo = 43052, .hi = 43052 }, .{ .lo = 43136, .hi = 43137 }, .{ .lo = 43188, .hi = 43205 }, .{ .lo = 43232, .hi = 43249 }, .{ .lo = 43263, .hi = 43263 }, .{ .lo = 43302, .hi = 43309 }, .{ .lo = 43335, .hi = 43347 }, .{ .lo = 43392, .hi = 43395 }, .{ .lo = 43443, .hi = 43456 }, .{ .lo = 43493, .hi = 43493 }, .{ .lo = 43561, .hi = 43574 }, .{ .lo = 43587, .hi = 43587 }, .{ .lo = 43596, .hi = 43597 }, .{ .lo = 43643, .hi = 43645 }, .{ .lo = 43696, .hi = 43696 }, .{ .lo = 43698, .hi = 43700 }, .{ .lo = 43703, .hi = 43704 }, .{ .lo = 43710, .hi = 43711 }, .{ .lo = 43713, .hi = 43713 }, .{ .lo = 43755, .hi = 43759 }, .{ .lo = 43765, .hi = 43766 }, .{ .lo = 44003, .hi = 44010 }, .{ .lo = 44012, .hi = 44013 }, .{ .lo = 64286, .hi = 64286 }, .{ .lo = 65024, .hi = 65039 }, .{ .lo = 65056, .hi = 65071 }, .{ .lo = 66045, .hi = 66045 }, .{ .lo = 66272, .hi = 66272 }, .{ .lo = 66422, .hi = 66426 }, .{ .lo = 68097, .hi = 68099 }, .{ .lo = 68101, .hi = 68102 }, .{ .lo = 68108, .hi = 68111 }, .{ .lo = 68152, .hi = 68154 }, .{ .lo = 68159, .hi = 68159 }, .{ .lo = 68325, .hi = 68326 }, .{ .lo = 68900, .hi = 68903 }, .{ .lo = 69291, .hi = 69292 }, .{ .lo = 69373, .hi = 69375 }, .{ .lo = 69446, .hi = 69456 }, .{ .lo = 69506, .hi = 69509 }, .{ .lo = 69632, .hi = 69634 }, .{ .lo = 69688, .hi = 69702 }, .{ .lo = 69744, .hi = 69744 }, .{ .lo = 69747, .hi = 69748 }, .{ .lo = 69759, .hi = 69762 }, .{ .lo = 69808, .hi = 69818 }, .{ .lo = 69826, .hi = 69826 }, .{ .lo = 69888, .hi = 69890 }, .{ .lo = 69927, .hi = 69940 }, .{ .lo = 69957, .hi = 69958 }, .{ .lo = 70003, .hi = 70003 }, .{ .lo = 70016, .hi = 70018 }, .{ .lo = 70067, .hi = 70080 }, .{ .lo = 70089, .hi = 70092 }, .{ .lo = 70094, .hi = 70095 }, .{ .lo = 70188, .hi = 70199 }, .{ .lo = 70206, .hi = 70206 }, .{ .lo = 70209, .hi = 70209 }, .{ .lo = 70367, .hi = 70378 }, .{ .lo = 70400, .hi = 70403 }, .{ .lo = 70459, .hi = 70460 }, .{ .lo = 70462, .hi = 70468 }, .{ .lo = 70471, .hi = 70472 }, .{ .lo = 70475, .hi = 70477 }, .{ .lo = 70487, .hi = 70487 }, .{ .lo = 70498, .hi = 70499 }, .{ .lo = 70502, .hi = 70508 }, .{ .lo = 70512, .hi = 70516 }, .{ .lo = 70709, .hi = 70726 }, .{ .lo = 70750, .hi = 70750 }, .{ .lo = 70832, .hi = 70851 }, .{ .lo = 71087, .hi = 71093 }, .{ .lo = 71096, .hi = 71104 }, .{ .lo = 71132, .hi = 71133 }, .{ .lo = 71216, .hi = 71232 }, .{ .lo = 71339, .hi = 71351 }, .{ .lo = 71453, .hi = 71467 }, .{ .lo = 71724, .hi = 71738 }, .{ .lo = 71984, .hi = 71989 }, .{ .lo = 71991, .hi = 71992 }, .{ .lo = 71995, .hi = 71998 }, .{ .lo = 72000, .hi = 72000 }, .{ .lo = 72002, .hi = 72003 }, .{ .lo = 72145, .hi = 72151 }, .{ .lo = 72154, .hi = 72160 }, .{ .lo = 72164, .hi = 72164 }, .{ .lo = 72193, .hi = 72202 }, .{ .lo = 72243, .hi = 72249 }, .{ .lo = 72251, .hi = 72254 }, .{ .lo = 72263, .hi = 72263 }, .{ .lo = 72273, .hi = 72283 }, .{ .lo = 72330, .hi = 72345 }, .{ .lo = 72751, .hi = 72758 }, .{ .lo = 72760, .hi = 72767 }, .{ .lo = 72850, .hi = 72871 }, .{ .lo = 72873, .hi = 72886 }, .{ .lo = 73009, .hi = 73014 }, .{ .lo = 73018, .hi = 73018 }, .{ .lo = 73020, .hi = 73021 }, .{ .lo = 73023, .hi = 73029 }, .{ .lo = 73031, .hi = 73031 }, .{ .lo = 73098, .hi = 73102 }, .{ .lo = 73104, .hi = 73105 }, .{ .lo = 73107, .hi = 73111 }, .{ .lo = 73459, .hi = 73462 }, .{ .lo = 73472, .hi = 73473 }, .{ .lo = 73475, .hi = 73475 }, .{ .lo = 73524, .hi = 73530 }, .{ .lo = 73534, .hi = 73538 }, .{ .lo = 78912, .hi = 78912 }, .{ .lo = 78919, .hi = 78933 }, .{ .lo = 92912, .hi = 92916 }, .{ .lo = 92976, .hi = 92982 }, .{ .lo = 94031, .hi = 94031 }, .{ .lo = 94033, .hi = 94087 }, .{ .lo = 94095, .hi = 94098 }, .{ .lo = 94180, .hi = 94180 }, .{ .lo = 94192, .hi = 94193 }, .{ .lo = 113821, .hi = 113822 }, .{ .lo = 118528, .hi = 118573 }, .{ .lo = 118576, .hi = 118598 }, .{ .lo = 119141, .hi = 119145 }, .{ .lo = 119149, .hi = 119154 }, .{ .lo = 119163, .hi = 119170 }, .{ .lo = 119173, .hi = 119179 }, .{ .lo = 119210, .hi = 119213 }, .{ .lo = 119362, .hi = 119364 }, .{ .lo = 121344, .hi = 121398 }, .{ .lo = 121403, .hi = 121452 }, .{ .lo = 121461, .hi = 121461 }, .{ .lo = 121476, .hi = 121476 }, .{ .lo = 121499, .hi = 121503 }, .{ .lo = 121505, .hi = 121519 }, .{ .lo = 122880, .hi = 122886 }, .{ .lo = 122888, .hi = 122904 }, .{ .lo = 122907, .hi = 122913 }, .{ .lo = 122915, .hi = 122916 }, .{ .lo = 122918, .hi = 122922 }, .{ .lo = 123023, .hi = 123023 }, .{ .lo = 123184, .hi = 123190 }, .{ .lo = 123566, .hi = 123566 }, .{ .lo = 123628, .hi = 123631 }, .{ .lo = 124140, .hi = 124143 }, .{ .lo = 125136, .hi = 125142 }, .{ .lo = 125252, .hi = 125258 }, .{ .lo = 917760, .hi = 917999 } };
+const connector_punct_ranges = [_]Range2{ .{ .lo = 95, .hi = 95 }, .{ .lo = 8255, .hi = 8256 }, .{ .lo = 8276, .hi = 8276 }, .{ .lo = 65075, .hi = 65076 }, .{ .lo = 65101, .hi = 65103 }, .{ .lo = 65343, .hi = 65343 } };
+
+/// True for Unicode decimal digits (category Nd): Python `str.isidentifier`
+/// continue-ok, e.g. Arabic-Indic digits in template names.
+pub fn isDecimalDigit(cp: u21) bool {
+    return inRanges(&decimal_digit_ranges, cp);
+}
+
+/// True for non-spacing/spacing combining marks (Mn/Mc): Python
+/// `str.isidentifier` continue-ok after a letter (e.g. U+0301 in `e\u0301`).
+pub fn isMark(cp: u21) bool {
+    return inRanges(&mark_ranges, cp);
+}
+
+/// True for identifier-start code points: `_`, any letter/letter-number
+/// (`isAlpha`'s L*/Nl tables, matching Python `str.isidentifier` start).
+pub fn isIdentifierStart(cp: u21) bool {
+    return cp == '_' or inRanges(&alpha_ranges, cp);
+}
+
+/// True for identifier-continue code points: identifier-start plus decimal
+/// digits, marks, connector punctuation (Pc), and the two
+/// Other_ID_Continue code points U+00B7/U+0387 (Python/XID continue set).
+pub fn isIdentifierContinue(cp: u21) bool {
+    return isIdentifierStart(cp) or inRanges(&decimal_digit_ranges, cp) or
+        inRanges(&mark_ranges, cp) or inRanges(&connector_punct_ranges, cp) or
+        cp == 0xB7 or cp == 0x387;
+}
+
+/// Drop leading code points satisfying `pred` (single-cp predicate).
+pub fn trimStartWhere(text: []const u8, pred: *const fn (u21) bool) []const u8 {
+    var start: usize = 0;
+    while (start < text.len) {
+        const d = decodeAt(text, start) orelse break;
+        if (!pred(d.cp)) break;
+        start += d.len;
+    }
+    return text[start..];
+}
+
+/// Drop trailing code points satisfying `pred`.
+pub fn trimEndWhere(text: []const u8, pred: *const fn (u21) bool) []const u8 {
+    var end = text.len;
+    while (end > 0) {
+        const prev = prevCodepoint(text, end) orelse break;
+        if (!pred(prev.cp)) break;
+        end = prev.start;
+    }
+    return text[0..end];
+}
+
+/// First index whose code point satisfies `pred`, or `text.len`.
+pub fn findWhere(text: []const u8, pred: *const fn (u21) bool) usize {
+    var i: usize = 0;
+    while (i < text.len) {
+        const d = decodeAt(text, i) orelse return text.len;
+        if (pred(d.cp)) return i;
+        i += d.len;
+    }
+    return text.len;
+}
+
 /// Trim Unicode whitespace (Python `str.strip()` units), so a NO-BREAK SPACE
 /// or IDEOGRAPHIC SPACE around a value is not kept as part of it. Invalid
 /// bytes are not whitespace and delimit the trim.
