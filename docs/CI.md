@@ -86,9 +86,11 @@ published release), so the job can be rerun; inspect the job log before
 rerunning. Stable `major.minor.patch` versions are supported.
 Before publishing the draft, the job adds GitHub SLSA build provenance
 (`actions/attest-build-provenance`, permissions `id-token: write` and
-`attestations: write`) over the `phobos-*` assets plus `SHA256SUMS` and
-`sbom.cdx.json`, so an attestation failure leaves an unpublished draft
-instead of a live release with no rerun path; verify a download with
+`attestations: write`) over every shipped asset (`phobos-*`,
+`SHA256SUMS`, `sbom.cdx.json`, `profiles.tsv`, `buildinfo.txt` and
+`release-notes.md`), so
+an attestation failure leaves an unpublished draft instead of a live
+release with no rerun path; verify a download with
 `gh attestation verify <asset> --repo maci0/phobos`.
 
 Repository rules or branch protections are managed separately. A green workflow

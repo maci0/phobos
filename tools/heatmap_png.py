@@ -6,7 +6,7 @@ truth) and draws a Surface / Depth / Combined heatmap — green = complete, red 
 missing — with the coverage fractions annotated. Pure matplotlib; no seaborn.
 
 Usage:
-    python tools/heatmap_png.py [docs/api/COVERAGE_HEATMAP.md] [docs/api/coverage_heatmap.png]
+    uv run --locked python tools/heatmap_png.py [docs/api/COVERAGE_HEATMAP.md] [docs/api/coverage_heatmap.png]
 """
 
 from __future__ import annotations

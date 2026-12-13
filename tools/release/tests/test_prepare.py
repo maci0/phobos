@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -214,3 +215,33 @@ def test_zip_package_is_deterministic_executable_and_moonraker_compatible(
         assert prepare.sqlite_version_and_hash(root)[1].encode() in license_bytes
     with pytest.raises(FileExistsError):
         prepare.package_zip(root, binary, first, version, "maci0/phobos")
+
+
+def test_workflow_actions_are_sha_pinned_and_release_assets_attested() -> None:
+    # Every third-party action must be pinned to a full commit SHA: a
+    # floating @vN tag can be retargeted upstream and would execute
+    # unreviewed code in CI (the publish job holds contents:write).
+    # The attestation subject list must cover every asset named on the
+    # `gh release create` line, or that asset ships unattested.
+    root = prepare.project_root(Path(__file__).resolve())
+    workflow = (root / ".github/workflows/ci.yml").read_text()
+    setup = (root / ".github/actions/setup/action.yml").read_text()
+    for text in (workflow, setup):
+        for ref in re.findall(r"uses:\s*(\S+)", text):
+            if ref.startswith("./"):
+                continue  # local composite action, in-tree
+            name, _, pin = ref.partition("@")
+            assert re.fullmatch(
+                r"[0-9a-f]{40}", pin
+            ), f"action {name} is not pinned to a full commit SHA: {ref}"
+    create = next(line for line in workflow.splitlines() if "gh release create" in line)
+    shipped = set(re.findall(r"\.scratch/bundle/(\S+)", create))
+    subjects = set(
+        re.findall(
+            r"\.scratch/bundle/(\S+)",
+            workflow.split("subject-path: |", 1)[1],
+        )
+    )
+    assert (
+        shipped <= subjects
+    ), f"release assets shipped unattested: {sorted(shipped - subjects)}"
