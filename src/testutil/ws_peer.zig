@@ -1,9 +1,9 @@
 //! Minimal scripted WebSocket peer for tests.
 //!
 //! Accepts one upgrade, sends `payload` as one text frame, then drains until
-//! the peer closes. Best-effort: any failure ends it. Lives in `util` (not
-//! `testutil`) so shipped components' test sections depend only on leaf
-//! modules, not on the test harness that imports `app`/`server`.
+//! the peer closes. Best-effort: any failure ends it. Test-only: shipped
+//! code must not depend on it (it lives in `testutil`, not `util`, so the
+//! shipped binary never links a test peer).
 const std = @import("std");
 const Io = std.Io;
 const net = std.Io.net;

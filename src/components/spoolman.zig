@@ -50,7 +50,6 @@ const ws_client_mod = @import("ws_client.zig");
 const http_get = @import("http_get.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 const host_mod = @import("../util/host.zig");
-const ws_peer = @import("../util/ws_peer.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -1119,6 +1118,7 @@ const NullBus = struct {
 };
 
 const MemStore = @import("../testutil/mem_store.zig").MemStore;
+const ws_peer = @import("../testutil/ws_peer.zig");
 
 fn makeCtx(alloc: std.mem.Allocator, mem: *MemStore, nb: *NullBus) !SpoolmanCtx {
     return SpoolmanCtx.init(alloc, mem.dataStore(), &nb.bus);
