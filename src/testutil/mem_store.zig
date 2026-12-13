@@ -7,10 +7,16 @@
 //! backends), and reads return a deep copy (matching the backends'
 //! per-get decode). The
 //! `writes` counter and `fail_reads`/`fail_writes` switches let tests
-//! assert write counts and inject backend errors.
+//! assert write counts and inject backend errors. `read_error` /
+//! `write_error` / `delete_error` inject a specific `ds.Error`;
+//! `namespace_override` replaces the `getNamespace` result.
 const std = @import("std");
 const ds = @import("../store/datastore.zig");
 const jv = @import("../json/value.zig");
+
+fn lessThanStr(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
 
 pub const MemNamespace = struct {
     name: []const u8,
@@ -32,6 +38,10 @@ pub const MemStore = struct {
     writes: usize = 0,
     fail_writes: bool = false,
     fail_reads: bool = false,
+    read_error: ?ds.Error = null,
+    write_error: ?ds.Error = null,
+    delete_error: ?ds.Error = null,
+    namespace_override: ?std.json.Value = null,
 
     pub fn init(alloc: std.mem.Allocator) MemStore {
         return .{ .alloc = alloc };
@@ -56,27 +66,42 @@ pub const MemStore = struct {
         return null;
     }
 
+    pub fn getStored(self: *MemStore, ns: []const u8, key: []const u8) ?std.json.Value {
+        const n = self.getNs(ns) orelse return null;
+        return n.data.get(key);
+    }
+
+    pub fn storedContains(self: *MemStore, ns: []const u8, key: []const u8) bool {
+        const n = self.getNs(ns) orelse return false;
+        return n.data.contains(key);
+    }
+
     pub fn getOrCreateNs(self: *MemStore, name: []const u8) !*MemNamespace {
         if (self.getNs(name)) |n| return n;
-        try self.namespaces.append(self.alloc, .{ .name = try self.alloc.dupe(u8, name) });
+        const owned_name = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned_name);
+        try self.namespaces.append(self.alloc, .{ .name = owned_name });
         return &self.namespaces.items[self.namespaces.items.len - 1];
     }
 
     fn put(self: *MemStore, ns_name: []const u8, key: []const u8, value: std.json.Value) !void {
         const ns = try self.getOrCreateNs(ns_name);
+        if (ns.data.getPtr(key)) |existing| {
+            const owned_value = try jv.deepCopy(self.alloc, value);
+            jv.free(self.alloc, existing.*);
+            existing.* = owned_value;
+            return;
+        }
+        const owned_key = try self.alloc.dupe(u8, key);
+        errdefer self.alloc.free(owned_key);
         const owned_value = try jv.deepCopy(self.alloc, value);
         errdefer jv.free(self.alloc, owned_value);
-        const gop = try ns.data.getOrPut(self.alloc, key);
-        if (gop.found_existing) {
-            jv.free(self.alloc, gop.value_ptr.*);
-        } else {
-            gop.key_ptr.* = try self.alloc.dupe(u8, key);
-        }
-        gop.value_ptr.* = owned_value;
+        try ns.data.put(self.alloc, owned_key, owned_value);
     }
 
     fn vtGetItem(ctx: *anyopaque, arena: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key) ds.Error!?std.json.Value {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
+        if (self.read_error) |err| return err;
         if (self.fail_reads) return ds.Error.BackendError;
         const n = self.getNs(ns) orelse return null;
         const stored = n.data.get(request_key.dotted) orelse return null;
@@ -88,6 +113,7 @@ pub const MemStore = struct {
 
     fn vtInsertItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
+        if (self.write_error) |err| return err;
         if (self.fail_writes) return ds.Error.BackendError;
         self.put(ns, request_key.dotted, value) catch return ds.Error.OutOfMemory;
         self.writes += 1;
@@ -95,18 +121,25 @@ pub const MemStore = struct {
 
     fn vtUpdateItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
+        if (self.write_error) |err| return err;
+        if (self.fail_writes) return ds.Error.BackendError;
         const n = self.getNs(ns) orelse return ds.Error.NamespaceNotFound;
         if (!n.data.contains(request_key.dotted)) return ds.Error.KeyNotFound;
         self.put(ns, request_key.dotted, value) catch return ds.Error.OutOfMemory;
         self.writes += 1;
     }
 
-    fn vtDeleteItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key) ds.Error!std.json.Value {
+    fn vtDeleteItem(ctx: *anyopaque, arena: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key) ds.Error!std.json.Value {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
+        if (self.delete_error) |err| return err;
+        if (self.read_error) |err| return err;
         const n = self.getNs(ns) orelse return ds.Error.KeyNotFound;
-        const removed = n.data.fetchRemove(request_key.dotted) orelse return ds.Error.KeyNotFound;
-        defer self.alloc.free(removed.key);
-        return removed.value;
+        const stored = n.data.get(request_key.dotted) orelse return ds.Error.KeyNotFound;
+        const copy = jv.deepCopy(arena, stored) catch return ds.Error.OutOfMemory;
+        const gone = n.data.fetchRemove(request_key.dotted).?;
+        self.alloc.free(gone.key);
+        jv.free(self.alloc, gone.value);
+        return copy;
     }
 
     fn vtListNamespaces(ctx: *anyopaque, arena: std.mem.Allocator) ds.Error![][]const u8 {
@@ -115,11 +148,7 @@ pub const MemStore = struct {
         for (self.namespaces.items) |*n| out.append(arena, n.name) catch return ds.Error.OutOfMemory;
         // Sorted to match both real backends (sqlite ORDER BY, file sort):
         // insertion order here would otherwise drift test expectations.
-        std.mem.sort([]const u8, out.items, {}, struct {
-            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.lessThan(u8, x, y);
-            }
-        }.lessThan);
+        std.mem.sort([]const u8, out.items, {}, lessThanStr);
         return out.toOwnedSlice(arena) catch return ds.Error.OutOfMemory;
     }
 
@@ -162,6 +191,8 @@ pub const MemStore = struct {
 
     fn vtGetNamespace(ctx: *anyopaque, arena: std.mem.Allocator, ns: [:0]const u8) ds.Error!std.json.Value {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
+        if (self.read_error) |err| return err;
+        if (self.namespace_override) |value| return jv.deepCopy(arena, value) catch return ds.Error.OutOfMemory;
         const n = self.getNs(ns) orelse return .{ .object = .empty };
         var obj: std.json.ObjectMap = .empty;
         var it = n.data.iterator();

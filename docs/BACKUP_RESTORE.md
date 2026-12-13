@@ -57,7 +57,7 @@ Everything phobos writes lives under one data directory (`-d`, default
   just the backup's success. Retention is by
   backup count on this disk only — copy backups off the printer to
   keep them longer, to survive disk loss, or to keep a point-in-time
-  copy an attacker with API access cannot delete. ⚠️ **Retention
+  copy an attacker with API access cannot delete. **Retention
   counts every file in `backup/database/`, including copies you place
   there yourself**: a manually copied backup left in that directory
   will be pruned once 10 newer backups exist. Keep long-lived copies
@@ -168,7 +168,7 @@ instead removes the next-oldest files, so afterwards **copy the
 restore source and the pre-restore snapshot out of
 `backup/database/` immediately** — they will be pruned by subsequent
 backups. To undo a bad restore, restore the `pre_restore_backup` file
-the same way. ⚠️ The pre-restore snapshot is the undo path for a bad
+the same way. The pre-restore snapshot is the undo path for a bad
 restore, but it is a file in the **same directory, on the same disk,
 under the same credentials** as the data it protects: an attacker or
 fat-finger delete of `backup/database/` removes live database,

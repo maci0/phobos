@@ -1831,98 +1831,7 @@ const testing = std.testing;
 
 // --- In-memory store (no real backend) ---
 
-const MemStore = struct {
-    alloc: std.mem.Allocator,
-    map: std.StringHashMapUnmanaged(std.json.Value) = .{},
-    read_error: ?ds.Error = null,
-    write_error: ?ds.Error = null,
-    delete_error: ?ds.Error = null,
-    namespace_override: ?std.json.Value = null,
-    writes: usize = 0,
-
-    fn init(alloc: std.mem.Allocator) MemStore {
-        return .{ .alloc = alloc };
-    }
-    fn deinit(self: *MemStore) void {
-        var it = self.map.iterator();
-        while (it.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
-            jv.free(self.alloc, entry.value_ptr.*);
-        }
-        self.map.deinit(self.alloc);
-    }
-    fn vtGetItem(ctx: *anyopaque, arena: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key) ds.Error!?std.json.Value {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.read_error) |err| return err;
-        return if (self.map.get(key)) |value| try jv.deepCopy(arena, value) else null;
-    }
-    fn vtInsertItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.write_error) |err| return err;
-        const owned_key = try self.alloc.dupe(u8, key);
-        errdefer self.alloc.free(owned_key);
-        const owned_value = try jv.deepCopy(self.alloc, value);
-        errdefer jv.free(self.alloc, owned_value);
-        const gop = try self.map.getOrPut(self.alloc, owned_key);
-        if (gop.found_existing) {
-            self.alloc.free(gop.key_ptr.*);
-            jv.free(self.alloc, gop.value_ptr.*);
-        }
-        gop.key_ptr.* = owned_key;
-        gop.value_ptr.* = owned_value;
-        self.writes += 1;
-    }
-    fn vtUpdateItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
-        // Mirror vtInsertItem above, but require an existing key like the
-        // real backends and src/testutil/mem_store.zig vtUpdateItem.
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.write_error) |err| return err;
-        const existing = self.map.getPtr(key) orelse return error.KeyNotFound;
-        const owned_value = try jv.deepCopy(self.alloc, value);
-        errdefer jv.free(self.alloc, owned_value);
-        jv.free(self.alloc, existing.*);
-        existing.* = owned_value;
-        self.writes += 1;
-    }
-    fn vtDeleteItem(ctx: *anyopaque, arena: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key) ds.Error!std.json.Value {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.delete_error) |err| return err;
-        const removed = try jv.deepCopy(arena, self.map.get(key) orelse return error.KeyNotFound);
-        if (self.map.fetchRemove(key)) |kv| {
-            self.alloc.free(kv.key);
-            jv.free(self.alloc, kv.value);
-            return removed;
-        }
-        unreachable;
-    }
-    fn vtListNamespaces(_: *anyopaque, arena: std.mem.Allocator) ds.Error![][]const u8 {
-        return arena.alloc([]const u8, 0);
-    }
-    fn vtGetNamespace(ctx: *anyopaque, arena: std.mem.Allocator, _: [:0]const u8) ds.Error!std.json.Value {
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.read_error) |err| return err;
-        if (self.namespace_override) |value| return jv.deepCopy(arena, value);
-        var obj: std.json.ObjectMap = .empty;
-        var it = self.map.iterator();
-        while (it.next()) |entry| try obj.put(arena, entry.key_ptr.*, entry.value_ptr.*);
-        return jv.deepCopy(arena, .{ .object = obj });
-    }
-    const vtable: ds.VTable = .{
-        .getItem = vtGetItem,
-        .insertItem = vtInsertItem,
-        .updateItem = vtUpdateItem,
-        .deleteItem = vtDeleteItem,
-        .listNamespaces = vtListNamespaces,
-        .getNamespace = vtGetNamespace,
-    };
-    fn dataStore(self: *MemStore) DataStore {
-        return .{ .ctx = self, .vtable = &vtable };
-    }
-};
+const MemStore = @import("../testutil/mem_store.zig").MemStore;
 
 fn mkCtx(alloc: std.mem.Allocator, mem: *MemStore) !AuthCtx {
     return AuthCtx.init(alloc, testing.io, mem.dataStore(), "http://test:7125");
@@ -1938,8 +1847,9 @@ test "MemStore vtUpdateItem mirrors insert and requires an existing key" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
-    try testing.expectError(error.KeyNotFound, store.updateItem(aa, "sec", "missing", .{ .integer = 1 }));
+    try testing.expectError(error.NamespaceNotFound, store.updateItem(aa, "sec", "missing", .{ .integer = 1 }));
     try store.insertItem(aa, "sec", "k", .{ .integer = 1 });
+    try testing.expectError(error.KeyNotFound, store.updateItem(aa, "sec", "missing", .{ .integer = 1 }));
     const writes_before = mem.writes;
     try store.updateItem(aa, "sec", "k", .{ .integer = 2 });
     try testing.expectEqual(writes_before + 1, mem.writes);
@@ -1984,7 +1894,7 @@ test "auth startup propagates store failures without replacing persisted credent
     mem.write_error = error.BackendError;
     var existing = try mkCtx(testing.allocator, &mem);
     defer existing.deinit();
-    try testing.expect(validateApiKey(&existing, mem.map.get(api_user).?.object.get("password").?.string));
+    try testing.expect(validateApiKey(&existing, mem.getStored(user_namespace, api_user).?.object.get("password").?.string));
 }
 
 test "auth startup refuses corrupt namespaces and user records" {
@@ -2028,7 +1938,7 @@ test "auth mutations preserve credentials when persistence fails" {
         if (operation == .login) _ = try handleLogout(&ctx, identity, a);
         const old_key = ctx.api_key;
         const before = try std.json.Stringify.valueAlloc(a, try ctx.users.getPtr("alice").?.toDbValue(a), .{});
-        const persisted = try std.json.Stringify.valueAlloc(a, mem.map.get("alice").?, .{});
+        const persisted = try std.json.Stringify.valueAlloc(a, mem.getStored(user_namespace, "alice").?, .{});
         mem.write_error = error.BackendError;
         mem.delete_error = error.BackendError;
         const result = switch (operation) {
@@ -2043,9 +1953,9 @@ test "auth mutations preserve credentials when persistence fails" {
         try testing.expectEqualSlices(u8, &old_key, &ctx.api_key);
         try testing.expect(validateApiKey(&ctx, &old_key));
         try testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, try ctx.users.getPtr("alice").?.toDbValue(a), .{}));
-        try testing.expectEqualStrings(persisted, try std.json.Stringify.valueAlloc(a, mem.map.get("alice").?, .{}));
+        try testing.expectEqualStrings(persisted, try std.json.Stringify.valueAlloc(a, mem.getStored(user_namespace, "alice").?, .{}));
         try testing.expect(!ctx.users.contains("bob"));
-        try testing.expect(!mem.map.contains("bob"));
+        try testing.expect(!mem.storedContains(user_namespace, "bob"));
         if (operation != .login) try testing.expectEqualStrings("alice", validateJwt(&ctx, a, token).?);
     }
 }
@@ -2063,11 +1973,11 @@ test "auth startup and API-key rotation clean up every allocation failure" {
             const result = handlePostApiKey(&ctx, .null, arena.allocator()) catch |err| {
                 try testing.expectEqualSlices(u8, &old_key, &ctx.api_key);
                 try testing.expect(validateApiKey(&ctx, &old_key));
-                try testing.expectEqualStrings(&old_key, mem.map.get(api_user).?.object.get("password").?.string);
+                try testing.expectEqualStrings(&old_key, mem.getStored(user_namespace, api_user).?.object.get("password").?.string);
                 return err;
             };
             try testing.expectEqualStrings(&ctx.api_key, result.string);
-            try testing.expectEqualStrings(&ctx.api_key, mem.map.get(api_user).?.object.get("password").?.string);
+            try testing.expectEqualStrings(&ctx.api_key, mem.getStored(user_namespace, api_user).?.object.get("password").?.string);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
@@ -2110,12 +2020,12 @@ test "auth creation remains absent after every allocation failure before persist
             const params = try mkParams(a, "{\"username\":\"alice\",\"password\":\"secret\"}");
             _ = handleUserPost(&ctx, params, a) catch |err| {
                 try testing.expect(!ctx.users.contains("alice"));
-                try testing.expect(!mem.map.contains("alice"));
+                try testing.expect(!mem.storedContains(user_namespace, "alice"));
                 try testing.expectEqual(@as(usize, 1), mem.writes);
                 return err;
             };
             try testing.expect(ctx.users.contains("alice"));
-            try testing.expect(mem.map.contains("alice"));
+            try testing.expect(mem.storedContains(user_namespace, "alice"));
             try testing.expectEqual(@as(usize, 2), mem.writes);
         }
     };

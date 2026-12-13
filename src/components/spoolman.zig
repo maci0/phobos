@@ -983,7 +983,6 @@ pub fn handleSetActiveSpool(ctx_ptr: *anyopaque, params: std.json.Value, _: std.
 
 const tmp_path = @import("../testutil/tmp_path.zig");
 const testing = std.testing;
-const ds_mod = @import("../store/datastore.zig");
 const Core = @import("../server/core.zig").Core;
 const connections_mod = @import("../server/connections.zig");
 
@@ -1004,68 +1003,7 @@ const NullBus = struct {
     }
 };
 
-// Minimal memory-backed DataStore for unit tests.
-const MemStore = struct {
-    alloc: std.mem.Allocator,
-    data: std.StringHashMap(std.json.Value),
-    writes: usize = 0,
-    fail_writes: bool = false,
-    fail_reads: bool = false,
-
-    fn init(alloc: std.mem.Allocator) MemStore {
-        return .{ .alloc = alloc, .data = std.StringHashMap(std.json.Value).init(alloc) };
-    }
-
-    fn deinit(self: *MemStore) void {
-        self.data.deinit();
-    }
-
-    fn vtGetItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key) ds_mod.Error!?std.json.Value {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.fail_reads) return error.BackendError;
-        return self.data.get(key);
-    }
-
-    fn vtInsertItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds_mod.Error!void {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.fail_writes) return error.BackendError;
-        self.data.put(key, value) catch return ds_mod.Error.OutOfMemory;
-        self.writes += 1;
-    }
-
-    fn vtUpdateItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds_mod.Error!void {
-        const key = request_key.dotted;
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        self.data.put(key, value) catch return ds_mod.Error.OutOfMemory;
-    }
-
-    fn vtDeleteItem(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds_mod.Error!std.json.Value {
-        return ds_mod.Error.KeyNotFound;
-    }
-
-    fn vtListNamespaces(_: *anyopaque, arena: std.mem.Allocator) ds_mod.Error![][]const u8 {
-        return arena.alloc([]const u8, 0);
-    }
-
-    fn vtGetNamespace(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8) ds_mod.Error!std.json.Value {
-        return .{ .object = .empty };
-    }
-
-    const vtable: ds_mod.VTable = .{
-        .getItem = vtGetItem,
-        .insertItem = vtInsertItem,
-        .updateItem = vtUpdateItem,
-        .deleteItem = vtDeleteItem,
-        .listNamespaces = vtListNamespaces,
-        .getNamespace = vtGetNamespace,
-    };
-
-    fn dataStore(self: *MemStore) DataStore {
-        return .{ .ctx = self, .vtable = &vtable };
-    }
-};
+const MemStore = @import("../testutil/mem_store.zig").MemStore;
 
 fn makeCtx(alloc: std.mem.Allocator, mem: *MemStore, nb: *NullBus) !SpoolmanCtx {
     return SpoolmanCtx.init(alloc, mem.dataStore(), &nb.bus);
@@ -1596,9 +1534,9 @@ test "Spoolman initialization rejects unreadable or corrupt persisted selection"
     mem.fail_reads = true;
     try testing.expectError(error.BackendError, makeCtx(testing.allocator, &mem, &nb));
     mem.fail_reads = false;
-    try mem.data.put(active_spool_key, .{ .string = "bad" });
+    try mem.dataStore().insertItem(testing.allocator, db_namespace, active_spool_key, .{ .string = "bad" });
     try testing.expectError(error.InvalidSpoolId, makeCtx(testing.allocator, &mem, &nb));
-    try mem.data.put(active_spool_key, .{ .integer = 17 });
+    try mem.dataStore().insertItem(testing.allocator, db_namespace, active_spool_key, .{ .integer = 17 });
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
     try testing.expectEqual(@as(?i64, 17), ctx.getSpoolId());
@@ -1623,7 +1561,7 @@ test "fuzz Spoolman persisted selection accepts only integer or null" {
                 3 => .{ .bool = true },
                 else => .{ .float = 1.0 },
             };
-            try mem.data.put(active_spool_key, value);
+            try mem.dataStore().insertItem(a, db_namespace, active_spool_key, value);
             if (value == .integer or value == .null) {
                 var ctx = try makeCtx(a, &mem, &nb);
                 defer ctx.deinit();
