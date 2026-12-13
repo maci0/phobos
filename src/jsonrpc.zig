@@ -215,6 +215,18 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         // in a proxy/subscription body, oversized MQTT subscription names):
         // the same 400 as InvalidParams, not a 500.
         error.InvalidStatusObjects, error.InvalidTopic, error.InvalidUtf8 => .{ .bad_request, "Invalid params" },
+        // Client-caused conflicts/validation from component handlers that
+        // reach errorReply directly (timelapse render/settings/backup,
+        // database backup paths, sensor/power/wled lookups, cancelled
+        // upstream waits): 409 like Conflict/PrinterBusy/PreflightRejected,
+        // 400 like InvalidParams, or 408 for a cancelled wait — never
+        // a generic 500 for a client mistake. Timelapse internals that are
+        // not the client's bytes (camera/ffmpeg) stay 502.
+        error.PrinterNotIdle, error.PathAlreadyExists, error.UploadChanged => .{ .conflict, "Conflict" },
+        error.InvalidPath, error.InvalidSnapshot, error.InvalidValue, error.InvalidUuid => .{ .bad_request, "Invalid params" },
+        error.AccessDenied => .{ .forbidden, "Forbidden" },
+        error.Canceled => .{ .request_timeout, "Request Canceled" },
+        error.CameraOffline, error.PreviewFailed, error.InvalidTimeFormat => .{ .bad_gateway, "Bad Gateway" },
         // Update preflight (service verification) refused before any git ran:
         // the request conflicts with current server state, like
         // UpdateRefusedPrinting.
@@ -1184,6 +1196,22 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidTopic, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidUtf8, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AppriseNotAvailable, .null, a)).status);
+    // Timelapse/database/sensor client-caused errors align with their
+    // sibling statuses instead of a generic 500: render-while-printing and
+    // name collisions conflict (409), bad paths/values are 400, a cancelled
+    // upstream wait is 408, camera/ffmpeg are 502.
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.PrinterNotIdle, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.PathAlreadyExists, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.UploadChanged, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidPath, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidSnapshot, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidValue, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidUuid, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.forbidden, (try errorReply(error.AccessDenied, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.request_timeout, (try errorReply(error.Canceled, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.CameraOffline, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.PreviewFailed, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_gateway, (try errorReply(error.InvalidTimeFormat, .null, a)).status);
     // Duplicate-resource creation conflicts with current state (409), like
     // PreflightRejected/PrinterBusy — not a malformed-request 400.
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.UserExists, .null, a)).status);
