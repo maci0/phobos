@@ -424,6 +424,14 @@ pub const WledCtx = struct {
         var names: std.ArrayList([]const u8) = .empty;
         var it = self.strips.keyIterator();
         while (it.next()) |k| names.append(a, a.dupe(u8, k.*) catch return) catch return;
+        // Sorted init order (DST): hash iteration would fire the per-strip
+        // device queries in capacity-history order, so a seeded run's
+        // network/log trace would not replay. Same pattern as handleStrips.
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
         for (names.items) |name| {
             if (self.init_stop.isSet()) return;
             const strip = self.findStrip(name) orelse continue;
@@ -1383,6 +1391,22 @@ test "failed startup strips remain pending and successful strips are not reset" 
     try testing.expect(!ctx.findStrip("good").?.on);
     ctx.stopInitialization();
     ctx.applyInitialStates();
+}
+
+test "applyInitialStates: every strip initializes exactly once in sorted walk (DST)" {
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(testing.io);
+    try ctx.addStrip(.{ .name = "zeta", .initial_preset = 3 });
+    try ctx.addStrip(.{ .name = "alpha", .initial_preset = 1 });
+    try ctx.addStrip(.{ .name = "mid", .initial_preset = 2 });
+    ctx.applyInitialStates();
+    for ([_][]const u8{ "alpha", "mid", "zeta" }) |name| {
+        const strip = ctx.findStrip(name).?;
+        try testing.expect(strip.initialized);
+        try testing.expectEqualStrings(name, strip.name);
+    }
+    try testing.expect(ctx.initializationComplete());
 }
 
 test "startup retries pending strips every two seconds for 120 seconds" {

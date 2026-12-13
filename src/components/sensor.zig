@@ -196,9 +196,24 @@ pub const Sensor = struct {
         var fresh = std.StringHashMap(f64).init(alloc);
         errdefer freeKeys(alloc, &fresh);
         try fresh.ensureTotalCapacity(@intCast(@min(values.count(), max_parameters)));
-        var it = values.iterator();
-        while (it.next()) |entry| {
-            const value: f64 = switch (entry.value_ptr.*) {
+        // Sorted keys (DST): walking the source ObjectMap in hash order
+        // makes which names survive the max_parameters cap below depend
+        // on insertion/capacity history, not the seed. Sorting first
+        // keeps the lexicographically-first names deterministically.
+        var sorted_keys: std.ArrayList([]const u8) = .empty;
+        defer sorted_keys.deinit(alloc);
+        {
+            var kit = values.iterator();
+            while (kit.next()) |entry| try sorted_keys.append(alloc, entry.key_ptr.*);
+        }
+        std.mem.sort([]const u8, sorted_keys.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+        for (sorted_keys.items) |key| {
+            const lookup = values.get(key) orelse continue;
+            const value: f64 = switch (lookup) {
                 .float => |v| v,
                 .integer => |v| @floatFromInt(v),
                 else => continue,
@@ -206,15 +221,15 @@ pub const Sensor = struct {
             if (!std.math.isFinite(value)) continue;
             if (fresh.count() >= max_parameters) break;
             if (same_alloc) {
-                if (self.last_measurements.getKey(entry.key_ptr.*)) |existing| {
+                if (self.last_measurements.getKey(key)) |existing| {
                     fresh.putAssumeCapacity(existing, value);
                     continue;
                 }
             }
-            if (!self.history.contains(entry.key_ptr.*) and self.history.count() >= max_parameters) continue;
-            const key = try alloc.dupe(u8, entry.key_ptr.*);
-            errdefer alloc.free(key);
-            fresh.putAssumeCapacity(key, value);
+            if (!self.history.contains(key) and self.history.count() >= max_parameters) continue;
+            const dup_key = try alloc.dupe(u8, key);
+            errdefer alloc.free(dup_key);
+            fresh.putAssumeCapacity(dup_key, value);
         }
         // Success: free old keys not adopted into fresh, then swap.
         if (same_alloc) {
@@ -1215,6 +1230,32 @@ test "replaceMeasurements failure preserves previous measurements" {
     // vtable, so this exercises the fresh-keys branch and its rollback.
     try testing.expectError(error.OutOfMemory, sensor.replaceMeasurements(failing.allocator(), values));
     try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
+}
+
+test "replaceMeasurements: cap keeps lexicographically-first names (DST)" {
+    const alloc = std.testing.allocator;
+    var ctx = testCtx(alloc);
+    defer ctx.deinit();
+    _ = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "env" });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var payload: std.Io.Writer.Allocating = .init(a);
+    defer payload.deinit();
+    try payload.writer.writeAll("{");
+    var i: usize = max_parameters + 1;
+    while (i > 0) {
+        i -= 1;
+        if (i != max_parameters) try payload.writer.writeAll(",");
+        try payload.writer.print("\"p{d:0>3}\":{d}", .{ i, i });
+    }
+    try payload.writer.writeAll("}");
+    ctx.ingestMqttMessage("env", payload.written(), a);
+    const sensor = ctx.findSensor("env").?;
+    try testing.expectEqual(@as(usize, max_parameters), sensor.last_measurements.count());
+    try testing.expectEqual(@as(f64, 0), sensor.last_measurements.get("p000").?);
+    try testing.expectEqual(@as(f64, 63), sensor.last_measurements.get("p063").?);
+    try testing.expect(sensor.last_measurements.get("p064") == null);
 }
 
 test "MQTT readings replace the previous message and wait for the sampling tick" {

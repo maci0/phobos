@@ -1352,7 +1352,12 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
         &.{ "systemctl", "show", "-p", "ActiveState,SubState", "--value" }
     else
         &.{ "supervisorctl", "status" };
-    const argv = try std.mem.concat(alloc, []const u8, &.{ prefix, ctx.services.keys() });
+    // Sorted names: argv order must match the positional reply blocks
+    // below, and hash iteration would assign each block to a different
+    // service run-to-run (DST replay leak, same as sortedServiceNames).
+    const names = try sortedServiceNames(ctx, alloc);
+    defer alloc.free(names);
+    const argv = try std.mem.concat(alloc, []const u8, &.{ prefix, names });
     defer alloc.free(argv);
     const result = ctx.runServiceCmd(alloc, argv, cmd_timeout_s) catch |err| {
         std.log.warn("service state refresh via '{s}' failed; keeping stored state: {s}", .{ argv[0], @errorName(err) });
@@ -1364,7 +1369,8 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
     // One "ActiveState\nSubState" block per service, separated by a blank
     // line. Moonraker splits on "\n\n".
     var svc_blocks = std.mem.splitSequence(u8, std.mem.trim(u8, result.stdout, "\r\n"), svcSeparator(provider, result.stdout));
-    for (ctx.services.keys(), ctx.services.values()) |name, *entry| {
+    for (names) |name| {
+        const entry = ctx.services.getPtr(name).?;
         const block = svc_blocks.next() orelse break;
         const active, const sub = if (provider == .supervisord) supervisorState(block) else state: {
             var lines = std.mem.splitScalar(u8, block, '\n');
@@ -3551,6 +3557,55 @@ test "service handlers: start/stop/restart update state; disallowed names refuse
     try testing.expect(c.services.get("history") == null);
 }
 
+test "refreshServiceStates: argv and reply blocks pair in sorted order (DST)" {
+    // systemctl show returns one block per argv service, positionally.
+    // Pairing those blocks to hash-ordered map entries would assign each
+    // service another's state run-to-run; the mock replies in argv order
+    // with a distinct state per slot so a mis-pairing is caught exactly.
+    const Runner = struct {
+        argv_log: std.ArrayList([]const u8) = .empty,
+        fn run(raw: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !MachineCtx.RunCmdResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, argv[0], "systemctl") and argv.len > 1 and std.mem.eql(u8, argv[1], "list-units")) {
+                return .{ .stdout = try alloc.dupe(u8, "moonraker.service loaded active running\nklipper.service loaded active running\ncrowsnest.service loaded active running\n"), .stderr = &.{} };
+            }
+            // systemctl show -p ActiveState,SubState --value <names...>
+            try testing.expectEqualStrings("show", argv[1]);
+            for (argv[5..]) |name| try self.argv_log.append(alloc, try alloc.dupe(u8, name));
+            // Slot 0 active/running, slot 1 inactive/dead, slot 2 failed/failed.
+            const states = [_][]const u8{ "active\nrunning\n", "inactive\ndead\n", "failed\nfailed\n" };
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            for (argv[5..], 0..) |_, i| {
+                if (i > 0) try out.appendSlice(alloc, "\n");
+                try out.appendSlice(alloc, states[i]);
+            }
+            return .{ .stdout = try out.toOwnedSlice(alloc), .stderr = &.{} };
+        }
+    };
+    var runner: Runner = .{};
+    defer {
+        for (runner.argv_log.items) |name| testing.allocator.free(name);
+        runner.argv_log.deinit(testing.allocator);
+    }
+    var c: MachineCtx = .{ .gpa = testing.allocator, .clock_io = testing.io, .provider_name = "systemd_cli" };
+    defer c.deinit();
+    c.setRunCmdFn(Runner.run, &runner);
+    try c.pollServices(testing.allocator);
+    const want_names = [_][]const u8{ "crowsnest", "klipper", "moonraker" };
+    const want_states = [_][2][]const u8{ .{ "active", "running" }, .{ "inactive", "dead" }, .{ "failed", "failed" } };
+    try testing.expectEqual(want_names.len, runner.argv_log.items.len);
+    for (want_names, runner.argv_log.items) |want, got| try testing.expectEqualStrings(want, got);
+    for (want_names, want_states) |name, want| {
+        const entry = c.services.get(name).?;
+        try testing.expectEqualStrings(want[0], entry.active_state);
+        try testing.expectEqualStrings(want[1], entry.sub_state);
+    }
+    // Paired assertions: every argv name is a known service and every
+    // known service was queried exactly once.
+    try testing.expectEqual(want_names.len, c.services.count());
+}
+
 test "runCmd: delegates to mock when set, returns empty when no io" {
     const MockCtx = struct {
         captured_argv: ?[]const []const u8 = null,
@@ -3994,9 +4049,12 @@ test "service discovery: allowed systemd units only, discovered once" {
     try testing.expectEqualStrings("KlipperScreen", state_keys[0]);
     try testing.expectEqualStrings("klipper", state_keys[1]);
     try testing.expectEqualStrings("moonraker-2", state_keys[2]);
-    try testing.expectEqualStrings("running", state.object.get("klipper").?.object.get("sub_state").?.string);
-    try testing.expectEqualStrings("inactive", state.object.get("moonraker-2").?.object.get("active_state").?.string);
-    try testing.expectEqualStrings("failed", state.object.get("KlipperScreen").?.object.get("active_state").?.string);
+    // Sorted argv order is KlipperScreen, klipper, moonraker-2, so the
+    // mock's positional blocks (slot0=running, slot1=dead, slot2=failed)
+    // pair in that order — the pre-sort pairing was hash-dependent.
+    try testing.expectEqualStrings("running", state.object.get("KlipperScreen").?.object.get("sub_state").?.string);
+    try testing.expectEqualStrings("inactive", state.object.get("klipper").?.object.get("active_state").?.string);
+    try testing.expectEqualStrings("failed", state.object.get("moonraker-2").?.object.get("active_state").?.string);
     try testing.expect(state.object.get("sshd") == null);
 }
 
