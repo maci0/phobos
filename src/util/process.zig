@@ -107,7 +107,10 @@ fn runGroup(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOption
 /// Terminate the child's process group, escalating TERM -> KILL, then
 /// reap via `child.kill` (no-op if already waited). Best-effort: group
 /// signalling is unavailable off Linux, where `child.kill` alone applies.
-fn killGroup(io: std.Io, child: *std.process.Child, pid: std.posix.pid_t) void {
+/// Exported for callers that spawn directly (e.g. machine's password
+/// check) and must not orphan grandchildren the way a leader-only
+/// `child.kill` would; such callers spawn with `pgid = 0` on Linux.
+pub fn killGroup(io: std.Io, child: *std.process.Child, pid: std.posix.pid_t) void {
     if (!group_capable) {
         child.kill(io);
         return;

@@ -2104,13 +2104,19 @@ const sudo_list_argv = [_][]const u8{ "sudo", "-S", "-l" };
 /// a hung `sudo` must not wedge every handler behind it, so the stdout
 /// drain is raced against that deadline and the child is killed on expiry.
 fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) ?bool {
+    const group_capable = @import("builtin").os.tag == .linux;
     var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
+        // Own process group so a timeout kill reaches grandchildren
+        // (e.g. the command sudo runs), not just the leader — a
+        // survivor would hold stdout open and outlive the check.
+        .pgid = if (group_capable) 0 else null,
     }) catch return null;
-    defer child.kill(io);
+    const pid = child.id.?;
+    defer process.killGroup(io, &child, pid);
 
     // Write the password + newline to stdin, then close it so the command reads EOF.
     // A failed write/flush usually means the child already exited (e.g. it
@@ -2168,7 +2174,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
             // way the check is undetermined, never a verdict. Kill from here
             // so the drain task unblocks on EOF instead of outliving us.
             if (result) {} else |_| {}
-            child.kill(io);
+            process.killGroup(io, &child, pid);
             return null;
         },
     }
@@ -4561,6 +4567,33 @@ test "runPasswordCheck: a child that never exits is bounded, not a verdict" {
     // deadline this would block until it exits on its own.
     try testing.expectEqual(@as(?bool, null), runPasswordCheck(io, &.{ "sleep", "30" }, "x"));
     try testing.expect(start.untilNow(io).raw.toMilliseconds() < 20_000);
+}
+
+test "runPasswordCheck: timeout kills the whole process group, not just the child" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const marker = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(marker);
+    const script = try std.testing.allocator.print("sleep 30 & echo $! > {s}/gc_pid; wait", .{marker});
+    defer std.testing.allocator.free(script);
+    try testing.expectEqual(@as(?bool, null), runPasswordCheck(io, &.{ "sh", "-c", script }, "x"));
+    const pid_path = try std.testing.allocator.print("{s}/gc_pid", .{marker});
+    defer std.testing.allocator.free(pid_path);
+    var buf: [64]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(io, pid_path, &buf) catch return error.SkipZigTest;
+    const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n\r\t"), 10) catch return error.SkipZigTest;
+    var alive = true;
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        alive = pid > 0 and std.os.linux.kill(pid, @fromBackingInt(@intCast(0))) == 0;
+        if (!alive) break;
+        io.sleep(.fromMilliseconds(20), .awake) catch {};
+    }
+    try testing.expect(!alive);
 }
 
 test "sudo handlers never spawn when a command runner is installed" {
