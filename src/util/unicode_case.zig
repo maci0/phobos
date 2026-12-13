@@ -308,6 +308,16 @@ pub fn isWhitespace(cp: u21) bool {
     };
 }
 
+/// True for bidirectional formatting controls (bidi embeddings/overrides,
+/// isolates, directional marks, and U+FEFF): invisible in terminal and UI
+/// rendering, so they can spoof identity-bearing text (feed names, paths).
+pub fn isBidiControl(cp: u21) bool {
+    return switch (cp) {
+        0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069, 0xFEFF => true,
+        else => false,
+    };
+}
+
 /// Trim Unicode whitespace (Python `str.strip()` units), so a NO-BREAK SPACE
 /// or IDEOGRAPHIC SPACE around a value is not kept as part of it. Invalid
 /// bytes are not whitespace and delimit the trim.

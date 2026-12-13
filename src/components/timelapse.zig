@@ -1108,6 +1108,9 @@ fn validateExtraArguments(args: []const []const u8) !void {
         if (previous_is_filter and unsafeFilterValue(token)) return error.InvalidParams;
         previous_is_filter = false;
     }
+    // A value option left dangling at the end would consume the renderer's
+    // own `-f mp4` argv as its value, shifting the output filename.
+    if (expect_value) return error.InvalidParams;
 }
 
 /// API-origin filtergraphs may use only pure transform filters. A denylist
@@ -1568,6 +1571,10 @@ test "timelapse frame names, encoder arguments and filters reject malformed inpu
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf sendcmd=f=cmds")));
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf scale=640:480;movie=evil")));
     try validateExtraArguments(try extraArguments(a, "-vf scale=640:480,fps=fps=24,eq=brightness=0.1"));
+    // A dangling value option would consume the renderer's own `-f mp4`.
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-metadata")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf")));
+    try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-movflags")));
     try std.testing.expectError(error.InvalidParams, validate(.{ .pixelformat = "-i" }));
     try std.testing.expectError(error.InvalidParams, validate(.{ .pixelformat = "yuv440p10le" }));
 }

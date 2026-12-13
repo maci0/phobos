@@ -71,6 +71,29 @@ pub const max_feeds: usize = 64;
 /// from feeds that stop publishing (or drop their channel title) would
 /// otherwise accumulate in the datastore without bound.
 pub const max_entries: usize = 1024;
+/// A feed name is interpolated verbatim into the Moonlight URL
+/// (`/assets/<name>.xml`) and, in dev mode, into a local filename, so it
+/// must be a bare slug: Unicode letters/digits plus `-`, `_`, `.`, never
+/// empty, `.`/`..`, or containing `/`, `\`, `?`, `#`, `%`, controls, or
+/// spaces. Without this an authenticated caller can steer the daemon's
+/// periodic fetches to arbitrary paths on the Moonlight host (and, in dev
+/// mode, arbitrary `*.xml` reads under the announcements folder).
+pub fn validFeedName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    // ASCII URL/path structure, controls, and bidi controls can never
+    // appear in a slug; other non-ASCII text (letters such as the tested
+    // "café") stays allowed verbatim in the path/filename.
+    if (std.mem.findAny(u8, name, "/\\?#% \t\r\n\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") != null) return false;
+    if (!std.unicode.utf8ValidateSlice(name)) return false;
+    var view = std.unicode.Utf8View.init(name) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (unicode_case.isBidiControl(cp)) return false;
+        if (cp >= 0x80 and cp <= 0x9F) return false; // C1 controls
+    }
+    return true;
+}
 
 const PendingNotification = struct {
     deadline: i96,
@@ -274,7 +297,7 @@ pub const AnnouncementsCtx = struct {
     /// Add a configured subscription. Built-in and existing names are left as they are.
     /// Does not fetch the feed.
     pub fn addSubscription(self: *AnnouncementsCtx, name: []const u8) !void {
-        if (name.len == 0) return;
+        if (name.len == 0 or !validFeedName(name)) return;
         // Full Unicode lower (as in handlePostFeed): ASCII-only folding left
         // "CAFÉ" configured but "café" stored, so hasFeed/dedup missed.
         const owned = try unicode_case.lower(self.gpa, name);
@@ -306,6 +329,14 @@ pub const AnnouncementsCtx = struct {
         const downloads = try arena.alloc(Download, names.len);
         const urls = try arena.alloc([]const u8, names.len);
         for (downloads, urls, names) |*d, *url, name| {
+            // Defense in depth: names loaded from the store/config are
+            // re-validated before interpolation into the fetch URL; an
+            // invalid legacy name is skipped, never fetched.
+            if (!validFeedName(name)) {
+                d.* = .{ .name = try arena.dupe(u8, name) };
+                url.* = "";
+                continue;
+            }
             d.* = .{ .name = try arena.dupe(u8, name), .etag = try self.loadEtag(arena, name) };
             url.* = try arena.print(MOONLIGHT_BASE_URL ++ "/assets/{s}.xml", .{name});
         }
@@ -313,7 +344,7 @@ pub const AnnouncementsCtx = struct {
             self.bus.core.unlock(io);
             defer self.bus.core.lock(io);
             for (downloads, urls) |*d, url| {
-                if (self.refresh_stop.isSet()) break;
+                if (url.len == 0 or self.refresh_stop.isSet()) break;
                 d.fetch(arena, io, url, FETCH_TIMEOUT);
             }
         }
@@ -932,6 +963,7 @@ pub fn handlePostFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     // Normalize to lowercase (matches announcements.py `name.lower()`);
     // full Unicode mapping so non-ASCII names fold like Python's.
     const name = try unicode_case.lower(alloc, try webreq.required([]const u8, params, "name"));
+    if (!validFeedName(name)) return error.InvalidParams;
 
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "feed", .{ .string = name });
@@ -1290,6 +1322,16 @@ test "handlePostFeed: adds new feed" {
     try testing.expectEqualStrings("myapp", result.object.get("feed").?.string);
     try testing.expectEqualStrings("added", result.object.get("action").?.string);
     try testing.expect(ctx.hasFeed("myapp"));
+    // URL/path-structure names are rejected, never stored or fetched.
+    for ([_][]const u8{ "../../etc/passwd", "a/b", "x?admin=1", "x#frag", "a b", "a%2fb", "..", ".", "", "a\\b" }) |bad| {
+        const bad_params = try mkParams(a, try std.fmt.allocPrint(a, "{{\"name\":\"{s}\"}}", .{bad}));
+        try testing.expectError(error.InvalidParams, handlePostFeed(@ptrCast(&ctx), bad_params, a));
+        try testing.expect(!validFeedName(bad));
+    }
+    try testing.expect(validFeedName("fluidd"));
+    try testing.expect(validFeedName("my-app_2.0"));
+    try testing.expect(validFeedName("caf\u{e9}"));
+    try testing.expect(!validFeedName("evil\u{202e}name"));
 }
 
 test "handlePostFeed: stored feeds are capped" {

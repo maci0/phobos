@@ -301,12 +301,16 @@ pub const Ctx = struct {
         }
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
         defer client.deinit();
-        var request = try client.request(.GET, try std.Uri.parse(self.url), .{ .headers = http_get.identity_headers, .extra_headers = headers.items, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
+        // Validators ride `extra_headers` (the only tier stdlib emits);
+        // with validators present, redirects are not followed so they
+        // cannot leak to a cross-origin target (a 3xx fails as HttpStatus).
+        const has_validator = headers.items.len != 0;
+        var request = try client.request(.GET, try std.Uri.parse(self.url), .{ .headers = http_get.identity_headers, .extra_headers = headers.items, .keep_alive = false, .redirect_behavior = if (has_validator) .unhandled else @fromBackingInt(3) });
         defer request.deinit();
         request.accept_encoding = http_get.identity_only;
         try request.sendBodiless();
         var redirect_buffer: [8192]u8 = undefined;
-        var response = try request.receiveHead(&redirect_buffer);
+        var response = try request.receiveHead(if (has_validator) &.{} else &redirect_buffer);
         if (response.head.status == .not_modified) {
             if (!conditional) return error.InvalidNotModified;
             return;

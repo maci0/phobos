@@ -85,16 +85,19 @@ pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, max_byt
 
 /// `requestToWriter` plus GitHub rate-limit capture from the response head.
 pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []const u8, payload: ?[]const u8, headers: []const http.Header, writer: *Io.Writer, rate_out: ?*RateLimit) !http.Status {
+    // Caller headers (e.g. a device-template Authorization) travel in
+    // `extra_headers`, the only tier stdlib 0.17.1 actually emits in
+    // `sendHead` (`privileged_headers` is stripped on redirect but never
+    // written). Stdlib keeps `extra_headers` across cross-domain
+    // redirects, so when headers are present, redirects are not followed:
+    // the 3xx status is returned and the headers never reach a new origin.
+    // Header-less requests (release downloads) keep auto-redirects.
+    const follow_redirects = payload == null and headers.len == 0;
     var req = try client.request(method, try std.Uri.parse(url), .{
         .headers = identity_headers,
-        // Caller headers go in the privileged tier: stdlib keeps
-        // `extra_headers` across cross-domain redirects, which would
-        // leak e.g. a device-template Authorization header to an
-        // attacker origin after a 3xx. Privileged headers are stripped
-        // on cross-domain redirect (and kept same-domain).
-        .privileged_headers = headers,
+        .extra_headers = headers,
         .keep_alive = false,
-        .redirect_behavior = if (payload == null) @fromBackingInt(3) else .unhandled,
+        .redirect_behavior = if (follow_redirects) @fromBackingInt(3) else .unhandled,
     });
     defer req.deinit();
     req.accept_encoding = identity_only;
@@ -106,7 +109,7 @@ pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []con
         try req.connection.?.flush();
     } else try req.sendBodiless();
     var redirect_buf: [8192]u8 = undefined;
-    var response = try req.receiveHead(if (payload == null) &redirect_buf else &.{});
+    var response = try req.receiveHead(if (follow_redirects) &redirect_buf else &.{});
     if (rate_out) |out| out.capture(&response.head);
     var transfer_buf: [1024]u8 = undefined;
     _ = response.reader(&transfer_buf).streamRemaining(writer) catch |err| switch (err) {
@@ -152,13 +155,17 @@ pub fn getConditional(
         extra = extra_storage[0..1];
     }
 
-    var req = try client.request(.GET, uri, .{ .headers = identity_headers, .extra_headers = extra, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
+    // Send validators via `extra_headers` (the only tier stdlib emits);
+    // when validators are present, do not follow redirects so they can
+    // never leak to a cross-origin target — a 3xx is returned as-is.
+    const has_validator = extra.len != 0;
+    var req = try client.request(.GET, uri, .{ .headers = identity_headers, .extra_headers = extra, .keep_alive = false, .redirect_behavior = if (has_validator) .unhandled else @fromBackingInt(3) });
     defer req.deinit();
     req.accept_encoding = identity_only;
     try req.sendBodiless();
 
     var redirect_buf: [8192]u8 = undefined;
-    var response = try req.receiveHead(&redirect_buf);
+    var response = try req.receiveHead(if (has_validator) &.{} else &redirect_buf);
 
     const status: u16 = @backingInt(response.head.status);
 
@@ -380,6 +387,54 @@ test "requestToWriter streams a bounded response through the native request API"
     try done.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expectEqual(http.Status.ok, try fetching.await(aio));
     try testing.expectEqualStrings("hello", writer.buffered());
+}
+
+test "requestToWriter sends caller headers and does not follow redirects with them" {
+    const Task = struct {
+        fn run(client: *http.Client, url: []const u8, writer: *Io.Writer, done: *Io.Event) !http.Status {
+            defer done.set(client.io);
+            const hdrs = [_]http.Header{.{ .name = "Authorization", .value = "Bearer test-token" }};
+            return requestToWriter(client, .GET, url, null, &hdrs, writer);
+        }
+    };
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const aio = threaded.io();
+    const Srv = struct {
+        fn serve(server: *net.Server, io: Io, seen: *std.atomic.Value(bool)) void {
+            const stream = server.accept(io) catch return;
+            defer stream.close(io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(io, &rbuf);
+            while (true) {
+                const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                if (line.len <= 2) break;
+                if (std.mem.find(u8, line, "Bearer test-token") != null) seen.store(true, .release);
+            }
+            var wbuf: [256]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            w.interface.print("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{}) catch return;
+            w.interface.flush() catch return;
+        }
+    };
+    var srv = try EtagServer.bind(aio);
+    defer srv.deinit();
+    var seen: std.atomic.Value(bool) = .init(false);
+    var serving = try aio.concurrent(Srv.serve, .{ &srv.server, aio, &seen });
+    defer serving.cancel(aio);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{srv.port()});
+    var buffer: [16]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    var client: http.Client = .{ .allocator = std.heap.smp_allocator, .io = aio };
+    defer client.deinit();
+    var done: Io.Event = .unset;
+    var fetching = try aio.concurrent(Task.run, .{ &client, url, &writer, &done });
+    defer _ = fetching.cancel(aio) catch {};
+    try done.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    serving.await(aio);
+    try testing.expect(seen.load(.acquire));
+    try testing.expectEqual(http.Status.found, try fetching.await(aio));
 }
 
 test "fuzz RateLimit capture: remote headers never crash and fields match trimmed decimal parse" {

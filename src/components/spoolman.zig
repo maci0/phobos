@@ -757,6 +757,18 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     const use_v2 = ((try webreq.optional(bool, params, "use_v2_response")) orelse false);
     if (body != null and method == .GET) return error.InvalidParams;
     if (!std.mem.startsWith(u8, path, "/v1/")) return error.InvalidParams;
+    // Stay under the upstream `/api/v1/` prefix: reject `..` path segments
+    // (literal or %-encoded), backslashes, fragments/query smuggling in
+    // `path`, and control/space bytes that could smuggle headers. `..`
+    // inside the separate `query` value is data, not traversal.
+    {
+        for (path) |byte| if (byte <= 32 or byte == 127 or byte == '\\' or byte == '#' or byte == '?') return error.InvalidParams;
+        var segments = std.mem.splitScalar(u8, path, '/');
+        while (segments.next()) |segment| {
+            if (std.mem.eql(u8, segment, "..") or std.ascii.eqlIgnoreCase(segment, "%2e%2e") or std.ascii.eqlIgnoreCase(segment, ".%2e") or std.ascii.eqlIgnoreCase(segment, "%2e.")) return error.InvalidParams;
+        }
+        if (query) |q| for (q) |byte| if (byte <= 32 or byte == 127 or byte == '\\' or byte == '#') return error.InvalidParams;
+    }
     if (body) |b| if (jv.exceedsDepth(b, jv.max_value_depth)) return error.InvalidParams;
 
     if (!c.connected()) return errNotAvailable(alloc, use_v2);
