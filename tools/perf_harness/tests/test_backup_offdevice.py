@@ -21,7 +21,6 @@ def _run(
     key_mode: int = 0o600,
     use_file: bool = True,
     datadir: Path | None = None,
-    capture_tar: bool = False,
     datadir_defaults: bool = True,
     secrets_file: Path | None = None,
     secrets_file_missing: bool = False,
@@ -171,7 +170,7 @@ def test_datadir_bundle_covers_logs_devfeeds_and_secrets_once(
     (datadir / ".moonraker.uuid").write_text("u\n")
     (datadir / ("moonraker." + "asvc")).write_text("s\n")
     (datadir / ("moonraker." + "secrets")).write_text("sec\n")
-    result, _ = _run(tmp_path, datadir=datadir, capture_tar=True)
+    result, _ = _run(tmp_path, datadir=datadir)
     assert result.returncode == 0, result.stderr
     capdir = tmp_path / "captured"
     tars = sorted(capdir.glob("files-*.tar"))
@@ -203,7 +202,7 @@ def test_datadir_bundle_includes_timelapse_renders_and_usb_cache(
         f.write_text("x")
     # Mid-print capture frames are ephemeral and must stay out.
     (datadir / "timelapse" / "frame000001.jpg").write_text("x")
-    result, _ = _run(tmp_path, datadir=datadir, capture_tar=True)
+    result, _ = _run(tmp_path, datadir=datadir)
     assert result.returncode == 0, result.stderr
     tars = sorted((tmp_path / "captured").glob("files-*.tar"))
     assert len(tars) == 1
@@ -221,9 +220,7 @@ def test_datadir_bundle_missing_gcodes_warns_but_succeeds(
     datadir = tmp_path / "datadir"
     (datadir / "config").mkdir(parents=True)
     (datadir / "config" / "moonraker.conf").write_text("x")
-    result, _ = _run(
-        tmp_path, datadir=datadir, capture_tar=True, datadir_defaults=False
-    )
+    result, _ = _run(tmp_path, datadir=datadir, datadir_defaults=False)
     assert result.returncode == 0, result.stderr
     assert "warning" in result.stderr
     assert "gcodes" in result.stderr
@@ -272,7 +269,6 @@ def test_secrets_override_outside_datadir_is_bundled(tmp_path: Path) -> None:
     result, _ = _run(
         tmp_path,
         datadir=datadir,
-        capture_tar=True,
         datadir_defaults=False,
         secrets_file=override,
     )
@@ -304,9 +300,7 @@ def test_missing_config_fails_before_any_upload(tmp_path: Path) -> None:
     datadir = tmp_path / "datadir"
     (datadir / "gcodes").mkdir(parents=True)
     (datadir / "gcodes" / "a.gcode").write_text("x")
-    result, _ = _run(
-        tmp_path, datadir=datadir, capture_tar=True, datadir_defaults=False
-    )
+    result, _ = _run(tmp_path, datadir=datadir, datadir_defaults=False)
     assert result.returncode != 0
     assert "config missing" in result.stderr
     assert not list((tmp_path / "captured").glob("files-*.tar"))
@@ -320,9 +314,7 @@ def test_symlinked_config_root_is_dereferenced(tmp_path: Path) -> None:
     datadir = tmp_path / "datadir"
     datadir.mkdir(parents=True)
     (datadir / "config").symlink_to(real_cfg, target_is_directory=True)
-    result, _ = _run(
-        tmp_path, datadir=datadir, capture_tar=True, datadir_defaults=False
-    )
+    result, _ = _run(tmp_path, datadir=datadir, datadir_defaults=False)
     assert result.returncode == 0, result.stderr
     tars = sorted((tmp_path / "captured").glob("files-*.tar"))
     assert len(tars) == 1

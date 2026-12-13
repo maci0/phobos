@@ -518,7 +518,7 @@ uv run --locked ty check --error-on-warning "${PYTHON_TY_FILES[@]}"
 step_start "Ruff (proven-clean categories on the ty-only tree)"
 # A, PIE, PLC (minus PLC0415: deferred imports in conformance/replay.py
 # retry loops), W, RET, LOG, G, FA, PGH, PLE, PLW, PYI, TC, TRY004,
-# TRY201, ARG, DTZ, ERA, FIX, FLY, Q, TID, AIR, NPY, T10, YTT, EXE, B
+# TRY201, ARG, DTZ, ERA, FIX, FLY, Q, TID, AIR, FURB, NPY, RSE, T10, YTT, EXE, B
 # (bugbear, incl. B039/B904/B905), TRY300, TRY301, TRY400, TRY401, RUF012, UP, PERF,
 # SIM, C4, I, E702, E1, E7, C41, ISC, ICN, N, PT, S (minus the six
 # per-file-ignored rules below) and RUF are proven clean on the full
@@ -532,7 +532,7 @@ step_start "Ruff (proven-clean categories on the ty-only tree)"
 # legacy long lines incl. 311-char generated-table rows) but is
 # enforced on PYTHON_LINT_FILES via pyproject.toml, so new linted
 # files cannot introduce long lines.
-uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,TRY300,TRY301,TRY400,TRY401,B,B039,RUF012,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,NPY,T10,YTT,EXE,UP,PERF,SIM,C4,I,E702,E1,E7,C41,ISC,ICN,N,PT,S,RUF --ignore PLC0415,S101,S603,S607,S108,S110,S311 "${PYTHON_TY_FILES[@]}"
+uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,TRY300,TRY301,TRY400,TRY401,B,B039,RUF012,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,FURB,NPY,RSE,T10,YTT,EXE,UP,PERF,SIM,C4,I,E702,E1,E7,C41,ISC,ICN,N,PT,S,RUF --ignore PLC0415,S101,S603,S607,S108,S110,S311 "${PYTHON_TY_FILES[@]}"
 
 step_start "every Python file is linted, typed or named uncovered"
 # PYTHON_LINT_FILES / PYTHON_TY_FILES above are hand-kept root lists: a
