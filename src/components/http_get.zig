@@ -547,3 +547,74 @@ test "fuzz getConditional response: malformed remote replies stay bounded" {
         }
     }.run, .{});
 }
+
+// Counterpart for downloadToFile (update archive fetch): no fuzz test
+// reached it, so its max_bytes cap, require_nonempty Empty path and
+// HttpStatus handling over a hostile Content-Length/chunked-like reply
+// were unverified. Cap is small in the harness so truncation is cheap;
+// invariants: success implies written bytes == returned size <= cap and
+// (nonempty required => size > 0); a TooLarge reply never reports success.
+test "fuzz downloadToFile response: hostile replies stay within the byte cap" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const io = testing.io;
+            var seed: [48]u8 = undefined;
+            smith.bytesWithHash(&seed, 0);
+            const statuses = [_]u16{ 200, 201, 204, 301, 304, 404, 500 };
+            const status = statuses[seed[0] % statuses.len];
+            const cap: usize = 64;
+            // Declared length may lie: under, at, over the cap, or absent
+            // via a mismatched body the server actually sends.
+            const declared_choices = [_]usize{ 0, 1, cap, cap + 1, 4096 };
+            const declared = declared_choices[seed[1] % declared_choices.len];
+            const body_len = @as(usize, seed[2]) % 129;
+            var body_raw: [128]u8 = undefined;
+            smith.bytesWithHash(&body_raw, 2);
+            const body = body_raw[0..body_len];
+            const require_nonempty = seed[3] % 2 == 0;
+            const Evil = struct {
+                fn serve(server: *net.Server, aio: Io, code: u16, declared_len: usize, payload: []const u8) void {
+                    const stream = server.accept(aio) catch return;
+                    defer stream.close(aio);
+                    var rbuf: [4096]u8 = undefined;
+                    var r = stream.reader(aio, &rbuf);
+                    while (true) {
+                        const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                        if (line.len <= 2) break;
+                    }
+                    var wbuf: [512]u8 = undefined;
+                    var w = stream.writer(aio, &wbuf);
+                    w.interface.print("HTTP/1.1 {d} X\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ code, declared_len }) catch return;
+                    w.interface.writeAll(payload) catch return;
+                    w.interface.flush() catch return;
+                }
+            };
+            var srv = try EtagServer.bind(io);
+            defer srv.deinit();
+            var serving = try io.concurrent(Evil.serve, .{ &srv.server, io, status, declared, body });
+            defer serving.cancel(io);
+            var url_buf: [96]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/dl", .{srv.port()});
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var out_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const out_rel = try @import("../testutil/tmp_path.zig").path(&out_path, &tmp, "out.bin");
+            var file = try std.Io.Dir.cwd().createFile(io, out_rel, .{});
+            defer file.close(io);
+            defer std.Io.Dir.cwd().deleteFile(io, out_rel) catch {};
+            const size = downloadToFile(io, testing.allocator, url, cap, file, require_nonempty) catch |err| switch (err) {
+                error.HttpStatus, error.TooLarge, error.Empty, error.ReadFailed, error.ConnectionResetByPeer, error.HttpContentEncodingUnsupported => {
+                    serving.await(io);
+                    return;
+                },
+                else => |e| return e,
+            };
+            defer serving.await(io);
+            try testing.expect(size <= cap);
+            if (require_nonempty) try testing.expect(size > 0);
+            const written = try std.Io.Dir.cwd().readFileAlloc(io, out_rel, testing.allocator, .limited(cap + 1));
+            defer testing.allocator.free(written);
+            try testing.expectEqual(size, written.len);
+        }
+    }.run, .{});
+}

@@ -885,3 +885,56 @@ test "fuzz parse: structure-aware mutations of a valid feed preserve invariants"
         }
     }.run, .{});
 }
+
+test "fuzz transcodeDeclaredLatin1: declared Latin-1/cp1252 bodies yield loss-free valid UTF-8 or reject" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const seeds = [_][]const u8{
+                "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss><channel><title>caf\xe9 \x93x\x94</title></channel></rss>",
+                "<?xml version='1.0' encoding='windows-1252'?><rss><channel><title>\x93caf\xe9\x94 \x85\x80</title></channel></rss>",
+                "<?xml version=\"1.0\" encoding=\"cp1252\"?><rss><channel><title>\x81</title></channel></rss>",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss><channel><title>plain</title></channel></rss>",
+            };
+            const seed = seeds[smith.valueWithHash(u8, 0) % seeds.len];
+            var buf: [256]u8 = undefined;
+            @memcpy(buf[0..seed.len], seed);
+            const spans = smith.valueRangeAtMostWithHash(u8, 0, 6, 1);
+            for (0..spans) |i| {
+                const at = smith.valueRangeAtMostWithHash(u16, 0, @intCast(seed.len - 1), @intCast(10 + i * 2));
+                const span_len = smith.valueRangeAtMostWithHash(u8, 0, 10, @intCast(11 + i * 2));
+                const end = @min(seed.len, at + span_len);
+                smith.bytesWithHash(buf[at..end], @intCast(100 + i));
+            }
+            const input = buf[0..seed.len];
+            const owned = transcodeDeclaredLatin1(testing.allocator, input) catch |err| {
+                try testing.expectEqual(error.InvalidUtf8, err);
+                try testing.expectError(error.InvalidUtf8, parse(testing.allocator, input));
+                return;
+            };
+            if (owned) |out| {
+                defer testing.allocator.free(out);
+                try testing.expect(std.unicode.utf8ValidateSlice(out));
+                try testing.expect(out.len <= input.len * 3);
+                const feed = parse(testing.allocator, out) catch |err| {
+                    try testing.expectEqual(error.InvalidUtf8, err);
+                    return;
+                };
+                defer feed.deinit(testing.allocator);
+                try testing.expect(std.unicode.utf8ValidateSlice(feed.title));
+            } else {
+                const feed = parse(testing.allocator, input) catch |err| {
+                    try testing.expectEqual(error.InvalidUtf8, err);
+                    return;
+                };
+                defer feed.deinit(testing.allocator);
+                try testing.expect(std.unicode.utf8ValidateSlice(feed.title));
+                for (feed.items) |item| {
+                    inline for (@typeInfo(RssItem).@"struct".field_names) |field| {
+                        if (@TypeOf(@field(item, field)) == []const u8)
+                            try testing.expect(std.unicode.utf8ValidateSlice(@field(item, field)));
+                    }
+                }
+            }
+        }
+    }.run, .{});
+}
