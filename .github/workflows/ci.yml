@@ -276,10 +276,16 @@ jobs:
           # >2min skip rule's exception: cache-warm rebuild is cheap.
           repo_copy=$(mktemp -d .scratch/repro-src.XXXXXX)
           tar -cf - --exclude=./.git --exclude=./.scratch --exclude=./.venv --exclude=./.zig-cache --exclude=./zig-out . | (cd "$repo_copy" && tar -xf -)
-          (cd "$repo_copy" && TZ=Pacific/Kiritimati LC_ALL=C scripts/build-release.sh --output "$GITHUB_WORKSPACE/.scratch/release-repro" "$PROFILE" >/dev/null)
-          cmp ".scratch/release-artifacts/$asset" ".scratch/release-repro/$asset"
-          cmp .scratch/release-artifacts/SHA256SUMS .scratch/release-repro/SHA256SUMS
-          rm -rf -- "$repo_copy" .scratch/release-repro
+          # Output stays inside the copy's own .scratch (relative):
+          # build-release.sh requires --output below the checkout it
+          # runs from, so the original workspace path fails its
+          # containment check from inside the copy.
+          (cd "$repo_copy" && TZ=Pacific/Kiritimati LC_ALL=C scripts/build-release.sh --output .scratch/release-repro "$PROFILE" >/dev/null)
+          cp "$repo_copy/.scratch/release-repro/$asset" .scratch/release-repro-asset
+          cp "$repo_copy/.scratch/release-repro/SHA256SUMS" .scratch/release-repro-SHA256SUMS
+          cmp ".scratch/release-artifacts/$asset" .scratch/release-repro-asset
+          cmp .scratch/release-artifacts/SHA256SUMS .scratch/release-repro-SHA256SUMS
+          rm -rf -- "$repo_copy" .scratch/release-repro-asset .scratch/release-repro-SHA256SUMS
       # if: always(): a failed build must still upload its build log
       # (profiles/<profile>/build.log, written by build-release.sh
       # before it cats the log and exits non-zero). Without it the
