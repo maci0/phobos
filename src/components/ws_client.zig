@@ -11,6 +11,7 @@ const Io = std.Io;
 const tls_transport = @import("../util/tls.zig");
 
 const WebSocket = std.http.Server.WebSocket;
+const socket_deadline = @import("../util/socket_deadline.zig");
 pub const Opcode = WebSocket.Opcode;
 
 pub const Message = struct { opcode: Opcode, data: []u8 };
@@ -90,11 +91,17 @@ pub const WsClient = struct {
 
     /// Connect to `host:port` and complete the WS upgrade handshake for `path`.
     /// Heap-allocated (stable address; reader/writer hold pointers into it).
+    /// Unbounded; see `connectBounded` for a deadline covering the whole
+    /// connect + TLS + upgrade exchange.
     pub fn connect(gpa: std.mem.Allocator, io: Io, host: []const u8, port: u16, path: []const u8, tls_opts: ?tls_transport.Options) !*WsClient {
-        const stream = if (net.IpAddress.parse(host, port)) |ip|
-            try ip.connect(io, .{ .mode = .stream })
-        else |_|
-            try (try net.HostName.init(host)).connect(io, port, .{ .mode = .stream });
+        return connectBounded(gpa, io, .none, host, port, path, tls_opts);
+    }
+
+    pub fn connectBounded(gpa: std.mem.Allocator, io: Io, timeout: Io.Timeout, host: []const u8, port: u16, path: []const u8, tls_opts: ?tls_transport.Options) !*WsClient {
+        // One deadline covers the TCP connect, TLS, and WS upgrade. The
+        // connect itself races a concurrent task (threaded Io panics on a
+        // non-.none ConnectOptions.timeout, same as mqtt_client.connectTcp).
+        const stream = try connectTcp(io, timeout, host, port);
         errdefer stream.close(io);
 
         const rbuf = try gpa.alloc(u8, if (tls_opts == null) 8192 else 0);
@@ -113,12 +120,49 @@ pub const WsClient = struct {
             .wbuf = wbuf,
             .gpa = gpa,
         };
-        self.reader = stream.reader(io, self.rbuf);
-        self.writer = stream.writer(io, self.wbuf);
-        if (tls_opts) |opts| self.tls = try tls_transport.connect(gpa, io, stream, opts, .none);
+        // Bound the handshake exchange; rebound to plain io on success.
+        var handshake_deadline: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = timeout };
+        const handshake_io = handshake_deadline.io();
+        self.reader = stream.reader(handshake_io, self.rbuf);
+        self.writer = stream.writer(handshake_io, self.wbuf);
+        if (tls_opts) |opts| {
+            self.tls = try tls_transport.connect(gpa, io, stream, opts, timeout);
+            tls_transport.rebindIo(self.tls.?, handshake_io);
+        }
         errdefer if (self.tls) |t| tls_transport.deinit(gpa, t);
         try self.handshake(host, port, path);
+        self.reader.io = io;
+        self.writer.io = io;
+        if (self.tls) |t| tls_transport.rebindIo(t, io);
         return self;
+    }
+
+    fn connectTcp(io: Io, timeout: Io.Timeout, host: []const u8, port: u16) !net.Stream {
+        const connectOnce = struct {
+            fn run(aio: Io, h: []const u8, p: u16) !net.Stream {
+                return if (net.IpAddress.parse(h, p)) |ip|
+                    ip.connect(aio, .{ .mode = .stream })
+                else |_|
+                    (try net.HostName.init(h)).connect(aio, p, .{ .mode = .stream });
+            }
+        }.run;
+        if (timeout == .none) return connectOnce(io, host, port);
+        const Outcome = union(enum) { connected: anyerror!net.Stream, expired: Io.Cancelable!void };
+        var outcomes: [2]Outcome = undefined;
+        var select: Io.Select(Outcome) = .init(io, &outcomes);
+        defer while (select.cancel()) |outcome| switch (outcome) {
+            .connected => |result| if (result) |stream| stream.close(io) else |_| {},
+            .expired => {},
+        };
+        try select.concurrent(.connected, connectOnce, .{ io, host, port });
+        try select.concurrent(.expired, Io.Timeout.sleep, .{ timeout, io });
+        return switch (try select.await()) {
+            .connected => |result| result,
+            .expired => |result| blk: {
+                try result;
+                break :blk error.ConnectTimeout;
+            },
+        };
     }
 
     fn input(self: *WsClient) *Io.Reader {
@@ -552,4 +596,38 @@ test "WebSocket TLS verifies the server certificate and hostname" {
     const message = try ws.readMessage(testing.allocator);
     defer testing.allocator.free(message.data);
     try testing.expectEqualStrings("secure", message.data);
+}
+
+test "WsClient connectBounded fails when the peer stalls the WS upgrade" {
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    const Stall = struct {
+        fn run(s: *net.Server, aio: Io) void {
+            const stream = s.accept(aio) catch return;
+            defer stream.close(aio);
+            var never: Io.Event = .unset;
+            _ = never.wait(aio) catch {};
+        }
+    };
+    var peer = try io.concurrent(Stall.run, .{ &server, io });
+    defer peer.cancel(io);
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    const timeout: Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(150), .clock = .awake }) };
+    try testing.expectError(error.ReadFailed, WsClient.connectBounded(testing.allocator, io, timeout, "127.0.0.1", testServerPort(&server), "/", null));
+    try testing.expect(started.untilNow(io).raw.toMilliseconds() < 2_000);
+}
+
+test "fuzz WsClient connectBounded tolerates arbitrary hosts and paths" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var host: [32]u8 = undefined;
+            smith.bytesWithHash(&host, 0);
+            var path: [32]u8 = undefined;
+            smith.bytesWithHash(&path, 1);
+            _ = WsClient.connectBounded(testing.allocator, testing.io, .none, &host, 0, &path, null) catch {};
+        }
+    }.run, .{});
 }

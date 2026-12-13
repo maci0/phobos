@@ -319,8 +319,13 @@ pub const SpoolmanCtx = struct {
         const host = self.ws_host orelse return;
         const io = self.io orelse return;
         while (!self.ws_stop.isSet()) {
-            const w = ws_client_mod.WsClient.connect(self.gpa, io, host, self.ws_port, self.ws_path.?, if (self.ws_tls) .{ .host = host } else null) catch {
+            // Bounded like the HTTP proxy (proxy_timeout): an unbounded
+            // connect/handshake would wedge this supervisor thread past
+            // stopWs's join when the peer accepts then stalls.
+            const ws_timeout: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = proxy_timeout, .clock = .awake }) };
+            const w = ws_client_mod.WsClient.connectBounded(self.gpa, io, ws_timeout, host, self.ws_port, self.ws_path.?, if (self.ws_tls) .{ .host = host } else null) catch |err| {
                 if (self.ws_stop.isSet()) break;
+                std.debug.print("phobos: warning: Spoolman websocket connect to {s}:{d} failed, will reconnect: {}\n", .{ host, self.ws_port, err });
                 if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
                 backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
                 continue;

@@ -419,7 +419,10 @@ pub const MqttCtx = struct {
                 if (missed == 2) return;
             } else {
                 missed = 0;
-                client.ping() catch return;
+                client.ping() catch |err| {
+                    if (!self.reader_stop.isSet()) std.log.warn("mqtt keepalive ping failed: {s}", .{@errorName(err)});
+                    return;
+                };
             }
         }
     }
@@ -441,7 +444,14 @@ pub const MqttCtx = struct {
 
     fn runReader(self: *MqttCtx, client: *MqttClient) void {
         defer self.reader_done.set(self.io.?);
-        while (true) _ = client.readOne() catch return;
+        while (true) _ = client.readOne() catch |err| {
+            // A dead reader ends keepalive and the supervisor reconnects;
+            // log unexpected exits so a broker/protocol failure is diagnosable
+            // (supervisor already logs connect failures). Shutdown via
+            // reader_stop is expected and stays quiet.
+            if (!self.reader_stop.isSet()) std.log.warn("mqtt reader exited: {s}", .{@errorName(err)});
+            return;
+        };
     }
 
     /// MqttClient.on_publish (reader thread).
