@@ -83,10 +83,10 @@ zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-f
 zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-filter="parseBool"
 
 # Single file with no ../ imports in its transitive imports (no SQLite link, seconds not minutes). src/config/backend.zig is not single-file-capable; it imports ../util/unicode_case.zig.
-zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl src/jsonrpc.zig
-zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
-zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl src/json/value.zig
-zig test --cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "JSON copy cleans" src/json/value.zig
+zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl src/jsonrpc.zig
+zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
+zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl src/json/value.zig
+zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "JSON copy cleans" src/json/value.zig
 
 # API coverage gate (must stay at 100%)
 tools/coverage.sh

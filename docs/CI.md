@@ -105,7 +105,7 @@ retained for 14 days; the published GitHub release assets are the durable copy.
 versions via `uv.lock` and the pinned Zig). The remaining jobs need:
 
 ```sh
-uv sync --locked --python 3.12
+uv sync --locked --python 3.12.11
 scripts/test.sh Debug
 scripts/test.sh ReleaseSafe
 scripts/test.sh ReleaseFast
@@ -126,6 +126,6 @@ accept loop and WebSocket emitter. Blocking peers must make concurrent progress
 even on a two-core runner. The measurement smoke suite also checks that an EXIT
 trap triggered by a failure stops both owned children, including on Bash 5.2.
 
-When dependencies change, run `uv lock --python 3.12`, review the dependency
+When dependencies change, run `uv lock --python 3.12.11`, review the dependency
 and hash changes, and rerun the Python checks. Keep the Zig archive URL/hash,
 package minimum compiler and build-profile assumptions in step.

@@ -4,13 +4,6 @@
 # formatted timestamps in captures must not depend on the host locale.
 export LC_ALL=C
 export TZ=UTC
-# Derive a stable epoch from HEAD when unset (mirrors build-release.sh) so
-# timed builds do not embed wall-clock; sibling timing scripts pin LC_ALL/TZ
-# here rather than each repeating the exports.
-if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
-    SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
-    export SOURCE_DATE_EPOCH
-fi
 
 PERF_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 while [[ ! -f "$PERF_ROOT/build.zig.zon" ]]; do
@@ -18,6 +11,16 @@ while [[ ! -f "$PERF_ROOT/build.zig.zon" ]]; do
     PERF_ROOT=$(dirname -- "$PERF_ROOT")
 done
 cd -- "$PERF_ROOT" || exit
+# Derive a stable epoch from HEAD when unset (mirrors build-release.sh) so
+# timed builds do not embed wall-clock; sibling timing scripts pin LC_ALL/TZ
+# here rather than each repeating the exports. Resolved after cd (like
+# build-release.sh) so sourcing from another cwd reads this checkout's
+# HEAD, not whatever repo the caller happens to stand in.
+if [[ -z ${SOURCE_DATE_EPOCH:-} || $SOURCE_DATE_EPOCH == 0 ]]; then
+    SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
+    export SOURCE_DATE_EPOCH
+fi
+[[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]] || { echo "common.sh: SOURCE_DATE_EPOCH must be a non-negative integer (got '$SOURCE_DATE_EPOCH')" >&2; exit 1; }
 # Hermetic global cache (see scripts/build-release.sh): `zig build` in
 # 0.17.1 has no --global-cache-dir; timing builds must not read/write
 # the ambient ~/.cache/zig. Honor a caller-pinned XDG_CACHE_HOME.
