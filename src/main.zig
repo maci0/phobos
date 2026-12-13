@@ -244,7 +244,9 @@ const usage_text =
     \\
     \\Exit codes: 0 success (including --help and a one-shot output cut short
     \\by a closed pipe), 1 failure, 2 usage error. Full --help text goes to
-    \\stdout; errors go to stderr.
+    \\stdout; errors go to stderr. With --output json, the error is one JSON
+    \\object as the last line on stderr: {"error":{"kind":...,
+    \\"message":...,"hint":...}}.
     \\
     \\Docs and issues: https://github.com/maci0/phobos
     \\
@@ -453,7 +455,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
             cli.version = true;
         } else if (std.mem.eql(u8, a, "--dump-api")) {
             cli.dump_api = true;
-        } else if (std.mem.eql(u8, a, "schema")) {
+        } else if (std.mem.eql(u8, a, "schema") and !cli.schema) {
             cli.schema = true;
         } else if (cli.schema and a.len > 0 and a[0] != '-') {
             const separator: usize = @intFromBool(cli.filter_len != 0);
@@ -1395,7 +1397,12 @@ test "parseArgs rejects conflicting output modes" {
     // --help still wins over conflicts, and repeats of one mode are fine.
     try std.testing.expect(parseArgs(&.{ "--version", "--dump-api", "--help" }).failure == null);
     try std.testing.expect(parseArgs(&.{ "--version", "--version" }).failure == null);
-    try std.testing.expect(parseArgs(&.{ "schema", "schema" }).failure == null);
+    // A second `schema` is the command filter naming the schema command,
+    // not a repeat of the mode word: `phobos schema schema` selects it.
+    const schema_schema = parseArgs(&.{ "schema", "schema" });
+    try std.testing.expect(schema_schema.failure == null);
+    try std.testing.expect(schema_schema.cli.schema);
+    try std.testing.expectEqualStrings("schema", schema_schema.cli.schemaFilter());
 }
 
 test "broken pipe on one-shot output exits 0, serve does not" {
