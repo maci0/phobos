@@ -3,8 +3,7 @@
 //! Each live WS connection gets a monotonic `u64` id (Moonraker's `sc.uid`),
 //! handed out under the serialized `Core` so ids are globally ordered and
 //! distinct across all connection tasks. The registry tracks the set of active
-//! connections so a later notification bus can fan out to every client; for now
-//! it provides add / remove / count / iterate plus the id allocator.
+//! connections so the notification bus can fan out to every client.
 //!
 //! Thread-safety: all mutating and reading operations take the registry's own
 //! `Io.Mutex`. Connection ids use `Core.nextSeq` under the Core lock so ids

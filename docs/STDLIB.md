@@ -16,7 +16,7 @@ vendored libraries keep their upstream implementations.
 | TLS and certificate validation | `std.crypto.tls.Client` and `std.crypto.Certificate.Bundle` |
 | Clocks, deadlines and cancellation | `std.Io.Clock`, `Event`, `Future`, `operateTimeout` |
 | Secret entropy and cryptography | `io.randomSecure`, `std.crypto` |
-| Process arguments and execution | `std.mem.concat`, `std.process.run` and `std.Io.Select` cancellation, without shell interpolation |
+| Process arguments and execution | `std.mem.concat`, `util/process.zig` `run` over `std.process.spawn` with `std.Io.Select` cancellation, without shell interpolation |
 | Bounded temperature and G-code stores | `std.Deque.initCapacity` with eviction before `pushBackAssumeCapacity` |
 | Klippy message delimiters | `Reader.streamDelimiterLimit` and `Writer.writeByte` |
 | MQTT remaining lengths | `Reader.takeLeb128` and `Writer.writeLeb128`, with the four-byte MQTT limit |

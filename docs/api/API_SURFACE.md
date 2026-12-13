@@ -46,15 +46,15 @@ WebSocket / MQTT / Unix-socket), unless `transports` restricts it.
 
 **JSON-RPC method-name derivation** (`APIDefinition.create` in `moonraker/common.py`):
 
-- Drop leading `/`, replace `/` with `.` → e.g. `/server/files/list` → `server.files.list`.
+- Drop leading `/`, replace `/` with `.` → for example `/server/files/list` → `server.files.list`.
 - If the endpoint has **more than one** `RequestType`, the *last* path segment is
   prefixed per request type: `get_`/`post_`/`delete_`. One method per request type.
-  - e.g. `/server/files/directory` with `RequestType.all()` →
+  - For example, `/server/files/directory` with `RequestType.all()` →
     `server.files.get_directory`, `server.files.post_directory`,
     `server.files.delete_directory`.
-  - e.g. `/access/api_key` with GET|POST → `access.get_api_key`, `access.post_api_key`.
+  - For example, `/access/api_key` with GET|POST → `access.get_api_key`, `access.post_api_key`.
 - If the endpoint has exactly one request type, the name is the plain dotted path
-  (no prefix), e.g. `/server/files/list` → `server.files.list`.
+  (no prefix), for example `/server/files/list` → `server.files.list`.
 - `is_remote=True` (Klipper-proxied) endpoints are forced to `/printer/...`, accept
   GET|POST, and map to a single dotted method (no `get_`/`post_` prefixing).
 
@@ -73,7 +73,7 @@ JSON-RPC responses (`JsonRPC` in `moonraker/common.py`):
 - Error: `{"jsonrpc":"2.0","error":{"code":<int>,"message":<str>},"id":<id>}`.
 - Standard JSON-RPC error codes used: `-32600` Invalid Request, `-32601` Method not
   found, `-32602` Invalid params, `-32700` parse error, plus passthrough of internal
-  status codes (e.g. 400, 401, 403, 404, 503, 500).
+  status codes (for example 400, 401, 403, 404, 503, 500).
 
 ### 1.3 Fixed (non-`register_endpoint`) HTTP routes
 
@@ -552,12 +552,12 @@ with a `WebRequest`. The `APITransport` abstraction carries `transport_type` and
 | **WebSocket** | `GET /websocket` (`WebSocket` ← `BaseRemoteConnection`) | Bidirectional JSON-RPC; receives requests, pushes `notify_*`. Auth via query token / API key on the upgrade request. |
 | **Klippy bridge** | `GET /klippysocket` (`BridgeSocket`) | Raw passthrough to Klippy's Unix domain socket (not JSON-RPC-wrapped). |
 | **MQTT** | `mqtt.py` | Subscribes `<instance>/moonraker/api/request`, replies on `<instance>/moonraker/api/response`. Publishes status on `<instance>/moonraker/status`, klipper status `<instance>/klipper/status`, state `<instance>/klipper/state/*`. JSON-RPC envelope. `server.mqtt.publish`/`subscribe` are not exposed over the MQTT transport (redundant). |
-| **Unix socket** | local server socket | Internal/local JSON-RPC clients (e.g. `moonraker.sock`). Uses `INTERNAL`/socket transport through the same dispatcher. |
+| **Unix socket** | local server socket | Internal/local JSON-RPC clients (for example, `moonraker.sock`). Uses `INTERNAL`/socket transport through the same dispatcher. |
 | **INTERNAL** | `internal_transport` component | In-process callers; bypasses auth. |
 
 Notes:
 - `register_endpoint(transports=...)` controls which transports expose a given method.
-  WebSocket-only endpoints (e.g. `server.files.delete_file`, `connection.*`,
+  WebSocket-only endpoints (for example `server.files.delete_file`, `connection.*`,
   `server.websocket.id`, `server.connection.identify`) have no HTTP route.
 - HTTP-only endpoints (octoprint compat, zeroconf SSDP) have no JSON-RPC method.
 

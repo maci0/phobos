@@ -67,9 +67,9 @@ scripts/test.sh Debug
 zig build test -Dtest-filter="parseBool: true spellings"
 zig build test -Dtest-filter="parseBool"
 
-# Single file with no ../ imports in its transitive imports (no SQLite link, seconds not minutes)
-zig test -target x86_64-linux-musl src/config/backend.zig
-zig test -target x86_64-linux-musl --test-filter "parseBool: true" src/config/backend.zig
+# Single file with no ../ imports in its transitive imports (no SQLite link, seconds not minutes). src/config/backend.zig is not single-file-capable; it imports ../util/unicode_case.zig.
+zig test -target x86_64-linux-musl src/jsonrpc.zig
+zig test -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zig
 
 # API coverage gate (must stay at 100%)
 tools/coverage.sh
@@ -98,11 +98,12 @@ scripts/test.sh Debug
 
 `scripts/check.sh` reproduces CI's `checks` job locally in order: shellcheck,
 `zig fmt --check`, build-policy tests, SQLite hashes, Python tests,
-Ruff/Black/ty, perf-harness smoke, and both API-coverage gates (upstream and
-Forge-X) plus the generated-table check. CI additionally runs the Zig suite
-in ReleaseSafe/ReleaseFast and builds all eight release profiles; run
-`scripts/test.sh ReleaseSafe` and `scripts/build-release.sh` when your change
-touches build options or release profiles.
+Ruff/Black/ty, perf-harness smoke, backup-restore verification, and both
+API-coverage gates (upstream and Forge-X) plus the generated-table check.
+CI also runs the Zig suite in ReleaseSafe/ReleaseFast and builds all eight
+release profiles; run `scripts/test.sh ReleaseSafe` and
+`scripts/build-release.sh` when your change touches build options or release
+profiles.
 
 ## 5. Adding a component or changing behavior
 

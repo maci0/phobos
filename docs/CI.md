@@ -12,7 +12,7 @@ printer credentials and does not deploy to a printer.
   3.12 tooling uses `uv.lock`.
 - Formatting, build-policy tests, SQLite source hashes, Python tests and API
   registration/table checks must pass. Python lint/format checks cover the
-  maintained performance and release helpers, and `ty` additionally covers
+  maintained performance and release helpers, and `ty` also covers
   the scanner/conformance tree; scanner behavior is tested.
   The checks job installs the pinned Vegeta (`scripts/install-vegeta.sh`) so the
   loadtest body-draining test runs instead of skipping, and reports Python skip

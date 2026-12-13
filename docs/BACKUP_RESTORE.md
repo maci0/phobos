@@ -96,7 +96,7 @@ permissions and keep copies private.
 
 A SQLite restore first runs `PRAGMA integrity_check` on the attached
 backup and refuses a corrupt file before mutating anything. The
-operator verifier (`scripts/verify-backup-restore.sh`) additionally
+operator verifier (`scripts/verify-backup-restore.sh`) also
 refuses an empty backup (a SQLite store with zero `namespace_store`
 rows, or a file archive with zero records): an empty backup is not a
 usable restore point — take a fresh one instead. (The daemon itself

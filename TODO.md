@@ -17,9 +17,9 @@ response keys and error codes. `conformance/replay.py` holds the normalization
 rules and replays `conformance/golden/capture.json` against a running server.
 The captured stream depends on its component configuration and host hardware;
 it is not a portable proof of byte-identical behavior. The last recorded run
-for v0.2.0 passed 47/54 events: three component-list differences, two file-root
-normalization differences and two USB-device differences remained. These were
-also reproduced against v0.1.5; see the ledger for the capture conditions.
+for v0.8.0 passed 54/54 events against a fresh Moonraker `73e8d797660c`
+capture and the committed golden. An earlier v0.2.0 run passed 47/54 (see
+the ledger for the capture conditions and the remaining differences then).
 
 Run the full suites with `scripts/test.sh Debug` and
 `scripts/test.sh ReleaseSafe`; each builds and runs its exact artifact under
@@ -45,7 +45,8 @@ socket is absent. Test totals belong with the verified commit in
 - Optional component implementations stay available when registered, even when
   a particular Forge-X configuration does not load them.
 
-Release notes: [v0.1.1](docs/releases/v0.1.1.md),
+Release notes: [v0.1.0](docs/releases/v0.1.0.md),
+[v0.1.1](docs/releases/v0.1.1.md),
 [v0.1.2](docs/releases/v0.1.2.md), [v0.1.3](docs/releases/v0.1.3.md),
 [v0.1.4](docs/releases/v0.1.4.md), [v0.1.5](docs/releases/v0.1.5.md),
 [v0.2.0](docs/releases/v0.2.0.md), [v0.2.1](docs/releases/v0.2.1.md),
