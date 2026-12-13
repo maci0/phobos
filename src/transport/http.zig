@@ -1038,6 +1038,23 @@ const ByteRange = union(enum) {
     unsatisfiable,
     satisfiable: struct { start: u64, end: u64 },
 
+    /// Decimal digits only; saturates to u64 max on overflow (null if
+    /// a non-digit is present), so an overflowing start is past EOF and
+    /// an overflowing end/suffix clamps instead of reading as malformed.
+    fn parseDecimalSaturating(text: []const u8) ?u64 {
+        var value: u64 = 0;
+        for (text) |c| {
+            if (c < '0' or c > '9') return null;
+            const digit: u64 = c - '0';
+            if (value > (std.math.maxInt(u64) - digit) / 10) {
+                value = std.math.maxInt(u64);
+                continue;
+            }
+            value = value * 10 + digit;
+        }
+        return value;
+    }
+
     fn parse(value: []const u8, size: u64) ByteRange {
         const spec = std.mem.trim(u8, value, " \t");
         if (!std.mem.startsWith(u8, spec, "bytes=")) return .ignore;
@@ -1050,15 +1067,15 @@ const ByteRange = union(enum) {
         if (size == 0) return .unsatisfiable;
         if (first.len == 0) {
             // Suffix range: the last N bytes (N == 0 is unsatisfiable).
-            const n = std.fmt.parseInt(u64, last, 10) catch return .ignore;
+            const n = parseDecimalSaturating(last) orelse return .ignore;
             if (n == 0) return .unsatisfiable;
             const start = if (n >= size) @as(u64, 0) else size - n;
             return .{ .satisfiable = .{ .start = start, .end = size - 1 } };
         }
-        const start = std.fmt.parseInt(u64, first, 10) catch return .ignore;
+        const start = parseDecimalSaturating(first) orelse return .ignore;
         if (start >= size) return .unsatisfiable;
         const end = if (last.len == 0) size - 1 else blk: {
-            const e = std.fmt.parseInt(u64, last, 10) catch return .ignore;
+            const e = parseDecimalSaturating(last) orelse return .ignore;
             break :blk @min(e, size - 1);
         };
         if (end < start) return .unsatisfiable;
@@ -2509,6 +2526,14 @@ test "ByteRange.parse: single-range forms, suffix, unsatisfiable, ignored" {
     // A range covering the whole file still answers satisfiable (206): the
     // client asked for bytes, and Content-Range names them.
     try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 0, .end = 9 } }, ByteRange.parse("bytes=0-9", 10));
+    // Decimal overflow (>u64::max) must not be treated as malformed: an
+    // overflowing start is past EOF, an overflowing end/suffix clamps.
+    try T.expectEqual(ByteRange.unsatisfiable, ByteRange.parse("bytes=99999999999999999999-", 10));
+    try T.expectEqual(ByteRange.unsatisfiable, ByteRange.parse("bytes=99999999999999999999-99999999999999999999", 10));
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 9, .end = 9 } }, ByteRange.parse("bytes=9-99999999999999999999", 10));
+    try T.expectEqual(ByteRange{ .satisfiable = .{ .start = 0, .end = 9 } }, ByteRange.parse("bytes=-99999999999999999999", 10));
+    try T.expectEqual(ByteRange.ignore, ByteRange.parse("bytes=12a-", 10));
+    try T.expectEqual(ByteRange.ignore, ByteRange.parse("bytes=-12a", 10));
 }
 
 test "fuzz ByteRange.parse: arbitrary values stay in bounds" {

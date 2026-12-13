@@ -421,14 +421,24 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             std.log.warn("cannot coerce '{s}' to boolean — keeping string", .{s});
             return .{ .string = try alloc.dupe(u8, s) };
         } },
-        .integer => .{ .integer = if (!config_mod.validSeparators(s)) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseInt(i64, s, 10) catch |e| {
-            std.log.warn("cannot coerce '{s}' to integer: {} — keeping string", .{ s, e });
-            return .{ .string = try alloc.dupe(u8, s) };
-        } },
-        .float => .{ .float = if (!config_mod.validSeparators(s) or config_mod.isHexFloat(s)) return .{ .string = try alloc.dupe(u8, s) } else std.fmt.parseFloat(f64, s) catch |e| {
-            std.log.warn("cannot coerce '{s}' to float: {} — keeping string", .{ s, e });
-            return .{ .string = try alloc.dupe(u8, s) };
-        } },
+        .integer => blk: {
+            if (!config_mod.validSeparators(s)) return .{ .string = try alloc.dupe(u8, s) };
+            var buf: [256]u8 = undefined;
+            const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
+            break :blk .{ .integer = std.fmt.parseInt(i64, ascii, 10) catch |e| {
+                std.log.warn("cannot coerce '{s}' to integer: {} — keeping string", .{ s, e });
+                return .{ .string = try alloc.dupe(u8, s) };
+            } };
+        },
+        .float => blk: {
+            if (!config_mod.validSeparators(s) or config_mod.isHexFloat(s)) return .{ .string = try alloc.dupe(u8, s) };
+            var buf: [512]u8 = undefined;
+            const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
+            break :blk .{ .float = std.fmt.parseFloat(f64, ascii) catch |e| {
+                std.log.warn("cannot coerce '{s}' to float: {} — keeping string", .{ s, e });
+                return .{ .string = try alloc.dupe(u8, s) };
+            } };
+        },
         .null => .null,
         .string => .{ .string = try alloc.dupe(u8, s) },
         .array => |arr| {
@@ -815,6 +825,14 @@ test "fuzz_methods: buildServerConfig always serializes" {
             try std.testing.expectEqual(true, config_obj.get("announcements").?.object.get("enable_moonlight").?.bool);
         }
     }.run, .{});
+}
+
+test "coerceStringToValue: Unicode decimal digits coerce like Python int/float" {
+    const a = std.testing.allocator;
+    const i = try coerceStringToValue(a, "\u{661}\u{662}", .{ .integer = 0 });
+    try std.testing.expectEqual(@as(i64, 12), i.integer);
+    const f = try coerceStringToValue(a, "\u{ff11}.5", .{ .float = 0 });
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), f.float, 1e-9);
 }
 
 test "coerceStringToValue: newline list elements trim Unicode whitespace" {

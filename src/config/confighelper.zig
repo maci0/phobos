@@ -55,13 +55,36 @@ pub fn isHexFloat(text: []const u8) bool {
     return std.mem.findAny(u8, text, "xX") != null;
 }
 
-/// Python permits underscores only between decimal digits (int()/float());
-/// std.fmt.parseInt otherwise accepts runs like "1__0".
+/// Python permits underscores only between decimal digits (int()/float(),
+/// Nd digits included); std.fmt.parseInt otherwise accepts runs like "1__0".
 pub fn validSeparators(text: []const u8) bool {
-    var offset: usize = 0;
-    while (std.mem.findScalarPos(u8, text, offset, '_')) |at| {
-        if (at == 0 or at + 1 == text.len or !std.ascii.isDigit(text[at - 1]) or !std.ascii.isDigit(text[at + 1])) return false;
-        offset = at + 1;
+    var prev_digit = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = unicode_case.firstCodepointLen(text[i..]);
+        if (len == 0) {
+            prev_digit = false;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
+            prev_digit = false;
+            i += 1;
+            continue;
+        };
+        if (cp == '_') {
+            if (!prev_digit) return false;
+            const next_at = i + len;
+            if (next_at >= text.len) return false;
+            const nlen = unicode_case.firstCodepointLen(text[next_at..]);
+            if (nlen == 0) return false;
+            const ncp = std.unicode.utf8Decode(text[next_at..][0..nlen]) catch return false;
+            if (unicode_case.decimalDigit(ncp) == null) return false;
+            prev_digit = false;
+        } else {
+            prev_digit = unicode_case.decimalDigit(cp) != null;
+        }
+        i += len;
     }
     return true;
 }
@@ -430,7 +453,9 @@ pub const ConfigParser = struct {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
         const t = unicode_case.trim(raw);
         if (!validSeparators(t)) return ConfigError.InvalidValue;
-        return std.fmt.parseInt(i64, t, 10) catch ConfigError.InvalidValue;
+        var buf: [256]u8 = undefined;
+        const ascii = if (t.len <= buf.len) (unicode_case.asciiDigits(t, &buf) orelse t) else t;
+        return std.fmt.parseInt(i64, ascii, 10) catch ConfigError.InvalidValue;
     }
 
     pub fn getFloat(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!f64 {
@@ -438,7 +463,9 @@ pub const ConfigParser = struct {
         const t = unicode_case.trim(raw);
         if (!validSeparators(t)) return ConfigError.InvalidValue;
         if (isHexFloat(t)) return ConfigError.InvalidValue;
-        const value = std.fmt.parseFloat(f64, t) catch return ConfigError.InvalidValue;
+        var buf: [512]u8 = undefined;
+        const ascii = if (t.len <= buf.len) (unicode_case.asciiDigits(t, &buf) orelse t) else t;
+        const value = std.fmt.parseFloat(f64, ascii) catch return ConfigError.InvalidValue;
         if (!std.math.isFinite(value)) return ConfigError.InvalidValue;
         return value;
     }
@@ -1358,6 +1385,15 @@ test "getInt/getFloat: Python-invalid underscore and hex forms rejected" {
     try parser.parseString("[s]\na: 1_0\nb: 1_0.5\n", "test");
     try std.testing.expectEqual(@as(i64, 10), try parser.getInt("s", "a"));
     try std.testing.expectEqual(@as(f64, 10.5), try parser.getFloat("s", "b"));
+}
+
+test "getInt/getFloat: Unicode decimal digits and separators accepted like Python" {
+    var parser = ConfigParser.init(std.testing.allocator);
+    defer parser.deinit();
+    try parser.parseString("[s]\na: \u{661}\u{662}\nb: \u{661}_\u{662}.5\nc: \u{ff11}\u{ff12}\n", "test");
+    try std.testing.expectEqual(@as(i64, 12), try parser.getInt("s", "a"));
+    try std.testing.expectApproxEqAbs(@as(f64, 12.5), try parser.getFloat("s", "b"), 1e-9);
+    try std.testing.expectEqual(@as(i64, 12), try parser.getInt("s", "c"));
 }
 
 test "getInt/getFloat: Unicode whitespace around value accepted like Python" {
