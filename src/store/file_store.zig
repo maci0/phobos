@@ -57,7 +57,10 @@ pub const FileStore = struct {
     /// `<namespace>.json`, relative to the store directory. A namespace is
     /// request input, so a path separator or NUL is `InvalidKey`.
     fn fileName(arena: std.mem.Allocator, namespace: []const u8) Error![]const u8 {
-        if (std.mem.findAny(u8, namespace, "/\x00") != null) return Error.InvalidKey;
+        // Empty mirrors the SQLite CHECK(length(namespace) > 0); a
+        // backslash is a separator on Windows-hosted tooling reading
+        // the same directory, so reject it like '/'.
+        if (namespace.len == 0 or std.mem.findAny(u8, namespace, "/\\\x00") != null) return Error.InvalidKey;
         return arena.print("{s}.json", .{namespace});
     }
 
@@ -82,6 +85,11 @@ pub const FileStore = struct {
         var jw: json.Stringify = .{ .writer = &aw.writer };
         jw.write(json.Value{ .object = obj }) catch return Error.BackendError;
         const bytes = aw.written();
+        // Never publish a namespace this backend could not load back:
+        // load caps at max_file, so an over-cap file would brick every
+        // later op on the namespace with BackendError. Refuse here,
+        // before any temp file is created, leaving the old file intact.
+        if (bytes.len > max_file) return Error.BackendError;
 
         var pending = self.dir.createFileAtomic(self.io, fname, .{ .replace = true }) catch return Error.BackendError;
         defer pending.deinit(self.io);
@@ -648,6 +656,31 @@ test "FileStore: deleteAllHistoryJobs clears the namespace in one save" {
     try testing.expectEqual(@as(i64, 9), (try fs.getItem(a, "other", "k")).?.integer);
     // Idempotent on an already-empty namespace.
     try fs.dataStore().deleteAllHistoryJobs(a);
+}
+
+test "FileStore: empty and backslash namespaces rejected; over-cap save refused before write" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var fs = try FileStore.open(io, dir);
+    defer fs.deinit();
+    // Empty namespace mirrors the SQLite length CHECK; backslash is a
+    // path separator on some hosts reading the same directory.
+    try testing.expectError(Error.InvalidKey, fs.insertItem(a, "", "k", .{ .integer = 1 }));
+    try testing.expectError(Error.InvalidKey, fs.getItem(a, "", "k"));
+    try testing.expectError(Error.InvalidKey, fs.insertItem(a, "a\\b", "k", .{ .integer = 1 }));
+    // A namespace whose serialized form exceeds max_file (the load cap)
+    // must be refused at save time, not published unloadable: the prior
+    // value stays readable.
+    try fs.insertItem(a, "big", "k", .{ .string = "before" });
+    const huge = try a.alloc(u8, FileStore.max_file + 1024);
+    @memset(huge, 'x');
+    try testing.expectError(Error.BackendError, fs.insertItem(a, "big", "k", .{ .string = huge }));
+    try testing.expectEqualStrings("before", (try fs.getItem(a, "big", "k")).?.string);
 }
 
 test "fuzz FileStore restore: mutated archives never crash or mutate on error" {

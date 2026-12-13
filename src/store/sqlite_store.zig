@@ -148,12 +148,15 @@ pub const SqliteStore = struct {
             defer _ = c.sqlite3_finalize(stmt);
             if (c.sqlite3_step(stmt) != c.SQLITE_ROW) break :blk false;
             const sql = colTextRaw(stmt, 0) orelse break :blk false;
-            if (std.mem.containsAtLeast(u8, sql, 1, "CHECK") or std.mem.containsAtLeast(u8, sql, 1, "check") or std.mem.containsAtLeast(u8, sql, 1, "Check")) break :blk false;
-            // A wrong-shape table (restore tests/models recreate it) must
-            // not fail open: restoreDatabase refuses it later instead.
+            if (hasAllRecordChecks(sql)) break :blk false;
+            // Exact shape only: a wrong-shape table (restore tests/models
+            // recreate it, extra columns included) must not be rebuilt —
+            // the copy names only namespace/key/value, so rebuilding
+            // would silently drop every other column's data. Such tables
+            // skip the rebuild and restoreDatabase refuses them later.
             const cols = try tableColumnsIn(&self, "main", "namespace_store");
             defer freeColumnNames(cols);
-            break :blk containsStr(cols, "namespace") and containsStr(cols, "key") and containsStr(cols, "value");
+            break :blk cols.len == 3 and containsStr(cols, "namespace") and containsStr(cols, "key") and containsStr(cols, "value");
         };
         if (need_rebuild) {
             // Guarded copy: INSERT..SELECT with the CHECK predicates in
@@ -1125,6 +1128,27 @@ pub const SqliteStore = struct {
     fn containsStr(items: []const []const u8, needle: []const u8) bool {
         for (items) |it| if (std.mem.eql(u8, it, needle)) return true;
         return false;
+    }
+
+    fn containsCi(haystack: []const u8, needle_lower: []const u8) bool {
+        if (needle_lower.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle_lower.len <= haystack.len) : (i += 1) {
+            var ok = true;
+            for (needle_lower, 0..) |ch, j| {
+                if (std.ascii.toLower(haystack[i + j]) != ch) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
+    /// True when `sql` carries all three namespace_store length CHECKs.
+    fn hasAllRecordChecks(sql: []const u8) bool {
+        return containsCi(sql, "length(namespace)") and containsCi(sql, "length(key)") and containsCi(sql, "length(value)");
     }
 
     fn freeColumnNames(names: []const []const u8) void {
@@ -2416,6 +2440,63 @@ test "SqliteStore: CHECK rejects empty namespace/key/value; legacy table migrate
         defer arena.deinit();
         const a = arena.allocator();
         try testing.expectEqual(@as(usize, 1), (try s2.listNamespaces(a)).len);
+    }
+}
+
+test "SqliteStore: partial CHECK migrates; extra-column table is not rebuilt" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // Partial CHECK (only namespace length): key/value stay unchecked
+    // unless the rebuild fires, so the empty-key row must be dropped and
+    // all three CHECKs enforced afterwards.
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        var path_buf: [512]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
+        {
+            var legacy = try SqliteStore.open(io, path);
+            try legacy.execSql("DROP TABLE namespace_store;");
+            try legacy.execSql("CREATE TABLE namespace_store (namespace TEXT NOT NULL CHECK (length(namespace) > 0), key TEXT NOT NULL, value record NOT NULL, PRIMARY KEY (namespace, key));");
+            try legacy.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'717100000000000000');");
+            try legacy.execSql("INSERT INTO namespace_store VALUES ('demo','',x'00');");
+            legacy.deinit();
+        }
+        var s = try SqliteStore.open(io, path);
+        defer s.deinit();
+        try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('demo','',x'00');"));
+        try testing.expectError(Error.BackendError, s.execSql("INSERT INTO namespace_store VALUES ('demo','k2',x'');"));
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try testing.expectEqual(@as(i64, 113), (try s.getItem(a, "demo", "k")).?.integer);
+    }
+    // Extra-column table: not the exact legacy shape, so no rebuild may
+    // silently drop the extra column. The table must survive open intact
+    // (restoreDatabase still refuses such a shape later).
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        var path_buf: [512]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
+        {
+            var legacy = try SqliteStore.open(io, path);
+            try legacy.execSql("DROP TABLE namespace_store;");
+            try legacy.execSql("CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL, value record NOT NULL, extra TEXT, PRIMARY KEY (namespace, key));");
+            try legacy.execSql("INSERT INTO namespace_store VALUES ('demo','k',x'717100000000000000','keepme');");
+            legacy.deinit();
+        }
+        var s = try SqliteStore.open(io, path);
+        defer s.deinit();
+        const stmt = try s.prepare("SELECT count(*) FROM pragma_table_info('namespace_store')");
+        defer _ = c.sqlite3_finalize(stmt);
+        try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+        try testing.expectEqual(@as(i64, 4), c.sqlite3_column_int64(stmt, 0));
     }
 }
 

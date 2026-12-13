@@ -124,6 +124,10 @@ pub const DbCtx = struct {
 /// (and, for writes, protected) namespaces refuse too. Debug routes skip
 /// the second check only.
 fn requireNamespaceAccess(c: *DbCtx, alloc: std.mem.Allocator, namespace: []const u8, is_debug: bool, check_protected: bool) !void {
+    // Empty namespace: SQLite CHECK rejects the write, file backend
+    // rejects the filename; refuse uniformly at the API instead of
+    // surfacing a backend-dependent error (or empty read).
+    if (namespace.len == 0) return error.InvalidParams;
     if (isCredentialNamespace(namespace)) return error.Forbidden;
     if (is_debug) return;
     if (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace)) return error.Forbidden;
@@ -1107,6 +1111,12 @@ test "item handlers on a FileStore reject a namespace outside the database direc
     try testing.expectError(error.InvalidParams, handleGetItem(@ptrCast(&ctx), try mkParams(a, bad), a));
     try testing.expectError(error.InvalidParams, handleDeleteItem(@ptrCast(&ctx), try mkParams(a, bad), a));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "escape.json", .{}));
+
+    // Empty namespace is refused uniformly (SQLite CHECK / file backend /
+    // API agree) instead of an empty read on one backend, error on other.
+    const empty_ns = "{\"namespace\":\"\",\"key\":\"k\",\"value\":1}";
+    try testing.expectError(error.InvalidParams, handlePostItem(@ptrCast(&ctx), try mkParams(a, empty_ns), a));
+    try testing.expectError(error.InvalidParams, handleGetItem(@ptrCast(&ctx), try mkParams(a, empty_ns), a));
 
     const good = "{\"namespace\":\"fluidd\",\"key\":\"k\",\"value\":1}";
     _ = try handlePostItem(@ptrCast(&ctx), try mkParams(a, good), a);
