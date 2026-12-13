@@ -374,6 +374,48 @@ test "StringifyValue buffered flush lands escapes on the buffer boundary" {
     }
 }
 
+test "StringifyValue scalar tail flushes before a six-byte escape at the buffer end" {
+    // writeBufferedString's scalar tail copies a full 6-byte escape with
+    // no bounds check beyond its own flush guard, so the guard must
+    // flush whenever fewer than 6 bytes remain. Suppress the lane scan
+    // (writer buffer < width + 6 forces writeLongString to fall back
+    // here) and then feed scalar bytes: the string is non-ASCII so
+    // plainAscii cannot take the fast path, and every position before
+    // the special is a plain byte. Place a 6-byte escape so it starts
+    // exactly at buffer.len - 6, buffer.len - 5, and buffer.len - 1:
+    // the first fits without a flush, the other two must flush first
+    // or the copy runs past the fixed buffer. On a no-vector target
+    // the same test runs through the tail alone.
+    const a = std.testing.allocator;
+    const buf_len = string_buffer_size;
+    var text: [8192]u8 = @splat('a');
+    const Collect = struct {
+        writer: std.Io.Writer,
+        target: *std.Io.Writer.Allocating,
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            try self.target.writer.writeAll(w.buffer[0..w.end]);
+            w.end = 0;
+            return self.target.writer.writeSplat(data, splat);
+        }
+    };
+    for ([_]usize{ buf_len - 6, buf_len - 5, buf_len - 1 }) |position| {
+        for (0..text.len) |i| text[i] = 'a';
+        @memcpy(text[100..102], "é");
+        text[position] = 0x01;
+        const value: std.json.Value = .{ .string = &text };
+        const expected = try std.json.Stringify.valueAlloc(a, value, .{});
+        defer a.free(expected);
+        var target: std.Io.Writer.Allocating = .init(a);
+        defer target.deinit();
+        var cbuf: [8]u8 = undefined;
+        var cw: Collect = .{ .writer = .{ .buffer = cbuf[0..], .vtable = &.{ .drain = Collect.drain } }, .target = &target };
+        try std.json.Stringify.value(StringifyValue{ .value = value }, .{}, &cw.writer);
+        try cw.writer.flush();
+        try std.testing.expectEqualStrings(expected, target.writer.buffer[0..target.writer.end]);
+    }
+}
+
 test "StringifyValue preserves nested values, Unicode, escaping and writer failures" {
     const alloc = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
