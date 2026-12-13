@@ -48,6 +48,18 @@ const Config = @import("../config/confighelper.zig").ConfigParser;
 
 const Registry = registry.Registry;
 
+/// Bounded replay ledger for `toggle` under an HTTP `Idempotency-Key`
+/// (transport-injected `_idempotency_key`). A lost-response retry must not
+/// flip the device back. Keys older than the newest 128 logical operations
+/// may be forgotten; a replay after that window toggles again (documented
+/// retention ceiling, same as job_queue/api_key ledgers).
+const max_toggle_replays: usize = 128;
+const ToggleReplay = struct {
+    key: []const u8,
+    device: []const u8,
+    result: []const u8,
+};
+
 /// Request timeout of Moonraker's HTTP power devices (power.py `_send_http_command`).
 const http_timeout: std.Io.Duration = .fromSeconds(20);
 /// Largest device response body kept. Status replies are a few hundred bytes.
@@ -239,6 +251,9 @@ pub const PowerCtx = struct {
     /// sysfs GPIO controller root. Overridable so tests can target a temp dir.
     gpio_root: []const u8 = "/sys/class/gpio",
     requests: std.Io.Mutex = .init,
+    /// Applied `toggle` idempotency keys (FIFO, bounded, gpa-owned).
+    /// Guarded by `requests` / Core serialization in processDevice.
+    toggle_replays: std.ArrayList(ToggleReplay) = .empty,
     timer_stop: std.Io.Event = .unset,
     timer_worker: ?std.Io.Future(void) = null,
     klippy_shutdown: bool = false,
@@ -261,6 +276,12 @@ pub const PowerCtx = struct {
 
     pub fn deinit(self: *PowerCtx) void {
         self.stopTimerWorker();
+        for (self.toggle_replays.items) |r| {
+            self.gpa.free(r.key);
+            self.gpa.free(r.device);
+            self.gpa.free(r.result);
+        }
+        self.toggle_replays.deinit(self.gpa);
         var it = self.devices.iterator();
         while (it.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -484,13 +505,54 @@ pub const PowerCtx = struct {
 
     /// Trusted callers may force a request past the printing lock.
     pub fn processDevice(self: *PowerCtx, name: []const u8, action: []const u8, force: bool, alloc: std.mem.Allocator) ![]const u8 {
+        return self.processDeviceKeyed(name, action, force, alloc, null);
+    }
+
+    /// processDevice with a bounded `toggle` replay ledger: when `idem_key`
+    /// is set (HTTP Idempotency-Key for a toggle), a repeat returns the
+    /// recorded result without flipping again; check+record run under
+    /// `requests`, which is held across the device round-trip, so
+    /// concurrent duplicates cannot both proceed. Keyless/no-key calls are
+    /// unguarded. Only successful toggles are recorded — a failed request
+    /// may be retried.
+    pub fn processDeviceKeyed(self: *PowerCtx, name: []const u8, action: []const u8, force: bool, alloc: std.mem.Allocator, idem_key: ?[]const u8) ![]const u8 {
         if (self.io) |io| {
             if (self.core) |core| core.unlock(io);
             self.requests.lockUncancelable(io);
             if (self.core) |core| core.lock(io);
         }
         defer if (self.io) |io| self.requests.unlock(io);
-        return processRequest(self, self.findDevice(name) orelse return error.NotFound, action, alloc, force);
+        const dev_name = try alloc.dupe(u8, name);
+        defer alloc.free(dev_name);
+        if (idem_key) |k| {
+            for (self.toggle_replays.items) |r| {
+                if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.device, dev_name)) return r.result;
+            }
+        }
+        const result = try processRequest(self, self.findDevice(dev_name) orelse return error.NotFound, action, alloc, force);
+        const result_state = self.findDevice(dev_name).?.state;
+        if (idem_key) |k| {
+            const key_copy = self.gpa.dupe(u8, k) catch return result_state;
+            errdefer self.gpa.free(key_copy);
+            const dev_copy = self.gpa.dupe(u8, dev_name) catch return result_state;
+            errdefer self.gpa.free(dev_copy);
+            // processRequest may return ctx-owned state (device string).
+            const res_copy = self.gpa.dupe(u8, result_state) catch return result_state;
+            errdefer self.gpa.free(res_copy);
+            self.toggle_replays.append(self.gpa, .{ .key = key_copy, .device = dev_copy, .result = res_copy }) catch return result_state;
+            if (self.toggle_replays.items.len > max_toggle_replays) {
+                const excess = self.toggle_replays.items.len - max_toggle_replays;
+                for (self.toggle_replays.items[0..excess]) |old| {
+                    self.gpa.free(old.key);
+                    self.gpa.free(old.device);
+                    self.gpa.free(old.result);
+                }
+                std.mem.copyForwards(ToggleReplay, self.toggle_replays.items[0..max_toggle_replays], self.toggle_replays.items[excess..]);
+                self.toggle_replays.shrinkRetainingCapacity(max_toggle_replays);
+            }
+        }
+        _ = result;
+        return result_state;
     }
 
     /// Drive every device configured with an `initial_state` to that state at
@@ -1012,7 +1074,17 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         break :blk al;
     } else "status";
 
-    const result_state = ctx.processDevice(dev_name, action, false, alloc) catch |err| {
+    // `toggle` is relative, not absolute: a lost-response retry with the
+    // same HTTP Idempotency-Key would flip the device back. The key is
+    // checked/recorded inside processDeviceKeyed under `requests` (held
+    // across the device round-trip, so concurrent duplicates serialize).
+    // Keyless calls keep Moonraker toggle-each-time behavior. `on`/`off`
+    // are absolute and need no ledger.
+    const idem: ?[]const u8 = if (std.mem.eql(u8, action, "toggle"))
+        (webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null)
+    else
+        null;
+    const result_state = ctx.processDeviceKeyed(dev_name, action, false, alloc, if (idem) |k| (if (k.len == 0) null else k) else null) catch |err| {
         if (err != error.DeviceRequestFailed) return err;
         const failed = ctx.findDevice(dev_name) orelse return error.NotFound;
         if (params.object.get(jsonrpc.method_key) == null) return err;
@@ -1482,6 +1554,35 @@ test "handleSingleDevice: POST action=toggle flips state" {
     try testing.expectEqualStrings("on", v1.object.get("psu").?.string);
     const v2 = try handleSingleDevice(@ptrCast(&ctx), try objParams(a, "{\"device\":\"psu\",\"action\":\"toggle\",\"_method\":\"POST\"}"), a);
     try testing.expectEqualStrings("off", v2.object.get("psu").?.string);
+}
+
+test "handleSingleDevice: toggle replay with same Idempotency-Key does not flip back" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testCtx(a);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .locked_while_printing = false });
+    const p = try objParams(a, "{\"device\":\"psu\",\"action\":\"toggle\",\"_method\":\"POST\",\"_idempotency_key\":\"k1\"}");
+    const v1 = try handleSingleDevice(@ptrCast(&ctx), p, a);
+    try testing.expectEqualStrings("on", v1.object.get("psu").?.string);
+    // Lost-response retry of the same logical operation: no second flip.
+    const v2 = try handleSingleDevice(@ptrCast(&ctx), p, a);
+    try testing.expectEqualStrings("on", v2.object.get("psu").?.string);
+    try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
+    // A different key is a new logical toggle.
+    const p2 = try objParams(a, "{\"device\":\"psu\",\"action\":\"toggle\",\"_method\":\"POST\",\"_idempotency_key\":\"k2\"}");
+    const v3 = try handleSingleDevice(@ptrCast(&ctx), p2, a);
+    try testing.expectEqualStrings("off", v3.object.get("psu").?.string);
+    // Keyless calls keep toggle-each-time behavior.
+    const p3 = try objParams(a, "{\"device\":\"psu\",\"action\":\"toggle\",\"_method\":\"POST\"}");
+    const v4 = try handleSingleDevice(@ptrCast(&ctx), p3, a);
+    try testing.expectEqualStrings("on", v4.object.get("psu").?.string);
+    // Same key on a different device is a distinct operation.
+    try ctx.addDevice(.{ .name = "led", .type_str = "gpio", .state = "off", .locked_while_printing = false });
+    const p4 = try objParams(a, "{\"device\":\"led\",\"action\":\"toggle\",\"_method\":\"POST\",\"_idempotency_key\":\"k1\"}");
+    const v5 = try handleSingleDevice(@ptrCast(&ctx), p4, a);
+    try testing.expectEqualStrings("on", v5.object.get("led").?.string);
 }
 
 test "handleSingleDevice: POST action=invalid returns InvalidParams" {
