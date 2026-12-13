@@ -100,12 +100,22 @@ pub const default_allowed_services = [_][]const u8{
 /// no-ops for every provider, including `simple` (host safety).
 pub const Provider = enum { systemd, supervisord, simple, none };
 
-/// Map a Moonraker `provider` config string to phobos's provider kind.
-pub fn providerKind(name: []const u8) Provider {
+/// Parse a Moonraker `provider` config string; null if unknown, so a typo
+/// (`systemd..dbus`, `supervizor`) fails startup instead of silently
+/// running systemctl against a supervisor host (or vice versa).
+pub fn parseProvider(name: []const u8) ?Provider {
+    if (std.mem.eql(u8, name, "systemd_dbus") or std.mem.eql(u8, name, "systemd_cli")) return .systemd;
     if (std.mem.startsWith(u8, name, "supervisord")) return .supervisord;
     if (std.mem.eql(u8, name, "simple")) return .simple;
     if (std.mem.eql(u8, name, "none")) return .none;
-    return .systemd; // systemd_dbus (default), systemd_cli, or unknown → systemd
+    return null;
+}
+
+/// Map a Moonraker `provider` config string to phobos's provider kind.
+/// Unknown strings fall back to systemd (internal/test use); startup
+/// config must use `parseProvider` and reject null.
+pub fn providerKind(name: []const u8) Provider {
+    return parseProvider(name) orelse .systemd;
 }
 
 /// Kill bound for one service-manager or `ip` command, in seconds. Moonraker
@@ -3536,6 +3546,8 @@ test "providerKind + supervisorState parsing" {
     try testing.expectEqual(Provider.systemd, providerKind("systemd_dbus"));
     try testing.expectEqual(Provider.systemd, providerKind("systemd_cli"));
     try testing.expectEqual(Provider.systemd, providerKind("anything_else"));
+    try testing.expectEqual(null, parseProvider("anything_else"));
+    try testing.expectEqual(Provider.systemd, parseProvider("systemd_dbus").?);
     try testing.expectEqual(Provider.supervisord, providerKind("supervisord_cli"));
     try testing.expectEqual(Provider.simple, providerKind("simple"));
     try testing.expectEqual(Provider.none, providerKind("none"));

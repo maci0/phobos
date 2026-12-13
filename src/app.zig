@@ -1138,6 +1138,7 @@ pub const App = struct {
         // System provider for machine.services.* ([machine] provider): selects
         // systemctl vs supervisorctl vs in-memory. Default stays systemd_dbus.
         if (cfg.get("machine", "provider")) |p| {
+            if (machine_component.parseProvider(p) == null) return error.InvalidValue;
             self.machine_ctx.setProvider(p) catch |err| {
                 std.debug.print("phobos: warning: failed to set machine provider '{s}': {}\n", .{ p, err });
             };
@@ -1335,7 +1336,8 @@ pub const App = struct {
             self.klippy_ctx.remote_methods = &klippy_remote_methods;
             self.feather.enabled = true;
             if (cfg.get("feather_updates", "update_key")) |key| {
-                if (key.len > 0 and key.len <= 64) self.feather.update_key = key;
+                if (key.len == 0 or key.len > 64) return error.InvalidValue;
+                self.feather.update_key = key;
             }
             self.info.addComponent("feather_updates");
         }
@@ -1459,7 +1461,10 @@ pub const App = struct {
                         std.debug.print("phobos: warning: wled strip '{s}': invalid port, strip not added\n", .{strip_name});
                         continue;
                     };
-                    const port: u16 = clampInt(u16, port_raw, 80);
+                    const port: u16 = std.math.cast(u16, port_raw) orelse {
+                        std.debug.print("phobos: warning: wled strip '{s}': invalid port, strip not added\n", .{strip_name});
+                        continue;
+                    };
                     const protocol = cfg.get(sect, "protocol") orelse "http";
                     break :http .{ .http = std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ protocol, address, port }) catch {
                         std.debug.print("phobos: warning: wled strip '{s}': address too long, strip not added\n", .{strip_name});

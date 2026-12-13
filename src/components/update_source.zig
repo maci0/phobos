@@ -120,7 +120,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         if (name.len == 0) continue;
         if (std.mem.eql(u8, name, "moonraker") or std.mem.eql(u8, name, "klipper")) continue;
         const typ_raw = cfg.get(sect, "type") orelse "git_repo";
-        const stype: SourceType = SourceType.parse(typ_raw) orelse continue;
+        const stype: SourceType = SourceType.parse(typ_raw) orelse return error.InvalidValue;
         const repo = cfg.get(sect, "repo") orelse "";
         const origin = cfg.get(sect, "origin") orelse "";
         var owner: []const u8 = "?";
