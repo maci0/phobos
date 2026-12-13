@@ -450,13 +450,8 @@ pub const PowerCtx = struct {
         for (names.items) |name| {
             const dev = self.findDevice(name) orelse continue;
             const queued = dev.queued_on;
-            dev.queued_on = false;
             const off = (if (dev.auto_off_at) |at| at <= now_seconds else false) or
                 (self.klippy_shutdown and (if (dev.shutdown_off_at) |at| at <= now_seconds else false));
-            if (off) {
-                dev.auto_off_at = null;
-                dev.shutdown_off_at = null;
-            }
             const restart = if (dev.restart_at) |at| at <= now_seconds else false;
             if (off or queued) _ = self.processDevice(name, if (off) "off" else "on", false, alloc) catch |err| {
                 std.log.warn("power device '{s}' scheduled request failed: {}", .{ name, err });
@@ -464,6 +459,14 @@ pub const PowerCtx = struct {
                 // instead of being silently dropped.
                 continue;
             };
+            // Clear only after the scheduled request succeeded: clearing
+            // auto_off_at/queued_on before the attempt dropped the intent
+            // on a rejected action (e.g. locked_while_printing mid-print).
+            if (queued and !off) dev.queued_on = false;
+            if (off) {
+                dev.auto_off_at = null;
+                dev.shutdown_off_at = null;
+            }
             // Clear only after the device action above succeeded: a failed
             // firmware restart must likewise retry, not vanish.
             if (restart) if (self.firmware_restart) |run| {
@@ -2365,6 +2368,39 @@ test "power schedules queue, shutdown, services, firmware restart and automatic 
         try testing.expectEqual(@as(usize, 2), flaky.attempts);
         try testing.expect(ctx.findDevice("psu").?.restart_at == null);
     }
+}
+
+test "tick: failed scheduled power action stays pending and retries" {
+    const MutablePrinting = struct {
+        printing: bool,
+        fn check(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.printing;
+        }
+    };
+    var printing: MutablePrinting = .{ .printing = true };
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.printing_check = MutablePrinting.check;
+    ctx.printing_ctx = &printing;
+    try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "on", .locked_while_printing = true, .on_when_job_queued = true, .timer = 10 });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    ctx.findDevice("psu").?.auto_off_at = 100;
+    try ctx.tick(100, a);
+    try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
+    try testing.expect(ctx.findDevice("psu").?.auto_off_at != null);
+    ctx.onJobQueued();
+    try ctx.tick(100, a);
+    try testing.expect(ctx.findDevice("psu").?.queued_on);
+    printing.printing = false;
+    try ctx.tick(100, a);
+    try testing.expectEqualStrings("off", ctx.findDevice("psu").?.state);
+    try testing.expect(ctx.findDevice("psu").?.queued_on);
+    try ctx.tick(100, a);
+    try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
+    try testing.expect(!ctx.findDevice("psu").?.queued_on);
 }
 
 test "tick_time drives auto-off even when io is wired (seeded replay)" {
