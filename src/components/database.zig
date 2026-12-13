@@ -1721,10 +1721,18 @@ test "ensureBackupDir: creates the nested backup chain and is idempotent" {
     defer std.testing.allocator.free(nested);
     // First call creates backup/database/ (and fsyncs each level);
     // a second call over the existing chain succeeds too.
+    // Stat both levels: openDir(nested) alone would pass if only the leaf
+    // existed as a file or the parent chain were missing-but-recreated on open.
     try ensureBackupDir(io, nested);
     try ensureBackupDir(io, nested);
     var d = try std.Io.Dir.cwd().openDir(io, nested, .{});
     defer d.close(io);
+    try testing.expect((try d.stat(io)).kind == .directory);
+    const parent_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "backup" });
+    defer std.testing.allocator.free(parent_path);
+    var parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
+    defer parent.close(io);
+    try testing.expect((try parent.stat(io)).kind == .directory);
 }
 
 test "handleTableDebug: returns namespace_store rows, refuses unknown tables" {

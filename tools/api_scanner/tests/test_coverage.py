@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from api_scanner import __main__ as cli
 from api_scanner.coverage import compute_coverage, format_missing, format_summary
 
@@ -178,6 +180,25 @@ def test_empty_phobos_gives_zero_coverage():
     report = compute_coverage(BASELINE_FIXTURE, empty_phobos)
     assert report["covered"] == 0
     assert report["notifications"]["covered"] == 0
+
+
+def test_empty_baseline_is_rejected_not_vacuous_pass():
+    # 0/0 must not pass the CLI gate (covered==total): a corrupt/truncated
+    # baseline would otherwise report success with zero API surface.
+    empty: dict = {"endpoints": [], "jsonrpc_methods": [], "notifications": [], "router_routes": []}
+    with pytest.raises(ValueError, match="empty baseline"):
+        compute_coverage(empty, empty)
+
+
+def test_cli_coverage_empty_baseline_fails(tmp_path, capsys):
+    empty: dict = {"endpoints": [], "jsonrpc_methods": [], "notifications": [], "router_routes": []}
+    baseline_f = tmp_path / "baseline.json"
+    phobos_f = tmp_path / "phobos.json"
+    baseline_f.write_text(json.dumps(empty), encoding="utf-8")
+    phobos_f.write_text(json.dumps(empty), encoding="utf-8")
+    rc = cli.main(["coverage", "--baseline", str(baseline_f), "--phobos", str(phobos_f)])
+    assert rc == 2
+    assert "empty baseline" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

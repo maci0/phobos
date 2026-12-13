@@ -1085,8 +1085,14 @@ test "access: GET /access/info is reachable without auth and has the shape" {
     defer parsed.deinit();
     const result = parsed.value.object.get("result").?;
     try std.testing.expectEqualStrings("moonraker", result.object.get("default_source").?.string);
-    try std.testing.expect(result.object.get("available_sources").? == .array);
-    try std.testing.expect(result.object.get("login_required").? == .bool);
+    const sources = result.object.get("available_sources").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sources.len);
+    try std.testing.expectEqualStrings("moonraker", sources[0].string);
+    // TestServer has no force_logins and an anonymous request: login not
+    // required. An inverted bool (clients skipping login) must fail here,
+    // not pass a bare == .bool type check. Exact mapping is pinned in
+    // authorization.zig's info shape test.
+    try std.testing.expectEqual(false, result.object.get("login_required").?.bool);
 }
 
 test "access: GET /access/api_key returns a 32-char key" {
@@ -1966,7 +1972,12 @@ test "machine: GET /machine/sudo/info?check_access denies a regular JWT user" {
     const pp = try std.json.parseFromSlice(std.json.Value, alloc, plain, .{});
     defer pp.deinit();
     try std.testing.expect(pp.value.object.get("error") == null);
-    try std.testing.expect(pp.value.object.get("result").?.object.get("linux_user") != null);
+    // Integration host uid is not fixed: pin type + non-empty so a wrong-field
+    // or wrong-type linux_user cannot pass; exact numeric/name mapping is
+    // pinned in machine.zig's handleSudoInfo shape test.
+    const linux_user = pp.value.object.get("result").?.object.get("linux_user").?;
+    try std.testing.expect(linux_user == .string);
+    try std.testing.expect(linux_user.string.len > 0);
 }
 
 test "machine: GET /machine/peripherals/* return correct list shapes" {

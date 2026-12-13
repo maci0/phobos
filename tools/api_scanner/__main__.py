@@ -79,7 +79,11 @@ def cmd_coverage(args: argparse.Namespace) -> int:
     baseline = _load(args.baseline)
     phobos_dump = _load(args.phobos)
 
-    report = cov_module.compute_coverage(baseline, phobos_dump)
+    try:
+        report = cov_module.compute_coverage(baseline, phobos_dump)
+    except ValueError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 2
     sys.stdout.write(cov_module.format_summary(report) + "\n")
     missing_text = cov_module.format_missing(report)
     if missing_text:

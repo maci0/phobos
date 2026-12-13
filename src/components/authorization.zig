@@ -3246,9 +3246,14 @@ test "info: shape matches Moonraker" {
     defer ctx.deinit();
     const info = try handleInfo(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("moonraker", info.object.get("default_source").?.string);
-    try testing.expect(info.object.get("available_sources").? == .array);
-    try testing.expect(info.object.get("login_required").? == .bool);
-    try testing.expect(info.object.get("trusted").? == .bool);
+    // Exact values, not types: an inverted login_required (auth bypass signal
+    // to clients) or an emptied available_sources would pass == .bool/.array.
+    // mkCtx: force_logins defaults false, no users; anon .null params: untrusted.
+    const sources = info.object.get("available_sources").?.array.items;
+    try testing.expectEqual(@as(usize, 1), sources.len);
+    try testing.expectEqualStrings("moonraker", sources[0].string);
+    try testing.expectEqual(false, info.object.get("login_required").?.bool);
+    try testing.expectEqual(false, info.object.get("trusted").?.bool);
 }
 
 test "login: source folds like Python str.lower without byte truncation" {

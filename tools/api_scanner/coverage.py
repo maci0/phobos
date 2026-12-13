@@ -103,7 +103,11 @@ def compute_coverage(
 
     total_items = ep["total"] + jrpc["total"] + notif["total"] + routes["total"]
     covered_items = ep["covered"] + jrpc["covered"] + notif["covered"] + routes["covered"]
-    overall_pct = (covered_items / total_items * 100) if total_items > 0 else 0.0
+    # Empty baseline is an error condition (corrupt/truncated file), not 0%:
+    # covered==total (0==0) would otherwise pass the CLI gate vacuously.
+    if total_items == 0:
+        raise ValueError("empty baseline: no API entries to measure coverage against")
+    overall_pct = covered_items / total_items * 100
 
     return {
         "endpoints": ep,

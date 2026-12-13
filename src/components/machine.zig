@@ -4329,9 +4329,14 @@ test "handleSudoInfo: check_access is privileged-only; plain read stays open" {
     // A regular user must not spend the stored credential via
     // `sudo -S -l` (function-level twin of sudo.password).
     try testing.expectError(error.Forbidden, handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":true,\"_current_user\":\"alice\"}"), a));
-    // Plain info read still works for a regular user.
+    // Plain info read still works for a regular user. testCtx has io=null and
+    // no euid override, so linuxUser falls back to the numeric effective uid:
+    // pin string type + non-empty (a swapped/wrong-typed field would pass a
+    // bare !=null check). userForUid/numeric fallback are pinned exactly in
+    // the userForUid + handleSudoInfo shape tests with a known uid.
     const plain = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"_current_user\":\"alice\"}"), a);
-    try testing.expect(plain.object.get("linux_user") != null);
+    try testing.expect(plain.object.get("linux_user").? == .string);
+    try testing.expect(plain.object.get("linux_user").?.string.len > 0);
     const unchecked = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":false,\"_current_user\":\"alice\"}"), a);
     try testing.expect(unchecked.object.get("sudo_access").? == .null);
     // Privileged principals may check (no stored password here -> null, no error).
@@ -4346,11 +4351,15 @@ test "handleSudoInfo: shape" {
     defer arena.deinit();
     const a = arena.allocator();
     var c = testCtx(a);
+    // io=null + no euid override: linuxUser is the numeric-uid fallback.
+    // Pin it exactly as a decimal string (catches username/uid swaps and
+    // wrong-field values that a bare !=null check would wave through).
+    const expected_uid = try std.fmt.allocPrint(a, "{d}", .{std.os.linux.geteuid()});
     const r = try handleSudoInfo(@ptrCast(&c), .null, a);
     try testing.expect(r.object.get("sudo_access").? == .null);
-    try testing.expect(r.object.get("linux_user") != null);
+    try testing.expectEqualStrings(expected_uid, r.object.get("linux_user").?.string);
     try testing.expectEqual(false, r.object.get("sudo_requested").?.bool);
-    try testing.expect(r.object.get("request_messages").? == .array);
+    try testing.expectEqual(@as(usize, 0), r.object.get("request_messages").?.array.items.len);
 }
 
 test "handleSudoInfo: cached validation never leaks without check_access" {
@@ -4569,14 +4578,16 @@ test "peripherals: empty/default shapes with io=null" {
     try testing.expectEqual(@as(usize, 0), usb.object.get("usb_devices").?.array.items.len);
 
     const ser = try handleSerial(@ptrCast(&c), .null, a);
-    try testing.expect(ser.object.get("serial_devices").? == .array);
+    try testing.expectEqual(@as(usize, 0), ser.object.get("serial_devices").?.array.items.len);
 
     const vid = try handleVideo(@ptrCast(&c), .null, a);
-    try testing.expect(vid.object.get("v4l2_devices").? == .array);
-    try testing.expect(vid.object.get("libcamera_devices").? == .array);
+    // io=null: handlers must return empty arrays, not populated/garbage lists
+    // (a type-only == .array check passes even if io=null leaked host devices).
+    try testing.expectEqual(@as(usize, 0), vid.object.get("v4l2_devices").?.array.items.len);
+    try testing.expectEqual(@as(usize, 0), vid.object.get("libcamera_devices").?.array.items.len);
 
     const can = try handleCanbus(@ptrCast(&c), .null, a);
-    try testing.expect(can.object.get("can_uuids").? == .array);
+    try testing.expectEqual(@as(usize, 0), can.object.get("can_uuids").?.array.items.len);
 }
 
 test "registerMachine: wires routes and JSON-RPC methods" {
