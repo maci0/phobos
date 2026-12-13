@@ -138,6 +138,20 @@ def test_root_and_version_validation(tmp_path: Path) -> None:
     assert prepare.project_root(tmp_path / "nested/file") == tmp_path
 
 
+def test_current_version_notes_and_readme_agree() -> None:
+    root = prepare.project_root(Path(__file__).resolve())
+    version = prepare.package_version(root)
+    # release_notes raises on a missing notes file or a dangling
+    # relative link target, so a version bump without notes fails here.
+    notes = prepare.release_notes(root, version, "maci0/phobos")
+    assert notes.startswith(f"# phobos v{version}")
+    readme = (root / "README.md").read_text()
+    assert f"[v{version}](docs/releases/v{version}.md)" in readme
+    assert f"phobos-v{version}-" in readme
+    todo = (root / "TODO.md").read_text()
+    assert f"[v{version}](docs/releases/v{version}.md)" in todo
+
+
 def test_notes_reject_invalid_repository_and_missing_target(tmp_path: Path) -> None:
     root = prepare.project_root(Path(__file__).resolve())
     with pytest.raises(ValueError, match="repository name"):
