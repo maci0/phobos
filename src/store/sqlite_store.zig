@@ -241,6 +241,27 @@ pub const SqliteStore = struct {
                 try self.execSql("CREATE INDEX IF NOT EXISTS idx_job_totals_provider_field ON job_totals (provider, field);");
             }
         }
+        // getHistoryPage walks the `history` KV keys in (length(key), key)
+        // order — numeric order for canonical fixed-width hex ids — in
+        // both directions, stopping after `start + limit` candidates.
+        // The PRIMARY KEY(namespace, key) autoindex leads with namespace
+        // but orders by key as TEXT, so every page re-sorts the whole
+        // history namespace in a temp B-tree (mixed 6/7-digit ids make
+        // plain text order wrong, which is why length() is in the key).
+        // One expression index in ASC order serves both directions (the
+        // DESC walk is a backward index scan). Plain and IF NOT EXISTS:
+        // it cannot fail on existing rows and is idempotent — the same
+        // treatment as the job_totals index above. Shape-gated so a
+        // wrong-shape namespace_store (restore tests recreate it) is
+        // left alone; a fresh table carries the exact shape by the
+        // CREATE above (the CHECK rebuild recreates it too).
+        {
+            const ns_cols = try tableColumnsIn(&self, "main", "namespace_store");
+            defer freeColumnNames(ns_cols);
+            if (ns_cols.len == 3 and containsStr(ns_cols, "namespace") and containsStr(ns_cols, "key") and containsStr(ns_cols, "value")) {
+                try self.execSql("CREATE INDEX IF NOT EXISTS idx_namespace_store_ns_lenkey ON namespace_store (namespace, length(key), key);");
+            }
+        }
         // WAL pass above may have created -wal/-shm sidecars with umask
         // permissions; restrict them too before returning the live handle.
         if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:")) {
@@ -556,6 +577,16 @@ pub const SqliteStore = struct {
         // hasTable guards on the read/delete paths).
         if (try self.hasTable("job_history")) {
             try self.execSql("DELETE FROM job_history");
+        }
+        // The migrated totals rows are the table half of the same
+        // logical history: left behind, totalsFromTable resurrects the
+        // pre-delete totals as `history_totals.totals` on every later
+        // read (getRecord/getNamespace fall back to the table), the
+        // same resurrection deleteRecord guards against when the last
+        // `totals` field is removed. Clearing every job must clear
+        // their aggregate too; other providers' rows stay untouched.
+        if (try self.hasTable("job_totals")) {
+            try self.execSql("DELETE FROM job_totals WHERE provider='history'");
         }
         try self.execSql("COMMIT");
     }
@@ -2309,6 +2340,36 @@ test "SqliteStore: deleteAllHistoryJobs clears KV and migrated rows in one call"
     _ = try s.getNamespace(a, "history_totals");
 }
 
+test "SqliteStore: deleteAllHistoryJobs clears migrated totals with the jobs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try createJobHistory(&s);
+    try s.execSql(
+        \\CREATE TABLE job_totals (provider TEXT NOT NULL, field TEXT NOT NULL, maximum REAL,
+        \\ total REAL, instance_id TEXT NOT NULL, PRIMARY KEY (provider, field, instance_id));
+        \\INSERT INTO job_totals VALUES
+        \\ ('history','total_jobs',NULL,9,'default'),
+        \\ ('history','total_time',NULL,10,'default'),
+        \\ ('other','reading',NULL,99,'default');
+    );
+    // Sanity: the table half is what a totals read falls back to.
+    try testing.expectEqual(@as(f64, 10), (try s.totalsFromTable(a)).object.get("totals").?.object.get("total_time").?.float);
+    try s.dataStore().deleteAllHistoryJobs(a);
+    // No resurrection: neither the table aggregate nor the namespace
+    // fallback may serve the deleted jobs' totals afterwards.
+    try testing.expectEqual(@as(usize, 0), (try s.totalsFromTable(a)).object.count());
+    try testing.expect((try s.getItem(a, "history_totals", "totals")) == null);
+    try testing.expect((try s.getNamespace(a, "history_totals")).object.get("totals") == null);
+    // Other providers' migrated totals are not this operation's data.
+    const stmt = try s.prepare("SELECT total FROM job_totals WHERE provider='other'");
+    defer _ = c.sqlite3_finalize(stmt);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    try testing.expectEqual(@as(f64, 99), c.sqlite3_column_double(stmt, 0));
+}
+
 test "SqliteStore: deleteAllHistoryJobs on a fresh db without job_history succeeds" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2393,6 +2454,36 @@ test "SqliteStore: PK-less job_totals gains provider index on open" {
         const totals = try s.totalsFromTable(a);
         try testing.expectEqual(@as(f64, 9), totals.object.get("totals").?.object.get("total_jobs").?.float);
     }
+    s.deinit();
+    var s2 = try SqliteStore.open(io, path);
+    defer s2.deinit();
+}
+
+test "SqliteStore: open adds the history-order index to a plain namespace_store" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
+    {
+        var legacy = try SqliteStore.open(io, path);
+        try legacy.execSql("DROP INDEX IF EXISTS idx_namespace_store_ns_lenkey;");
+        legacy.deinit();
+    }
+    var s = try SqliteStore.open(io, path);
+    defer s.deinit();
+    {
+        const stmt = try s.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name='idx_namespace_store_ns_lenkey'");
+        defer _ = c.sqlite3_finalize(stmt);
+        try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+        const sql = colTextRaw(stmt, 0) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.indexOf(u8, sql, "length(key)") != null);
+    }
+    // Reopen stays idempotent (IF NOT EXISTS): no duplicate-index error.
     s.deinit();
     var s2 = try SqliteStore.open(io, path);
     defer s2.deinit();

@@ -1376,10 +1376,13 @@ test "handleCompact: response shape has previous_size/new_size" {
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io };
     const result = try handleCompact(@ptrCast(&ctx), .null, a);
     // Exact values, not >=0 (which a swapped-field bug would pass):
-    // a fresh in-memory DB is 3 pages x 4096 = 12288 bytes before and
-    // after VACUUM (nothing to reclaim), from page_count*page_size.
-    try testing.expectEqual(@as(i64, 12288), result.object.get("previous_size").?.integer);
-    try testing.expectEqual(@as(i64, 12288), result.object.get("new_size").?.integer);
+    // a fresh in-memory DB holds the namespace_store table plus its
+    // PK autoindex and the history-order index open() adds
+    // (idx_namespace_store_ns_lenkey): 4 pages x 4096 = 16384 bytes
+    // before and after VACUUM (nothing to reclaim), from
+    // page_count*page_size.
+    try testing.expectEqual(@as(i64, 16384), result.object.get("previous_size").?.integer);
+    try testing.expectEqual(@as(i64, 16384), result.object.get("new_size").?.integer);
     try testing.expect(result.object.get("old_size") == null);
     // Compact finalizes cached statements; the store stays usable.
     try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
