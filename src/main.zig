@@ -937,7 +937,20 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     defer tcp_listener.deinit(aio);
 
     std.log.info("listening on http://{s}:{d}", .{ startup.host, startup.port });
-    try tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler);
+    // serveWith already warns on the accept-loop faults it returns, but an
+    // error reaching here without that line (spawn/concurrency failure in
+    // client reaping) must not end the daemon on a bare stack dump: log it
+    // with the bind address, then fail like the bind error above.
+    tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler) catch |err| {
+        std.log.err("http listener on {s}:{d} serving failed: {s}", .{ startup.host, startup.port, @errorName(err) });
+        fail(cli.output, .{
+            .kind = .failure,
+            .message = "http listener stopped serving",
+            .subject = startup.host,
+            .cause = err,
+            .hint = "check the log above for the accept-loop fault; see journalctl/syslog for the daemon's previous lines",
+        });
+    };
 }
 
 /// Fetch every announcement feed once, under Core like the refresh worker.

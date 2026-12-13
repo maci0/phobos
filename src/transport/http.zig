@@ -632,7 +632,8 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                 // chain as every other REST route (Moonraker's upload handler is
                 // auth_required). Reject before touching the multipart body,
                 // without a 100 Continue, then close.
-                if (authenticate(srv, .HTTP, creds, alloc, true) == .unauthorized) {
+                const outcome = authenticate(srv, .HTTP, creds, alloc, true);
+                if (outcome == .unauthorized) {
                     req.head.expect = null;
                     const eb = try errorBody(alloc, 401, "Unauthorized");
                     req.respond(eb, .{ .status = .unauthorized, .extra_headers = headers, .keep_alive = false }) catch {};
@@ -647,6 +648,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                     // building the error body) must not vanish silently.
                     std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
                 };
+                logAccess(.ok, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
                 return;
             }
         }
@@ -686,6 +688,8 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         if (resp.file_request) |file_request| {
             // Stream the file from disk in 64 KB chunks — constant memory
             // regardless of file size. Falls back to a 404 on open failure.
+            // sendFileStreaming logs its own failures (open/stat/stream);
+            // logAccess stays off this path to avoid double lines.
             sendFileStreaming(io, &req, file_request, alloc, headers) catch return;
         } else {
             // A 405 carries its Allow list as a real header, not just fields
@@ -722,9 +726,12 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
 /// warn. Moonraker logs 5xx at error; phobos keeps request failures at warn,
 /// as `jsonrpc.logFault` does. The log function escapes control bytes in
 /// `target`.
-/// shortcut: streamed file downloads, streaming uploads and WebSocket
-/// upgrades answer outside this path and are not logged; route them here if
-/// their failures need an access line.
+/// Streaming-path failures log their own warn line rather than an access
+/// line (a truncated download/open failure names the file from
+/// `sendFileStreaming`; a streaming upload answers inside
+/// `handleUploadStreaming`); successes route here so timing stays
+/// comparable with buffered routes (200 drops per the switch above).
+/// WebSocket upgrades answer outside this path and are not access-logged.
 fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, started_ns: u64, io: Io) void {
     switch (status) {
         .ok, .no_content, .partial_content, .not_modified => return,
@@ -978,13 +985,17 @@ fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
 fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, alloc: std.mem.Allocator, headers: []const std.http.Header) !void {
     const f = file_request.openFile(io, alloc) catch |err| {
         if (err == error.Forbidden) return req.respond("{\"error\":{\"code\":403,\"message\":\"Forbidden\"}}", .{ .status = .forbidden, .extra_headers = headers });
+        if (err != error.FileNotFound and err != error.NotFound and err != error.NotDir) {
+            std.log.warn("file download open failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
+        }
         return req.respond("{\"error\":{\"code\":404,\"message\":\"File not found\"}}", .{
             .status = .not_found,
             .extra_headers = headers,
         });
     };
     defer f.close(io);
-    const st = f.stat(io) catch {
+    const st = f.stat(io) catch |err| {
+        std.log.warn("file download stat failed ({s})", .{@errorName(err)});
         return req.respond("{\"error\":{\"code\":500,\"message\":\"Read error\"}}", .{
             .status = .internal_server_error,
             .extra_headers = headers,
@@ -1005,7 +1016,13 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
         .respond_options = .{ .status = .ok, .extra_headers = file_headers },
     });
     // Send the advertised size; growth is ignored and truncation aborts the response.
-    fr.interface.streamExact64(&bw.writer, st.size) catch return error.DownloadAborted;
+    fr.interface.streamExact64(&bw.writer, st.size) catch |err| {
+        // A mid-stream failure (file shrank, disk error, client gone) leaves
+        // the response truncated; name the file so the 200-advertised partial
+        // download is attributable instead of a silent connection close.
+        std.log.warn("file download stream failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
+        return error.DownloadAborted;
+    };
     try bw.end();
 }
 
@@ -1453,7 +1470,7 @@ fn handleUploadStreaming(
     }
     // notify_filelist_changed + result build run under Core (emitLocked assumes it).
     const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch |err| {
-        std.debug.print("phobos: warning: upload '{s}' post-write failed: {}\n", .{ filename, err });
+        std.log.warn("upload '{s}' post-write failed: {s}", .{ filename, @errorName(err) });
         return writeError(req, alloc, headers);
     };
     if (packaged and print_requested and !result.object.get("print_started").?.bool and !result.object.get("print_queued").?.bool)

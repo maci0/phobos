@@ -256,7 +256,16 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
     defer tasks.cancel(srv.io);
     var active_tasks: std.atomic.Value(u32) = .init(0);
     while (true) {
-        const msg = input.read(ws) catch return;
+        const msg = input.read(ws) catch |err| {
+            // Clean EOF/close is the normal end of a session; anything else
+            // (oversize/unmasked frame, dropped socket) ends it too, but
+            // silently -- with no line naming the connection, an operator
+            // cannot tell a client bug or a network drop from a server fault.
+            if (err != error.EndOfStream and err != error.ConnectionClose) {
+                std.log.warn("websocket read from connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+            }
+            return;
+        };
         switch (msg.opcode) {
             .ping => {
                 // Pongs are control frames; they still go under the write
