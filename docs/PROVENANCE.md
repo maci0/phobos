@@ -3194,3 +3194,17 @@ profiles produced byte-identical output in ReleaseFast and passed the
 coverage and generated-table checks. Across 200 alternating pairs per
 profile and data-directory state, median elapsed changes ranged from
 -3.8 to -0.06 microseconds.
+
+## 2026-12-13 — Numeric separator validation
+
+Requested by the user as part of the production line-count reduction.
+INI and JSON use the same Unicode decimal-digit adjacency check and
+retain their respective parser errors. The scanner uses the code point
+already decoded while finding the character boundary.
+
+The separator tests passed on both revisions. The new unit and fuzz
+tests cover Unicode and malformed separators and compare ASCII inputs
+with a digit-adjacency reference. The optimized differential probe
+matched 100,000 deterministic byte strings and explicit boundary cases.
+Across 20 alternating pairs per workload, median elapsed time fell
+for ASCII, Unicode, malformed and long numeric inputs.
