@@ -3092,3 +3092,35 @@ moves 0.7.0 to 0.8.0; the README install examples and latest-release link,
 and the TODO release list, name v0.8.0; `docs/releases/v0.8.0.md` covers the
 13 commits since v0.7.0. Verified: `scripts/test.sh Debug` on f2b3fda 2052
 passed, 1 skipped (real Klippy socket absent); the Debug build reports 0.8.0.
+
+## 2026-12-13: main CI back to green, v0.9.0 release
+
+Owner asked to pull, fix every failure and cut the release. `build.zig.zon`
+already said 0.9.0 with `docs/releases/v0.9.0.md` written and no `v0.9.0`
+tag, so this release is v0.9.0. No other branches, worktrees or gauntlet
+data existed. Every main CI run had failed since the 0.9.0 work landed.
+
+- 9c77dfa `scripts/test.sh`: socat's version is on the second `socat -V`
+  line; the first-line match never passed, so strict mode failed every
+  test job.
+- 2fd6260 release notes: commit count, the `*.example.com` CORS and
+  `backup-offdevice.sh` database-only breaks, URL credential redaction,
+  and the restore-prune, keyed-copy and credential-file fixes that
+  landed after the notes were written.
+- 2d8d9a5 `machine.zig`: `sudo_check_argv` replaces the hard-coded
+  `sudo -S -l`; the undetermined-check test ran the host's sudo, which
+  accepts any password on CI runners. `test.sh` greps its log with `-a`
+  (`LC_ALL=C` made one non-ASCII byte turn the log binary).
+  `test_dependency_manifest.py` classified non-building in `check.sh`.
+- 6a1fb39 `zig fmt` on `datastore.zig`; `test.sh` prefixes echoed
+  summary/SKIP lines and the baseline-width lanes write `lanes.log`, so
+  CI's per-test tabulator counts each test once; quoted the skipped-lane
+  echo whose bare `;` ran `it` as a command.
+- b7768b3 `test_backup_offdevice.py`: Ruff quote fixes and a helper that
+  brings `_run` under the complexity limit.
+
+Verified: CI run 49082579732 on b7768b3 all jobs success (publish
+skipped, untagged). A sortie VM gate on b7768b3 was removed mid-run by
+something other than this session (its log stops inside `check.sh`), so
+it is not counted. A local `check.sh` copy without the ripgrep/jq/
+shellcheck version gates and shellcheck stage passed every other stage.
