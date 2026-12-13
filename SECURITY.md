@@ -30,8 +30,12 @@ its auth flag (`src/jsonrpc.zig` dispatcher); only in-process callers are
 implicitly trusted. Slow HTTP headers are bounded by a 60 s default
 deadline (`[server] http_header_timeout`, 1–3600 s), and stalled request
 bodies by a 60 s per-read idle deadline (`[server] http_body_timeout`,
-1–3600 s). Account creation is per-IP throttled. Database backup
-creation, deletion, restore and compaction require a privileged
-principal (API key or trusted-IP identity), not a regular password JWT
-(`src/components/database.zig` `requirePrivilegedForDestructive`). See
-`docs/THREAT_MODEL.md`.
+1–3600 s). Account creation is per-IP throttled, and setting the host sudo
+password (`machine.sudo.password`) requires a privileged principal
+(API key or trusted-IP identity), not a regular password JWT.
+Database backup creation, deletion, restore and compaction likewise
+require a privileged principal
+(`src/components/database.zig` `requirePrivilegedForDestructive`,
+`src/components/machine.zig` `handleSudoPassword`).
+`server.config` redacts credential-named option values before
+returning them. See `docs/THREAT_MODEL.md`.
