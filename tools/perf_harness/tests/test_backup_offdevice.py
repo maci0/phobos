@@ -142,6 +142,45 @@ def test_world_readable_key_file_refused(tmp_path: Path) -> None:
     assert "chmod 0600" in result.stderr
 
 
+def test_bsd_stat_guard_still_refuses_world_readable_key(tmp_path: Path) -> None:
+    # BSD/macOS stat has no `-c %a`; the 0600 guard must fall back to
+    # `stat -f %Lp` instead of being silently skipped.
+    bindir = tmp_path / "bsd-bin"
+    bindir.mkdir()
+    (bindir / "stat").write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then echo "stat: illegal option -- c" >&2; exit 1; fi\n'
+        'if [ "$1" = "-f" ]; then shift; shift; '
+        'python3 -c "import os,sys; print(oct(os.stat(sys.argv[1]).st_mode)[-3:].lstrip(\'0\') or \'0\')" "$1"; exit 0; fi\n'
+        'exec /usr/bin/stat "$@"\n'
+    )
+    (bindir / "stat").chmod(0o755)
+    key = tmp_path / "key.txt"
+    key.write_text("secret123\n")
+    key.chmod(0o644)
+    env = dict(os.environ)
+    env["PATH"] = f"{bindir}:{env['PATH']}"
+    env[KEY_FILE_ENV] = str(key)
+    env.pop(KEY_ENV, None)
+    env["PHOBOS_BACKUP_DEST"] = "u@h:/b/"
+    env["PHOBOS_URL"] = "http://127.0.0.1:9"
+    env["PHOBOS_VERIFY"] = str(tmp_path / "no-such-verify.sh")
+    result = subprocess.run(
+        ["bash", str(SCRIPT)], env=env, capture_output=True, text=True,
+        timeout=15, check=False,
+    )
+    assert result.returncode != 0
+    assert "chmod 0600" in result.stderr, result.stderr
+
+
+def test_remote_quoting_is_posix_sh_safe() -> None:
+    # Remote commands must not use bash %q (invalid in POSIX sh when it
+    # emits $'..' / backslash-x escapes); paths travel single-quoted via sq().
+    text = SCRIPT.read_text()
+    assert "printf '%q'" not in text
+    assert "sq()" in text
+
+
 def test_env_key_still_works(tmp_path: Path) -> None:
     result, got = _run(tmp_path, use_file=False)
     assert result.returncode == 0, result.stderr

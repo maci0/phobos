@@ -66,7 +66,7 @@
 #                      (dedupe by resolved path).
 #   PHOBOS_NO_PULLBACK=1
 #                      skip pulling the copy back; verify by remote
-#                      SHA-256 instead (needs sha256sum on the remote).
+#                      SHA-256 instead (needs sha256sum or shasum on the remote).
 #                      The pulled-back verifier remains the stronger
 #                      check (it also proves the copy opens).
 #
@@ -86,6 +86,33 @@ export TZ=UTC
 
 fail() { echo "backup-offdevice: $*" >&2; exit 1; }
 
+# POSIX-safe single-quoting for remote `sh`: bash %q output is not valid
+# POSIX sh (it can emit $'..' / \x.. escapes). Quote local words with sq().
+sq() { local v=$1; v=${v//\'/\'\\\'\'}; printf "'%s'" "$v"; }
+# Local SHA-256 via GNU sha256sum or BSD/macOS shasum (probed, like the
+# repo's other scripts); prints only the hex digest. `pipefail` (set
+# above) makes a missing/failing tool fail instead of yielding "".
+local_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1"
+    else return 1; fi | awk '{print $1}'
+}
+# Remote SHA-256: probe sha256sum then shasum on the remote host (BSD
+# remotes lack sha256sum). The path travels as a positional parameter
+# ($1) to a fixed `sh -c` program, never parsed by the remote shell.
+remote_sha256() {
+    # shellcheck disable=SC2016 # $1 is the remote sh program's parameter, not local expansion
+    local out prog='if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1"; else exit 127; fi'
+    out="$(ssh "${SSH_OPTS[@]}" -- "$remote_host" "sh -c $(sq "$prog") _ $(sq "$1")")" || return 1
+    out="${out%%[[:space:]]*}"
+    [[ -n "$out" ]] || return 1
+    printf '%s' "$out"
+}
+# Remote mkdir / mv are passed a whole fixed command with every path
+# single-quoted by sq() for POSIX sh (safe: no expansion inside '...').
+remote_mkdir() { ssh "${SSH_OPTS[@]}" -- "$remote_host" "mkdir -p -- $(sq "$1")"; }
+remote_mv() { ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(sq "$1") $(sq "$2")"; }
+
 # Resolve the key without ever putting it in a process argument:
 # PHOBOS_API_KEY_FILE is the cron/systemd path (a 0600 file); a bare
 # PHOBOS_API_KEY is still accepted for interactive use. The key goes
@@ -93,10 +120,12 @@ fail() { echo "backup-offdevice: $*" >&2; exit 1; }
 api_key=""
 if [[ -n "${PHOBOS_API_KEY_FILE:-}" ]]; then
     [[ -f "$PHOBOS_API_KEY_FILE" ]] || fail "PHOBOS_API_KEY_FILE not found: $PHOBOS_API_KEY_FILE"
-    # Best-effort owner-only check where stat(1) exists; a 0644 key
-    # file is readable by every local user, so refuse it loudly
-    # rather than sending it over loopback as if it were secret.
-    if key_mode="$(stat -c %a -- "$PHOBOS_API_KEY_FILE" 2>/dev/null)"; then
+    # Owner-only check; a 0644 key file is readable by every local
+    # user, so refuse it loudly rather than sending it over loopback
+    # as if it were secret. GNU stat uses -c %a, BSD/macOS stat -f %Lp
+    # (probe both, like verify-backup-restore.sh, so the guard is not
+    # silently skipped on BSD/macOS hosts).
+    if key_mode="$(stat -c %a -- "$PHOBOS_API_KEY_FILE" 2>/dev/null || stat -f %Lp -- "$PHOBOS_API_KEY_FILE" 2>/dev/null)"; then
         case "$key_mode" in
             600|400) ;;
             *) fail "PHOBOS_API_KEY_FILE $PHOBOS_API_KEY_FILE has mode $key_mode; chmod 0600 required (it holds the privileged API key)" ;;
@@ -172,11 +201,11 @@ case "$PHOBOS_BACKUP_DEST" in
     remote_host="${PHOBOS_BACKUP_DEST%%:*}"
     remote_dir="${PHOBOS_BACKUP_DEST#*:}"
     [[ -n "$remote_dir" ]] || fail "PHOBOS_BACKUP_DEST has no remote path: $PHOBOS_BACKUP_DEST"
-    ssh "${SSH_OPTS[@]}" -- "$remote_host" "mkdir -p -- $(printf '%q' "${remote_dir%/}")" \
+    remote_mkdir "${remote_dir%/}" \
       || fail "cannot create remote backup dir on $remote_host"
     scp "${SCP_OPTS[@]}" -q -- "$backup_path" "$remote_host:${remote_dir%/}/.$base_name.incomplete" \
       || fail "off-device copy failed: $backup_path -> $PHOBOS_BACKUP_DEST"
-    ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.$base_name.incomplete") $(printf '%q' "${remote_dir%/}/$base_name")" \
+    remote_mv "${remote_dir%/}/.$base_name.incomplete" "${remote_dir%/}/$base_name" \
       || fail "remote rename failed for $base_name on $remote_host"
     ;;
   *)
@@ -203,8 +232,9 @@ if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
 else
   case "$PHOBOS_BACKUP_DEST" in
     *:*)
-      local_hash="$(sha256sum -- "$backup_path" | awk '{print $1}')"
-      remote_hash="$(ssh "${SSH_OPTS[@]}" -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$base_name")" | awk '{print $1}')" \
+      local_hash="$(local_sha256 "$backup_path")" \
+        || fail "local checksum failed for $backup_path"
+      remote_hash="$(remote_sha256 "${remote_dir%/}/$base_name")" \
         || fail "remote checksum failed for $dest_file"
       [[ -n "$remote_hash" && "$local_hash" == "$remote_hash" ]] \
         || fail "off-device copy checksum mismatch: local $local_hash remote ${remote_hash:-<empty>} ($dest_file)"
@@ -334,7 +364,7 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     *:*)
       scp "${SCP_OPTS[@]}" -q -- "$bundle/files-$stamp.tar" "$remote_host:${remote_dir%/}/.files-$stamp.tar.incomplete" \
         || fail "files bundle copy failed"
-      ssh "${SSH_OPTS[@]}" -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.files-$stamp.tar.incomplete") $(printf '%q' "${remote_dir%/}/files-$stamp.tar")" \
+      remote_mv "${remote_dir%/}/.files-$stamp.tar.incomplete" "${remote_dir%/}/files-$stamp.tar" \
         || fail "files bundle remote rename failed"
       ;;
     *)
@@ -367,8 +397,9 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   else
     case "$PHOBOS_BACKUP_DEST" in
       *:*)
-        local_hash="$(sha256sum -- "$bundle/files-$stamp.tar" | awk '{print $1}')"
-        remote_hash="$(ssh "${SSH_OPTS[@]}" -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$bundle_name")" | awk '{print $1}')" \
+        local_hash="$(local_sha256 "$bundle/files-$stamp.tar")" \
+          || fail "local bundle checksum failed for $bundle_name"
+        remote_hash="$(remote_sha256 "${remote_dir%/}/$bundle_name")" \
           || fail "remote bundle checksum failed for $bundle_name"
         [[ -n "$remote_hash" && "$local_hash" == "$remote_hash" ]] \
           || fail "off-device bundle checksum mismatch: local $local_hash remote ${remote_hash:-<empty>} ($bundle_name)"
