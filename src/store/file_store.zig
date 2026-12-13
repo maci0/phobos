@@ -198,6 +198,12 @@ pub const FileStore = struct {
         var it = obj.iterator();
         while (it.next()) |kv| {
             const id = std.fmt.parseInt(u64, kv.key_ptr.*, 16) catch continue;
+            // Canonical keys only, matching SqliteStore/MemStore pages: a
+            // noncanonical spelling ("1", "0000001") of the same id would
+            // otherwise appear twice and diverge from the sqlite backend.
+            var canonical_buf: [16]u8 = undefined;
+            const formatted = std.mem.print(&canonical_buf, "{X:0>6}", .{id}) catch continue;
+            if (!std.mem.eql(u8, kv.key_ptr.*, formatted)) continue;
             try entries.append(arena, .{ .key = kv.key_ptr.*, .id = id, .val = kv.value_ptr.* });
         }
         std.sort.pdq(Entry, entries.items, page.ascending, struct {
@@ -660,6 +666,8 @@ test "FileStore: getHistoryPage pages hex keys in numeric order" {
     try fs.insertItem(a, "history", "00000A", .{ .integer = 10 });
     try fs.insertItem(a, "history", "000001", .{ .integer = 1 });
     try fs.insertItem(a, "history", "meta", .{ .integer = 99 });
+    // Noncanonical spelling of id 1 must not duplicate it in the page.
+    try fs.insertItem(a, "history", "1", .{ .integer = 111 });
 
     const desc = (try fs.getHistoryPage(a, .{ .limit = 2, .start = 0, .ascending = false })).?;
     try testing.expectEqual(@as(usize, 2), desc.len);

@@ -113,6 +113,13 @@ pub const MemStore = struct {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         var out: std.ArrayList([]const u8) = .empty;
         for (self.namespaces.items) |*n| out.append(arena, n.name) catch return ds.Error.OutOfMemory;
+        // Sorted to match both real backends (sqlite ORDER BY, file sort):
+        // insertion order here would otherwise drift test expectations.
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
         return out.toOwnedSlice(arena) catch return ds.Error.OutOfMemory;
     }
 

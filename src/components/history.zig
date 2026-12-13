@@ -220,13 +220,14 @@ pub const AuxField = struct {
             return;
         }
         switch (self.strategy) {
-            .maximum => if (!self.has_value) {} else if (!self.total_seeded or v > self.total) {
-                self.total = v;
-                self.total_seeded = true;
-            },
-            .minimum => if (!self.has_value) {} else if (!self.total_seeded or v < self.total) {
-                self.total = v;
-                self.total_seeded = true;
+            .maximum, .minimum => {
+                if (!self.has_value) return;
+                const wins = !self.total_seeded or
+                    (if (self.strategy == .maximum) v > self.total else v < self.total);
+                if (wins) {
+                    self.total = v;
+                    self.total_seeded = true;
+                }
             },
             else => if (std.math.isFinite(v)) {
                 self.total += v;
