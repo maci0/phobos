@@ -23,6 +23,14 @@ cd -- "$PERF_ROOT" || exit
 # the ambient ~/.cache/zig. Honor a caller-pinned XDG_CACHE_HOME.
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
+# Preflight uv (used by bench_local/profile/measure-memory for the stub
+# and report): name a missing uv here instead of a bare "uv: command
+# not found" after the timed build. Wrong version only warns — these
+# scripts measure, they do not gate (scripts/check.sh pins uv hard).
+# shellcheck disable=SC2016 # literal $(...) instruction for the user, not an expansion here
+command -v uv >/dev/null 2>&1 || { echo 'common.sh: uv not found. Fetch the pinned uv into this checkout: export PATH="$(scripts/setup-ci-uv.sh):$PATH" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)' >&2; exit 1; }
+uv_version="$(uv --version 2>/dev/null || true)"
+[[ "$uv_version" == "uv 0.13.14 "* ]] || echo "common.sh: warning: uv version is '${uv_version:-unknown}', expected 0.13.14 (pinned in .github/actions/setup/action.yml); measurement figures may diverge from CI" >&2
 
 PERF_CHILDREN=()
 PERF_STOP_TIMEOUT_SECONDS=5

@@ -44,6 +44,19 @@ ZIG=${ZIG:-zig}
 command -v "${ZIG}" >/dev/null 2>&1 || { echo "coverage.sh: zig not found ('${ZIG}'). Install Zig 0.17.1, or fetch the pinned toolchain into this checkout: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"" >&2; exit 1; }
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || { echo "coverage.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
+# Preflight uv before the long build (same gate as scripts/check.sh):
+# without it a missing/wrong uv fails as a bare "uv: command not found"
+# only after the build, and a floating local uv diverges from CI's pin.
+command -v uv >/dev/null 2>&1 || { echo "coverage.sh: uv not found. Fetch the pinned uv into this checkout: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)" >&2; exit 1; }
+uv_version="$(uv --version)"
+if [[ "$uv_version" != "uv 0.13.14 "* ]]; then
+    echo "coverage.sh: uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml); fetching pinned uv into .scratch/toolchains/ ..."
+    pinned_uv_dir="$("${REPO_ROOT}/scripts/setup-ci-uv.sh")"
+    export PATH="${pinned_uv_dir}:$PATH"
+    hash -r 2>/dev/null || true
+    uv_version="$(uv --version)"
+    [[ "$uv_version" == "uv 0.13.14 "* ]] || { echo "coverage.sh: uv version is $uv_version, expected 0.13.14 after fetching pinned uv (pinned in .github/actions/setup/action.yml). Put the fetched uv first on PATH: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\", then rerun." >&2; exit 1; }
+fi
 
 echo "==> Building phobos..."
 # Hermetic global cache (see scripts/build-release.sh): `zig build` in
