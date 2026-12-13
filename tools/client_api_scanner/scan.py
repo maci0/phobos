@@ -209,7 +209,7 @@ def main(argv=None):
     doc = {"ui": args.ui, "version": args.version, "method_count": len(methods), "methods": methods}
     text = json.dumps(doc, indent=2) + "\n"
     if args.out:
-        Path(args.out).write_text(text)
+        Path(args.out).write_text(text, encoding="utf-8", newline="")
         print(f"{args.ui} {args.version}: {len(methods)} methods -> {args.out}", file=sys.stderr)
     else:
         sys.stdout.write(text)

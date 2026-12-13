@@ -221,7 +221,9 @@ def render(input_path: Path, output: Path, title: str) -> None:
         .hexdigest()
         for path in inputs
     }
-    (output / "plot-inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    (output / "plot-inputs.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline=""
+    )
 
 
 def main() -> None:

@@ -95,7 +95,7 @@ def main(argv=None):
             "clients": {c: {"version": clients[c][0], "count": len(clients[c][1])} for c in client_names},
             "moonraker_count": len(moonraker), "phobos_count": len(phobos),
             "client_gaps": gaps, "matrix": rows,
-        }, indent=2) + "\n")
+        }, indent=2) + "\n", encoding="utf-8", newline="")
 
     def tick(b: bool) -> str:
         return "✅" if b else "·"
@@ -130,7 +130,7 @@ def main(argv=None):
     out.append("")
     md = "\n".join(out)
     if args.md:
-        Path(args.md).write_text(md)
+        Path(args.md).write_text(md, encoding="utf-8", newline="")
         print(f"coverage: {len(rows)} methods, {len(client_names)} clients, {len(gaps)} gaps -> {args.md}", file=sys.stderr)
     else:
         sys.stdout.write(md)

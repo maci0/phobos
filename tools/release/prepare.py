@@ -359,7 +359,9 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         notice_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     checksums.append(f"{notice_hash}  {notice.name}\n")
     asset_hashes[notice.name] = notice_hash
-    (output / "SHA256SUMS").write_text("".join(checksums), encoding="utf-8")
+    # newline="": text mode would translate LF to CRLF on Windows,
+    # changing the release bytes (and SHA256SUMS hashes) per host.
+    (output / "SHA256SUMS").write_text("".join(checksums), encoding="utf-8", newline="")
     with (output / "profiles.tsv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(
             stream,
@@ -371,11 +373,11 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         writer.writerows(metadata)
     sbom = sbom_document(root, version, asset_hashes, repository)
     (output / "buildinfo.txt").write_text(
-        "\n".join(buildinfo_sections) + "\n", encoding="utf-8"
+        "\n".join(buildinfo_sections) + "\n", encoding="utf-8", newline=""
     )
-    (output / "release-notes.md").write_text(notes, encoding="utf-8")
+    (output / "release-notes.md").write_text(notes, encoding="utf-8", newline="")
     (output / "sbom.cdx.json").write_text(
-        json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline=""
     )
     for name in (
         "SHA256SUMS",
