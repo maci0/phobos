@@ -445,12 +445,14 @@ jobs:
         run: gh release edit "$TAG" --draft=false --latest
       # Failure path only: remove the draft this job created so the tag
       # can be retried without a manual delete. Guarded two ways: the
-      # step runs only on job failure, and it deletes only when gh
-      # reports this tag's release is still a draft — a published
-      # release (publish step succeeded, later failure) is left alone.
-      # A missing release (create never ran) is a no-op. --cleanup-tag
-      # is never passed: the annotated tag itself must survive.
-      - if: failure()
+      # step runs only on job failure or cancellation (a timeout or a
+      # manual cancel also strands the draft, and failure() is false
+      # for a cancelled job), and it deletes only when gh reports this
+      # tag's release is still a draft — a published release (publish
+      # step succeeded, later failure) is left alone. A missing release
+      # (create never ran) is a no-op. --cleanup-tag is never passed:
+      # the annotated tag itself must survive.
+      - if: failure() || cancelled()
         name: Remove unpublished draft on failure
         env:
           GH_TOKEN: ${{ github.token }}

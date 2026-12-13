@@ -80,7 +80,7 @@ draft GitHub release containing the eight binaries, their ZIP packages, the
 `tools/release/prepare.py`). It downloads those uploaded files, repeats ELF/checksum checks
 and compares `SHA256SUMS`, `profiles.tsv` and the SBOM before publishing the draft. An upload/verification
 failure leaves the release unpublished. An existing release causes creation to
-fail; the workflow has no clobber path. On failure the publish job removes
+fail; the workflow has no clobber path. On failure or cancellation the publish job removes
 only its own still-draft release for the tag (never the tag, never a
 published release), so the job can be rerun; inspect the job log before
 rerunning. Stable `major.minor.patch` versions are supported.

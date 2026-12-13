@@ -178,3 +178,31 @@ def test_datadir_bundle_missing_gcodes_warns_but_succeeds(
     with tarfile.open(tars[0]) as tf:
         names = tf.getnames()
     assert "config/moonraker.conf" in names
+
+
+def test_early_failure_removes_key_bearing_curl_config(tmp_path: Path) -> None:
+    # A failure between creating the temp curl config and the later
+    # remote-copy setup (here: a bogus verifier path) must still remove
+    # the 0600 config holding the privileged key, not leak it in TMPDIR.
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    key = tmp_path / "key.txt"
+    key.write_text("secret123\n")
+    key.chmod(0o600)
+    env = dict(os.environ)
+    env["TMPDIR"] = str(tmpdir)
+    env["PHOBOS_BACKUP_DEST"] = "u@h:/b/"
+    env["PHOBOS_VERIFY"] = str(tmp_path / "no-such-verify.sh")
+    env[KEY_FILE_ENV] = str(key)
+    env.pop(KEY_ENV, None)
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "verifier not executable" in result.stderr
+    assert list(tmpdir.iterdir()) == []

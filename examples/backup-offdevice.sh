@@ -88,6 +88,18 @@ fi
 [[ -n "$api_key" ]] || fail "PHOBOS_API_KEY or PHOBOS_API_KEY_FILE is required (privileged API key; keep the key file 0600)"
 [[ -n "${PHOBOS_BACKUP_DEST:-}" ]] || fail "PHOBOS_BACKUP_DEST is required (e.g. user@host:/backups/phobos/)"
 curl_cfg="$(mktemp)" || fail "cannot create temp curl config"
+# Install the cleanup trap before writing the key: every fail() exit
+# after this point (bad verifier, refused backup, ...) must remove the
+# key-bearing config, not only exits after the later remote-copy setup.
+remote_copy=""
+bundle_dir=""
+cleanup() {
+    [[ -n "${curl_cfg:-}" ]] && rm -f -- "$curl_cfg"
+    [[ -n "${remote_copy:-}" ]] && rm -f -- "$remote_copy"
+    if [[ -n "${bundle_dir:-}" ]]; then rm -rf -- "$bundle_dir"; fi
+    return 0
+}
+trap cleanup EXIT
 chmod 0600 "$curl_cfg" || fail "cannot restrict $curl_cfg to 0600"
 # curl config syntax: header = "Name: value" — quote the value, escape
 # embedded quotes/backslashes (keys are hex-like, but do not trust it).
@@ -120,14 +132,7 @@ chmod 0600 "$backup_path" || fail "cannot restrict $backup_path to 0600"
 base_name="$(basename -- "$backup_path")"
 dest_file="${PHOBOS_BACKUP_DEST%/}/$base_name"
 
-remote_copy="$(mktemp)"
-bundle_dir=""
-cleanup() {
-    rm -f -- "$curl_cfg" "$remote_copy"
-    if [[ -n "$bundle_dir" ]]; then rm -rf -- "$bundle_dir"; fi
-    return 0
-}
-trap cleanup EXIT
+remote_copy="$(mktemp)" || fail "cannot create temp verification copy"
 
 # Upload via a remote .incomplete + rename so a partial transfer never
 # appears under the final name; scp to a local path (no colon) is a
