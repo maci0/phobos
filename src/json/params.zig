@@ -97,7 +97,7 @@ fn lookup(params: std.json.Value, key: []const u8) ?std.json.Value {
 
 fn parseInt(s: []const u8) Error!i64 {
     const t = unicode_case.trim(s);
-    if (!unicode_case.validSeparators(t)) return error.InvalidParams;
+    try validateSeparators(t);
     // Python `int()` accepts Unicode decimal digits; spell them in ASCII
     // (dropping validated `_` separators) for `std.fmt.parseInt`.
     var buf: [128]u8 = undefined;
@@ -157,7 +157,7 @@ fn parseIntLong(t: []const u8) Error!i64 {
 
 fn parseFloat(s: []const u8) Error!f64 {
     const t = unicode_case.trim(s);
-    if (!unicode_case.validSeparators(t)) return error.InvalidParams;
+    try validateSeparators(t);
     if (std.mem.findAny(u8, t, "xX") != null) return error.InvalidParams;
     var buf: [512]u8 = undefined;
     if (t.len > buf.len) {
@@ -182,6 +182,41 @@ fn hasNonAsciiDigit(t: []const u8) bool {
         i += len;
     }
     return false;
+}
+
+// Python permits underscores only between decimal digits (Nd, not only
+// ASCII), so "١_٢" is valid while "_1", "1_", "1__2" and "1_.5" are not.
+fn validateSeparators(text: []const u8) Error!void {
+    var prev_digit = false;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = unicode_case.firstCodepointLen(text[i..]);
+        if (len == 0) {
+            // Invalid byte: not a digit, not a separator (parse rejects).
+            prev_digit = false;
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch {
+            prev_digit = false;
+            i += 1;
+            continue;
+        };
+        if (cp == '_') {
+            if (!prev_digit) return error.InvalidParams;
+            // Next code point must be a decimal digit.
+            const next_at = i + len;
+            if (next_at >= text.len) return error.InvalidParams;
+            const nlen = unicode_case.firstCodepointLen(text[next_at..]);
+            if (nlen == 0) return error.InvalidParams;
+            const ncp = std.unicode.utf8Decode(text[next_at..][0..nlen]) catch return error.InvalidParams;
+            if (unicode_case.decimalDigit(ncp) == null) return error.InvalidParams;
+            prev_digit = false;
+        } else {
+            prev_digit = unicode_case.decimalDigit(cp) != null;
+        }
+        i += len;
+    }
 }
 
 // --- Tests ---
@@ -489,10 +524,10 @@ test "fuzz parseIntLong: long numeric strings match the short spelling parse" {
             const t = unicode_case.trim(text);
             // Differential: with separators valid, parseIntLong must agree
             // with stdlib parsing of the folded ASCII spelling.
-            if (!unicode_case.validSeparators(t)) {
+            validateSeparators(t) catch {
                 try testing.expectError(error.InvalidParams, got);
                 return checkAgree(params, got);
-            }
+            };
             {
                 var spell_buf: [256]u8 = undefined;
                 const spelling = unicode_case.asciiDigits(t, &spell_buf) orelse t;

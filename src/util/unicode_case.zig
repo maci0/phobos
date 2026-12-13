@@ -427,30 +427,6 @@ pub fn decimalDigit(cp: u21) ?u8 {
     return null;
 }
 
-/// Python permits underscores only between decimal digits (int()/float(),
-/// Nd digits included); std.fmt.parseInt otherwise accepts runs like "1__0".
-pub fn validSeparators(text: []const u8) bool {
-    var prev_digit = false;
-    var i: usize = 0;
-    while (i < text.len) {
-        const decoded = decodeAt(text, i) orelse {
-            prev_digit = false;
-            i += 1;
-            continue;
-        };
-        i += decoded.len;
-        if (decoded.cp == '_') {
-            if (!prev_digit) return false;
-            const next = decodeCodepointAt(text, i) orelse return false;
-            if (decimalDigit(next.cp) == null) return false;
-            prev_digit = false;
-        } else {
-            prev_digit = decimalDigit(decoded.cp) != null;
-        }
-    }
-    return true;
-}
-
 /// ASCII spelling of a Python numeric string (`int()`/`float()` input):
 /// Nd digits become '0'..'9' and underscores are dropped (callers validate
 /// their placement first). Python accepts only ASCII '.'/'e'/signs, so
@@ -632,36 +608,6 @@ test "fuzz eqlFoldToken and asciiDigits: folded matches round-trip, spelling bou
                 const last_at = trimmed.len - lastCodepointLen(trimmed);
                 try std.testing.expect(!isWhitespace(decodeCodepointAt(trimmed, last_at).?.cp));
             }
-        }
-    }.run, .{});
-}
-
-test "numeric separators need adjacent decimal digits" {
-    for ([_][]const u8{ "", "12", "-١_２", "1.2_3" }) |text| {
-        try std.testing.expect(validSeparators(text));
-    }
-    for ([_][]const u8{ "_1", "1_", "1__2", "1_.2", "①_2", "\xff_2", "1_\xed\xa0\x80" }) |text| {
-        try std.testing.expect(!validSeparators(text));
-    }
-}
-
-test "fuzz numeric separators match ASCII digit adjacency" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var buf: [128]u8 = undefined;
-            const text = buf[0..smith.slice(&buf)];
-            for (text) |*byte| byte.* &= 0x7f;
-            var expected = true;
-            for (text, 0..) |byte, index| {
-                if (byte != '_') continue;
-                if (index == 0 or index + 1 == text.len or
-                    !std.ascii.isDigit(text[index - 1]) or !std.ascii.isDigit(text[index + 1]))
-                {
-                    expected = false;
-                    break;
-                }
-            }
-            try std.testing.expectEqual(expected, validSeparators(text));
         }
     }.run, .{});
 }

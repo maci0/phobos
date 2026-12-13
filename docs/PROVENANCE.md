@@ -3241,3 +3241,11 @@ a median paired increase of 116 KiB in file-backed proportional set size
 after database and file-list requests. The unchanged-binary controls
 and the standalone sort change each measured a median difference of zero.
 The API dump refactor was withdrawn to preserve daemon memory use.
+
+## 2026-12-13 — Numeric separator refactor withdrawn
+
+After removing the dump refactor, paired daemon requests still showed
+a median increase of 60 KiB in file-backed proportional set size.
+Unchanged-binary controls showed no paired increase, and the sort-only
+comparison remained at zero. The numeric parser speedup was withdrawn
+because the cumulative result increased resident daemon memory.
