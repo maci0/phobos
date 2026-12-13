@@ -1144,8 +1144,10 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
             return error.DownloadAborted;
         };
     }
-    // One extra header slot for Accept-Ranges, two when Content-Range joins.
-    const extra_count: usize = if (range == .satisfiable) 2 else 1;
+    // One extra slot for Accept-Ranges, two when Content-Range joins, plus
+    // one for the download CSP below.
+    const base_count: usize = if (range == .satisfiable) 2 else 1;
+    const extra_count: usize = base_count + 1;
     const file_headers = try alloc.alloc(std.http.Header, headers.len + extra_count);
     @memcpy(file_headers[0..headers.len], headers);
     const extension = std.Io.Dir.path.extension(file_request.rel);
@@ -1155,6 +1157,12 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     }
     var n: usize = headers.len;
     file_headers[n] = .{ .name = "Accept-Ranges", .value = "bytes" };
+    n += 1;
+    // Downloads are inert bytes, never a document in this origin: sandbox
+    // the response so a served .svg/.html (custom macros, uploads) cannot
+    // run script under the API origin even if a client sniffs past the
+    // octet-stream type and nosniff. JSON responses keep the shared set.
+    file_headers[n] = .{ .name = "Content-Security-Policy", .value = "default-src 'none'; sandbox" };
     n += 1;
     if (range == .satisfiable) {
         file_headers[n] = .{ .name = "Content-Range", .value = try alloc.print("bytes {d}-{d}/{d}", .{ range.satisfiable.start, range.satisfiable.end, st.size }) };
@@ -2520,6 +2528,31 @@ test "file downloads send exactly the advertised size for a virtual file" {
     const contents = try ts.get(std.testing.allocator, "/server/files/virtual/version");
     defer std.testing.allocator.free(contents);
     try std.testing.expectEqual(@as(usize, 0), contents.len);
+}
+
+test "file downloads carry a sandbox CSP" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ts = try TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    ts.app.file_ctx.roots = &.{.{ .name = "virtual", .path = "/proc", .full_access = false }};
+    // Raw socket read: headers must name the sandbox CSP on the download.
+    const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+    defer stream.close(ts.io);
+    var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+    var wb: [512]u8 = undefined;
+    var writer = stream.writer(deadline.io(), &wb);
+    try writer.interface.writeAll("GET /server/files/virtual/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    try writer.interface.flush();
+    var rb: [4096]u8 = undefined;
+    var reader = stream.reader(deadline.io(), &rb);
+    var found_csp = false;
+    while (true) {
+        const line = try reader.interface.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+        if (line.len >= 24 and std.ascii.eqlIgnoreCase(line[0..24], "content-security-policy:"))
+            found_csp = true;
+    }
+    try std.testing.expect(found_csp);
 }
 
 test "ByteRange.parse: single-range forms, suffix, unsatisfiable, ignored" {

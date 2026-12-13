@@ -991,10 +991,14 @@ fn proxyRoundTrip(
 
     var headers = http_get.identity_headers;
     if (payload != null) headers.content_type = .{ .override = "application/json" };
+    // Never follow redirects: the configured Spoolman origin is the only
+    // host this proxy may contact. A 3xx from it (compromised or
+    // misconfigured upstream) must not rebind the request to a loopback
+    // or metadata address and read it back through the caller.
     var req = try client.request(method, try std.Uri.parse(url), .{
         .headers = headers,
         .keep_alive = false,
-        .redirect_behavior = if (payload == null) @fromBackingInt(@intCast(3)) else .unhandled,
+        .redirect_behavior = .unhandled,
     });
     defer req.deinit();
     req.accept_encoding = http_get.identity_only;

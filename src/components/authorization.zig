@@ -572,8 +572,20 @@ fn addrBytes(ip: IpAddress) AddrBytes {
             ab.len = 4;
         },
         .ip6 => |a| {
-            @memcpy(ab.buf[0..16], &a.bytes);
-            ab.len = 16;
+            // A v4-mapped IPv6 address (::ffff:127.0.0.1) is the same host
+            // as its IPv4 form. Canonicalize it so trusted-client matching
+            // cannot be bypassed (or spuriously denied) by spelling the
+            // same peer in the other family: the default loopback trust
+            // must match a dual-stack socket peer either way, and a
+            // v4-mapped spelling of an untrusted address must not slip
+            // past an IPv4 CIDR deny. Non-mapped IPv6 keeps 16 bytes.
+            if (std.Io.net.Ip4Address.fromIp6(a)) |v4| {
+                @memcpy(ab.buf[0..4], &v4.bytes);
+                ab.len = 4;
+            } else {
+                @memcpy(ab.buf[0..16], &a.bytes);
+                ab.len = 16;
+            }
         },
     }
     return ab;
@@ -2956,6 +2968,24 @@ test "trusted client: exact IP and CIDR match" {
     try testing.expect(cfg.isTrusted(ip1));
     try testing.expect(cfg.isTrusted(ip2));
     try testing.expect(!cfg.isTrusted(ip3));
+}
+
+test "trusted client: IPv4-mapped IPv6 matches the IPv4 trust table" {
+    // ::ffff:127.0.0.1 is the same host as 127.0.0.1 (dual-stack socket
+    // peers, forwarded headers). The default loopback trust and explicit
+    // IPv4 CIDRs must match either spelling.
+    const mapped_loopback = try parseIp("::ffff:127.0.0.1");
+    try testing.expect((TrustedConfig{}).isTrusted(mapped_loopback));
+    const ranges = [_]TrustedConfig.Cidr{.{ .addr = try parseIp("10.0.0.0"), .prefix = 8 }};
+    const cfg = TrustedConfig{ .ips = &.{}, .ranges = &ranges };
+    try testing.expect(cfg.isTrusted(try parseIp("::ffff:10.2.3.4")));
+    try testing.expect(!cfg.isTrusted(try parseIp("::ffff:11.2.3.4")));
+    try testing.expect(!cfg.isTrusted(try parseIp("::1")));
+    try testing.expect(!cfg.isTrusted(try parseIp("fd00::1")));
+    // Reverse spelling: a mapped exact entry trusts the plain IPv4 peer.
+    const mapped_ips = [_]IpAddress{try parseIp("::ffff:192.168.1.9")};
+    const cfg2 = TrustedConfig{ .ips = &mapped_ips };
+    try testing.expect(cfg2.isTrusted(try parseIp("192.168.1.9")));
 }
 
 test "setTrustedClients: 0.0.0.0/0 trusts every IPv4 address" {
