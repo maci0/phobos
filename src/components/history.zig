@@ -39,6 +39,8 @@ const notify = @import("../server/notify.zig");
 const clock = @import("../util/clock.zig");
 const rounding = @import("../util/rounding.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const sqlite_store = @import("../store/sqlite_store.zig");
+const json = std.json;
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -509,7 +511,7 @@ pub const HistoryCtx = struct {
 
     /// Called by JobStateCtx (under Core) when a job state transition is
     /// detected. Store failures are logged: an event has no caller to report to.
-    pub fn onJobStateChanged(self: *HistoryCtx, event: anytype, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
+    pub fn onJobStateChanged(self: *HistoryCtx, event: @import("job_state.zig").JobEvent, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
         switch (event) {
             .paused, .resumed => {
                 self.lockAux();
@@ -2050,15 +2052,7 @@ test "registerHistory: wires expected routes and JSON-RPC methods" {
 
 // --- Live job tracking tests (onJobStateChanged → addJob / finishJob) ---
 
-const JobEvent = enum {
-    standby,
-    started,
-    paused,
-    resumed,
-    complete,
-    @"error",
-    cancelled,
-};
+const JobEvent = @import("job_state.zig").JobEvent;
 
 test "onJobStateChanged started: creates job, sets current_job_id, emits added" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -3015,3 +3009,165 @@ test "auxiliary field registration cleans up every allocation failure" {
         }
     }.register, .{db.dataStore()});
 }
+
+// --- SqliteStore-backed history paging tests ---
+// Moved from store/sqlite_store.zig: store must not import components, and
+// these tests drive handleList over a real store, so they belong with the
+// consumer. The job_history fixture mirrors store's createJobHistory.
+
+/// Moonraker job_history schema with rows 1, 2 and a foreign negative id.
+fn createJobHistory(s: *sqlite_store.SqliteStore) !void {
+    try s.execSql(
+        \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,
+        \\ filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
+        \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
+        \\ metadata pyjson, auxiliary_data pyjson NOT NULL, instance_id TEXT NOT NULL);
+        \\INSERT INTO job_history VALUES
+        \\ (1,'me','a.gcode','completed',100.0,200.0,90.0,100.0,42.5,'{"layers":3}','[]','default'),
+        \\ (2,'me','b.gcode','cancelled',300.0,350.0,40.0,50.0,10.0,NULL,'[]','default'),
+        \\ (-5,'me','c.gcode','completed',1.0,2.0,1.0,1.0,0.0,NULL,'[]','default');
+    );
+}
+
+test "SqliteStore history pages preserve namespace ordering overrides and filters" {
+    var s = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try createJobHistory(&s);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = try json.parseFromSliceLeaky(json.Value, a, "{\"filename\":\"override.gcode\",\"metadata\":{},\"start_time\":250,\"end_time\":300}", .{});
+    var bus: @import("../server/notify.zig").NotifyBus = undefined;
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var fallback_vtable = sqlite_store.SqliteStore.vtable;
+    fallback_vtable.getHistoryPage = null;
+    var fallback = ctx;
+    fallback.store.vtable = &fallback_vtable;
+    for (0..2) |phase| {
+        if (phase == 1) {
+            try s.insertItem(a, "history", "000001", value);
+            try s.insertItem(a, "history", "000003", value);
+        }
+        for ([_][]const u8{
+            "{}",                                          "{\"limit\":1,\"order\":\"asc\"}", "{\"limit\":1,\"start\":1}",
+            "{\"limit\":1,\"start\":-20}",                 "{\"limit\":0,\"start\":1}",       "{\"limit\":-1,\"start\":1}",
+            "{\"since\":100}",                             "{\"before\":350}",                "{\"since\":0,\"before\":400,\"order\":\"asc\"}",
+            "{\"limit\":1,\"start\":9223372036854775807}",
+        }) |input| {
+            const params = try json.parseFromSliceLeaky(json.Value, a, input, .{});
+            const expected = try handleList(&fallback, params, a);
+            const actual = try handleList(&ctx, params, a);
+            try testing.expectEqualStrings(try json.Stringify.valueAlloc(a, expected, .{}), try json.Stringify.valueAlloc(a, actual, .{}));
+        }
+    }
+    try s.insertItem(a, "history", "3", value);
+    try testing.expect((try s.getHistoryPage(a, .{ .limit = 20, .start = 0, .ascending = false })) == null);
+    try testing.expectEqualStrings(try json.Stringify.valueAlloc(a, try handleList(&fallback, .null, a), .{}), try json.Stringify.valueAlloc(a, try handleList(&ctx, .null, a), .{}));
+    _ = try s.deleteItem(a, "history", "3");
+    try s.insertItem(a, "history", "000004", .null);
+    try testing.expect((try s.getHistoryPage(a, .{ .limit = 20, .start = 0, .ascending = false })) == null);
+    try testing.expectEqualStrings(try json.Stringify.valueAlloc(a, try handleList(&fallback, .null, a), .{}), try json.Stringify.valueAlloc(a, try handleList(&ctx, .null, a), .{}));
+    try s.execSql("INSERT INTO namespace_store VALUES ('history','000005',x'7b00');");
+    try testing.expectError(ds.Error.BackendError, handleList(&ctx, .null, a));
+}
+
+
+test "SqliteStore migrated history pages allocate only selected jobs" {
+    var s = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try createJobHistory(&s);
+    try s.execSql(
+        \\DELETE FROM job_history;
+        \\WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<10000)
+        \\INSERT INTO job_history SELECT id,'me','fixture.gcode','completed',100.0,NULL,
+        \\ 90.0,100.0,42.5,'{"layers":3}','[]','default' FROM ids;
+    );
+    var params_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer params_arena.deinit();
+    const params = try json.parseFromSliceLeaky(json.Value, params_arena.allocator(), "{\"limit\":1}", .{});
+    var tracked = testing.FailingAllocator.init(testing.allocator, .{});
+    var request = std.heap.ArenaAllocator.init(tracked.allocator());
+    defer request.deinit();
+    var bus: @import("../server/notify.zig").NotifyBus = undefined;
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    const result = try handleList(&ctx, params, request.allocator());
+    try testing.expectEqual(@as(i64, 1), result.object.get("count").?.integer);
+    const job = result.object.get("jobs").?.array.items[0];
+    try testing.expectEqualStrings("002710", job.object.get("job_id").?.string);
+    try testing.expectEqualStrings("fixture.gcode", job.object.get("filename").?.string);
+    try testing.expect(job.object.get("end_time").? == .null);
+    try testing.expect(tracked.allocated_bytes < 64 * 1024);
+}
+
+
+test "SqliteStore history preserves nullable end times" {
+    var s = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try createJobHistory(&s);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bus: @import("../server/notify.zig").NotifyBus = undefined;
+    var ctx: @import("history.zig").HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    const before = try json.parseFromSliceLeaky(json.Value, a, "{\"before\":350,\"limit\":0}", .{});
+    for ([_]struct { sql: []const u8, expected: json.Value }{
+        .{ .sql = "NULL", .expected = .null },
+        .{ .sql = "0.0", .expected = .{ .float = 0 } },
+        .{ .sql = "350.25", .expected = .{ .float = 350.25 } },
+    }) |case| {
+        try s.execSql(try a.printSentinel("UPDATE job_history SET end_time={s} WHERE job_id=2", .{case.sql}, 0));
+        const direct = (try s.getItem(a, "history", "000002")).?.object.get("end_time").?;
+        const namespace = (try s.getNamespace(a, "history")).object.get("000002").?.object.get("end_time").?;
+        const page = (try s.getHistoryPage(a, .{ .limit = 1, .start = 0, .ascending = false })).?[0].val.object.get("end_time").?;
+        for ([_]json.Value{ direct, namespace, page }) |actual| {
+            try testing.expectEqualStrings(try json.Stringify.valueAlloc(a, case.expected, .{}), try json.Stringify.valueAlloc(a, actual, .{}));
+        }
+        const filtered = try @import("history.zig").handleList(&ctx, before, a);
+        try testing.expectEqual(@as(i64, if (std.mem.eql(u8, case.sql, "0.0")) 2 else 1), filtered.object.get("count").?.integer);
+    }
+}
+
+
+test "fuzz SqliteStore history pages match namespace pagination" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var bits: [8]u8 = undefined;
+            smith.bytesWithHash(&bits, 0);
+            var s = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+            defer s.deinit();
+            try createJobHistory(&s);
+            try s.execSql(
+                \\INSERT INTO job_history VALUES
+                \\ (4,'me','four.gcode','completed',400.0,500.0,0.0,0.0,0.0,'{"name":"four"}','[]','default'),
+                \\ (5,'me','five.gcode','completed',500.0,NULL,0.0,0.0,0.0,'{"name":"five"}','[]','default');
+            );
+            try s.execSql("INSERT INTO job_history SELECT 9223372036854775807,user,filename,status,start_time,end_time,print_duration,total_duration,filament_used,metadata,auxiliary_data,instance_id FROM job_history WHERE job_id=1;");
+            if (bits[5] & 1 != 0) try s.execSql("UPDATE job_history SET end_time=NULL WHERE job_id=2");
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            if (bits[5] & 1 != 0) try testing.expect((try s.getItem(a, "history", "000002")).?.object.get("end_time").? == .null);
+            const job = try json.parseFromSliceLeaky(json.Value, a, "{\"filename\":\"new.gcode\",\"metadata\":{\"layers\":20}}", .{});
+            if (bits[7] & 1 != 0) try s.insertItem(a, "history", "FFFFFFFFFFFFFFFF", job);
+            if (bits[7] & 2 != 0) try s.insertItem(a, "history", "7FFFFFFFFFFFFFFF", job);
+            if (bits[0] & 1 != 0) try s.insertItem(a, "history", "000001", job);
+            if (bits[7] & 4 != 0) try s.insertItem(a, "history", if (bits[0] & 2 != 0) "000003" else "3", if (bits[0] & 4 != 0) job else .null);
+            var params: json.ObjectMap = .empty;
+            try params.put(a, "limit", .{ .integer = @as(i64, bits[1] % 7) - 2 });
+            try params.put(a, "start", .{ .integer = @as(i64, bits[2] % 7) - 2 });
+            try params.put(a, "order", .{ .string = if (bits[3] & 1 == 0) "asc" else "desc" });
+            if (bits[4] & 1 != 0) try params.put(a, "since", .{ .integer = bits[5] });
+            if (bits[6] & 1 != 0) try params.put(a, "before", .{ .integer = 400 });
+                    var bus: @import("../server/notify.zig").NotifyBus = undefined;
+            var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var fallback_vtable = sqlite_store.SqliteStore.vtable;
+            fallback_vtable.getHistoryPage = null;
+            var fallback = ctx;
+            fallback.store.vtable = &fallback_vtable;
+            const expected = try handleList(&fallback, .{ .object = params }, a);
+            const actual = try handleList(&ctx, .{ .object = params }, a);
+            try testing.expectEqualStrings(try json.Stringify.valueAlloc(a, expected, .{}), try json.Stringify.valueAlloc(a, actual, .{}));
+        }
+    }.run, .{});
+}
+

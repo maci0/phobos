@@ -3590,3 +3590,348 @@ test "file excludes preserve ownership on allocation failure" {
         }
     }.check, .{});
 }
+test "file observer: external writes renames and deletes reach the websocket" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ws = @import("../testutil/ws_client.zig");
+    const ts = try TestServer.init(testing.allocator);
+    defer ts.stop();
+    const client = try ws.connect(ts, testing.allocator);
+    defer client.close();
+    try ts.app.file_ctx.startObserver();
+    const root = ts.app.file_ctx.findRoot("gcodes").?;
+    const dir = try std.Io.Dir.cwd().openDir(ts.io, root.path, .{});
+    defer dir.close(ts.io);
+    const actions = [_][]const u8{ "create_file", "modify_file", "move_file", "delete_file" };
+    for (actions, 0..) |action, index| {
+        switch (index) {
+            0 => try dir.writeFile(ts.io, .{ .sub_path = "external.gcode", .data = "G28\n" }),
+            1 => try dir.writeFile(ts.io, .{ .sub_path = "external.gcode", .data = "G90\nG28\n" }),
+            2 => try dir.rename("external.gcode", dir, "renamed.gcode", ts.io),
+            3 => try dir.deleteFile(ts.io, "renamed.gcode"),
+            else => unreachable,
+        }
+        client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
+        const frame = try client.readFrame();
+        defer testing.allocator.free(frame.data);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frame.data, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("notify_filelist_changed", parsed.value.object.get("method").?.string);
+        const change = parsed.value.object.get("params").?.array.items[0].object;
+        try testing.expectEqualStrings(action, change.get("action").?.string);
+        const item = change.get("item").?.object;
+        try testing.expectEqualStrings("gcodes", item.get("root").?.string);
+        try testing.expectEqualStrings(if (index < 2) "external.gcode" else "renamed.gcode", item.get("path").?.string);
+        try testing.expectEqual(@as(i64, if (index == 3) 0 else if (index == 0) 4 else 8), item.get("size").?.integer);
+        try testing.expectEqualStrings(if (index == 3) "" else "rw", item.get("permissions").?.string);
+        if (index == 2) try testing.expectEqualStrings("external.gcode", change.get("source_item").?.object.get("path").?.string);
+    }
+}
+
+
+test "file observer: recursive directory creation move and deletion reach the websocket" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ws = @import("../testutil/ws_client.zig");
+    const ts = try TestServer.init(testing.allocator);
+    defer ts.stop();
+    const client = try ws.connect(ts, testing.allocator);
+    defer client.close();
+    const dir = try Dir.cwd().openDir(ts.io, ts.app.file_ctx.findRoot("gcodes").?.path, .{});
+    defer dir.close(ts.io);
+    try dir.createDirPath(ts.io, "initial/nested");
+    try ts.app.file_ctx.startObserver();
+    const paths = [_][]const u8{ "initial/nested/a.gcode", "created", "created/b.gcode", "moved", "moved/b.gcode", "moved" };
+    const actions = [_][]const u8{ "create_file", "create_dir", "create_file", "move_dir", "modify_file", "delete_dir" };
+    for (paths, actions, 0..) |path, action, index| {
+        switch (index) {
+            0, 2, 4 => try dir.writeFile(ts.io, .{ .sub_path = path, .data = "G28\n" }),
+            1 => try dir.createDirPath(ts.io, path),
+            3 => try dir.rename("created", dir, path, ts.io),
+            5 => try dir.deleteTree(ts.io, path),
+            else => unreachable,
+        }
+        client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
+        const frame = try client.readFrame();
+        defer testing.allocator.free(frame.data);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frame.data, .{});
+        defer parsed.deinit();
+        const change = parsed.value.object.get("params").?.array.items[0].object;
+        try testing.expectEqualStrings(action, change.get("action").?.string);
+        try testing.expectEqualStrings(path, change.get("item").?.object.get("path").?.string);
+        if (index == 3) try testing.expectEqualStrings("created", change.get("source_item").?.object.get("path").?.string);
+    }
+}
+
+
+test "file observer: atomic replacement emits one final file and skips thumbnails and excludes" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ws = @import("../testutil/ws_client.zig");
+    const ts = try TestServer.init(testing.allocator);
+    defer ts.stop();
+    try ts.app.file_ctx.setExcludes("gcodes/excluded");
+    const client = try ws.connect(ts, testing.allocator);
+    defer client.close();
+    const dir = try Dir.cwd().openDir(ts.io, ts.app.file_ctx.findRoot("gcodes").?.path, .{});
+    defer dir.close(ts.io);
+    try dir.createDirPath(ts.io, ".thumbs");
+    try dir.createDirPath(ts.io, ".git");
+    try dir.createDirPath(ts.io, "excluded");
+    try ts.app.file_ctx.startObserver();
+    try dir.writeFile(ts.io, .{ .sub_path = ".thumbs/a.png", .data = "png" });
+    try dir.writeFile(ts.io, .{ .sub_path = ".git/config", .data = "git" });
+    try dir.writeFile(ts.io, .{ .sub_path = "excluded/a.gcode", .data = "G28\n" });
+    var atomic = try dir.createFileAtomic(ts.io, "final.gcode", .{ .replace = true });
+    defer atomic.deinit(ts.io);
+    try atomic.file.writeStreamingAll(ts.io, "G28\n");
+    try atomic.replace(ts.io);
+    client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
+    const frame = try client.readFrame();
+    defer testing.allocator.free(frame.data);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frame.data, .{});
+    defer parsed.deinit();
+    const change = parsed.value.object.get("params").?.array.items[0].object;
+    try testing.expectEqualStrings("create_file", change.get("action").?.string);
+    try testing.expectEqualStrings("final.gcode", change.get("item").?.object.get("path").?.string);
+    ts.app.file_ctx.stopObserver();
+    client.read_deadline = .fromNow(ts.io, .{ .raw = .fromMilliseconds(100), .clock = .awake });
+    try testing.expectError(error.ReadFailed, client.readFrame());
+}
+
+
+test "file observer: bounded state checked links and disabled startup" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/child");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.symLink(io, "../outside", "root/escape", .{});
+    try tmp.dir.symLink(io, "child", "root/alias", .{});
+    try tmp.dir.symLink(io, ".", "root/cycle", .{});
+    const root_path = try tmp.dir.realPathFileAlloc(io, "root", testing.allocator);
+    defer testing.allocator.free(root_path);
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
+    var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = io };
+    defer ctx.deinit();
+    ctx.observer_kind = .none;
+    try ctx.startObserver();
+    try testing.expect(ctx.observer == null);
+    const observer = try testing.allocator.create(file_observer.Observer);
+    defer testing.allocator.destroy(observer);
+    try observer.init(ctx.observerHost());
+    defer observer.deinit();
+    try testing.expectEqual(@as(usize, 2), observer.watch_count);
+    try testing.expectError(error.ObserverOverflow, observer.process(.{ .wd = -1, .mask = file_observer.linux.IN.Q_OVERFLOW, .cookie = 0, .name = "" }));
+    const root_wd = observer.watches[0].wd;
+    try observer.process(.{ .wd = root_wd, .mask = file_observer.linux.IN.MOVE_SELF, .cookie = 0, .name = "" });
+    try testing.expectEqual(@as(usize, 2), observer.watch_count);
+    try testing.expect(!try observer.add(0, "escape"));
+    const owned = try observer.ownPath("abc");
+    defer observer.freePath(owned);
+    const before = observer.path_bytes;
+    observer.path_bytes = file_observer.max_owned_path_bytes;
+    try testing.expectError(error.ObserverPathLimit, observer.ownPath("x"));
+    observer.path_bytes = before;
+    for (0..file_observer.max_pending) |index| {
+        var buffer: [32]u8 = undefined;
+        try observer.queue(.create_file, 0, try std.mem.print(&buffer, "file-{d}", .{index}), false, null);
+    }
+    try testing.expectError(error.ObserverPendingLimit, observer.queue(.create_file, 0, "overflow", false, null));
+    try testing.expect(observer.timeout() == .none);
+}
+
+
+test "file observer: daemon worker cancels an idle native read" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ts = try TestServer.init(testing.allocator);
+    defer ts.stop();
+    try ts.app.file_ctx.startObserver();
+    try ts.app.file_ctx.startObserver();
+    const start = file_observer.now(ts.io);
+    ts.app.file_ctx.stopObserver();
+    ts.app.file_ctx.stopObserver();
+    try testing.expect(file_observer.now(ts.io) - start < 1000);
+}
+
+
+test "file observer: a renamed open file notifies after its completed write" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ws = @import("../testutil/ws_client.zig");
+    const ts = try TestServer.init(testing.allocator);
+    defer ts.stop();
+    const client = try ws.connect(ts, testing.allocator);
+    defer client.close();
+    try ts.app.file_ctx.startObserver();
+    const dir = try Dir.cwd().openDir(ts.io, ts.app.file_ctx.findRoot("gcodes").?.path, .{});
+    defer dir.close(ts.io);
+    {
+        const file = try dir.createFile(ts.io, "open.gcode", .{});
+        defer file.close(ts.io);
+        try file.writeStreamingAll(ts.io, "G28\n");
+        try dir.rename("open.gcode", dir, "finished.gcode", ts.io);
+        client.read_deadline = .fromNow(ts.io, .{ .raw = .fromMilliseconds(file_observer.bundle_ms + 100), .clock = .awake });
+        try testing.expectError(error.ReadFailed, client.readFrame());
+        try file.writeStreamingAll(ts.io, "G90\n");
+    }
+    client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
+    const frame = try client.readFrame();
+    defer testing.allocator.free(frame.data);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frame.data, .{});
+    defer parsed.deinit();
+    const change = parsed.value.object.get("params").?.array.items[0].object;
+    try testing.expectEqualStrings("create_file", change.get("action").?.string);
+    try testing.expectEqualStrings("finished.gcode", change.get("item").?.object.get("path").?.string);
+    try testing.expectEqual(@as(i64, 8), change.get("item").?.object.get("size").?.integer);
+}
+
+
+test "file observer: live registered roots update watches and notify clients" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ws = @import("../testutil/ws_client.zig");
+    const ts = try TestServer.init(testing.allocator);
+    defer ts.stop();
+    const client = try ws.connect(ts, testing.allocator);
+    defer client.close();
+    try testing.expect(ts.app.file_ctx.observer == null);
+    try ts.app.file_ctx.startObserver();
+    for ([_][]const u8{ "first", "replacement" }) |base| {
+        var path_buffer: [Dir.max_path_bytes]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/klipper", .{base});
+        const dir = try ts.tmp.dir.createDirPathOpen(ts.io, path, .{});
+        defer dir.close(ts.io);
+        try dir.createDirPath(ts.io, "config");
+        try dir.createDirPath(ts.io, "docs");
+        const absolute = try dir.realPathFileAlloc(ts.io, ".", testing.allocator);
+        defer testing.allocator.free(absolute);
+        ts.app.core.lock(ts.io);
+        ts.app.registerKlipperRoots(absolute);
+        ts.app.core.unlock(ts.io);
+        for (0..2) |_| {
+            client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
+            const frame = try client.readFrame();
+            defer testing.allocator.free(frame.data);
+            const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frame.data, .{});
+            defer parsed.deinit();
+            const change = parsed.value.object.get("params").?.array.items[0].object;
+            try testing.expectEqualStrings("root_update", change.get("action").?.string);
+            try testing.expectEqualStrings("", change.get("item").?.object.get("path").?.string);
+        }
+        try dir.writeFile(ts.io, .{ .sub_path = "docs/readme.txt", .data = "docs" });
+        client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
+        const frame = try client.readFrame();
+        defer testing.allocator.free(frame.data);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frame.data, .{});
+        defer parsed.deinit();
+        const item = parsed.value.object.get("params").?.array.items[0].object.get("item").?.object;
+        try testing.expectEqualStrings("docs", item.get("root").?.string);
+        try testing.expectEqualStrings("readme.txt", item.get("path").?.string);
+        try testing.expectEqualStrings("r", item.get("permissions").?.string);
+    }
+}
+
+
+test "file observer: allocation failures release watched paths and pending sources" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "child");
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    const Harness = struct {
+        fn run(alloc: std.mem.Allocator, root_slice: []const file_roots.Root) !void {
+            var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = alloc, .roots = root_slice, .bus = null, .io = testing.io };
+            defer ctx.deinit();
+            const observer = try alloc.create(file_observer.Observer);
+            defer alloc.destroy(observer);
+            try observer.init(ctx.observerHost());
+            defer observer.deinit();
+            try observer.queue(.create_file, 0, "file.gcode", false, null);
+            try observer.queue(.move_file, 0, "moved.gcode", true, .{ .root = 0, .path = "source.gcode" });
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Harness.run, .{&roots});
+}
+
+
+test "fuzz file observer: bounded native event decoding and coalescing" {
+    const Ctx = struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+            defer testing.allocator.free(root_path);
+            const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
+            var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = testing.io };
+            defer ctx.deinit();
+            const observer = try testing.allocator.create(file_observer.Observer);
+            defer testing.allocator.destroy(observer);
+            try observer.init(ctx.observerHost());
+            defer observer.deinit();
+            try observer.updateRoot(0);
+            observer.active.store(true, .release);
+            try observer.consume(&.{});
+            var bytes: [512]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const data = &bytes;
+            var input: []const u8 = data;
+            while (file_observer.Event.take(&input) catch null) |event| {
+                observer.process(event) catch |err| switch (err) {
+                    error.ObserverOverflow, error.ObserverRootChanged => {},
+                    else => return err,
+                };
+            }
+            const path = if (data.len > 0 and data[0] & 1 == 0) "a.gcode" else "dir/b.gcode";
+            try observer.queue(.create_file, 0, path, false, null);
+            try observer.queue(.modify_file, 0, path, true, null);
+            try observer.movedFrom(0, path, 1, false);
+            try observer.movedTo(0, "renamed.gcode", 1, false);
+            try testing.expectEqual(@as(usize, 1), observer.pending_count);
+            try testing.expectEqual(file_observer.Action.create_file, observer.pending[0].action);
+            try observer.queue(.delete_file, 0, "renamed.gcode", true, null);
+            try testing.expectEqual(@as(usize, 0), observer.pending_count);
+            try observer.movedFrom(0, "original.gcode", 2, false);
+            try observer.movedTo(0, "intermediate.gcode", 2, false);
+            try observer.movedFrom(0, "intermediate.gcode", 3, false);
+            try observer.movedTo(0, "last.gcode", 3, false);
+            try testing.expectEqualStrings("original.gcode", observer.pending[0].source.?.path);
+            observer.freePending(observer.takePending(0));
+            try observer.queue(.modify_file, 0, path, true, null);
+            observer.pending[0].deadline = 0;
+            try observer.flush();
+            try testing.expectEqual(@as(usize, 0), observer.pending_count);
+            try observer.queue(.create_dir, 0, "dir", true, null);
+            try observer.queue(.create_file, 0, "dir/open.gcode", false, null);
+            observer.pending[0].deadline = 0;
+            try observer.flush();
+            try testing.expect(observer.pending[0].deadline != null); // re-armed, not parked
+            try observer.queue(.modify_file, 0, "dir/open.gcode", true, null);
+            observer.pending[0].deadline = 0;
+            try observer.flush();
+            try testing.expectEqual(@as(usize, 0), observer.pending_count);
+            try testing.expect(observer.path_bytes <= file_observer.max_owned_path_bytes);
+            try observer.removeTree(0, "");
+            var worker_ctx: @import("file_manager.zig").FileCtx = .{ .gpa = std.heap.smp_allocator, .roots = &roots, .bus = null, .io = testing.io };
+            defer worker_ctx.deinit();
+            try worker_ctx.startObserver();
+            try worker_ctx.startObserver();
+            worker_ctx.stopObserver();
+            worker_ctx.stopObserver();
+        }
+    };
+    try testing.fuzz({}, Ctx.run, .{});
+}
+
+
+test "file observer: startup watch limit fails without retaining partial state" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..file_observer.max_watches) |index| {
+        var buffer: [32]u8 = undefined;
+        try tmp.dir.createDirPath(testing.io, try std.mem.print(&buffer, "dir-{d}", .{index}));
+    }
+    const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    var ctx: @import("file_manager.zig").FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = testing.io };
+    defer ctx.deinit();
+    try testing.expectError(error.ObserverWatchLimit, ctx.startObserver());
+    try testing.expect(ctx.observer == null);
+}

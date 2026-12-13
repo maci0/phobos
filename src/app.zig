@@ -733,8 +733,21 @@ pub const App = struct {
         job_state_ctx.* = JobStateCtx.init(alloc);
         errdefer job_state_ctx.deinit();
         // Cross-wire: JobState → History + JobQueue for state-change events.
-        job_state_ctx.history = history_ctx;
-        job_state_ctx.job_queue = job_queue_ctx;
+        // Type-erased sinks keep job_state free of history/job_queue imports.
+        job_state_ctx.history_ctx = history_ctx;
+        job_state_ctx.history_sink = struct {
+            fn sink(ctx: *anyopaque, event: JobStateCtx.Event, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
+                const h: *HistoryCtx = @ptrCast(@alignCast(ctx));
+                h.onJobStateChanged(event, prev_ps, new_ps);
+            }
+        }.sink;
+        job_state_ctx.job_queue_ctx = job_queue_ctx;
+        job_state_ctx.job_queue_sink = struct {
+            fn sink(ctx: *anyopaque, event: JobStateCtx.Event, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
+                const jq: *JobQueueCtx = @ptrCast(@alignCast(ctx));
+                jq.onJobStateChanged(event, prev_ps, new_ps);
+            }
+        }.sink;
         db_ctx.printing_check = JobStateCtx.isActiveErased;
         db_ctx.printing_ctx = job_state_ctx;
 

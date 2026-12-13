@@ -1,7 +1,17 @@
-//! Root module: process entrypoint (`main`) and the public barrel that
-//! re-exports every phobos module. Importing `@import("main.zig")` (or the
-//! package root) gives access to the whole tree via the `pub const` aliases
-//! below; `src/app.zig` is the runtime assembly point those modules wire into.
+//! Root module: process entrypoint (`main`, after the barrel below) and
+//! the public barrel that re-exports every phobos module. Importing
+//! `@import("main.zig")` (or the package root) gives access to the whole
+//! tree via the `pub const` aliases below; `src/app.zig` is the runtime
+//! assembly point those modules wire into.
+//!
+//! Barrel layout (read this before adding a module): logging helpers, then
+//! the re-exports grouped util/json/store/server/transport/components, then
+//! testutil (test-only fixtures, incl. `test_stress`), then `app`/`oracle`.
+//! Dependency direction is util/json/store (low) -> server/transport ->
+//! components -> app/main (high); lower layers must not import higher ones
+//! (components reach server/store via type-erased hosts/callbacks instead).
+//! `main` sits after the barrel because it needs the aliases; find it with
+//! `grep "pub fn main" src/main.zig`.
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -202,7 +212,7 @@ pub const testutil_klippy_sim = @import("testutil/klippy_sim.zig");
 pub const testutil_pty = @import("testutil/pty.zig");
 pub const testutil_tmp_path = @import("testutil/tmp_path.zig");
 pub const testutil_mem_store = @import("testutil/mem_store.zig");
-pub const test_stress = @import("test_stress.zig");
+pub const test_stress = @import("testutil/test_stress.zig");
 pub const app = @import("app.zig");
 pub const oracle_replay = @import("oracle/replay.zig");
 

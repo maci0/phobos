@@ -1,3 +1,7 @@
+//! Adversarial-input / resource-stress scenarios (test-only; lives in
+//! testutil/, not the shipped src/ root, so the barrel in main.zig keeps
+//! shipped modules and test fixtures visibly separate).
+//!
 //! Adversarial-input / resource-stress scenarios.
 //!
 //! These exist specifically to probe the cases that a *bounded* handler stack
@@ -9,9 +13,9 @@
 //! 1 MB, the test process would crash here.
 
 const std = @import("std");
-const jv = @import("json/value.zig");
+const jv = @import("../json/value.zig");
 
-const handler_stack = @import("transport/listener.zig").Listener.handler_stack_size; // single source of truth (transport/listener.zig)
+const handler_stack = @import("../transport/listener.zig").Listener.handler_stack_size; // single source of truth (transport/listener.zig)
 
 /// Build an `n`-deep nested-array JSON text ("[[[...1...]]]").
 fn nestedArrayText(alloc: std.mem.Allocator, n: usize) ![]u8 {

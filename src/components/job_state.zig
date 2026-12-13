@@ -41,7 +41,12 @@ pub const JobEvent = enum(u3) {
 
 // --- JobStateCtx ---
 
+/// Type-erased job-state sink: `(ctx, event, prev_ps, new_ps)` under Core.
+pub const SinkFn = *const fn (ctx: *anyopaque, event: JobEvent, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void;
+
 pub const JobStateCtx = struct {
+    /// Alias so wiring code can name the event type without re-importing.
+    pub const Event = JobEvent;
     gpa: std.mem.Allocator,
 
     /// Owned snapshot. Readers copy under `mutex` (see getLastStats); raw
@@ -59,9 +64,14 @@ pub const JobStateCtx = struct {
     /// Threaded io for `mutex`; null in single-threaded tests (no locking).
     io: ?std.Io = null,
 
-    /// Cross-component pointers — set by App after init.
-    history: ?*@import("history.zig").HistoryCtx = null,
-    job_queue: ?*@import("job_queue.zig").JobQueueCtx = null,
+    /// Cross-component sinks — set by App after init. Type-erased so this
+    /// low-level tracker does not import `history`/`job_queue` (they import
+    /// `JobEvent` from here; a typed pointer back would be a cycle).
+    /// Each sink receives `(ctx, event, prev_ps, new_ps)` under Core.
+    history_sink: ?SinkFn = null,
+    history_ctx: ?*anyopaque = null,
+    job_queue_sink: ?SinkFn = null,
+    job_queue_ctx: ?*anyopaque = null,
 
     pub fn init(alloc: std.mem.Allocator) JobStateCtx {
         return JobStateCtx{
@@ -190,14 +200,10 @@ pub const JobStateCtx = struct {
         self.unlock();
 
         // Notify History for live job tracking.
-        if (self.history) |h| {
-            h.onJobStateChanged(event, prev_ps, new_ps);
-        }
+        if (self.history_sink) |sink| if (self.history_ctx) |ctx| sink(ctx, event, prev_ps, new_ps);
 
         // Notify JobQueue for auto-advance.
-        if (self.job_queue) |jq| {
-            jq.onJobStateChanged(event, prev_ps, new_ps);
-        }
+        if (self.job_queue_sink) |sink| if (self.job_queue_ctx) |ctx| sink(ctx, event, prev_ps, new_ps);
     }
 
     /// Borrowed snapshot of the current stats. Only valid until the NEXT

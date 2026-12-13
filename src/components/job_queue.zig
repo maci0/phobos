@@ -243,7 +243,7 @@ pub const JobQueueCtx = struct {
     /// detected (job_queue.py `_on_job_state_changed`). A completed print loads
     /// the next job only with automatic transition and a "ready" queue; an
     /// aborted print pauses a non-empty queue.
-    pub fn onJobStateChanged(self: *JobQueueCtx, event: anytype, _: std.json.ObjectMap, _: std.json.ObjectMap) void {
+    pub fn onJobStateChanged(self: *JobQueueCtx, event: @import("job_state.zig").JobEvent, _: std.json.ObjectMap, _: std.json.ObjectMap) void {
         switch (event) {
             .complete => {
                 if (!self.automatic) return;
@@ -2463,16 +2463,7 @@ test "onJobStateChanged complete: a paused queue keeps its jobs after a manual p
     try testing.expect(!cap.called);
 }
 
-/// Enum mirroring JobEvent for test dispatch testing (avoid cross-component import).
-const JobEvent = enum {
-    standby,
-    started,
-    paused,
-    resumed,
-    complete,
-    @"error",
-    cancelled,
-};
+const JobEvent = @import("job_state.zig").JobEvent;
 
 // --- Fuzz tests ---
 
