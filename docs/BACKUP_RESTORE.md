@@ -11,12 +11,12 @@ Everything phobos writes lives under one data directory (`-d`, default
 
 | State | Location | Durability |
 | --- | --- | --- |
-| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file`; a `[database] path` override replaces the SQLite file location (relative paths resolve against the config file's directory; `:memory:` is ephemeral and loses everything on exit) | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, published `0600` like a backup (same secrets), so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
+| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file`; a `[database] path` override replaces the SQLite file location (relative paths resolve against the config file's directory; the daemon refuses `[database] path: :memory:` at startup — that ephemeral store exists only for tests and `--dump-api`, which use it in-process and never serve) | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, published `0600` like a backup (same secrets), so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
 | Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
 | MQTT secrets | `<datadir>/moonraker.secrets` (default; `[secrets] secrets_path` overrides, `~/` expands to `$HOME`) | Plain file holding the broker credentials templates render. Secret-bearing like a backup: **not** covered by database backup. Copy it with `config/`, or a bare-metal restore starts with empty MQTT credentials until it is recreated — nothing regenerates it. |
 | Allowed services | `<datadir>/moonraker.asvc` | Plain file listing the services `/machine/services` may restart. **Not** covered by database backup; recopy it or recreate the list after a bare-metal restore. |
 | G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files. Uploads publish atomically (file fsync + rename + directory fsync) via the file API; moves, copies, creates and deletes fsync the affected directories, so a published entry survives power loss. Files written by other tools on the host get only their own durability. **Not** covered by database backup. |
-| Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced, so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Neither is covered by database backup. |
+| Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced (link, duplicate, cleanup-delete, archive publish, and directory-create paths), so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Frames are also deleted at the end of a finished print, so the frame directory only matters mid-print (a weekend-long print interrupted by reboot loses its frames, and with them the video — point `frame_path` at the data directory or another persistent path if that matters). Neither is covered by database backup. |
 | USB device IDs cache | `misc/usb.ids` under the data directory | Downloaded snapshot published by atomic rename + file/directory fsync; re-downloadable from linux-usb.org, so loss is recoverable. **Not** covered by database backup. |
 | Job queue | persisted in the DataStore (`job_queue` namespace) | Covered by database backup; a restored queue resumes from the backed-up state, never from blank. |
 | Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` (see bare-metal step 5) or webcam uids change after a bare-metal restore. |
@@ -80,6 +80,31 @@ silently deleted. Choose any other name.
   outcome is also in the backup/restore response (`pruned_backups` /
   `prune_failed`). Watch stderr for `warn:` lines mentioning
   `database backup` after backup, upload, move, and delete calls.
+
+### Scheduling a backup off-device (example)
+
+Phobos schedules nothing by itself; the operator's scheduler calls the
+privileged backup API, checks the *response* (not just the exit code),
+copies the artifact off-device under separate credentials, and verifies
+the copy. The copy is the step that protects against instance/disk loss
+and against the privileged caller deleting local files — a backup left
+in `backup/database/` alone protects only against logical corruption.
+`examples/backup-offdevice.sh` is that scheduler body as a runnable
+script with an explicit `scp` placeholder: set `PHOBOS_API_KEY`,
+`PHOBOS_BACKUP_DEST`, and the schedule (outside prints — backup is
+refused while printing, so a mid-print-only schedule silently never
+backs up; check the response for that refusal). It refuses to run
+without both values set, fails non-zero when the API refuses or the
+copy/verifier fails, and runs
+`scripts/verify-backup-restore.sh` against the copied artifact before
+reporting success. Wire it to cron or a systemd timer
+(`OnCalendar=daily`, `Persistent=true` so a missed run fires at boot —
+and check the log: `Persistent` only proves the timer ran, the script's
+exit status proves the backup exists and verifies). Authenticate with
+the API key over `X-Api-Key` on loopback, or front the daemon with TLS;
+the key in a world-readable script is readable by every local user, so
+keep the script `0600` (or source the key from a `0600` env file) and
+out of process arguments where possible.
 
 ## What a database backup guarantees
 

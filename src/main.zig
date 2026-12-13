@@ -689,12 +689,15 @@ fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]co
         const joined = std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch break :blk path;
         break :blk joined;
     } else null;
+    // Name the ephemeral-store refusal directly: a parse-generic message
+    // would send the operator hunting for a syntax error that is not there.
+    const ephemeral = err == error.InvalidDatabasePath;
     fail(mode, .{
         .kind = .failure,
-        .message = "cannot read or parse the config file",
+        .message = if (ephemeral) "[database] path ':memory:' is not durable for the daemon" else "cannot read or parse the config file",
         .subject = subject,
         .cause = err,
-        .hint = "check the file, or pass -c/--config or -d/--data-path",
+        .hint = if (ephemeral) "remove the path or point it at a file under the data path; every restart would lose the datastore" else "check the file, or pass -c/--config or -d/--data-path",
     });
 }
 
@@ -995,6 +998,11 @@ const StartupConfig = struct {
             result.backend = app.StoreBackend.parse(backend) orelse return error.InvalidDatabaseBackend;
         }
         if (cfg.get("database", "path")) |path| {
+            // The daemon must never run on the ephemeral in-memory store:
+            // every credential, history record and queue entry would
+            // vanish on restart with no error. Tests and --dump-api use
+            // :memory: through App.initWithStoreTmp directly, never here.
+            if (std.mem.eql(u8, path, ":memory:")) return error.InvalidDatabasePath;
             if (path.len > 0) result.db_path = path;
         }
         return result;
@@ -1802,14 +1810,14 @@ test "startup uses one config snapshot for bind, storage and components" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(aio, "config");
-    try tmp.dir.writeFile(aio, .{ .sub_path = "config/moonraker.conf", .data = "[server]\nhost: ::1\nport: 7126\nuse_xheaders: false\n[database]\npath: :memory:\n" });
+    try tmp.dir.writeFile(aio, .{ .sub_path = "config/moonraker.conf", .data = "[server]\nhost: ::1\nport: 7126\nuse_xheaders: false\n[database]\npath: scratch.db\n" });
     const base = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
     defer alloc.free(base);
     var startup = try StartupConfig.load(alloc, aio, null, base);
     defer startup.deinit();
     try std.testing.expectEqualStrings("::1", startup.host);
     try std.testing.expectEqual(@as(u16, 7126), startup.port);
-    try std.testing.expectEqualStrings(":memory:", startup.db_path.?);
+    try std.testing.expectEqualStrings("scratch.db", startup.db_path.?);
     const parsed = startup.cfg.?;
     try tmp.dir.deleteFile(aio, "config/moonraker.conf");
     var server_app = try startup.createApp(aio, base, "/startup-home", .moonraker);
@@ -1821,6 +1829,20 @@ test "startup uses one config snapshot for bind, storage and components" {
     try std.testing.expectEqualStrings("/startup-home", server_app.mqtt_ctx.home_directory.?);
     try std.testing.expect(std.mem.endsWith(u8, server_app.info.config_file_path.?, "/config/moonraker.conf"));
     try std.testing.expectEqualStrings("false", server_app.cfg.?.get("server", "use_xheaders").?);
+}
+
+test "startup refuses the ephemeral :memory: database path" {
+    const alloc = std.testing.allocator;
+    const aio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(aio, "config");
+    try tmp.dir.writeFile(aio, .{ .sub_path = "config/moonraker.conf", .data = "[database]\npath: :memory:\n" });
+    const base = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
+    defer alloc.free(base);
+    try std.testing.expectError(error.InvalidDatabasePath, StartupConfig.load(alloc, aio, null, base));
+    // Refusal happens before any database directory is created.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(aio, "database", .{}));
 }
 
 test "startup explicit config wins and absent options keep storage defaults" {

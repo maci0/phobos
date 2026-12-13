@@ -230,7 +230,15 @@ pub const Timelapse = struct {
         const frame = try expandedPath(a, cfg.get("timelapse", "frame_path") orelse "/tmp/timelapse/", datadir, home);
         const output = try expandedPath(a, cfg.get("timelapse", "output_path") orelse "~/timelapse/", datadir, home);
         try Io.Dir.cwd().createDirPath(self.io, frame);
+        // Fsync the new frame/output entries into their parents so a
+        // power loss cannot orphan directories created minutes earlier.
+        if (Io.Dir.path.dirname(frame)) |parent|
+            dir_sync.syncDir(parent, self.io) catch |err|
+                std.log.warn("timelapse frame directory create sync failed: {}", .{err});
         try Io.Dir.cwd().createDirPath(self.io, output);
+        if (Io.Dir.path.dirname(output)) |parent|
+            dir_sync.syncDir(parent, self.io) catch |err|
+                std.log.warn("timelapse output directory create sync failed: {}", .{err});
         self.frame_path = try Io.Dir.cwd().realPathFileAlloc(self.io, frame, self.gpa);
         errdefer {
             self.gpa.free(self.frame_path);
@@ -450,6 +458,10 @@ pub const Timelapse = struct {
             defer dir.close(self.io);
             var iterator = dir.iterate();
             while (try iterator.next(self.io)) |entry| if (frameNumber(entry.name) != null) try dir.deleteFile(self.io, entry.name);
+            // Fsync so the deletions survive power loss instead of
+            // resurrecting frames from the cleaned print.
+            dir_sync.syncHandle(dir, self.io) catch |err|
+                std.log.warn("timelapse frame cleanup directory sync failed: {}", .{err});
             try self.hyperlapse(a, try self.settingsCopy(a));
         }
     }
@@ -571,9 +583,15 @@ pub const Timelapse = struct {
             if (try files.availableBytes(dir) < reserve_bytes + duplicates_bytes) return error.InsufficientSpace;
         }
         var duplicates: std.ArrayList([]const u8) = .empty;
-        defer for (duplicates.items) |name| {
-            dir.deleteFile(self.io, name) catch |err| std.log.warn("timelapse duplicate cleanup: {}", .{err});
-        };
+        defer {
+            for (duplicates.items) |name| {
+                dir.deleteFile(self.io, name) catch |err| std.log.warn("timelapse duplicate cleanup: {}", .{err});
+            }
+            // Fsync the duplicate deletions so a power loss cannot
+            // resurrect them into the next render's frame list.
+            dir_sync.syncHandle(dir, self.io) catch |err|
+                std.log.warn("timelapse duplicate cleanup directory sync failed: {}", .{err});
+        }
         for (0..@intCast(s.duplicatelastframe)) |index| {
             if (!self.validGeneration(generation)) return error.Canceled;
             const name = try frameName(a, frameNumber(last).? + @as(u32, @intCast(index)) + 1);
@@ -670,6 +688,10 @@ pub const Timelapse = struct {
         try copyContents(self.io, input, output.file);
         try output.file.sync(self.io);
         try output.link(self.io);
+        // Fsync the destination directory so the duplicate frame entry
+        // survives power loss (source and destination share it here).
+        dir_sync.syncHandle(dest_dir, self.io) catch |err|
+            std.log.warn("timelapse duplicate frame directory sync failed: {}", .{err});
     }
     fn runCancelable(self: *Timelapse, a: Allocator, argv: []const []const u8) !std.process.RunResult {
         const Task = union(enum) { child: anyerror!std.process.RunResult, canceled: Io.Cancelable!void };
@@ -718,6 +740,10 @@ pub const Timelapse = struct {
             defer dir.close(self.io);
             var iterator = dir.iterate();
             while (try iterator.next(self.io)) |entry| if (frameNumber(entry.name) != null) try dir.deleteFile(self.io, entry.name);
+            // Fsync so the deletions survive power loss instead of
+            // resurrecting frames from the finished print.
+            dir_sync.syncHandle(dir, self.io) catch |err|
+                std.log.warn("timelapse frame cleanup directory sync failed: {}", .{err});
         }
         try self.gcode(a, "HYPERLAPSE ACTION=STOP");
         const s = try self.settingsCopy(a);
@@ -829,6 +855,10 @@ pub const Timelapse = struct {
         defer self.mutex.unlock(self.io);
         if (generation != self.generation) return error.Canceled;
         try atomic.link(self.io);
+        // Fsync the output directory so the published archive name
+        // survives power loss, like the render path above.
+        dir_sync.syncHandle(out, self.io) catch |err|
+            std.log.warn("timelapse output directory sync failed: {}", .{err});
         const value = try json(a, .{ .action = "saveframes", .status = "finished", .zipfile = name });
         self.mutex.unlock(self.io);
         self.emit(a, value);

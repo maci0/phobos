@@ -169,7 +169,7 @@ step_start "timing scripts build the shipped mode"
 # invokes "${ZIG:-zig}" / "$ZIG" (uppercase), which a lowercase-only
 # `zig.*build` pattern misses entirely (zero lines read, gate green).
 TIMING_SCRIPTS=(scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh)
-TIMING_NON_BUILDING=(tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh)
+TIMING_NON_BUILDING=(tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh)
 mapfile -t DISCOVERED_TIMING < <(rg -l -i -g '*.sh' -g '!.scratch/**' -g '!vendor/**' -g '!zig-out/**' -g '!scripts/check.sh' -- 'common\.sh|vegeta|perf (record|report)' . 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort -u || true)
 (( ${#DISCOVERED_TIMING[@]} > 0 )) || fail "timing-scripts: no scripts discovered via rg (common.sh/vegeta/perf); refusing to pass over an empty list."
 for discovered in "${DISCOVERED_TIMING[@]}"; do

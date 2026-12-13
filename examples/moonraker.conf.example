@@ -54,7 +54,8 @@ login_timeout: 90
 # Storage backend: sqlite (default) or file. Any other value fails startup.
 backend: sqlite
 # Override the default <data-path>/database/moonraker-sql.db (sqlite) or
-# <data-path>/database (file). Empty = default.
+# <data-path>/database (file). Empty = default. The daemon refuses
+# ':memory:' at startup (ephemeral; tests/--dump-api only).
 # path: /path/to/moonraker-sql.db
 # Gate /debug/database/* handlers (default false): while off every debug
 # handler refuses; authorized_users is refused even when on. Enable only
