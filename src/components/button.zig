@@ -150,9 +150,23 @@ pub const ButtonCtx = struct {
     }
 
     pub fn tick(self: *ButtonCtx, now: f64, alloc: std.mem.Allocator) !void {
-        var it = self.buttons.valueIterator();
-        while (it.next()) |item| {
-            const button = item.*;
+        // Sorted by name: hash iteration order would fire same-tick button
+        // templates (and their side effects) in allocation-dependent order.
+        var names = try self.gpa.alloc([]const u8, self.buttons.count());
+        defer self.gpa.free(names);
+        var it = self.buttons.keyIterator();
+        var i: usize = 0;
+        while (it.next()) |k| {
+            names[i] = k.*;
+            i += 1;
+        }
+        std.mem.sort([]const u8, names, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        for (names) |name| {
+            const button = self.buttons.get(name).?;
             if (button.debounce_at) |deadline| {
                 if (now < deadline) continue;
                 button.debounce_at = null;
@@ -162,7 +176,10 @@ pub const ButtonCtx = struct {
                 button.last_event_time = now;
                 if (elapsed < button.minimum_event_time) continue;
                 const template = if (button.stable) &(button.on_press orelse continue) else &(button.on_release orelse continue);
-                button.event = .{ .pressed = button.stable, .elapsed_time = elapsed, .received_time = now, .render_time = if (self.io) |io| clock.monotonicSeconds(io) else now };
+                // render_time is the tick's injected time: substituting the
+                // real clock here makes a seeded tick replay diverge from
+                // its timeline whenever io is wired.
+                button.event = .{ .pressed = button.stable, .elapsed_time = elapsed, .received_time = now, .render_time = now };
                 var vars: std.json.ObjectMap = .empty;
                 try vars.put(alloc, "event", try eventValue(alloc, button.event));
                 var user_data = (try json.deepCopy(alloc, button.user_data)).object;

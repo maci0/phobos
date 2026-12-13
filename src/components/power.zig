@@ -377,7 +377,11 @@ pub const PowerCtx = struct {
     }
 
     fn now(self: *const PowerCtx) f64 {
-        return if (self.io) |io| clock.monotonicSeconds(io) else self.tick_time orelse 0;
+        // tick_time is the injected (simulated) clock set by tick(); it must
+        // win over the real clock or a tick-driven run replays differently
+        // from its requested timeline whenever io is wired.
+        if (self.tick_time) |t| return t;
+        return if (self.io) |io| clock.monotonicSeconds(io) else 0;
     }
 
     /// Klippy callbacks run under Core and only schedule device work.
@@ -2344,6 +2348,27 @@ test "power schedules queue, shutdown, services, firmware restart and automatic 
         try testing.expectEqual(@as(usize, 2), flaky.attempts);
         try testing.expect(ctx.findDevice("psu").?.restart_at == null);
     }
+}
+
+test "tick_time drives auto-off even when io is wired (seeded replay)" {
+    // Regression: now() preferred the real clock over tick_time, so a
+    // tick-driven run with io wired scheduled auto_off_at from wall
+    // time and diverged from its requested timeline.
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(testing.io);
+    try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .on_when_job_queued = true, .timer = 10 });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    ctx.onJobQueued();
+    try ctx.tick(100, a);
+    try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
+    try testing.expectEqual(@as(f64, 110), ctx.findDevice("psu").?.auto_off_at orelse -1);
+    try ctx.tick(109.9, a);
+    try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
+    try ctx.tick(110, a);
+    try testing.expectEqualStrings("off", ctx.findDevice("psu").?.state);
 }
 
 test "remote power force bypasses the printing lock only on the internal method" {

@@ -1008,7 +1008,11 @@ fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8,
             while (it.next()) |entry| {
                 var oldest: i64 = std.math.maxInt(i64);
                 for (entry.value_ptr.items) |ts| oldest = @min(oldest, ts);
-                if (oldest < victim_ts) {
+                // Break oldest-timestamp ties by key so eviction does not
+                // depend on hash iteration order (seeded replay).
+                if (oldest < victim_ts or
+                    (oldest == victim_ts and victim != null and std.mem.order(u8, entry.key_ptr.*, victim.?) == .lt))
+                {
                     victim_ts = oldest;
                     victim = entry.key_ptr.*;
                 }
@@ -2261,8 +2265,10 @@ test "generateJwt + decodeJwt: round-trip with signature and claims" {
     defer arena.deinit();
     const a = arena.allocator();
 
+    // Fixed seed: test keys replay byte-for-byte; production uses
+    // io.randomSecure in the ctx paths above.
     var seed: [32]u8 = undefined;
-    try testing.io.randomSecure(&seed);
+    @memset(&seed, 0xA5);
     const kp = try Ed25519.KeyPair.generateDeterministic(seed);
 
     const token = try generateJwt(a, "http://test:7125", "alice", "kid123", seed, .access, 1000, 3600);
@@ -2278,8 +2284,10 @@ test "decodeJwt: expired token rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // Fixed seed: test keys replay byte-for-byte; production uses
+    // io.randomSecure in the ctx paths above.
     var seed: [32]u8 = undefined;
-    try testing.io.randomSecure(&seed);
+    @memset(&seed, 0xA5);
     const kp = try Ed25519.KeyPair.generateDeterministic(seed);
     const token = try generateJwt(a, "iss", "bob", "k", seed, .access, 1000, 100);
     try testing.expectError(error.Expired, decodeJwt(a, token, kp.public_key, .access, "iss", 5000, true));
@@ -2289,8 +2297,10 @@ test "decodeJwt: wrong token_type rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // Fixed seed: test keys replay byte-for-byte; production uses
+    // io.randomSecure in the ctx paths above.
     var seed: [32]u8 = undefined;
-    try testing.io.randomSecure(&seed);
+    @memset(&seed, 0xA5);
     const kp = try Ed25519.KeyPair.generateDeterministic(seed);
     const token = try generateJwt(a, "iss", "bob", "k", seed, .access, 1000, 3600);
     try testing.expectError(error.TokenTypeMismatch, decodeJwt(a, token, kp.public_key, .refresh, "iss", 1500, true));
@@ -2318,8 +2328,10 @@ test "decodeJwt: tampered signature rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // Fixed seed: test keys replay byte-for-byte; production uses
+    // io.randomSecure in the ctx paths above.
     var seed: [32]u8 = undefined;
-    try testing.io.randomSecure(&seed);
+    @memset(&seed, 0xA5);
     const kp = try Ed25519.KeyPair.generateDeterministic(seed);
     const token = try generateJwt(a, "iss", "bob", "k", seed, .access, 1000, 3600);
     // Flip a char near the start of the signature segment (length-preserving so
@@ -2335,8 +2347,10 @@ test "decodeJwt: wrong issuer/audience rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // Fixed seed: test keys replay byte-for-byte; production uses
+    // io.randomSecure in the ctx paths above.
     var seed: [32]u8 = undefined;
-    try testing.io.randomSecure(&seed);
+    @memset(&seed, 0xA5);
     const kp = try Ed25519.KeyPair.generateDeterministic(seed);
     const token = try generateJwt(a, "iss-A", "bob", "k", seed, .access, 1000, 3600);
     try testing.expectError(error.InvalidIssuer, decodeJwt(a, token, kp.public_key, .access, "iss-B", 1500, true));
@@ -2346,8 +2360,10 @@ test "JWT header/payload are compact JSON in fixed order (Moonraker parity)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // Fixed seed: test keys replay byte-for-byte; production uses
+    // io.randomSecure in the ctx paths above.
     var seed: [32]u8 = undefined;
-    try testing.io.randomSecure(&seed);
+    @memset(&seed, 0xA5);
     const token = try generateJwt(a, "http://h:7125", "u", "kid", seed, .access, 100, 3600);
     const first_dot = std.mem.findScalar(u8, token, '.').?;
     const enc_header = token[0..first_dot];
@@ -2483,6 +2499,33 @@ test "login: unknown user indistinguishable from wrong password; throttle engage
         try mkParams(a, "{\"username\":\"nosuch2\",\"password\":\"bad\"}"),
         a,
     ));
+}
+
+test "login-failure eviction breaks oldest ties by key (seeded replay)" {
+    // At capacity, two buckets sharing the oldest timestamp must evict
+    // the lexicographically smaller key regardless of hash iteration.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+    ctx.mutex.lockUncancelable(testing.io);
+    defer ctx.mutex.unlock(testing.io);
+    for ([_][]const u8{ "ubbb", "uaaa" }) |k| {
+        const owned = try a.dupe(u8, k);
+        var list: std.ArrayList(i64) = .empty;
+        try list.append(a, 1000);
+        try ctx.login_failures.put(a, owned, list);
+        ctx.login_failure_count += 1;
+    }
+    const cap = ctx.login_failure_count;
+    ctx.login_failure_count = max_login_failure_entries;
+    recordLoginFailure(&ctx, "newuser", null, 2000);
+    ctx.login_failure_count = cap + 1;
+    try testing.expect(ctx.login_failures.contains("uaaa") == false);
+    try testing.expect(ctx.login_failures.contains("ubbb"));
 }
 
 test "create user: throttled from a failed-login-flooded IP" {
@@ -3170,7 +3213,7 @@ test "fuzz decodeJwt: arbitrary tokens never crash" {
                 len += 1;
             }
             var seed: [32]u8 = undefined;
-            try testing.io.randomSecure(&seed);
+            @memset(&seed, 0xA5);
             const kp = Ed25519.KeyPair.generateDeterministic(seed) catch return;
             _ = decodeJwt(a, tbuf[0..len], kp.public_key, .access, "iss", 1000, true) catch {};
         }

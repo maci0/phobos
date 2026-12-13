@@ -157,7 +157,13 @@ pub fn handleList(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) 
     var agents: std.json.Array = .init(alloc);
     if (self.io) |io| {
         const conns = self.bus.?.conns;
-        for (self.agents.values()) |id| {
+        // agents is an ArrayHashMap (insertion order, not hash order);
+        // sort ids so the reply list is identical for any connect order
+        // that reaches the same set — a seeded replay must not diverge.
+        const ids = try alloc.dupe(u64, self.agents.values());
+        defer alloc.free(ids);
+        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        for (ids) |id| {
             const conn = conns.pin(io, id) catch continue;
             defer conns.unpin(io, conn);
             try agents.append(try clientJson(alloc, conn.client));
