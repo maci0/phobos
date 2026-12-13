@@ -138,6 +138,11 @@ const cmd_timeout_s: f64 = 6;
 /// Cap on the stdout and on the stderr bytes one spawned command may buffer.
 const cmd_output_limit = 256 * 1024;
 const service_poll_ticks = 2;
+/// Cap on the services registry. Discovery admits at most
+/// `max_allowed_services` config-listed names plus the arbitrary
+/// moonraker*/klipper* prefix names; a hostile or broken provider
+/// inventory must not grow this map without bound.
+const max_registered_services = 512;
 
 /// Known systemd ActiveState values (systemctl show -p ActiveState).
 const known_active_states = [_][]const u8{ "active", "inactive", "failed", "activating", "deactivating", "reloading" };
@@ -1360,6 +1365,7 @@ fn discoverServices(ctx: *MachineCtx, alloc: std.mem.Allocator) !void {
         const unit = tokens.next() orelse continue;
         const name = if (kind == .systemd) std.mem.cutSuffix(u8, unit, ".service") orelse continue else unit;
         if (!ctx.serviceAllowed(name) or ctx.services.contains(name)) continue;
+        if (ctx.services.count() >= max_registered_services) break;
         const key = try ctx.gpa.dupe(u8, name);
         errdefer ctx.gpa.free(key);
         try ctx.services.put(ctx.gpa, key, .active("unknown", "unknown"));
@@ -1986,6 +1992,7 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
     if (ctx.services.getPtr(name)) |existing| {
         existing.* = entry;
     } else {
+        if (ctx.services.count() >= max_registered_services) return error.ServiceUnavailable;
         const key = try ctx.gpa.dupe(u8, name);
         errdefer ctx.gpa.free(key);
         try ctx.services.put(ctx.gpa, key, entry);
@@ -5101,4 +5108,29 @@ test "buildUsbDevice: cached class names and malformed required or optional attr
     try tmp.dir.deleteFile(aio, "device/serial");
     try tmp.dir.deleteFile(aio, "device/bDeviceProtocol");
     try testing.expect((try buildUsbDevice(aio, a, device, path)) == null);
+}
+
+test "service discovery caps the registry at max_registered_services" {
+    const Mock = struct {
+        fn run(raw: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !MachineCtx.RunCmdResult {
+            _ = raw;
+            if (!std.mem.eql(u8, argv[1], "list-units")) return .{ .stdout = try alloc.dupe(u8, "active\nrunning\n"), .stderr = &.{} };
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            for (0..max_registered_services + 16) |i| {
+                const line = try std.fmt.allocPrint(alloc, "moonraker-extra-{d}.service loaded active running\n", .{i});
+                defer alloc.free(line);
+                try out.appendSlice(alloc, line);
+            }
+            return .{ .stdout = try out.toOwnedSlice(alloc), .stderr = &.{} };
+        }
+    };
+    var ctx = testCtx(testing.allocator);
+    defer ctx.deinit();
+    var unused: u8 = 0;
+    ctx.setRunCmdFn(Mock.run, &unused);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try discoverServices(&ctx, arena.allocator());
+    try testing.expectEqual(max_registered_services, ctx.services.count());
 }

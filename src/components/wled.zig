@@ -61,6 +61,10 @@ const http_retry_pause: std.Io.Duration = .fromMilliseconds(100);
 const init_retry_pause: std.Io.Duration = .fromSeconds(2);
 const init_retry_time: std.Io.Duration = .fromSeconds(120);
 const serial_idle_pause: std.Io.Duration = .fromMilliseconds(10);
+/// Cap on registered strips (config sections are trusted, but a fat
+/// config must not grow the registry without bound). Serial strips each
+/// also pin a reader thread once used.
+pub const max_strips: usize = 128;
 
 /// A stable, pinned serial port. Core protects strip state; this mutex protects
 /// a command and its reply while Core is released.
@@ -384,6 +388,7 @@ pub const WledCtx = struct {
             if (!std.math.isFinite(channel)) return error.InvalidParams;
         }
         if (config.transport == .serial) _ = try serial_mod.Serial.baudToSpeed(config.transport.serial.baud);
+        if (!self.strips.contains(config.name) and self.strips.count() >= max_strips) return error.ServiceUnavailable;
         const k = try self.gpa.dupe(u8, config.name);
         errdefer self.gpa.free(k);
         var strip: Strip = .{
@@ -1713,4 +1718,19 @@ test "fuzz WLED handlers: arbitrary actions and params never crash" {
             try testing.expect(strip.speed >= -1 and strip.speed <= 255);
         }
     }.run, .{});
+}
+
+test "addStrip caps the registry at max_strips, replacements still work" {
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    var name_buf: [32]u8 = undefined;
+    for (0..max_strips) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "strip{d}", .{i});
+        try ctx.addStrip(.{ .name = name, .chain_count = 1 });
+    }
+    try testing.expectEqual(max_strips, ctx.strips.count());
+    const extra = try std.fmt.bufPrint(&name_buf, "strip{d}", .{max_strips});
+    try testing.expectError(error.ServiceUnavailable, ctx.addStrip(.{ .name = extra, .chain_count = 1 }));
+    try ctx.addStrip(.{ .name = "strip0", .chain_count = 2 });
+    try testing.expectEqual(max_strips, ctx.strips.count());
 }

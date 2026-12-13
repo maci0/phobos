@@ -67,6 +67,10 @@ const max_response_bytes = 4096;
 const generic_request_attempts = 3;
 const generic_retry_pause: std.Io.Duration = .fromSeconds(1);
 const max_request_template_bytes = 64 * 1024;
+/// Cap on registered devices. Sections come from trusted config, but an
+/// unbounded count would let a fat-fingered or hostile config grow the
+/// registry (and template memory) without limit.
+pub const max_devices: usize = 256;
 
 /// Whether re-sending after `err` cannot deliver the request twice.
 /// A timeout, a closed connection or a truncated body is ambiguous: the
@@ -766,6 +770,7 @@ pub const PowerCtx = struct {
         if (opts.timer) |timer| {
             if (!std.math.isFinite(timer) or timer <= 0) return error.InvalidParams;
         }
+        if (!self.devices.contains(opts.name) and self.devices.count() >= max_devices) return error.ServiceUnavailable;
         const k = try self.gpa.dupe(u8, opts.name);
         errdefer self.gpa.free(k);
         var dev = try opts.dupe(self.gpa);
@@ -2909,4 +2914,20 @@ test "fuzz power timers and internal requests preserve valid states" {
             try ctx.validateBoundServices(arena.allocator());
         }
     }.run, .{});
+}
+
+test "addDevice caps the registry at max_devices, replacements still work" {
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    var name_buf: [32]u8 = undefined;
+    for (0..max_devices) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "dev{d}", .{i});
+        try ctx.addDevice(.{ .name = name, .type_str = "gpio", .state = "off" });
+    }
+    try testing.expectEqual(max_devices, ctx.devices.count());
+    const extra = try std.fmt.bufPrint(&name_buf, "dev{d}", .{max_devices});
+    try testing.expectError(error.ServiceUnavailable, ctx.addDevice(.{ .name = extra, .type_str = "gpio", .state = "off" }));
+    try ctx.addDevice(.{ .name = "dev0", .type_str = "gpio", .state = "on" });
+    try testing.expectEqual(max_devices, ctx.devices.count());
+    try testing.expectEqualStrings("on", ctx.findDevice("dev0").?.state);
 }

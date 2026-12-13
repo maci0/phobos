@@ -55,6 +55,9 @@ pub const max_parameters: usize = 64;
 /// full capacity up front, and 64 parameters × a typo'd huge size would
 /// pre-allocate gigabytes (same bound as `[data_store]` sizes).
 pub const max_store_size: usize = 1_000_000;
+/// Cap on registered sensors. Each sensor pre-allocates per-parameter
+/// history rings, so an unbounded count multiplies straight into RSS.
+pub const max_sensors: usize = 256;
 
 // --- Sensor state ---
 
@@ -434,6 +437,7 @@ pub const SensorCtx = struct {
     /// here (`error.ParseError`) and adds nothing, like Moonraker skipping a
     /// sensor whose configuration raises.
     pub fn addSensor(self: *SensorCtx, sensor_id: []const u8, cfg: SensorConfig) !*Sensor {
+        if (!self.sensors.contains(sensor_id) and self.sensors.count() >= max_sensors) return error.ServiceUnavailable;
         var s = try Sensor.init(self.gpa, sensor_id, cfg);
         errdefer s.deinit(self.gpa);
         // Replacing a sensor supersedes its prior history fields: drop the
@@ -1526,4 +1530,19 @@ test "extended sensor metadata preserves option order and groups history fields 
     const fields = response.object.get("history_fields").?.array.items;
     const expected = [_][]const u8{ "first", "third", "second" };
     for (expected, fields) |name, field| try testing.expectEqualStrings(name, field.object.get("field").?.string);
+}
+
+test "addSensor caps the registry at max_sensors, replacements still work" {
+    var ctx = testCtx(testing.allocator);
+    defer ctx.deinit();
+    var id_buf: [32]u8 = undefined;
+    for (0..max_sensors) |i| {
+        const id = try std.fmt.bufPrint(&id_buf, "sensor{d}", .{i});
+        _ = try ctx.addSensor(id, .{ .type = "mqtt" });
+    }
+    try testing.expectEqual(max_sensors, ctx.sensors.count());
+    const extra = try std.fmt.bufPrint(&id_buf, "sensor{d}", .{max_sensors});
+    try testing.expectError(error.ServiceUnavailable, ctx.addSensor(extra, .{ .type = "mqtt" }));
+    _ = try ctx.addSensor("sensor0", .{ .type = "mqtt" });
+    try testing.expectEqual(max_sensors, ctx.sensors.count());
 }
