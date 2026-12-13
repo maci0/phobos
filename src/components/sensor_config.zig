@@ -78,7 +78,7 @@ fn parseDictionary(a: std.mem.Allocator, text: []const u8) !std.json.ObjectMap {
 test "sensor metadata preserves parameter dictionaries and normalizes history configuration" {
     var cfg = config.ConfigParser.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[sensor env]\nparameter_temperature:\n  units = C\n  description = Air temperature\nhistory_field_peak:\n  parameter = temperature\n  strategy = MAXIMUM\n  report_maximum = true\n  precision = 2\n", "sensor.cfg");
+    try cfg.parseString("[sensor env]\nparameter_temperature:\n  units = C\n  description = Air temperature\nhistory_field_peak:\n  parameter = temperature\n  strategy = MAXIMUM\n  report_maximum = true\n  precision = 2\n");
     const metadata = try Metadata.create(std.testing.allocator, &cfg, "sensor env");
     defer metadata.destroy(std.testing.allocator);
     try std.testing.expectEqualStrings("temperature", metadata.parameters.items[0].object.get("name").?.string);
@@ -96,7 +96,7 @@ test "sensor metadata rejects missing parameters and malformed dictionaries with
         defer cfg.deinit();
         const source = try std.testing.allocator.print("[sensor env]\nhistory_field_test:\n  {s}\n", .{value});
         defer std.testing.allocator.free(source);
-        try cfg.parseString(source, "sensor.cfg");
+        try cfg.parseString(source);
         try std.testing.expectError(error.InvalidConfig, Metadata.create(std.testing.allocator, &cfg, "sensor env"));
     }
 }
@@ -113,7 +113,7 @@ test "fuzz sensor metadata dictionaries remain bounded and owned" {
             var cfg = config.ConfigParser.init(std.testing.allocator);
             defer cfg.deinit();
             const source = try arena.allocator().print("[sensor fuzz]\nparameter_value:\n  units = C\nhistory_field_reading:\n  parameter = value\n  strategy = {s}\n  precision = {d}\n  init_tracker = {s}\n", .{ strategies[bytes[0] % strategies.len], @as(i64, bytes[1] % 9) - 4, if (bytes[2] & 1 == 0) "true" else "false" });
-            try cfg.parseString(source, "sensor.cfg");
+            try cfg.parseString(source);
             const metadata = try Metadata.create(std.testing.allocator, &cfg, "sensor fuzz");
             defer metadata.destroy(std.testing.allocator);
             try std.testing.expectEqualStrings("value", metadata.parameters.items[0].object.get("name").?.string);

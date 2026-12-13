@@ -1292,7 +1292,7 @@ const Fixture = struct {
         defer a.free(root);
         var cfg = config.ConfigParser.init(a);
         defer cfg.deinit();
-        try cfg.parseString("[timelapse]\nframe_path: frames\noutput_path: output\nffmpeg_binary_path: missing-encoder\nstream_delay_compensation: 0\ntime_format_code: test\n", "timelapse-fixture");
+        try cfg.parseString("[timelapse]\nframe_path: frames\noutput_path: output\nffmpeg_binary_path: missing-encoder\nstream_delay_compensation: 0\ntime_format_code: test\n");
         self.ctx = .{ .gpa = a, .io = io, .rpc = rpc, .rpc_ctx = self, .run = encoder, .run_ctx = self, .snapshot = snapshot, .snapshot_ctx = self };
         errdefer self.ctx.deinit();
         try self.ctx.configure(&cfg, root, root);
@@ -1354,7 +1354,7 @@ test "timelapse captures, restores frame count, exports ZIP and renders collisio
         const root = try f.tmp.dir.realPathFileAlloc(f.ctx.io, ".", a);
         var cfg = config.ConfigParser.init(a);
         defer cfg.deinit();
-        try cfg.parseString("[timelapse]\nframe_path: frames\noutput_path: output\n", "restored");
+        try cfg.parseString("[timelapse]\nframe_path: frames\noutput_path: output\n");
         var restored: Timelapse = .{ .gpa = f.allocator.allocator(), .io = f.ctx.io };
         defer restored.deinit();
         try restored.configure(&cfg, root, root);
@@ -1491,7 +1491,7 @@ test "timelapse configuration frees every partial allocation" {
     defer std.testing.allocator.free(root);
     var cfg = config.ConfigParser.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[timelapse]\nframe_path: frames\noutput_path: output\nsnapshoturl: /snapshot\n", "allocation-fixture");
+    try cfg.parseString("[timelapse]\nframe_path: frames\noutput_path: output\nsnapshoturl: /snapshot\n");
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(a: Allocator, path: []const u8, configuration: *const config.ConfigParser) !void {
             var ctx: Timelapse = .{ .gpa = a, .io = std.testing.io };

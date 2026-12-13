@@ -1054,7 +1054,7 @@ test "sourcesFromConfig status shape: version_info mirrors configured sources" {
     const body = "[update_manager]\nenable_system_updates: False\n\n[update_manager forge-x]\ntype: git_repo\nchannel: dev\npath: /no/such/forge-x\norigin: https://github.com/DrA1ex/ff5m.git\nprimary_branch: 1.4.2\n\n[update_manager fluidd]\ntype: web\nrepo: fluidd-core/fluidd\npath: /no/such/fluidd\n\n[update_manager guppyscreen]\ntype: zip\nchannel: stable\nrepo: DrA1ex/guppyscreen\npath: /no/such/guppy\n";
     var cfg = config_helper.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString(body, "<test>");
+    try cfg.parseString(body);
     var sources_arena = std.heap.ArenaAllocator.init(alloc);
     defer sources_arena.deinit();
     const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg);
@@ -2907,7 +2907,7 @@ test "source services parse explicit choices and disabled defaults" {
         \\[update_manager web]
         \\type: web
         \\managed_services: moonraker
-    , "<test>");
+    );
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const sources = try sourcesFromConfig(arena_state.allocator(), &cfg);
@@ -2916,7 +2916,7 @@ test "source services parse explicit choices and disabled defaults" {
     try testing.expectEqual(@as(usize, 0), ctx.findSource("disabled").?.managed_services.len);
     try testing.expectEqual(@as(usize, 2), ctx.findSource("client").?.managed_services.len);
     try testing.expectEqual(@as(usize, 0), ctx.findSource("web").?.managed_services.len);
-    try cfg.parseString("[update_manager invalid]\ntype: zip\nmanaged_services: shutdown\n", "<invalid>");
+    try cfg.parseString("[update_manager invalid]\ntype: zip\nmanaged_services: shutdown\n");
     try testing.expectError(error.InvalidManagedService, sourcesFromConfig(arena_state.allocator(), &cfg));
 }
 

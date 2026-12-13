@@ -295,7 +295,7 @@ test "button templates dispatch methods, persist user data and debounce GPIO edg
     };
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[button test]\npin: !gpiochip0/gpio23\nminimum_event_time: 0.1\non_press:\n {% do user_data.__setitem__('count', user_data.count|default(0) + 1) %}\n {% do call_method('test.action', device='psu') %}\non_release:\n {% do user_data.__setitem__('released', event.pressed) %}\n", "test");
+    try cfg.parseString("[button test]\npin: !gpiochip0/gpio23\nminimum_event_time: 0.1\non_press:\n {% do user_data.__setitem__('count', user_data.count|default(0) + 1) %}\n {% do call_method('test.action', device='psu') %}\non_release:\n {% do user_data.__setitem__('released', event.pressed) %}\n");
     var ctx = ButtonCtx.init(std.testing.allocator, null);
     defer ctx.deinit();
     try ctx.configure(&cfg);
@@ -334,7 +334,7 @@ test "button config fails on missing templates, invalid pins and invalid timings
     }) |source| {
         var cfg = Config.init(std.testing.allocator);
         defer cfg.deinit();
-        try cfg.parseString(source, "test");
+        try cfg.parseString(source);
         var ctx = ButtonCtx.init(std.testing.allocator, null);
         defer ctx.deinit();
         if (ctx.configure(&cfg)) |_| return error.TestUnexpectedResult else |_| {}
@@ -346,7 +346,7 @@ test "button configuration releases partial allocations" {
         fn run(alloc: std.mem.Allocator) !void {
             var cfg = Config.init(alloc);
             defer cfg.deinit();
-            try cfg.parseString("[button test]\npin: gpio2\non_press: {% do send_notification() %}\non_release: {% do send_notification('released') %}\n", "test");
+            try cfg.parseString("[button test]\npin: gpio2\non_press: {% do send_notification() %}\non_release: {% do send_notification('released') %}\n");
             var ctx = ButtonCtx.init(alloc, null);
             defer ctx.deinit();
             try ctx.configure(&cfg);
@@ -358,7 +358,7 @@ test "button reader consumes a fake GPIO edge and joins before closing its input
     const io = std.testing.io;
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[button test]\npin: gpio2\non_press: {% do send_notification() %}\n", "test");
+    try cfg.parseString("[button test]\npin: gpio2\non_press: {% do send_notification() %}\n");
     var ctx = ButtonCtx.init(std.testing.allocator, null);
     defer ctx.deinit();
     try ctx.configure(&cfg);
@@ -417,7 +417,7 @@ test "button notification reaches a socket once with event fields and auxiliary 
     connections.attachWriter(io, connection, &writer, Writer.write);
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[button test]\npin: gpio2\non_press: {% do send_notification('first') %}{% do send_notification('second') %}\n", "test");
+    try cfg.parseString("[button test]\npin: gpio2\non_press: {% do send_notification('first') %}{% do send_notification('second') %}\n");
     var ctx = ButtonCtx.init(std.testing.allocator, &bus);
     defer ctx.deinit();
     try ctx.configure(&cfg);
@@ -446,7 +446,7 @@ test "fuzz button edge timing and templates stay bounded" {
         fn run(_: void, smith: *std.testing.Smith) !void {
             var cfg = Config.init(std.testing.allocator);
             defer cfg.deinit();
-            try cfg.parseString("[button test]\npin: gpio2\non_press: {% do user_data.__setitem__('pressed', true) %}\non_release: {% do send_notification() %}\n", "test");
+            try cfg.parseString("[button test]\npin: gpio2\non_press: {% do user_data.__setitem__('pressed', true) %}\non_release: {% do send_notification() %}\n");
             var ctx = ButtonCtx.init(std.testing.allocator, null);
             defer ctx.deinit();
             try ctx.configure(&cfg);

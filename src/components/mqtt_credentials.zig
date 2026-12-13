@@ -87,7 +87,7 @@ fn parseIni(a: std.mem.Allocator, source: []const u8) !std.json.Value {
     defer parser.deinit();
     parser.inline_comments = false;
     parser.process_includes = false;
-    try parser.parseString(source, "moonraker.secrets");
+    try parser.parseString(source);
     var result: std.json.ObjectMap = .empty;
     var entries: usize = 0;
     var bytes: usize = 0;
@@ -123,7 +123,7 @@ test "MQTT credential files render templates and preserve inline comment charact
     try tmp.dir.writeFile(io, .{ .sub_path = "password", .data = " from-file\n" });
     var cfg = ConfigParser.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[mqtt]\nusername: {secrets['include broker'].username}\npassword: {secrets.mqtt.password}\npassword_file: ~/password\n", "fixture");
+    try cfg.parseString("[mqtt]\nusername: {secrets['include broker'].username}\npassword: {secrets.mqtt.password}\npassword_file: ~/password\n");
     var credentials = try load(std.testing.allocator, io, datadir, datadir, &cfg);
     defer credentials.deinit();
     try std.testing.expectEqualStrings("alternative", credentials.username.?);
@@ -143,7 +143,7 @@ test "MQTT credential JSON secrets override fallback and password files are chec
     try tmp.dir.writeFile(io, .{ .sub_path = "fallback.json", .data = "{\"user\":\"from-json\",\"pass\":\"value\"}" });
     var cfg = ConfigParser.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[secrets]\nsecrets_path: ~/fallback.json\n[mqtt]\nusername: {secrets.user}\npassword_file: ~/password\n", "fixture");
+    try cfg.parseString("[secrets]\nsecrets_path: ~/fallback.json\n[mqtt]\nusername: {secrets.user}\npassword_file: ~/password\n");
     try std.testing.expectError(error.FileNotFound, load(std.testing.allocator, io, datadir, datadir, &cfg));
     try tmp.dir.writeFile(io, .{ .sub_path = "password", .data = " file-pass\n" });
     var credentials = try load(std.testing.allocator, io, datadir, datadir, &cfg);
@@ -187,7 +187,7 @@ test "MQTT credentials release every partial allocation" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "moonraker.secrets", .data = "{\"mqtt\":{\"username\":\"user\",\"password\":\"value\"}}" });
     var cfg = ConfigParser.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[mqtt]\nusername: {secrets.mqtt.username}\npassword: {secrets.mqtt.password}\n", "fixture");
+    try cfg.parseString("[mqtt]\nusername: {secrets.mqtt.username}\npassword: {secrets.mqtt.password}\n");
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(a: std.mem.Allocator, path: []const u8, config: *const ConfigParser) !void {
             var value = try load(a, std.testing.io, path, null, config);

@@ -269,10 +269,6 @@ pub const Sensor = struct {
         self.last_value = snapshot;
     }
 
-    pub fn getSensorInfo(self: *const Sensor, alloc: std.mem.Allocator) !std.json.Value {
-        return self.getSensorInfoExtended(alloc, false);
-    }
-
     fn getSensorInfoExtended(self: *const Sensor, alloc: std.mem.Allocator, extended: bool) !std.json.Value {
         var obj: std.json.ObjectMap = .empty;
         try obj.put(alloc, "id", .{ .string = self.id });
@@ -843,7 +839,7 @@ test "Sensor.hasChanges: detects new measurements" {
     try testing.expect(s.hasChanges()); // value changed
 }
 
-test "Sensor.getSensorInfo: correct shape" {
+test "Sensor info: correct shape" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -854,7 +850,7 @@ test "Sensor.getSensorInfo: correct shape" {
     try s.setMeasurement(a, "humidity", 55.0);
     try s.sampleHistory(a);
 
-    const info = try s.getSensorInfo(a);
+    const info = try s.getSensorInfoExtended(a, false);
     try testing.expectEqualStrings("sensor_a", info.object.get("id").?.string);
     try testing.expectEqualStrings("sensor_a", info.object.get("friendly_name").?.string);
     try testing.expectEqualStrings("temperature_sensor", info.object.get("type").?.string);
@@ -1455,7 +1451,7 @@ test "sensors free partial fields and replaced records on allocation failure" {
 test "sensor metadata registration rolls back all history fields on allocation failure" {
     var cfg = confighelper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\nhistory_field_values:\n  parameter = temp\n  strategy = collect\n", "sensor.cfg");
+    try cfg.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\nhistory_field_values:\n  parameter = temp\n  strategy = collect\n");
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(alloc: std.mem.Allocator, parser: *const confighelper.ConfigParser) !void {
             var history = @import("history.zig").HistoryCtx{
@@ -1485,10 +1481,10 @@ test "sensor metadata registration rolls back all history fields on allocation f
 test "sensor replacement removes the prior sensor's history fields" {
     var cfg = confighelper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\nhistory_field_values:\n  parameter = temp\n  strategy = collect\n", "sensor.cfg");
+    try cfg.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\nhistory_field_values:\n  parameter = temp\n  strategy = collect\n");
     var cfg2 = confighelper.ConfigParser.init(testing.allocator);
     defer cfg2.deinit();
-    try cfg2.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\n", "sensor2.cfg");
+    try cfg2.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\n");
     var history = @import("history.zig").HistoryCtx{
         .clock_io = testing.io,
         .store = undefined,
@@ -1515,7 +1511,7 @@ test "sensor replacement removes the prior sensor's history fields" {
 test "extended sensor metadata preserves option order and groups history fields by parameter" {
     var cfg = confighelper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[sensor env]\nparameter_z:\n  units = z\nparameter_a:\n  units = a\nhistory_field_first:\n  parameter = z\nhistory_field_second:\n  parameter = a\nhistory_field_third:\n  parameter = z\n", "sensor.cfg");
+    try cfg.parseString("[sensor env]\nparameter_z:\n  units = z\nparameter_a:\n  units = a\nhistory_field_first:\n  parameter = z\nhistory_field_second:\n  parameter = a\nhistory_field_third:\n  parameter = z\n");
     var ctx = testCtx(testing.allocator);
     defer ctx.deinit();
     _ = try ctx.addSensor("env", .{ .type = "mqtt", .config = &cfg, .section = "sensor env" });

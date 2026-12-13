@@ -615,7 +615,7 @@ test "buildServerConfig: Python-invalid numeric forms stay strings" {
     const a = arena.allocator();
     var cfg = config_mod.ConfigParser.init(a);
     defer cfg.deinit();
-    try cfg.parseString("[server]\nport: 1__0\n[job_queue]\njob_transition_delay: 0x1p3\n", "test");
+    try cfg.parseString("[server]\nport: 1__0\n[job_queue]\njob_transition_delay: 0x1p3\n");
     const v = try buildServerConfig(a, &cfg, null);
     const config_obj = v.object.get("config").?.object;
     const port = config_obj.get("server").?.object.get("port").?;
@@ -632,13 +632,13 @@ test "buildServerConfig: configparser bool spellings coerce, invalid stays strin
     const a = arena.allocator();
     var cfg = config_mod.ConfigParser.init(a);
     defer cfg.deinit();
-    try cfg.parseString("[server]\nuse_xheaders: yes\n", "test");
+    try cfg.parseString("[server]\nuse_xheaders: yes\n");
     const v = try buildServerConfig(a, &cfg, null);
     const config_obj = v.object.get("config").?.object;
     try std.testing.expectEqual(true, config_obj.get("server").?.object.get("use_xheaders").?.bool);
     var bad = config_mod.ConfigParser.init(a);
     defer bad.deinit();
-    try bad.parseString("[server]\nuse_xheaders: perhap\n", "test");
+    try bad.parseString("[server]\nuse_xheaders: perhap\n");
     const bv = try buildServerConfig(a, &bad, null);
     const bad_use = bv.object.get("config").?.object.get("server").?.object.get("use_xheaders").?;
     try std.testing.expect(bad_use == .string);
@@ -654,7 +654,7 @@ test "buildServerConfig reports Moonraker 0.11 enable_moonlight and use_xheaders
     try std.testing.expectEqual(true, defaults.get("server").?.object.get("use_xheaders").?.bool);
     var cfg = config_mod.ConfigParser.init(a);
     defer cfg.deinit();
-    try cfg.parseString("[server]\nuse_xheaders: False\n", "test");
+    try cfg.parseString("[server]\nuse_xheaders: False\n");
     const configured = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
     try std.testing.expectEqual(false, configured.get("server").?.object.get("use_xheaders").?.bool);
 }
@@ -675,7 +675,7 @@ test "buildServerConfig: credential options are redacted, others pass" {
         \\[custom]
         \\api_token: tok-real
         \\plain: visible
-    , "test");
+    );
     const v = try buildServerConfig(a, &cfg, null);
     const serialized = try std.json.Stringify.valueAlloc(a, v, .{});
     for ([_][]const u8{ "hunter2-real", "tasmota-real", "tok-real" }) |secret| {

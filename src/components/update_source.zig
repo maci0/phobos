@@ -204,7 +204,7 @@ test "sourcesFromConfig: forge-x clients and system updates off" {
     ;
     var cfg = config_helper.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString(body, "<test>");
+    try cfg.parseString(body);
     var sources_arena = std.heap.ArenaAllocator.init(alloc);
     defer sources_arena.deinit();
     const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg);
@@ -240,7 +240,7 @@ test "sourcesFromConfig: forge-x clients and system updates off" {
 test "source persistent files retain relative names and reject reserved paths" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager client]\ntype: zip\npersistent_files: settings/theme, local.json\n", "<test>");
+    try cfg.parseString("[update_manager client]\ntype: zip\npersistent_files: settings/theme, local.json\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sources = try sourcesFromConfig(arena.allocator(), &cfg);
@@ -252,7 +252,7 @@ test "source persistent files retain relative names and reject reserved paths" {
         cfg.deinit();
         cfg = config_helper.ConfigParser.init(testing.allocator);
         const body = try arena.allocator().print("[update_manager client]\ntype: zip\npersistent_files: {s}\n", .{path});
-        try cfg.parseString(body, "<test>");
+        try cfg.parseString(body);
         try testing.expectError(error.InvalidPersistentFile, sourcesFromConfig(arena.allocator(), &cfg));
     }
 }
@@ -267,7 +267,7 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
     }) |body| {
         var cfg = config_helper.ConfigParser.init(testing.allocator);
         defer cfg.deinit();
-        try cfg.parseString(body, "<test>");
+        try cfg.parseString(body);
         try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg));
     }
 }
@@ -287,14 +287,14 @@ test "sourcesFromConfig rejects unknown source types instead of dropping the sec
     defer arena.deinit();
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager pkg]\ntype: bogus\n", "<test>");
+    try cfg.parseString("[update_manager pkg]\ntype: bogus\n");
     try testing.expectError(error.InvalidSourceType, sourcesFromConfig(arena.allocator(), &cfg));
 }
 
 test "sourcesFromConfig keeps type: system client sections" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager pkg]\ntype: system\n", "<test>");
+    try cfg.parseString("[update_manager pkg]\ntype: system\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sources = try sourcesFromConfig(arena.allocator(), &cfg);
@@ -309,7 +309,7 @@ test "sourcesFromConfig keeps type: system client sections" {
 test "sourcesFromConfig parses requirements into the Source field pip reads" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager moonraker2]\ntype: git_repo\nrequirements: scripts/moonraker-requirements.txt\n", "<test>");
+    try cfg.parseString("[update_manager moonraker2]\ntype: git_repo\nrequirements: scripts/moonraker-requirements.txt\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sources = try sourcesFromConfig(arena.allocator(), &cfg);
@@ -387,7 +387,7 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             } else writer.buffered();
             var cfg = config_helper.ConfigParser.init(alloc);
             defer cfg.deinit();
-            cfg.parseString(body, "<fuzz>") catch |err| switch (err) {
+            cfg.parseString(body) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return,
             };

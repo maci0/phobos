@@ -1115,7 +1115,7 @@ test "PanelDue configuration, command translation, confirmation and bounded queu
     defer h.deinit();
     var cfg: ConfigParser = .init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[paneldue]\nserial: /dev/fixture\nbaud: 115200\nenable_checksum: false\nmacros: HOME G28, HEAT M109 S200\nconfirmed_macros: RESTART, SAFE G28\n", "paneldue.cfg");
+    try cfg.parseString("[paneldue]\nserial: /dev/fixture\nbaud: 115200\nenable_checksum: false\nmacros: HOME G28, HEAT M109 S200\nconfirmed_macros: RESTART, SAFE G28\n");
     try h.due.configure(&cfg);
     try testing.expectEqual(@as(u32, 115200), h.due.baud);
     const translations = .{
@@ -1408,15 +1408,15 @@ test "PanelDue config rejects missing serial and bad baud and permits an empty m
     var due: PanelDue = .{};
     var cfg: ConfigParser = .init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[paneldue]\n", "fixture");
+    try cfg.parseString("[paneldue]\n");
     try testing.expectError(error.InvalidParams, due.configure(&cfg));
-    try cfg.parseString("[paneldue]\nserial: fixture\nbaud: 123456\n", "fixture");
+    try cfg.parseString("[paneldue]\nserial: fixture\nbaud: 123456\n");
     try testing.expectError(error.UnsupportedBaud, due.configure(&cfg));
-    try cfg.parseString("[paneldue]\nserial: fixture\nenable_checksum: maybe\n", "fixture");
+    try cfg.parseString("[paneldue]\nserial: fixture\nenable_checksum: maybe\n");
     try testing.expectError(error.InvalidValue, due.configure(&cfg));
     var empty: ConfigParser = .init(testing.allocator);
     defer empty.deinit();
-    try empty.parseString("[paneldue]\nserial: fixture\nmacros:\nconfirmed_macros:\n", "fixture");
+    try empty.parseString("[paneldue]\nserial: fixture\nmacros:\nconfirmed_macros:\n");
     try due.configure(&empty);
     try testing.expectEqual(@as(usize, 0), due.macro_count);
     var out: [32]u8 = undefined;

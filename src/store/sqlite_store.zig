@@ -65,7 +65,6 @@ pub const SqliteStore = struct {
     history_ids_stmt: ?*c.sqlite3_stmt = null,
     history_ids_desc_stmt: ?*c.sqlite3_stmt = null,
     history_max_keys_stmt: ?*c.sqlite3_stmt = null,
-    history_job_get_stmt: ?*c.sqlite3_stmt = null,
     namespace_rows_stmt: ?*c.sqlite3_stmt = null,
     job_history_all_stmt: ?*c.sqlite3_stmt = null,
     job_history_get_stmt: ?*c.sqlite3_stmt = null,
@@ -309,8 +308,8 @@ pub const SqliteStore = struct {
         return self;
     }
 
-    fn allStmtSlots(self: *SqliteStore) [19]*?*c.sqlite3_stmt {
-        return .{ &self.namespace_list_stmt, &self.table_exists_stmt, &self.record_get_stmt, &self.record_put_stmt, &self.record_del_stmt, &self.history_kv_keys_stmt, &self.history_kv_desc_stmt, &self.history_keys_asc_stmt, &self.history_keys_desc_stmt, &self.history_ids_stmt, &self.history_ids_desc_stmt, &self.history_max_keys_stmt, &self.history_job_get_stmt, &self.namespace_rows_stmt, &self.job_history_all_stmt, &self.job_history_get_stmt, &self.job_history_delete_stmt, &self.job_totals_stmt, &self.job_history_max_stmt };
+    fn allStmtSlots(self: *SqliteStore) [18]*?*c.sqlite3_stmt {
+        return .{ &self.namespace_list_stmt, &self.table_exists_stmt, &self.record_get_stmt, &self.record_put_stmt, &self.record_del_stmt, &self.history_kv_keys_stmt, &self.history_kv_desc_stmt, &self.history_keys_asc_stmt, &self.history_keys_desc_stmt, &self.history_ids_stmt, &self.history_ids_desc_stmt, &self.history_max_keys_stmt, &self.namespace_rows_stmt, &self.job_history_all_stmt, &self.job_history_get_stmt, &self.job_history_delete_stmt, &self.job_totals_stmt, &self.job_history_max_stmt };
     }
 
     /// Finalize and clear every cached statement. Caller holds rmw_lock

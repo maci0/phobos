@@ -133,11 +133,10 @@ pub const ConfigParser = struct {
     pub fn parseString(
         self: *ConfigParser,
         source: []const u8,
-        file_label: []const u8,
     ) ConfigError!void {
         var visited: std.ArrayList(u64) = .empty;
         defer visited.deinit(self.alloc);
-        try self.parseInner(null, source, file_label, null, &visited);
+        try self.parseInner(null, source, null, &visited);
     }
 
     /// Parse from a file path, resolving [include ...] directives.
@@ -156,7 +155,7 @@ pub const ConfigParser = struct {
         if (std.Io.Dir.cwd().statFile(io, file_path, .{}) catch null) |st| {
             visited.append(self.alloc, st.inode) catch return ConfigError.OutOfMemory;
         }
-        try self.parseInner(io, data, file_path, file_path, &visited);
+        try self.parseInner(io, data, file_path, &visited);
     }
 
     // --- Core parser ---
@@ -168,11 +167,9 @@ pub const ConfigParser = struct {
         self: *ConfigParser,
         io_opt: ?std.Io,
         source: []const u8,
-        _file_label: []const u8,
         base_file: ?[]const u8,
         visited: *std.ArrayList(u64),
     ) ConfigError!void {
-        _ = _file_label;
         if (!std.unicode.utf8ValidateSlice(source)) return ConfigError.ParseError;
         // A UTF-8 BOM at the very start (utf-8-sig files from Windows
         // editors) is an encoding signature, not content: without stripping
@@ -394,7 +391,7 @@ pub const ConfigParser = struct {
 
             const data = try self.readFile(io, inc_path);
             defer self.alloc.free(data);
-            try self.parseInner(io, data, inc_path, inc_path, visited);
+            try self.parseInner(io, data, inc_path, visited);
         }
     }
 
@@ -682,7 +679,7 @@ fn globMatch(pattern: []const u8, name: []const u8) bool {
 test "parse: basic key:value and key=value" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[mysec]\nkey1: hello\nkey2 = world\n", "");
+    try p.parseString("[mysec]\nkey1: hello\nkey2 = world\n");
     try std.testing.expect(p.hasSection("mysec"));
     try std.testing.expectEqualStrings("hello", p.get("mysec", "key1").?);
     try std.testing.expectEqualStrings("world", p.get("mysec", "key2").?);
@@ -691,7 +688,7 @@ test "parse: basic key:value and key=value" {
 test "parse: CRLF line endings from Windows-edited configs" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\r\nkey: value\r\nlist:\r\n    one\r\n    two\r\n", "");
+    try p.parseString("[sec]\r\nkey: value\r\nlist:\r\n    one\r\n    two\r\n");
     try std.testing.expectEqualStrings("value", p.get("sec", "key").?);
     try std.testing.expectEqualStrings("\none\ntwo", p.get("sec", "list").?);
 }
@@ -699,7 +696,7 @@ test "parse: CRLF line endings from Windows-edited configs" {
 test "parse: section names with spaces" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[printer kinematics]\nspeed: 100\n", "");
+    try p.parseString("[printer kinematics]\nspeed: 100\n");
     try std.testing.expect(p.hasSection("printer kinematics"));
     try std.testing.expectEqualStrings("100", p.get("printer kinematics", "speed").?);
 }
@@ -707,7 +704,7 @@ test "parse: section names with spaces" {
 test "parse: full-line comments ignored (#)" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\n# comment\nkey: value\n", "");
+    try p.parseString("[sec]\n# comment\nkey: value\n");
     try std.testing.expect(!p.hasOption("sec", "# comment"));
     try std.testing.expectEqualStrings("value", p.get("sec", "key").?);
 }
@@ -715,21 +712,21 @@ test "parse: full-line comments ignored (#)" {
 test "parse: full-line comments ignored (;)" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\n; semicolon comment\nkey: value\n", "");
+    try p.parseString("[sec]\n; semicolon comment\nkey: value\n");
     try std.testing.expectEqualStrings("value", p.get("sec", "key").?);
 }
 
 test "parse: inline hash comment stripped" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\nkey: hello world # trailing\n", "");
+    try p.parseString("[sec]\nkey: hello world # trailing\n");
     try std.testing.expectEqualStrings("hello world", p.get("sec", "key").?);
 }
 
 test "parse: inline semicolon comment stripped" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\nkey: hello ; comment\n", "");
+    try p.parseString("[sec]\nkey: hello ; comment\n");
     try std.testing.expectEqualStrings("hello", p.get("sec", "key").?);
 }
 
@@ -737,7 +734,7 @@ test "parse: escaped inline comment not stripped" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
     // " \#" should become " #", not be treated as a comment.
-    try p.parseString("[sec]\nkey: hello \\# not a comment\n", "");
+    try p.parseString("[sec]\nkey: hello \\# not a comment\n");
     try std.testing.expectEqualStrings("hello # not a comment", p.get("sec", "key").?);
 }
 
@@ -750,7 +747,7 @@ test "parse: multiline indented continuation" {
         \\    one
         \\    two
         \\    three
-    , "");
+    );
     const val = p.get("test_options", "test_list").?;
     var iter = std.mem.splitScalar(u8, val, '\n');
     var parts: std.ArrayList([]const u8) = .empty;
@@ -768,7 +765,7 @@ test "parse: multiline indented continuation" {
 test "parse: multiple sections" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[a]\nx: 1\n[b]\ny: 2\n", "");
+    try p.parseString("[a]\nx: 1\n[b]\ny: 2\n");
     try std.testing.expectEqualStrings("1", p.get("a", "x").?);
     try std.testing.expectEqualStrings("2", p.get("b", "y").?);
 }
@@ -776,56 +773,56 @@ test "parse: multiple sections" {
 test "parse: missing section returns null" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[a]\nx: 1\n", "");
+    try p.parseString("[a]\nx: 1\n");
     try std.testing.expect(p.get("b", "x") == null);
 }
 
 test "parse: missing option returns null" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[a]\nx: 1\n", "");
+    try p.parseString("[a]\nx: 1\n");
     try std.testing.expect(p.get("a", "nope") == null);
 }
 
 test "getInt: valid" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\ntest_int: 1\n", "");
+    try p.parseString("[s]\ntest_int: 1\n");
     try std.testing.expectEqual(@as(i64, 1), try p.getInt("s", "test_int"));
 }
 
 test "getInt: missing returns NoOption" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\n", "");
+    try p.parseString("[s]\n");
     try std.testing.expectError(ConfigError.NoOption, p.getInt("s", "missing"));
 }
 
 test "getInt: bad value returns InvalidValue" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\nv: not_a_number\n", "");
+    try p.parseString("[s]\nv: not_a_number\n");
     try std.testing.expectError(ConfigError.InvalidValue, p.getInt("s", "v"));
 }
 
 test "getFloat: valid" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\ntest_float: 3.5\n", "");
+    try p.parseString("[s]\ntest_float: 3.5\n");
     try std.testing.expectApproxEqAbs(@as(f64, 3.5), try p.getFloat("s", "test_float"), 1e-9);
 }
 
 test "getFloat: missing returns NoOption" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\n", "");
+    try p.parseString("[s]\n");
     try std.testing.expectError(ConfigError.NoOption, p.getFloat("s", "missing"));
 }
 
 test "getFloat: bad value returns InvalidValue" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\nv: abc\n", "");
+    try p.parseString("[s]\nv: abc\n");
     try std.testing.expectError(ConfigError.InvalidValue, p.getFloat("s", "v"));
 }
 
@@ -835,7 +832,7 @@ test "getBoolean: true spellings" {
         defer p.deinit();
         const src = try std.testing.allocator.print("[s]\nv: {s}\n", .{s});
         defer std.testing.allocator.free(src);
-        try p.parseString(src, "");
+        try p.parseString(src);
         try std.testing.expect(try p.getBoolean("s", "v") == true);
     }
 }
@@ -846,7 +843,7 @@ test "getBoolean: false spellings" {
         defer p.deinit();
         const src = try std.testing.allocator.print("[s]\nv: {s}\n", .{s});
         defer std.testing.allocator.free(src);
-        try p.parseString(src, "");
+        try p.parseString(src);
         try std.testing.expect(try p.getBoolean("s", "v") == false);
     }
 }
@@ -854,21 +851,21 @@ test "getBoolean: false spellings" {
 test "getBoolean: missing returns NoOption" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\n", "");
+    try p.parseString("[s]\n");
     try std.testing.expectError(ConfigError.NoOption, p.getBoolean("s", "missing"));
 }
 
 test "getBoolean: invalid returns InvalidValue" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\nv: maybe\n", "");
+    try p.parseString("[s]\nv: maybe\n");
     try std.testing.expectError(ConfigError.InvalidValue, p.getBoolean("s", "v"));
 }
 
 test "hasSection / hasOption" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\nkey: val\n", "");
+    try p.parseString("[sec]\nkey: val\n");
     try std.testing.expect(p.hasSection("sec"));
     try std.testing.expect(!p.hasSection("other"));
     try std.testing.expect(p.hasOption("sec", "key"));
@@ -879,7 +876,7 @@ test "hasSection / hasOption" {
 test "sectionNames: parse order preserved" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[a]\n[b]\n[c]\n", "");
+    try p.parseString("[a]\n[b]\n[c]\n");
     const names = try p.sectionNames(std.testing.allocator);
     defer std.testing.allocator.free(names);
     try std.testing.expectEqual(@as(usize, 3), names.len);
@@ -891,7 +888,7 @@ test "sectionNames: parse order preserved" {
 test "optionNames: returns all option names" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\nfoo: 1\nbar: 2\n", "");
+    try p.parseString("[sec]\nfoo: 1\nbar: 2\n");
     const names = try p.optionNames("sec", std.testing.allocator);
     defer std.testing.allocator.free(names);
     try std.testing.expectEqual(@as(usize, 2), names.len);
@@ -900,8 +897,8 @@ test "optionNames: returns all option names" {
 test "optionNames preserves insertion order across overrides and additional files" {
     var parser = ConfigParser.init(std.testing.allocator);
     defer parser.deinit();
-    try parser.parseString("[sensor env]\nparameter_z: 1\nhistory_field_a: 2\nparameter_b: 3\n", "first.cfg");
-    try parser.parseString("[sensor env]\nparameter_z: replaced\nparameter_c: 4\n", "second.cfg");
+    try parser.parseString("[sensor env]\nparameter_z: 1\nhistory_field_a: 2\nparameter_b: 3\n");
+    try parser.parseString("[sensor env]\nparameter_z: replaced\nparameter_c: 4\n");
     const names = try parser.optionNames("sensor env", std.testing.allocator);
     defer std.testing.allocator.free(names);
     const expected = [_][]const u8{ "parameter_z", "history_field_a", "parameter_b", "parameter_c" };
@@ -918,11 +915,11 @@ test "fuzz optionNames keeps the first insertion when values are replaced" {
             for (0..count) |index| {
                 var buf: [80]u8 = undefined;
                 const text = try std.mem.print(&buf, "[s]\np{d}: {d}\n", .{ index, index });
-                try parser.parseString(text, "sensor.cfg");
+                try parser.parseString(text);
             }
             const replace = smith.valueRangeAtMostWithHash(u8, 0, count - 1, 1);
             var buf: [80]u8 = undefined;
-            try parser.parseString(try std.mem.print(&buf, "[s]\np{d}: changed\n", .{replace}), "override.cfg");
+            try parser.parseString(try std.mem.print(&buf, "[s]\np{d}: changed\n", .{replace}));
             const names = try parser.optionNames("s", std.testing.allocator);
             defer std.testing.allocator.free(names);
             try std.testing.expectEqual(count, names.len);
@@ -934,7 +931,7 @@ test "fuzz optionNames keeps the first insertion when values are replaced" {
 test "optionNames: missing section returns NoSection" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[sec]\n", "");
+    try p.parseString("[sec]\n");
     try std.testing.expectError(ConfigError.NoSection, p.optionNames("nosec", std.testing.allocator));
 }
 
@@ -959,7 +956,7 @@ test "parse: supplemental.conf (ported from test_config.py)" {
     ;
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString(src, "");
+    try p.parseString(src);
 
     try std.testing.expect(p.hasSection("prefix_sec one"));
     try std.testing.expect(p.hasSection("prefix_sec two"));
@@ -979,7 +976,7 @@ test "parse: supplemental.conf (ported from test_config.py)" {
 test "parse: malformed section header returns ParseError" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try std.testing.expectError(ConfigError.ParseError, p.parseString("[unclosed\nkey: val\n", ""));
+    try std.testing.expectError(ConfigError.ParseError, p.parseString("[unclosed\nkey: val\n"));
 }
 
 test "parse: invalid UTF-8 is rejected before any configuration is stored" {
@@ -991,12 +988,12 @@ test "parse: invalid UTF-8 is rejected before any configuration is stored" {
     for (bad) |source| {
         var p = ConfigParser.init(std.testing.allocator);
         defer p.deinit();
-        try std.testing.expectError(ConfigError.ParseError, p.parseString(source, "test"));
+        try std.testing.expectError(ConfigError.ParseError, p.parseString(source));
         try std.testing.expectEqual(@as(usize, 0), p.sections_map.count());
     }
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[section]\nkey: température\n", "test");
+    try p.parseString("[section]\nkey: température\n");
     try std.testing.expectEqualStrings("température", p.get("section", "key").?);
 }
 
@@ -1016,7 +1013,7 @@ test "parseFile: invalid UTF-8 in an included file is a parse error" {
 test "parse: duplicate section within same file returns ParseError" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try std.testing.expectError(ConfigError.ParseError, p.parseString("[sec]\nkey: 1\n[sec]\nkey: 2\n", ""));
+    try std.testing.expectError(ConfigError.ParseError, p.parseString("[sec]\nkey: 1\n[sec]\nkey: 2\n"));
 }
 
 test "parse: include merges two files via parseFile" {
@@ -1080,7 +1077,7 @@ test "parse: include missing file returns ParseError" {
 test "parse: option names are case-insensitive, section names are not" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[Server]\nPort: 8080\n", "");
+    try p.parseString("[Server]\nPort: 8080\n");
     try std.testing.expectEqualStrings("8080", p.get("Server", "port").?);
     try std.testing.expectEqualStrings("8080", p.get("Server", "PORT").?);
     try std.testing.expect(p.hasOption("Server", "pOrT"));
@@ -1093,7 +1090,7 @@ test "parse: option names are case-insensitive, section names are not" {
 test "get: non-ASCII option names fold like Python str.lower" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[s]\nCAF\u{c9}: 1\n\u{c9}LAN: 2\n", "");
+    try p.parseString("[s]\nCAF\u{c9}: 1\n\u{c9}LAN: 2\n");
     // É lowers to é on both write and lookup; ASCII-only lowering kept
     // the stored key "CAFÉ" distinct from a "café" lookup.
     try std.testing.expectEqualStrings("1", p.get("s", "caf\u{e9}").?);
@@ -1103,7 +1100,7 @@ test "get: non-ASCII option names fold like Python str.lower" {
     // Duplicate detection folds the same way: CAFÉ then café is a dup.
     var p_dup = ConfigParser.init(std.testing.allocator);
     defer p_dup.deinit();
-    try std.testing.expectError(ConfigError.ParseError, p_dup.parseString("[s]\nCAF\u{c9}: 1\ncaf\u{e9}: 2\n", ""));
+    try std.testing.expectError(ConfigError.ParseError, p_dup.parseString("[s]\nCAF\u{c9}: 1\ncaf\u{e9}: 2\n"));
 }
 
 test "get: long option names stay case-insensitive without allocating" {
@@ -1114,7 +1111,7 @@ test "get: long option names stay case-insensitive without allocating" {
     defer p.deinit();
     var source_buf: [288]u8 = undefined;
     const source = try std.mem.print(&source_buf, "[section]\n{s}: configured\n", .{upper});
-    try p.parseString(source, "test");
+    try p.parseString(source);
     try std.testing.expectEqualStrings("configured", p.get("section", &upper).?);
     try std.testing.expectEqualStrings("configured", p.get("section", &lower).?);
     try std.testing.expect(p.hasOption("section", &upper));
@@ -1132,7 +1129,7 @@ test "fuzz get: case-insensitive lookup covers short and long names" {
             const source = try std.mem.print(&source_buf, "[section]\n{s}: configured\n", .{key[0..len]});
             var p = ConfigParser.init(std.testing.allocator);
             defer p.deinit();
-            try p.parseString(source, "test");
+            try p.parseString(source);
             try std.testing.expectEqualStrings("configured", p.get("section", key[0..len]).?);
         }
     }.run, .{});
@@ -1149,12 +1146,12 @@ test "parse: rejects what Moonraker's parser rejects" {
     for (bad) |src| {
         var p = ConfigParser.init(std.testing.allocator);
         defer p.deinit();
-        try std.testing.expectError(ConfigError.ParseError, p.parseString(src, ""));
+        try std.testing.expectError(ConfigError.ParseError, p.parseString(src));
     }
     // The same option in different sections is fine.
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
-    try p.parseString("[a]\nport: 1\n[b]\nport: 2\n", "");
+    try p.parseString("[a]\nport: 1\n[b]\nport: 2\n");
     try std.testing.expectEqualStrings("2", p.get("b", "port").?);
 }
 
@@ -1258,7 +1255,7 @@ test "parseString: leading UTF-8 BOM is stripped" {
     const a = std.testing.allocator;
     var cfg = ConfigParser.init(a);
     defer cfg.deinit();
-    try cfg.parseString("\xef\xbb\xbf[server]\nhost: example.local\n", "bom-fixture");
+    try cfg.parseString("\xef\xbb\xbf[server]\nhost: example.local\n");
     try std.testing.expectEqualStrings("example.local", cfg.get("server", "host").?);
 }
 
@@ -1297,9 +1294,9 @@ test "fuzz parseString: never crashes on arbitrary input" {
             var p = ConfigParser.init(std.testing.allocator);
             defer p.deinit();
             if (std.unicode.utf8ValidateSlice(&buf)) {
-                _ = p.parseString(&buf, "") catch {};
+                _ = p.parseString(&buf) catch {};
             } else {
-                try std.testing.expectError(ConfigError.ParseError, p.parseString(&buf, ""));
+                try std.testing.expectError(ConfigError.ParseError, p.parseString(&buf));
                 try std.testing.expectEqual(@as(usize, 0), p.sections_map.count());
             }
         }
@@ -1321,7 +1318,7 @@ test "fuzz getters: typed errors only, no panics" {
             defer std.testing.allocator.free(src);
             var p = ConfigParser.init(std.testing.allocator);
             defer p.deinit();
-            p.parseString(src, "") catch {};
+            p.parseString(src) catch {};
             _ = p.getInt("s", "v") catch {};
             _ = p.getFloat("s", "v") catch {};
             _ = p.getBoolean("s", "v") catch {};
@@ -1357,7 +1354,7 @@ test "parse: value longer than the line stack buffer is not truncated" {
     // 5000-byte value exceeds the 4096 per-line stack buffer → heap fallback.
     const big: [5000]u8 = @splat('x');
     const src = "[s]\nkey: " ++ big ++ "\n";
-    try p.parseString(src, "");
+    try p.parseString(src);
     try std.testing.expectEqualStrings(&big, p.get("s", "key").?);
 }
 
@@ -1369,20 +1366,20 @@ test "getInt/getFloat: Python-invalid underscore and hex forms rejected" {
         var parser = ConfigParser.init(std.testing.allocator);
         defer parser.deinit();
         var buf: [80]u8 = undefined;
-        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}), "test");
+        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}));
         try std.testing.expectError(ConfigError.InvalidValue, parser.getInt("s", "v"));
     }
     for ([_][]const u8{ "1__0.5", "_1.5", "1_.5", "1._5", "1e_5", "0x1p3", "0x10" }) |raw| {
         var parser = ConfigParser.init(std.testing.allocator);
         defer parser.deinit();
         var buf: [80]u8 = undefined;
-        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}), "test");
+        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}));
         try std.testing.expectError(ConfigError.InvalidValue, parser.getFloat("s", "v"));
     }
     // Underscores between digits stay valid, as in Python.
     var parser = ConfigParser.init(std.testing.allocator);
     defer parser.deinit();
-    try parser.parseString("[s]\na: 1_0\nb: 1_0.5\n", "test");
+    try parser.parseString("[s]\na: 1_0\nb: 1_0.5\n");
     try std.testing.expectEqual(@as(i64, 10), try parser.getInt("s", "a"));
     try std.testing.expectEqual(@as(f64, 10.5), try parser.getFloat("s", "b"));
 }
@@ -1390,7 +1387,7 @@ test "getInt/getFloat: Python-invalid underscore and hex forms rejected" {
 test "getInt/getFloat: Unicode decimal digits and separators accepted like Python" {
     var parser = ConfigParser.init(std.testing.allocator);
     defer parser.deinit();
-    try parser.parseString("[s]\na: \u{661}\u{662}\nb: \u{661}_\u{662}.5\nc: \u{ff11}\u{ff12}\n", "test");
+    try parser.parseString("[s]\na: \u{661}\u{662}\nb: \u{661}_\u{662}.5\nc: \u{ff11}\u{ff12}\n");
     try std.testing.expectEqual(@as(i64, 12), try parser.getInt("s", "a"));
     try std.testing.expectApproxEqAbs(@as(f64, 12.5), try parser.getFloat("s", "b"), 1e-9);
     try std.testing.expectEqual(@as(i64, 12), try parser.getInt("s", "c"));
@@ -1399,7 +1396,7 @@ test "getInt/getFloat: Unicode decimal digits and separators accepted like Pytho
 test "getInt/getFloat: Unicode whitespace around value accepted like Python" {
     var parser = ConfigParser.init(std.testing.allocator);
     defer parser.deinit();
-    try parser.parseString("[s]\na: \u{a0}12\u{a0}\nb: \u{3000}1.5\u{a0}\n", "test");
+    try parser.parseString("[s]\na: \u{a0}12\u{a0}\nb: \u{3000}1.5\u{a0}\n");
     try std.testing.expectEqual(@as(i64, 12), try parser.getInt("s", "a"));
     try std.testing.expectApproxEqAbs(@as(f64, 1.5), try parser.getFloat("s", "b"), 1e-9);
 }
@@ -1407,7 +1404,7 @@ test "getInt/getFloat: Unicode whitespace around value accepted like Python" {
 test "parse: Unicode whitespace around section and key names is trimmed like Python" {
     var parser = ConfigParser.init(std.testing.allocator);
     defer parser.deinit();
-    try parser.parseString("[\u{a0}s\u{a0}]\n\u{a0}host\u{a0}: example.local\n", "test");
+    try parser.parseString("[\u{a0}s\u{a0}]\n\u{a0}host\u{a0}: example.local\n");
     try std.testing.expectEqualStrings("example.local", parser.get("s", "host").?);
     // Lookup does not strip (Python configparser parity): padded names miss.
     try std.testing.expect(parser.get("\u{a0}s\u{a0}", "host") == null);
@@ -1419,7 +1416,7 @@ test "float options reject non-finite values" {
         var parser = ConfigParser.init(std.testing.allocator);
         defer parser.deinit();
         var buf: [80]u8 = undefined;
-        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}), "test");
+        try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}));
         try std.testing.expectError(ConfigError.InvalidValue, parser.getFloat("s", "v"));
     }
 }
@@ -1456,7 +1453,7 @@ test "INI without inline comments preserves literal comment and escape character
     var parser = ConfigParser.init(std.testing.allocator);
     defer parser.deinit();
     parser.inline_comments = false;
-    try parser.parseString("[mqtt]\npassword: a # b ; c\nliteral: d \\# e\n  f ; g\n", "secrets");
+    try parser.parseString("[mqtt]\npassword: a # b ; c\nliteral: d \\# e\n  f ; g\n");
     try std.testing.expectEqualStrings("a # b ; c", parser.get("mqtt", "password").?);
     try std.testing.expectEqualStrings("d \\# e\nf ; g", parser.get("mqtt", "literal").?);
 }

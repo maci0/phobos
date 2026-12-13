@@ -3560,12 +3560,12 @@ test "analysis config validates timeout platform and checked custom paths" {
     }) |text| {
         var cfg = config_helper.ConfigParser.init(alloc);
         defer cfg.deinit();
-        try cfg.parseString(text, "analysis.cfg");
+        try cfg.parseString(text);
         try std.testing.expectError(error.InvalidValue, app.applyAnalysisConfig(&cfg));
     }
     var cfg = config_helper.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString("[analysis]\nestimator_timeout: 7\nestimator_config: my..settings.json\n", "analysis.cfg");
+    try cfg.parseString("[analysis]\nestimator_timeout: 7\nestimator_config: my..settings.json\n");
     try app.applyAnalysisConfig(&cfg);
     try std.testing.expectEqual(@as(i64, 7), app.analysis_ctx.timeout.toSeconds());
     try std.testing.expect(std.mem.endsWith(u8, app.analysis_ctx.estimator_config, "/config/my..settings.json"));
@@ -3584,7 +3584,7 @@ test "fuzz analysis config accepts positive estimator timeouts without changing 
             var body: [128]u8 = undefined;
             var cfg = config_helper.ConfigParser.init(std.testing.allocator);
             defer cfg.deinit();
-            try cfg.parseString(try std.mem.print(&body, "[analysis]\nestimator_timeout: {d}\nplatform: rpi\n", .{seconds}), "analysis.cfg");
+            try cfg.parseString(try std.mem.print(&body, "[analysis]\nestimator_timeout: {d}\nplatform: rpi\n", .{seconds}));
             if (seconds <= 0) {
                 try std.testing.expectError(error.InvalidValue, app.applyAnalysisConfig(&cfg));
             } else {
@@ -4356,7 +4356,7 @@ test "setParsedConfig consumes the parser when path allocation fails" {
     defer app.deinit(aio);
     const cfg = try alloc.create(config_helper.ConfigParser);
     cfg.* = config_helper.ConfigParser.init(alloc);
-    try cfg.parseString("[server]\nuse_xheaders: false\n", "startup.conf");
+    try cfg.parseString("[server]\nuse_xheaders: false\n");
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, app.setParsedConfig(aio, "startup.conf", cfg));
     try std.testing.expect(app.cfg == null);
@@ -4818,7 +4818,7 @@ test "button templates invoke internal handlers once with copied transport param
     defer instance.deinit(aio);
     var cfg = config_helper.ConfigParser.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[button test]\npin: gpiochip0/gpio23\non_press: {% do call_method('test.action', device='psu', _method='DELETE', _connection_id=19) %}\n", "button-test");
+    try cfg.parseString("[button test]\npin: gpiochip0/gpio23\non_press: {% do call_method('test.action', device='psu', _method='DELETE', _connection_id=19) %}\n");
     try instance.button_ctx.configure(&cfg);
     instance.button_ctx.io = aio;
     instance.bindFeather();

@@ -1776,7 +1776,7 @@ test "extractBindAddr: reads host and port from [server]" {
     ;
     var cfg = config.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString(src, "<test>");
+    try cfg.parseString(src);
 
     const host, const port = try extractBindAddr(&cfg, "127.0.0.1", 7125);
     try std.testing.expectEqualStrings("0.0.0.0", host);
@@ -1792,7 +1792,7 @@ test "extractBindAddr: host-only falls back on default port" {
     ;
     var cfg = config.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString(src, "<test>");
+    try cfg.parseString(src);
 
     const host, const port = try extractBindAddr(&cfg, "127.0.0.1", 7125);
     try std.testing.expectEqualStrings("0.0.0.0", host);
@@ -1803,17 +1803,17 @@ test "extractBindAddr: invalid port fails fast instead of using default" {
     const alloc = std.testing.allocator;
     var cfg = config.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString("[server]\nport: notanumber\n", "<test>");
+    try cfg.parseString("[server]\nport: notanumber\n");
     try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg, "127.0.0.1", 7125));
 
     var cfg2 = config.ConfigParser.init(alloc);
     defer cfg2.deinit();
-    try cfg2.parseString("[server]\nport: 70000\n", "<test>");
+    try cfg2.parseString("[server]\nport: 70000\n");
     try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg2, "127.0.0.1", 7125));
 
     var cfg3 = config.ConfigParser.init(alloc);
     defer cfg3.deinit();
-    try cfg3.parseString("[server]\nhost:\n", "<test>");
+    try cfg3.parseString("[server]\nhost:\n");
     try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg3, "127.0.0.1", 7125));
 }
 
@@ -1828,7 +1828,7 @@ test "fuzz extractBindAddr: arbitrary port/host text returns a value or error.De
             const src = try std.mem.print(&buf, "[server]\nport: {s}\n", .{bytes});
             var cfg = config.ConfigParser.init(alloc);
             defer cfg.deinit();
-            try cfg.parseString(src, "<test>");
+            try cfg.parseString(src);
             const host, const port = extractBindAddr(&cfg, "127.0.0.1", 7125) catch return;
             try std.testing.expectEqualStrings("127.0.0.1", host);
             try std.testing.expect(port >= 1);
@@ -1845,7 +1845,7 @@ test "extractBindAddr: enabled boolean has no effect on bind addr" {
     ;
     var cfg = config.ConfigParser.init(alloc);
     defer cfg.deinit();
-    try cfg.parseString(src, "<test>");
+    try cfg.parseString(src);
 
     const host, const port = try extractBindAddr(&cfg, "127.0.0.1", 7125);
     try std.testing.expectEqualStrings("127.0.0.1", host);

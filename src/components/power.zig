@@ -2643,7 +2643,7 @@ test "addDevice parses templates once and rejects malformed ones" {
 test "power config validates timers and reads action options" {
     var cfg = Config.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[power psu]\npin: !gpio23\noff_when_shutdown: true\noff_when_shutdown_delay: 2\non_when_job_queued: true\nbound_services: klipper.service\nrestart_klipper_when_powered: true\nrestart_delay: 3\nrestrict_action_processing: false\ntimer: 5\n[power plug]\ntype: shelly\naddress: localhost\ntimer: 4\n", "test");
+    try cfg.parseString("[power psu]\npin: !gpio23\noff_when_shutdown: true\noff_when_shutdown_delay: 2\non_when_job_queued: true\nbound_services: klipper.service\nrestart_klipper_when_powered: true\nrestart_delay: 3\nrestrict_action_processing: false\ntimer: 5\n[power plug]\ntype: shelly\naddress: localhost\ntimer: 4\n");
     var ctx = PowerCtx.init(testing.allocator, null);
     defer ctx.deinit();
     try ctx.configure(&cfg);
@@ -2658,7 +2658,7 @@ test "power config validates timers and reads action options" {
     try testing.expectEqualStrings("http://localhost/relay/0?turn=on&timer=4", plug.off_url.?);
     var bad = Config.init(testing.allocator);
     defer bad.deinit();
-    try bad.parseString("[power bad]\npin: gpio2\ntimer: -1\n", "test");
+    try bad.parseString("[power bad]\npin: gpio2\ntimer: -1\n");
     try testing.expectError(error.InvalidValue, ctx.configure(&bad));
 }
 
@@ -2816,7 +2816,7 @@ test "fuzz power config validates numeric and template fields without leaking" {
             var cfg = Config.init(testing.allocator);
             defer cfg.deinit();
             const source = try arena.allocator().print("[power test]\npin: gpio2\ntimer: {s}\nresponse_template: {s}\n", .{ bytes[0..16], bytes[16..] });
-            cfg.parseString(source, "test") catch return;
+            cfg.parseString(source) catch return;
             var ctx = PowerCtx.init(testing.allocator, null);
             defer ctx.deinit();
             ctx.configure(&cfg) catch {};
