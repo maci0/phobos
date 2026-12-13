@@ -27,8 +27,8 @@
 //!   list    → {"namespaces": [...], "backups": [...]}
 //!   item    → {"namespace": "ns", "key": "k", "value": <v>}
 //!   compact → {"previous_size": N, "new_size": N}
-//!   backup  → {"filename": ..., "backup_path": ...}
-//!   restore → {"restored_tables": [...]}
+//!   backup  → {"filename": ..., "backup_path": ..., "pruned_backups": [...]}
+//!   restore → {"restored_tables": [...], "pruned_backups": [...]}
 //!
 //! compact/backup/restore run the store backend's native operation
 //! (SQLite VACUUM / online backup API; file-backend JSON archive).
@@ -647,10 +647,14 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     // but keep the prune gated too: an internal caller with no injected
     // identity may still create, and only a known-privileged (or absent)
     // identity prunes — never a regular authenticated user.
-    if (mayPruneBackups(params)) pruneBackupsRetain(c, alloc, filename, null);
+    const prune_outcome: PruneOutcome = if (mayPruneBackups(params)) pruneBackupsRetain(c, alloc, filename, null) else .{};
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
+    var pruned_arr: std.json.Array = .init(alloc);
+    for (prune_outcome.pruned) |name| try pruned_arr.append(.{ .string = try alloc.dupe(u8, name) });
+    try obj.put(alloc, "pruned_backups", .{ .array = pruned_arr });
+    if (prune_outcome.failed.len != 0) try obj.put(alloc, "prune_failed", .{ .string = try alloc.dupe(u8, prune_outcome.failed) });
     return .{ .object = obj };
 }
 
@@ -669,17 +673,26 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
 /// created moments earlier — mtime alone cannot guarantee that. Without
 /// `protect`, pruning the pre-restore snapshot could delete the oldest
 /// backup — often the very one being restored.
-fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, protect: ?[]const u8) void {
-    const io = c.io orelse return;
+/// Reported to the caller as `pruned_backups` and logged: pruning is
+/// the only path that deletes restore points without an explicit
+/// delete request, so a success response that hides it leaves a
+/// scheduled backup silently un-restorable once the count drifts.
+const PruneOutcome = struct {
+    pruned: []const []const u8 = &.{},
+    failed: []const u8 = &.{},
+};
+
+fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, protect: ?[]const u8) PruneOutcome {
+    const io = c.io orelse return .{};
     const dir_path = backupDir(c, alloc) catch |err| {
         std.log.warn("database backup prune skipped, directory path allocation failed: {s}", .{@errorName(err)});
-        return;
+        return .{};
     };
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return .{},
         else => {
             std.log.warn("database backup prune skipped, directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
-            return;
+            return .{};
         },
     };
     defer dir.close(io);
@@ -696,7 +709,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     var reclaimed_staging = false;
     while (it.next(io) catch |err| {
         std.log.warn("database backup prune iteration failed: {s}; skipping prune of {s}", .{ @errorName(err), dir_path });
-        return;
+        return .{};
     }) |entry| {
         if (std.mem.endsWith(u8, entry.name, ".tmp")) {
             // Never reclaim another name's staging file while it may be
@@ -725,12 +738,12 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
         if (st.kind != .file) continue;
         const name = alloc.dupe(u8, entry.name) catch |err| {
             std.log.warn("database backup prune skipped, name allocation failed: {s}", .{@errorName(err)});
-            return;
+            return .{};
         };
         entries.append(alloc, .{ .name = name, .mtime = st.mtime.nanoseconds }) catch |err| {
             alloc.free(name);
             std.log.warn("database backup prune skipped, entry allocation failed: {s}", .{@errorName(err)});
-            return;
+            return .{};
         };
     }
     if (entries.items.len <= max_backups) {
@@ -738,7 +751,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             dir_sync.syncDir(dir_path, io) catch |err|
                 std.log.warn("backup directory sync after staging reclaim failed: {}", .{err});
         }
-        return;
+        return .{};
     }
     std.sort.pdq(@TypeOf(entries.items[0]), entries.items, {}, struct {
         fn lt(_: void, a: @TypeOf(entries.items[0]), b: @TypeOf(entries.items[0])) bool {
@@ -746,6 +759,9 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
         }
     }.lt);
     const excess = entries.items.len - max_backups;
+    var pruned: std.ArrayList([]const u8) = .empty;
+    errdefer pruned.deinit(alloc);
+    var failed: ?[]const u8 = null;
     var deleted: usize = 0;
     for (entries.items) |e| {
         if (deleted >= excess) break;
@@ -759,7 +775,11 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
         }
         dir.deleteFile(io, e.name) catch |err| {
             std.log.warn("database backup prune failed to delete {s}: {s}", .{ e.name, @errorName(err) });
+            if (failed == null) failed = e.name;
             continue;
+        };
+        pruned.append(alloc, e.name) catch |err| {
+            std.log.warn("database backup prune outcome allocation failed: {s}", .{@errorName(err)});
         };
         deleted += 1;
     }
@@ -768,13 +788,21 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
         dir_sync.syncDir(dir_path, io) catch |err|
             std.log.warn("backup directory sync after prune failed: {}", .{err});
     }
+    const outcome: PruneOutcome = .{ .pruned = pruned.items, .failed = failed orelse "" };
+    const kept_backups = entries.items.len - deleted;
+    if (deleted > 0) {
+        std.log.warn("database backup prune deleted oldest backups beyond limit {d} (kept {d}): {any}", .{ max_backups, kept_backups, pruned.items });
+    } else if (failed != null) {
+        std.log.info("database backup prune kept all {d} backups (limit {d}); delete failed for {s}", .{ entries.items.len, max_backups, failed.? });
+    }
+    return outcome;
 }
 
 /// Snapshot of the live database taken immediately before a restore, so a
 /// bad restore target (wrong backup, corrupted store) can be undone.
 /// Returns the snapshot filename, or null when the backend has no backup
 /// operation. Restore refuses to proceed when this fails.
-fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u8) ![]const u8 {
+fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u8) !struct { name: []const u8, prune: PruneOutcome } {
     const dir_path = try backupDir(c, alloc);
     try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
     // Nanosecond suffix: second-resolution names would collide when a
@@ -785,8 +813,8 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator, protect: []const u
     const dest = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    pruneBackupsRetain(c, alloc, filename, protect);
-    return filename;
+    const prune = pruneBackupsRetain(c, alloc, filename, protect);
+    return .{ .name = filename, .prune = prune };
 }
 
 fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -836,13 +864,18 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // overwrite it if the snapshot cannot be taken. The snapshot's
     // retention prune must never delete `filename` (often the oldest
     // backup) before it is read.
-    const snapshot = try snapshotBeforeRestore(c, alloc, filename);
+    const snapshot_and_prune = try snapshotBeforeRestore(c, alloc, filename);
+    const snapshot = snapshot_and_prune.name;
     const info = (try c.store.restoreDatabase(alloc, src_z)) orelse return error.BackendError;
     var arr: std.json.Array = .init(alloc);
     for (info.restored_tables) |name| try arr.append(.{ .string = name });
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "restored_tables", .{ .array = arr });
     try obj.put(alloc, "pre_restore_backup", .{ .string = snapshot });
+    var pruned_arr: std.json.Array = .init(alloc);
+    for (snapshot_and_prune.prune.pruned) |name| try pruned_arr.append(.{ .string = try alloc.dupe(u8, name) });
+    try obj.put(alloc, "pruned_backups", .{ .array = pruned_arr });
+    if (snapshot_and_prune.prune.failed.len != 0) try obj.put(alloc, "prune_failed", .{ .string = try alloc.dupe(u8, snapshot_and_prune.prune.failed) });
     return .{ .object = obj };
 }
 
@@ -1321,6 +1354,10 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     const bk = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\"}"), a);
     try testing.expectEqualStrings("bak1", bk.object.get("filename").?.string);
     try testing.expect(std.mem.endsWith(u8, bk.object.get("backup_path").?.string, "bak1"));
+    // Prune outcome is in the response (normally empty): a caller that
+    // only checks exit status must still see retention deletions.
+    try testing.expectEqual(@as(usize, 0), bk.object.get("pruned_backups").?.array.items.len);
+    try testing.expect(bk.object.get("prune_failed") == null);
     // Repeating the same name must fail loudly instead of silently
     // overwriting the only copy of that restore point (and the first
     // backup's contents must survive the attempt untouched).
@@ -1382,7 +1419,9 @@ test "destructive backup lifecycle requires a privileged principal" {
         try f.writeStreamingAll(testing.io, "x");
     }
     try testing.expectError(error.Forbidden, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\",\"_current_user\":\"alice\"}"), a));
-    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\",\"_current_user\":\"_API_KEY_USER_\"}"), a);
+    const priv_bk = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\",\"_current_user\":\"_API_KEY_USER_\"}"), a);
+    // Retention deleted exactly one seeded backup to hold the cap, and said so.
+    try testing.expectEqual(@as(usize, 1), priv_bk.object.get("pruned_backups").?.array.items.len);
     {
         var present: usize = 0;
         for (0..max_backups) |i| {

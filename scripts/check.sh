@@ -678,6 +678,29 @@ con.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL RE
 con.execute("INSERT INTO child VALUES (1, 999)")
 con.commit()
 con.close()
+# SQLite backup whose job_history.instance_id is GENERATED: present by
+# name, but the daemons by-name INSERT names it and SQLite rejects
+# writes to generated columns, so the restore is refused and the
+# verifier must refuse it too. Negative control for that guard.
+con = sqlite3.connect(os.path.join(out, "generated-instance-backup"))
+con.execute(
+    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)",
+            (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.execute(
+    "CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, user TEXT NOT NULL,"
+    " filename TEXT, status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,"
+    " print_duration REAL NOT NULL, total_duration REAL NOT NULL,"
+    " filament_used REAL NOT NULL, metadata pyjson, auxiliary_data pyjson NOT NULL,"
+    " instance_id TEXT GENERATED ALWAYS AS ('default') VIRTUAL)")
+con.execute(
+    "INSERT INTO job_history (job_id, user, filename, status, start_time, end_time,"
+    " print_duration, total_duration, filament_used, metadata, auxiliary_data)"
+    " VALUES (1, 'me', 'a.gcode', 'completed', 100.0, 200.0, 90.0, 100.0, 42.5,"
+    " '{\"layers\":3}', '[]')")
+con.commit()
+con.close()
 print("fabricated backup fixtures OK")
 PY
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" moonraker authorized_users
@@ -713,6 +736,10 @@ if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/fk-orphan-ba
 fi
 if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/backslash-backup" >/dev/null 2>&1; then
     echo "check.sh: verify-backup-restore accepted a file-backend archive with a backslash namespace" >&2
+    exit 1
+fi
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/generated-instance-backup" >/dev/null 2>&1; then
+    echo "check.sh: verify-backup-restore accepted a backup with a generated instance_id column" >&2
     exit 1
 fi
 

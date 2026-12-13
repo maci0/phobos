@@ -11,7 +11,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 
 | State | Location | Durability |
 | --- | --- | --- |
-| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file` | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
+| DataStore (users, API key, JWT seeds, history, config records) | `database/moonraker-sql.db` (SQLite, WAL) or per-namespace JSON files in `database/` with `backend: file`; a `[database] path` override replaces the SQLite file location (relative paths resolve against the config file's directory; `:memory:` is ephemeral and loses everything on exit) | SQLite: `journal_mode=WAL`, `synchronous=NORMAL` (a power loss can lose the last committed transactions; backups are the recovery point). File backend: atomic rename + file and directory fsync per namespace write, so a published namespace survives power loss. The DataStore is the only store with an API backup/restore path; everything else below is copied out by the operator or lost. |
 | Configuration | `config/moonraker.conf` (+ includes) | Plain files. **Not** covered by database backup. Back up separately. |
 | MQTT secrets | `<datadir>/moonraker.secrets` (default; `[secrets] secrets_path` overrides, `~/` expands to `$HOME`) | Plain file holding the broker credentials templates render. Secret-bearing like a backup: **not** covered by database backup. Copy it with `config/`, or a bare-metal restore starts with empty MQTT credentials until it is recreated — nothing regenerates it. |
 | Allowed services | `<datadir>/moonraker.asvc` | Plain file listing the services `/machine/services` may restart. **Not** covered by database backup; recopy it or recreate the list after a bare-metal restore. |
@@ -21,6 +21,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 | Job queue | persisted in the DataStore (`job_queue` namespace) | Covered by database backup; a restored queue resumes from the backed-up state, never from blank. |
 | Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` (see bare-metal step 5) or webcam uids change after a bare-metal restore. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
+| Tool binaries | `<datadir>/tools/klipper_estimator/` (binary + `default_estimator_cfg.json`) | Installed estimator helper; re-downloadable/rebuildable, so loss is recoverable. **Not** covered by database backup; copying `tools/` wholesale also works but is not required. |
 
 ## Objectives
 
@@ -33,19 +34,25 @@ Everything phobos writes lives under one data directory (`-d`, default
   history matters.**
 - **RPO (config/files):** zero only if the operator copies `config/` and
   file roots elsewhere. Phobos never copies them out.
-- **RTO:** minutes on the printer itself: stop the daemon, restore the
-  backup file, start the daemon (see below). No restore has a measured
-  time budget beyond backup size / local disk speed.
+- **RTO:** minutes on the printer itself if a verified backup was
+  copied off `backup/database/` in advance: stop the daemon, restore
+  the backup file, start the daemon (see below). No restore has a
+  measured time budget beyond backup size / local disk speed; if no
+  off-host copy exists, RTO for instance loss is unbounded (the data
+  is gone with the disk).
 - **Retention:** the 10 newest backups in `backup/database/` are kept;
   older ones are deleted automatically after each successful privileged
   backup (including the automatic pre-restore snapshot, whose prune never
   deletes the backup being restored). Backup *creation* is privileged-only too: the file is a
   plaintext copy of every secret in the store, so a regular
-  authenticated user's JWT cannot mint one. A prune delete that
-  fails is likewise only warned on stderr (the backup that triggered it
-  still succeeds), so the directory can exceed 10 files until a later
-  prune succeeds; check the count with `server.database.list` after a
-  warning, not just the backup result. Retention is by
+  authenticated user's JWT cannot mint one. The backup and restore
+  responses now name what retention deleted (`pruned_backups`,
+  normally empty; `prune_failed` when a delete failed) and the prune
+  logs at `warn` when it deletes and at `info` when it had to keep
+  extra files — the backup itself still succeeds either way, so the
+  directory can exceed 10 files until a later prune succeeds; check
+  the count with `server.database.list` and heed `prune_failed`, not
+  just the backup's success. Retention is by
   backup count on this disk only — copy backups off the printer to
   keep them longer, to survive disk loss, or to keep a point-in-time
   copy an attacker with API access cannot delete. ⚠️ **Retention
@@ -62,11 +69,15 @@ silently deleted. Choose any other name.
   missed-schedule signal; a backup that was never taken is silent.
   The operator's scheduler/client must check the backup API result
   (and periodically restore, below) — job exit code alone is not proof.
-  A prune that had to skip files or a directory sync that failed after
-  a publish/move/delete is logged on stderr (`phobos: warning: ...`)
-  but never returned to the API caller: the operation already happened,
-  and the warning is the only signal. Watch stderr/log output for
-  `phobos: warning:` after backup, upload, move, and delete calls.
+  Note backup and restore are *refused while a print is active*, so a
+  schedule that only ever fires mid-print never creates a backup and
+  never retries: schedule outside prints. A prune that deleted
+  backups, had to skip files, or a directory sync that failed after
+  a publish/move/delete is logged on stderr as
+  `[<ISO-8601 UTC>] warn: ...` (no `phobos:` prefix); the prune
+  outcome is also in the backup/restore response (`pruned_backups` /
+  `prune_failed`). Watch stderr for `warn:` lines mentioning
+  `database backup` after backup, upload, move, and delete calls.
 
 ## What a database backup guarantees
 
@@ -160,14 +171,18 @@ configuration files or uploaded files.
 2. Preserve the current `moonraker-sql.db` together with any `-wal` /
    `-shm` sidecars so the broken state remains inspectable (file
    backend: preserve the whole `database/` directory of
-   `<namespace>.json` files instead — see step 3).
+   `<namespace>.json` files instead — see step 3). If
+   `[database] path` points elsewhere, preserve that file
+   (plus its `-wal`/`-shm`) instead, and restore to that path.
 3. SQLite backend: move any existing `moonraker-sql.db-wal` / `-shm`
    sidecars aside with the preserved database (step 2), then copy the
-   chosen backup over `database/moonraker-sql.db`. A backup produced
+   chosen backup over `database/moonraker-sql.db` (or over the
+   `[database] path` file, if set). A backup produced
    by the API is a checkpointed, standalone file with no WAL/SHM
    sidecars; only a manual live copy of `moonraker-sql.db` needs its
    matching `-wal`/`-shm` copied with it, and only while the daemon is
-   stopped (see step 2). File backend (`backend: file`, no `.db` file
+   stopped (see step 2) — a live copy taken while writes are in flight
+   can still tear, so prefer the API backup. File backend (`backend: file`, no `.db` file
    exists): there is no file to copy a backup over — instead start
    phobos once so it creates an empty `database/` directory, stop it,
    then restore via the API (`POST /server/database/restore`, above)
@@ -182,6 +197,8 @@ configuration files or uploaded files.
    were not restored with the database — none of them is inside a
    database backup, and nothing regenerates `moonraker.secrets`; a
    lost `.moonraker.uuid` mints a new one and changes webcam uids.
+   `<datadir>/tools/klipper_estimator/` is re-downloadable, so it
+   need not be recopied.
 
 Restoring only the `.db` file while a stale `-wal` from the broken
 database remains can resurrect unwanted state or corrupt the restore;

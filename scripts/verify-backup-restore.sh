@@ -6,8 +6,9 @@
 # for SQLite the namespace rows are swapped into a scratch database
 # (mirroring SqliteStore.restoreDatabase, including its refusal of a
 # backup missing live read-path columns in job_history/job_totals;
-# the verifier additionally refuses a zero-row store, because an
-# empty backup is not a usable restore point); for the file backend
+# the verifier additionally refuses a zero-row store and a table
+# whose shape the daemon's by-name copy could not populate, because
+# neither is a usable restore point); for the file backend
 # the archive records are streamed and JSON-validated one by one
 # (mirroring FileStore.restoreDatabase validation; the verifier
 # likewise refuses a magic-only archive with no records).
@@ -172,19 +173,25 @@ else:
     # Mirror SqliteStore.restoreDatabase's column guards: if the backup
     # carries the migrated history tables, it must carry every column
     # the live read path names, or the daemon refuses the restore —
-    # a verifier that passes such a backup gives false confidence. The
-    # daemon then refuses too when a live NOT NULL column without a
-    # default (incl. the tables' instance_id) is absent from the
-    # backup or a generated column is required, because its by-name
-    # copy could not supply them (tableCanCopyByName: NOT NULL with
-    # no default and not INTEGER PRIMARY KEY / generated). The
-    # verifier has no live schema to probe — the live schema is a
+    # a verifier that passes such a backup gives false confidence.
+    # The daemon then copies by column NAME into the LIVE table and
+    # refuses when a live required column cannot be supplied by the
+    # copy: absent from the backup and NOT NULL with no default
+    # (tableCanCopyByName — integer-PK columns count as supplied),
+    # or a required generated column the backup does not carry.
+    # The verifier has no live schema to probe — the live schema is a
     # Moonraker database this verifier does not open — so it names
-    # the known-required columns directly (job_history.instance_id,
-    # job_totals.instance_id — both NOT NULL with no default in
-    # migrated Moonraker schemas; see sqlite_store.zig fixtures): a
+    # the known-required columns directly with their migrated
+    # NOT NULL / no-default shape (job_history.instance_id,
+    # job_totals.instance_id; see sqlite_store.zig fixtures): a
     # backup the daemon would refuse must not verify clean. If a
-    # future live schema adds another, extend this set.
+    # future live schema adds another, extend these sets. A backup
+    # supplying instance_id as a GENERATED column is refused: the
+    # daemon's INSERT names it and SQLite rejects writes to generated
+    # columns. Presence is still required here even where a migrated
+    # live table carries a backfilled DEFAULT that would let the
+    # daemon restore without it: verifying the stricter shape keeps
+    # the backup portable to a live schema without that default.
     for table, required in (
         ("job_history", {"job_id", "user", "filename", "status", "start_time",
                          "end_time", "print_duration", "total_duration",
@@ -196,11 +203,17 @@ else:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
             (table,)).fetchone()
         if present:
-            have = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
+            have = {r[1] for r in src.execute(f"PRAGMA table_xinfo({table})")}
             missing_cols = sorted(required - have)
             if missing_cols:
                 fail(f"{table} in backup is missing column(s) {missing_cols}; "
                      "current phobos would refuse this restore")
+            generated = {r[1] for r in src.execute(f"PRAGMA table_xinfo({table})")
+                         if r[6] != 0}
+            if "instance_id" in generated:
+                fail(f"{table}.instance_id in backup is a generated column; "
+                     "the daemon's by-name INSERT would be rejected and it "
+                     "would refuse this restore")
     namespaces = [r[0] for r in
                   src.execute("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace")]
     if not namespaces:
@@ -231,31 +244,35 @@ else:
                 # (restoreDatabase), not just the namespace swap: a backup
                 # whose job tables the daemon would refuse (or whose
                 # by-name copy fails) must fail here, during verification,
-                # not during the incident. Live tables here carry only the
-                # known-required columns, all nullable, so the copy proves
-                # every required column is readable from the backup.
-                for table, required in (
+                # not during the incident. The scratch live tables carry
+                # the migrated NOT NULL / no-default shape for
+                # instance_id, so the copy names every column the live
+                # daemon would — including NOT NULL primary-key parts of
+                # job_totals, whose absence SQLite rejects at INSERT
+                # time even when every column is nullable.
+                for table, required, pk_cols in (
                     ("job_history", ("job_id", "user", "filename", "status",
                                      "start_time", "end_time", "print_duration",
                                      "total_duration", "filament_used", "metadata",
-                                     "auxiliary_data", "instance_id")),
+                                     "auxiliary_data", "instance_id"), ()),
                     ("job_totals", ("provider", "field", "maximum", "total",
-                                     "instance_id")),
+                                     "instance_id"), ("provider", "field", "instance_id")),
                 ):
                     in_backup = src.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                         (table,)).fetchone()
                     if not in_backup:
                         continue
-                    have = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
+                    have = {r[1] for r in src.execute(f"PRAGMA table_xinfo({table})")}
                     missing_cols = sorted(set(required) - have)
                     if missing_cols:
                         fail(f"{table} in backup is missing column(s) {missing_cols}; "
                              "current phobos would refuse this restore")
                     cols = ", ".join(f'"{c}"' for c in required)
-                    scratch.execute(
-                        f'CREATE TABLE "{table}" ('
-                        + ", ".join(f'"{c}" BLOB' for c in required) + ")")
+                    col_defs = ", ".join(
+                        f'"{c}" TEXT NOT NULL' if c in pk_cols or c == "instance_id"
+                        else f'"{c}" BLOB' for c in required)
+                    scratch.execute(f'CREATE TABLE "{table}" ({col_defs})')
                     scratch.execute(
                         f'INSERT INTO "{table}" ({cols})'
                         f' SELECT {cols} FROM backup."{table}"')
