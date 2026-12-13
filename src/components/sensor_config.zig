@@ -1,6 +1,7 @@
 //! Owned metadata from sensor parameter_* and history_field_* dictionaries.
 const std = @import("std");
 const config = @import("../config/confighelper.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const max_metadata_fields = 64;
 
 pub const Metadata = struct {
@@ -43,7 +44,7 @@ pub const Metadata = struct {
                 try field.put(a, "strategy", .{ .string = normalized });
                 try field.put(a, "units", raw.get("units") orelse .null);
                 for ([_][]const u8{ "init_tracker", "exclude_paused", "report_total", "report_maximum" }) |name| {
-                    const enabled = if (raw.get(name)) |value| std.ascii.eqlIgnoreCase(value.string, "true") else false;
+                    const enabled = if (raw.get(name)) |value| unicode_case.eqlFoldToken(value.string, "true") else false;
                     try field.put(a, name, .{ .bool = enabled });
                 }
                 const precision: std.json.Value = if (raw.get("precision")) |value| .{ .integer = std.fmt.parseInt(i64, value.string, 10) catch return error.InvalidConfig } else .null;

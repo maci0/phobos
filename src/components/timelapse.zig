@@ -874,8 +874,21 @@ pub const Timelapse = struct {
         };
         const filename = std.Io.Dir.path.stem(std.Io.Dir.path.basename(printfile));
         var safe: [128]u8 = undefined;
-        const count = @min(filename.len, safe.len);
-        for (filename[0..count], 0..) |byte, i| safe[i] = if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_') byte else '_';
+        // Keep the sanitized stem valid UTF-8: cut at a code-point
+        // boundary, then map each non-ASCII-alphanumeric code point to one
+        // '_' (a multi-byte letter is one character, not one '_' per byte).
+        const stem_text = unicode_case.truncateUtf8(filename, safe.len);
+        var count: usize = 0;
+        var it = std.unicode.Utf8View.initUnchecked(stem_text).iterator();
+        while (it.nextCodepoint()) |cp| {
+            if (cp < 0x80 and (std.ascii.isAlphanumeric(@intCast(cp)) or cp == '-' or cp == '_')) {
+                safe[count] = @intCast(cp);
+                count += 1;
+            } else {
+                safe[count] = '_';
+                count += 1;
+            }
+        }
         var time: [128]u8 = undefined;
         const time_len = phobos_local_strftime(clock.wallSecondsInt(self.io), &time, time.len, try a.dupeSentinel(u8, format, 0));
         if (time_len == 0) return error.InvalidTimeFormat;

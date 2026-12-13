@@ -15,18 +15,14 @@ pub const Error = error{
 /// Returns null if the value is unrecognised.
 pub fn parseBool(raw: []const u8) ?bool {
     const v = unicode_case.trim(raw);
-    // Stack-allocate a lowercase copy (max 10 bytes covers all valid tokens).
-    var buf: [16]u8 = undefined;
-    if (v.len > buf.len) return null;
-    const lower = std.ascii.lowerString(buf[0..v.len], v);
-    if (std.mem.eql(u8, lower, "true") or
-        std.mem.eql(u8, lower, "yes") or
-        std.mem.eql(u8, lower, "1") or
-        std.mem.eql(u8, lower, "on")) return true;
-    if (std.mem.eql(u8, lower, "false") or
-        std.mem.eql(u8, lower, "no") or
-        std.mem.eql(u8, lower, "0") or
-        std.mem.eql(u8, lower, "off")) return false;
+    // Python configparser compares the lowered value; fold beyond ASCII
+    // so e.g. a long-s or ligature spelling matches like .lower()/.upper().
+    inline for (.{ "true", "yes", "1", "on" }) |tok| {
+        if (unicode_case.eqlFoldToken(v, tok)) return true;
+    }
+    inline for (.{ "false", "no", "0", "off" }) |tok| {
+        if (unicode_case.eqlFoldToken(v, tok)) return false;
+    }
     return null;
 }
 
@@ -47,6 +43,12 @@ test "parseBool: false spellings" {
 test "parseBool: Unicode whitespace around token accepted like Python" {
     try std.testing.expect(parseBool("\u{a0}true\u{3000}").? == true);
     try std.testing.expect(parseBool("\u{2003}off\u{a0}").? == false);
+}
+
+test "parseBool: Python-folded spellings (long s, ligature) match" {
+    try std.testing.expect(parseBool("fal\u{17f}e").? == false);
+    try std.testing.expect(parseBool("o\u{fb00}").? == false);
+    try std.testing.expect(parseBool("tru\u{212a}") == null);
 }
 
 test "parseBool: invalid returns null" {

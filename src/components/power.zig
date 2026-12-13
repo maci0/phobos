@@ -33,6 +33,7 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
@@ -615,8 +616,8 @@ pub const PowerCtx = struct {
         } else try request.send();
         const response_template = &(dev.parsed_response_template orelse return error.InvalidParams);
         const response = try response_template.renderText(alloc, vars, .{ .ctx = &request, .call = GenericRequest.call });
-        if (std.ascii.eqlIgnoreCase(response, "on")) return "on";
-        if (std.ascii.eqlIgnoreCase(response, "off")) return "off";
+        if (unicode_case.eqlFoldToken(response, "on")) return "on";
+        if (unicode_case.eqlFoldToken(response, "off")) return "off";
         return error.InvalidTemplateResult;
     }
 
@@ -897,8 +898,8 @@ pub fn parseStatus(alloc: std.mem.Allocator, type_str: []const u8, body: []const
         while (it.next()) |entry| {
             if (!std.mem.startsWith(u8, entry.key_ptr.*, "POWER") or entry.value_ptr.* != .string) continue;
             const value = entry.value_ptr.string;
-            if (std.ascii.eqlIgnoreCase(value, "on")) return true;
-            if (std.ascii.eqlIgnoreCase(value, "off")) return false;
+            if (unicode_case.eqlFoldToken(value, "on")) return true;
+            if (unicode_case.eqlFoldToken(value, "off")) return false;
         }
         return null;
     }

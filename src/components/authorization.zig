@@ -1793,7 +1793,7 @@ pub fn handleApiKeyDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.
     // The transport injects "_method" = "POST" for regeneration. Absent → GET.
     const is_post = switch (params) {
         .object => |o| switch (o.get("_method") orelse std.json.Value{ .null = {} }) {
-            .string => |s| std.ascii.eqlIgnoreCase(s, "POST"),
+            .string => |s| unicode_case.eqlFoldToken(s, "post"),
             else => false,
         },
         else => false,

@@ -217,6 +217,54 @@ pub fn capitalize(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.
     return mapAlloc(alloc, text, .capitalize);
 }
 
+/// True when `text` case-folds to the (lowercase ASCII) `token` under
+/// Python `str.lower()` or `str.upper()`, whichever matches.
+/// Allocation-free counterpart of `std.ascii.eqlIgnoreCase` for protocol
+/// tokens compared against user-supplied text: ASCII folding misses
+/// spellings Python maps onto the token, e.g. long-s "false" uppercases
+/// to "FALSE" and the ff ligature in "off" uppercases to "OFF", while
+/// the Kelvin sign lowers to "k". Invalid bytes never match a token byte.
+pub fn eqlFoldToken(text: []const u8, token: []const u8) bool {
+    return eqlFoldMode(text, token, .lower) or eqlFoldMode(text, token, .upper);
+}
+
+fn eqlFoldMode(text: []const u8, token: []const u8, mode: Mode) bool {
+    var ti: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const decoded = decodeAt(text, i) orelse return false;
+        var mapped: []const u8 = text[i..][0..decoded.len];
+        var enc_buf: [4]u8 = undefined;
+        if (mode == .upper) {
+            if (findExpansion(&upper_expansions, decoded.cp)) |exp| {
+                mapped = exp;
+            } else if (mapSimple(&upper_simple, decoded.cp)) |cp| {
+                const n = std.unicode.utf8Encode(cp, &enc_buf) catch unreachable;
+                mapped = enc_buf[0..n];
+            }
+        } else {
+            if (findExpansion(&lower_expansions, decoded.cp)) |exp| {
+                mapped = exp;
+            } else if (decoded.cp == 0x03A3) {
+                const cp: u21 = if (isFinalSigma(text, i)) 0x03C2 else 0x03C3;
+                const n = std.unicode.utf8Encode(cp, &enc_buf) catch unreachable;
+                mapped = enc_buf[0..n];
+            } else if (mapSimple(&lower_simple, decoded.cp)) |cp| {
+                const n = std.unicode.utf8Encode(cp, &enc_buf) catch unreachable;
+                mapped = enc_buf[0..n];
+            }
+        }
+        if (mapped.len > token.len - ti) return false;
+        for (mapped, token[ti..][0..mapped.len]) |mb, tb| {
+            const want: u8 = if (mode == .upper) std.ascii.toUpper(tb) else tb;
+            if (mb != want) return false;
+        }
+        ti += mapped.len;
+        i += decoded.len;
+    }
+    return ti == token.len;
+}
+
 /// Number of Unicode code points in `text`; invalid bytes each count once.
 pub fn codepointCount(text: []const u8) usize {
     var count: usize = 0;
@@ -329,6 +377,22 @@ fn checkCase(alloc: std.mem.Allocator, input: []const u8, want_upper: []const u8
     const cap = try capitalize(alloc, input);
     defer alloc.free(cap);
     try std.testing.expectEqualStrings(want_capitalize, cap);
+}
+
+test "eqlFoldToken matches Python-folded protocol tokens ASCII folding misses" {
+    try std.testing.expect(eqlFoldToken("true", "true"));
+    try std.testing.expect(eqlFoldToken("TRUE", "true"));
+    try std.testing.expect(eqlFoldToken("fal\u{17f}e", "false")); // long s uppercases to S
+    try std.testing.expect(eqlFoldToken("o\u{fb00}", "off")); // ff ligature uppercases to FF
+    try std.testing.expect(eqlFoldToken("po\u{17f}t", "post"));
+    try std.testing.expect(eqlFoldToken("bas\u{131}c", "basic")); // dotless i uppercases to I
+    try std.testing.expect(eqlFoldToken("moonraker", "moonraker"));
+    try std.testing.expect(eqlFoldToken("MOONRA\u{212a}ER", "moonraker")); // Kelvin sign lowers to k
+    try std.testing.expect(!eqlFoldToken("tru\u{212a}", "true")); // folds to "truk", not a token
+    try std.testing.expect(!eqlFoldToken("falsey", "false"));
+    try std.testing.expect(!eqlFoldToken("fal\u{17f}ey", "false"));
+    try std.testing.expect(!eqlFoldToken("", "false"));
+    try std.testing.expect(!eqlFoldToken("a\xffb", "ab"));
 }
 
 test "codepoint helpers count and slice by code points" {

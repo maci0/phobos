@@ -37,6 +37,7 @@ const std = @import("std");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const clock = @import("../util/clock.zig");
@@ -794,7 +795,7 @@ pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
     // POST is explicit; absent or anything else defaults to DELETE.
     const is_post = switch (params) {
         .object => |o| switch (o.get("_method") orelse std.json.Value{ .null = {} }) {
-            .string => |s| std.ascii.eqlIgnoreCase(s, "POST"),
+            .string => |s| unicode_case.eqlFoldToken(s, "post"),
             else => false,
         },
         else => false,

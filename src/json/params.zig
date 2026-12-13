@@ -37,7 +37,7 @@ pub fn optional(comptime T: type, params: std.json.Value, key: []const u8) Error
         []const u8 => if (v == .string) v.string else error.InvalidParams,
         bool => switch (v) {
             .bool => |b| b,
-            .string => |s| if (std.ascii.eqlIgnoreCase(s, "true")) true else if (std.ascii.eqlIgnoreCase(s, "false")) false else error.InvalidParams,
+            .string => |s| if (unicode_case.eqlFoldToken(s, "true")) true else if (unicode_case.eqlFoldToken(s, "false")) false else error.InvalidParams,
             else => error.InvalidParams,
         },
         i64 => switch (v) {
@@ -162,6 +162,10 @@ test "bool: JSON bools and case-insensitive true/false strings" {
     try testing.expectEqual(false, try required(bool, p.value, "f"));
     try testing.expectEqual(true, try required(bool, p.value, "ts"));
     try testing.expectEqual(false, try required(bool, p.value, "fs"));
+    const folded = try testParams(testing.allocator, "{\"ls\":\"fal\\u017fe\",\"lig\":\"o\\ufb00\"}");
+    defer folded.deinit();
+    try testing.expectEqual(false, try required(bool, folded.value, "ls"));
+    try testing.expectError(error.InvalidParams, optional(bool, folded.value, "lig"));
     for ([_][]const u8{ "one", "i", "n", "y", "sp" }) |k|
         try testing.expectError(error.InvalidParams, optional(bool, p.value, k));
 }

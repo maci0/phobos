@@ -64,7 +64,7 @@ pub const NotifierCtx = struct {
         }
         if (src.body_format) |format| {
             const valid = for ([_][]const u8{ "text", "html", "markdown" }) |candidate| {
-                if (std.ascii.eqlIgnoreCase(format, candidate)) break true;
+                if (unicode_case.eqlFoldToken(format, candidate)) break true;
             } else false;
             if (!valid) return error.InvalidBodyFormat;
         }

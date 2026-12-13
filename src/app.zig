@@ -18,6 +18,7 @@ const notify = @import("server/notify.zig");
 const methods = @import("server/methods.zig");
 const ws = @import("transport/ws.zig");
 const http_transport = @import("transport/http.zig");
+const unicode_case = @import("util/unicode_case.zig");
 const db_component = @import("components/database.zig");
 const history_component = @import("components/history.zig");
 const job_queue_component = @import("components/job_queue.zig");
@@ -357,7 +358,7 @@ fn devicePowerAction(state: std.json.Value) ?[]const u8 {
         .bool => |b| return if (b) "on" else "off",
         .string => |s| {
             inline for (.{ .{ "on", "on" }, .{ "true", "on" }, .{ "off", "off" }, .{ "false", "off" }, .{ "toggle", "toggle" } }) |pair| {
-                if (std.ascii.eqlIgnoreCase(s, pair[0])) return pair[1];
+                if (unicode_case.eqlFoldToken(s, pair[0])) return pair[1];
             }
             return null;
         },

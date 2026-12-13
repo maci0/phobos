@@ -1128,7 +1128,7 @@ pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
     // DELETE is explicit; absent or anything else defaults to GET.
     const is_delete = switch (params) {
         .object => |o| switch (o.get("_method") orelse std.json.Value{ .null = {} }) {
-            .string => |s| std.ascii.eqlIgnoreCase(s, "DELETE"),
+            .string => |s| unicode_case.eqlFoldToken(s, "delete"),
             else => false,
         },
         else => false,
