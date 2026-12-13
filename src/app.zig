@@ -1315,9 +1315,14 @@ pub const App = struct {
         self.file_ctx.queue_gcode_uploads = queue_gcode_uploads;
 
         if (cfg.get("file_manager", "file_system_observer")) |raw| {
-            self.file_ctx.observer_kind = if (std.ascii.eqlIgnoreCase(raw, "inotify")) .inotify else .none;
-            if (!std.ascii.eqlIgnoreCase(raw, "none") and self.file_ctx.observer_kind == .none)
-                std.log.warn("invalid file_system_observer '{s}', using none", .{raw});
+            // Fail fast like sibling [file_manager]/[server] keys: a typo
+            // ("inotfy") must not silently disable observation (stale
+            // listings/metadata) while the operator believes inotify runs.
+            if (std.ascii.eqlIgnoreCase(raw, "inotify")) {
+                self.file_ctx.observer_kind = .inotify;
+            } else if (std.ascii.eqlIgnoreCase(raw, "none")) {
+                self.file_ctx.observer_kind = .none;
+            } else return error.InvalidValue;
         }
 
         if (cfg.get("file_manager", "excludes")) |raw| {
@@ -3160,6 +3165,46 @@ test "setConfig loads auto-refresh, excludes, and hidden objects" {
     try std.testing.expectEqual(@as(usize, 2), app.printer_ctx.hidden_objects.len);
     try std.testing.expectEqualStrings("output_pin level_h1", app.printer_ctx.hidden_objects[0]);
     try std.testing.expectEqualStrings("output_pin power_off", app.printer_ctx.hidden_objects[1]);
+}
+
+test "setConfig refuses an invalid file_system_observer value" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    // A typo must fail fast (like sibling [file_manager] keys), not silently
+    // degrade to .none with stale listings while believing inotify runs.
+    for ([_][]const u8{ "inotfy", "inotifyy", "poll", "" }) |raw| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const data = try std.fmt.allocPrint(alloc, "[file_manager]\nfile_system_observer: {s}\n", .{raw});
+        defer alloc.free(data);
+        try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = data });
+        const path = try tmp.dir.realPathFileAlloc(io, "moonraker.conf", alloc);
+        defer alloc.free(path);
+        var application = try testApp(alloc, io, &tmp);
+        defer application.deinit(io);
+        try std.testing.expectEqual(.inotify, application.file_ctx.observer_kind);
+        try std.testing.expectError(error.InvalidValue, application.setConfig(io, path));
+        try std.testing.expectEqual(.inotify, application.file_ctx.observer_kind);
+    }
+    // Valid spellings (case-insensitive) still apply.
+    for ([_]struct { raw: []const u8, kind: @import("components/file_observer.zig").Kind }{
+        .{ .raw = "inotify", .kind = .inotify },
+        .{ .raw = "INOTIFY", .kind = .inotify },
+        .{ .raw = "none", .kind = .none },
+        .{ .raw = "None", .kind = .none },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const data = try std.fmt.allocPrint(alloc, "[file_manager]\nfile_system_observer: {s}\n", .{case.raw});
+        defer alloc.free(data);
+        try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = data });
+        const path = try tmp.dir.realPathFileAlloc(io, "moonraker.conf", alloc);
+        defer alloc.free(path);
+        var application = try testApp(alloc, io, &tmp);
+        defer application.deinit(io);
+        try application.setConfig(io, path);
+        try std.testing.expectEqual(case.kind, application.file_ctx.observer_kind);
+    }
 }
 
 test "setConfig refuses an invalid upload queue boolean" {
