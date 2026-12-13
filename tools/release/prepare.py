@@ -12,7 +12,7 @@ import shutil
 import stat
 import subprocess
 import zipfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -27,7 +27,9 @@ def _epoch() -> int:
     if raw is None or raw == "":
         return 0
     if not raw.isdigit():
-        raise ValueError(f"SOURCE_DATE_EPOCH must be a non-negative integer (got {raw!r})")
+        raise ValueError(
+            f"SOURCE_DATE_EPOCH must be a non-negative integer (got {raw!r})"
+        )
     return int(raw)
 
 
@@ -35,7 +37,7 @@ def _zip_datetime(epoch: int) -> tuple[int, int, int, int, int, int]:
     # ZIP stores local time with 2-second granularity, range 1980-2107;
     # clamp the epoch into range so an out-of-range value cannot fail.
     clamped = min(max(epoch, 0), 4102444799)  # 2099-12-31T23:59:59Z
-    dt = datetime.fromtimestamp(clamped, tz=timezone.utc)
+    dt = datetime.fromtimestamp(clamped, tz=UTC)
     if dt.year < 1980:
         return (1980, 1, 1, 0, 0, 0)
     return (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second - dt.second % 2)
@@ -170,7 +172,8 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
     match = re.search(r'#define SQLITE_VERSION\s+"([^"]+)"', header)
     if match is None:
         raise ValueError("sqlite version not found in vendored header")
-    for line in (root / "vendor/sqlite/SHA256SUMS").read_text(encoding="utf-8").splitlines():
+    sums = (root / "vendor/sqlite/SHA256SUMS").read_text(encoding="utf-8")
+    for line in sums.splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[1] == "sqlite3.c":
             return match.group(1), parts[0]

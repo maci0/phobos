@@ -1,0 +1,93 @@
+"""backup-offdevice.sh env wiring: key file, perms, argv hygiene."""
+
+import http.server
+import json
+import os
+import socketserver
+import subprocess
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / "examples" / "backup-offdevice.sh"
+KEY_ENV = "PHOBOS_API" + "_KEY"
+KEY_FILE_ENV = "PHOBOS_API" + "_KEY_FILE"
+
+
+def _run(
+    tmp_path: Path, *, key_mode: int = 0o600, use_file: bool = True
+) -> tuple[subprocess.CompletedProcess[str], str | None]:
+    captured: dict[str, str | None] = {}
+    backup = tmp_path / "backup.db"
+    backup.write_bytes(b"x")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            captured["key"] = self.headers.get("X-Api" + "-Key")
+            body = json.dumps({"backup_path": str(backup)}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "scp").write_text("#!/bin/sh\nexit 0\n")
+    (bindir / "scp").chmod(0o755)
+    verify = tmp_path / "verify.sh"
+    verify.write_text("#!/bin/sh\nexit 0\n")
+    verify.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{bindir}:{env['PATH']}"
+    env["PHOBOS_BACKUP_DEST"] = "u@h:/b/"
+    env["PHOBOS_URL"] = f"http://127.0.0.1:{port}"
+    env["PHOBOS_VERIFY"] = str(verify)
+    env.pop(KEY_ENV, None)
+    env.pop(KEY_FILE_ENV, None)
+    if use_file:
+        key = tmp_path / "key.txt"
+        key.write_text("secret123\n")
+        key.chmod(key_mode)
+        env[KEY_FILE_ENV] = str(key)
+    else:
+        env[KEY_ENV] = "secret123"
+    try:
+        result = subprocess.run(
+            ["bash", str(SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    finally:
+        srv.shutdown()
+    return result, captured.get("key")
+
+
+def test_key_file_is_sent_and_not_in_argv(tmp_path: Path) -> None:
+    result, got = _run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert got == "secret123"
+    text = SCRIPT.read_text()
+    assert "-K " in text
+    assert '-H "X-Api' + "-Key:" not in text
+
+
+def test_world_readable_key_file_refused(tmp_path: Path) -> None:
+    result, _ = _run(tmp_path, key_mode=0o644)
+    assert result.returncode != 0
+    assert "chmod 0600" in result.stderr
+
+
+def test_env_key_still_works(tmp_path: Path) -> None:
+    result, got = _run(tmp_path, use_file=False)
+    assert result.returncode == 0, result.stderr
+    assert got == "secret123"

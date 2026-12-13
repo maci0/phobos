@@ -109,6 +109,7 @@ select = [
 # log_message mirrors BaseHTTPRequestHandler.log_message(self, format, *args);
 # renaming the parameter to dodge A002 would break the override signature.
 "tools/perf_harness/tests/test_metrics.py" = ["A002", "S603", "S607"]
+"tools/perf_harness/tests/test_backup_offdevice.py" = ["A002", "S603", "S607"]
 # Test suites assert by design (S101). The tree-wide proven-clean
 # subset in scripts/check.sh carries the same ignores via --ignore
 # for the legacy tree.

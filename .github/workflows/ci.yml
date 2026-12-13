@@ -44,7 +44,7 @@ jobs:
           # ripgrep/shellcheck/jq change CI behavior between runs.
           # Keep in step with the version gates in scripts/check.sh.
           sudo apt-get install --no-install-recommends -y \
-            ripgrep=14.1.0-1 shellcheck=0.9.0-1 jq=1.7.1-3ubuntu0.24.04.2
+            ripgrep=14.1.0-1 shellcheck=0.9.0-1 jq=1.7.1-3ubuntu0.24.04.3
           sudo scripts/install-vegeta.sh
       # Single source of truth: scripts/check.sh mirrors this job locally.
       # It installs the pinned Vegeta into .scratch when missing.

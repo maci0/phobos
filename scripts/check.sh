@@ -76,7 +76,7 @@ export PATH="${zig_bin_dir}:$PATH"
 command -v uv >/dev/null 2>&1 || fail "uv not found. Fetch the pinned uv into this checkout: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)"
 command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck=0.9.0-1) — CI installs it too."
 command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep=14.1.0-1) — CI installs it too."
-command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq=1.7.1-3ubuntu0.24.04.2) — the perf-harness smoke step needs it."
+command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq=1.7.1-3ubuntu0.24.04.3) — the perf-harness smoke step needs it."
 # Keep in step with the exact apt pins in .github/workflows/ci.yml: a
 # floating ripgrep/shellcheck/jq would lint and discover scripts
 # differently locally and in CI (same rationale as the uv gate below).
