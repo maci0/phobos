@@ -43,8 +43,12 @@ archive="uv-$arch-unknown-linux-gnu.tar.gz"
 directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/.scratch/toolchains"
 toolchain="$directory/uv-$arch-unknown-linux-gnu-$version"
 mkdir -p "$directory"
-# Reuse an already-extracted pinned toolchain (verified by version).
-if [[ ! -x "$toolchain/uv" || $("$toolchain/uv" --version 2>/dev/null) != "uv $version "* ]]; then
+# Reuse only when the cached archive still verifies (see
+# scripts/setup-ci-zig.sh): version alone trusts a tampered tree.
+_archive_ok() {
+    [[ -f "$directory/$archive" ]] && printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >/dev/null 2>&1
+}
+if [[ ! -x "$toolchain/uv" || $("$toolchain/uv" --version 2>/dev/null) != "uv $version "* ]] || ! _archive_ok; then
     curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://github.com/astral-sh/uv/releases/download/$version/$archive"
     printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >&2
     tar --no-same-owner --no-same-permissions -xzf "$directory/$archive" -C "$directory"

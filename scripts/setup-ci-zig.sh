@@ -46,11 +46,18 @@ archive="zig-$arch-linux-0.17.1.tar.xz"
 directory="$BUILD_ROOT/.scratch/toolchains"
 toolchain="$directory/zig-$arch-linux-0.17.1"
 mkdir -p "$directory"
-# Reuse an already-extracted pinned toolchain (verified by version) so
-# repeated local runs — and any future cache restore — skip the download.
-if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]]; then
+# Reuse an already-extracted pinned toolchain only when the cached
+# archive still verifies: version alone trusts a tampered/stale tree
+# in .scratch/toolchains (any local write could plant a fake `zig`
+# printing 0.17.1). Verify the archive when present; a mismatch or
+# missing validated archive forces re-download + re-extract.
+_archive_ok() {
+    [[ -f "$directory/$archive" ]] && printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >/dev/null 2>&1
+}
+if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]] || ! _archive_ok; then
     curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
     printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >&2
+    rm -rf -- "$toolchain"
     tar --no-same-owner --no-same-permissions -xJf "$directory/$archive" -C "$directory"
     [[ $("$toolchain/zig" version) == 0.17.1 ]]
 fi

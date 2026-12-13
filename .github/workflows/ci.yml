@@ -356,7 +356,9 @@ jobs:
         env:
           PROFILE: ${{ matrix.profile }}
         run: |
-          scripts/build-release.sh --output .scratch/release-artifacts "$PROFILE"
+          export XDG_CACHE_HOME="$PWD/.scratch/zig-global-cache"
+          mkdir -p -- "$XDG_CACHE_HOME"
+          SOURCE_DATE_EPOCH=0 scripts/build-release.sh --output .scratch/release-artifacts "$PROFILE"
           IFS=$'\t' read -r profile target cpu softfp asset < <(tail -1 .scratch/release-artifacts/profiles.tsv)
           test "$profile" = "$PROFILE"
           test -s ".scratch/release-artifacts/$asset"
@@ -367,14 +369,20 @@ jobs:
           # (a symlink hop does not change the prefix-mapped root, so copy the
           # source tree) and varied TZ/locale must be byte-identical. Warm
           # cache makes this seconds, not minutes. Doubles as the single-build
-          # >2min skip rule's exception: cache-warm rebuild is cheap.
+          # >2min skip rule's exception: cache-warm rebuild is cheap. The copy
+          # has no .git, so build-release.sh's HEAD-derived epoch falls back
+          # to 0 there while the main build uses HEAD time: pin
+          # SOURCE_DATE_EPOCH=0 explicitly on BOTH builds (also exercises
+          # the honored-0 path) or the compare fails on mtime/buildinfo,
+          # not on the binary.
+          export SOURCE_DATE_EPOCH=0
           repo_copy=$(mktemp -d .scratch/repro-src.XXXXXX)
           tar -cf - --exclude=./.git --exclude=./.scratch --exclude=./.venv --exclude=./.zig-cache --exclude=./zig-out . | (cd "$repo_copy" && tar -xf -)
           # Output stays inside the copy's own .scratch (relative):
           # build-release.sh requires --output below the checkout it
           # runs from, so the original workspace path fails its
           # containment check from inside the copy.
-          (cd "$repo_copy" && TZ=Pacific/Kiritimati LC_ALL=C scripts/build-release.sh --output .scratch/release-repro "$PROFILE" >/dev/null)
+          (cd "$repo_copy" && TZ=Pacific/Kiritimati LC_ALL=C SOURCE_DATE_EPOCH=0 scripts/build-release.sh --output .scratch/release-repro "$PROFILE" >/dev/null)
           cp "$repo_copy/.scratch/release-repro/$asset" .scratch/release-repro-asset
           cp "$repo_copy/.scratch/release-repro/SHA256SUMS" .scratch/release-repro-SHA256SUMS
           cmp ".scratch/release-artifacts/$asset" .scratch/release-repro-asset

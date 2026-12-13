@@ -20,9 +20,11 @@ cd -- "$BUILD_ROOT"
 # caller's cwd (and the HEAD-derived epoch below reads this checkout).
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$BUILD_ROOT/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
-# Honor SOURCE_DATE_EPOCH when set by the caller; otherwise derive a stable
-# epoch from HEAD so embedded timestamps do not depend on wall-clock time.
-if [[ -z ${SOURCE_DATE_EPOCH:-} || $SOURCE_DATE_EPOCH == 0 ]]; then
+# Honor SOURCE_DATE_EPOCH exactly when set (including 0, per
+# reproducible-builds.org: an explicit 0 must pin the epoch, not be
+# silently replaced by HEAD time or prepare.py's unset-default 0);
+# derive from HEAD only when unset/empty.
+if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
     export SOURCE_DATE_EPOCH
 fi

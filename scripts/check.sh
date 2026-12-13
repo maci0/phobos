@@ -16,6 +16,14 @@
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
+# Hermetic global cache for EVERY zig invocation below (see
+# scripts/build-release.sh: `zig build` has no --global-cache-dir in
+# 0.17.1). Pinned here, before any build/test, so no step can
+# read/write the ambient ~/.cache/zig; the lane step's later pin is
+# then a no-op reaffirmation.
+REPO_ROOT_EARLY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$REPO_ROOT_EARLY/.scratch/zig-global-cache}"
+mkdir -p -- "$XDG_CACHE_HOME"
 
 usage() {
     cat <<'USAGE'
