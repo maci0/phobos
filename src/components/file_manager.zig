@@ -557,7 +557,7 @@ pub const FileCtx = struct {
         defer self.gpa.free(loaded);
         const name = std.mem.trimStart(u8, loaded, "/");
         const in_use = if (is_dir)
-            path.rel.len == 0 or (std.mem.startsWith(u8, name, path.rel) and name.len > path.rel.len and name[path.rel.len] == '/')
+            path.rel.len == 0 or (std.mem.startsWith(u8, name, path.rel) and name.len > path.rel.len and name[path.rel.len] == std.Io.Dir.path.sep)
         else
             std.mem.eql(u8, name, path.rel);
         if (in_use) return error.FileInUse;
@@ -712,11 +712,11 @@ pub const Resolved = struct {
                         if (links > max_path_links) return error.Forbidden;
                         var target_buf: [Dir.max_path_bytes]u8 = undefined;
                         const target = target_buf[0..try dir.realPathFile(io, part, &target_buf)];
-                        const relative = if (std.mem.eql(u8, canonical_root, "/"))
+                        const relative = if (std.mem.eql(u8, canonical_root, std.Io.Dir.path.sep_str))
                             target[1..]
                         else if (std.mem.eql(u8, target, canonical_root))
                             ""
-                        else if (std.mem.startsWith(u8, target, canonical_root) and target.len > canonical_root.len and target[canonical_root.len] == '/')
+                        else if (std.mem.startsWith(u8, target, canonical_root) and target.len > canonical_root.len and target[canonical_root.len] == std.Io.Dir.path.sep)
                             target[canonical_root.len + 1 ..]
                         else
                             return error.Forbidden;
@@ -903,8 +903,8 @@ const RootWalker = struct {
                     if (self.mode == .copy) {
                         const destination = self.mode.copy;
                         if (std.mem.eql(u8, destination, canonical) or
-                            (std.mem.startsWith(u8, destination, canonical) and destination.len > canonical.len and destination[canonical.len] == '/') or
-                            (std.mem.startsWith(u8, canonical, destination) and canonical.len > destination.len and canonical[destination.len] == '/')) return error.InvalidParams;
+                            (std.mem.startsWith(u8, destination, canonical) and destination.len > canonical.len and destination[canonical.len] == std.Io.Dir.path.sep) or
+                            (std.mem.startsWith(u8, canonical, destination) and canonical.len > destination.len and canonical[destination.len] == std.Io.Dir.path.sep)) return error.InvalidParams;
                     }
                     if (self.directories >= max_directories) return error.InvalidParams;
                     const prefix = try self.alloc.dupe(u8, path);
@@ -1380,7 +1380,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     }
     if (std.mem.eql(u8, src.abs, target.abs)) return error.InvalidParams;
     if (src_kind == .dir and std.mem.startsWith(u8, target.abs, src.abs) and
-        target.abs.len > src.abs.len and target.abs[src.abs.len] == '/') return error.InvalidParams;
+        target.abs.len > src.abs.len and target.abs[src.abs.len] == std.Io.Dir.path.sep) return error.InvalidParams;
 
     var action: []const u8 = undefined;
     if (is_move) {
@@ -1432,7 +1432,7 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
     const target_real = try std.Io.Dir.path.resolveAlloc(alloc, &.{ parent_real, target.name });
     defer alloc.free(target_real);
     if (std.mem.eql(u8, source_real, target_real) or
-        (std.mem.startsWith(u8, target_real, source_real) and target_real.len > source_real.len and target_real[source_real.len] == '/')) return error.InvalidParams;
+        (std.mem.startsWith(u8, target_real, source_real) and target_real.len > source_real.len and target_real[source_real.len] == std.Io.Dir.path.sep)) return error.InvalidParams;
     try target.dir.createDirPath(io, target.name);
     try target.sync(io);
     var walker = try RootWalker.init(io, alloc, source, .{ .copy = target_real });

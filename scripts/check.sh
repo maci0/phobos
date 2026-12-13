@@ -89,8 +89,10 @@ jq_version="$(jq --version)"
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }
+    sha256_check() { sha256sum --check "$@"; }
 elif command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
+    sha256_check() { shasum -a 256 --check - "$@"; }
 else
     fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum — the SQLite hash step needs it."
 fi
@@ -284,7 +286,7 @@ zig build test-check --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --
 [[ -z "$(find .scratch/debug-test-check -type f -print 2>/dev/null | head -n 1)" ]] || fail "test-check installed files into .scratch/debug-test-check; its contract is compile-only"
 
 step_start "SQLite amalgamation hashes"
-(cd vendor/sqlite && sha256 --check SHA256SUMS)
+(cd vendor/sqlite && sha256_check SHA256SUMS)
 
 step_start "Release SBOM sqlite entry matches vendored sources"
 uv run --locked python - <<'PY'

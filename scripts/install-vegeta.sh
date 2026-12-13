@@ -31,8 +31,10 @@ esac
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }
+    sha256_check() { sha256sum --check; }
 elif command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
+    sha256_check() { shasum -a 256 --check -; }
 else
     echo 'install-vegeta.sh: required command missing: sha256sum (or shasum)' >&2; exit 1
 fi
@@ -44,7 +46,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 120 --output "$tmp/$archive" "$url"
-printf '%s  %s\n' "$checksum" "$tmp/$archive" | sha256 --check
+printf '%s  %s\n' "$checksum" "$tmp/$archive" | sha256_check
 tar --no-same-owner --no-same-permissions -xzf "$tmp/$archive" -C "$tmp"
 mkdir -p "${VEGETA_INSTALL_DIR:-/usr/local/bin}"
 install -m 0755 "$tmp/vegeta" "${VEGETA_INSTALL_DIR:-/usr/local/bin}/vegeta"

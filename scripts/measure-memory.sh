@@ -30,7 +30,8 @@ kill -0 "$SERVER_PID"
 
 printf 'commit: %s\n' "$(git rev-parse HEAD)"
 printf 'build mode: ReleaseFast\n'
-printf 'binary bytes: %s\n' "$(wc -c < "$BINARY" | tr -d ' ')"
+bytes=$(wc -c < "$BINARY" | tr -d ' ')
+printf 'binary bytes: %s\n' "$bytes"
 # /proc is Linux-only; on a macOS/BSD dev host report RSS via ps instead
 # of failing on a missing file. Output format stays VmRSS-like so captured
 # logs remain comparable (smoke.sh greps the Python line).
@@ -38,7 +39,7 @@ if [[ -r "/proc/$SERVER_PID/status" ]]; then
     awk '/^(VmRSS|VmHWM|VmData|Threads):/' "/proc/$SERVER_PID/status"
 else
     rss_kb=$(ps -o rss= -p "$SERVER_PID" 2>/dev/null | tr -d ' ' || true)
-    threads=$(ps -o thcount= -p "$SERVER_PID" 2>/dev/null | tr -d ' ' || true)
+    threads=$(ps -o thcount= -p "$SERVER_PID" 2>/dev/null | tr -d ' ' || ps -o nlwp= -p "$SERVER_PID" 2>/dev/null | tr -d ' ' || true)
     [[ -n $rss_kb ]] && printf 'VmRSS: %s kB\n' "$rss_kb"
     [[ -n $threads ]] && printf 'Threads: %s\n' "$threads"
 fi

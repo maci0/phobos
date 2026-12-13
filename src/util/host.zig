@@ -1,5 +1,19 @@
-//! Host-string helpers shared by URL consumers.
+//! Host-string and path helpers shared by URL/config consumers.
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Expand a leading `~/` (or bare `~`) against `home`, using the platform
+/// separator rather than a hardcoded `/`: POSIX configs use `/`, but a
+/// Windows-hosted tool reading the same config writes `~\`. Returns `path`
+/// unchanged when it does not start with `~`; `error.MissingHomeDirectory`
+/// when `home` is null and expansion is needed. Caller owns the result
+/// only when it is not `path` itself (join/dupe allocate).
+pub fn expandHome(alloc: Allocator, path: []const u8, home: ?[]const u8) ![]const u8 {
+    if (std.mem.eql(u8, path, "~")) return try alloc.dupe(u8, home orelse return error.MissingHomeDirectory);
+    if (path.len > 1 and path[0] == '~' and std.Io.Dir.path.isSep(path[1]))
+        return try std.Io.Dir.path.join(alloc, &.{ home orelse return error.MissingHomeDirectory, path[2..] });
+    return path;
+}
 
 /// Strip one pair of surrounding `[` `]` brackets (an IPv6 literal in a
 /// URI host), returning the input unchanged otherwise. The length guard
@@ -16,6 +30,33 @@ test "unbracket strips IPv6 brackets only" {
     try std.testing.expectEqualStrings("]", unbracket("]"));
     try std.testing.expectEqualStrings("example.com", unbracket("example.com"));
     try std.testing.expectEqualStrings("", unbracket(""));
+}
+
+test "expandHome joins home and leaves other paths unchanged" {
+    const alloc = std.testing.allocator;
+    const joined = try expandHome(alloc, "~/alias", "/home/u");
+    defer alloc.free(joined);
+    try std.testing.expectEqualStrings("/home/u/alias", joined);
+    const bare = try expandHome(alloc, "~", "/home/u");
+    defer alloc.free(bare);
+    try std.testing.expectEqualStrings("/home/u", bare);
+    try std.testing.expectEqualStrings("/etc/x", try expandHome(alloc, "/etc/x", "/home/u"));
+    try std.testing.expectError(error.MissingHomeDirectory, expandHome(alloc, "~/alias", null));
+}
+
+test "fuzz expandHome never panics on arbitrary paths" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [16]u8 = undefined;
+            const n: usize = smith.valueRangeAtMost(u8, 0, @intCast(buf.len));
+            for (0..n) |i| buf[i] = smith.value(u8);
+            const out = expandHome(std.testing.allocator, buf[0..n], "/h") catch |err| switch (err) {
+                error.MissingHomeDirectory => return,
+                else => return err,
+            };
+            if (!std.mem.eql(u8, out, buf[0..n])) std.testing.allocator.free(out);
+        }
+    }.run, .{});
 }
 
 test "fuzz unbracket never panics and strips at most the outer pair" {

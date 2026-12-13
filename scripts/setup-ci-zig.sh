@@ -35,8 +35,10 @@ esac
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }
+    sha256_check() { sha256sum --check; }
 elif command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
+    sha256_check() { shasum -a 256 --check -; }
 else
     echo 'setup-ci-zig.sh: required command missing: sha256sum (or shasum)' >&2; exit 1
 fi
@@ -48,7 +50,7 @@ mkdir -p "$directory"
 # repeated local runs — and any future cache restore — skip the download.
 if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]]; then
     curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
-    printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256 --check >&2
+    printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >&2
     tar --no-same-owner --no-same-permissions -xJf "$directory/$archive" -C "$directory"
     [[ $("$toolchain/zig" version) == 0.17.1 ]]
 fi

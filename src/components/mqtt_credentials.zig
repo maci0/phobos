@@ -3,6 +3,7 @@ const std = @import("std");
 const ConfigParser = @import("../config/confighelper.zig").ConfigParser;
 const Template = @import("sensor_template.zig").Template;
 const jv = @import("../json/value.zig");
+const host_mod = @import("../util/host.zig");
 
 /// Secrets and deprecated password files are bounded before parsing.
 const max_credential_file = 1 << 20;
@@ -43,10 +44,8 @@ fn render(a: std.mem.Allocator, source: []const u8, globals: std.json.ObjectMap)
 }
 
 fn expandPath(a: std.mem.Allocator, path: []const u8, home: ?[]const u8) ![]const u8 {
-    if (std.mem.eql(u8, path, "~")) return try a.dupe(u8, home orelse return error.MissingHomeDirectory);
-    if (std.mem.startsWith(u8, path, "~/")) return try std.Io.Dir.path.join(a, &.{ home orelse return error.MissingHomeDirectory, path[2..] });
-    if (std.mem.startsWith(u8, path, "~")) return error.UnsupportedHomeDirectory;
-    return path;
+    if (std.mem.startsWith(u8, path, "~") and !std.mem.eql(u8, path, "~") and !(path.len > 1 and std.Io.Dir.path.isSep(path[1]))) return error.UnsupportedHomeDirectory;
+    return host_mod.expandHome(a, path, home);
 }
 
 fn optionalFile(a: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const u8 {

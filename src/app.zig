@@ -665,7 +665,7 @@ pub const App = struct {
             // dirs and a crashed run's stale dir is skipped, not reused.
             // TMPDIR override: a relative or missing value falls back to
             // /tmp (the historical default) rather than failing startup.
-            const base = if (tmpdir) |td| (if (td.len > 0 and std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/") else "/tmp") else "/tmp";
+            const base = if (tmpdir) |td| (if (td.len > 0 and std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/\\") else "/tmp") else "/tmp";
             var suffix: u32 = 0;
             while (suffix < 1000) : (suffix += 1) {
                 const dd_tmp = try std.mem.print(&dd_buf, "{s}/phobos-data-{d}", .{ base, suffix });

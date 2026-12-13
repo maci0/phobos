@@ -28,7 +28,7 @@ proc_status() {
     else
         local rss threads
         rss=$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ' || true)
-        threads=$(ps -o thcount= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+        threads=$(ps -o thcount= -p "$pid" 2>/dev/null | tr -d ' ' || ps -o nlwp= -p "$pid" 2>/dev/null | tr -d ' ' || true)
         printf 'VmRSS: %s kB Threads: %s ' "${rss:-0}" "${threads:-0}"
     fi
 }

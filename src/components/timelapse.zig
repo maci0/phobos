@@ -14,6 +14,7 @@ const unicode_case = @import("../util/unicode_case.zig");
 const http_get = @import("http_get.zig");
 const files = @import("file_manager.zig");
 const dir_sync = @import("../util/dir_sync.zig");
+const host_mod = @import("../util/host.zig");
 const max_frames = 1000;
 const max_snapshot_bytes = 8 * 1024 * 1024;
 const reserve_bytes = 128 * 1024 * 1024;
@@ -953,7 +954,8 @@ fn boolWord(value: bool) []const u8 {
     return if (value) "True" else "False";
 }
 fn expandedPath(a: Allocator, path: []const u8, datadir: []const u8, home: []const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, path, "~/")) return std.Io.Dir.path.join(a, &.{ home, path[2..] });
+    const expanded = try host_mod.expandHome(a, path, home);
+    if (!std.mem.eql(u8, expanded, path)) return expanded;
     return std.Io.Dir.path.resolveAlloc(a, &.{ datadir, path });
 }
 fn frameNumber(name: []const u8) ?u32 {

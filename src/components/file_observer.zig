@@ -504,7 +504,7 @@ pub fn now(io: Io) i64 {
 
 fn inside(parent: []const u8, path: []const u8) bool {
     return parent.len == 0 or std.mem.eql(u8, parent, path) or
-        (path.len > parent.len and std.mem.startsWith(u8, path, parent) and path[parent.len] == '/');
+        (path.len > parent.len and std.mem.startsWith(u8, path, parent) and path[parent.len] == std.Io.Dir.path.sep);
 }
 
 fn joinPath(buffer: []u8, parent: []const u8, name: []const u8) ![]const u8 {

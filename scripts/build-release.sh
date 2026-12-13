@@ -44,8 +44,10 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 # (feature-probed once, not by OS name — BusyBox sha256sum also works).
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }
+    sha256_check() { sha256sum --check "$@"; }
 elif command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
+    sha256_check() { shasum -a 256 --check - "$@"; }
 else
     fail "required command missing: sha256sum (or shasum)"
 fi
@@ -308,5 +310,5 @@ if ! $VERIFY_ONLY; then
     norm_mtime "$OUTPUT/profiles.tsv"
     norm_mtime "$OUTPUT/buildinfo.txt"
 fi
-(cd -- "$OUTPUT" && sha256 --check SHA256SUMS)
+(cd -- "$OUTPUT" && sha256_check SHA256SUMS)
 printf 'artifacts: %s\n' "$OUTPUT"

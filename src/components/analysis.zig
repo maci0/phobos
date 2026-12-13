@@ -252,7 +252,7 @@ const Workspace = struct {
         const path = canonical[0..try base.realPath(io, &canonical)];
         if (ctx.files) |files| for (files.roots) |root| {
             if (!root.full_access) continue;
-            if (std.mem.eql(u8, root.path, "/") or std.mem.eql(u8, path, root.path) or (std.mem.startsWith(u8, path, root.path) and path.len > root.path.len and path[root.path.len] == '/')) return error.Forbidden;
+            if (std.mem.eql(u8, root.path, std.Io.Dir.path.sep_str) or std.mem.eql(u8, path, root.path) or (std.mem.startsWith(u8, path, root.path) and path.len > root.path.len and path[root.path.len] == std.Io.Dir.path.sep)) return error.Forbidden;
         };
         var random: [16]u8 = undefined;
         try io.randomSecure(&random);

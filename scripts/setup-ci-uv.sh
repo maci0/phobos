@@ -31,8 +31,10 @@ esac
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }
+    sha256_check() { sha256sum --check; }
 elif command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
+    sha256_check() { shasum -a 256 --check -; }
 else
     echo 'setup-ci-uv.sh: required command missing: sha256sum (or shasum)' >&2; exit 1
 fi
@@ -44,7 +46,7 @@ mkdir -p "$directory"
 # Reuse an already-extracted pinned toolchain (verified by version).
 if [[ ! -x "$toolchain/uv" || $("$toolchain/uv" --version 2>/dev/null) != "uv $version "* ]]; then
     curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://github.com/astral-sh/uv/releases/download/$version/$archive"
-    printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256 --check >&2
+    printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >&2
     tar --no-same-owner --no-same-permissions -xzf "$directory/$archive" -C "$directory"
     # Release dir is uv-$arch-unknown-linux-gnu/; rename to versioned path.
     extracted="$directory/uv-$arch-unknown-linux-gnu"

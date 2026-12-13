@@ -29,7 +29,7 @@ pub fn pathExcluded(excludes: []const []const u8, root: []const u8, rel: []const
         if (ex[root.len] != '/') continue;
         const rest = ex[root.len + 1 ..];
         if (std.mem.eql(u8, rel, rest)) return true;
-        if (rel.len > rest.len and std.mem.startsWith(u8, rel, rest) and rel[rest.len] == '/') return true;
+        if (rel.len > rest.len and std.mem.startsWith(u8, rel, rest) and rel[rest.len] == std.Io.Dir.path.sep) return true;
     }
     return false;
 }
