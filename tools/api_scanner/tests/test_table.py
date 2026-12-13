@@ -129,3 +129,7 @@ def test_no_crash_on_empty_inputs():
                    "notifications": [], "remote_methods": []},
                   {"endpoints": [], "jsonrpc_methods": [], "notifications": []})
     assert "phobos API Coverage" in md
+    assert "_Endpoints: 0 full, 0 partial, 0 no-op, 0 missing._" in md
+    assert "## HTTP endpoints" in md
+    assert "## JSON-RPC methods" in md
+    assert "## Notifications" in md

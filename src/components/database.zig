@@ -1289,11 +1289,17 @@ test "handleCompact: response shape has previous_size/new_size" {
     const a = arena.allocator();
     var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
     defer sqlite.deinit();
+    try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io };
     const result = try handleCompact(@ptrCast(&ctx), .null, a);
-    try testing.expect(result.object.get("previous_size").?.integer >= 0);
-    try testing.expect(result.object.get("new_size").?.integer >= 0);
+    // Exact values, not >=0 (which a swapped-field bug would pass):
+    // a fresh in-memory DB is 3 pages x 4096 = 12288 bytes before and
+    // after VACUUM (nothing to reclaim), from page_count*page_size.
+    try testing.expectEqual(@as(i64, 12288), result.object.get("previous_size").?.integer);
+    try testing.expectEqual(@as(i64, 12288), result.object.get("new_size").?.integer);
     try testing.expect(result.object.get("old_size") == null);
+    // Compact finalizes cached statements; the store stays usable.
+    try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
 }
 
 test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
@@ -1404,6 +1410,38 @@ test "destructive backup lifecycle requires a privileged principal" {
     // Absent identity (internal caller) stays allowed, as on account admin.
     _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak2\",\"_method\":\"POST\"}"), a);
     _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak2\",\"_method\":\"DELETE\"}"), a);
+}
+
+test "handleDeleteBackup: removes the file, rejects traversal and missing names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const bdir = try std.Io.Dir.path.join(a, &.{ root, "backup", "database" });
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 7 });
+    var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
+    _ = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"victim\",\"_method\":\"POST\"}"), a);
+    var bdir_handle = try std.Io.Dir.cwd().openDir(testing.io, bdir, .{});
+    defer bdir_handle.close(testing.io);
+    try testing.expectEqual(.file, (try bdir_handle.statFile(testing.io, "victim", .{})).kind);
+    // Traversal / staging names are refused at the handler gate (not
+    // just in the helper): a bug dropping the check would delete
+    // outside the backup dir or acknowledge a name list hides.
+    try testing.expectError(error.InvalidParams, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"../victim\",\"_method\":\"DELETE\"}"), a));
+    try testing.expectError(error.InvalidParams, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"victim.tmp\",\"_method\":\"DELETE\"}"), a));
+    try testing.expectError(error.InvalidParams, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"../victim\"}"), a));
+    // Refused deletes removed nothing.
+    try testing.expectEqual(.file, (try bdir_handle.statFile(testing.io, "victim", .{})).kind);
+    const del = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"victim\",\"_method\":\"DELETE\"}"), a);
+    try testing.expectEqualStrings("victim", del.object.get("filename").?.string);
+    try testing.expect(std.mem.endsWith(u8, del.object.get("backup_path").?.string, "victim"));
+    try testing.expectError(error.FileNotFound, bdir_handle.statFile(testing.io, "victim", .{}));
+    const listed = try handleList(@ptrCast(&ctx), .null, a);
+    try testing.expectEqual(@as(usize, 0), listed.object.get("backups").?.array.items.len);
 }
 
 test "backup filename validation rejects staging-suffixed and path names" {

@@ -137,20 +137,21 @@ def test_format_summary_partial():
 def test_format_missing_lists_missing_items():
     report = compute_coverage(BASELINE_FIXTURE, PHOBOS_PARTIAL_FIXTURE)
     m = format_missing(report)
-    assert "machine.get_update" in m or "machine.post_update" in m
+    assert "machine.get_update" in m
+    assert "machine.post_update" in m
     assert "/machine/update" in m
 
 
 def test_format_missing_empty_when_full():
     report = compute_coverage(BASELINE_FIXTURE, PHOBOS_FULL_FIXTURE)
     m = format_missing(report)
-    assert m == "" or "MISSING" not in m
+    assert m == ""
 
 
 def test_dynamic_route_excluded():
     """<dynamic> paths in baseline are not counted as a required route."""
     report = compute_coverage(BASELINE_FIXTURE, PHOBOS_PARTIAL_FIXTURE)
-    assert "<dynamic>" not in str(report["router_routes"]["missing"])
+    assert report["router_routes"] == {"total": 2, "covered": 2, "missing": []}
 
 
 def test_trailing_slash_normalization():
