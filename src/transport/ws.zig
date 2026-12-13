@@ -168,6 +168,17 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
     srv.conns.core.lock(srv.io);
     defer srv.conns.core.unlock(srv.io);
     if (std.mem.eql(u8, conn.client.type, "agent") and conn.identified) return error.AgentDuplicate;
+    // An identified connection keeps its agent/non-agent class: switching
+    // at re-identify would let a web session acquire agent registration
+    // (remote-method ownership in Klippy) or let an agent shed its
+    // registration while its methods stay live. Same-class re-identify
+    // (re-auth after logout) stays allowed; agent->agent is refused
+    // above as a duplicate. Checked before credentials mutate conn.user
+    // so a refused switch changes nothing.
+    const requested_type = try unicode_case.lower(alloc, getStr(params, "type"));
+    defer alloc.free(requested_type);
+    if (conn.identified and std.mem.eql(u8, conn.client.type, "agent") != std.mem.eql(u8, requested_type, "agent"))
+        return error.AgentDuplicate;
     if (srv.auth) |auth| {
         const token = params.object.get("access_token");
         const api_key = params.object.get("api_key");
@@ -182,8 +193,7 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
     }
     // Full Unicode lower (Moonraker `type.lower()`): an "agent" spelled
     // with folds Python accepts (e.g. dotless ı) must not split identity.
-    const client_type = try unicode_case.lower(alloc, getStr(params, "type"));
-    defer alloc.free(client_type);
+    const client_type = requested_type;
     if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| {
         _ = try webreq.required([]const u8, params, "client_name");
         _ = try webreq.required([]const u8, params, "version");
@@ -529,6 +539,38 @@ test "server.connection.identify returns connection_id and stores client data" {
     try std.testing.expect(conn.identified);
     try std.testing.expectEqualStrings("mainsail", conn.client.name);
     try std.testing.expectEqualStrings("web", conn.client.type);
+}
+
+test "identify cannot switch a web connection into an agent (or back)" {
+    const alloc = std.testing.allocator;
+    var f: Fixture = undefined;
+    try initFixture(&f, alloc);
+    defer deinitFixture(&f);
+    const io = f.io();
+
+    const conn = try f.conns.add(io, false);
+    defer f.conns.remove(io, conn);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const web = try dispatchMessage(&f.srv, conn,
+        \\{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"fluidd","version":"1","type":"web","url":"http://h"},"id":1}
+    , a);
+    try std.testing.expect(std.mem.find(u8, web, "\"result\"") != null);
+    try std.testing.expectEqualStrings("web", conn.client.type);
+
+    const escalated = try dispatchMessage(&f.srv, conn,
+        \\{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"worker","version":"1","type":"agent","url":"local"},"id":2}
+    , a);
+    try std.testing.expect(std.mem.find(u8, escalated, "\"error\"") != null);
+    try std.testing.expectEqualStrings("web", conn.client.type);
+    try std.testing.expectEqualStrings("fluidd", conn.client.name);
+
+    const again = try dispatchMessage(&f.srv, conn,
+        \\{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"fluidd","version":"1","type":"web","url":"http://h"},"id":3}
+    , a);
+    try std.testing.expect(std.mem.find(u8, again, "\"result\"") != null);
 }
 
 test "two connections get distinct monotonic ids via identify" {

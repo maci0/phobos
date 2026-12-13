@@ -10,7 +10,7 @@ const Dir = Io.Dir;
 const max_file_bytes = 8 * 1024 * 1024;
 const max_line_bytes = 8192;
 const max_header_bytes = 1024;
-pub const default_url = "http://www.linux-usb.org/usb.ids";
+pub const default_url = "https://www.linux-usb.org/usb.ids";
 const update_timeout: Io.Duration = .fromSeconds(20);
 
 pub const Ids = struct { vendor: u16, product: u16, class: u8, subclass: u8, protocol: u8 };
