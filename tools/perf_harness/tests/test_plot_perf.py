@@ -9,20 +9,22 @@ import pytest
 from tools.perf_harness import plot_perf
 
 
-def test_inline_script_pin_matches_locked_matplotlib() -> None:
-    # plot_perf.py carries a PEP 723 header so `uv run plot_perf.py` can
-    # resolve standalone; that second matplotlib pin must not drift from
-    # the exact pyproject.toml pin / uv.lock hash it duplicates.
+def test_plot_perf_has_no_inline_script_dependencies() -> None:
+    # plot_perf.py must not carry a PEP 723 header: `uv run plot_perf.py`
+    # would resolve matplotlib==3.11.2 with floating transitives and no
+    # hash verification, bypassing the pyproject.toml pin / uv.lock hashes
+    # (all other invocations use `uv run --locked`). The header's removal
+    # leaves the locked project environment as the only resolution path.
     repo = Path(__file__).resolve().parents[3]
     header = (repo / "tools/perf_harness/plot_perf.py").read_text()
-    match = re.search(r'# dependencies = \["matplotlib==([^"]+)"\]', header)
-    assert match is not None
+    assert "/// script" not in header
+    assert not re.search(r'# dependencies = \["matplotlib==', header)
     locked = tomllib.loads((repo / "pyproject.toml").read_text())
     pins = {
         dep.split("==")[0]: dep.split("==")[1]
         for dep in locked["dependency-groups"]["dev"]
     }
-    assert match.group(1) == pins["matplotlib"]
+    assert "matplotlib" in pins
 
 
 def measured_trial(backend: str) -> dict[str, object]:

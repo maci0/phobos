@@ -1,6 +1,3 @@
-# /// script
-# dependencies = ["matplotlib==3.11.2"]
-# ///
 """Plot matched trials from measured Vegeta and process samples."""
 
 from __future__ import annotations
