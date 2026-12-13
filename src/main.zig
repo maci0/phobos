@@ -318,6 +318,10 @@ const value_flags = [_]struct { flag: ValueFlag, short: []const u8, long: []cons
 const known_long_flags = [_][]const u8{ "--help", "--version", "--dump-api", "--output", "--compat", "--config", "--data-path" };
 const known_short_flags = [_][]const u8{ "-h", "-o", "-c", "-d" };
 const known_schema_commands = [_][]const u8{ "schema", "version", "dump-api", "serve" };
+/// Bare-word near misses also consider the one typed command and the
+/// default command name, so `schem` suggests `schema` like `--versio`
+/// suggests `--version`.
+const known_bare_words = [_][]const u8{ "--help", "--version", "--dump-api", "--output", "--compat", "--config", "--data-path", "schema", "serve" };
 
 /// The nearest known name to `input` (dashes and any `=value` stripped), for
 /// "did you mean" hints: a prefix match, or edit distance at most 2.
@@ -377,6 +381,15 @@ fn isFlagWord(word: []const u8) bool {
     return word.len > 1 and word[0] == '-';
 }
 
+/// Candidates for a mistyped word: short flags for single-dash words,
+/// schema paths under `schema`, bare words against flags plus commands.
+fn bareCandidates(cli: Cli, a: []const u8) []const []const u8 {
+    if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) return &known_short_flags;
+    if (cli.schema and !(a.len > 0 and a[0] == '-')) return &known_schema_commands;
+    if (!(a.len > 0 and a[0] == '-')) return &known_bare_words;
+    return &known_long_flags;
+}
+
 /// Failure for a word that is not a known flag or (under `schema`) path.
 fn unknownArg(cli: *const Cli, a: []const u8, candidates: []const []const u8) Failure {
     if (cli.schema and a.len == 0) {
@@ -426,7 +439,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
                 @memcpy(cli.filter_buf[cli.filter_len + separator ..][0..a.len], a);
                 cli.filter_len += separator + a.len;
             } else {
-                const candidates: []const []const u8 = if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) &known_short_flags else if (cli.schema and !(a.len > 0 and a[0] == '-')) &known_schema_commands else &known_long_flags;
+                const candidates: []const []const u8 = bareCandidates(cli, a);
                 failure = failure orelse unknownArg(&cli, a, candidates);
             }
             continue;
@@ -499,7 +512,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
                 }
             }
             // A silently dropped flag would look like it took effect.
-            const candidates: []const []const u8 = if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) &known_short_flags else if (cli.schema and !(a.len > 0 and a[0] == '-')) &known_schema_commands else &known_long_flags;
+            const candidates: []const []const u8 = bareCandidates(cli, a);
             failure = failure orelse unknownArg(&cli, a, candidates);
         }
     }
@@ -1430,11 +1443,13 @@ test "parseArgs suggests canonical flags for wrong-form known names" {
     try std.testing.expectEqualStrings("--version", parseArgs(&.{"--version=x"}).failure.?.suggestion.?);
     try std.testing.expectEqualStrings("--dump-api", parseArgs(&.{"dump-api"}).failure.?.suggestion.?);
     // The exact typed form stays suggestion-free (`-- --help`), and the
-    // default command's name points at omitting it.
+    // default command's name keeps its omit-it hint instead of a suggestion.
     try std.testing.expect(parseArgs(&.{ "--", "--help" }).failure.?.suggestion == null);
     const serve = parseArgs(&.{"serve"});
     try std.testing.expectEqualStrings("serve", serve.failure.?.subject.?);
     try std.testing.expectEqualStrings("omit 'serve': it is the default command", serve.failure.?.hint);
+    try std.testing.expectEqualStrings("schema", parseArgs(&.{"schem"}).failure.?.suggestion.?);
+    try std.testing.expectEqualStrings("schema", parseArgs(&.{ "--", "schem" }).failure.?.suggestion.?);
     // An empty schema filter is an unknown command path, not an argument.
     const empty = parseArgs(&.{ "schema", "" });
     try std.testing.expectEqualStrings("unknown command path", empty.failure.?.message);
