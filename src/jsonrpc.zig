@@ -577,20 +577,29 @@ pub const Dispatcher = struct {
     pub fn handleParsedRoot(self: *Dispatcher, caller: Caller, root: std.json.Value, alloc: std.mem.Allocator) error{OutOfMemory}![]u8 {
         // std.json.Stringify recurses per nesting level; the id is echoed, so
         // an over-deep request is refused before anything is serialized.
-        if (jv.exceedsDepth(root, jv.max_value_depth)) return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
+        if (jv.exceedsDepth(root, jv.max_value_depth)) {
+            std.log.warn("{t} malformed request (connection {}): nested too deeply", .{ caller.transport, caller.connection_id orelse 0 });
+            return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
+        }
         switch (root) {
             .object => |obj| return (try self.processObject(caller, obj, alloc)) orelse alloc.dupe(u8, &.{}),
             .array => |items| {
                 // An empty batch is an invalid request, like a non-object
                 // batch item below — never a silent empty reply the client
                 // cannot distinguish from a notification-only batch gap.
-                if (items.items.len == 0) return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
+                if (items.items.len == 0) {
+                    std.log.warn("{t} malformed request (connection {}): empty batch", .{ caller.transport, caller.connection_id orelse 0 });
+                    return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
+                }
                 var out: std.Io.Writer.Allocating = .init(alloc);
                 defer out.deinit();
                 for (items.items) |item| {
                     const resp = switch (item) {
                         .object => |obj| try self.processObject(caller, obj, alloc),
-                        else => try jv.errorResponse(alloc, .null, -32600, "Invalid Request"),
+                        else => blk: {
+                            std.log.warn("{t} malformed request (connection {}): non-object batch item", .{ caller.transport, caller.connection_id orelse 0 });
+                            break :blk try jv.errorResponse(alloc, .null, -32600, "Invalid Request");
+                        },
                     } orelse continue;
                     defer alloc.free(resp);
                     out.writer.writeByte(if (out.written().len == 0) '[' else ',') catch return error.OutOfMemory;
@@ -600,7 +609,10 @@ pub const Dispatcher = struct {
                 out.writer.writeByte(']') catch return error.OutOfMemory;
                 return out.toOwnedSlice();
             },
-            else => return jv.errorResponse(alloc, .null, -32600, "Invalid Request"),
+            else => {
+                std.log.warn("{t} malformed request (connection {}): non-object request", .{ caller.transport, caller.connection_id orelse 0 });
+                return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
+            },
         }
     }
 
@@ -614,11 +626,26 @@ pub const Dispatcher = struct {
 
         const id: std.json.Value = obj.get("id") orelse .null;
         const jsonrpc_field = obj.get("jsonrpc") orelse .null;
+        // Malformed envelopes (bad/missing "jsonrpc", non-string "method")
+        // otherwise vanish: `logFault` reports only 5xx handler faults and
+        // the WS transport has no access line, so a broken or probing client
+        // leaves no journal trace. Log the transport, connection and
+        // rendered id -- never the frame itself (client-supplied). A
+        // response-shaped object (id + result/error, no method) is a reply,
+        // not a request, so it stays silent by design.
         if (jsonrpc_field != .string or !std.mem.eql(u8, jsonrpc_field.string, "2.0")) {
+            if (obj.get("method") != null or (obj.get("result") == null and obj.get("error") == null)) {
+                var id_buf: [64]u8 = undefined;
+                std.log.warn("{t} malformed request (connection {}, request {s}): bad or missing jsonrpc field", .{ caller.transport, caller.connection_id orelse 0, formatRequestId(&id_buf, id) });
+            }
             return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
         }
         const method_field = obj.get("method") orelse return null;
-        if (method_field != .string) return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
+        if (method_field != .string) {
+            var id_buf: [64]u8 = undefined;
+            std.log.warn("{t} malformed request (connection {}, request {s}): method is not a string", .{ caller.transport, caller.connection_id orelse 0, formatRequestId(&id_buf, id) });
+            return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
+        }
         const method = method_field.string;
         var id_buf: [64]u8 = undefined;
         const fmt_id = formatRequestId(&id_buf, id);

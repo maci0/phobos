@@ -1031,6 +1031,19 @@ fn dropFailureBucket(c: *AuthCtx, key: []const u8) void {
 /// holding the oldest timestamp so the table stays bounded. Caller holds
 /// `mutex`. Best-effort: OOM simply skips recording.
 fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now: i64) void {
+    // One operator-visible line per failed authentication, in Moonraker's
+    // access-log spirit: attempted username and source IP, never a secret.
+    // The WS JSON-RPC path has no access line at all, and the HTTP access
+    // line carries no attempted username, so without this a brute-force run
+    // is invisible in the journal except as generic 401s. Control bytes in
+    // either field are escaped by the sink (`main.logFn`), so a crafted
+    // username cannot forge a log line. Caller holds `mutex` (the log sink
+    // takes only the stderr lock, never Core/auth state, so no deadlock).
+    if (remote_ip) |ip| {
+        std.log.warn("login failed for user '{s}' from {s}", .{ username, ip });
+    } else {
+        std.log.warn("login failed for user '{s}'", .{username});
+    }
     _ = loginThrottled(c, username, remote_ip, now);
     for ([_]u8{ 'u', 'i' }) |tag| {
         const src: []const u8 = if (tag == 'u') username else (remote_ip orelse continue);

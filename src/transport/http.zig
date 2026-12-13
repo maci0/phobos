@@ -567,7 +567,16 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
 
     while (true) {
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = srv.http_header_timeout, .clock = .awake }) };
-        var req = http_server.receiveHead() catch return;
+        var req = http_server.receiveHead() catch |err| {
+            // Clean peer close (EOF) is the normal keep-alive end and stays
+            // silent, as before. Everything else -- header timeout (slowloris
+            // probe), malformed head, reset -- is attributable only with a
+            // line: peer IP and the failure-class error name, never head bytes.
+            if (err != error.EndOfStream) {
+                std.log.warn("http head read from {s} failed ({s})", .{ peer_ip, @errorName(err) });
+            }
+            return;
+        };
         read_deadline.timeout = .none; // upgraded sessions set their own bounds
         const started_ns = clock.monotonicNanos(io);
 
@@ -657,11 +666,18 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         const body = readBody(&req, alloc) catch |err| {
             // The body is not fully consumed: answer and close so its
             // remainder is never parsed as the next request.
+            // A dropped peer mid-body (ReadFailed/WriteFailed) cannot be
+            // answered, but it is still an attributable failure: without a
+            // line, an upload that died halfway looks like a clean close.
+            if (err == error.ReadFailed or err == error.WriteFailed) {
+                std.log.warn("http {t} {s} body read from {s} failed ({s})", .{ req.head.method, path, creds.remote_ip orelse "?", @errorName(err) });
+                return;
+            }
             const status: std.http.Status, const message: []const u8 = switch (err) {
                 error.StreamTooLong => .{ .payload_too_large, "Request body too large" },
                 error.HttpExpectationFailed => .{ .expectation_failed, "Expectation Failed" },
                 error.OutOfMemory => .{ .internal_server_error, "Internal Server Error" },
-                error.ReadFailed, error.WriteFailed => return,
+                error.ReadFailed, error.WriteFailed => unreachable,
             };
             req.head.expect = null;
             const eb = try errorBody(alloc, @backingInt(status), message);
@@ -672,7 +688,10 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
 
         // CORS preflight: answer OPTIONS directly with the allow headers, no auth.
         if (req.head.method == .OPTIONS) {
-            req.respond("", .{ .status = .no_content, .extra_headers = headers }) catch return;
+            req.respond("", .{ .status = .no_content, .extra_headers = headers }) catch |err| {
+                std.log.warn("http OPTIONS preflight respond to {s} failed ({s})", .{ creds.remote_ip orelse "?", @errorName(err) });
+                return;
+            };
             if (!req.head.keep_alive) return;
             continue;
         }
@@ -691,7 +710,12 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             // regardless of file size. Falls back to a 404 on open failure.
             // sendFileStreaming logs its own failures (open/stat/stream);
             // logAccess stays off this path to avoid double lines.
-            sendFileStreaming(io, &req, file_request, alloc, headers) catch return;
+            // A failure escaping after the head is sent truncates the
+            // download; name the file and error so it is not a silent close.
+            sendFileStreaming(io, &req, file_request, alloc, headers) catch |err| {
+                std.log.warn("file download failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
+                return;
+            };
         } else {
             // A 405 carries its Allow list as a real header, not just fields
             // in the body: clients discover the supported verbs from it.
@@ -714,7 +738,13 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             req.respond(resp.body, .{
                 .status = resp.status,
                 .extra_headers = resp_headers,
-            }) catch return;
+            }) catch |err| {
+                // The handler already ran (side effects included); a failed
+                // write means the client never saw the result. Without this
+                // line a "handler succeeded, reply lost" fault is invisible.
+                std.log.warn("http {t} {s} respond to {s} failed ({s})", .{ req.head.method, path, creds.remote_ip orelse "?", @errorName(err) });
+                return;
+            };
             logAccess(resp.status, req.head.method, target, creds, resp.user, started_ns, io);
         }
 
@@ -863,6 +893,14 @@ fn serveUpgrade(
 ) void {
     const refuse = struct {
         fn f(r: *std.http.Server.Request, a: std.mem.Allocator, h: []const std.http.Header, status: std.http.Status, msg: []const u8) void {
+            // Upgrade refusals answer outside `logAccess` (accepted upgrades
+            // are not access-logged either), so without this line a refused
+            // Klippy bridge or client socket -- auth failure, connection cap,
+            // cross-origin -- leaves no trace at all. Log before responding:
+            // the respond can fail on a dead socket, which must not take the
+            // evidence with it. `msg` is a compile-time literal here, never
+            // wire data, so no escaping is needed (the sink escapes anyway).
+            std.log.warn("websocket upgrade refused ({d} {s})", .{ @backingInt(status), msg });
             const b = errorBody(a, @backingInt(status), msg) catch return;
             r.respond(b, .{ .status = status, .extra_headers = h, .keep_alive = false }) catch {};
         }
@@ -874,8 +912,14 @@ fn serveUpgrade(
         const outcome = authenticate(srv, .HTTP, creds, alloc, true);
         if (outcome == .unauthorized) return refuse(req, alloc, headers, .unauthorized, "Unauthorized");
         const kc = srv.klippy_ctx orelse return refuse(req, alloc, headers, .service_unavailable, "Failed to open connection to Klippy");
-        var bridge = req.respondWebSocket(.{ .key = key }) catch return;
-        bridge.flush() catch return;
+        var bridge = req.respondWebSocket(.{ .key = key }) catch |err| {
+            std.log.warn("klippysocket upgrade handshake failed: {s}", .{@errorName(err)});
+            return;
+        };
+        bridge.flush() catch |err| {
+            std.log.warn("klippysocket upgrade flush failed: {s}", .{@errorName(err)});
+            return;
+        };
         var out = DeadlineWriter.init(srv.io, stream, out_buf);
         bridge.output = &out.interface;
         kc.serveBridge(srv.io, &bridge, stream, &out);
@@ -884,8 +928,14 @@ fn serveUpgrade(
 
     const conn = prepareWebSocket(srv, conns, creds, alloc) catch |err| return refuse(req, alloc, headers, if (err == error.TooManyConnections) .service_unavailable else .internal_server_error, if (err == error.TooManyConnections) "Maximum Number of Websocket Connections Reached" else "Internal Server Error");
     defer conns.remove(srv.io, conn);
-    var web_socket = req.respondWebSocket(.{ .key = key }) catch return;
-    web_socket.flush() catch return;
+    var web_socket = req.respondWebSocket(.{ .key = key }) catch |err| {
+        std.log.warn("websocket upgrade handshake failed: {s}", .{@errorName(err)});
+        return;
+    };
+    web_socket.flush() catch |err| {
+        std.log.warn("websocket upgrade flush failed: {s}", .{@errorName(err)});
+        return;
+    };
     var out = DeadlineWriter.init(srv.io, stream, out_buf);
     web_socket.output = &out.interface;
     var ws_srv = ws.WsServer{

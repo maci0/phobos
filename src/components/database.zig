@@ -806,7 +806,9 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     if (deleted > 0) {
         std.log.warn("database backup prune deleted oldest backups beyond limit {d} (kept {d}): {any}", .{ max_backups, kept_backups, pruned.items });
     } else if (failed != null) {
-        std.log.info("database backup prune kept all {d} backups (limit {d}); delete failed for {s}", .{ entries.items.len, max_backups, failed.? });
+        // A delete that failed leaves the backup chain over the retention limit;
+        // that is a fault an operator must see, not an info-level aside.
+        std.log.warn("database backup prune kept all {d} backups (limit {d}); delete failed for {s}", .{ entries.items.len, max_backups, failed.? });
     }
     return outcome;
 }
