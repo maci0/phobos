@@ -300,9 +300,10 @@ lives in those docs; this section captures the load-bearing parameters per metho
 - `server.database.post_backup` / `delete_backup`: Params: `filename`. Backup mgmt.
 - `server.database.restore`: POST. Params: `filename`. Restore from backup.
 - `server.database.compact`: POST. Compacts the SQLite database.
-- Debug (only when `--debug` enabled): `debug.database.list`, `debug.database.get_item`,
+- Debug (only when Moonraker runs with `--debug`): `debug.database.list`, `debug.database.get_item`,
   `debug.database.post_item`, `debug.database.delete_item`, `debug.database.table`
-  (allows access to protected/forbidden namespaces).
+  (allows access to protected/forbidden namespaces). Phobos gates the same
+  methods on `[database] enable_database_debug` instead; it has no `--debug` flag.
 
 ### 3.4 history (history.py)
 
@@ -614,7 +615,9 @@ they are not added to the scanner's static name count. The tutorial method
 3. **`moontest.hello_world`** appears in docs (`extensions.md` tutorial) but is an
    example agent method, not a built-in endpoint.
 4. **`/debug/*` endpoints** (`debug.database.*`, `debug.notifiers.test`) only register
-   when Moonraker runs with `--debug` (`is_debug_enabled()`); otherwise absent.
+   when Moonraker runs with `--debug` (`is_debug_enabled()`); otherwise absent. Phobos
+   uses `[database] enable_database_debug` for `debug.database.*` and leaves
+   `debug.notifiers.test` unimplemented.
 5. **Klipper-proxied `printer.*` methods** are dynamic. They exist only after Klippy
    connects and reports its endpoint list. The documented set is the standard Klipper
    surface; additional `printer.*` methods appear for installed Klipper modules.

@@ -1,7 +1,8 @@
 # Moonraker test coverage map
 
 Source root: `vendor/moonraker/moonraker/`
-Test root: `vendor/moonraker/tests/`
+Test root: `vendor/moonraker/tests/` (in the Moonraker checkout; `vendor/moonraker/`
+is gitignored and absent from a fresh phobos checkout)
 
 Line counts are `wc -l` at vendored commit `900848584374`.
 

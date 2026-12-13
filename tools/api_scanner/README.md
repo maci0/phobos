@@ -31,7 +31,8 @@ From every `.py` under a Moonraker source root:
 - **Remote methods**: `register_remote_method(...)`.
 - **Static and upload handlers**: `register_static_file_handler`, `register_upload_handler`.
 - **Debug endpoints**: `register_debug_endpoint(...)`, marked `debug_only: true`
-  (Moonraker gates them behind its `--debug` flag at runtime).
+  (Moonraker gates them behind its `--debug` flag at runtime; phobos uses
+  `[database] enable_database_debug` instead and has no `--debug` flag).
 - **Router routes**: Tornado `add_handler(...)` and
   `register_websocket_handler(...)` calls, including literal route tables in
   loops. Literal paths are scored separately by the coverage gate; dynamic
