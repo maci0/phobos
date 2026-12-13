@@ -30,6 +30,10 @@ max_websocket_connections: 50
 # 1..3600; out-of-range fails startup). Lower values blunt slow-loris
 # clients pinning connection slots.
 http_header_timeout: 60
+# Seconds allowed to receive one HTTP request body (default 60, range
+# 1..3600; out-of-range fails startup). Large uploads use buffered
+# streaming paths, not this head/body deadline alone.
+http_body_timeout: 60
 
 [authorization]
 # Authenticate trusted IPs without login. Keep narrow (loopback/LAN CIDR

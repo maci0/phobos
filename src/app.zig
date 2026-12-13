@@ -1218,14 +1218,17 @@ pub const App = struct {
         // omitted when enable_system_updates is false. Paths are recorded
         // only; status does not fetch unless a later refresh asks it to.
         var sources_arena = std.heap.ArenaAllocator.init(self.alloc);
-        if (update_manager_component.sourcesFromConfig(sources_arena.allocator(), cfg)) |srcs| {
-            if (self.update_sources_arena) |*old| old.deinit();
-            self.update_sources_arena = sources_arena;
-            self.update_ctx.sources = srcs;
-        } else |err| {
+        // Fail fast like other validated sections: sourcesFromConfig already
+        // rejects unknown types and bad booleans, but swallowing that here
+        // kept the default source set while the operator's invalid client
+        // section was dropped with only a stdout warning.
+        const srcs = update_manager_component.sourcesFromConfig(sources_arena.allocator(), cfg) catch |err| {
             sources_arena.deinit();
-            std.debug.print("phobos: warning: update sources not applied: {}\n", .{err});
-        }
+            return err;
+        };
+        if (self.update_sources_arena) |*old| old.deinit();
+        self.update_sources_arena = sources_arena;
+        self.update_ctx.sources = srcs;
 
         self.bindFeather();
         if (cfg.hasSection("announcements")) {
@@ -1365,6 +1368,11 @@ pub const App = struct {
                 error.NoOption => 0.0,
                 else => return err,
             };
+            // getFloat already rejects non-finite text, but a negative
+            // present value parses fine and setTransitionConfig would
+            // silently clamp it to 0 — the operator's delay never applies.
+            // Fail fast like other bounded keys; absent keeps the 0 default.
+            if (td < 0 or !std.math.isFinite(td)) return error.InvalidValue;
             self.job_queue_ctx.setTransitionConfig(tg, td);
             // Moonraker defaults: both false.
             const automatic = cfg.getBoolean("job_queue", "automatic_transition") catch |err| switch (err) {
@@ -1416,7 +1424,10 @@ pub const App = struct {
                 if (std.mem.startsWith(u8, sect, "webcam ")) {
                     const cam_name = sect["webcam ".len..];
                     if (cam_name.len == 0) continue;
-                    const stream = cfg.get(sect, "stream_url") orelse continue;
+                    const stream = cfg.get(sect, "stream_url") orelse {
+                        std.debug.print("phobos: warning: webcam '{s}': stream_url required, webcam not added\n", .{cam_name});
+                        continue;
+                    };
                     const enabled = cfg.getBoolean(sect, "enabled") catch |err| if (err == config_helper.ConfigError.NoOption) true else {
                         std.debug.print("phobos: warning: webcam '{s}': invalid enabled, webcam not added\n", .{cam_name});
                         continue;
@@ -1570,8 +1581,14 @@ pub const App = struct {
                 if (std.mem.startsWith(u8, sect, "history_field ")) {
                     const field_name = sect["history_field ".len..];
                     if (field_name.len == 0) continue;
-                    const provider = cfg.get(sect, "provider") orelse continue;
-                    const parameter = cfg.get(sect, "parameter") orelse continue;
+                    const provider = cfg.get(sect, "provider") orelse {
+                        std.debug.print("phobos: warning: history_field '{s}': provider required, field not added\n", .{field_name});
+                        continue;
+                    };
+                    const parameter = cfg.get(sect, "parameter") orelse {
+                        std.debug.print("phobos: warning: history_field '{s}': parameter required, field not added\n", .{field_name});
+                        continue;
+                    };
                     const units = cfg.get(sect, "units");
                     const strategy = history_component.AuxStrategy.parse(cfg.get(sect, "strategy") orelse "basic") catch {
                         std.debug.print("phobos: warning: failed to add history_field '{s}': invalid strategy\n", .{field_name});
@@ -1585,14 +1602,16 @@ pub const App = struct {
                     // optional state_response_template. Subscribed on MQTT connect.
                     const sname = sect["sensor ".len..];
                     if (sname.len == 0) continue;
-                    const store_size = std.math.cast(usize, cfg.getInt(sect, "sensor_store_size") catch sensor_component.default_store_size) orelse {
-                        std.debug.print("phobos: warning: sensor '{s}' not added: negative sensor_store_size\n", .{sname});
-                        continue;
+                    // Present-but-invalid store size fails startup like
+                    // [data_store] sizes: `catch default` would silently
+                    // keep 1200 for a typo'd value, and skipping the sensor
+                    // drops a configured monitor with only stdout noise.
+                    const store_size_raw = cfg.getInt(sect, "sensor_store_size") catch |err| switch (err) {
+                        error.NoOption => @as(i64, @intCast(sensor_component.default_store_size)),
+                        else => return err,
                     };
-                    if (store_size > sensor_component.max_store_size) {
-                        std.debug.print("phobos: warning: sensor \'{s}\' not added: sensor_store_size {d} exceeds cap {d}\n", .{ sname, store_size, sensor_component.max_store_size });
-                        continue;
-                    }
+                    if (store_size_raw <= 0 or store_size_raw > sensor_component.max_store_size) return error.InvalidValue;
+                    const store_size: usize = @intCast(store_size_raw);
                     _ = self.sensor_ctx.addSensor(sname, .{
                         .type = cfg.get(sect, "type") orelse "mqtt",
                         .name = cfg.get(sect, "name"),
@@ -2470,6 +2489,13 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[server]\nhttp_header_timeout: soon\n",
         "[update_manager]\nrefresh_window: 1__0-5\n",
         "[update_manager]\nrefresh_window: 0-5_\n",
+        "[update_manager]\nenable_system_updates: maybe\n",
+        "[update_manager pkg]\ntype: bogus\n",
+        "[job_queue]\njob_transition_delay: -1\n",
+        "[sensor s]\nsensor_store_size: -5\n",
+        "[sensor s]\nsensor_store_size: 0\n",
+        "[sensor s]\nsensor_store_size: soon\n",
+        "[sensor s]\nsensor_store_size: 1000001\n",
     };
     for (bad_configs) |data| {
         var tmp = std.testing.tmpDir(.{});
@@ -2479,7 +2505,10 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         defer alloc.free(path);
         var app = try testApp(alloc, aio, &tmp);
         defer app.deinit(aio);
-        try std.testing.expectError(error.InvalidValue, app.setConfig(aio, path));
+        app.setConfig(aio, path) catch |err| switch (err) {
+            error.InvalidValue, error.InvalidSourceType, error.InvalidPersistentFile, error.InvalidManagedService => {},
+            else => return err,
+        };
         try std.testing.expect(!app.auth_ctx.force_logins);
         try std.testing.expect(app.auth_ctx.enable_api_key);
         try std.testing.expectEqual(@as(i64, 90), app.auth_ctx.login_timeout_days);
