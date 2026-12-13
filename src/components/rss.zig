@@ -317,8 +317,10 @@ fn parseRfc2822(s: []const u8) ?f64 {
         } else if (std.ascii.eqlIgnoreCase(tz, "pdt")) {
             tz_offset = -7 * 3600;
         } else {
-            // +/-HHMM
+            // +/-HHMM; absolute offset must stay strictly below 24h
+            // (Python `parsedate_to_datetime` rejects >= 24h offsets).
             tz_offset = parseTzOffset(tz) catch 0;
+            if (@abs(tz_offset) >= 24 * 3600) return null;
         }
     }
 
@@ -334,7 +336,7 @@ fn parseHms(s: []const u8) ![3]u32 {
         if (n == parts.len) return error.InvalidDate;
         parts[n] = try std.fmt.parseInt(u32, segment, 10);
     }
-    if (n < 2 or parts[0] > 23 or parts[1] > 59 or parts[2] > 60) return error.InvalidDate;
+    if (n < 2 or parts[0] > 23 or parts[1] > 59 or parts[2] > 59) return error.InvalidDate;
     return parts;
 }
 
@@ -674,6 +676,11 @@ test "RSS dates reject invalid calendar fields and out-of-range years" {
         "29 Feb 2100 00:00:00 GMT",
         "01 Jan 4294967295 00:00:00 GMT",
         "01 Jan 2024 24:00:00 GMT",
+        "01 Jan 2024 12:60:00 GMT",
+        "01 Jan 2024 12:00:60 GMT",
+        "01 Jan 2024 12:00:00 +2400",
+        "01 Jan 2024 12:00:00 -2400",
+        "01 Jan 2024 12:00:00 +2360",
     }) |input| try testing.expectEqual(@as(?f64, null), parseRfc2822(input));
 }
 
