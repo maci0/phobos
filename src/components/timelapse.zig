@@ -13,6 +13,7 @@ const clock = @import("../util/clock.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const http_get = @import("http_get.zig");
 const files = @import("file_manager.zig");
+const job_state = @import("job_state.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const host_mod = @import("../util/host.zig");
 const max_frames = 1000;
@@ -398,7 +399,7 @@ pub const Timelapse = struct {
             self.filename_len = unicode_case.truncateUtf8(name, self.filename.len).len;
             @memcpy(self.filename[0..self.filename_len], name[0..self.filename_len]);
         }
-        const begin = std.mem.eql(u8, state, "printing") or std.mem.eql(u8, state, "paused") or truth(field(field(status, "gcode_macro _START_PRINT"), "print_active"));
+        const begin = job_state.isActiveState(state) or truth(field(field(status, "gcode_macro _START_PRINT"), "print_active"));
         const stopped = std.mem.eql(u8, state, "cancelled");
         if (stopped) {
             self.printing = false;
@@ -822,7 +823,7 @@ pub const Timelapse = struct {
         if (std.mem.eql(u8, method, "_timelapse_begin")) {
             const status = try self.query(a, .{ .print_stats = &.{ "state", "filename" }, .@"gcode_macro _START_PRINT" = &.{"print_active"} });
             const state = string(field(field(status, "print_stats"), "state"));
-            if (std.mem.eql(u8, state, "printing") or std.mem.eql(u8, state, "paused") or truth(field(field(status, "gcode_macro _START_PRINT"), "print_active"))) {
+            if (job_state.isActiveState(state) or truth(field(field(status, "gcode_macro _START_PRINT"), "print_active"))) {
                 const filename = string(field(field(status, "print_stats"), "filename"));
                 self.mutex.lockUncancelable(self.io);
                 if (!self.finalizing and filename.len != 0) {

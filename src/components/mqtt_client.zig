@@ -886,9 +886,9 @@ pub const TestBroker = struct {
         try w.interface.flush();
     }
 
-    fn copy(dest: []u8, len: *usize, src: []const u8) void {
-        const n = @min(dest.len, src.len);
-        @memcpy(dest[0..n], src[0..n]);
+    fn copy(target: []u8, len: *usize, source: []const u8) void {
+        const n = @min(target.len, source.len);
+        @memcpy(target[0..n], source[0..n]);
         len.* = n;
     }
 

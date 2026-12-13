@@ -1050,8 +1050,8 @@ const ByteRange = union(enum) {
         const spec = std.mem.trim(u8, value, " \t");
         if (!std.mem.startsWith(u8, spec, "bytes=")) return .ignore;
         const range = spec["bytes=".len..];
-        if (std.mem.indexOfScalar(u8, range, ',') != null) return .ignore;
-        const dash = std.mem.indexOfScalar(u8, range, '-') orelse return .ignore;
+        if (std.mem.findScalar(u8, range, ',') != null) return .ignore;
+        const dash = std.mem.findScalar(u8, range, '-') orelse return .ignore;
         const first = std.mem.trim(u8, range[0..dash], " \t");
         const last = std.mem.trim(u8, range[dash + 1 ..], " \t");
         if (first.len == 0 and last.len == 0) return .ignore;

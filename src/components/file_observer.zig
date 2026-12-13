@@ -450,7 +450,7 @@ pub const Observer = struct {
             // Unmaterialized atomic files never become public entries.
             if (pending.created and pending.cookie != 0) continue;
             const from = pending.action == .from_file or pending.action == .from_dir;
-            const target: Source = if (from) pending.source orelse .{ .root = pending.root, .path = pending.path } else .{ .root = pending.root, .path = pending.path };
+            const target: Source = if (from) (pending.source orelse .{ .root = pending.root, .path = pending.path }) else .{ .root = pending.root, .path = pending.path };
             const source: ?file_roots.SourceItem = if (!from and pending.source != null) .{ .root = self.host.root_at(self.host.ctx, pending.source.?.root), .rel = pending.source.?.path } else null;
             try self.host.notify_observed(self.host.ctx, @tagName(action), self.host.root_at(self.host.ctx, target.root), target.path, source);
         }

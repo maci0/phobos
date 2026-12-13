@@ -2514,7 +2514,7 @@ test "SqliteStore: open adds the history-order index to a plain namespace_store"
         defer _ = c.sqlite3_finalize(stmt);
         try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
         const sql = colTextRaw(stmt, 0) orelse return error.TestUnexpectedResult;
-        try testing.expect(std.mem.indexOf(u8, sql, "length(key)") != null);
+        try testing.expect(std.mem.find(u8, sql, "length(key)") != null);
     }
     // Reopen stays idempotent (IF NOT EXISTS): no duplicate-index error.
     s.deinit();
@@ -3406,7 +3406,7 @@ test "fuzz parseCreateTableColumns: backup CREATE TABLE text yields only owned i
             for (cols) |name| {
                 try testing.expect(name.len > 0);
                 try testing.expect(!SqliteStore.isTableConstraintKeyword(name));
-                try testing.expect(std.mem.indexOf(u8, buf[0..len], name) != null);
+                try testing.expect(std.mem.find(u8, buf[0..len], name) != null);
             }
             if (smith.value(bool)) {
                 var sql_buf: [256]u8 = undefined;

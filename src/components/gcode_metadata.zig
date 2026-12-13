@@ -206,9 +206,9 @@ fn detectSimplify3D(text: []const u8) ?SlicerInfo {
     return SlicerInfo{ .name = "Simplify3D", .version = "", .family = .simplify3d };
 }
 
-/// Match KISSlicer: `; KISSlicer` or `; KISSlicer <version>`
-fn detectKISSlicer(text: []const u8) ?SlicerInfo {
-    const prefix = "; KISSlicer";
+/// Match `; <Name>` or `; <Name> <Version>` (KISSlicer, ideaMaker): the
+/// version is the first token after the prefix, when present.
+fn detectPrefixedSlicer(text: []const u8, prefix: []const u8, name: []const u8) ?SlicerInfo {
     const idx = std.mem.find(u8, text, prefix) orelse return null;
     const start = idx + prefix.len;
     const line_end = scanLineEnd(text, start);
@@ -220,22 +220,17 @@ fn detectKISSlicer(text: []const u8) ?SlicerInfo {
             rest = rest[0..sp];
         }
     }
-    return SlicerInfo{ .name = "KISSlicer", .version = rest };
+    return SlicerInfo{ .name = name, .version = rest };
+}
+
+/// Match KISSlicer: `; KISSlicer` or `; KISSlicer <version>`
+fn detectKISSlicer(text: []const u8) ?SlicerInfo {
+    return detectPrefixedSlicer(text, "; KISSlicer", "KISSlicer");
 }
 
 /// Match IdeaMaker: `; ideaMaker` or `; ideaMaker <version>`
 fn detectIdeaMaker(text: []const u8) ?SlicerInfo {
-    const prefix = "; ideaMaker";
-    const idx = std.mem.find(u8, text, prefix) orelse return null;
-    const start = idx + prefix.len;
-    const line_end = scanLineEnd(text, start);
-    var rest = std.mem.trim(u8, text[start..line_end], " \t\r");
-    if (rest.len > 0) {
-        if (std.mem.findScalar(u8, rest, ' ')) |sp| {
-            rest = rest[0..sp];
-        }
-    }
-    return SlicerInfo{ .name = "ideaMaker", .version = rest };
+    return detectPrefixedSlicer(text, "; ideaMaker", "ideaMaker");
 }
 
 // --- Value parsers ---

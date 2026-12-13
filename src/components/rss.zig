@@ -218,10 +218,10 @@ fn transcodeDeclaredLatin1(alloc: std.mem.Allocator, xml: []const u8) !?[]u8 {
     if (!std.mem.startsWith(u8, decl, "<?xml")) return null;
     const enc_at = std.mem.find(u8, decl, "encoding") orelse return null;
     var rest = decl[enc_at + "encoding".len ..];
-    while (rest.len > 0 and std.mem.indexOfScalar(u8, " \t\r\n", rest[0]) != null) rest = rest[1..];
+    while (rest.len > 0 and std.ascii.isWhitespace(rest[0])) rest = rest[1..];
     if (rest.len == 0 or rest[0] != '=') return null;
     rest = rest[1..];
-    while (rest.len > 0 and std.mem.indexOfScalar(u8, " \t\r\n", rest[0]) != null) rest = rest[1..];
+    while (rest.len > 0 and std.ascii.isWhitespace(rest[0])) rest = rest[1..];
     if (rest.len < 2 or (rest[0] != '"' and rest[0] != '\'')) return null;
     const quote = rest[0];
     const name_end = std.mem.findScalarPos(u8, rest, 1, quote) orelse return null;

@@ -401,7 +401,7 @@ fn gitFetch(io: ?std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ctx: ?
 fn gitRefSafe(ref: []const u8) bool {
     if (ref.len == 0 or ref[0] == '-') return false;
     for (ref) |c| if (c <= ' ' or c == ':' or c == '~' or c == '^') return false;
-    if (std.mem.indexOf(u8, ref, "..") != null) return false;
+    if (std.mem.find(u8, ref, "..") != null) return false;
     return true;
 }
 
@@ -537,8 +537,8 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
                                 continue;
                             }
                             const entry = porcelainEntry(field) orelse continue;
-                            if (std.mem.indexOfScalar(u8, entry.prefix, 'R') != null or
-                                std.mem.indexOfScalar(u8, entry.prefix, 'C') != null) rename_src_pending = true;
+                            if (std.mem.findScalar(u8, entry.prefix, 'R') != null or
+                                std.mem.findScalar(u8, entry.prefix, 'C') != null) rename_src_pending = true;
                             if (std.mem.eql(u8, entry.prefix, "M")) {
                                 try appendPyListItem(alloc, &modified, entry.name);
                             } else if (std.mem.eql(u8, entry.prefix, "??") and isSourceFile(entry.name)) {

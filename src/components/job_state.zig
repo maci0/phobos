@@ -105,7 +105,7 @@ pub const JobStateCtx = struct {
         const state_val = self.last_print_stats.get("state") orelse return;
         if (state_val != .string) return;
         const state = state_val.string;
-        if (!std.mem.eql(u8, state, "printing") and !std.mem.eql(u8, state, "paused")) return;
+        if (!isActiveState(state)) return;
 
         self.last_print_stats.getPtr("state").?.* = .{ .string = "error" };
         self.active.store(false, .release);
@@ -166,7 +166,7 @@ pub const JobStateCtx = struct {
         self.lock();
         self.last_print_stats = new_ps;
         self.active_arena = next_arena;
-        self.active.store(std.mem.eql(u8, new_state_str, "printing") or std.mem.eql(u8, new_state_str, "paused"), .release);
+        self.active.store(isActiveState(new_state_str), .release);
         self.unlock();
 
         // Mirrors job_state.py _status_update, including standby events.
@@ -254,6 +254,13 @@ fn checkResumed(prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) bool {
         else => return false,
     };
     return prev_dur < new_dur;
+}
+
+/// True while `state` is printing or paused (a live job). Named for the
+/// `print_stats.state` strings, not JobEvent names ("printing" parses to
+/// no event).
+pub fn isActiveState(state: []const u8) bool {
+    return std.mem.eql(u8, state, "printing") or std.mem.eql(u8, state, "paused");
 }
 
 fn checkIdle(state: []const u8) bool {
@@ -417,7 +424,7 @@ test "fuzz isActive: arbitrary state string never crashes" {
                 js.statusUpdate(.{ .object = initial });
             }
             const s: []const u8 = &sbuf;
-            try testing.expectEqual(std.mem.eql(u8, s, "printing") or std.mem.eql(u8, s, "paused"), js.isActive());
+            try testing.expectEqual(isActiveState(s), js.isActive());
         }
     }.run, .{});
 }
@@ -705,7 +712,7 @@ test "fuzz job_state statusUpdate" {
             const ps_val = std.json.Value{ .object = ps_map };
             js.statusUpdate(ps_val);
             try testing.expectEqualStrings(to, js.getLastStats().get("state").?.string);
-            try testing.expectEqual(std.mem.eql(u8, to, "printing") or std.mem.eql(u8, to, "paused"), js.isActive());
+            try testing.expectEqual(isActiveState(to), js.isActive());
             if (!std.mem.eql(u8, last, to) and !std.mem.eql(u8, to, "printing")) {
                 try testing.expectEqual(JobEvent.fromString(to).?, js.getLastEvent());
             }
@@ -775,7 +782,7 @@ test "fuzz handleDisconnect" {
         js.statusUpdate(.{ .object = ps });
         const event_before = js.getLastEvent();
         js.handleDisconnect();
-        const was_active = std.mem.eql(u8, s, "printing") or std.mem.eql(u8, s, "paused");
+        const was_active = isActiveState(s);
         try testing.expectEqualStrings(if (was_active) "error" else s, js.getLastStats().get("state").?.string);
         try testing.expectEqual(if (was_active) JobEvent.@"error" else event_before, js.getLastEvent());
         try testing.expect(!js.isActive());
