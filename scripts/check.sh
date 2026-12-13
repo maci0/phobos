@@ -186,8 +186,10 @@ step_start "timing scripts build the shipped mode"
 TIMING_SCRIPTS=(scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh)
 # common.sh is the shared helper every timing script sources; it builds
 # nothing itself (callers pin the mode), so it is non-building by role.
-TIMING_NON_BUILDING=(tools/perf_harness/common.sh tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh)
-mapfile -t DISCOVERED_TIMING < <(rg -l -i -g '*.sh' -g '!.scratch/**' -g '!vendor/**' -g '!zig-out/**' -g '!scripts/check.sh' -- 'common\.sh|vegeta|perf (record|report)' . 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort -u || true)
+# Python timing helpers (report/plot/metrics) likewise build nothing:
+# they format vegeta output captured by a pinned shell script.
+TIMING_NON_BUILDING=(tools/perf_harness/common.sh tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh tools/perf_harness/report.py tools/perf_harness/plot_perf.py tools/perf_harness/tests/test_metrics.py tools/perf_harness/tests/test_plot_perf.py)
+mapfile -t DISCOVERED_TIMING < <(rg -l -i -g '*.sh' -g '*.py' -g '!.scratch/**' -g '!vendor/**' -g '!zig-out/**' -g '!scripts/check.sh' -- 'common\.sh|vegeta|perf (record|report)' . 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort -u || true)
 (( ${#DISCOVERED_TIMING[@]} > 0 )) || fail "timing-scripts: no scripts discovered via rg (common.sh/vegeta/perf); refusing to pass over an empty list."
 for discovered in "${DISCOVERED_TIMING[@]}"; do
     case " ${TIMING_SCRIPTS[*]} ${TIMING_NON_BUILDING[*]} " in
@@ -329,18 +331,22 @@ fi
 
 step_start "every artifact compiles in the unoptimized edit-loop mode"
 # The edit loop builds Debug; an artifact only the optimized graph
-# compiles (local-time-probe is not a default install) would break
-# there first, on the next person's machine. Compile it in Debug from
-# the build graph (not a hand-kept probe list): the step name is the
-# build.zig step, so a renamed/removed step fails here by name.
-# Compile-only (--test-no-exec equivalent for build steps: no run, no
-# install into zig-out/; --prefix names the scratch output).
-zig build local-time-probe --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-probe
-# Compile-only twin of the test step for the whole test module (incl.
-# the probe path input above): a break only the edit loop's Debug
-# compile hits must fail here, not on the next person's machine.
-# --prefix names a fresh scratch dir asserted empty below, so this
-# step installing anything (its contract is install-nothing) fails.
+# compiles (both probes are not default installs) would break there
+# first, on the next person's machine. One graph step (compile-all in
+# build.zig) depends on every artifact's compile step, so a new
+# artifact joins by construction; a renamed/removed step fails here
+# by name. No run, no install into zig-out/ (--prefix is scratch).
+rm -rf -- .scratch/debug-compile-all
+mkdir -p -- .scratch/debug-compile-all
+zig build compile-all --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-compile-all
+# compile-all installs exactly the default deliverable; the probes
+# and test binary are compile-only inputs (their compile steps, not
+# install wrappers, are its dependencies), so anything beyond phobos
+# here means an artifact leaked onto the default install.
+compile_all_installed=$(cd .scratch/debug-compile-all && find . -type f | LC_ALL=C sort)
+[[ $compile_all_installed == './bin/phobos' ]] || fail "compile-all installed unexpected files: $compile_all_installed (expected exactly ./bin/phobos)"
+# test-check contract stays pinned separately (compile-only, installs
+# nothing into a fresh empty prefix).
 rm -rf -- .scratch/debug-test-check
 mkdir -p -- .scratch/debug-test-check
 zig build test-check --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/debug-test-check
@@ -933,12 +939,10 @@ done
 unset -f lane_level
 
 step_start "every artifact compiles in Debug (float-abi probe included)"
-# The float-abi probe is off the default target (only the release matrix
-# builds it, in ReleaseFast); compile it here in Debug too so an error
-# only that mode hits reaches this gate, not the next edit loop. The
-# probe binary itself runs only on a matching native target, so this
-# step compiles (builds) it and does not execute it.
-zig build --seed=0 --cache-dir .scratch/zig-cache float-abi-probe -Doptimize=Debug --prefix .scratch/ci-float-probe
+# compile-all above already compiled every artifact (probes and test
+# binary included) in Debug; the float-abi probe binary itself runs
+# only on a matching native target, so no run here. This block only
+# stages the fresh prefix the API-dump + install-set checks below read.
 rm -rf -- .scratch/ci-coverage-build
 mkdir -p -- .scratch/ci-coverage-build
 zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/ci-coverage-build

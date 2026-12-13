@@ -140,13 +140,27 @@ pub fn build(b: *std.Build) void {
     test_opts.addOption([]const u8, "phobos_version", @import("build.zig.zon").version);
     test_opts.addOptionPath("local_time_probe", timezone_probe.getEmittedBin());
     const unit = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = if (test_filter) |filter| &.{filter} else &.{} });
-    // Compile-only twin of the test step: same module (incl. the
-    // local-time-probe path input), built but never run or installed.
-    // A caller needing a compile check without spending the test run
-    // (and without overwriting zig-out/) names this step; `test`
-    // stays the run-one-test path on both sides of this split.
-    const unit_check = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = &.{} });
-    b.step("test-check", "Compile the test binary without running it (installs nothing)").dependOn(&unit_check.step);
+    // Compile-only twin of the test step over the same artifact
+    // (incl. the local-time-probe path input), built but never run
+    // or installed. Sharing `unit` (not a second addTest) avoids a
+    // cold full recompile+relink of the whole module when a filter
+    // makes the twin's key diverge. A caller needing a compile check
+    // without spending the test run (and without overwriting
+    // zig-out/) names this step; `test` stays the run-one-test path
+    // on both sides of this split.
+    b.step("test-check", "Compile the test binary without running it (installs nothing)").dependOn(&unit.step);
+    // Graph-wide compile check for the unoptimized edit-loop mode:
+    // depends on the default install (phobos) and every off-default
+    // artifact's compile step (both probes, test binary) so a new
+    // artifact joins by construction here instead of by a hand-kept
+    // list in scripts/check.sh. Probe compile steps (not their
+    // install wrappers) keep compile-all install-nothing beyond the
+    // default deliverable under --prefix.
+    const compile_all = b.step("compile-all", "Compile every artifact in the current mode (probes and test binary included)");
+    compile_all.dependOn(b.getInstallStep());
+    compile_all.dependOn(&float_probe.step);
+    compile_all.dependOn(&timezone_probe.step);
+    compile_all.dependOn(&unit.step);
     const run_unit = b.addRunArtifact(unit);
     if (test_filter != null) {
         // The filter is baked into the test binary at compile time, so
