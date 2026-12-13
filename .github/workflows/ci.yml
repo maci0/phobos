@@ -18,6 +18,11 @@ env:
   LC_ALL: C
   TZ: UTC
 
+# One group per ref: a PR run (refs/pull/N/merge) and the main push
+# run for the same tree use different refs, so neither cancels the
+# other — the same commit can be gated twice (PR, then main). That
+# duplication is the cost of branch protection on both; superseded
+# runs of the same ref are cancelled instead.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -132,13 +137,73 @@ jobs:
             # visible. --seed is a `zig build` flag (zig test rejects
             # it), so hermeticity here is the .scratch caches alone.
             zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl -mcpu=baseline -O ReleaseFast --test-no-exec -femit-bin=.scratch/lane-testbin "$lane_test" 2>&1 | tee -a .scratch/tests.log
-            .scratch/lane-testbin 2>&1 | tee -a .scratch/tests.log
+            lane_log=$(mktemp .scratch/lane-log.XXXXXX)
+            .scratch/lane-testbin 2>&1 | tee "$lane_log"
+            cat "$lane_log" >> .scratch/tests.log
+            # A lane binary that collected zero tests exits 0 printing
+            # "All 0 tests passed." (verified locally), so an exit code
+            # alone cannot prove the lanes ran. Count the runner's
+            # per-test lines and fail on zero; print the skip count so
+            # a skipped lane test is named, not buried in the log.
+            lane_ran=$(grep -Ec '^[0-9]+/[0-9]+ ' "$lane_log" || true)
+            lane_skips=$(grep -c 'SKIP ' "$lane_log" || true)
+            [[ $lane_ran =~ ^[0-9]+$ ]] || lane_ran=0
+            [[ $lane_skips =~ ^[0-9]+$ ]] || lane_skips=0
+            echo "ci: lane $lane_test (baseline width): $lane_ran test(s) reported, $lane_skips skip(s) (detail in .scratch/tests.log)"
+            if (( lane_skips > 0 )); then
+              grep 'SKIP ' "$lane_log" || true
+            fi
+            rm -f -- "$lane_log"
+            (( lane_ran >= 1 )) || { echo "ci: error: lane $lane_test ran $lane_ran tests at baseline width; refusing a zero-test pass (tests may have been lost from the lane binary)" >&2; exit 1; }
           done
+      # Say which legs skip the lane step instead of leaving four
+      # matrices silently without it: baseline lanes run only above.
+      - if: "${{ !(startsWith(matrix.runner, 'ubuntu-24.04') && matrix.runner != 'ubuntu-24.04-arm' && matrix.mode == 'ReleaseFast') }}"
+        name: JSON lanes at shipped baseline width (not this leg)
+        run: "echo ci: baseline-width lane step skipped for runner=${{ matrix.runner }} mode=${{ matrix.mode }}; it runs only in the ubuntu-24.04 ReleaseFast leg"
+      # Tabulate the saved log into one row per reported test so the
+      # upload carries per-test results (status + skip reason) that
+      # survive the run, not only exit codes in a terse stream. Zig's
+      # test runner emits no per-test durations (an unknown flag
+      # panics), so rows are name+status from the runner's own lines:
+      # "N/total <name>...OK|SKIP ...|FAIL", plus summary/skip counts.
+      # Fail closed on a log with no rows or no summary: a run that
+      # produced neither must not upload an empty verdict. Runs
+      # always() so a failed suite still uploads its evidence; the
+      # step fails the job only on an unparseable log, which a failed
+      # suite's log is not (its rows and summary are still present).
+      - if: always()
+        name: Tabulate per-test results from test log
+        run: |
+          python3 - ".scratch/tests.log" ".scratch/test-results.tsv" <<'PY'
+          import re, sys
+          src, dst = sys.argv[1], sys.argv[2]
+          try:
+              text = open(src, encoding="utf-8", errors="replace").read()
+          except OSError as exc:
+              print(f"ci: error: cannot read {src}: {exc}. Failing closed.", file=sys.stderr)
+              sys.exit(1)
+          row = re.compile(r"^(\d+)/(\d+) (.+?)\.\.\.(OK|SKIP(?:\s+.*)?|FAIL.*)$", re.M)
+          rows = [(m.group(3).strip(), m.group(4).strip()) for m in row.finditer(text)]
+          summary = re.search(r"(\d+) passed; (\d+) skipped; (\d+) failed\.", text)
+          skips = [n for n, s in rows if s.startswith("SKIP")]
+          if not rows or summary is None:
+              print(f"ci: error: {src} has {len(rows)} per-test rows and summary={'yes' if summary else 'no'}; cannot prove a tabulated verdict. Failing closed.", file=sys.stderr)
+              sys.exit(1)
+          with open(dst, "w", encoding="utf-8") as fh:
+              fh.write("# per-test results tabulated from " + src + ": name<TAB>status (skip reason retained)\n")
+              for name, status in rows:
+                  fh.write(f"{name}\t{status}\n")
+              fh.write(f"# summary passed={summary.group(1)} skipped={summary.group(2)} failed={summary.group(3)} rows={len(rows)}\n")
+          print(f"ci: tabulated {len(rows)} test(s) from {src}: {summary.group(1)} passed, {summary.group(2)} skipped, {summary.group(3)} failed; skipped: {skips or 'none (in rows)'}")
+          PY
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tests-${{ matrix.runner }}-${{ matrix.mode }}
-          path: .scratch/tests.log
+          path: |
+            .scratch/tests.log
+            .scratch/test-results.tsv
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

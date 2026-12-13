@@ -244,7 +244,16 @@ zig fmt --check build.zig.zon "${ZIG_FILES[@]}"
 step_start "zig test build.zig (build-policy tests)"
 # --seed is a `zig build` flag only (0.17.1 `zig test` rejects it); the
 # hermetic cache-dir is the reproducibility pin that applies here.
-zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target native-native-musl build.zig
+policy_log=".scratch/ci-policy-test.log"
+mkdir -p -- .scratch
+zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target native-native-musl build.zig 2>&1 | tee "$policy_log"
+policy_ran=$(grep -Ec '^[0-9]+/[0-9]+ ' "$policy_log" || true)
+[[ $policy_ran =~ ^[0-9]+$ ]] || policy_ran=0
+echo "check.sh: build-policy tests reported: $policy_ran (log: $policy_log)"
+# A zero-test zig test exits 0 printing "All 0 tests passed." — prove
+# the declared build-policy tests actually ran instead of trusting the
+# exit code alone.
+(( policy_ran >= 1 )) || fail "zig test build.zig reported $policy_ran test(s); refusing a zero-test pass (build-policy tests may have been lost)"
 
 step_start "every artifact compiles in the unoptimized edit-loop mode"
 # The edit loop builds Debug; an artifact only the optimized graph

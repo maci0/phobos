@@ -142,6 +142,11 @@ if ! grep -E '^[0-9]+ passed; [0-9]+ skipped; [0-9]+ failed\.' "$log"; then
     echo "test.sh: warning: no runner summary line in $log (see the strict-mode check below)" >&2
 fi
 grep -E '^.*SKIP ' "$log" || echo "test.sh: no SKIP lines in $log"
+# Name the count outside strict mode too, so a local run never passes
+# with skips visible only as buried log lines.
+skip_lines=$(grep -c 'SKIP ' "$log" || true)
+[[ $skip_lines =~ ^[0-9]+$ ]] || skip_lines=0
+echo "test.sh: $skip_lines SKIP line(s) in $log (strict=$strict; real-Klippy skips are the only ones strict mode allows)"
 if (( strict )); then
     # Fail closed: no summary line means the runner's own count is missing
     # (e.g. its wording changed in a toolchain upgrade), so a green exit
@@ -151,6 +156,12 @@ if (( strict )); then
         rc=1
     fi
     skipped=$(grep -Eo '[0-9]+ skipped' "$log" | tail -1 | awk '{print $1}' || true)
+    # A zero-test run also prints a well-formed summary ("0 passed; 0
+    # skipped; 0 failed.") and exits 0, so require at least one passed
+    # test in strict mode: a binary that lost its tests must fail here,
+    # not pass as an empty gate.
+    passed_count=$(grep -Eo '^[0-9]+ passed' "$log" | tail -1 | awk '{print $1}' || true)
+    [[ $passed_count =~ ^[0-9]+$ && $passed_count -ge 1 ]] || { echo "test.sh: error: runner reports ${passed_count:-no} passed test(s) in $log; refusing a zero-test pass in strict mode." >&2; rc=1; }
     klippy_skips=$(grep -c 'SKIP real Klippy test' "$log" || true)
     [[ $klippy_skips =~ ^[0-9]+$ ]] || klippy_skips=0
     # grep -c prints 0 but exits 1 when the log is missing/unreadable only
