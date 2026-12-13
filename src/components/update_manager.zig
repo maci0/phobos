@@ -514,14 +514,29 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
             var modified: std.ArrayList(u8) = .empty;
             var untracked: std.ArrayList(u8) = .empty;
             if (at_top) {
-                if (gitRun(live_io, alloc, src.repo_path, &.{ "status", "--porcelain" }, git_local_timeout_s, ctx)) |porcelain| {
+                if (gitRun(live_io, alloc, src.repo_path, &.{ "status", "--porcelain", "-z" }, git_local_timeout_s, ctx)) |porcelain| {
                     defer alloc.free(porcelain.stdout);
                     defer alloc.free(porcelain.stderr);
                     repo_detected = porcelain.term == .exited and porcelain.term.exited == 0;
                     if (repo_detected) {
-                        var lines = std.mem.splitScalar(u8, porcelain.stdout, '\n');
-                        while (lines.next()) |line| {
-                            const entry = porcelainEntry(line) orelse continue;
+                        // -z: NUL-terminated fields with raw (unquoted) names.
+                        // Plain porcelain C-quotes non-ASCII/control names
+                        // ("caf\303\251.py"), which mangled the reported
+                        // names and hid untracked café.py source files from
+                        // isSourceFile (extension ".py\"" != ".py").
+                        var fields = std.mem.splitScalar(u8, porcelain.stdout, 0);
+                        var rename_src_pending = false;
+                        while (fields.next()) |field| {
+                            if (field.len == 0) continue;
+                            // A rename/copy entry's source path follows as
+                            // its own NUL field; it carries no XY prefix.
+                            if (rename_src_pending) {
+                                rename_src_pending = false;
+                                continue;
+                            }
+                            const entry = porcelainEntry(field) orelse continue;
+                            if (std.mem.indexOfScalar(u8, entry.prefix, 'R') != null or
+                                std.mem.indexOfScalar(u8, entry.prefix, 'C') != null) rename_src_pending = true;
                             if (std.mem.eql(u8, entry.prefix, "M")) {
                                 try appendPyListItem(alloc, &modified, entry.name);
                             } else if (std.mem.eql(u8, entry.prefix, "??") and isSourceFile(entry.name)) {
@@ -628,8 +643,9 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
     return .{ .object = obj };
 }
 
-/// One `git status --porcelain` line split like GitRepo._update_repo_status:
-/// whitespace-separated status prefix, then the stripped file name.
+/// One `git status --porcelain -z` field split like
+/// GitRepo._update_repo_status: whitespace-separated status prefix, then
+/// the stripped file name.
 fn porcelainEntry(line: []const u8) ?struct { prefix: []const u8, name: []const u8 } {
     const trimmed = std.mem.trim(u8, line, " \t\r");
     const gap = std.mem.findAny(u8, trimmed, " \t") orelse return null;
@@ -2415,6 +2431,15 @@ test "buildGitStatus marks dirty, detached and diverged repos invalid as Moonrak
     try testing.expectEqual(false, untracked.get("pristine").?.bool);
     try expectOnlyString(untracked.get("anomalies").?, "Repo has untracked source files: ['new.py']");
     try repo.tmp.dir.deleteFile(testing.io, "new.py");
+
+    // Non-ASCII names arrive raw under -z, not C-quoted
+    // ("caf\303\251.py"): the untracked-source check must still see the
+    // .py extension, and the reported name must be the real one.
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "caf\u{e9}.py", .data = "" });
+    const untracked_utf8 = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(false, untracked_utf8.get("pristine").?.bool);
+    try expectOnlyString(untracked_utf8.get("anomalies").?, "Repo has untracked source files: ['caf\u{e9}.py']");
+    try repo.tmp.dir.deleteFile(testing.io, "caf\u{e9}.py");
 
     // A modified tracked file makes the repo dirty and invalid.
     try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked.py", .data = "b\n" });
