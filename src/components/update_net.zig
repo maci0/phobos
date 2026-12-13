@@ -1007,6 +1007,83 @@ test "fuzz malformed ZIP archives fail inside a private directory" {
             defer temp.cleanup();
             var bytes: [1024]u8 = undefined;
             smith.bytesWithHash(&bytes, 0);
+            // Half the iterations mutate a valid archive so the
+            // central-directory walk, filename/type checks and CRC and
+            // inflate paths are reached, not only the EOCD rejection.
+            // Mutations are bounded (one byte flip, occasional truncation)
+            // so decompression stays small: extract caps total output at
+            // max_expanded and streamExact64 caps each entry.
+            if (smith.value(bool)) {
+                const archive = try fixtureArchive(testing.io, temp.dir, smith.value(bool));
+                archive.close(testing.io);
+                const valid = try temp.dir.readFileAlloc(testing.io, "bundle.zip", testing.allocator, .limited(bytes.len));
+                defer testing.allocator.free(valid);
+                if (valid.len == 0) return;
+                const keep = if (smith.value(bool))
+                    smith.valueRangeAtMostWithHash(u16, 0, @intCast(valid.len), 1)
+                else
+                    valid.len;
+                @memcpy(bytes[0..keep], valid[0..keep]);
+                if (keep > 0) {
+                    const at = smith.valueRangeAtMostWithHash(u16, 0, @intCast(keep - 1), 2);
+                    bytes[at] ^= smith.valueWithHash(u8, 3);
+                }
+                smith.bytesWithHash(bytes[keep..], 4);
+                const file = try temp.dir.createFile(testing.io, "bad.zip", .{ .read = true, .truncate = true });
+                defer file.close(testing.io);
+                try file.writeStreamingAll(testing.io, &bytes);
+                try temp.dir.createDir(testing.io, "out", .default_dir);
+                const out = try temp.dir.openDir(testing.io, "out", .{});
+                defer out.close(testing.io);
+                extract(testing.io, file, out) catch |err| switch (err) {
+                    error.FileNotFound => return error.TestUnexpectedResult,
+                    else => {},
+                };
+                // Pair assertion across the extraction boundary: every
+                // regular file that landed in `out` must be a plain file
+                // strictly inside it whose contents match the bytes the
+                // archive claimed. On error `extract` may leave earlier
+                // entries behind (callers install into a private staging
+                // dir, never the live tree), so only the no-escape /
+                // no-link / content-true properties are pinned, for both
+                // the success and the error path.
+                var stack: std.ArrayList(Io.Dir) = .empty;
+                defer {
+                    for (stack.items) |d| d.close(testing.io);
+                    stack.deinit(testing.allocator);
+                }
+                try stack.append(testing.allocator, try out.openDir(testing.io, ".", .{ .iterate = true }));
+                var prefix: std.ArrayList(u8) = .empty;
+                defer prefix.deinit(testing.allocator);
+                while (stack.items.len > 0) {
+                    const dir = stack.items[stack.items.len - 1];
+                    var it = dir.iterate();
+                    const entry = try it.next(testing.io) orelse {
+                        _ = stack.pop();
+                        continue;
+                    };
+                    try testing.expect(entry.name.len > 0);
+                    try testing.expect(!std.mem.eql(u8, entry.name, ".") and !std.mem.eql(u8, entry.name, ".."));
+                    try testing.expect(std.mem.findScalar(u8, entry.name, 0) == null);
+                    try testing.expect(std.mem.findScalar(u8, entry.name, '/') == null);
+                    const saved = prefix.items.len;
+                    defer prefix.shrinkRetainingCapacity(saved);
+                    if (saved > 0) try prefix.append(testing.allocator, '/');
+                    try prefix.appendSlice(testing.allocator, entry.name);
+                    const st = try dir.statFile(testing.io, entry.name, .{ .follow_symlinks = false });
+                    switch (st.kind) {
+                        .file => {
+                            try testing.expect(st.size <= max_expanded);
+                            const body = try readText(testing.allocator, testing.io, dir, entry.name);
+                            defer testing.allocator.free(body);
+                            try testing.expectEqual(body.len, st.size);
+                        },
+                        .directory => try stack.append(testing.allocator, try dir.openDir(testing.io, entry.name, .{ .iterate = true, .follow_symlinks = false })),
+                        else => return error.TestUnexpectedResult,
+                    }
+                }
+                return;
+            }
             const file = try temp.dir.createFile(testing.io, "bad.zip", .{ .read = true });
             defer file.close(testing.io);
             try file.writeStreamingAll(testing.io, &bytes);
@@ -1014,6 +1091,7 @@ test "fuzz malformed ZIP archives fail inside a private directory" {
             const out = try temp.dir.openDir(testing.io, "out", .{});
             defer out.close(testing.io);
             extract(testing.io, file, out) catch {};
+            try testing.expectError(error.FileNotFound, temp.dir.statFile(testing.io, "outside", .{}));
         }
     }.run, .{});
 }

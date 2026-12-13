@@ -1370,6 +1370,14 @@ pub fn isFileServePath(path: []const u8) bool {
     return true;
 }
 
+/// Percent-decode a file-serve sub-path exactly as `handleFileServe` does
+/// (literal '+' preserved; decoded bytes must be valid UTF-8). Exposed for
+/// the file_manager containment fuzz harness so the decode step itself --
+/// not only `resolveRequestPath` -- is exercised against untrusted bytes.
+pub fn decodeFileServePathForTest(alloc: std.mem.Allocator, encoded: []const u8) ![]const u8 {
+    return decodeUriPart(alloc, encoded, false);
+}
+
 /// Serve GET (download) / DELETE for /server/files/<root>/<path...>.
 fn handleFileServe(
     srv: *Server,

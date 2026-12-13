@@ -4012,6 +4012,55 @@ test "fuzz resolveRequestPath: abs always inside root or rejected" {
     }.run, .{});
 }
 
+test "fuzz decode file-serve path: accepted paths stay inside the root" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [96]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const n = 1 + (@as(usize, buf[0]) % 80);
+
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+
+            // Structure-aware-ish: a fixed literal prefix the file-serve
+            // handler strips, then fuzzed raw bytes (percent escapes,
+            // NULs, slashes, dots, invalid UTF-8). The decoded value
+            // must either be rejected or stay inside the registered root.
+            const roots = [_]Root{.{ .name = "gcodes", .path = "/srv/gcodes", .full_access = true }};
+            var ctx = FileCtx{ .gpa = a, .roots = &roots, .bus = null };
+
+            const alphabet = "ab/.%0g+_";
+            var path_buf: [128]u8 = undefined;
+            const prefix = "gcodes/";
+            @memcpy(path_buf[0..prefix.len], prefix);
+            var len: usize = prefix.len;
+            for (buf[0..n]) |b| {
+                path_buf[len] = alphabet[b % alphabet.len];
+                len += 1;
+            }
+            const request_path = path_buf[0..len];
+
+            const http = @import("../transport/http.zig");
+            const decoded = http.decodeFileServePathForTest(a, request_path) catch return;
+            try testing.expect(std.unicode.utf8ValidateSlice(decoded));
+            try testing.expect(std.mem.findScalar(u8, decoded, 0) == null);
+            if (resolveRequestPath(&ctx, a, decoded)) |r| {
+                try testing.expect(std.mem.startsWith(u8, r.abs, "/srv/gcodes"));
+                if (r.abs.len > "/srv/gcodes".len) {
+                    try testing.expectEqual(@as(u8, '/'), r.abs["/srv/gcodes".len]);
+                }
+                try testing.expect(std.mem.findScalar(u8, r.rel, 0) == null);
+                var it = std.mem.splitScalar(u8, r.rel, '/');
+                while (it.next()) |seg| try testing.expect(!std.mem.eql(u8, seg, ".."));
+            } else |err| switch (err) {
+                error.Forbidden => {},
+                else => return err,
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz handlers: arbitrary params never crash" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
