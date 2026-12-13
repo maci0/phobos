@@ -619,7 +619,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         // passes; safe methods and preflight are unaffected.
         switch (req.head.method) {
             .POST, .PUT, .DELETE, .PATCH => {
-                if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth)) {
+                if (!originAllowedMode(srv.cors_domains, creds.origin, creds.host, srv.auth, false)) {
                     req.head.expect = null;
                     const eb = try errorBody(alloc, 403, "Cross origin requests not allowed");
                     req.respond(eb, .{ .status = .forbidden, .extra_headers = headers, .keep_alive = false }) catch {};
@@ -1022,11 +1022,15 @@ test "fuzz WebSocket preparation respects capacity across removals" {
 /// origin, or one whose host[:port] equals the Host header, is allowed;
 /// otherwise CORS patterns or trusted Origin IPs must allow it.
 fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx) bool {
+    return originAllowedMode(cors_domains, origin, host, auth, true);
+}
+
+fn originAllowedMode(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     const o = origin orelse return true;
     const rest = if (std.mem.find(u8, o, "://")) |i| o[i + 3 ..] else o;
     const netloc = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
     if (host) |h| if (std.ascii.eqlIgnoreCase(netloc, h)) return true;
-    return corsOriginAllowed(cors_domains, o, auth);
+    return corsOriginAllowedInternal(cors_domains, o, auth, allow_wildcard);
 }
 
 /// Parsed single `Range: bytes=` request: `.satisfiable(start, end_incl)`,
@@ -1177,10 +1181,17 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
 /// any; `*.example.com` matches subdomains; otherwise an exact origin or host match.
 /// A nonempty list also enables the trusted-Origin-IP fallback.
 fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx) bool {
+    return corsOriginAllowedInternal(cors_domains, origin, auth, true);
+}
+
+fn corsOriginAllowedInternal(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     if (origin.len == 0) return false;
     const host = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
     for (cors_domains) |d| {
-        if (std.mem.eql(u8, d, "*")) return true;
+        if (std.mem.eql(u8, d, "*")) {
+            if (allow_wildcard) return true;
+            continue;
+        }
         if (std.mem.eql(u8, d, origin)) return true;
         if (std.mem.eql(u8, d, host)) return true;
         if (std.mem.startsWith(u8, d, "*.") and std.mem.endsWith(u8, host, d[1..])) return true;

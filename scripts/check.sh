@@ -176,7 +176,9 @@ step_start "timing scripts build the shipped mode"
 # invokes "${ZIG:-zig}" / "$ZIG" (uppercase), which a lowercase-only
 # `zig.*build` pattern misses entirely (zero lines read, gate green).
 TIMING_SCRIPTS=(scripts/measure-memory.sh tools/perf_harness/bench_local.sh tools/perf_harness/profile.sh)
-TIMING_NON_BUILDING=(tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh)
+# common.sh is the shared helper every timing script sources; it builds
+# nothing itself (callers pin the mode), so it is non-building by role.
+TIMING_NON_BUILDING=(tools/perf_harness/common.sh tools/perf_harness/loadtest.sh tools/perf_harness/compare.sh scripts/install-vegeta.sh tools/perf_harness/tests/smoke.sh tools/perf_harness/tests/cleanup_failure.sh examples/backup-offdevice.sh)
 mapfile -t DISCOVERED_TIMING < <(rg -l -i -g '*.sh' -g '!.scratch/**' -g '!vendor/**' -g '!zig-out/**' -g '!scripts/check.sh' -- 'common\.sh|vegeta|perf (record|report)' . 2>/dev/null | sed 's|^\./||' | LC_ALL=C sort -u || true)
 (( ${#DISCOVERED_TIMING[@]} > 0 )) || fail "timing-scripts: no scripts discovered via rg (common.sh/vegeta/perf); refusing to pass over an empty list."
 for discovered in "${DISCOVERED_TIMING[@]}"; do
@@ -188,7 +190,9 @@ done
 for script in "${TIMING_NON_BUILDING[@]}"; do
     # Non-building measurers must keep building nothing: a build line
     # appearing here measures whatever mode it happens to pick.
-    if rg -qi -- '(zig|ZIG)[^#\n]*build' "$script"; then
+    # Comment lines are prose, not invocations (the helper's own header
+    # mentions `zig build` in passing), so they do not count.
+    if rg -ni -- '(zig|ZIG)[^#\n]*build' "$script" | grep -v '^[0-9]*:[[:space:]]*#' | grep -v 'build\.zig\.zon'; then
         fail "$script is classified non-building but contains a build line; pin -Doptimize=ReleaseFast and move it to TIMING_SCRIPTS"
     fi
 done

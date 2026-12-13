@@ -393,13 +393,15 @@ fn gitFetch(io: ?std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ctx: ?
 }
 
 /// A git revision/branch/ref value is safe to pass as a bare argv word only
-/// when it cannot be parsed as an option and contains no whitespace or
-/// control bytes. Config (`primary_branch`), live repo output
+/// when it cannot be parsed as an option and contains no whitespace/control
+/// bytes, no `..` range (rev-range/pathspec split), and no `:`/`~`/`^`
+/// rev:path/ancestor syntax. Config (`primary_branch`), live repo output
 /// (`symbolic-ref`), and rollback refs flow here; a leading `-` would
 /// otherwise turn the word into a git option.
 fn gitRefSafe(ref: []const u8) bool {
     if (ref.len == 0 or ref[0] == '-') return false;
-    for (ref) |c| if (c <= ' ') return false;
+    for (ref) |c| if (c <= ' ' or c == ':' or c == '~' or c == '^') return false;
+    if (std.mem.indexOf(u8, ref, "..") != null) return false;
     return true;
 }
 
@@ -485,9 +487,9 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
 
             // remote_version: git describe --tags origin/<branch> --always
             const remote_ref = try alloc.print("origin/{s}", .{branch});
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--tags", remote_ref, "--always" }, ctx)) |rv| {
+            if (gitRefSafe(remote_ref)) if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--tags", remote_ref, "--always" }, ctx)) |rv| {
                 remote_version = rv;
-            }
+            };
 
             // current_hash: git rev-parse HEAD (probed output reused when known)
             if (known_head) |ch| {
@@ -497,9 +499,9 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
             }
 
             // remote_hash: git rev-parse origin/<branch>
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", remote_ref }, ctx)) |rh| {
+            if (gitRefSafe(remote_ref)) if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", remote_ref }, ctx)) |rh| {
                 remote_hash = rh;
-            }
+            };
 
             // Moonraker detects a repo only by the `.git` entry at the
             // configured path itself: an empty prefix means it is the work
@@ -3069,6 +3071,15 @@ test "gitRefSafe rejects option-like and whitespace refs" {
     try testing.expect(gitRefSafe("main"));
     try testing.expect(gitRefSafe("origin/1.4.2"));
     try testing.expect(gitRefSafe("HEAD"));
+    // A ref containing `..`/`:`/`~`/`^` splits into rev ranges, rev:path,
+    // or ancestor syntax. Refused even mid-string so `origin/<branch>`
+    // prefixes stay inert.
+    try testing.expect(!gitRefSafe("--"));
+    try testing.expect(!gitRefSafe("main..evil"));
+    try testing.expect(!gitRefSafe("main:evil"));
+    try testing.expect(!gitRefSafe("origin/main..evil"));
+    try testing.expect(!gitRefSafe("origin/main:evil"));
+    try testing.expect(gitRefSafe("origin/dev/feature_x-1.2"));
 }
 
 test "gitReset refuses an option-like ref without spawning git" {
