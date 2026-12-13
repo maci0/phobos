@@ -822,6 +822,16 @@ pub const HistoryCtx = struct {
 pub const ns_history: [:0]const u8 = "history";
 pub const ns_totals: [:0]const u8 = "history_totals";
 pub const totals_key = "totals";
+/// Persisted marker left by the last successful `reset_totals`: the totals
+/// it zeroed plus the aux totals it cleared. A duplicate reset (lost
+/// response + client retry) with no new totals accumulated since the first
+/// reset returns this snapshot instead of re-zeroing and reporting zeros,
+/// so a duplicate execution observes the first run's result. (A reset
+/// arriving after new totals accumulated is a fresh intent and still
+/// zeroes; without a client idempotency key the two are indistinguishable.)
+/// A single bounded record (fixed 6 base keys + at most `max_aux_fields`
+/// aux entries), overwritten on each real reset; never grows without bound.
+pub const reset_marker_key = "reset_marker";
 
 // --- Helpers ---
 
@@ -1000,6 +1010,36 @@ pub fn handleTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator
     return .{ .object = obj };
 }
 
+fn totalsIsZero(totals: std.json.Value) bool {
+    if (totals != .object) return false;
+    for (base_totals_keys) |k| {
+        const v = totals.object.get(k) orelse return false;
+        const n: f64 = switch (v) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => return false,
+        };
+        if (n != 0) return false;
+    }
+    return true;
+}
+
+fn auxTotalsAreZero(aux: std.json.Array) bool {
+    for (aux.items) |item| {
+        if (item != .object) continue;
+        for ([_][]const u8{ "total", "maximum" }) |k| {
+            const v = item.object.get(k) orelse continue;
+            const n: f64 = switch (v) {
+                .float => |f| f,
+                .integer => |i| @floatFromInt(i),
+                else => continue,
+            };
+            if (n != 0) return false;
+        }
+    }
+    return true;
+}
+
 /// POST /server/history/reset_totals
 pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
@@ -1008,14 +1048,39 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     // "Job in progress, cannot reset totals").
     if (c.getCurrentJobId() != null) return error.InvalidParams;
     const last_totals = try loadTotals(c, alloc);
-    const new_totals = try buildBaseTotals(alloc);
     // Snapshot aux totals before clearing them.
     const last_aux = try c.buildAuxTotals(alloc);
+    if (totalsIsZero(last_totals) and auxTotalsAreZero(last_aux)) {
+        // Nothing accumulated since the last reset: this is a duplicate
+        // delivery (retry after a lost response) of that reset, not a new
+        // intent. Zeroing again is already done; erasing is a no-op on the
+        // totals themselves, but the snapshot must be the previous one so
+        // the caller sees the same result as the first execution.
+        if (try c.store.getItem(alloc, ns_totals, reset_marker_key)) |marker| {
+            if (marker == .object) {
+                var obj: std.json.ObjectMap = .empty;
+                try obj.put(alloc, "last_totals", marker.object.get("last_totals") orelse last_totals);
+                try obj.put(alloc, "last_auxiliary_totals", marker.object.get("last_auxiliary_totals") orelse .{ .array = last_aux });
+                return .{ .object = obj };
+            }
+        }
+    }
+    const snap_totals = try jv.deepCopy(alloc, last_totals);
+    const snap_aux = try jv.deepCopy(alloc, .{ .array = last_aux });
+    const new_totals = try buildBaseTotals(alloc);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "last_totals", last_totals);
     try obj.put(alloc, "last_auxiliary_totals", .{ .array = last_aux });
     try saveTotals(c, alloc, new_totals);
     c.resetAuxTotals();
+    // Persist the snapshot just applied (request-arena copies; the store
+    // copies on insert). Failure here only loses duplicate suppression.
+    var marker: std.json.ObjectMap = .empty;
+    try marker.put(alloc, "last_totals", snap_totals);
+    try marker.put(alloc, "last_auxiliary_totals", snap_aux);
+    c.store.insertItem(alloc, ns_totals, reset_marker_key, .{ .object = marker }) catch |err| {
+        std.log.warn("history reset_totals marker persist failed: {s}", .{@errorName(err)});
+    };
     return .{ .object = obj };
 }
 
@@ -1858,6 +1923,45 @@ test "handleDeleteJob: refuses to delete while a job is in progress" {
     var id_buf: [16]u8 = undefined;
     const key = try std.mem.print(&id_buf, "{X:0>6}", .{@as(u64, 1)});
     try testing.expect((try mem.dataStore().getItem(a, ns_history, key)) != null);
+}
+
+test "handleResetTotals: duplicate retry returns first snapshot, fresh reset still zeroes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    defer ctx.deinit();
+    var seeded: std.json.ObjectMap = .empty;
+    try seeded.put(a, "total_jobs", .{ .float = 7 });
+    try seeded.put(a, "total_time", .{ .float = 123.5 });
+    try mem.dataStore().insertItem(a, ns_totals, totals_key, .{ .object = seeded });
+    const first = try handleResetTotals(@ptrCast(&ctx), .null, a);
+    try testing.expectEqual(@as(f64, 7), first.object.get("last_totals").?.object.get("total_jobs").?.float);
+    // Duplicate delivery (lost response + retry) with nothing accumulated
+    // since: same snapshot as the first run, totals stay zero.
+    const dup = try handleResetTotals(@ptrCast(&ctx), .null, a);
+    try testing.expectEqual(@as(f64, 7), dup.object.get("last_totals").?.object.get("total_jobs").?.float);
+    try testing.expectEqual(@as(f64, 123.5), dup.object.get("last_totals").?.object.get("total_time").?.float);
+    const after_dup = try loadTotals(&ctx, a);
+    try testing.expectEqual(@as(f64, 0), after_dup.object.get("total_jobs").?.float);
+    // A job finishes after the first reset: a fresh reset (new intent)
+    // must still zero, reporting the since-accumulated totals.
+    var ps_start: std.json.ObjectMap = .empty;
+    try ps_start.put(a, "filename", .{ .string = "after_reset.gcode" });
+    ctx.onJobStateChanged(JobEvent.started, .empty, ps_start);
+    var ps_done: std.json.ObjectMap = .empty;
+    try ps_done.put(a, "filename", .{ .string = "after_reset.gcode" });
+    try ps_done.put(a, "total_duration", .{ .float = 100.0 });
+    try ps_done.put(a, "print_duration", .{ .float = 90.0 });
+    try ps_done.put(a, "filament_used", .{ .float = 5.0 });
+    ctx.onJobStateChanged(JobEvent.complete, ps_start, ps_done);
+    const fresh = try handleResetTotals(@ptrCast(&ctx), .null, a);
+    try testing.expectEqual(@as(f64, 1), fresh.object.get("last_totals").?.object.get("total_jobs").?.float);
+    const after_fresh = try loadTotals(&ctx, a);
+    try testing.expectEqual(@as(f64, 0), after_fresh.object.get("total_jobs").?.float);
 }
 
 test "handleResetTotals: refuses to reset while a job is in progress" {
