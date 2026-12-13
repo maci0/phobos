@@ -55,6 +55,7 @@ const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const clock = @import("../util/clock.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -1058,8 +1059,11 @@ fn loginOrCreate(
     try validateUsername(username);
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const source_in = (try webreq.optional([]const u8, params, "source")) orelse c.default_source;
-    var src_buf: [32]u8 = undefined;
-    const source = std.ascii.lowerString(src_buf[0..@min(source_in.len, src_buf.len)], source_in[0..@min(source_in.len, src_buf.len)]);
+    // Moonraker compares source.lower() (full Unicode, no truncation):
+    // a 32-byte ASCII cut rejected U+212A KELVIN SIGN ("MOONRA\u212aER")
+    // and could truncate an overlong token into "moonraker".
+    const source = unicode_case.lower(alloc, source_in) catch return error.OutOfMemory;
+    defer alloc.free(source);
     if (!std.mem.eql(u8, source, "moonraker")) return error.InvalidSource;
     if (isReservedUser(username)) return error.ReservedUser;
     // Transport injects the peer address as `_remote_ip` (remote_ip field).
@@ -2985,6 +2989,27 @@ test "info: shape matches Moonraker" {
     try testing.expect(info.object.get("available_sources").? == .array);
     try testing.expect(info.object.get("login_required").? == .bool);
     try testing.expect(info.object.get("trusted").? == .bool);
+}
+
+test "login: source folds like Python str.lower without byte truncation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alice\",\"password\":\"hunter2\"}"), a);
+    // U+212A KELVIN SIGN lowercases to "k" in Python str.lower(), so this
+    // source is "moonraker" and must authenticate.
+    const kelvin = try handleLogin(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alice\",\"password\":\"hunter2\",\"source\":\"MOONRA\\u212aER\"}"), a);
+    try testing.expectEqualStrings("user_logged_in", kelvin.object.get("action").?.string);
+    // Overlong sources must not be byte-truncated into a valid one.
+    try testing.expectError(error.InvalidSource, handleLogin(
+        @ptrCast(&ctx),
+        try mkParams(a, "{\"username\":\"alice\",\"password\":\"hunter2\",\"source\":\"moonrakerxxxxxxxxxxxxxxx\"}"),
+        a,
+    ));
 }
 
 test "user GET: no current user → all null" {
