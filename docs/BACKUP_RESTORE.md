@@ -22,7 +22,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 | Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` (see bare-metal step 5) or webcam uids change after a bare-metal restore. |
 | Backups produced by the API | `backup/database/` under the data directory | See below. Same disk as the live database unless the operator copies them out. |
 | Tool binaries | `<datadir>/tools/klipper_estimator/` (binary + `default_estimator_cfg.json`) | Installed estimator helper; re-downloadable/rebuildable, so loss is recoverable. **Not** covered by database backup; copying `tools/` wholesale also works but is not required. |
-| Spoolman pending usage reports | In-memory only (`pending_reports` in `src/components/spoolman.zig`); the active spool id itself is in the DataStore (`moonraker` namespace, `spoolman.spool_id`) | Filament use accumulated since the last successful report to Spoolman is **not persisted**: a restart (or crash) before the next `sync_rate` report loses those deltas permanently — they are neither replayed nor recoverable from a backup. Bounded to 128 spools in memory; a restored DataStore does not bring them back either. Reconcile against Spoolman manually if exact filament accounting matters. |
+| Spoolman pending usage reports | DataStore `moonraker` namespace, key `spoolman.pending_reports` (unclaimed filament use per spool; active spool id at `spoolman.spool_id`) | Unclaimed pending use is persisted on every accounting mutation and reloaded on init, so it is covered by database backup/restore and survives a restart. An in-flight claim (sent to Spoolman, settle not yet recorded) is deliberately not durable-pending: after a restart its outcome is ambiguous — Spoolman may already have applied it — so it is dropped at-most-once rather than re-sent and double-counted. Bounded to 128 spools. (Older phobos kept this in memory only; the key is absent there.) |
 | Local announcement feeds | `<datadir>/development/announcements/<feed>.xml` | Operator-supplied dev feeds read from disk; plain files, **not** covered by database backup. Recopy with `config/` on a bare-metal restore; remote feeds are re-fetchable, local ones exist only here. |
 
 ## Objectives
@@ -95,9 +95,18 @@ script with an explicit `scp` placeholder: set `PHOBOS_API_KEY`,
 refused while printing, so a mid-print-only schedule silently never
 backs up; check the response for that refusal). It refuses to run
 without both values set, fails non-zero when the API refuses or the
-copy/verifier fails, and runs
-`scripts/verify-backup-restore.sh` against the copied artifact before
-reporting success. Wire it to cron or a systemd timer
+copy/verifier fails, uploads via a remote `.incomplete` + rename (a
+partial transfer never appears under the final name), and verifies
+what arrived off-device — it pulls the off-device copy back and runs
+`scripts/verify-backup-restore.sh` on those bytes (set
+`PHOBOS_NO_PULLBACK=1` only for hosts where a pull-back is impossible;
+that falls back to a remote SHA-256 comparison plus verifying the
+local artifact). Verifying only the local original would pass even
+if `scp` truncated the transfer. When `PHOBOS_DATADIR` is set it also
+copies a files bundle (`config/`, `gcoded/`, `.moonraker.uuid`,
+`moonraker.asvc` and the MQTT secrets file when present, excluding
+the live database directory — the API backup is its consistent copy)
+so a bare-metal restore is one bundle plus one database backup. Wire it to cron or a systemd timer
 (`OnCalendar=daily`, `Persistent=true` so a missed run fires at boot —
 and check the log: `Persistent` only proves the timer ran, the script's
 exit status proves the backup exists and verifies). Authenticate with

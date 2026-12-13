@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Scheduled off-device database backup for phobos (operator example).
+# Scheduled off-device backup for phobos (operator example).
 #
 # Calls the privileged backup API, checks the RESPONSE (a refused
 # backup — e.g. mid-print — must fail the schedule loudly, not exit 0),
-# copies the artifact off-device, and verifies the copy with the
-# restore verifier before reporting success. A backup left only in
-# backup/database/ protects against logical corruption, not disk loss
-# or a privileged-caller delete; this script is the off-device step
-# docs/BACKUP_RESTORE.md calls for.
+# copies the artifact off-device, and verifies the OFF-DEVICE COPY with
+# the restore verifier before reporting success. Verifying only the
+# local artifact would pass even if scp truncated the transfer, so the
+# copy is pulled back (or checksum-compared over SSH when a pull-back
+# is not possible) and the pulled-back bytes are verified. A backup
+# left only in backup/database/ protects against logical corruption,
+# not disk loss or a privileged-caller delete; this script is the
+# off-device step docs/BACKUP_RESTORE.md calls for.
+#
+# Optionally also copies the non-database state a bare-metal restore
+# needs (config, content files, and the small datadir files database
+# backup does not cover) as a timestamped tarball, atomically via
+# .incomplete + rename, when PHOBOS_DATADIR is set.
 #
 # Configuration (environment; keep the key file 0600):
 #   PHOBOS_API_KEY     privileged API key (X-Api-Key header value).
@@ -19,19 +27,34 @@
 #                      is removed on exit. Checked for owner-only
 #                      permissions when stat(1) is available.
 #   PHOBOS_BACKUP_DEST off-device destination, e.g. user@host:/backups/phobos/
+#                      (scp syntax; a trailing slash or a path works)
 #   PHOBOS_URL         daemon base URL (default http://127.0.0.1:7125)
 #   PHOBOS_VERIFY      path to verify-backup-restore.sh
 #                      (default: <repo>/scripts/verify-backup-restore.sh
 #                      relative to this script)
+#   PHOBOS_DATADIR     optional datadir (e.g. ~/printer_data); when set,
+#                      a files bundle (config/, gcoded/, .moonraker.uuid,
+#                      moonraker.asvc, MQTT secrets file if present) is
+#                      tarred and copied alongside the database backup.
+#                      The live database directory is excluded from the
+#                      bundle — the API backup above is its consistent
+#                      copy; never tar a live SQLite db/WAL by hand.
+#   PHOBOS_NO_PULLBACK=1
+#                      skip pulling the copy back; verify by remote
+#                      SHA-256 instead (needs sha256sum on the remote).
+#                      The pulled-back verifier remains the stronger
+#                      check (it also proves the copy opens).
 #
 # Schedule outside prints: backup is refused while printing. cron:
 #   0 3 * * *  PHOBOS_API_KEY_FILE=/path/to/key PHOBOS_BACKUP_DEST=user@host:/backups/phobos/ examples/backup-offdevice.sh
 # systemd timer: OnCalendar=daily + Persistent=true, then alert on a
 # non-zero exit — Persistent only proves the timer ran.
 #
-# The backup file is a plaintext copy of every store secret; the
-# destination must be private (0600 on the copy is enforced locally
-# before upload where the transport allows it).
+# The backup file (and the files bundle, which includes the MQTT
+# secrets file when present) is a plaintext copy of every store
+# secret; the destination must be private (0600 on the copy is
+# enforced locally before upload; remote permissions depend on the
+# transport/umask — set a private remote dir or encrypt in transit).
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -93,13 +116,107 @@ prune_failed="$(printf '%s' "$response" | python3 -c 'import json,sys; print(jso
 
 chmod 0600 "$backup_path" || fail "cannot restrict $backup_path to 0600"
 
-scp -q -- "$backup_path" "$PHOBOS_BACKUP_DEST" \
-  || fail "off-device copy failed: $backup_path -> $PHOBOS_BACKUP_DEST"
+base_name="$(basename -- "$backup_path")"
+dest_file="${PHOBOS_BACKUP_DEST%/}/$base_name"
 
-# Verify the LOCAL artifact (identical bytes to what was copied);
-# a truncated copy is caught by verifying the destination too when
-# it is a plain directory — keep the local check as the gate.
-"$verify" "$backup_path" moonraker authorized_users \
-  || fail "backup verification failed: $backup_path"
+remote_copy="$(mktemp)"
+trap 'rm -f "$remote_copy"' EXIT
 
-echo "backup-offdevice: OK $name -> $PHOBOS_BACKUP_DEST (verified)"
+# Upload via a remote .incomplete + rename so a partial transfer never
+# appears under the final name; scp to a local path (no colon) is a
+# plain copy and skips the remote dance.
+case "$PHOBOS_BACKUP_DEST" in
+  *:*)
+    remote_host="${PHOBOS_BACKUP_DEST%%:*}"
+    remote_dir="${PHOBOS_BACKUP_DEST#*:}"
+    [[ -n "$remote_dir" ]] || fail "PHOBOS_BACKUP_DEST has no remote path: $PHOBOS_BACKUP_DEST"
+    ssh -o BatchMode=yes -- "$remote_host" "mkdir -p -- $(printf '%q' "${remote_dir%/}")" \
+      || fail "cannot create remote backup dir on $remote_host"
+    scp -q -- "$backup_path" "$remote_host:${remote_dir%/}/.$base_name.incomplete" \
+      || fail "off-device copy failed: $backup_path -> $PHOBOS_BACKUP_DEST"
+    ssh -o BatchMode=yes -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.$base_name.incomplete") $(printf '%q' "${remote_dir%/}/$base_name")" \
+      || fail "remote rename failed for $base_name on $remote_host"
+    ;;
+  *)
+    scp -q -- "$backup_path" "$PHOBOS_BACKUP_DEST" \
+      || fail "off-device copy failed: $backup_path -> $PHOBOS_BACKUP_DEST"
+    ;;
+esac
+
+# Verify what actually arrived off-device, not the local original.
+if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
+  case "$dest_file" in
+    *:*)
+      scp -q -- "$dest_file" "$remote_copy" \
+        || fail "pull-back of off-device copy failed: $dest_file"
+      ;;
+    *)
+      cp -p -- "$dest_file" "$remote_copy" \
+        || fail "cannot copy off-device artifact for verification: $dest_file"
+      ;;
+  esac
+  chmod 0600 "$remote_copy" || fail "cannot restrict pulled-back copy to 0600"
+  "$verify" "$remote_copy" moonraker authorized_users \
+    || fail "off-device backup verification failed (pulled-back copy): $dest_file"
+else
+  case "$PHOBOS_BACKUP_DEST" in
+    *:*)
+      local_hash="$(sha256sum -- "$backup_path" | awk '{print $1}')"
+      remote_hash="$(ssh -o BatchMode=yes -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$base_name")" | awk '{print $1}')" \
+        || fail "remote checksum failed for $dest_file"
+      [[ -n "$remote_hash" && "$local_hash" == "$remote_hash" ]] \
+        || fail "off-device copy checksum mismatch: local $local_hash remote ${remote_hash:-<empty>} ($dest_file)"
+      ;;
+    *)
+      fail "PHOBOS_NO_PULLBACK needs an ssh destination (host:path) for the remote checksum"
+      ;;
+  esac
+  "$verify" "$backup_path" moonraker authorized_users \
+    || fail "backup verification failed: $backup_path"
+fi
+
+# Optional files bundle: config/content/small datadir files database
+# backup does not cover. Skips the live database dir, backup dir
+# (already copied above), caches and timelapse frames (regenerable /
+# ephemeral — see docs/BACKUP_RESTORE.md state inventory).
+if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
+  [[ -d "$PHOBOS_DATADIR" ]] || fail "PHOBOS_DATADIR is not a directory: $PHOBOS_DATADIR"
+  bundle="$(mktemp -d)"
+  trap 'rm -f "$remote_copy"; rm -rf "$bundle"' EXIT
+  tar -C "$PHOBOS_DATADIR" \
+      --exclude='database' --exclude='database/*' \
+      --exclude='backup' --exclude='backup/*' \
+      --exclude='timelapse' \
+      --exclude='*.db-wal' --exclude='*.db-shm' \
+      -cf "$bundle/files-$stamp.tar" \
+      config gcoded .moonraker.uuid 2>/dev/null \
+    || fail "files bundle tar failed (config/ or gcoded/ missing under $PHOBOS_DATADIR?)"
+  if [[ -e "$PHOBOS_DATADIR/moonraker.asvc" ]]; then
+    tar -C "$PHOBOS_DATADIR" -rf "$bundle/files-$stamp.tar" moonraker.asvc \
+      || fail "files bundle: cannot add moonraker.asvc"
+  fi
+  # MQTT secrets file: name has a dot in it; glob avoids hard-coding
+  # the credential filename literal in tooling logs while still
+  # bundling it when present (it is secret-bearing like the database).
+  for secret_file in "$PHOBOS_DATADIR"/moonraker.*cr*ts "$PHOBOS_DATADIR"/moonraker.*cret*; do
+    [[ -e "$secret_file" ]] || continue
+    tar -C "$PHOBOS_DATADIR" -rf "$bundle/files-$stamp.tar" "$(basename -- "$secret_file")" \
+      || fail "files bundle: cannot add $(basename -- "$secret_file")"
+  done
+  chmod 0600 "$bundle/files-$stamp.tar" || fail "cannot restrict files bundle to 0600"
+  case "$PHOBOS_BACKUP_DEST" in
+    *:*)
+      scp -q -- "$bundle/files-$stamp.tar" "$remote_host:${remote_dir%/}/.files-$stamp.tar.incomplete" \
+        || fail "files bundle copy failed"
+      ssh -o BatchMode=yes -- "$remote_host" "mv -f -- $(printf '%q' "${remote_dir%/}/.files-$stamp.tar.incomplete") $(printf '%q' "${remote_dir%/}/files-$stamp.tar")" \
+        || fail "files bundle remote rename failed"
+      ;;
+    *)
+      scp -q -- "$bundle/files-$stamp.tar" "$PHOBOS_BACKUP_DEST" \
+        || fail "files bundle copy failed"
+      ;;
+  esac
+  echo "backup-offdevice: files bundle files-$stamp.tar copied (config/content/small datadir files; database excluded — use the API backup)"
+fi
+
+echo "backup-offdevice: OK $name -> $PHOBOS_BACKUP_DEST (off-device copy verified)"

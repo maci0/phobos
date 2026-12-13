@@ -28,9 +28,16 @@
 //! Toolhead E positions accumulate pending filament use, excluding retractions
 //! already recovered by the previous high-water mark. At most 128 spool IDs
 //! retain accounting; a full queue rejects a new selection before mutation.
-//! An owned worker validates the active spool on each WebSocket connection and
-//! reports pending use at `sync_rate` (default five seconds). Failed reports
-//! retain their usage for the next cycle; no network operation holds Core.
+//! Unclaimed pending use is persisted to the DataStore
+//! (`spoolman.pending_reports`, namespace `moonraker`) and reloaded on
+//! init, so a restart does not silently lose filament accounting; it is
+//! therefore covered by database backup/restore. An in-flight claim is
+//! not persisted as pending: after a restart its outcome is ambiguous
+//! (Spoolman may have applied it), so it is dropped at-most-once rather
+//! than re-sent and double-counted. An owned worker validates the active
+//! spool on each WebSocket connection and reports pending use at
+//! `sync_rate` (default five seconds). Failed reports retain their usage
+//! for the next cycle; no network operation holds Core.
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -52,6 +59,10 @@ const NotifyBus = notify.NotifyBus;
 // --- Persistence constants (matches spoolman.py) ---
 
 const db_namespace: [:0]const u8 = "moonraker";
+/// Persisted pending filament use: array of {spool_id, filament_used}.
+/// Written on every pending mutation (see persistPendingReports); an
+/// in-flight claim is excluded (its outcome is ambiguous after a restart).
+const pending_reports_key = "spoolman.pending_reports";
 const active_spool_key = "spoolman.spool_id";
 
 /// Largest proxied Spoolman response body; larger replies are 503.
@@ -156,7 +167,86 @@ pub const SpoolmanCtx = struct {
     pub fn init(alloc: std.mem.Allocator, store: DataStore, bus: *NotifyBus) !SpoolmanCtx {
         var self: SpoolmanCtx = .{ .store = store, .bus = bus, .io = null, .gpa = alloc };
         self.active_spool = try self.loadSpoolId();
+        self.loadPendingReports() catch |err| {
+            self.pending_reports.deinit(self.gpa);
+            return err;
+        };
+        if (self.pending_reports.count() > max_pending_spools) {
+            self.pending_reports.deinit(self.gpa);
+            return error.InvalidPendingReports;
+        }
+        // The active spool always retains accounting (matches reserveReport).
+        if (self.active_spool) |id| {
+            if (!self.pending_reports.contains(id)) {
+                self.pending_reports.put(self.gpa, id, .{}) catch |err| {
+                    self.pending_reports.deinit(self.gpa);
+                    return err;
+                };
+            }
+        }
         return self;
+    }
+
+    /// Persist unclaimed pending use. Caller holds Core (all pending
+    /// mutations run there). Only the unclaimed remainder is durable
+    /// pending state; an in-flight claim is excluded because after a
+    /// restart its outcome is ambiguous and re-sending would
+    /// double-count (see module header).
+    fn persistPendingReports(self: *SpoolmanCtx) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var arr: std.json.Array = .init(a);
+        var it = self.pending_reports.iterator();
+        while (it.next()) |entry| {
+            const report = entry.value_ptr.*;
+            if (report.used <= 0) continue;
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(a, "spool_id", .{ .integer = entry.key_ptr.* });
+            try obj.put(a, "filament_used", .{ .float = report.used });
+            try arr.append(.{ .object = obj });
+        }
+        try self.store.insertItem(a, db_namespace, pending_reports_key, .{ .array = arr });
+    }
+
+    fn persistPendingReportsLogged(self: *SpoolmanCtx) void {
+        self.persistPendingReports() catch |err|
+            std.log.warn("Spoolman pending filament use persist failed: {s} (kept in memory; a restart before the next successful persist/report loses it)", .{@errorName(err)});
+    }
+
+    fn loadPendingReports(self: *SpoolmanCtx) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const v = self.store.getItem(a, db_namespace, pending_reports_key) catch |err| switch (err) {
+            error.NamespaceNotFound, error.KeyNotFound => return,
+            else => return err,
+        };
+        const root = v orelse return;
+        if (root == .null) return;
+        if (root != .array) return error.InvalidPendingReports;
+        for (root.array.items) |item| {
+            if (item != .object) return error.InvalidPendingReports;
+            const idv = item.object.get("spool_id") orelse return error.InvalidPendingReports;
+            const usedv = item.object.get("filament_used") orelse return error.InvalidPendingReports;
+            const id: i64 = switch (idv) {
+                .integer => |i| i,
+                .float => |f| if (f == @trunc(f) and std.math.isFinite(f)) jv.floatToInt(f) orelse return error.InvalidPendingReports else return error.InvalidPendingReports,
+                else => return error.InvalidPendingReports,
+            };
+            const used: f64 = switch (usedv) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| f,
+                else => return error.InvalidPendingReports,
+            };
+            if (!std.math.isFinite(used) or used <= 0) continue;
+            if (self.pending_reports.getPtr(id)) |e| {
+                e.used += used;
+            } else {
+                try self.pending_reports.put(self.gpa, id, .{ .used = used });
+            }
+            if (!std.math.isFinite(self.pending_reports.getPtr(id).?.used)) return error.InvalidPendingReports;
+        }
     }
 
     /// Stop both workers and free the server target and pending accounting.
@@ -436,6 +526,10 @@ pub const SpoolmanCtx = struct {
             batch[count] = claim;
             count += 1;
         }
+        // Claimed use leaves durable pending state; a retry settle
+        // re-persists it (finishReportLocked). Persist once per claim
+        // batch so an ambiguous in-flight claim is never durable-pending.
+        if (count != 0) self.persistPendingReportsLogged();
         return count;
     }
 
@@ -455,6 +549,7 @@ pub const SpoolmanCtx = struct {
         }
         report.in_flight = null;
         self.removeEmptyReport(claim.id);
+        if (result == .retry) self.persistPendingReportsLogged();
     }
 
     fn restoreReportsLocked(self: *SpoolmanCtx, claims: []const ReportClaim) void {
@@ -580,6 +675,7 @@ pub const SpoolmanCtx = struct {
         self.active_spool = spool_id;
         self.highest_epos = self.last_epos;
         if (previous) |id| self.removeEmptyReport(id);
+        self.persistPendingReportsLogged();
 
         // Emit notification only when a live event loop is available.
         const io = self.io orelse return;
@@ -650,6 +746,12 @@ pub const SpoolmanCtx = struct {
                 const updated = report.used + delta;
                 if (!std.math.isFinite(updated) or !std.math.isFinite(updated + if (report.in_flight) |claim| claim.used else @as(f64, 0))) return error.InvalidParams;
                 report.used = updated;
+                // OOM propagates (caller logs InvalidParams, accounting
+                // already advanced); other store errors log-and-keep.
+                self.persistPendingReports() catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => std.log.warn("Spoolman pending filament use persist failed: {s} (kept in memory; a restart before the next successful persist/report loses it)", .{@errorName(err)}),
+                };
             }
         }
         self.last_epos = epos;
@@ -1538,6 +1640,31 @@ test "Spoolman selection and accounting survive persistence and allocation failu
     try testing.checkAllAllocationFailures(no_resize.allocator(), Allocation.run, .{});
 }
 
+test "Spoolman pending filament use survives restart via DataStore" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var nb: NullBus = undefined;
+    nb.init(a);
+    var ctx = try makeCtx(testing.allocator, &mem, &nb);
+    defer ctx.deinit();
+    try ctx.setSpoolId(7);
+    ctx.onKlippyStateLocked(true);
+    try ctx.onKlippyStatusLocked(try mkParams(a, "{\"toolhead\":{\"position\":[0,0,0,100],\"extruder\":\"extruder\"}}"), .null);
+    try ctx.onKlippyStatusLocked(try mkParams(a, "{\"toolhead\":{\"position\":[0,0,0,104]}}"), .null);
+    try ctx.setSpoolId(8);
+    try ctx.onKlippyStatusLocked(try mkParams(a, "{\"toolhead\":{\"position\":[0,0,0,106]}}"), .null);
+    var ctx2 = try SpoolmanCtx.init(testing.allocator, mem.dataStore(), &nb.bus);
+    defer ctx2.deinit();
+    try testing.expectEqual(@as(?i64, 8), ctx2.getSpoolId());
+    try testing.expectEqual(@as(f64, 4), ctx2.pending_reports.get(7).?.used);
+    try testing.expectEqual(@as(f64, 2), ctx2.pending_reports.get(8).?.used);
+    try mem.dataStore().insertItem(a, db_namespace, pending_reports_key, .{ .string = "bad" });
+    try testing.expectError(error.InvalidPendingReports, SpoolmanCtx.init(testing.allocator, mem.dataStore(), &nb.bus));
+}
+
 test "Spoolman initialization rejects unreadable or corrupt persisted selection" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
@@ -1649,7 +1776,8 @@ test "Spoolman startup notifications hold Core and unchanged spools do not notif
     for ([_]?i64{ 7, 7, null, null }) |id| try core.run(io, SpoolmanCtx.setSpoolId, .{ &ctx, id });
     try testing.expectEqual(@as(usize, 1), capture.status);
     try testing.expectEqual(@as(usize, 2), capture.active);
-    try testing.expectEqual(@as(usize, 2), mem.writes);
+    // Two spool changes, each persisting active id + pending set.
+    try testing.expectEqual(@as(usize, 4), mem.writes);
     try testing.expect(!capture.unlocked);
 }
 
@@ -1669,7 +1797,8 @@ test "fuzz Spoolman spool selection only persists changes" {
             var expected: usize = 0;
             for (buf) |byte| {
                 const id: ?i64 = if (byte % 3 == 0) null else byte % 4;
-                if (id != previous) expected += 1;
+                // Each change persists the active id and the pending set.
+                if (id != previous) expected += 2;
                 try ctx.setSpoolId(id);
                 try testing.expectEqual(expected, mem.writes);
                 try testing.expectEqual(id, ctx.getSpoolId());
