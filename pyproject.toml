@@ -119,7 +119,7 @@ select = [
 "tools/coverage_heatmap.py" = ["S108"]
 "tools/perf_harness/klippy_stub.py" = ["S108"]
 "tools/release/*.py" = ["S603"]
-"tools/release/tests/*.py" = ["S603"]
+"tools/release/tests/*.py" = ["S603", "S607"]
 "scripts/*.py" = ["S603"]
 # Readiness polls swallow transient connection errors and retry
 # until their deadline; logging each poll would flood logs.

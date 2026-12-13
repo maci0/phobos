@@ -160,6 +160,52 @@ def test_current_version_notes_and_readme_agree() -> None:
     assert f"[v{version}](docs/releases/v{version}.md)" in todo
 
 
+def test_current_notes_commit_count_matches_history() -> None:
+    # The staged notes claim "N commits since v<prev>"; that claim
+    # previously froze at 62 while the delta grew to 99, hiding the
+    # post-freeze breaks. CI checks out with fetch-depth 0, so the
+    # tag range is available; without history (shallow export) skip.
+    root = prepare.project_root(Path(__file__).resolve())
+    version = prepare.package_version(root)
+    try:
+        tags = subprocess.check_output(
+            ["git", "-C", str(root), "tag", "--list", "v*"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("git history unavailable")
+    prev = sorted(
+        (t for t in tags if t != f"v{version}"),
+        key=lambda t: [int(p) if p.isdigit() else p for p in t.lstrip("v").split(".")],
+    )
+    if not prev:
+        pytest.skip("no previous release tag in history")
+    previous = prev[-1]
+    try:
+        count = len(
+            subprocess.check_output(
+                ["git", "-C", str(root), "log", "--oneline", f"{previous}..HEAD"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            .strip()
+            .splitlines()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("git history unavailable")
+    notes = (root / f"docs/releases/v{version}.md").read_text()
+    match = re.search(r"(\d+) commits since v[\d.]+", notes)
+    assert match is not None, "current notes must state the commit count"
+    # Allow the release commit itself: notes are written before the
+    # tagging commit exists, so at tag time HEAD is one ahead.
+    claimed = int(match.group(1))
+    assert count - claimed in (0, 1), (
+        f"notes claim {claimed} commits since {previous}, "
+        f"history has {count} — refresh the count (and notes) before tagging"
+    )
+
+
 def test_notes_reject_invalid_repository_and_missing_target(tmp_path: Path) -> None:
     root = prepare.project_root(Path(__file__).resolve())
     with pytest.raises(ValueError, match="repository name"):
