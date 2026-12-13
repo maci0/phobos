@@ -446,8 +446,8 @@ pub const FileCtx = struct {
     }
 
     /// Store a cache copy of freshly-built metadata (deep-copied into a private
-    /// arena). Replaces any prior entry for the path; clears the cache wholesale
-    /// if it has grown past the cap.
+    /// arena). Replaces any prior entry for the path; under capacity pressure
+    /// evicts only enough entries to fit the new one.
     fn cacheMetadata(self: *FileCtx, abs: []const u8, size: u64, mtime: f64, value: std.json.Value) void {
         self.lockMeta();
         defer self.unlockMeta();
@@ -472,8 +472,20 @@ pub const FileCtx = struct {
             arena.deinit();
             return;
         }
-        if (self.metadata_cache.count() >= metadata_cache_cap or self.metadata_cache_bytes + bytes > metadata_cache_max_bytes) {
-            self.evictMetadata();
+        // Evict one entry at a time until the new one fits. Clearing the
+        // whole cache here made extended listings of more than `cap` files
+        // miss every file on every listing (the fill-then-clear cycle left
+        // only a tail resident, freed by the next listing's first overflow).
+        // Entries are validated by (size, mtime) on lookup, so evicting an
+        // arbitrary resident is safe. Same count/byte bounds as before.
+        while (self.metadata_cache.count() >= metadata_cache_cap or self.metadata_cache_bytes + bytes > metadata_cache_max_bytes) {
+            var it = self.metadata_cache.iterator();
+            const victim_key = (it.next() orelse break).key_ptr.*;
+            const removed = self.metadata_cache.fetchRemove(victim_key).?;
+            self.metadata_cache_bytes -= removed.value.bytes;
+            var victim_arena = removed.value.arena;
+            victim_arena.deinit();
+            self.gpa.free(removed.key);
         }
         const key = self.gpa.dupe(u8, abs) catch {
             arena.deinit();
@@ -3265,6 +3277,33 @@ test "handleMetadata: thumbnail-heavy records keep the cache under its byte cap"
         try testing.expectEqual(sum, c.metadata_cache_bytes);
     }
     try testing.expectEqual(names.len, c.metadata_cache.count());
+}
+
+test "cacheMetadata: capacity pressure evicts only enough to fit, not the whole cache" {
+    const alloc = testing.allocator;
+    var c = FileCtx{ .gpa = alloc, .roots = &.{}, .bus = null };
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "slicer", .{ .string = "x" });
+    const value: std.json.Value = .{ .object = obj };
+    // Fill to the cap, then insert one more: exactly one resident must go.
+    for (0..metadata_cache_cap) |i| {
+        c.cacheMetadata(try a.print("/r/f{d}.gcode", .{i}), 1, 1, value);
+    }
+    try testing.expectEqual(metadata_cache_cap, c.metadata_cache.count());
+    c.cacheMetadata("/r/extra.gcode", 1, 1, value);
+    try testing.expectEqual(metadata_cache_cap, c.metadata_cache.count());
+    try testing.expect(c.metadata_cache_bytes <= metadata_cache_max_bytes);
+    try testing.expect(c.cachedMetadata(a, "/r/extra.gcode", 1, 1) != null);
+    // All but one of the original residents survive (which one is hash order).
+    var hits: usize = 0;
+    for (0..metadata_cache_cap) |i| {
+        if (c.cachedMetadata(a, try a.print("/r/f{d}.gcode", .{i}), 1, 1) != null) hits += 1;
+    }
+    try testing.expectEqual(metadata_cache_cap - 1, hits);
 }
 
 test "handleMetadata: missing file → MetadataNotAvailable" {
