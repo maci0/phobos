@@ -299,9 +299,22 @@ except Exception as exc:
     sys.exit(1)
 skipped = 0
 names = []
-for suite in tree.getroot().iter("testsuite"):
+suites = list(tree.getroot().iter("testsuite"))
+# Fail closed on an empty junit: no testsuite means pytest wrote no
+# counts at all, and `(suite.get("skipped") or 0)` would sum to a
+# passing 0 over zero suites — the same silent-pass shape as a missing
+# skipped attribute, which pytest always emits. Require at least one
+# suite with a parseable skipped count.
+if not suites:
+    print(f"check.sh: error: no testsuite in pytest junit {path}; cannot prove the skip count. Failing closed.", file=sys.stderr)
+    sys.exit(1)
+for suite in suites:
+    raw = suite.get("skipped")
+    if raw is None:
+        print(f"check.sh: error: testsuite in {path} has no skipped count; cannot prove the skip count. Failing closed.", file=sys.stderr)
+        sys.exit(1)
     try:
-        skipped += int(suite.get("skipped") or 0)
+        skipped += int(raw)
     except ValueError:
         print(f"check.sh: error: unparseable skipped count in {path}. Failing closed.", file=sys.stderr)
         sys.exit(1)

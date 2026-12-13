@@ -1552,7 +1552,9 @@ test "backup/restore/compact/delete: concurrent duplicate is refused, not interl
     // Simulate an in-flight operation (a retry/double-click racing the first
     // call): the operation mutex is held, so every duplicate must refuse
     // with Conflict instead of interleaving prune/delete/restore steps.
-    if (!ctx.maintenance_mutex.tryLock()) return error.SkipZigTest;
+    // Fresh ctx: a failed tryLock is a bug here, not a skip — returning
+    // SkipZigTest would silently drop the Conflict coverage below.
+    try testing.expect(ctx.maintenance_mutex.tryLock());
     defer ctx.maintenance_mutex.unlock(testing.io);
     try testing.expectError(error.Conflict, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\"}"), a));
     try testing.expectError(error.Conflict, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak2\",\"_method\":\"POST\"}"), a));

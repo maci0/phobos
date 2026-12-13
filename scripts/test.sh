@@ -86,6 +86,30 @@ prefix=".scratch/tests-$mode"
 # (global cache is host state; a stale/corrupted entry changes the artifact).
 TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
 mkdir -p .scratch
+# Per-phase timing, printed on exit (success or failure) like check.sh:
+# the build compiles and links, the run executes; one total hides which
+# phase grew. SECONDS is a bash builtin (no fork per step).
+declare -a STEP_NAMES=() STEP_SECS=()
+STEP_START=$SECONDS
+STEP_LABEL="preflight"
+step_start() {
+    STEP_NAMES+=("$STEP_LABEL")
+    STEP_SECS+=("$((SECONDS - STEP_START))")
+    STEP_LABEL="$1"
+    STEP_START=$SECONDS
+    echo "==> $1"
+}
+# shellcheck disable=SC2317 # reached only via the EXIT trap below
+print_step_times() {
+    local i
+    echo "test.sh: step times (s):"
+    for i in "${!STEP_NAMES[@]}"; do
+        printf 'test.sh:   %4ss  %s\n' "${STEP_SECS[$i]}" "${STEP_NAMES[$i]}"
+    done
+    printf 'test.sh:   %4ss  %s (in progress at exit)\n' "$((SECONDS - STEP_START))" "$STEP_LABEL"
+}
+trap print_step_times EXIT
+step_start "build test-artifact ($mode)"
 if [[ -n $TIMEOUT_CMD ]]; then
     "$TIMEOUT_CMD" 600 "${ZIG:-zig}" build --seed=0 --cache-dir .scratch/zig-cache test-artifact -Doptimize="$mode" --prefix "$prefix"
 else
@@ -97,6 +121,7 @@ fi
 # real-Klippy tests may skip in CI (no /tmp/klippy_uds there); every other
 # skip fails.
 log=".scratch/tests-$mode.log"
+step_start "run phobos-tests ($mode)"
 start=$SECONDS
 set +e
 if [[ -n $TIMEOUT_CMD ]]; then

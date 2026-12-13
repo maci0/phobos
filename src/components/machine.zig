@@ -4579,6 +4579,9 @@ test "runPasswordCheck: a child that never exits is bounded, not a verdict" {
 }
 
 test "runPasswordCheck: timeout kills the whole process group, not just the child" {
+    // Linux-only fixture: on other OSes the kill checks below cannot run,
+    // so skip there; on Linux a missing gc_pid file is a failure (the
+    // script always writes it), never a skip.
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
@@ -4593,8 +4596,8 @@ test "runPasswordCheck: timeout kills the whole process group, not just the chil
     const pid_path = try std.testing.allocator.print("{s}/gc_pid", .{marker});
     defer std.testing.allocator.free(pid_path);
     var buf: [64]u8 = undefined;
-    const text = std.Io.Dir.cwd().readFile(io, pid_path, &buf) catch return error.SkipZigTest;
-    const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n\r\t"), 10) catch return error.SkipZigTest;
+    const text = try std.Io.Dir.cwd().readFile(io, pid_path, &buf);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n\r\t"), 10);
     var alive = true;
     var tries: usize = 0;
     while (tries < 50) : (tries += 1) {

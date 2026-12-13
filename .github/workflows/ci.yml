@@ -202,13 +202,19 @@ jobs:
       # before it cats the log and exits non-zero). Without it the
       # default success-only upload is skipped and the only copy of
       # the compiler error is the ephemeral job log.
+      # if-no-files-found: error, not ignore — build-release.sh always
+      # creates profiles/<profile>/build.log on a build (mkdir -p before
+      # the zig build), so a missing log means the step never ran or the
+      # output dir moved; `ignore` would upload nothing and look like a
+      # run with no failure to inspect (same fail-closed rule as the
+      # junit upload above).
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.profile }}-buildlog
           include-hidden-files: true
           path: .scratch/release-artifacts/profiles/*/build.log
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

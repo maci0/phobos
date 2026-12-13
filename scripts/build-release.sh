@@ -231,13 +231,36 @@ if ! $VERIFY_ONLY; then
     } > "$buildinfo"
 fi
 if ! $VERIFY_ONLY; then rm -f -- "$OUTPUT/SHA256SUMS"; fi
+# Per-profile build times print on exit (success or failure) so the
+# slowest profile — and any growth in it — is named in the log, like
+# check.sh's step times. SECONDS is a bash builtin (no fork per step);
+# the trap fires only after the manifest mv below or on fail().
+declare -a STEP_NAMES=() STEP_SECS=()
+STEP_START=$SECONDS
+STEP_LABEL="preflight"
+step_start() {
+    STEP_NAMES+=("$STEP_LABEL")
+    STEP_SECS+=("$((SECONDS - STEP_START))")
+    STEP_LABEL="$1"
+    STEP_START=$SECONDS
+    echo "==> $1"
+}
+print_step_times() {
+    local i
+    echo "build-release.sh: step times (s):"
+    for i in "${!STEP_NAMES[@]}"; do
+        printf 'build-release.sh:   %4ss  %s\n' "${STEP_SECS[$i]}" "${STEP_NAMES[$i]}"
+    done
+    printf 'build-release.sh:   %4ss  %s (in progress at exit)\n' "$((SECONDS - STEP_START))" "$STEP_LABEL"
+}
+trap 'rm -f -- "$manifest" "$metadata" "$buildinfo"; print_step_times' EXIT
 for selected in "${SELECTED[@]}"; do
     profile "$selected"
     prefix="$OUTPUT/profiles/$selected"
     binary="$OUTPUT/$ASSET"
     if ! $VERIFY_ONLY; then
+        step_start "build $selected ($TARGET, $CPU)"
         mkdir -p -- "$prefix"
-        printf 'building %s (%s, %s)\n' "$selected" "$TARGET" "$CPU"
         jobs_flag=()
         [[ -z $BUILD_JOBS ]] || jobs_flag=("-j$BUILD_JOBS")
         if [[ -n $TIMEOUT_CMD ]]; then
