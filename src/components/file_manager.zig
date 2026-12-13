@@ -2786,10 +2786,12 @@ test "handleMetadata: stat-based record shape" {
     const result = try handleMetadata(@ptrCast(&c), try objParams(a, "{\"filename\":\"m.gcode\"}"), a);
     const o = result.object;
     try testing.expectEqualStrings("m.gcode", o.get("filename").?.string);
-    try testing.expect(o.get("size") != null);
-    try testing.expect(o.get("modified") != null);
-    try testing.expect(o.get("uuid") != null);
-    try testing.expect(o.get("thumbnails").? == .array);
+    try testing.expectEqual(@as(i64, 10), o.get("size").?.integer); // "G28\nG1 X0\n"
+    try testing.expect(o.get("modified").?.float > 0);
+    // stableUuid is deterministic from rel ("m.gcode"): pinning the exact
+    // value catches a seed/hash change that `!= null` would wave through.
+    try testing.expectEqualStrings("29739c9d-746c-0146-9e2a-c1d46fc4ec18", o.get("uuid").?.string);
+    try testing.expectEqual(@as(usize, 0), o.get("thumbnails").?.array.items.len);
     try testing.expect(o.get("print_start_time").? == .null);
     try testing.expect(o.get("job_id").? == .null);
 }

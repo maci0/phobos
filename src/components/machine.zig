@@ -3430,8 +3430,20 @@ test "handleSystemInfo: full shape present" {
     for ([_][]const u8{ "cpu_info", "sd_info", "distribution", "virtualization", "network", "canbus", "python", "available_services", "service_state", "instance_ids", "provider" }) |k| {
         try testing.expect(si.get(k) != null);
     }
-    try testing.expect(si.get("cpu_info").?.object.get("cpu_count") != null);
-    try testing.expect(si.get("instance_ids").?.object.get("moonraker") != null);
+    // io == null defaults: presence-only checks would pass with swapped or
+    // garbage values (e.g. count="moonraker"). Pin the documented defaults.
+    const cpu = si.get("cpu_info").?.object;
+    try testing.expectEqual(@as(i64, 1), cpu.get("cpu_count").?.integer);
+    try testing.expectEqualStrings("", cpu.get("cpu_desc").?.string);
+    try testing.expectEqualStrings("", cpu.get("serial_number").?.string);
+    try testing.expect(si.get("sd_info").? == .object);
+    try testing.expectEqual(@as(usize, 0), si.get("sd_info").?.object.count());
+    try testing.expectEqualStrings("klipper", si.get("instance_ids").?.object.get("klipper").?.string);
+    try testing.expectEqualStrings("moonraker", si.get("instance_ids").?.object.get("moonraker").?.string);
+    try testing.expectEqualStrings("systemd_dbus", si.get("provider").?.string);
+    const distro = si.get("distribution").?.object;
+    try testing.expectEqualStrings("", distro.get("name").?.string);
+    try testing.expectEqualStrings("", distro.get("id").?.string);
 }
 
 test "handleProcStats: full shape present" {
@@ -3444,8 +3456,20 @@ test "handleProcStats: full shape present" {
     for ([_][]const u8{ "moonraker_stats", "throttled_state", "cpu_temp", "network", "system_cpu_usage", "system_uptime", "system_memory", "websocket_connections" }) |k| {
         try testing.expect(o.get(k) != null);
     }
-    try testing.expect(o.get("moonraker_stats").? == .array);
+    // io == null: pin the zeroed-sample fallback and empty shapes, not just
+    // key presence (a garbage sample would pass presence checks).
     try testing.expectEqual(@as(usize, 1), o.get("moonraker_stats").?.array.items.len);
+    const sample = o.get("moonraker_stats").?.array.items[0].object;
+    try testing.expectEqual(@as(f64, 0), sample.get("time").?.float);
+    try testing.expectEqual(@as(f64, 0), sample.get("cpu_usage").?.float);
+    try testing.expectEqual(@as(i64, 0), sample.get("memory").?.integer);
+    try testing.expectEqualStrings("kB", sample.get("mem_units").?.string);
+    try testing.expect(o.get("throttled_state").? == .null);
+    try testing.expect(o.get("cpu_temp").? == .null);
+    try testing.expectEqual(@as(usize, 0), o.get("network").?.object.count());
+    try testing.expectEqual(@as(usize, 0), o.get("system_cpu_usage").?.object.count());
+    try testing.expectEqual(@as(usize, 0), o.get("system_memory").?.object.count());
+    try testing.expectEqual(@as(i64, 0), o.get("websocket_connections").?.integer);
 }
 
 // AGENT: NEVER implement this test for real. machine.reboot and

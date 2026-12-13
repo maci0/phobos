@@ -1231,8 +1231,10 @@ test "files: upload → list → metadata → download round-trip" {
     const md_res = md_p.value.object.get("result").?.object;
     try std.testing.expectEqualStrings("round.gcode", md_res.get("filename").?.string);
     try std.testing.expectEqual(@as(i64, 13), md_res.get("size").?.integer); // "G28\nG1 X1 Y2\n"
-    try std.testing.expect(md_res.get("uuid").?.string.len > 0);
-    try std.testing.expect(md_res.get("thumbnails").? == .array);
+    // Exact stable-UUID for rel "round.gcode" (see stableUuid); a len>0
+    // check would pass even if the seed switched to the abs path/root.
+    try std.testing.expectEqualStrings("f056190d-a911-9d04-66de-a5ec833c4147", md_res.get("uuid").?.string);
+    try std.testing.expectEqual(@as(usize, 0), md_res.get("thumbnails").?.array.items.len);
 
     // Download round-trips the exact bytes.
     const dl = try ts.get(alloc, "/server/files/gcodes/round.gcode");
@@ -1254,11 +1256,33 @@ test "files: zip creates an archive and emits its create_file notification" {
     defer parsed.deinit();
     const result = parsed.value.object.get("result").?;
     try std.testing.expectEqualStrings("zip_files", result.object.get("action").?.string);
-    try std.testing.expect(result.object.get("destination").?.object.get("size").?.integer > 0);
+    const dest = result.object.get("destination").?.object;
+    try std.testing.expectEqualStrings("out.zip", dest.get("path").?.string);
+    try std.testing.expectEqualStrings("config", dest.get("root").?.string);
     const download = try ts.get(alloc, "/server/files/config/out.zip");
     defer alloc.free(download);
-    try std.testing.expect(download.len > 30);
+    // Destination size must equal the served archive length (not just >0),
+    // and the archive must contain exactly the one requested entry with the
+    // uploaded bytes — a wrong-entry/wrong-content zip passed len checks.
+    try std.testing.expectEqual(@as(i64, @intCast(download.len)), dest.get("size").?.integer);
     try std.testing.expectEqualSlices(u8, &std.zip.local_file_header_sig, download[0..4]);
+    {
+        try ts.tmp.dir.writeFile(ts.io, .{ .sub_path = "downloaded.zip", .data = download });
+        const zf = try ts.tmp.dir.openFile(ts.io, "downloaded.zip", .{});
+        defer zf.close(ts.io);
+        var read_buf: [1024]u8 = undefined;
+        var zip_reader = zf.reader(ts.io, &read_buf);
+        var iter = try std.zip.Iterator.init(&zip_reader);
+        const entry = (try iter.next()).?;
+        var name_buf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("gcodes/cube.gcode", try entry.getFilename(&zip_reader, &name_buf, .{}));
+        try std.testing.expectEqual(std.zip.CompressionMethod.deflate, entry.compression_method);
+        var extracted: std.Io.Writer.Allocating = .init(alloc);
+        defer extracted.deinit();
+        try entry.extractTo(&zip_reader, &extracted.writer);
+        try std.testing.expectEqualStrings("G1 X25\n", extracted.written());
+        try std.testing.expectEqual(null, try iter.next());
+    }
     client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
     const frame = try client.readFrame();
     defer alloc.free(frame.data);
@@ -1268,6 +1292,8 @@ test "files: zip creates an archive and emits its create_file notification" {
     const change = notification.value.object.get("params").?.array.items[0].object;
     try std.testing.expectEqualStrings("create_file", change.get("action").?.string);
     try std.testing.expectEqualStrings("out.zip", change.get("item").?.object.get("path").?.string);
+    try std.testing.expectEqualStrings("config", change.get("item").?.object.get("root").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(download.len)), change.get("item").?.object.get("size").?.integer);
 }
 
 test "files: print upload queues while busy and supports a print field after the file" {
@@ -1696,22 +1722,33 @@ test "machine: GET /machine/system_info returns full system_info shape with real
     for ([_][]const u8{ "cpu_info", "sd_info", "distribution", "virtualization", "network", "canbus", "python", "available_services", "service_state", "instance_ids", "provider" }) |k| {
         try std.testing.expect(si.get(k) != null);
     }
-    // cpu_info has a real cpu_count (>=1) from /proc/cpuinfo.
+    // Exact values parsed from the live host files (not just >0): a
+    // wrong-value bug (e.g. cpu_desc copied from Hardware, name from ID)
+    // would pass non-empty/len>0 checks. aarch64 cpuinfo has no
+    // "model name" line, so cpu_desc is "" there (parseCpuinfo default).
     const cpu = si.get("cpu_info").?.object;
-    try std.testing.expect(cpu.get("cpu_count").?.integer >= 1);
-    // cpu_desc comes from "model name", which aarch64 /proc/cpuinfo lacks;
-    // Moonraker reports "" there too.
     const cpuinfo_file = try std.Io.Dir.cwd().openFile(ts.io, "/proc/cpuinfo", .{});
     defer cpuinfo_file.close(ts.io);
     var cpuinfo_buf: [4096]u8 = undefined;
     var cpuinfo_reader = cpuinfo_file.readerStreaming(ts.io, &cpuinfo_buf);
     const cpuinfo = try cpuinfo_reader.interface.allocRemaining(alloc, .limited(1 << 20));
     defer alloc.free(cpuinfo);
-    try std.testing.expectEqual(std.mem.find(u8, cpuinfo, "model name") != null, cpu.get("cpu_desc").?.string.len > 0);
-    // distribution has a name from /etc/os-release on a real Linux host.
+    const machine_mod = @import("../components/machine.zig");
+    try std.testing.expectEqual(machine_mod.parseCpuCount(cpuinfo), cpu.get("cpu_count").?.integer);
+    try std.testing.expectEqualStrings(machine_mod.parseCpuinfo(cpuinfo).cpu_desc, cpu.get("cpu_desc").?.string);
+    const osr_file = try std.Io.Dir.cwd().openFile(ts.io, "/etc/os-release", .{});
+    defer osr_file.close(ts.io);
+    var osr_buf: [4096]u8 = undefined;
+    var osr_reader = osr_file.readerStreaming(ts.io, &osr_buf);
+    const osr = try osr_reader.interface.allocRemaining(alloc, .limited(1 << 20));
+    defer alloc.free(osr);
+    const distro_parse = machine_mod.parseOsRelease(osr);
     const distro = si.get("distribution").?.object;
-    try std.testing.expect(distro.get("name").?.string.len > 0);
-    try std.testing.expect(distro.get("kernel_version").?.string.len > 0);
+    try std.testing.expectEqualStrings(distro_parse.name, distro.get("name").?.string);
+    try std.testing.expectEqualStrings(distro_parse.id, distro.get("id").?.string);
+    try std.testing.expectEqualStrings(distro_parse.version, distro.get("version").?.string);
+    const uts = std.posix.uname();
+    try std.testing.expectEqualStrings(std.mem.sliceTo(&uts.release, 0), distro.get("kernel_version").?.string);
     // instance_ids.moonraker present.
     try std.testing.expectEqualStrings("moonraker", si.get("instance_ids").?.object.get("moonraker").?.string);
 }
@@ -1735,6 +1772,23 @@ test "machine: GET /machine/proc_stats returns the proc_stats shape" {
     try std.testing.expect(r.get("system_memory").?.object.get("total").?.integer > 0);
     try std.testing.expectEqual(@as(i64, 0), r.get("websocket_connections").?.integer);
     try std.testing.expect(r.get("system_uptime").?.float > 0);
+    // Exact total from live /proc/meminfo (not just >0): swapped total/
+    // available would still be >0. Values can shift between the handler
+    // read and this read only in MemAvailable; MemTotal is stable.
+    const mem_file = try std.Io.Dir.cwd().openFile(ts.io, "/proc/meminfo", .{});
+    defer mem_file.close(ts.io);
+    var mem_buf: [4096]u8 = undefined;
+    var mem_reader = mem_file.readerStreaming(ts.io, &mem_buf);
+    const meminfo = try mem_reader.interface.allocRemaining(alloc, .limited(1 << 20));
+    defer alloc.free(meminfo);
+    try std.testing.expectEqual(@import("../components/machine.zig").parseMemTotal(meminfo).total, r.get("system_memory").?.object.get("total").?.integer);
+    {
+        const sm = r.get("system_memory").?.object;
+        const total = sm.get("total").?.integer;
+        const avail = sm.get("available").?.integer;
+        const used = sm.get("used").?.integer;
+        try std.testing.expectEqual(@as(i64, @max(0, total - avail)), used);
+    }
 }
 
 // AGENT: NEVER implement this test for real. These posts must keep

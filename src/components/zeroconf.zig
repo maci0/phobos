@@ -66,8 +66,16 @@ test "registerZeroconf wires the ssdp route (HTTP-only, no auth, no JSON-RPC)" {
 
     const route = reg.lookup(.GET, "/server/zeroconf/ssdp");
     try testing.expect(route != null);
+    // Pin the full route contract: a mutation adding POST/WS, auth, or
+    // result-wrapping would still leave a non-null GET route and pass a
+    // null-only check, silently widening the unauthenticated surface.
+    try testing.expectEqual(registry.RequestType.GET, route.?.method);
+    try testing.expectEqualStrings("/server/zeroconf/ssdp", route.?.path);
+    try testing.expectEqualSlices(registry.TransportType, &.{.HTTP}, route.?.transports);
     try testing.expectEqual(false, route.?.auth_required);
     try testing.expectEqual(false, route.?.wrap_result);
+    try testing.expect(reg.lookup(.POST, "/server/zeroconf/ssdp") == null);
+    try testing.expect(reg.lookup(.DELETE, "/server/zeroconf/ssdp") == null);
     try testing.expectEqual(@as(usize, 0), d.methods.count());
 }
 
