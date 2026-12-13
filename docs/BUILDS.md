@@ -93,12 +93,14 @@ Use `armv7-soft` for the profile that does not require an FPU, or
 
 ## Build and validate artifacts
 
-Run from a checkout with Zig 0.17.1, Bash, GNU `readelf` (binutils), `realpath`
-and `timeout` available, plus `sha256sum` (GNU coreutils) or BSD `shasum -a 256`
-where `sha256sum` is absent. `timeout`, `readelf` and `realpath` have no BSD
-fallback in the helper: on macOS install them (e.g. `brew install coreutils
-binutils`) first. Only `realpath -m` is probed: it is GNU-only, and the helper
-falls back to resolving an existing directory on BSD/macOS. The helper finds the checkout from `build.zig.zon` and
+Run from a checkout with Zig 0.17.1, Bash, GNU `readelf` (binutils), plus
+`sha256sum` (GNU coreutils) or BSD `shasum -a 256` where `sha256sum` is absent.
+`readelf` has no BSD fallback in the helper: on macOS install binutils
+(e.g. `brew install binutils`) first. `timeout` and `realpath` are probed:
+a missing `timeout` runs builds unbounded (with a warning), and `realpath -m`
+is GNU-only, so the helper falls back to creating and resolving the output
+directory (or anchoring to `$PWD` when no `realpath` exists) on BSD/macOS.
+The helper finds the checkout from `build.zig.zon` and
 derives asset versions from that manifest.
 
 ```sh

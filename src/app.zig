@@ -601,6 +601,14 @@ pub const App = struct {
         return initWithStore(alloc, .sqlite, aio, ":memory:", data_path);
     }
 
+    /// As initWithStore, but the null-data_path scratch datadir is
+    /// created under tmpdir (absolute) instead of /tmp. Pass the
+    /// process TMPDIR so hosts that move temp storage off /tmp
+    /// still get a usable scratch dir.
+    pub fn initWithStoreTmp(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8, tmpdir: ?[]const u8) !App {
+        return initWithStoreInner(alloc, db_backend, aio, db_path, data_path, tmpdir);
+    }
+
     /// Assemble the App with an explicit DataStore backend. `data_path` is
     /// the file_manager datadir (Moonraker's `-d`); when null, a per-instance
     /// `/tmp/phobos-data-<addr>` is used and `deinit` deletes it. `db_path`
@@ -608,6 +616,10 @@ pub const App = struct {
     /// `<datadir>/database` (file). Never keep real data under /tmp, which is
     /// tmpfs on embedded targets.
     pub fn initWithStore(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8) !App {
+        return initWithStoreInner(alloc, db_backend, aio, db_path, data_path, null);
+    }
+
+    fn initWithStoreInner(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8, tmpdir: ?[]const u8) !App {
         // Validate an explicitly configured datadir up front (before any
         // allocation) so a rejection doesn't leak partially-built state. A
         // relative `-d` would resolve against an unpredictable cwd.
@@ -641,7 +653,7 @@ pub const App = struct {
         errdefer alloc.destroy(bus);
         bus.* = NotifyBus.init(core, conns);
 
-        var dd_buf: [64]u8 = undefined;
+        var dd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const datadir = if (data_path) |dp| dd: {
             // Configured datadir (Moonraker's `-d`, validated absolute above):
             // create it and any missing parents fail-fast so a bad/unwritable
@@ -654,9 +666,12 @@ pub const App = struct {
             // path appears in logs/responses and cannot replay byte-for-byte.
             // Probe upward from 0 so concurrent instances still get distinct
             // dirs and a crashed run's stale dir is skipped, not reused.
+            // TMPDIR override: a relative or missing value falls back to
+            // /tmp (the historical default) rather than failing startup.
+            const base = if (tmpdir) |td| (if (td.len > 0 and std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/") else "/tmp") else "/tmp";
             var suffix: u32 = 0;
             while (suffix < 1000) : (suffix += 1) {
-                const dd_tmp = try std.mem.print(&dd_buf, "/tmp/phobos-data-{d}", .{suffix});
+                const dd_tmp = try std.mem.print(&dd_buf, "{s}/phobos-data-{d}", .{ base, suffix });
                 std.Io.Dir.cwd().createDirPath(aio, dd_tmp) catch |err| switch (err) {
                     error.PathAlreadyExists => continue,
                     else => return err,
@@ -3629,6 +3644,25 @@ test "initWithStore: data_path sets the datadir (Moonraker -d) and default datab
     try std.testing.expectEqualStrings(dp, app.datadir);
     try std.testing.expect(!app.temp_datadir);
     try tmp.dir.access(io, "database/moonraker-sql.db", .{});
+}
+
+test "initWithStoreTmp: null data_path uses TMPDIR override for scratch datadir" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    var app = try App.initWithStoreTmp(alloc, .sqlite, std.testing.io, ":memory:", null, root);
+    defer app.deinit(std.testing.io);
+    try std.testing.expect(std.mem.startsWith(u8, app.datadir, root));
+    try std.testing.expect(std.mem.find(u8, app.datadir, "phobos-data-") != null);
+}
+
+test "initWithStoreTmp: relative TMPDIR falls back to /tmp scratch datadir" {
+    const alloc = std.testing.allocator;
+    var app = try App.initWithStoreTmp(alloc, .sqlite, std.testing.io, ":memory:", null, "relative/tmp");
+    defer app.deinit(std.testing.io);
+    try std.testing.expect(std.mem.startsWith(u8, app.datadir, "/tmp/phobos-data-"));
 }
 
 test "initWithStore: relative data_path is rejected at startup" {

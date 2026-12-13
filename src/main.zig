@@ -787,7 +787,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     }
 
     const data_path = cli.data_path;
-    if (cli.dump_api) return dumpApi(alloc, aio, data_path, cli.compatibility);
+    if (cli.dump_api) return dumpApi(alloc, aio, data_path, init.environ_map.get("TMPDIR"), cli.compatibility);
 
     var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| configLoadFail(cli.output, alloc, cli.config_path, data_path, err);
     defer startup.deinit();
@@ -795,7 +795,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     std.log.info("datastore backend={s}{s}", .{ @tagName(startup.backend), startup.db_path orelse "" });
     std.log.info("build mode={s}", .{currentOptimizeModeName()});
     if (data_path) |dp| std.log.info("data path={s}", .{dp});
-    var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), cli.compatibility);
+    var server_app = try startup.createAppTmp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility);
     defer server_app.deinit(aio);
     try server_app.update_ctx.setGitEnvironment(init.environ_map);
 
@@ -887,7 +887,11 @@ const StartupConfig = struct {
     }
 
     fn createApp(self: *StartupConfig, aio: std.Io, data_path: ?[]const u8, home_directory: ?[]const u8, profile: compat.Profile) !app.App {
-        var result = try app.App.initWithStore(self.alloc, self.backend, aio, self.db_path, data_path);
+        return self.createAppTmp(aio, data_path, home_directory, null, profile);
+    }
+
+    fn createAppTmp(self: *StartupConfig, aio: std.Io, data_path: ?[]const u8, home_directory: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) !app.App {
+        var result = try app.App.initWithStoreTmp(self.alloc, self.backend, aio, self.db_path, data_path, tmpdir);
         errdefer result.deinit(aio);
         result.setCompatibility(profile);
         try result.mqtt_ctx.setHomeDirectory(home_directory);
@@ -928,8 +932,8 @@ pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8
 ///
 /// All arrays are sorted. Does not bind sockets; the database is in memory.
 /// An explicit datadir persists; the default temporary datadir is removed.
-pub fn dumpApi(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]const u8, profile: compat.Profile) !void {
-    const out = try buildDumpApiJson(alloc, aio, data_path, profile);
+pub fn dumpApi(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) !void {
+    const out = try buildDumpApiJson(alloc, aio, data_path, tmpdir, profile);
     defer alloc.free(out);
     try writeStdout(aio, out);
     try writeStdout(aio, "\n");
@@ -994,8 +998,8 @@ test "fuzz CLI output chunks preserve their full regular file bytes" {
 
 /// Build the --dump-api JSON without touching stdout (testable). `data_path`
 /// is as for `App.initWithStore`.
-pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]const u8, profile: compat.Profile) ![]u8 {
-    var server_app = try app.App.init(alloc, aio, data_path);
+pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) ![]u8 {
+    var server_app = try app.App.initWithStoreTmp(alloc, .sqlite, aio, ":memory:", data_path, tmpdir);
     defer server_app.deinit(aio);
     server_app.setCompatibility(profile);
 
@@ -1441,7 +1445,7 @@ test "dumpApi: output contains server.info and server.config" {
     defer tmp.cleanup();
     const data_path = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
     defer alloc.free(data_path);
-    const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
+    const out = try buildDumpApiJson(alloc, aio, data_path, null, .moonraker);
     defer alloc.free(out);
 
     try std.testing.expect(std.mem.find(u8, out, "\"server.info\"") != null);
@@ -1458,7 +1462,7 @@ test "dumpApi: output contains WS-only methods" {
     defer tmp.cleanup();
     const data_path = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
     defer alloc.free(data_path);
-    const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
+    const out = try buildDumpApiJson(alloc, aio, data_path, null, .moonraker);
     defer alloc.free(out);
 
     try std.testing.expect(std.mem.find(u8, out, "\"server.connection.identify\"") != null);
@@ -1475,7 +1479,7 @@ test "dumpApi: output contains upstream and timelapse notifications" {
     defer tmp.cleanup();
     const data_path = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
     defer alloc.free(data_path);
-    const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
+    const out = try buildDumpApiJson(alloc, aio, data_path, null, .moonraker);
     defer alloc.free(out);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
@@ -1495,7 +1499,7 @@ test "dumpApi: output contains all four router routes" {
     defer tmp.cleanup();
     const data_path = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
     defer alloc.free(data_path);
-    const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
+    const out = try buildDumpApiJson(alloc, aio, data_path, null, .moonraker);
     defer alloc.free(out);
 
     try std.testing.expect(std.mem.find(u8, out, "\"/server/jsonrpc\"") != null);
@@ -1519,7 +1523,7 @@ test "dumpApi: output is valid JSON with all required top-level keys" {
     defer tmp.cleanup();
     const data_path = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
     defer alloc.free(data_path);
-    const out = try buildDumpApiJson(alloc, aio, data_path, .moonraker);
+    const out = try buildDumpApiJson(alloc, aio, data_path, null, .moonraker);
     defer alloc.free(out);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
@@ -1546,7 +1550,7 @@ test "fuzz_dumpApi: output is always valid JSON" {
             defer tmp.cleanup();
             const data_path = try tmp.dir.realPathFileAlloc(io2, ".", std.heap.smp_allocator);
             defer std.heap.smp_allocator.free(data_path);
-            const out = try buildDumpApiJson(std.heap.smp_allocator, io2, data_path, .moonraker);
+            const out = try buildDumpApiJson(std.heap.smp_allocator, io2, data_path, null, .moonraker);
             defer std.heap.smp_allocator.free(out);
 
             const parsed = std.json.parseFromSlice(

@@ -146,7 +146,14 @@ done < build.zig.zon
 [[ -n $VERSION ]] || fail 'package version not found'
 ((${#SELECTED[@]})) || SELECTED=("${PROFILES[@]}")
 for selected in "${SELECTED[@]}"; do profile "$selected"; done
-for tool in readelf realpath timeout; do command -v "$tool" >/dev/null || fail "required command missing: $tool"; done
+command -v readelf >/dev/null || fail "required command missing: readelf"
+# `timeout` is GNU coreutils on Linux and absent on some BSD/macOS
+# hosts: probe it (as test.sh/check.sh do) and run unbounded when
+# missing rather than refusing to build. --verify-only never builds,
+# so a missing timeout must not block it.
+if ! $VERIFY_ONLY; then
+    command -v timeout >/dev/null 2>&1 || echo 'build-release: warning: timeout not found; builds will run unbounded (BUILD_TIMEOUT_SECONDS ignored)' >&2
+fi
 ZIG_VERSION=
 if ! $VERIFY_ONLY; then
     command -v "$ZIG" >/dev/null || fail "compiler not found: $ZIG"
@@ -156,12 +163,20 @@ fi
 # `realpath -m` is GNU-only (BSD/macOS realpath has no -m and requires
 # the path to exist). Probe capability, not OS name: fall back to
 # creating the directory then resolving it, which works everywhere.
+# Without any realpath, anchor to $PWD so the .scratch containment
+# check below still applies to an absolute path.
 OUTPUT_RAW=${OUTPUT:-$BUILD_ROOT/.scratch/release-v$VERSION}
-if OUTPUT=$(realpath -m -- "$OUTPUT_RAW" 2>/dev/null); then
+if command -v realpath >/dev/null 2>&1 && OUTPUT=$(realpath -m -- "$OUTPUT_RAW" 2>/dev/null); then
     :
-else
+elif command -v realpath >/dev/null 2>&1; then
     mkdir -p -- "$OUTPUT_RAW"
     OUTPUT=$(realpath -- "$OUTPUT_RAW")
+else
+    mkdir -p -- "$OUTPUT_RAW"
+    case "$OUTPUT_RAW" in
+        /*) OUTPUT=$OUTPUT_RAW ;;
+        *) OUTPUT=$PWD/$OUTPUT_RAW ;;
+    esac
 fi
 case "$OUTPUT/" in "$BUILD_ROOT"/.scratch/*) ;; *) fail 'output must be below this checkout .scratch directory' ;; esac
 if $VERIFY_ONLY; then
@@ -198,7 +213,12 @@ for selected in "${SELECTED[@]}"; do
         printf 'building %s (%s, %s)\n' "$selected" "$TARGET" "$CPU"
         jobs_flag=()
         [[ -z $BUILD_JOBS ]] || jobs_flag=("-j$BUILD_JOBS")
-        if ! timeout "$BUILD_TIMEOUT_SECONDS" "$ZIG" build --seed=0 -Doptimize=ReleaseFast -Dtarget="$TARGET" -Dcpu="$CPU" -Dsoftfp="$SOFTFP" "${jobs_flag[@]}" --prefix "$prefix" > "$prefix/build.log" 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            build_cmd=(timeout "$BUILD_TIMEOUT_SECONDS" "$ZIG")
+        else
+            build_cmd=("$ZIG")
+        fi
+        if ! "${build_cmd[@]}" build --seed=0 -Doptimize=ReleaseFast -Dtarget="$TARGET" -Dcpu="$CPU" -Dsoftfp="$SOFTFP" "${jobs_flag[@]}" --prefix "$prefix" > "$prefix/build.log" 2>&1; then
             cat "$prefix/build.log" >&2
             fail "$selected: build failed"
         fi
