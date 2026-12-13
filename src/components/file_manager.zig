@@ -822,7 +822,45 @@ const RootWalker = struct {
 
     const max_directories = 4096;
     const Mode = union(enum) { list, copy: []const u8 };
-    const Frame = struct { dir: Dir, iter: Dir.Iterator, prefix: []u8, canonical: []u8 };
+    const Frame = struct {
+        dir: Dir,
+        entries: std.ArrayList(Dir.Entry) = .empty,
+        index: usize = 0,
+        prefix: []u8,
+        canonical: []u8,
+    };
+
+    /// Read one directory fully and sort by name (byte order) so alias
+    /// winners, copy side effects and error order replay identically
+    /// from any readdir order (DST). Names are duped: Dir.Iterator
+    /// storage dies on the next read.
+    fn sortedEntries(io: std.Io, alloc: std.mem.Allocator, dir: Dir) !std.ArrayList(Dir.Entry) {
+        var out: std.ArrayList(Dir.Entry) = .empty;
+        errdefer {
+            for (out.items) |e| alloc.free(e.name);
+            out.deinit(alloc);
+        }
+        var iter = dir.iterate();
+        while (try iter.next(io)) |entry| {
+            const name = try alloc.dupe(u8, entry.name);
+            errdefer alloc.free(name);
+            try out.append(alloc, .{ .name = name, .kind = entry.kind, .inode = entry.inode });
+        }
+        std.mem.sort(Dir.Entry, out.items, {}, struct {
+            fn lessThan(_: void, a: Dir.Entry, b: Dir.Entry) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.lessThan);
+        return out;
+    }
+
+    fn freeFrame(alloc: std.mem.Allocator, mode: Mode, io: std.Io, frame: *Frame) void {
+        frame.dir.close(io);
+        for (frame.entries.items) |e| alloc.free(e.name);
+        frame.entries.deinit(alloc);
+        alloc.free(frame.prefix);
+        if (mode == .copy) alloc.free(frame.canonical);
+    }
     const Entry = struct { path: []const u8, kind: std.Io.File.Kind, dir: Dir, basename: []const u8 };
 
     fn init(io: std.Io, alloc: std.mem.Allocator, base: Resolved, mode: Mode) !RootWalker {
@@ -836,16 +874,23 @@ const RootWalker = struct {
         var self: RootWalker = .{ .alloc = alloc, .base = base, .mode = mode };
         errdefer self.stack.deinit(alloc);
         errdefer self.visited.deinit(alloc);
+        var entries = try sortedEntries(io, alloc, dir);
+        errdefer {
+            for (entries.items) |e| alloc.free(e.name);
+            entries.deinit(alloc);
+        }
         if (mode == .list) try self.visited.put(alloc, canonical, {});
-        try self.stack.append(alloc, .{ .dir = dir, .iter = dir.iterate(), .prefix = prefix, .canonical = canonical });
+        errdefer {
+            if (mode == .list) _ = self.visited.remove(canonical);
+        }
+        try self.stack.append(alloc, .{ .dir = dir, .entries = entries, .prefix = prefix, .canonical = canonical });
         return self;
     }
 
     fn deinit(self: *RootWalker, io: std.Io) void {
-        while (self.stack.pop()) |frame| {
-            frame.dir.close(io);
-            self.alloc.free(frame.prefix);
-            if (self.mode == .copy) self.alloc.free(frame.canonical);
+        while (self.stack.items.len > 0) {
+            var frame = self.stack.pop().?;
+            freeFrame(self.alloc, self.mode, io, &frame);
         }
         if (self.last_path) |path| self.alloc.free(path);
         self.stack.deinit(self.alloc);
@@ -860,13 +905,13 @@ const RootWalker = struct {
         self.last_path = null;
         while (self.stack.items.len > 0) {
             const top = &self.stack.items[self.stack.items.len - 1];
-            const entry = try top.iter.next(io) orelse {
-                const frame = self.stack.pop().?;
-                frame.dir.close(io);
-                self.alloc.free(frame.prefix);
-                if (self.mode == .copy) self.alloc.free(frame.canonical);
+            if (top.index >= top.entries.items.len) {
+                var frame = self.stack.pop().?;
+                freeFrame(self.alloc, self.mode, io, &frame);
                 continue;
-            };
+            }
+            const entry = top.entries.items[top.index];
+            top.index += 1;
             // Filesystem names are arbitrary bytes, but JSON listing
             // consumers need valid UTF-8. A non-UTF-8 name would be
             // stringified by std.json as a byte array, corrupting the
@@ -923,7 +968,12 @@ const RootWalker = struct {
                     errdefer {
                         if (self.mode == .list) _ = self.visited.remove(canonical);
                     }
-                    try self.stack.append(self.alloc, .{ .dir = dir, .iter = dir.iterate(), .prefix = prefix, .canonical = canonical });
+                    var child_entries = try sortedEntries(io, self.alloc, dir);
+                    errdefer {
+                        for (child_entries.items) |e| self.alloc.free(e.name);
+                        child_entries.deinit(self.alloc);
+                    }
+                    try self.stack.append(self.alloc, .{ .dir = dir, .entries = child_entries, .prefix = prefix, .canonical = canonical });
                     self.directories += 1;
                 } else |err| switch (err) {
                     error.AccessDenied, error.PermissionDenied, error.NotFound, error.FileNotFound, error.NotDir, error.Forbidden => if (self.mode == .copy) return err,
@@ -1822,17 +1872,31 @@ fn createArchive(ctx: *FileCtx, snapshot: *const FileCtx, destination: Resolved,
         } else if (info.kind == .directory) {
             const dir = try source.openDirectory(io, a);
             defer dir.close(io);
-            var iter = dir.iterate();
-            while (try iter.next(io)) |entry| {
-                sources.scanned += 1;
-                if (sources.scanned > 65536) return error.ArchiveTooLarge;
+            // Entry order is archive byte order: sort names so the same
+            // tree serializes byte-identically (DST). Kind is re-derived
+            // by the per-child stat below, as before.
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(a);
+            {
+                var iter = dir.iterate();
+                while (try iter.next(io)) |entry| {
+                    try names.append(a, try a.dupe(u8, entry.name));
+                    sources.scanned += 1;
+                    if (sources.scanned > 65536) return error.ArchiveTooLarge;
+                }
+            }
+            std.mem.sort([]const u8, names.items, {}, struct {
+                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.lessThan);
+            for (names.items) |entry_name| {
                 // Resolve each file independently, including in-root links.
                 // Missing, inaccessible and escaping children are omitted.
-                if (entry.kind == .directory) continue;
                 var child_arena = std.heap.ArenaAllocator.init(ctx.gpa);
                 defer child_arena.deinit();
                 const ca = child_arena.allocator();
-                const child = try childResolved(ca, source, entry.name);
+                const child = try childResolved(ca, source, entry_name);
                 if (archiveReserved(snapshot.excludes, child)) continue;
                 const st = child.stat(io, ca) catch |err| switch (err) {
                     error.NotFound, error.FileNotFound, error.Forbidden, error.AccessDenied, error.PermissionDenied, error.SymLinkLoop => continue,
@@ -2343,14 +2407,12 @@ test "listings follow in-root links and skip escaping or dangling ones" {
         try testing.expect(std.mem.find(u8, names.items, hidden) == null);
     }
 
-    // The first directory alias wins; returned paths sort case-insensitively.
+    // The first directory alias in byte order wins ("alias" < "real"),
+    // regardless of readdir order (DST); returned paths sort
+    // case-insensitively.
     const list = try handleList(@ptrCast(&ctx), try objParams(alloc, "{\"root\":\"gcodes\"}"), alloc);
     try testing.expectEqual(@as(usize, 4), list.array.items.len);
-    const alias_first = std.mem.startsWith(u8, list.array.items[0].object.get("path").?.string, "alias/");
-    const expected: [4][]const u8 = if (alias_first)
-        .{ "alias/file.gcode", "alias/inner.gcode", "link.gcode", "Zeta.gcode" }
-    else
-        .{ "link.gcode", "real/file.gcode", "real/inner.gcode", "Zeta.gcode" };
+    const expected: [4][]const u8 = .{ "alias/file.gcode", "alias/inner.gcode", "link.gcode", "Zeta.gcode" };
     for (expected, list.array.items) |want, got| {
         try testing.expectEqualStrings(want, got.object.get("path").?.string);
         try testing.expectEqual(@as(i64, 3), got.object.get("size").?.integer);
@@ -2360,6 +2422,57 @@ test "listings follow in-root links and skip escaping or dangling ones" {
     _ = try handleCopy(@ptrCast(&ctx), try objParams(alloc, "{\"source\":\"gcodes/real\",\"dest\":\"gcodes/copied\"}"), alloc);
     const inner = try std.Io.Dir.path.join(alloc, &.{ tr.roots[0].path, "copied/inner.gcode" });
     try testing.expectEqualStrings("G1\n", try Dir.cwd().readFileAlloc(tr.io, inner, alloc, .limited(16)));
+}
+
+test "DST: directory walks replay in byte order, not readdir order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tr = try TestRoots.init(alloc);
+    defer tr.deinit();
+    // Creation order differs from byte order on purpose: an unsorted walk
+    // (creation/inode order on tmpfs) must not reach listing aliases,
+    // copy side effects, or zip entry order.
+    try tr.writeFile("gcodes/Zeta.gcode", "G1\n");
+    try tr.writeFile("gcodes/alpha.gcode", "G1\n");
+    try tr.writeFile("gcodes/mid.gcode", "G1\n");
+    try tr.writeFile("gcodes/real/file.gcode", "G1\n");
+    try tr.writeFile("gcodes/real/inner.gcode", "G1\n");
+    try tr.tmp.dir.symLink(tr.io, "real", "gcodes/alias", .{});
+    try tr.tmp.dir.symLink(tr.io, "real", "gcodes/zalias", .{});
+    var ctx = tr.ctx();
+    defer ctx.deinit();
+
+    // First alias in byte order ("alias" < "real" < "zalias") wins the
+    // canonical directory, whichever way the filesystem listed them.
+    const base = try resolveRequestPath(&ctx, alloc, "gcodes");
+    var walker = try RootWalker.init(tr.io, alloc, base, .list);
+    defer walker.deinit(tr.io);
+    var seen: std.ArrayList([]const u8) = .empty;
+    defer seen.deinit(alloc);
+    while (try walker.next(tr.io)) |entry| try seen.append(alloc, try alloc.dupe(u8, entry.path));
+    try testing.expectEqualStrings("Zeta.gcode|alias|alias/file.gcode|alias/inner.gcode|alpha.gcode|mid.gcode|real|zalias", try std.mem.join(alloc, "|", seen.items));
+
+    // Zip entries follow archive-source byte order, so the same tree
+    // produces byte-identical archives from any readdir order.
+    _ = try handleZip(@ptrCast(&ctx), try objParams(alloc, "{\"dest\":\"config/out.zip\",\"items\":[\"gcodes\"],\"store_only\":true}"), alloc);
+    const zip_path = try std.Io.Dir.path.join(alloc, &.{ tr.base_path, "config/out.zip" });
+    const file = try Dir.cwd().openFile(tr.io, zip_path, .{});
+    defer file.close(tr.io);
+    var read_buf: [8192]u8 = undefined;
+    var reader = file.reader(tr.io, &read_buf);
+    var iter = try std.zip.Iterator.init(&reader);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    while (try iter.next()) |entry| {
+        var snk: std.Io.Writer.Allocating = .init(alloc);
+        defer snk.deinit();
+        try entry.extractTo(&reader, &snk.writer);
+        var name_buf: [256]u8 = undefined;
+        const fname = try entry.getFilename(&reader, &name_buf, .{});
+        try names.append(alloc, try alloc.dupe(u8, fname));
+    }
+    try testing.expectEqualStrings("gcodes/Zeta.gcode|gcodes/alpha.gcode|gcodes/mid.gcode", try std.mem.join(alloc, "|", names.items));
 }
 
 test "server.files.list skips a directory it cannot open" {

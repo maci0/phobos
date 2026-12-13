@@ -263,7 +263,7 @@ pub fn extract(io: Io, archive: Io.File, dest: Dir) !void {
     }
 }
 
-fn copyPersistent(io: Io, source: Dir, target: Dir, path: []const u8, budget: *u64, entries: *usize, depth: usize) anyerror!void {
+fn copyPersistent(io: Io, alloc: Allocator, source: Dir, target: Dir, path: []const u8, budget: *u64, entries: *usize, depth: usize) anyerror!void {
     if (depth > 64 or entries.* >= max_entries) return error.ReleaseTooLarge;
     entries.* += 1;
     const stat = source.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -294,8 +294,21 @@ fn copyPersistent(io: Io, source: Dir, target: Dir, path: []const u8, budget: *u
             defer child.close(io);
             const output = try target.createDirPathOpen(io, path, .{});
             defer output.close(io);
+            // Byte order, not readdir order: which files landed before
+            // a budget/error stop must replay identically (DST).
+            var names: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (names.items) |n| alloc.free(n);
+                names.deinit(alloc);
+            }
             var iter = child.iterate();
-            while (try iter.next(io)) |entry| try copyPersistent(io, child, output, entry.name, budget, entries, depth + 1);
+            while (try iter.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
+            std.mem.sort([]const u8, names.items, {}, struct {
+                fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.lessThan);
+            for (names.items) |name| try copyPersistent(io, alloc, child, output, name, budget, entries, depth + 1);
         },
         else => return error.UnsafePersistentFile,
     }
@@ -381,7 +394,7 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
             else => return err,
         };
         try to.deleteTree(io, part);
-        try copyPersistent(io, from, to, part, &budget, &entries, 0);
+        try copyPersistent(io, alloc, from, to, part, &budget, &entries, 0);
     }
     const has_backup = if (target.parent.openDir(io, target.backup, .{ .follow_symlinks = false })) |backup| blk: {
         defer backup.close(io);
@@ -917,14 +930,14 @@ test "fuzz persistent copies enforce byte budgets and preserve arbitrary content
             try src.writeFile(testing.io, .{ .sub_path = "file", .data = bytes[0..count] });
             var budget: u64 = count;
             var entries: usize = 0;
-            try copyPersistent(testing.io, src, dest, "file", &budget, &entries, 0);
+            try copyPersistent(testing.io, testing.allocator, src, dest, "file", &budget, &entries, 0);
             try testing.expectEqual(@as(u64, 0), budget);
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             try testing.expectEqualSlices(u8, bytes[0..count], try readText(arena.allocator(), testing.io, dest, "file"));
             if (count > 0) {
                 budget = count - 1;
-                try testing.expectError(error.ReleaseTooLarge, copyPersistent(testing.io, src, dest, "file", &budget, &entries, 0));
+                try testing.expectError(error.ReleaseTooLarge, copyPersistent(testing.io, testing.allocator, src, dest, "file", &budget, &entries, 0));
             }
         }
     }.run, .{});
@@ -1057,8 +1070,8 @@ test "installed releases validate identity and persistent copies reject symlinks
     defer output.close(testing.io);
     var bytes: u64 = 1024;
     var entries: usize = 0;
-    try testing.expectError(error.UnsafePersistentFile, copyPersistent(testing.io, client, output, "link", &bytes, &entries, 0));
-    try copyPersistent(testing.io, client, output, "release_info.json", &bytes, &entries, 0);
+    try testing.expectError(error.UnsafePersistentFile, copyPersistent(testing.io, testing.allocator, client, output, "link", &bytes, &entries, 0));
+    try copyPersistent(testing.io, testing.allocator, client, output, "release_info.json", &bytes, &entries, 0);
     try testing.expectEqualStrings(fixture_v1, try readText(alloc, testing.io, output, "release_info.json"));
     try client.createDir(testing.io, ".git", .default_dir);
     try testing.expectError(error.GitDirectory, installed(alloc, testing.io, client, fixture_source));
