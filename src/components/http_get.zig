@@ -382,6 +382,38 @@ test "requestToWriter streams a bounded response through the native request API"
     try testing.expectEqualStrings("hello", writer.buffered());
 }
 
+test "fuzz RateLimit capture: remote headers never crash and fields match trimmed decimal parse" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const names = [_][]const u8{ "x-ratelimit-limit", "X-RateLimit-Remaining", "x-ratelimit-reset", "etag" };
+            const name = names[smith.valueWithHash(u8, 0) % names.len];
+            var val_buf: [48]u8 = undefined;
+            const vlen = smith.valueRangeAtMostWithHash(u16, 0, val_buf.len, 1);
+            smith.bytesWithHash(val_buf[0..vlen], 2);
+            const value = val_buf[0..vlen];
+            var raw: [128]u8 = undefined;
+            const head_bytes = std.fmt.bufPrint(&raw, "HTTP/1.1 200 OK\r\n{s}: {s}\r\n\r\n", .{ name, value }) catch return;
+            const head = http.Client.Response.Head.parse(head_bytes) catch return;
+            var rate: RateLimit = .{};
+            rate.capture(&head);
+            // Pair invariant: a captured field must equal the decimal
+            // parse of the trimmed header value that supplied it;
+            // non-target names and unparseable values stay null.
+            const trimmed = std.mem.trim(u8, value, " \t");
+            const expected = std.fmt.parseInt(i64, trimmed, 10) catch null;
+            if (std.ascii.eqlIgnoreCase(name, "x-ratelimit-limit")) {
+                try testing.expectEqual(expected, rate.limit);
+            } else if (std.ascii.eqlIgnoreCase(name, "x-ratelimit-remaining")) {
+                try testing.expectEqual(expected, rate.remaining);
+            } else if (std.ascii.eqlIgnoreCase(name, "x-ratelimit-reset")) {
+                try testing.expectEqual(expected, rate.reset);
+            } else {
+                try testing.expect(rate.limit == null and rate.remaining == null and rate.reset == null);
+            }
+        }
+    }.run, .{});
+}
+
 test "fuzz requestToWriter validates unsupported URLs without network access" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {

@@ -1650,6 +1650,32 @@ test "fuzz extractDispositionField: arbitrary header bytes never crash" {
     }.run, .{});
 }
 
+test "fuzz extractDispositionFieldStar: arbitrary RFC5987 filename star yields valid UTF-8 or null" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const a = std.testing.allocator;
+            const prefix = "Content-Disposition: form-data; name=\"file\"; filename*=";
+            var hdr: [256]u8 = undefined;
+            @memcpy(hdr[0..prefix.len], prefix);
+            const tail_len = smith.valueRangeAtMostWithHash(u32, 0, hdr.len - prefix.len, 1);
+            smith.bytesWithHash(hdr[prefix.len .. prefix.len + tail_len], 2);
+            if (smith.valueWithHash(u8, 3) % 2 == 0 and tail_len + 8 < hdr.len - prefix.len) {
+                const cs = "UTF-8\'\'";
+                @memcpy(hdr[prefix.len + tail_len ..][0..cs.len], cs);
+                const total = prefix.len + tail_len + cs.len;
+                const decoded = extractDispositionFieldStar(a, hdr[0..total]) orelse return;
+                defer if (decoded.ptr != hdr[0..].ptr) a.free(decoded);
+                try std.testing.expect(std.unicode.utf8ValidateSlice(decoded));
+                return;
+            }
+            const decoded = extractDispositionFieldStar(a, hdr[0 .. prefix.len + tail_len]) orelse return;
+            defer if (decoded.ptr != hdr[0..].ptr) a.free(decoded);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(decoded));
+            try std.testing.expect(decoded.len <= tail_len);
+        }
+    }.run, .{});
+}
+
 fn buildTestServer(alloc: std.mem.Allocator, io: Io, core: *Core, d: *jsonrpc.Dispatcher, reg: *Registry, info: *methods.ServerInfo) !Server {
     d.* = jsonrpc.Dispatcher.init(alloc);
     reg.* = Registry.init(alloc, d);
