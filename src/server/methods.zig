@@ -14,6 +14,7 @@ const registry = @import("registry.zig");
 const config_mod = @import("../config/confighelper.zig");
 const Connections = @import("connections.zig").Connections;
 const jv = @import("../json/value.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 /// `(major, minor, patch)` returned both as the `api_version` array and the
 /// `api_version_string`. Matches Moonraker `API_VERSION = (1, 5, 0)`.
@@ -433,7 +434,10 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             if (s.len > 0) {
                 var lines = std.mem.splitScalar(u8, s, '\n');
                 while (lines.next()) |line| {
-                    const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+                    // Unicode trim, matching confighelper.dupeLines (the
+                    // sibling Moonraker `getlist` newline split): a NBSP-
+                    // padded element must not keep its padding here.
+                    const trimmed = unicode_case.trim(line);
                     if (trimmed.len == 0) continue;
                     // Coerce each element using the first default element as type hint.
                     const sample = if (arr.items.len > 0) arr.items[0] else null;
@@ -753,4 +757,20 @@ test "fuzz_methods: buildServerConfig always serializes" {
             try std.testing.expect(s.len > 0);
         }
     }.run, .{});
+}
+
+test "coerceStringToValue: newline list elements trim Unicode whitespace" {
+    const a = std.testing.allocator;
+    var defaults: std.json.Array = .init(a);
+    defer defaults.deinit();
+    try defaults.append(.{ .string = "x" });
+    const coerced = try coerceStringToValue(a, "\u{a0}caf\u{e9}\u{a0}\n\u{3000}plain \n\n", .{ .array = defaults });
+    defer {
+        var items = coerced.array;
+        for (items.items) |item| a.free(item.string);
+        items.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 2), coerced.array.items.len);
+    try std.testing.expectEqualStrings("caf\u{e9}", coerced.array.items[0].string);
+    try std.testing.expectEqualStrings("plain", coerced.array.items[1].string);
 }

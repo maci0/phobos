@@ -16,6 +16,7 @@
 const std = @import("std");
 const registry = @import("../server/registry.zig");
 const jv = @import("../json/value.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 const Registry = registry.Registry;
 
@@ -73,7 +74,9 @@ pub const NotifierCtx = struct {
         var events: std.ArrayList([]const u8) = .empty;
         var it = std.mem.splitScalar(u8, src.events, ',');
         while (it.next()) |raw| {
-            const event = std.mem.trim(u8, raw, &std.ascii.whitespace);
+            // Unicode trim, matching Moonraker `getlist` `.strip()`:
+            // a NBSP-padded event name must still match the notify event.
+            const event = unicode_case.trim(raw);
             if (event.len > 0) try events.append(a, try a.dupe(u8, event));
         }
         const grown = try a.alloc(Notifier, self.notifiers.len + 1);
@@ -383,4 +386,13 @@ test "fuzz handleNotifierTest: arbitrary params never crash" {
             _ = handleNotifierTest(@ptrCast(&ctx), p.value, a) catch {};
         }
     }.run, .{});
+}
+
+test "addNotifier: events trim Unicode whitespace like Moonraker getlist" {
+    var ctx = NotifierCtx{};
+    defer ctx.deinit(testing.allocator);
+    try ctx.addNotifier(testing.allocator, .{ .name = "n", .url = "json://h", .events = "\u{a0}complete\u{a0}, \u{3000}error\u{202f}" });
+    try testing.expectEqual(@as(usize, 2), ctx.notifiers[0].events.len);
+    try testing.expectEqualStrings("complete", ctx.notifiers[0].events[0]);
+    try testing.expectEqualStrings("error", ctx.notifiers[0].events[1]);
 }

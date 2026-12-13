@@ -39,6 +39,7 @@ const mqtt_proto = @import("mqtt_proto.zig");
 const mqtt_status = @import("mqtt_status.zig");
 const connections = @import("../server/connections.zig");
 const deadline_writer = @import("../util/deadline_writer.zig");
+const unicode_case = @import("../util/unicode_case.zig");
 
 const Registry = registry.Registry;
 const Io = std.Io;
@@ -1798,17 +1799,17 @@ pub fn parseStatusObjects(alloc: std.mem.Allocator, text: []const u8) !std.json.
     var objects: std.json.ObjectMap = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+        const trimmed = unicode_case.trim(line);
         if (trimmed.len == 0) continue;
         const separator = std.mem.findScalar(u8, trimmed, '=');
-        const name = std.mem.trim(u8, trimmed[0 .. separator orelse trimmed.len], &std.ascii.whitespace);
+        const name = unicode_case.trim(trimmed[0 .. separator orelse trimmed.len]);
         if (name.len == 0 or name.len > connections.max_subscription_name_len) return error.InvalidStatusObjects;
         if (!objects.contains(name) and objects.count() == connections.max_subscription_objects) return error.InvalidStatusObjects;
         var fields: std.json.Array = .init(alloc);
         if (separator) |index| {
             var values = std.mem.splitScalar(u8, trimmed[index + 1 ..], ',');
             while (values.next()) |value| {
-                const field = std.mem.trim(u8, value, &std.ascii.whitespace);
+                const field = unicode_case.trim(value);
                 if (field.len == 0) continue;
                 if (fields.items.len == connections.max_subscription_objects or field.len > connections.max_subscription_name_len) return error.InvalidStatusObjects;
                 try fields.append(.{ .string = try alloc.dupe(u8, field) });
@@ -2119,4 +2120,12 @@ test "wakeWaiters: allocation failure copies nothing and flags the waiter" {
     try testing.expect(waiter.done.isSet());
     try testing.expect(waiter.payload == null);
     try testing.expect(waiter.payload_failed);
+}
+
+test "MQTT status config trims Unicode whitespace around names and fields" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const value = try parseStatusObjects(arena.allocator(), "\u{a0}extruder\u{a0} = \u{3000}temperature\u{a0}\n");
+    try testing.expectEqual(@as(usize, 1), value.object.count());
+    try testing.expectEqualStrings("temperature", value.object.get("extruder").?.array.items[0].string);
 }
