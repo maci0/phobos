@@ -538,28 +538,109 @@ fn parseArgs(args: []const []const u8) ParseResult {
     return .{ .cli = cli, .failure = result_failure };
 }
 
+/// Write `bytes` as one JSON string. A subject can be an arbitrary argv
+/// word or path, so it may not be valid UTF-8: `std.json` would then
+/// encode a `[]const u8` as an array of byte values, changing the field's
+/// type. Invalid bytes become U+FFFD instead, so every field stays a
+/// string and the envelope stays one line.
+fn writeJsonString(w: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
+    const hex = "0123456789abcdef";
+    try w.writeByte('"');
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        defer i += 1;
+        switch (b) {
+            '"', '\\' => {
+                try w.writeByte('\\');
+                try w.writeByte(b);
+            },
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0c => try w.writeAll("\\f"),
+            0x00...0x07, 0x0b, 0x0e...0x1f, 0x7f => {
+                try w.writeAll("\\u00");
+                try w.writeByte(hex[b >> 4]);
+                try w.writeByte(hex[b & 0xf]);
+            },
+            0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try w.writeByte(b),
+            else => {
+                const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+                if (seq_len != 0 and i + seq_len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i .. i + seq_len])) {
+                    try w.writeAll(bytes[i .. i + seq_len]);
+                    i += seq_len - 1;
+                } else {
+                    try w.writeAll("\\ufffd");
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
 /// Render `f` for stderr: a message and hint line in text, or the CLI Spec
-/// error envelope as one JSON line.
+/// error envelope as one JSON line. Text subjects go through
+/// `writeEscaped` so a subject containing a newline cannot forge a second
+/// stderr line (the hint must stay the last line).
 fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.Error!void {
     switch (mode) {
         .auto, .text => {
             try w.print("phobos: error: {s}", .{f.message});
-            if (f.subject) |subject| try w.print(": '{s}'", .{subject});
-            if (f.conflicts_with) |other| try w.print("; conflicts with '{s}'", .{other});
-            if (f.suggestion) |suggestion| try w.print("; did you mean '{s}'?", .{suggestion});
+            if (f.subject) |subject| {
+                try w.writeAll(": '");
+                try writeEscaped(w, subject);
+                try w.writeByte('\'');
+            }
+            if (f.conflicts_with) |other| {
+                try w.writeAll("; conflicts with '");
+                try writeEscaped(w, other);
+                try w.writeByte('\'');
+            }
+            if (f.suggestion) |suggestion| {
+                try w.writeAll("; did you mean '");
+                try writeEscaped(w, suggestion);
+                try w.writeAll("'?");
+            }
             if (f.cause) |cause| try w.print(" ({s})", .{@errorName(cause)});
             try w.print("\n{s}\n", .{f.hint});
         },
         .json => {
-            const Details = struct { subject: ?[]const u8, cause: ?[]const u8, suggestion: ?[]const u8, conflicts_with: ?[]const u8 };
-            const details: ?Details = if (f.subject == null and f.cause == null and f.suggestion == null and f.conflicts_with == null) null else .{
-                .subject = f.subject,
-                .cause = if (f.cause) |cause| @errorName(cause) else null,
-                .suggestion = f.suggestion,
-                .conflicts_with = f.conflicts_with,
-            };
-            const envelope = .{ .@"error" = .{ .kind = @tagName(f.kind), .message = f.message, .hint = f.hint, .details = details } };
-            try w.print("{f}\n", .{std.json.fmt(envelope, .{ .emit_null_optional_fields = false })});
+            try w.writeAll("{\"error\":{\"kind\":");
+            try writeJsonString(w, @tagName(f.kind));
+            try w.writeAll(",\"message\":");
+            try writeJsonString(w, f.message);
+            try w.writeAll(",\"hint\":");
+            try writeJsonString(w, f.hint);
+            if (f.subject != null or f.cause != null or f.suggestion != null or f.conflicts_with != null) {
+                try w.writeAll(",\"details\":{");
+                var first = true;
+                if (f.subject) |subject| {
+                    try w.writeAll("\"subject\":");
+                    try writeJsonString(w, subject);
+                    first = false;
+                }
+                if (f.cause) |cause| {
+                    if (!first) try w.writeByte(',');
+                    try w.writeAll("\"cause\":");
+                    try writeJsonString(w, @errorName(cause));
+                    first = false;
+                }
+                if (f.suggestion) |suggestion| {
+                    if (!first) try w.writeByte(',');
+                    try w.writeAll("\"suggestion\":");
+                    try writeJsonString(w, suggestion);
+                    first = false;
+                }
+                if (f.conflicts_with) |other| {
+                    if (!first) try w.writeByte(',');
+                    try w.writeAll("\"conflicts_with\":");
+                    try writeJsonString(w, other);
+                }
+                try w.writeByte('}');
+            }
+            try w.writeAll("}}\n");
         },
     }
 }
@@ -1352,7 +1433,7 @@ test "parseArgs suggests canonical flags for wrong-form known names" {
 
 test "writeFailure renders text and the CLI Spec JSON envelope" {
     const usage: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = "--bo\"gus\n" };
-    try expectFailureText(.auto, usage, "phobos: error: unknown argument: '--bo\"gus\n'\nrun 'phobos --help' for usage\n");
+    try expectFailureText(.auto, usage, "phobos: error: unknown argument: '--bo\"gus\\x0a'\nrun 'phobos --help' for usage\n");
     try expectFailureText(.json, usage, "{\"error\":{\"kind\":\"usage\",\"message\":\"unknown argument\",\"hint\":\"run 'phobos --help' for usage\",\"details\":{\"subject\":\"--bo\\\"gus\\n\"}}}\n");
     const runtime: Failure = .{ .kind = .failure, .message = "cannot read", .subject = "/x", .cause = error.ParseError, .hint = "check it" };
     try expectFailureText(.text, runtime, "phobos: error: cannot read: '/x' (ParseError)\ncheck it\n");
@@ -1365,6 +1446,17 @@ test "writeFailure renders text and the CLI Spec JSON envelope" {
     try expectFailureText(.json, conflict, "{\"error\":{\"kind\":\"usage\",\"message\":\"conflicting arguments\",\"hint\":\"pass only one\",\"details\":{\"subject\":\"--version\",\"conflicts_with\":\"--dump-api\"}}}\n");
     try std.testing.expectEqual(@as(u8, 2), ErrorKind.usage.exitCode());
     try std.testing.expectEqual(@as(u8, 1), ErrorKind.failure.exitCode());
+}
+
+test "writeFailure keeps JSON string fields for non-UTF-8 subjects" {
+    // An arbitrary argv word can be invalid UTF-8. The JSON envelope must
+    // still carry it as one string (invalid bytes become U+FFFD), never as
+    // an array of byte values, and must stay exactly one line.
+    const bad: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = "--bad\xfflag", .hint = "run 'phobos --help' for usage" };
+    try expectFailureText(.json, bad, "{\"error\":{\"kind\":\"usage\",\"message\":\"unknown argument\",\"hint\":\"run 'phobos --help' for usage\",\"details\":{\"subject\":\"--bad\\ufffdlag\"}}}\n");
+    // Valid multibyte UTF-8 passes through unchanged.
+    const utf8: Failure = .{ .kind = .usage, .message = "m", .subject = "caf\xc3\xa9\x01\x7f", .hint = "h" };
+    try expectFailureText(.json, utf8, "{\"error\":{\"kind\":\"usage\",\"message\":\"m\",\"hint\":\"h\",\"details\":{\"subject\":\"caf\xc3\xa9\\u0001\\u007f\"}}}\n");
 }
 
 test "fuzz parseArgs and writeFailure accept arbitrary arguments" {
