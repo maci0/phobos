@@ -320,7 +320,7 @@ pub const SlowContext = struct {
 };
 
 pub fn logSlowDispatch(transport: TransportType, method: []const u8, started_ns: u64, io: std.Io, ctx: SlowContext) void {
-    const elapsed_ms = (clock.monotonicNanos(io) -| started_ns) / std.time.ns_per_ms;
+    const elapsed_ms = clock.elapsedMs(io, started_ns);
     if (!isSlowDispatch(elapsed_ms)) return;
     if (ctx.connection_id) |cid| {
         std.log.warn("{t} {s} (connection {d}, request {s}) took {d} ms", .{ transport, method, cid, ctx.request_id orelse "-", elapsed_ms });
@@ -400,13 +400,18 @@ fn writeLogEscaped(w: *std.Io.Writer, s: []const u8) !void {
 
 /// Replace the reserved verb slot after an upstream failure. The caller must
 /// immediately return UpstreamRequestFailed. Storage belongs to alloc.
-pub fn setErrorReply(alloc: std.mem.Allocator, params: std.json.Value, status: std.http.Status, message: []const u8) error{OutOfMemory}!void {
-    std.debug.assert(params == .object);
-    const slot = params.object.getPtr(method_key).?;
+/// Returns false when `params` has no server-owned slot (a direct internal
+/// call that never went through `requestParams`); the caller should then
+/// return its own error instead of UpstreamRequestFailed, whose reply would
+/// otherwise be the generic 500 with no status/message.
+pub fn setErrorReply(alloc: std.mem.Allocator, params: std.json.Value, status: std.http.Status, message: []const u8) error{OutOfMemory}!bool {
+    if (params != .object) return false;
+    const slot = params.object.getPtr(method_key) orelse return false;
     var fields: std.json.ObjectMap = .empty;
     try fields.put(alloc, "status", .{ .integer = @backingInt(status) });
     try fields.put(alloc, "message", .{ .string = try alloc.dupe(u8, message) });
     slot.* = .{ .object = fields };
+    return true;
 }
 
 test "a 5xx handler fault is logged with method and error; a 4xx is not" {
@@ -804,13 +809,16 @@ test "upstream error uses only the server-owned request slot" {
     , .{});
     const params = try requestParams(a, forged.object, .GET, .{}, false);
     try std.testing.expectEqual(@as(i64, 500), (try errorReply(error.UpstreamRequestFailed, params, a)).rpc_code);
-    try setErrorReply(a, params, .conflict, "upstream conflict");
+    try std.testing.expect(try setErrorReply(a, params, .conflict, "upstream conflict"));
     const reply = try errorReply(error.UpstreamRequestFailed, params, a);
     try std.testing.expectEqual(std.http.Status.conflict, reply.status);
     try std.testing.expectEqualStrings("upstream conflict", reply.message);
     try std.testing.expectEqual(@as(i64, 409), reply.rpc_code);
-    try setErrorReply(a, params, .ok, "invalid success");
+    try std.testing.expect(try setErrorReply(a, params, .ok, "invalid success"));
     try std.testing.expectEqual(@as(i64, 500), (try errorReply(error.UpstreamRequestFailed, params, a)).rpc_code);
+    // No server-owned slot (direct internal call): false, no panic.
+    try std.testing.expect(!try setErrorReply(a, .null, .bad_request, "x"));
+    try std.testing.expect(!try setErrorReply(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{}", .{}), .bad_request, "x"));
 }
 
 test "every transport replaces a forged upstream error with its verb" {
@@ -849,7 +857,7 @@ test "fuzz upstream error carrier validates status and retains owned text" {
             smith.bytesWithHash(&message, 0);
             const params = try requestParams(a, null, .POST, .{}, false);
             const status = smith.valueRangeAtMostWithHash(u16, 100, 999, 1);
-            try setErrorReply(a, params, @fromBackingInt(@intCast(status)), &message);
+            try std.testing.expect(try setErrorReply(a, params, @fromBackingInt(@intCast(status)), &message));
             const reply = try errorReply(error.UpstreamRequestFailed, params, a);
             if (status >= 400 and status <= 599) {
                 try std.testing.expectEqual(status, @backingInt(reply.status));

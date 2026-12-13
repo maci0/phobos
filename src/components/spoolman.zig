@@ -893,7 +893,7 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
 
     if (response.status >= 400) {
         if (!use_v2) {
-            try jsonrpc.setErrorReply(alloc, params, @fromBackingInt(@intCast(response.status)), response.reason);
+            if (!try jsonrpc.setErrorReply(alloc, params, @fromBackingInt(@intCast(response.status)), response.reason)) return error.ServiceUnavailable;
             return error.UpstreamRequestFailed;
         }
         // Surface Spoolman's own {"message": ...} from the error body when present.

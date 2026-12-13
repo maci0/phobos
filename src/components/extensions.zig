@@ -227,7 +227,7 @@ pub fn handleRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const response = try std.json.parseFromSliceLeaky(std.json.Value, alloc, payload, .{ .allocate = .alloc_always });
     if (response.object.get("result")) |result| if (result != .null) return result;
     const message = try alloc.print("Agent {s} RPC error", .{name});
-    try jsonrpc.setErrorReply(alloc, params, .failed_dependency, message);
+    if (!try jsonrpc.setErrorReply(alloc, params, .failed_dependency, message)) return error.AgentDisconnected;
     const carrier = params.object.getPtr(jsonrpc.method_key).?;
     try carrier.object.put(alloc, "data", response.object.get("error") orelse .null);
     return error.UpstreamRequestFailed;

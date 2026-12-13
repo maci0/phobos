@@ -1168,9 +1168,8 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     const result_state = ctx.processDeviceKeyed(dev_name, action, false, alloc, if (idem) |k| (if (k.len == 0) null else k) else null) catch |err| {
         if (err != error.DeviceRequestFailed) return err;
         const failed = ctx.findDevice(dev_name) orelse return error.NotFound;
-        if (params.object.get(jsonrpc.method_key) == null) return err;
         const message = try alloc.print("Error Setting Device Status: {s} to {s}: {s}", .{ dev_name, failed.requested_state orelse action, failed.request_error orelse "DeviceRequestFailed" });
-        try jsonrpc.setErrorReply(alloc, params, .bad_request, message);
+        if (!try jsonrpc.setErrorReply(alloc, params, .bad_request, message)) return err;
         return error.UpstreamRequestFailed;
     };
     var obj: std.json.ObjectMap = .empty;

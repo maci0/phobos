@@ -22,6 +22,13 @@ pub fn monotonicNanos(io: Io) u64 {
     return std.math.lossyCast(u64, Io.Clock.awake.now(io).toNanoseconds());
 }
 
+/// Whole milliseconds between `started_ns` (from `monotonicNanos`) and now,
+/// saturating at 0 if the clock went backwards. Truncation is the intent:
+/// a sub-millisecond gap is 0 ms.
+pub fn elapsedMs(io: Io, started_ns: u64) u64 {
+    return (monotonicNanos(io) -| started_ns) / std.time.ns_per_ms;
+}
+
 pub fn bootSeconds(io: Io) f64 {
     return seconds(io, .boot);
 }
@@ -46,6 +53,11 @@ test "wall clocks are positive and consistent" {
     const s = wallSeconds(std.testing.io);
     try std.testing.expect(s > 1_700_000_000.0);
     try std.testing.expectApproxEqAbs(s, @as(f64, @floatFromInt(wallSecondsInt(std.testing.io))), 2.0);
+}
+
+test "elapsedMs saturates a future start to zero" {
+    try std.testing.expectEqual(@as(u64, 0), elapsedMs(std.testing.io, std.math.maxInt(u64)));
+    try std.testing.expect(elapsedMs(std.testing.io, monotonicNanos(std.testing.io)) < 1000);
 }
 
 test "monotonic clocks and process CPU clocks are nonnegative" {

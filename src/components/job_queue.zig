@@ -840,10 +840,11 @@ pub fn handleStart(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator)
     }
     if (next_state) |s| {
         c.setQueueState(s);
-        response.object.getPtr("queue_state").?.* = .{ .string = s };
+        const state_slot = response.object.getPtr("queue_state").?;
+        state_slot.* = .{ .string = s };
         // Outside the lock: scheduling joins the prior worker thread.
         if (std.mem.eql(u8, s, "loading") and !c.scheduleNextJobDispatch(.immediate)) {
-            response.object.getPtr("queue_state").?.* = .{ .string = "paused" };
+            state_slot.* = .{ .string = "paused" };
         }
     }
     return response;

@@ -513,10 +513,11 @@ pub const WledCtx = struct {
     }
 
     fn requestError(self: *WledCtx, alloc: std.mem.Allocator, params: std.json.Value, name: []const u8, err: anyerror) anyerror {
-        if (err != error.DeviceRequestFailed or params != .object or !params.object.contains("_method")) return err;
+        if (err != error.DeviceRequestFailed) return err;
         const strip = self.findStrip(name) orelse return err;
         const message = strip.error_state orelse return err;
-        jsonrpc.setErrorReply(alloc, params, .bad_request, message) catch |failure| return failure;
+        const carried = jsonrpc.setErrorReply(alloc, params, .bad_request, message) catch |failure| return failure;
+        if (!carried) return err;
         return error.UpstreamRequestFailed;
     }
 

@@ -1003,7 +1003,7 @@ pub const KlippyCtx = struct {
     /// (no per-request log volume); the timeout warn above covers the
     /// never-answered case. 1 s mirrors the WS/REST dispatch threshold.
     fn noteKlippyLatency(io: std.Io, method: []const u8, id: u64, started_ns: u64) void {
-        const elapsed_ms = (clock.monotonicNanos(io) -| started_ns) / std.time.ns_per_ms;
+        const elapsed_ms = clock.elapsedMs(io, started_ns);
         if (elapsed_ms >= slow_klippy_ms) std.log.warn("klippy request '{s}' (id {d}) took {d} ms", .{ method, id, elapsed_ms });
     }
 
@@ -1025,7 +1025,7 @@ pub const KlippyCtx = struct {
             message = owned;
             self.pending_error = null;
         }
-        jsonrpc.setErrorReply(alloc, client_params, .bad_request, message) catch |err| {
+        _ = jsonrpc.setErrorReply(alloc, client_params, .bad_request, message) catch |err| {
             if (message.ptr != "Malformed Klippy Response".ptr) self.gpa.free(message);
             return err;
         };

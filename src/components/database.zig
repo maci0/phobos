@@ -527,10 +527,7 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
 
 fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, msg: []const u8) !void {
     if (!c.isPrinting()) return;
-    if (params == .object and params.object.contains("_method")) {
-        try jsonrpc.setErrorReply(alloc, params, .bad_request, msg);
-        return error.UpstreamRequestFailed;
-    }
+    if (try jsonrpc.setErrorReply(alloc, params, .bad_request, msg)) return error.UpstreamRequestFailed;
     return error.PrinterBusy;
 }
 

@@ -81,7 +81,10 @@ pub const Archive = struct {
             crc.update(chunk);
             try destination.writeAll(chunk);
             read_offset += n;
-            _ = try position(self.output);
+            // Fail before writing a whole >ZIP32 file: position only grows,
+            // so once current position + remaining input would cross u32
+            // the archive can never be representable.
+            if (read_offset != st.size and @as(u64, try position(self.output)) + (st.size - read_offset) >= std.math.maxInt(u32)) return error.ArchiveTooLarge;
         }
         if (!self.store_only) try self.compressor.?.finish();
         const compressed_size = (try position(self.output)) - data_start;
@@ -131,7 +134,6 @@ pub const Archive = struct {
             .central_directory_offset = start,
             .comment_len = 0,
         }), .little);
-        _ = try position(self.output);
         try self.output.flush();
         self.finished = true;
     }

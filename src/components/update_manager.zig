@@ -716,13 +716,15 @@ fn appendPyListItem(alloc: std.mem.Allocator, list: *std.ArrayList(u8), name: []
 }
 
 fn appendPyHexEscape(alloc: std.mem.Allocator, list: *std.ArrayList(u8), kind: u8, value: u21, width: usize) !void {
+    std.debug.assert(width >= 1);
+    std.debug.assert(width <= 5); // u21 needs at most 5 hex digits
     const hex = "0123456789abcdef";
     try list.append(alloc, '\\');
     try list.append(alloc, kind);
-    var shift: usize = (width - 1) * 4;
-    while (true) : (shift -= 4) {
-        try list.append(alloc, hex[(value >> @intCast(shift)) & 0xf]);
-        if (shift == 0) break;
+    var digits_left = width;
+    while (digits_left != 0) : (digits_left -= 1) {
+        const shift: u5 = @intCast((digits_left - 1) * 4);
+        try list.append(alloc, hex[(value >> shift) & 0xf]);
     }
 }
 
