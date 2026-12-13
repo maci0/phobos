@@ -294,6 +294,7 @@ fn jsonStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
 /// or `feather/update_progress`.
 pub fn onKlippyMethod(ctx: *anyopaque, alloc: std.mem.Allocator, method: []const u8, params: std.json.Value) anyerror!void {
     const self: *FeatherCtx = @ptrCast(@alignCast(ctx));
+    if (!self.enabled) return;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -426,6 +427,22 @@ test "Feather forwards intermediate progress only for the active source and toke
     updates.printing_ctx = &recorder;
     const failed = try freshStatus(&self, a, 8);
     try std.testing.expectEqualStrings("UpdateBusy", failed.object.get("error").?.string);
+}
+
+test "onKlippyMethod: disabled FeatherCtx drops calls" {
+    var rec = Recorder{ .cmds = .empty, .methods = .empty, .states = .empty, .alloc = std.testing.allocator };
+    defer {
+        for (rec.cmds.items) |s| std.testing.allocator.free(s);
+        rec.cmds.deinit(std.testing.allocator);
+        for (rec.methods.items) |s| std.testing.allocator.free(s);
+        rec.methods.deinit(std.testing.allocator);
+        for (rec.states.items) |s| std.testing.allocator.free(s);
+        rec.states.deinit(std.testing.allocator);
+    }
+    var feather = FeatherCtx{ .idle_ctx = &rec, .cmd = Recorder.cmd, .cmd_ctx = &rec, .klippy_send = Recorder.send, .klippy_send_ctx = &rec };
+    try onKlippyMethod(&feather, std.testing.allocator, "feather_reset_forge_x_update", .{ .object = .empty });
+    try std.testing.expectEqual(@as(usize, 0), rec.cmds.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rec.methods.items.len);
 }
 
 test "fuzz Feather failure text remains bounded" {
@@ -569,6 +586,7 @@ test "dispatchRemoteMethod: reset runs git through the runner before reset_compl
         .idle_ctx = &rec,
         .cmd = Recorder.cmd,
         .cmd_ctx = &rec,
+        .enabled = true,
         .klippy_send = Recorder.send,
         .klippy_send_ctx = &rec,
     };
@@ -617,6 +635,7 @@ test "dispatchRemoteMethod: idle refusal does not run git" {
         .updates = &updates,
         .cmd = Recorder.cmd,
         .cmd_ctx = &rec,
+        .enabled = true,
         .klippy_send = Recorder.send,
         .klippy_send_ctx = &rec,
     };
@@ -675,6 +694,7 @@ test "dispatchRemoteMethod: update calls machine.update.client before complete" 
         .idle_ctx = &rec,
         .cmd = Recorder.cmd,
         .cmd_ctx = &rec,
+        .enabled = true,
         .klippy_send = Recorder.send,
         .klippy_send_ctx = &rec,
     };
@@ -719,6 +739,7 @@ test "dispatchFrame: id-less feather reset reaches onKlippyMethod" {
         .idle_ctx = &rec,
         .cmd = Recorder.cmd,
         .cmd_ctx = &rec,
+        .enabled = true,
         .klippy_send = Recorder.send,
         .klippy_send_ctx = &rec,
     };
@@ -765,6 +786,7 @@ test "dispatchRemoteMethod: no runner does not report reset_complete" {
         .updates = &updates,
         .idle = idleYes,
         .idle_ctx = &rec,
+        .enabled = true,
         .klippy_send = Recorder.send,
         .klippy_send_ctx = &rec,
     };

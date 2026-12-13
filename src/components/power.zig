@@ -391,6 +391,7 @@ pub const PowerCtx = struct {
         self.klippy_started = self.klippy_ready or self.klippy_shutdown or std.mem.eql(u8, state, "error");
         var it = self.devices.valueIterator();
         while (it.next()) |dev| {
+            if (std.mem.eql(u8, dev.type_str, "klipper_device")) dev.is_shutdown = self.klippy_shutdown;
             if (self.klippy_shutdown and dev.off_when_shutdown) dev.shutdown_off_at = now_seconds + dev.off_when_shutdown_delay;
             if (!self.klippy_shutdown) dev.shutdown_off_at = null;
             if (self.klippy_started and dev.need_scheduled_restart) {
@@ -2409,6 +2410,7 @@ test "power schedules queue, shutdown, services, firmware restart and automatic 
     try ctx.tick(6, a);
     try testing.expectEqual(@as(usize, 1), actions.restarts);
     ctx.onKlippyState("shutdown", 7);
+    try testing.expectEqual(false, ctx.findDevice("psu").?.is_shutdown); // gpio: sibling field stays false (see buildDeviceInfo)
     try ctx.tick(8, a);
     try testing.expectEqualStrings("on", ctx.findDevice("psu").?.state);
     ctx.onKlippyState("ready", 8);
@@ -2425,6 +2427,17 @@ test "power schedules queue, shutdown, services, firmware restart and automatic 
     try ctx.tick(22, a);
     try testing.expectEqualStrings("off", ctx.findDevice("psu").?.state);
     try testing.expectEqual(@as(usize, 2), actions.stops);
+    // KlipperDevice.is_shutdown (buildDeviceInfo comment): set on shutdown,
+    // cleared on ready/error; gpio sibling above stays false.
+    try ctx.addDevice(.{ .name = "kdev", .type_str = "klipper_device", .state = "on" });
+    ctx.onKlippyState("shutdown", 30);
+    try testing.expectEqual(true, ctx.findDevice("kdev").?.is_shutdown);
+    const kinfo = try buildDeviceInfo(a, ctx.findDevice("kdev").?);
+    try testing.expectEqual(true, kinfo.object.get("is_shutdown").?.bool);
+    ctx.onKlippyState("ready", 31);
+    try testing.expectEqual(false, ctx.findDevice("kdev").?.is_shutdown);
+    ctx.onKlippyState("error", 32);
+    try testing.expectEqual(false, ctx.findDevice("kdev").?.is_shutdown);
     // A failed scheduled firmware restart stays pending and retries next tick.
     {
         const Flaky = struct {
