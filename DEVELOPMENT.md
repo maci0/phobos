@@ -54,9 +54,9 @@ zig test -target x86_64-linux-musl --test-filter "unknown method" src/jsonrpc.zi
 zig test -target x86_64-linux-musl --test-filter "formatRequestId renders" src/jsonrpc.zig
 # NOT single-file-capable (fail "import of file outside module path"): src/config/backend.zig, src/config/confighelper.zig, src/json/params.zig (transitively import ../util/unicode_case.zig), src/store/file_store.zig (../util/dir_sync.zig), src/components/*, src/server/{connections,methods,notify,registry}.zig, src/store/sqlite_store.zig, src/oracle/*, src/testutil/*, src/transport/* — use `zig build test -Dtest-filter=...` for those. Re-verify before trusting: a transitive ../ import added later silently breaks single-file use.
 
-# Cross-compile the deploy binary:
-zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast
-file zig-out/bin/phobos   # -> ELF 32-bit ARM, statically linked
+# Cross-compile the deploy binary (own prefix, zig-out unchanged):
+zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast --prefix .scratch/cortex-a7
+file .scratch/cortex-a7/bin/phobos   # -> ELF 32-bit ARM, statically linked
 
 # Eight static Linux release profiles, with isolated prefixes and ELF/ABI checks:
 scripts/build-release.sh
@@ -83,8 +83,8 @@ Notes:
   `.scratch/tests-<mode>/bin/phobos-tests`, with bounded build/run timeouts.
   Manual `zig build test-artifact` installs `bin/phobos-tests` under its prefix.
   Do not pass the unsupported runtime `--test-filter` option.
-  After an ARM build, restore the host `zig-out/bin/phobos` with
-  `zig build -Doptimize=Debug` before running the host suite.
+  Cross builds use their own `--prefix .scratch/...` (above), so they never
+  overwrite the host `zig-out/bin/phobos`; no restore build is needed.
 - Files under `src/components/`, `src/testutil/`, `src/transport/`, `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`, use `../`
   imports and **build only via `zig build test`** (the module root is
   `src/main.zig`). Single-file `zig test` fails on them with "import of file

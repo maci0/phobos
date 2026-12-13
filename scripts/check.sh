@@ -583,11 +583,13 @@ zig build --seed=0 float-abi-probe -Doptimize=Debug --prefix .scratch/ci-float-p
 rm -rf -- .scratch/ci-coverage-build
 mkdir -p -- .scratch/ci-coverage-build
 zig build --seed=0 -Doptimize=Debug --prefix .scratch/ci-coverage-build
+# Same fresh prefix doubles as the default-install-set check: a second
+# identical Debug build into ci-install-check only re-copied/linked the
+# same cached artifact (warm 0s here, ~21s cold per distinct prefix)
+# while proving nothing the coverage prefix does not. The prefix was
+# just rm -rf'd, so it is empty before this build.
 step_start "default install set is exactly the declared deliverable"
-rm -rf -- .scratch/ci-install-check
-mkdir -p -- .scratch/ci-install-check
-zig build --seed=0 -Doptimize=Debug --prefix .scratch/ci-install-check >/dev/null
-installed=$(cd .scratch/ci-install-check && find . -type f | LC_ALL=C sort)
+installed=$(cd .scratch/ci-coverage-build && find . -type f | LC_ALL=C sort)
 expected='./bin/phobos'
 if [[ "$installed" != "$expected" ]]; then
     echo "default install set drifted: expected only $expected, got:" >&2

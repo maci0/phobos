@@ -109,8 +109,12 @@ jobs:
       # baseline (width 16). Re-run the lane tests compiled for the
       # shipped baseline CPU so a width-16-only lane fault cannot pass
       # here and fault on the shipped binary. aarch64 runners are native
-      # for their baseline asset, so this step is x86_64-only.
-      - if: startsWith(matrix.runner, 'ubuntu-24.04') && matrix.runner != 'ubuntu-24.04-arm'
+      # for their baseline asset, so this step is x86_64-only. It also
+      # runs only in the ReleaseFast job: the lane compile is pinned to
+      # -O ReleaseFast there, so re-running the identical binary in the
+      # Debug/ReleaseSafe jobs only recompiled the same tests (already
+      # exercised in those modes by the full suite above at host width).
+      - if: startsWith(matrix.runner, 'ubuntu-24.04') && matrix.runner != 'ubuntu-24.04-arm' && matrix.mode == 'ReleaseFast'
         name: JSON lanes at shipped baseline width
         run: |
           set -o pipefail

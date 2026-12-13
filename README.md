@@ -95,9 +95,10 @@ SQLite 3.54.1 from the verified amalgamation in `vendor/sqlite/`.
 # Test suite (musl-static by default)
 scripts/test.sh Debug
 
-# Print the API surface phobos registers
-zig build -Doptimize=Debug && zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api | less
-zig-out/bin/phobos schema
+# Print the API surface phobos registers (own prefix: a bare build into
+# zig-out would overwrite a ReleaseFast binary you launch from there)
+zig build -Doptimize=Debug --prefix .scratch/api-dump && .scratch/api-dump/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api | less
+.scratch/api-dump/bin/phobos schema
 
 # API coverage against the Moonraker baseline (exit 0 means 100%)
 tools/coverage.sh
@@ -105,8 +106,8 @@ tools/coverage.sh
 # Everything CI's checks job runs, locally (see CONTRIBUTING.md)
 scripts/check.sh
 
-# Static binary for the Cortex-A7 target
-zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast
+# Static binary for the Cortex-A7 target (own prefix, zig-out unchanged)
+zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast --prefix .scratch/cortex-a7
 
 # Build and validate the Linux release matrix in isolated scratch prefixes
 scripts/build-release.sh

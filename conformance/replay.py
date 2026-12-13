@@ -9,8 +9,8 @@ against the golden stream per the §8a normalization manifest.
 This file holds the only implementation of the normalization rules.
 
 Usage:
-  zig build -Doptimize=Debug
-  python3 conformance/replay.py --phobos ./zig-out/bin/phobos --golden conformance/golden/capture.json
+  zig build -Doptimize=Debug --prefix .scratch/conformance
+  python3 conformance/replay.py --phobos .scratch/conformance/bin/phobos --golden conformance/golden/capture.json
 """
 
 from __future__ import annotations

@@ -75,7 +75,8 @@ Defaults: `--source vendor/moonraker/moonraker`, `--baseline api/api_surface.jso
   baseline and reports the counts and anything phobos is missing. Exit 0 when
   phobos covers the whole baseline, 1 otherwise.
   ```sh
-  mkdir -p .scratch && zig-out/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api > .scratch/api-dump.json
+  zig build -Doptimize=Debug --prefix .scratch/api-dump
+  mkdir -p .scratch && .scratch/api-dump/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api > .scratch/api-dump.json
   api_scanner coverage --phobos .scratch/api-dump.json
   ```
 - **`table`** writes `docs/api/API_COVERAGE.md`: a Markdown table of every
