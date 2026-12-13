@@ -1,12 +1,12 @@
 # AGENTS.md: coding conventions for phobos
 
-Phobos is a memory-efficient Zig 0.17.1 reimplementation of Moonraker. Status: `TODO.md`, workflow: `DEVELOPMENT.md`, architecture: `docs/`, ledger: `docs/PROVENANCE.md`. This file is the per-session summary; `DEVELOPMENT.md`/`docs/STDLIB.md` are authoritative where they differ — fix drift here when you touch the area.
+Phobos is a memory-efficient Zig 0.17.1 reimplementation of Moonraker. Status: `TODO.md`, workflow: `DEVELOPMENT.md`, architecture: `docs/`, ledger: `docs/PROVENANCE.md`. This file is the per-session summary; `DEVELOPMENT.md`/`docs/STDLIB.md` are authoritative where they differ — fix drift here when you touch the area. Re-verify claims against the tree (paths, commands, APIs) before trusting a line.
 
-> Load-bearing: `Core` is non-reentrant — under it use `emitLocked`/`emitStatusLocked`, never `emit`/`emitStatus`; never block on a network round-trip holding Core. Never store per-request arena memory in long-lived state. Never weaken a gate (coverage baseline, hash pin, test) to pass it. Details below; `DEVELOPMENT.md` §4 is authoritative.
+> Load-bearing: `Core` is non-reentrant — under it use `emitLocked`/`emitStatusLocked`, never `emit`/`emitStatus`; never block on a network round-trip holding Core. Never store per-request arena memory in long-lived state. Never weaken a gate (coverage baseline, hash pin, test) to pass it. No AI attribution in commits, code comments, docs, or PRs (`DEVELOPMENT.md` §0). Details below; `DEVELOPMENT.md` §4 is authoritative.
 
 ## Project goals
 
-- **Low memory use**: static musl binary on 32-bit ARM Cortex-A7. Measurements in `docs/MEMORY.md` and `docs/PERFORMANCE.md`. Reproduce: `scripts/measure-memory.sh`.
+- **Low memory use**: static musl binaries (primary target 32-bit ARM Cortex-A7; 8 release profiles, `scripts/build-release.sh`). Measurements in `docs/MEMORY.md` and `docs/PERFORMANCE.md`. Reproduce: `scripts/measure-memory.sh`.
   - fixed/stack/caller-provided buffers; `std.heap` only when size unbounded
   - per-request arena freed on return; no long-lived caches for cheap recomputation
   - bound every buffer/ring/queue; no unbounded growth
@@ -15,7 +15,7 @@ Phobos is a memory-efficient Zig 0.17.1 reimplementation of Moonraker. Status: `
 
 - **100% Moonraker API parity** (surface + behavior). Coverage gates + conformance oracle must stay green.
 
-- **Idiomatic Zig**: `comptime`/`@typeInfo` for tables/dispatch; exhaustive `switch` on enums/tagged unions (no `else`); explicit error sets with `try`/`errdefer`; slices over pointers; `defer` cleanup; move work to comptime.
+- **Idiomatic Zig**: `comptime`/`@typeInfo` for tables/dispatch; exhaustive `switch` on owned enums/tagged unions (no `else`); cross-enum maps keep an `else` arm (e.g. `std.http.Method` → `RequestType` in `server/enums.zig`); explicit error sets with `try`/`errdefer`; slices over pointers; `defer` cleanup.
 
 ## Zig 0.17.1 constraints
 
@@ -23,10 +23,10 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 
 - **I/O**: `std.Io.Dir.cwd().<op>(io, ...)` for FS; `std.Io.net` for sockets; async/sleep via threaded `io` handle. No `std.fs.cwd()`, `std.net` (deleted in 0.17), `std.Thread.sleep`, `std.Thread.Mutex`.
 - **Builtins**: `@typeInfo(T).@"struct".field_names`, `@typeInfo`, `@TypeOf`, `@import("builtin")` as `builtin`, `@intCast`, `@fromBackingInt`, `@backingInt`, `@memcpy`, `@memset`; atomics via `std.atomic.Value(T)` (no `@atomicLoad`/`@atomicStore` use in tree). Comptime tables/dispatch from tagged unions; `inline for` over spec arrays.
-- **No raw OS**: no syscalls, no fork/exec, no `std.os`/`std.posix`/raw libc unless no Zig API. Platform exceptions (behind local wrappers): termios (`serial.zig`), system identity (`machine.zig`), V4L2 (`machine.zig`, `video_modes.zig`), CAN (`canbus.zig`), GPIO (`gpio_input.zig`), inotify (`file_observer.zig`), `statvfs`/`localtime` C shims, `TCP_NODELAY`+`SO_REUSEADDR` (`transport/listener.zig`). `std.os.linux` constants/helpers inside those wrappers are fine; no new syscall surface outside. See `docs/STDLIB.md` (platform-adapter table is authoritative; choices + exceptions there).
+- **No raw OS**: no syscalls, no fork/exec, no `std.os`/`std.posix`/raw libc unless no Zig API. Platform exceptions (behind local wrappers; `docs/STDLIB.md` platform-adapter table is authoritative): termios (`serial.zig`; test-only PTY fixture in `testutil/pty.zig`), system identity + V4L2 (`machine.zig`, `video_modes.zig`), CAN (`canbus.zig`), GPIO (`gpio_input.zig`), inotify (`file_observer.zig`), process-group kill (`util/process.zig`), stdout FIFO probe (`main.zig`, `std.c.statx`), `statvfs`/`localtime` C shims (`disk_usage.c`, `local_time.c`), SQLite bindings (`sqlite_c.zig`), `TCP_NODELAY`+`SO_REUSEADDR` (`transport/listener.zig`). `std.os.linux` constants/helpers inside those wrappers are fine; no new syscall surface outside.
 - **Paths/addresses**: socket addresses from `socket.address`; file roots via `file_manager.Resolved` (mutate via checked handles, atomic replace; never open its lexical `abs`). Timestamps: `std.Io.Clock`; secrets: `io.randomSecure` (propagate errors). Pass startup `io` through constructors; `clock_io` for early clocks.
 - **Timers**: `std.Io.Event.waitTimeout` with absolute deadline; loop on `error.Timeout` until the deadline passes (spurious wakes are possible — see `util/sleep.zig` `untilStopped`, which caps native deadlines at one day). Signal event before joining worker.
-- **Stdlib**: prefer `std.mem.find*`/`findScalar` (0.17 keeps `indexOf*` as deprecated aliases of `find*` — new code uses `find*`; existing `indexOf*` calls are known drift, fix when touched). Also `std.mem.print`/`printSentinel` (fixed buffers), `Allocator.print` (owned strings) or `std.fmt.allocPrint`/`bufPrint` (both still exist in 0.17.1 and are used in tree), `std.testing` (tests), `std.heap` only when fixed buffers insufficient. Prefer `@typeInfo(T).@"struct".field_names` over `std.meta.fieldNames(T)` in new code; `std.heap.DebugAllocator` is deprecated in favor of `std.heap.SafeAllocator` (this repo's checked allocator) — do not add new uses. Choices + exceptions: `docs/STDLIB.md`.
+- **Stdlib**: use `std.mem.find*`/`findScalar` (no `indexOf*` remains in `src/`). `std.mem.print`/`printSentinel` for fixed buffers, `Allocator.print` for owned strings; `std.fmt.allocPrint`/`bufPrint` exist in 0.17.1 but are unused in `src/` — don't add them. `std.heap` only when fixed buffers insufficient. Prefer `@typeInfo(T).@"struct".field_names` over `std.meta.fieldNames(T)` in new code; `std.heap.DebugAllocator` is deprecated in favor of `std.heap.SafeAllocator` (repo's checked allocator) — do not add new uses. Choices + exceptions: `docs/STDLIB.md`.
 
 ## Ownership & allocators
 
@@ -41,18 +41,18 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 
 - **Allocator lifetime** (main UAF/leak source):
   - never store per-request/per-message arena memory in long-lived structures (maps, caches, `last_value`). Dupe into stable owner (`self.gpa`).
-  - caller owns deep-copy results: `json_value.deepCopy(alloc, v)` → free with `json_value.free(alloc, copy)` (depth-guard untrusted input first; both in `src/json/value.zig`). `Sensor.setMeasurement(self, alloc, param, value)` dupes only new keys into `last_measurements` with `alloc` (existing keys keep their original allocator); `snapshotValues` likewise re-dupes with its `alloc` and frees old `last_value` keys with that same `alloc` (see `snapshotValues`/`emitSensorUpdate` in `sensor.zig`, which pass `self.gpa`) — caller must pass the Sensor's stable allocator consistently, keeps nothing and frees nothing; sensor state is freed by `Sensor.deinit` with that allocator, so never free it twice.
+  - caller owns deep-copy results: `json_value.deepCopy(alloc, v)` → free with `json_value.free(alloc, copy)` (depth-guard untrusted input first; both in `src/json/value.zig`). `Sensor.setMeasurement(self, alloc, param, value)` dupes only new keys into `last_measurements` with `alloc` (existing keys keep their original allocator); `snapshotValues` re-dupes with its `alloc` and frees old `last_value` keys with that same `alloc` (`emitSensorUpdate` passes `self.gpa`). Pass the Sensor's stable allocator consistently; `Sensor.deinit` frees that state with it — never free it twice.
   - free map keys/values with their allocator. Snapshot map aliasing another map's entries → don't `clearRetainingCapacity` (leaks); deep-copy and free, or free entries explicitly.
 
 - **Slices**: `[]const u8`/`[]u8` internally; `[*:0]const u8` only at C boundaries; `std.mem.span()` only there.
 - **Enums**: no shared `count`/`toIndex`/`fromIndex`/`toStr`/`label` convention exists — follow the enum's own methods (e.g. `RequestType.prefix()`/`fromHttp()` in `server/enums.zig`); out-of-range must return a safe default or null, never panic.
-- **Errors**: return `!T`/`!void`; `catch return` on non-critical paths; no silent `catch {}` outside known best-effort (e.g., hardware writes after state commit).
+- **Errors**: return `!T`/`!void`; `catch return` on non-critical paths. `catch {}` only for best-effort teardown/cleanup (shutdown, cancel/join, socket close, log/error-response writes) and in tests/fuzz drivers; shipped logic propagates or logs — no empty catch as a default in new shipped logic.
 
 ## Concurrency
 
 - `std.Io.Mutex` via `io` handle (`lockUncancelable(io)`/`unlock(io)`); `std.atomic.Value(T)` for cross-thread flags. Teardown: `lockUncancelable` (not `lock(io) catch {}`).
 - `Core` mutex (`src/server/core.zig`) serializes handlers + notification fan-out; background tasks run outside. **Non-reentrant**: under Core use `emitLocked`/`emitStatusLocked`, never `emit`/`emitStatus`. Inbound background work mutating shared state/emitting → `core.run(io, fn, args)`.
-- Klippy callbacks (`on_state`, `on_status`, `on_gcode`) run under Core on reader. Copy borrowed values or enqueue; no round trips. Internal subscription refresh off Core.
+- Klippy callbacks (`on_state`, `on_status`, `on_gcode`) run under Core on the reader (remote-method frames enter via `core.run` in `dispatchFrame`; replies bypass Core to per-id waiters). Copy borrowed values or enqueue; no Klippy round-trips from callbacks. Internal subscription refresh is off Core (`refreshSubscriptions` calls with `release=null`; caller must be off Core).
 - Fan-out over concurrently removable connections: don't hold registry lock across blocking writes. Pin (refcount++), release, write, re-lock, drop refs; `remove` defers free while pinned. See `Connections.broadcast` (`src/server/connections.zig`).
 - Never select-then-act across dropped lock without pinning (UAF).
 - Store every spawned thread/future referencing ctx state; join before freeing that state. Stop with atomic flag; `shutdown(.recv)` unblocks a read before join; signal the stop event (`util/sleep.zig` `untilStopped`) before joining.
@@ -61,7 +61,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 
 ## Process spawning
 
-- Prefer `util/process.zig` `run` for subprocesses (bounds output; deadline includes pipe-close time — raw `std.process.run` waits unbounded after pipes close). Direct `std.process.run` in shipped (non-test) paths: none — only `util/process.zig` itself and `analysis.zig`'s test-only `NativeFixture.run` (reachable only from tests; do not copy it into shipped paths). Tests may use raw `std.process.run` (e.g. `ws_client.zig`/`mqtt_client.zig` openssl generation, in `src/components/`).
+- Prefer `util/process.zig` `run` for subprocesses in shipped paths (bounds output; deadline includes pipe-close time — raw `std.process.run` waits unbounded after pipes close). Direct `std.process.run` in shipped code: none — remaining direct uses are `util/process.zig` internals, `analysis.zig` test-only `NativeFixture.run`, and test-only openssl/socat fixtures (`ws_client.zig`/`mqtt_client.zig`). Timelapse render goes through its injected `RunFn` (`runProcess` → `process.run`) raced against cancellation (`runCancelable`); test code may use `process.run`. One shipped exception: `machine.zig` `runPasswordCheck` spawns directly to feed a password on stdin (raced against `cmd_timeout_s`) — keep that pattern; don't copy raw spawn elsewhere.
 - Mockable command runner (`machine.zig` `RunCmdFn`) for unit testing; tests must install it (see `testutil/server.zig`) so no real `systemctl` runs.
 - `/machine/reboot` and `/machine/shutdown` are deliberate no-ops returning `ok` (`machine.zig`) — never wire `systemctl reboot/poweroff`, `shutdown` or `reboot` behind a flag. `apt-get`/`pip` run only through an installed `update_ctx.shell` runner (null by default → `NoPackageProvider`); never invoke them directly.
 
@@ -75,13 +75,12 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 - Update tests: local temp repos only; never checkout's `origin` or real deployment.
 - Fixtures (datadirs, configs, sockets, fake sysfs, missing paths): `std.testing.tmpDir` (never fixed `/tmp`/cwd; datadirs must be absolute — `App.init(alloc, io, data_path)` rejects relative). Path strings into a tmp dir (sockets, configs, device paths) come from `src/testutil/tmp_path.zig` `path(buf, &tmp, name)`, which stays cwd-relative so a socket fits the 108-byte `sun_path`; never build them from the deprecated `TmpDir.parent_dir_path`. Every wait has deadline.
 - Klippy sim (`src/testutil/klippy_sim.zig`) doesn't reproduce continuous status flood/backpressure → hides bridge concurrency bugs. Validate on real printer: cross-compile, deploy via SSH, symlink `/tmp/klippy_uds -> /tmp/uds`, run on port ≠ 7125, read-only requests, kill + remove symlink. Diagnose hangs: `/proc/<pid>/task/*/wchan` (`unix_stream_read_generic` = blocked read, `futex_wait_queue_me` = lock contention).
-- **Single-file `zig test` only works when the file (and its transitive imports) contains no `../` imports** — verified single-file-capable: `src/util/sleep.zig`, `src/jsonrpc.zig`, `src/server/core.zig`, `src/store/datastore.zig`, `src/json/value.zig`, `src/server/enums.zig`. Not capable (fail "import of file outside module path"): `src/config/backend.zig`, `src/config/confighelper.zig`, `src/json/params.zig` (all transitively import `../util/unicode_case.zig`), `src/store/file_store.zig` (`../util/dir_sync.zig`), `src/components/*`, `src/server/{connections,methods,notify,registry}.zig`, `src/store/sqlite_store.zig`, `src/oracle/*`, `src/testutil/*`, `src/transport/*`. For those use `zig build test` (optionally `-Dtest-filter="<text>"`, substring match) or `zig test --test-filter "<text>" <file>` for single-file-capable files. The prebuilt `phobos-tests` artifact (`scripts/test.sh`) takes no filter flag at runtime (rejects/panics on `--test-filter`) — filter at build time instead. Re-verify a file's status before trusting this list (a transitive `../` import added later silently breaks it).
+- **Single-file `zig test` only works when the file (and its transitive imports) contains no `../` imports** — verified single-file-capable: `src/util/sleep.zig`, `src/jsonrpc.zig`, `src/server/core.zig`, `src/store/datastore.zig`, `src/json/value.zig`, `src/server/enums.zig`. Not capable (fail "import of file outside module path"): `src/config/backend.zig`, `src/config/confighelper.zig`, `src/json/params.zig` (all transitively import `../util/unicode_case.zig`), `src/store/file_store.zig` (`../util/dir_sync.zig`), `src/components/*`, `src/server/{connections,methods,notify,registry}.zig`, `src/store/sqlite_store.zig`, `src/oracle/*`, `src/testutil/*`, `src/transport/*`. For those use `zig build test` (optionally `-Dtest-filter="<text>"`, substring match) or `zig test -target x86_64-linux-musl --test-filter "<text>" <file>` for single-file-capable files (pin musl; plain `zig test <file>` defaults to the host ABI). The prebuilt `phobos-tests` artifact (`scripts/test.sh`) takes no filter flag at runtime (rejects `--test-filter`) — filter at build time instead. Re-verify a file's status before trusting this list (a transitive `../` import added later silently breaks it).
 
 ## Build
 
-- Explicit link/backend choices.
 - `build.zig` defaults the native target to musl (`standardTargetOptions(.{ .default_target = .{ .abi = .musl } })`), so plain `zig build` works on a musl-capable host; never force a glibc target.
-- Project-local cache/config for reproducible tests.
+- Reproducible builds: scripts pass `--seed=0` and `.scratch/` prefixes (`scripts/test.sh`, `scripts/build-release.sh`); don't add ad-hoc build dirs.
 
 ## Quick reference
 
@@ -93,5 +92,6 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 - **Release** (LTO, stripped): `-Doptimize=ReleaseFast` (full LTO except Debug and `-Dsoftfp` builds — see `releaseLtoMode` in `build.zig`).
 - **Cross-compile**: `zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a7 -Doptimize=ReleaseFast`.
 - **Release matrix**: `scripts/build-release.sh` (8 static profiles, musl, cortex_a7 etc.; ELF/ABI/checksums); `--verify-only` validates without compiling. `docs/BUILDS.md` for CPU/kernel reqs and C-only `-Dsoftfp`. Never execute foreign artifacts on build host.
+- **Vendor oracle**: `vendor/moonraker/` is gitignored; restore the pinned checkout (`73e8d797660c`, `DEVELOPMENT.md` §1) before coverage/drift gates.
 - **Conformance**: `conformance/replay.py` vs `conformance/golden/`.
 - **Real-Klippy integration**: `.testenv/run-klippy.sh` (gitignored; native Linux MCU + Klippy via uv). Skips if `/tmp/klippy_uds` absent.
