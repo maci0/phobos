@@ -66,6 +66,7 @@ printf '[server]\nhost: 127.0.0.1\nport: %s\nklippy_uds_address: %s\n[machine]\n
 cp "$PERF_RUN/moonraker/config/moonraker.conf" "$PERF_RUN/phobos.conf"
 printf '[update_manager]\nenable_auto_refresh: false\nenable_system_updates: false\n' >> "$PERF_RUN/phobos.conf"
 
+check_pinned_zig
 "${ZIG:-zig}" build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=ReleaseFast --prefix "$PERF_RUN/build"
 printf 'build mode: ReleaseFast\n' >> "$REPORT"
 start_child uv run --locked --offline python tools/perf_harness/klippy_stub.py "$SOCK" > "$PERF_RUN/stub.log" 2>&1

@@ -3,18 +3,26 @@
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
+BUILD_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
+    [[ "$BUILD_ROOT" != / ]] || { echo 'build.zig.zon not found' >&2; exit 1; }
+    BUILD_ROOT=$(dirname -- "$BUILD_ROOT")
+done
+cd -- "$BUILD_ROOT"
 # Hermetic global cache: Zig 0.17.1 `zig build` has no --global-cache-dir
 # (only `zig test` does), so the package/stdlib global cache would
 # otherwise read/write the ambient ~/.cache/zig, host state that can
 # change what is linked. Point XDG_CACHE_HOME at a checkout-local dir
 # (verified: zig build-exe honors it). If the caller already pinned
 # XDG_CACHE_HOME, honor it. Ceiling: if Zig gains --global-cache-dir
-# on `zig build`, pin that explicitly instead.
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$(pwd)/.scratch/zig-global-cache}"
+# on `zig build`, pin that explicitly instead. Resolved after cd so
+# an invocation from another cwd still pins the checkout, not the
+# caller's cwd (and the HEAD-derived epoch below reads this checkout).
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$BUILD_ROOT/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
 # Honor SOURCE_DATE_EPOCH when set by the caller; otherwise derive a stable
 # epoch from HEAD so embedded timestamps do not depend on wall-clock time.
-if [[ -z ${SOURCE_DATE_EPOCH:-} ]]; then
+if [[ -z ${SOURCE_DATE_EPOCH:-} || $SOURCE_DATE_EPOCH == 0 ]]; then
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD 2>/dev/null || printf '0')
     export SOURCE_DATE_EPOCH
 fi
@@ -29,13 +37,6 @@ norm_mtime() {
     [[ -n $stamp ]] && touch -t "$stamp" -- "$path"
 }
 PINNED_ZIG_VERSION=0.17.1
-
-BUILD_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
-    [[ "$BUILD_ROOT" != / ]] || { echo 'build.zig.zon not found' >&2; exit 1; }
-    BUILD_ROOT=$(dirname -- "$BUILD_ROOT")
-done
-cd -- "$BUILD_ROOT"
 
 PROFILES=(armv6-hardfp armv7-soft armv7-softfp-c armv7-hardfp cortex-a7-hardfp aarch64 x86_64 ad5x-mipsel)
 ZIG=${ZIG:-zig}

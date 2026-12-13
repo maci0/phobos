@@ -243,10 +243,15 @@ for script in "${TIMING_SCRIPTS[@]}"; do
         rg -q -- 'export LC_ALL=C' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin LC_ALL=C (timing builds inherit host locale)"
         rg -q -- 'export TZ=UTC' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin TZ=UTC (timing builds inherit host timezone)"
         rg -q -- 'XDG_CACHE_HOME=.*\.scratch/zig-global-cache' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not pin a checkout-local XDG_CACHE_HOME (timing builds read/write the ambient ~/.cache/zig global cache)"
+        # Pinned-compiler guard: without it a timing script measures
+        # whatever ambient zig is on PATH, not the shipped 0.17.1 binary.
+        rg -q -- 'check_pinned_zig\(\)' tools/perf_harness/common.sh || fail "tools/perf_harness/common.sh does not define check_pinned_zig (timing builds accept any ambient zig)"
+        rg -q -- 'check_pinned_zig' "$script" || fail "$script does not call check_pinned_zig before building (ambient zig version not pinned)"
     else
         rg -q -- 'export LC_ALL=C' "$script" || fail "$script does not pin LC_ALL=C and does not source common.sh"
         rg -q -- 'export TZ=UTC' "$script" || fail "$script does not pin TZ=UTC and does not source common.sh"
         rg -q -- 'XDG_CACHE_HOME=.*\.scratch/zig-global-cache' "$script" || fail "$script does not pin a checkout-local XDG_CACHE_HOME and does not source common.sh"
+        rg -q -- '0\.17\.1' "$script" || fail "$script does not pin Zig 0.17.1 (timing builds accept any ambient zig)"
     fi
 done
 

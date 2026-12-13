@@ -20,6 +20,7 @@ new_run profile
 OUTPUT=${4:-$PERF_RUN/flamegraph.svg}
 SOCK="$PERF_RUN/k.sock"
 
+check_pinned_zig
 "${ZIG:-zig}" build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=ReleaseFast -Dprofile --prefix "$PERF_RUN/build"
 printf 'build mode: ReleaseFast -Dprofile\n'
 mkdir -p "$PERF_RUN/data" "$(dirname -- "$OUTPUT")"

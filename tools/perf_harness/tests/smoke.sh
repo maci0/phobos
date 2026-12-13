@@ -5,6 +5,9 @@ set -euo pipefail
 COMMAND=$(basename -- "$0")
 case "$COMMAND" in
     zig)
+        # check_pinned_zig probes `zig version` before building; report
+        # the pinned version so the timing scripts' guard passes hermetically.
+        if [[ ${1:-} == version ]]; then printf '0.17.1\n'; exit 0; fi
         [[ ${PERF_FAKE_BUILD_FAIL:-0} == 0 ]] || exit 42
         while [[ $# -gt 0 ]]; do
             if [[ $1 == --prefix ]]; then

@@ -32,6 +32,18 @@ command -v uv >/dev/null 2>&1 || { echo 'common.sh: uv not found. Fetch the pinn
 uv_version="$(uv --version 2>/dev/null || true)"
 [[ "$uv_version" == "uv 0.13.14 "* ]] || echo "common.sh: warning: uv version is '${uv_version:-unknown}', expected 0.13.14 (pinned in .github/actions/setup/action.yml); measurement figures may diverge from CI" >&2
 
+# Timing builds must use the pinned Zig 0.17.1 (see scripts/test.sh):
+# an ambient zig of another version would measure a different binary
+# than shipped while still passing --seed=0/ReleaseFast gates.
+# Call before every `zig build` in a timing script; the fake-zig smoke
+# double reports 0.17.1 so tests stay hermetic.
+check_pinned_zig() {
+    local zig_bin="${ZIG:-zig}" zig_ver
+    command -v "$zig_bin" >/dev/null 2>&1 || { echo "common.sh: zig not found ('$zig_bin'). Install Zig 0.17.1 (see CONTRIBUTING.md section 1) or fetch the pinned toolchain: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"." >&2; return 1; }
+    zig_ver="$("$zig_bin" version 2>/dev/null)" || { echo "common.sh: '$zig_bin version' failed; cannot prove Zig 0.17.1." >&2; return 1; }
+    [[ "$zig_ver" == 0.17.1 ]] || { echo "common.sh: zig version is $zig_ver, expected 0.17.1 (pinned in build.zig.zon). Set ZIG to the pinned toolchain (scripts/setup-ci-zig.sh fetches it into .scratch/toolchains/)." >&2; return 1; }
+}
+
 PERF_CHILDREN=()
 PERF_STOP_TIMEOUT_SECONDS=5
 PERF_READY_TIMEOUT_SECONDS=30

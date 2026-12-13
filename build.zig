@@ -112,6 +112,11 @@ pub fn build(b: *std.Build) void {
     const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true, .stack_protector = hasStackProtector(target.result) });
     timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", probe_prefix_map, probe_debug_prefix_map } });
     const timezone_probe = b.addExecutable(.{ .name = "local-time-probe", .root_module = timezone_probe_module });
+    // Pin PIE+LTO like the main executable and float probe: module pic=true
+    // alone yields EXEC on some musl targets, so without this the probe
+    // ships non-PIE on x86_64/musl and ships unoptimized in release.
+    timezone_probe.pie = true;
+    timezone_probe.lto = releaseLtoMode(optimize, softfp);
     // Named build step (like float-abi-probe) so gates can compile this
     // artifact in the unoptimized edit-loop mode directly, instead of
     // only reaching it transitively through the test binary. Not a
