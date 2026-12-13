@@ -116,6 +116,43 @@ pub const MemStore = struct {
         return out.toOwnedSlice(arena) catch return ds.Error.OutOfMemory;
     }
 
+    fn vtGetHistoryPage(ctx: *anyopaque, arena: std.mem.Allocator, page: ds.HistoryPage) ds.Error!?[]ds.HistoryJob {
+        const self: *MemStore = @ptrCast(@alignCast(ctx));
+        if (self.fail_reads) return ds.Error.BackendError;
+        const n = self.getNs("history") orelse {
+            const empty = arena.alloc(ds.HistoryJob, 0) catch return ds.Error.OutOfMemory;
+            return empty;
+        };
+        // Numeric keys only, ordered by id (mirrors the SQLite backend).
+        const KeyEntry = struct { id: u64, key: []const u8 };
+        var keys: std.ArrayList(KeyEntry) = .empty;
+        var it = n.data.iterator();
+        while (it.next()) |entry| {
+            const id = std.fmt.parseInt(u64, entry.key_ptr.*, 16) catch continue;
+            var canonical: [16]u8 = undefined;
+            const formatted = std.mem.print(&canonical, "{X:0>6}", .{id}) catch continue;
+            if (!std.mem.eql(u8, entry.key_ptr.*, formatted)) continue;
+            keys.append(arena, .{ .id = id, .key = entry.key_ptr.* }) catch return ds.Error.OutOfMemory;
+        }
+        std.sort.pdq(KeyEntry, keys.items, page.ascending, struct {
+            fn lessThan(ascending: bool, l: KeyEntry, r: KeyEntry) bool {
+                return if (ascending) l.id < r.id else l.id > r.id;
+            }
+        }.lessThan);
+        var selected = keys.items;
+        if (page.limit > 0) {
+            selected = selected[@min(std.math.lossyCast(usize, page.start), selected.len)..];
+            selected = selected[0..@min(std.math.lossyCast(usize, page.limit), selected.len)];
+        }
+        const result = arena.alloc(ds.HistoryJob, selected.len) catch return ds.Error.OutOfMemory;
+        for (selected, result) |sel, *job| {
+            const stored = n.data.get(sel.key).?;
+            const copy = jv.deepCopy(arena, stored) catch return ds.Error.OutOfMemory;
+            job.* = .{ .key = sel.key, .val = copy };
+        }
+        return result;
+    }
+
     fn vtGetNamespace(ctx: *anyopaque, arena: std.mem.Allocator, ns: [:0]const u8) ds.Error!std.json.Value {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         const n = self.getNs(ns) orelse return .{ .object = .empty };
@@ -138,6 +175,7 @@ pub const MemStore = struct {
         .deleteItem = vtDeleteItem,
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
+        .getHistoryPage = vtGetHistoryPage,
     };
 };
 

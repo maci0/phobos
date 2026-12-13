@@ -2528,6 +2528,11 @@ test "history handlers report store failures instead of empty results" {
 
     var no_read = MemStore.vtable;
     no_read.getNamespace = failing.getNamespace;
+    no_read.getHistoryPage = struct {
+        fn page(_: *anyopaque, _: std.mem.Allocator, _: ds.HistoryPage) ds.Error!?[]ds.HistoryJob {
+            return ds.Error.BackendError;
+        }
+    }.page;
     ctx.store = .{ .ctx = &mem, .vtable = &no_read };
     try testing.expectError(ds.Error.BackendError, handleList(@ptrCast(&ctx), .null, a));
     // A new job must not reuse an id while the existing ids are unreadable.

@@ -186,8 +186,16 @@ pub const Sensor = struct {
     }
 
     fn replaceMeasurements(self: *Sensor, alloc: std.mem.Allocator, values: std.json.ObjectMap) !void {
+        // Reuse existing keys when alloc is the map allocator: MQTT messages
+        // repeat parameter names, so duping every key per message churned
+        // allocations even when names were unchanged. A different allocator
+        // must still get fresh keys. The new map is fully built before the
+        // old one is touched, so any failure leaves previous values intact.
+        const same_alloc = alloc.ptr == self.last_measurements.allocator.ptr and
+            alloc.vtable == self.last_measurements.allocator.vtable;
         var fresh = std.StringHashMap(f64).init(alloc);
         errdefer freeKeys(alloc, &fresh);
+        try fresh.ensureTotalCapacity(@intCast(@min(values.count(), max_parameters)));
         var it = values.iterator();
         while (it.next()) |entry| {
             const value: f64 = switch (entry.value_ptr.*) {
@@ -197,12 +205,28 @@ pub const Sensor = struct {
             };
             if (!std.math.isFinite(value)) continue;
             if (fresh.count() >= max_parameters) break;
+            if (same_alloc) {
+                if (self.last_measurements.getKey(entry.key_ptr.*)) |existing| {
+                    fresh.putAssumeCapacity(existing, value);
+                    continue;
+                }
+            }
             if (!self.history.contains(entry.key_ptr.*) and self.history.count() >= max_parameters) continue;
             const key = try alloc.dupe(u8, entry.key_ptr.*);
             errdefer alloc.free(key);
-            try fresh.put(key, value);
+            fresh.putAssumeCapacity(key, value);
         }
-        freeKeys(alloc, &self.last_measurements);
+        // Success: free old keys not adopted into fresh, then swap.
+        if (same_alloc) {
+            var old = self.last_measurements.iterator();
+            while (old.next()) |old_entry| {
+                if (fresh.contains(old_entry.key_ptr.*)) continue;
+                alloc.free(old_entry.key_ptr.*);
+            }
+            self.last_measurements.deinit();
+        } else {
+            freeKeys(alloc, &self.last_measurements);
+        }
         self.last_measurements = fresh;
     }
 
@@ -1151,6 +1175,44 @@ test "ingestMqttMessage: JSON numeric fields become measurements" {
     try std.testing.expect(s.error_state == null);
     ctx.sampleSensors(a);
     try std.testing.expectEqual(@as(usize, 1), s.history.get("temperature").?.len);
+}
+
+test "replaceMeasurements reuses key allocations across repeated MQTT messages" {
+    const alloc = std.testing.allocator;
+    var ctx = testCtx(alloc);
+    defer ctx.deinit();
+    _ = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "env" });
+    const sensor = ctx.findSensor("env").?;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    ctx.ingestMqttMessage("env", "{\"temperature\":20,\"humidity\":50}", a);
+    const temp_key = sensor.last_measurements.getKey("temperature").?;
+    const hum_key = sensor.last_measurements.getKey("humidity").?;
+    ctx.ingestMqttMessage("env", "{\"temperature\":21,\"humidity\":51}", a);
+    try testing.expectEqual(temp_key.ptr, sensor.last_measurements.getKey("temperature").?.ptr);
+    try testing.expectEqual(hum_key.ptr, sensor.last_measurements.getKey("humidity").?.ptr);
+    try testing.expectEqual(@as(f64, 21), sensor.last_measurements.get("temperature").?);
+}
+
+test "replaceMeasurements failure preserves previous measurements" {
+    const alloc = std.testing.allocator;
+    var ctx = testCtx(alloc);
+    defer ctx.deinit();
+    _ = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "env" });
+    const sensor = ctx.findSensor("env").?;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    ctx.ingestMqttMessage("env", "{\"temperature\":20}", arena.allocator());
+    try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var values: std.json.ObjectMap = .empty;
+    defer values.deinit(alloc);
+    try values.put(alloc, "humidity", .{ .integer = 50 });
+    // Cross-allocator path: `failing` wraps `alloc` but does not share its
+    // vtable, so this exercises the fresh-keys branch and its rollback.
+    try testing.expectError(error.OutOfMemory, sensor.replaceMeasurements(failing.allocator(), values));
+    try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
 }
 
 test "MQTT readings replace the previous message and wait for the sampling tick" {
