@@ -81,6 +81,11 @@ pub const oneshot_timeout_s: i64 = 5; // ONESHOT_TIMEOUT
 /// Bound on live oneshot tokens retained after lazy pruning; a client minting
 /// faster than the 5s expiry would otherwise grow `oneshot` without limit.
 pub const max_oneshot_tokens: usize = 128;
+/// Bounded replay ledger for `handlePostApiKey` Idempotency-Key values:
+/// a lost-response retry returns the key minted by the first attempt
+/// instead of rotating again (which would orphan the key the client
+/// never received). FIFO; keys past the window re-rotate on replay.
+const max_api_key_replays: usize = 128;
 pub const default_login_timeout_days: i64 = 90; // login_timeout default
 
 pub fn isReservedUser(name: []const u8) bool {
@@ -655,6 +660,9 @@ pub const AuthCtx = struct {
     /// `setTrustedClients` and must be freed in `deinit`.
     trusted_owned: bool = false,
     oneshot: std.ArrayList(OneshotToken) = .empty,
+    /// Recent `api_key` rotations keyed by client Idempotency-Key (gpa-owned
+    /// key + minted key). Bounded FIFO; see `max_api_key_replays`.
+    api_key_replays: std.ArrayList(struct { key: []const u8, minted: [32]u8 }) = .empty,
     /// Guards `users`, `api_key` and `oneshot` after startup: connection tasks
     /// authenticate outside Core while access.* handlers mutate under Core.
     /// Leaf lock: never acquire Core or another lock while holding it.
@@ -699,6 +707,11 @@ pub const AuthCtx = struct {
             self.gpa.free(t.username);
         }
         self.oneshot.deinit(self.gpa);
+        for (self.api_key_replays.items) |*r| {
+            std.crypto.secureZero(u8, &r.minted);
+            self.gpa.free(r.key);
+        }
+        self.api_key_replays.deinit(self.gpa);
         var fail_it = self.login_failures.iterator();
         while (fail_it.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -1417,6 +1430,17 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     if (currentUser(params)) |cur| {
         if (!isPrivilegedUser(cur)) return error.Forbidden;
     }
+    // Lost-response retry of the same logical rotation (transport-injected
+    // `_idempotency_key`): return the key minted by the first attempt
+    // instead of rotating again, which would invalidate the returned key.
+    // A later rotation under a different key supersedes the ledger entry.
+    const idem = webreq.optional([]const u8, params, @import("../jsonrpc.zig").idempotency_key_key) catch null;
+    if (idem) |k| if (c.api_key_replays.items.len > 0) {
+        const last = c.api_key_replays.items[c.api_key_replays.items.len - 1];
+        if (std.mem.eql(u8, last.key, k) and std.mem.eql(u8, &last.minted, &c.api_key)) {
+            return .{ .string = try alloc.dupe(u8, &last.minted) };
+        }
+    };
     var raw: [16]u8 = undefined;
     try c.io.randomSecure(&raw);
     const new_key = std.fmt.bytesToHex(raw, .lower);
@@ -1428,6 +1452,22 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     tmpl.password = &new_key;
     try c.putUser(tmpl);
     c.api_key = new_key;
+    if (idem) |k| {
+        const owned = c.gpa.dupe(u8, k) catch return .{ .string = response };
+        c.api_key_replays.append(c.gpa, .{ .key = owned, .minted = new_key }) catch {
+            c.gpa.free(owned);
+            return .{ .string = response };
+        };
+        if (c.api_key_replays.items.len > max_api_key_replays) {
+            const excess = c.api_key_replays.items.len - max_api_key_replays;
+            for (c.api_key_replays.items[0..excess]) |*old| {
+                std.crypto.secureZero(u8, &old.minted);
+                c.gpa.free(old.key);
+            }
+            std.mem.copyForwards(@TypeOf(c.api_key_replays.items[0]), c.api_key_replays.items[0..max_api_key_replays], c.api_key_replays.items[excess..]);
+            c.api_key_replays.shrinkRetainingCapacity(max_api_key_replays);
+        }
+    }
     return .{ .string = response };
 }
 
@@ -2598,6 +2638,34 @@ test "api_key: get then regenerate changes value" {
     const out = authenticateRequest(&ctx, a, .HTTP, creds, true);
     try testing.expect(out == .user);
     try testing.expectEqualStrings(api_user, out.user);
+}
+
+test "handlePostApiKey: Idempotency-Key replay returns first minted key" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+
+    // Transport injects the header as `_idempotency_key`; a lost-response
+    // retry must not rotate again (would orphan the first returned key).
+    const p = try mkParams(a, "{\"_idempotency_key\":\"rotate-1\"}");
+    const k1 = (try handlePostApiKey(@ptrCast(&ctx), p, a)).string;
+    const k1_copy = try a.dupe(u8, k1);
+    const retry = (try handlePostApiKey(@ptrCast(&ctx), p, a)).string;
+    try testing.expectEqualStrings(k1_copy, retry);
+    const creds = RequestCreds{ .api_key = retry, .remote_ip = "1.2.3.4" };
+    try testing.expectEqualStrings(api_user, (authenticateRequest(&ctx, a, .HTTP, creds, true)).user);
+    // A keyless call is a new logical rotation; its result supersedes the
+    // ledger, so a late replay of the old key rotates instead of returning
+    // the now-invalid key.
+    const k3 = (try handlePostApiKey(@ptrCast(&ctx), .null, a)).string;
+    try testing.expect(!std.mem.eql(u8, k1_copy, k3));
+    const k4 = (try handlePostApiKey(@ptrCast(&ctx), p, a)).string;
+    try testing.expect(!std.mem.eql(u8, k1_copy, k4));
+    try testing.expect(!std.mem.eql(u8, k3, k4));
 }
 
 test "oneshot token: single-use, IP-bound" {
