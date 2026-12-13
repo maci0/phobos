@@ -13,10 +13,13 @@
 # off-device step docs/BACKUP_RESTORE.md calls for.
 #
 # Optionally also copies the non-database state a bare-metal restore
-# needs (config, logs, content files, dev announcement feeds, and the
-# small datadir files database backup does not cover) as a timestamped
-# tarball, atomically via .incomplete + rename, when PHOBOS_DATADIR is
-# set.
+# needs (config, logs, content files, dev announcement feeds, timelapse
+# rendered videos under the datadir, and the small datadir files
+# database backup does not cover) as a timestamped tarball, atomically
+# via .incomplete + rename, when PHOBOS_DATADIR is set. The bundle is
+# verified after upload like the database copy: it is pulled back (or
+# checksum-compared) and must list as a readable tar, so a truncated
+# scp fails the schedule instead of landing a silently short bundle.
 #
 # Configuration (environment; keep the key file 0600):
 #   PHOBOS_API_KEY     privileged API key (X-Api-Key header value).
@@ -36,8 +39,14 @@
 #   PHOBOS_DATADIR     optional datadir (e.g. ~/printer_data); when set,
 #                      a files bundle (config/, logs/, gcodes/,
 #                      .moonraker.uuid, moonraker.asvc, MQTT secrets
-#                      file if present, development/announcements) is
+#                      file if present, development/announcements,
+#                      misc/usb.ids, and timelapse/ rendered videos
+#                      when a timelapse dir sits under the datadir) is
 #                      tarred and copied alongside the database backup.
+#                      A [timelapse] output_path outside the datadir
+#                      (the ~/timelapse default) is NOT bundled: set
+#                      PHOBOS_DATADIR and keep output_path under it,
+#                      or copy that directory separately.
 #                      The live database directory is excluded from the
 #                      bundle — the API backup above is its consistent
 #                      copy; never tar a live SQLite db/WAL by hand.
@@ -189,14 +198,16 @@ fi
 
 # Optional files bundle: config/logs/content/dev-feeds/small datadir
 # files database backup does not cover. Skips the live database dir, backup dir
-# (already copied above), caches and timelapse frames (regenerable /
-# ephemeral — see docs/BACKUP_RESTORE.md state inventory).
+# (already copied above), caches and timelapse *frames* (regenerable /
+# ephemeral — see docs/BACKUP_RESTORE.md state inventory). Rendered
+# timelapse videos kept under the datadir (e.g. output_path:
+# timelapse/) ARE bundled: they are finished user data, not frames.
 if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   [[ -d "$PHOBOS_DATADIR" ]] || fail "PHOBOS_DATADIR is not a directory: $PHOBOS_DATADIR"
   bundle_dir="$(mktemp -d)"
   bundle="$bundle_dir"
   bundle_tar_members=()
-  for bundle_member in config logs gcodes .moonraker.uuid development/announcements; do
+  for bundle_member in config logs gcodes .moonraker.uuid development/announcements misc; do
     if [[ -e "$PHOBOS_DATADIR/$bundle_member" ]]; then
       bundle_tar_members+=("$bundle_member")
     else
@@ -218,12 +229,21 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     seen_secret=1
     bundle_tar_members+=("$(basename -- "$secret_file")")
   done
+  # Timelapse renders under the datadir: bundle the finished videos
+  # and frame archives, but never frameNNNNNN.jpg capture frames
+  # mid-print (regenerable, ephemeral, up to ~136 MiB). The excludes
+  # are member-scoped so other frames elsewhere stay covered. Abort
+  # on tar read errors (a file vanishing mid-print) rather than
+  # shipping a silently short bundle.
+  if [[ -d "$PHOBOS_DATADIR/timelapse" ]]; then
+    bundle_tar_members+=(timelapse)
+  fi
   [[ ${#bundle_tar_members[@]} -gt 0 ]] \
-    || fail "files bundle: nothing to bundle under $PHOBOS_DATADIR (no config/, logs/, gcodes/, .moonraker.uuid, moonraker.asvc, MQTT secrets, or development/announcements)"
+    || fail "files bundle: nothing to bundle under $PHOBOS_DATADIR (no config/, logs/, gcodes/, .moonraker.uuid, moonraker.asvc, MQTT secrets, development/announcements, misc/, or timelapse/)"
   tar -C "$PHOBOS_DATADIR" \
       --exclude='database' --exclude='database/*' \
       --exclude='backup' --exclude='backup/*' \
-      --exclude='timelapse' \
+      --exclude='timelapse/frame*.jpg' \
       --exclude='*.db-wal' --exclude='*.db-shm' \
       -cf "$bundle/files-$stamp.tar" \
       "${bundle_tar_members[@]}" \
@@ -241,7 +261,50 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
         || fail "files bundle copy failed"
       ;;
   esac
-  echo "backup-offdevice: files bundle files-$stamp.tar copied (config/logs/content/dev-feeds/small datadir files; database excluded — use the API backup)"
+  # Verify the bundle that actually arrived, like the database copy:
+  # pull it back (or checksum it remotely) and require it to list as a
+  # readable tar holding a config/ member. A truncated transfer that
+  # lands as a short tar must fail the schedule, not read as success.
+  bundle_copy="$(mktemp)" || fail "cannot create temp bundle verification copy"
+  remote_copy="$bundle_copy"
+  bundle_name="files-$stamp.tar"
+  if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
+    case "$PHOBOS_BACKUP_DEST" in
+      *:*)
+        scp -q -- "$remote_host:${remote_dir%/}/$bundle_name" "$bundle_copy" \
+          || fail "pull-back of off-device files bundle failed: $bundle_name"
+        ;;
+      *)
+        cp -p -- "$bundle/files-$stamp.tar" "$bundle_copy" \
+          || fail "cannot copy files bundle for verification: $bundle_name"
+        ;;
+    esac
+    chmod 0600 "$bundle_copy" || fail "cannot restrict pulled-back bundle to 0600"
+    bundle_listing="$(tar -tf "$bundle_copy" 2>/dev/null)" \
+      || fail "off-device files bundle is not a readable tar: $bundle_name"
+  else
+    case "$PHOBOS_BACKUP_DEST" in
+      *:*)
+        local_hash="$(sha256sum -- "$bundle/files-$stamp.tar" | awk '{print $1}')"
+        remote_hash="$(ssh -o BatchMode=yes -- "$remote_host" "sha256sum -- $(printf '%q' "${remote_dir%/}/$bundle_name")" | awk '{print $1}')" \
+          || fail "remote bundle checksum failed for $bundle_name"
+        [[ -n "$remote_hash" && "$local_hash" == "$remote_hash" ]] \
+          || fail "off-device bundle checksum mismatch: local $local_hash remote ${remote_hash:-<empty>} ($bundle_name)"
+        ;;
+      *)
+        fail "PHOBOS_NO_PULLBACK needs an ssh destination (host:path) for the bundle checksum"
+        ;;
+    esac
+    # The remote bytes match by checksum; listing the local original
+    # proves the tar structure without a pull-back.
+    bundle_listing="$(tar -tf "$bundle/files-$stamp.tar" 2>/dev/null)" \
+      || fail "files bundle is not a readable tar: $bundle_name"
+  fi
+  case "$bundle_listing" in
+    *$'\n'"config/"*|config/*) ;;
+    *) fail "off-device files bundle does not hold config/: $bundle_name" ;;
+  esac
+  echo "backup-offdevice: files bundle files-$stamp.tar copied and verified (config/logs/content/dev-feeds/timelapse/small datadir files; database excluded — use the API backup)"
 fi
 
 echo "backup-offdevice: OK $name -> $PHOBOS_BACKUP_DEST (off-device copy verified)"

@@ -479,6 +479,23 @@ fn ensureBackupDir(io: std.Io, dir: []const u8) !void {
         return err;
     };
     defer d.close(io);
+    // Fsync the leaf and its ancestors: createDirPathOpen may have just
+    // created `backup/` and/or `backup/database/`; without syncing the
+    // parents, a power loss between the first backup publish and its
+    // directory fsync (which syncs only the leaf) can lose the whole
+    // freshly created chain, silently taking the published backup with
+    // it. Best-effort per level: a sync failure here must not fail a
+    // backup whose publish already syncs the leaf, but log it.
+    var cur: []const u8 = dir;
+    // Bounded walk (paths are short); dirname returns null at the root.
+    var depth: usize = 0;
+    while (depth < 16) : (depth += 1) {
+        dir_sync.syncDir(cur, io) catch |err|
+            std.log.warn("database backup directory sync failed for {s}: {}", .{ cur, err });
+        const parent = std.Io.Dir.path.dirname(cur) orelse break;
+        if (parent.len == 0 or std.mem.eql(u8, parent, cur)) break;
+        cur = parent;
+    }
 }
 
 /// How many backups to retain per directory; older files are deleted after
@@ -1690,6 +1707,22 @@ test "backup/restore/compact/delete: concurrent duplicate is refused, not interl
         if (std.mem.eql(u8, b.string, "bak1")) has_bak1 = true;
     }
     try testing.expect(has_bak1);
+}
+
+test "ensureBackupDir: creates the nested backup chain and is idempotent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const nested = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "backup", "database" });
+    defer std.testing.allocator.free(nested);
+    // First call creates backup/database/ (and fsyncs each level);
+    // a second call over the existing chain succeeds too.
+    try ensureBackupDir(io, nested);
+    try ensureBackupDir(io, nested);
+    var d = try std.Io.Dir.cwd().openDir(io, nested, .{});
+    defer d.close(io);
 }
 
 test "handleTableDebug: returns namespace_store rows, refuses unknown tables" {

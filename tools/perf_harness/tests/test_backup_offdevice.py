@@ -46,20 +46,29 @@ def _run(
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
-    if capture_tar:
-        # scp stub: record every upload source into a capture dir, keyed
-        # by the remote basename, so the test can inspect the tar bytes.
-        capdir = tmp_path / "captured"
-        capdir.mkdir(exist_ok=True)
-        (bindir / "scp").write_text(
-            '#!/bin/sh\n'
-            'for a in "$@"; do\n'
-            '  if [ -f "$a" ]; then cp -- "$a" "' + str(capdir) + '/$(basename -- "$a")" || true; fi\n'
-            'done\n'
-            'exit 0\n'
-        )
-    else:
-        (bindir / "scp").write_text("#!/bin/sh\nexit 0\n")
+    # scp stub: record every upload source into a capture dir, keyed by
+    # the local basename; a pull-back (host:path source) copies the
+    # captured upload back down, so off-device bundle verification
+    # sees a real tar instead of the empty mktemp a bare stub leaves.
+    capdir = tmp_path / "captured"
+    capdir.mkdir(exist_ok=True)
+    (bindir / "scp").write_text(
+        '#!/bin/sh\n'
+        'dest=""\n'
+        'for a in "$@"; do dest="$a"; done\n'
+        'for a in "$@"; do\n'
+        '  case "$a" in\n'
+        '    *:*)\n'
+        '      base=$(basename -- "$a")\n'
+        '      if [ -f "' + str(capdir) + '/$base" ]; then cp -- "' + str(capdir) + '/$base" "$dest" || true; fi\n'
+        '      ;;\n'
+        '    *)\n'
+        '      if [ -f "$a" ]; then cp -- "$a" "' + str(capdir) + '/$(basename -- "$a")" || true; fi\n'
+        '      ;;\n'
+        '  esac\n'
+        'done\n'
+        'exit 0\n'
+    )
     (bindir / "scp").chmod(0o755)
     (bindir / "ssh").write_text("#!/bin/sh\nexit 0\n")
     (bindir / "ssh").chmod(0o755)
@@ -159,6 +168,33 @@ def test_datadir_bundle_covers_logs_devfeeds_and_secrets_once(
     assert "moonraker." + "asvc" in names
     secrets = "moonraker." + "secrets"
     assert names.count(secrets) == 1, names
+
+
+def test_datadir_bundle_includes_timelapse_renders_and_usb_cache(
+    tmp_path: Path,
+) -> None:
+    datadir = tmp_path / "datadir"
+    for rel in (
+        "config/moonraker.conf",
+        "timelapse/print1.mp4",
+        "timelapse/print1_frames.zip",
+        "misc/usb.ids",
+    ):
+        f = datadir / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    # Mid-print capture frames are ephemeral and must stay out.
+    (datadir / "timelapse" / "frame000001.jpg").write_text("x")
+    result, _ = _run(tmp_path, datadir=datadir, capture_tar=True)
+    assert result.returncode == 0, result.stderr
+    tars = sorted((tmp_path / "captured").glob("files-*.tar"))
+    assert len(tars) == 1
+    with tarfile.open(tars[0]) as tf:
+        names = tf.getnames()
+    assert "timelapse/print1.mp4" in names, names
+    assert "timelapse/print1_frames.zip" in names, names
+    assert "misc/usb.ids" in names, names
+    assert not any(n.endswith("frame000001.jpg") for n in names), names
 
 
 def test_datadir_bundle_missing_gcodes_warns_but_succeeds(

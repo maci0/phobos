@@ -16,7 +16,7 @@ Everything phobos writes lives under one data directory (`-d`, default
 | MQTT secrets | `<datadir>/moonraker.secrets` (default; `[secrets] secrets_path` overrides, `~/` expands to `$HOME`) | Plain file holding the broker credentials templates render. Secret-bearing like a backup: **not** covered by database backup. Copy it with `config/`, or a bare-metal restore starts with empty MQTT credentials until it is recreated — nothing regenerates it. |
 | Allowed services | `<datadir>/moonraker.asvc` | Plain file listing the services `/machine/services` may restart. **Not** covered by database backup; recopy it or recreate the list after a bare-metal restore. |
 | G-code and other uploaded files | file roots (`gcodes/`, `config/`, …) | Plain files. Uploads publish atomically (file fsync + rename + directory fsync) via the file API; moves, copies, creates and deletes fsync the affected directories, so a published entry survives power loss. Files written by other tools on the host get only their own durability. **Not** covered by database backup. |
-| Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced (link, duplicate, cleanup-delete, archive publish, and directory-create paths), so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Frames are also deleted at the end of a finished print, so the frame directory only matters mid-print (a weekend-long print interrupted by reboot loses its frames, and with them the video — point `frame_path` at the data directory or another persistent path if that matters). Neither is covered by database backup. |
+| Timelapse frames and rendered videos | timelapse `frame_path` / `output_path` (default `/tmp/timelapse/` and `~/timelapse/`, not under the data directory) | Frames are hard-linked into place and the frame/output directories are fsynced (link, duplicate, cleanup-delete, archive publish, and directory-create paths), so a published frame survives power loss on the same filesystem. Frames live on `/tmp` by default and are **lost on reboot**; rendered videos in `output_path` persist. Frames are also deleted at the end of a finished print, so the frame directory only matters mid-print (a weekend-long print interrupted by reboot loses its frames, and with them the video — point `frame_path` at the data directory or another persistent path if that matters). Neither is covered by database backup; `backup-offdevice.sh` bundles finished videos when `output_path` is a `timelapse/` dir under the datadir, but the default `~/timelapse/` needs a separate copy. |
 | USB device IDs cache | `misc/usb.ids` under the data directory | Downloaded snapshot published by atomic rename + file/directory fsync; re-downloadable from linux-usb.org, so loss is recoverable. **Not** covered by database backup. |
 | Job queue | persisted in the DataStore (`job_queue` namespace) | Covered by database backup; a restored queue resumes from the backed-up state, never from blank. |
 | Instance UUID | `<datadir>/.moonraker.uuid` | Minted once and published by atomic rename + file/directory fsync, so a power loss cannot leave an empty/partial file that mints a new UUID (and new webcam uids) on the next start. **Not** covered by database backup — copy it with `config/` (see bare-metal step 5) or webcam uids change after a bare-metal restore. |
@@ -110,9 +110,16 @@ the live database directory — the API backup is its consistent copy)
 so a bare-metal restore is one bundle plus one database backup. A root
 missing under `PHOBOS_DATADIR` is warned about and omitted from the
 bundle rather than failing the whole backup, and a datadir with none
-of the bundle members fails loudly. The bundle is not verified after
-upload beyond the transfer succeeding — verify a sample bundle by
-listing/extracting it before relying on it (see Verification). Wire it to cron or a systemd timer
+of the bundle members fails loudly. The bundle is verified after
+upload the same way the database copy is: pulled back (or
+checksum-compared under `PHOBOS_NO_PULLBACK=1`) and required to list
+as a readable tar holding `config/`, so a truncated `scp` fails the
+schedule instead of landing a silently short bundle. A `[timelapse]`
+`output_path` kept **under** the datadir (e.g. `output_path: timelapse/`)
+is bundled with its finished videos/frame archives (capture
+`frame*.jpg` files are excluded); the default `~/timelapse/` outside
+the datadir is not — copy it separately or point `output_path` under
+the datadir. Wire it to cron or a systemd timer
 (`OnCalendar=daily`, `Persistent=true` so a missed run fires at boot —
 and check the log: `Persistent` only proves the timer ran, the script's
 exit status proves the backup exists and verifies). Authenticate with
@@ -220,7 +227,28 @@ configuration files or uploaded files.
    `<namespace>.json` files instead — see step 3). If
    `[database] path` points elsewhere, preserve that file
    (plus its `-wal`/`-shm`) instead, and restore to that path.
-3. SQLite backend: move any existing `moonraker-sql.db-wal` / `-shm`
+3. Recopy the non-database state **before the first start** of the
+   restored daemon: `<datadir>/config/` (incl. any `[secrets]`
+   `secrets_path` override file), `<datadir>/.moonraker.uuid`,
+   `<datadir>/moonraker.secrets`, `<datadir>/moonraker.asvc`, any
+   uploaded file roots you keep (`gcodes/`, `logs/`, …), and
+   `<datadir>/development/announcements/` if used. None of them is
+   inside a database backup, and nothing regenerates
+   `moonraker.secrets`. Order matters: phobos mints a fresh
+   `.moonraker.uuid` (and new webcam uids), a default
+   `config/moonraker.conf`, and an empty `moonraker.asvc` on first
+   start when they are absent — a daemon started before this step
+   has already minted replacements, and webhook/UI state then
+   diverges from the restored backup it was paired with. The files
+   bundle from `backup-offdevice.sh` unpacks to exactly these paths
+   (extract it here, not after first start). A `[secrets]`
+   `secrets_path` override outside the datadir is not in the bundle —
+   copy that file too. `<datadir>/tools/klipper_estimator/` is
+   re-downloadable, so it need not be recopied. Spoolman pending
+   usage reports are unsettled usage already claimed by an in-flight
+   sync; a restore returns to the last persisted pending state (see
+   the state inventory).
+4. SQLite backend: move any existing `moonraker-sql.db-wal` / `-shm`
    sidecars aside with the preserved database (step 2), then copy the
    chosen backup over `database/moonraker-sql.db` (or over the
    `[database] path` file, if set). A backup produced
@@ -230,28 +258,16 @@ configuration files or uploaded files.
    stopped (see step 2) — a live copy taken while writes are in flight
    can still tear, so prefer the API backup. File backend (`backend: file`, no `.db` file
    exists): there is no file to copy a backup over — instead start
-   phobos once so it creates an empty `database/` directory, stop it,
-   then restore via the API (`POST /server/database/restore`, above)
-   naming the copied-in backup file, or unpack the verified archive
-   by hand only as a last resort. The API path also takes the
-   pre-restore snapshot and validates every record before mutating.
-4. Start phobos. Confirm `klippy_state: "ready"` via `/server/info`,
+   phobos once **after step 3** so it creates an empty `database/`
+   directory, stop it, then restore via the API
+   (`POST /server/database/restore`, above) naming the copied-in
+   backup file, or unpack the verified archive by hand only as a
+   last resort. The API path also takes the pre-restore snapshot and
+   validates every record before mutating. (Step 3 having run first
+   is what keeps that one seeding start from minting a new UUID or
+   default config.)
+5. Start phobos. Confirm `klippy_state: "ready"` via `/server/info`,
    then check users, temperatures and files in the UI.
-5. Recopy `<datadir>/config/`, any uploaded file roots you keep
-   (`gcodes/`, `logs/`, …), `<datadir>/moonraker.secrets`,
-   `<datadir>/moonraker.asvc` and `<datadir>/.moonraker.uuid` if they
-   were not restored with the database — none of them is inside a
-   database backup, and nothing regenerates `moonraker.secrets`; a
-   lost `.moonraker.uuid` mints a new one and changes webcam uids.
-   `<datadir>/development/announcements/` (local feeds, if used) goes
-   with `config/`. The files bundle from `backup-offdevice.sh`
-   unpacks to exactly these paths. A `[secrets] secrets_path` override
-   outside the datadir is not in the bundle — copy that file too.
-   `<datadir>/tools/klipper_estimator/` is
-   re-downloadable, so it need not be recopied. Spoolman pending
-   usage reports are unsettled usage already claimed by an in-flight
-   sync; a restore returns to the last persisted pending state (see
-   the state inventory).
 
 Restoring only the `.db` file while a stale `-wal` from the broken
 database remains can resurrect unwanted state or corrupt the restore;
