@@ -153,7 +153,12 @@ mapfile -t SHELL_SCRIPTS < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**'
 # collection (rg missing a tree) into a silent pass over zero scripts.
 (( ${#SHELL_SCRIPTS[@]} > 0 )) || fail "shellcheck: no shell scripts found via rg (tree-wide, vendor/output excluded); refusing to pass over an empty list."
 printf 'check.sh: shellcheck on %s scripts\n' "${#SHELL_SCRIPTS[@]}"
-shellcheck -x "${SHELL_SCRIPTS[@]}"
+# Optional checks beyond the default set, each verified clean on the
+# tree at introduction: nullary conditions, unassigned globs/uppercase
+# vars, deprecated `which`, unquoted-safe vars, single-bracket tests.
+# --enable=all stays off: its style/info checks (SC2250 braces, SC2312
+# masked returns) fire hundreds of times on this tree's idioms.
+shellcheck --enable=avoid-nullary-conditions,check-unassigned-glob,check-unassigned-uppercase,deprecate-which,quote-safe-variables,require-double-brackets -x "${SHELL_SCRIPTS[@]}"
 
 step_start "timing scripts build the shipped mode"
 # Benchmark/profile/memory scripts take speed-dependent figures; a
@@ -431,6 +436,11 @@ PYTHON_LINT_FILES=(
     tools/perf_harness/tests
     tools/release
     scripts/python-memory.py
+    # Full ruff/black clean today (verified with the pyproject select
+    # and `black --check`); the rest of api_scanner stays ty-only.
+    tools/api_scanner/__init__.py
+    tools/api_scanner/tests/__init__.py
+    tools/api_scanner/tests/conftest.py
 )
 # ty covers the partially-typed scanner/conformance tree too (full ruff/black
 # there is still dirty legacy; ty passes after the Endpoint/test fixes).
@@ -450,13 +460,15 @@ step_start "Black"
 uv run --locked black --check "${PYTHON_LINT_FILES[@]}"
 
 step_start "ty"
-uv run --locked ty check "${PYTHON_TY_FILES[@]}"
+# --error-on-warning: warning-level diagnostics (e.g. missing generic
+# type arguments) must fail the gate, not scroll by. Clean today.
+uv run --locked ty check --error-on-warning "${PYTHON_TY_FILES[@]}"
 
 step_start "Ruff (proven-clean categories on the ty-only tree)"
 # A, PIE, PLC (minus PLC0415: deferred imports in conformance/replay.py
 # retry loops), W, RET, LOG, G, FA, PGH, PLE, PLW, PYI, TC, TRY004,
 # TRY201, ARG, DTZ, ERA, FIX, FLY, Q, TID, AIR, NPY, T10, YTT, EXE, B
-# (bugbear, incl. B039/B904/B905), TRY301, TRY401, RUF012, UP, PERF,
+# (bugbear, incl. B039/B904/B905), TRY300, TRY301, TRY400, TRY401, RUF012, UP, PERF,
 # SIM, C4, I, E702, E1, E7, C41, ISC, ICN, N, PT, S (minus the six
 # per-file-ignored rules below) and RUF are proven clean on the full
 # Python tree; enforce them there so the scanner/conformance tree
@@ -469,7 +481,7 @@ step_start "Ruff (proven-clean categories on the ty-only tree)"
 # legacy long lines incl. 311-char generated-table rows) but is
 # enforced on PYTHON_LINT_FILES via pyproject.toml, so new linted
 # files cannot introduce long lines.
-uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,TRY301,TRY401,B,B039,RUF012,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,NPY,T10,YTT,EXE,UP,PERF,SIM,C4,I,E702,E1,E7,C41,ISC,ICN,N,PT,S,RUF --ignore PLC0415,S101,S603,S607,S108,S110,S311 "${PYTHON_TY_FILES[@]}"
+uv run --locked ruff check --select A,PIE,PLC,W,RET,LOG,G,FA,PGH,PLE,PLW,PYI,TC,TRY004,TRY201,TRY300,TRY301,TRY400,TRY401,B,B039,RUF012,ARG,DTZ,ERA,FIX,FLY,Q,TID,AIR,NPY,T10,YTT,EXE,UP,PERF,SIM,C4,I,E702,E1,E7,C41,ISC,ICN,N,PT,S,RUF --ignore PLC0415,S101,S603,S607,S108,S110,S311 "${PYTHON_TY_FILES[@]}"
 
 step_start "every Python file is linted, typed or named uncovered"
 # PYTHON_LINT_FILES / PYTHON_TY_FILES above are hand-kept root lists: a
