@@ -3182,3 +3182,15 @@ The characterization test passed before and after the change. All 84
 scanner tests and ty passed. The pinned Moonraker catalog was byte-identical
 to the starting revision. Fifty alternating scan pairs and twenty pairs
 per synthetic case showed differences within baseline variation.
+
+## 2026-12-13 — API dump serialization
+
+Requested by the user as part of the production line-count reduction.
+The API dump gives endpoint objects and lists to Zig's JSON writer
+directly and removes the duplicated path from the endpoint map value.
+
+The existing dump tests and fuzz harness passed. Both compatibility
+profiles produced byte-identical output in ReleaseFast and passed the
+coverage and generated-table checks. Across 200 alternating pairs per
+profile and data-directory state, median elapsed changes ranged from
+-3.8 to -0.06 microseconds.

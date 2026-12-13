@@ -1176,7 +1176,6 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
         const gop = try path_map.getOrPut(route.path);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{
-                .path = route.path,
                 .wrap_result = route.wrap_result,
                 .auth_required = route.auth_required,
                 .methods_list = .empty,
@@ -1242,40 +1241,27 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
             ) catch "";
         }
 
-        try w.beginObject();
-        try w.objectField("auth_required");
-        try w.write(e.auth_required);
-        try w.objectField("jsonrpc_method");
-        try w.write(jrpc_method);
-        try w.objectField("methods");
-        try w.beginArray();
-        for (sorted_verbs) |v| try w.write(@tagName(v));
-        try w.endArray();
-        try w.objectField("path");
-        try w.write(path);
-        try w.objectField("wrap_result");
-        try w.write(e.wrap_result);
-        try w.endObject();
+        try w.write(.{
+            .auth_required = e.auth_required,
+            .jsonrpc_method = jrpc_method,
+            .methods = sorted_verbs,
+            .path = path,
+            .wrap_result = e.wrap_result,
+        });
     }
     try w.endArray();
 
     // jsonrpc_methods
     try w.objectField("jsonrpc_methods");
-    try w.beginArray();
-    for (jrpc_names.items) |m| try w.write(m);
-    try w.endArray();
+    try w.write(jrpc_names.items);
 
     // notifications
     try w.objectField("notifications");
-    try w.beginArray();
-    for (notif_names.items) |n| try w.write(n);
-    try w.endArray();
+    try w.write(notif_names.items);
 
     // router_routes
     try w.objectField("router_routes");
-    try w.beginArray();
-    for (router_routes) |r| try w.write(r);
-    try w.endArray();
+    try w.write(router_routes);
 
     try w.endObject();
 
@@ -1291,7 +1277,6 @@ fn rtLt(_: void, x: registry.RequestType, y: registry.RequestType) bool {
 }
 
 const EndpointEntry = struct {
-    path: []const u8,
     wrap_result: bool,
     auth_required: bool,
     methods_list: std.ArrayList(registry.RequestType),
