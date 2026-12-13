@@ -823,6 +823,11 @@ pub fn handleSetWled(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
         ((try webreq.optional(f64, params, "blue")) orelse 0),
         ((try webreq.optional(f64, params, "white")) orelse 0),
     };
+    // A non-finite channel has no byte form: reject it like addStrip's
+    // initial_color and mqtt's timeout, instead of silently sending 0.
+    for (color) |channel| {
+        if (!std.math.isFinite(channel)) return error.InvalidParams;
+    }
     ctx.setWled(alloc, strip_name, color, index, ((try webreq.optional(i64, params, "transmit")) orelse 1) == 1) catch |err|
         return ctx.requestError(alloc, params, strip_name, err);
 
@@ -1011,6 +1016,25 @@ test "set_wled: pixel then full chain after off, and a second send from off" {
     _ = try handleSetWled(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"green\":1,\"index\":1,\"transmit\":0}"), a);
     try testing.expectEqualStrings("", try cap.take(&buf));
     try testing.expect(ctx.findStrip("s").?.send_full_chain_data);
+}
+
+test "set_wled: non-finite color channels are rejected without mutating the strip" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.addStrip(.{ .name = "s", .chain_count = 2 });
+    ctx.findStrip("s").?.updateColorData(.{ 1, 0, 0, 0 }, null);
+    for ([_][]const u8{
+        "{\"strip\":\"s\",\"red\":\"nan\"}",
+        "{\"strip\":\"s\",\"green\":\"inf\"}",
+        "{\"strip\":\"s\",\"blue\":1e400}",
+        "{\"strip\":\"s\",\"white\":\"-inf\"}",
+    }) |params_json| {
+        try testing.expectError(error.InvalidParams, handleSetWled(@ptrCast(&ctx), try objParams(a, params_json), a));
+        try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 255, 0, 0, 0 }, ctx.findStrip("s").?.chain_data);
+    }
 }
 
 test "set_wled: index outside the chain is rejected, including 2^32" {

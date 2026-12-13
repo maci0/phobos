@@ -3129,7 +3129,6 @@ test "SqliteStore history pages preserve namespace ordering overrides and filter
     try testing.expectError(ds.Error.BackendError, handleList(&ctx, .null, a));
 }
 
-
 test "SqliteStore migrated history pages allocate only selected jobs" {
     var s = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
     defer s.deinit();
@@ -3157,7 +3156,6 @@ test "SqliteStore migrated history pages allocate only selected jobs" {
     try testing.expect(tracked.allocated_bytes < 64 * 1024);
 }
 
-
 test "SqliteStore history preserves nullable end times" {
     var s = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
     defer s.deinit();
@@ -3184,7 +3182,6 @@ test "SqliteStore history preserves nullable end times" {
         try testing.expectEqual(@as(i64, if (std.mem.eql(u8, case.sql, "0.0")) 2 else 1), filtered.object.get("count").?.integer);
     }
 }
-
 
 test "fuzz SqliteStore history pages match namespace pagination" {
     try testing.fuzz({}, struct {
@@ -3216,7 +3213,7 @@ test "fuzz SqliteStore history pages match namespace pagination" {
             try params.put(a, "order", .{ .string = if (bits[3] & 1 == 0) "asc" else "desc" });
             if (bits[4] & 1 != 0) try params.put(a, "since", .{ .integer = bits[5] });
             if (bits[6] & 1 != 0) try params.put(a, "before", .{ .integer = 400 });
-                    var bus: @import("../server/notify.zig").NotifyBus = undefined;
+            var bus: @import("../server/notify.zig").NotifyBus = undefined;
             var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
             var fallback_vtable = sqlite_store.SqliteStore.vtable;
             fallback_vtable.getHistoryPage = null;
@@ -3228,4 +3225,3 @@ test "fuzz SqliteStore history pages match namespace pagination" {
         }
     }.run, .{});
 }
-
