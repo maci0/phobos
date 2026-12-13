@@ -321,13 +321,30 @@ pub const FileCtx = struct {
     fn recordMkdir(self: *FileCtx, key: ?[]const u8, root_name: []const u8, rel: []const u8) void {
         const k = key orelse return;
         if (k.len == 0) return;
-        const key_copy = self.gpa.dupe(u8, k) catch return;
-        errdefer self.gpa.free(key_copy);
-        const root_copy = self.gpa.dupe(u8, root_name) catch return;
-        errdefer self.gpa.free(root_copy);
-        const rel_copy = self.gpa.dupe(u8, rel) catch return;
-        errdefer self.gpa.free(rel_copy);
-        self.mkdir_replays.append(self.gpa, .{ .key = key_copy, .root = root_copy, .rel = rel_copy }) catch return;
+        // errdefer does not fire on plain `return`; free explicitly on each
+        // non-error exit so a later dupe/append failure cannot leak copies.
+        const key_copy = self.gpa.dupe(u8, k) catch |err| {
+            std.log.warn("mkdir replay record dropped (key dupe failed: {s})", .{@errorName(err)});
+            return;
+        };
+        const root_copy = self.gpa.dupe(u8, root_name) catch |err| {
+            std.log.warn("mkdir replay record dropped (root dupe failed: {s})", .{@errorName(err)});
+            self.gpa.free(key_copy);
+            return;
+        };
+        const rel_copy = self.gpa.dupe(u8, rel) catch |err| {
+            std.log.warn("mkdir replay record dropped (path dupe failed: {s})", .{@errorName(err)});
+            self.gpa.free(key_copy);
+            self.gpa.free(root_copy);
+            return;
+        };
+        self.mkdir_replays.append(self.gpa, .{ .key = key_copy, .root = root_copy, .rel = rel_copy }) catch |err| {
+            std.log.warn("mkdir replay record dropped (append failed: {s})", .{@errorName(err)});
+            self.gpa.free(key_copy);
+            self.gpa.free(root_copy);
+            self.gpa.free(rel_copy);
+            return;
+        };
         if (self.mkdir_replays.items.len > max_mkdir_replays) {
             const excess = self.mkdir_replays.items.len - max_mkdir_replays;
             for (self.mkdir_replays.items[0..excess]) |old| {

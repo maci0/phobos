@@ -535,14 +535,31 @@ pub const PowerCtx = struct {
         const result = try processRequest(self, self.findDevice(dev_name) orelse return error.NotFound, action, alloc, force);
         const result_state = self.findDevice(dev_name).?.state;
         if (idem_key) |k| {
-            const key_copy = self.gpa.dupe(u8, k) catch return result_state;
-            errdefer self.gpa.free(key_copy);
-            const dev_copy = self.gpa.dupe(u8, dev_name) catch return result_state;
-            errdefer self.gpa.free(dev_copy);
+            // errdefer does not fire on plain `return`; free explicitly on
+            // each non-error exit so a later dupe/append failure cannot leak.
+            const key_copy = self.gpa.dupe(u8, k) catch |err| {
+                std.log.warn("power toggle replay record dropped (key dupe failed: {s})", .{@errorName(err)});
+                return result_state;
+            };
+            const dev_copy = self.gpa.dupe(u8, dev_name) catch |err| {
+                std.log.warn("power toggle replay record dropped (device dupe failed: {s})", .{@errorName(err)});
+                self.gpa.free(key_copy);
+                return result_state;
+            };
             // processRequest may return ctx-owned state (device string).
-            const res_copy = self.gpa.dupe(u8, result_state) catch return result_state;
-            errdefer self.gpa.free(res_copy);
-            self.toggle_replays.append(self.gpa, .{ .key = key_copy, .device = dev_copy, .result = res_copy }) catch return result_state;
+            const res_copy = self.gpa.dupe(u8, result_state) catch |err| {
+                std.log.warn("power toggle replay record dropped (result dupe failed: {s})", .{@errorName(err)});
+                self.gpa.free(key_copy);
+                self.gpa.free(dev_copy);
+                return result_state;
+            };
+            self.toggle_replays.append(self.gpa, .{ .key = key_copy, .device = dev_copy, .result = res_copy }) catch |err| {
+                std.log.warn("power toggle replay record dropped (append failed: {s})", .{@errorName(err)});
+                self.gpa.free(key_copy);
+                self.gpa.free(dev_copy);
+                self.gpa.free(res_copy);
+                return result_state;
+            };
             if (self.toggle_replays.items.len > max_toggle_replays) {
                 const excess = self.toggle_replays.items.len - max_toggle_replays;
                 for (self.toggle_replays.items[0..excess]) |old| {

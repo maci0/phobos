@@ -905,9 +905,15 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 fn emitAnnouncementDismissed(ctx: *AnnouncementsCtx, alloc: std.mem.Allocator, entry_id: []const u8) void {
     const io = ctx.io orelse return;
     var inner: std.json.ObjectMap = .empty;
-    inner.put(alloc, "entry_id", .{ .string = entry_id }) catch return;
+    inner.put(alloc, "entry_id", .{ .string = entry_id }) catch |err| {
+        std.log.warn("announcement_dismissed notification for {s} dropped (params alloc failed: {s})", .{ entry_id, @errorName(err) });
+        return;
+    };
     var params: std.json.Array = .init(alloc);
-    params.append(.{ .object = inner }) catch return;
+    params.append(.{ .object = inner }) catch |err| {
+        std.log.warn("announcement_dismissed notification for {s} dropped (params alloc failed: {s})", .{ entry_id, @errorName(err) });
+        return;
+    };
     _ = io;
     ctx.queueNotification(notify.names.announcement_dismissed, .{ .array = params });
 }

@@ -329,13 +329,19 @@ pub const Timelapse = struct {
     fn emit(self: *Timelapse, a: Allocator, value: Value) void {
         const bus = self.bus orelse return;
         var args: std.json.Array = .init(a);
-        args.append(value) catch return;
+        args.append(value) catch |err| {
+            std.log.warn("timelapse notification dropped (params alloc failed: {s})", .{@errorName(err)});
+            return;
+        };
         bus.emit(self.io, notify.names.timelapse_event, .{ .array = args }) catch |err| std.log.warn("timelapse notification: {}", .{err});
     }
     fn console(self: *Timelapse, a: Allocator, text: []const u8) void {
         const bus = self.bus orelse return;
         var args: std.json.Array = .init(a);
-        args.append(.{ .string = text }) catch return;
+        args.append(.{ .string = text }) catch |err| {
+            std.log.warn("timelapse console line dropped (params alloc failed: {s})", .{@errorName(err)});
+            return;
+        };
         bus.emit(self.io, notify.names.gcode_response, .{ .array = args }) catch |err| std.log.warn("timelapse console: {}", .{err});
     }
     fn result(self: *Timelapse, a: Allocator, action: []const u8, status: []const u8, msg: []const u8) !Value {

@@ -687,11 +687,23 @@ fn toggleSeen(ctx: *WledCtx, idem_key: ?[]const u8, strip: []const u8) bool {
 fn recordToggle(ctx: *WledCtx, idem_key: ?[]const u8, strip: []const u8) void {
     const k = idem_key orelse return;
     if (k.len == 0) return;
-    const key_copy = ctx.gpa.dupe(u8, k) catch return;
-    errdefer ctx.gpa.free(key_copy);
-    const strip_copy = ctx.gpa.dupe(u8, strip) catch return;
-    errdefer ctx.gpa.free(strip_copy);
-    ctx.toggle_replays.append(ctx.gpa, .{ .key = key_copy, .strip = strip_copy }) catch return;
+    // errdefer does not fire on plain `return`; free explicitly on each
+    // non-error exit so a later dupe/append failure cannot leak copies.
+    const key_copy = ctx.gpa.dupe(u8, k) catch |err| {
+        std.log.warn("wled toggle replay record dropped (key dupe failed: {s})", .{@errorName(err)});
+        return;
+    };
+    const strip_copy = ctx.gpa.dupe(u8, strip) catch |err| {
+        std.log.warn("wled toggle replay record dropped (strip dupe failed: {s})", .{@errorName(err)});
+        ctx.gpa.free(key_copy);
+        return;
+    };
+    ctx.toggle_replays.append(ctx.gpa, .{ .key = key_copy, .strip = strip_copy }) catch |err| {
+        std.log.warn("wled toggle replay record dropped (append failed: {s})", .{@errorName(err)});
+        ctx.gpa.free(key_copy);
+        ctx.gpa.free(strip_copy);
+        return;
+    };
     if (ctx.toggle_replays.items.len > max_toggle_replays) {
         const excess = ctx.toggle_replays.items.len - max_toggle_replays;
         for (ctx.toggle_replays.items[0..excess]) |old| {

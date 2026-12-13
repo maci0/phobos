@@ -858,7 +858,10 @@ fn emitRefreshed(ctx: *UpdateCtx, alloc: std.mem.Allocator, payload: std.json.Va
     const bus = ctx.bus orelse return;
     const io = ctx.io orelse return;
     var arr: std.json.Array = .init(alloc);
-    arr.append(payload) catch return;
+    arr.append(payload) catch |err| {
+        std.log.warn("update_refreshed notification dropped (params alloc failed: {s})", .{@errorName(err)});
+        return;
+    };
     bus.emit(io, notify.names.update_refreshed, .{ .array = arr }) catch |err|
         std.log.warn("update_refreshed notification failed: {s}", .{@errorName(err)});
 }
@@ -897,7 +900,10 @@ fn emitResponse(
     const bus = ctx.bus orelse return;
     const io = ctx.io orelse return;
     var arr: std.json.Array = .init(alloc);
-    arr.append(notification) catch return;
+    arr.append(notification) catch |err| {
+        std.log.warn("update_response notification dropped (params alloc failed: {s})", .{@errorName(err)});
+        return;
+    };
     bus.emit(io, notify.names.update_response, .{ .array = arr }) catch |err|
         std.log.warn("update_response notification failed: {s}", .{@errorName(err)});
 }
@@ -1074,8 +1080,15 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
     defer scratch.deinit();
     const a = scratch.allocator();
     if (proc_id != 0) ctx.operation_proc_id.store(proc_id, .release);
-    const msg = a.print(fmt, args) catch return;
-    emitResponse(ctx, a, buildResponseNotification(a, app, ctx.operation_proc_id.load(.acquire), msg, complete) catch return);
+    const msg = a.print(fmt, args) catch |err| {
+        std.log.warn("update progress line for {s} dropped (message alloc failed: {s})", .{ app, @errorName(err) });
+        return;
+    };
+    const notification = buildResponseNotification(a, app, ctx.operation_proc_id.load(.acquire), msg, complete) catch |err| {
+        std.log.warn("update progress line for {s} dropped (notification alloc failed: {s})", .{ app, @errorName(err) });
+        return;
+    };
+    emitResponse(ctx, a, notification);
 }
 
 /// Run a single-target update for `app`. With io and a repo_path, a git_repo
