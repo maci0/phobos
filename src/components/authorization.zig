@@ -1874,7 +1874,19 @@ const MemStore = struct {
         gop.value_ptr.* = owned_value;
         self.writes += 1;
     }
-    fn vtUpdateItem(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {}
+    fn vtUpdateItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
+        // Mirror vtInsertItem above, but require an existing key like the
+        // real backends and src/testutil/mem_store.zig vtUpdateItem.
+        const key = request_key.dotted;
+        const self: *MemStore = @ptrCast(@alignCast(ctx));
+        if (self.write_error) |err| return err;
+        const existing = self.map.getPtr(key) orelse return error.KeyNotFound;
+        const owned_value = try jv.deepCopy(self.alloc, value);
+        errdefer jv.free(self.alloc, owned_value);
+        jv.free(self.alloc, existing.*);
+        existing.* = owned_value;
+        self.writes += 1;
+    }
     fn vtDeleteItem(ctx: *anyopaque, arena: std.mem.Allocator, _: [:0]const u8, request_key: ds.Key) ds.Error!std.json.Value {
         const key = request_key.dotted;
         const self: *MemStore = @ptrCast(@alignCast(ctx));
@@ -1917,6 +1929,25 @@ fn mkCtx(alloc: std.mem.Allocator, mem: *MemStore) !AuthCtx {
 }
 
 const mkParams = jv.parseParams;
+
+test "MemStore vtUpdateItem mirrors insert and requires an existing key" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    const store = mem.dataStore();
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    try testing.expectError(error.KeyNotFound, store.updateItem(aa, "sec", "missing", .{ .integer = 1 }));
+    try store.insertItem(aa, "sec", "k", .{ .integer = 1 });
+    const writes_before = mem.writes;
+    try store.updateItem(aa, "sec", "k", .{ .integer = 2 });
+    try testing.expectEqual(writes_before + 1, mem.writes);
+    try testing.expectEqual(@as(i64, 2), (try store.getItem(aa, "sec", "k")).?.integer);
+    mem.write_error = error.BackendError;
+    try testing.expectError(error.BackendError, store.updateItem(aa, "sec", "k", .{ .integer = 3 }));
+    try testing.expectEqual(@as(i64, 2), (try store.getItem(aa, "sec", "k")).?.integer);
+}
 
 test "setDefaultSource: dupes, replaces, rejects empty, frees on deinit" {
     var mem = MemStore.init(testing.allocator);

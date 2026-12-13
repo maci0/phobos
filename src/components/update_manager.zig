@@ -646,14 +646,66 @@ fn isSourceFile(name: []const u8) bool {
 }
 
 /// Append `name` to a Python list repr body (`'a', 'b'`), as Moonraker
-/// formats its file lists into warning text.
-/// shortcut: quotes are not escaped, so a name containing `'` differs from
-/// Python's repr; upgrade if such paths show up in practice.
+/// formats its file lists into warning text. Mirrors CPython `repr(str)`:
+/// single quotes unless the text contains `'` and not `"`, then double
+/// quotes; backslash, the quote, `\n`/`\r`/`\t` are escaped, other
+/// non-printable code points use `\x`/`\u`/`\U`, and invalid UTF-8 bytes
+/// use `\x` (a filename byte Moonraker's surrogateescape decode would
+/// surface as a lone surrogate, escaped the same way). Printable is
+/// Python `str.isprintable` approximated for the paths git can emit:
+/// ASCII printable plus valid non-ASCII sequences pass through, C1
+/// controls (0x80..0x9F) escape. Sibling `shellQuote` below already
+/// escapes embedded single quotes the same way for shell words.
 fn appendPyListItem(alloc: std.mem.Allocator, list: *std.ArrayList(u8), name: []const u8) !void {
     if (list.items.len > 0) try list.appendSlice(alloc, ", ");
-    try list.append(alloc, '\'');
-    try list.appendSlice(alloc, name);
-    try list.append(alloc, '\'');
+    const quote: u8 = if (std.mem.findScalar(u8, name, '\'') != null and std.mem.findScalar(u8, name, '"') == null) '"' else '\'';
+    try list.append(alloc, quote);
+    var i: usize = 0;
+    while (i < name.len) {
+        const b = name[i];
+        i += 1;
+        switch (b) {
+            '\\' => try list.appendSlice(alloc, "\\\\"),
+            '\n' => try list.appendSlice(alloc, "\\n"),
+            '\r' => try list.appendSlice(alloc, "\\r"),
+            '\t' => try list.appendSlice(alloc, "\\t"),
+            else => if (b == quote) {
+                try list.append(alloc, '\\');
+                try list.append(alloc, b);
+            } else if (b < 0x20 or b == 0x7f) {
+                try appendPyHexEscape(alloc, list, 'x', b, 2);
+            } else if (b < 0x80) {
+                try list.append(alloc, b);
+            } else {
+                const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
+                if (seq_len != 0 and i - 1 + seq_len <= name.len and std.unicode.utf8ValidateSlice(name[i - 1 ..][0..seq_len])) {
+                    var view = std.unicode.Utf8View.init(name[i - 1 ..][0..seq_len]) catch unreachable;
+                    var it = view.iterator();
+                    const cp = it.nextCodepoint().?;
+                    if (cp >= 0x80 and cp <= 0x9f) {
+                        try appendPyHexEscape(alloc, list, 'x', cp, 2);
+                    } else {
+                        try list.appendSlice(alloc, name[i - 1 ..][0..seq_len]);
+                    }
+                    i += seq_len - 1;
+                } else {
+                    try appendPyHexEscape(alloc, list, 'x', b, 2);
+                }
+            },
+        }
+    }
+    try list.append(alloc, quote);
+}
+
+fn appendPyHexEscape(alloc: std.mem.Allocator, list: *std.ArrayList(u8), kind: u8, value: u21, width: usize) !void {
+    const hex = "0123456789abcdef";
+    try list.append(alloc, '\\');
+    try list.append(alloc, kind);
+    var shift: usize = (width - 1) * 4;
+    while (true) : (shift -= 4) {
+        try list.append(alloc, hex[(value >> @intCast(shift)) & 0xf]);
+        if (shift == 0) break;
+    }
 }
 
 /// Build the system/package status shape (PackageDeploy.get_update_status).
@@ -2302,6 +2354,45 @@ fn testCommit(path: []const u8, message: []const u8) !void {
 fn expectOnlyString(arr: std.json.Value, expected: []const u8) !void {
     try testing.expectEqual(@as(usize, 1), arr.array.items.len);
     try testing.expectEqualStrings(expected, arr.array.items[0].string);
+}
+
+test "appendPyListItem matches Python repr for quoted and control names" {
+    const cases = [_]struct { name: []const u8, want: []const u8 }{
+        .{ .name = "simple.py", .want = "'simple.py'" },
+        .{ .name = "it's.py", .want = "\"it's.py\"" },
+        .{ .name = "say \"hi\".py", .want = "'say \"hi\".py'" },
+        .{ .name = "both'and\".py", .want = "'both\\'and\".py'" },
+        .{ .name = "back\\slash.py", .want = "'back\\\\slash.py'" },
+        .{ .name = "tab\there.py", .want = "'tab\\there.py'" },
+        .{ .name = "bad\x01x.py", .want = "'bad\\x01x.py'" },
+        .{ .name = "del\x7fx.py", .want = "'del\\x7fx.py'" },
+        .{ .name = "caf\xc3\xa9.py", .want = "'caf\xc3\xa9.py'" },
+        .{ .name = "bad\xff.py", .want = "'bad\\xff.py'" },
+    };
+    for (cases) |c| {
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(testing.allocator);
+        try appendPyListItem(testing.allocator, &list, c.name);
+        try testing.expectEqualStrings(c.want, list.items);
+    }
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(testing.allocator);
+    try appendPyListItem(testing.allocator, &list, "a.py");
+    try appendPyListItem(testing.allocator, &list, "it's.py");
+    try testing.expectEqualStrings("'a.py', \"it's.py\"", list.items);
+}
+
+test "fuzz appendPyListItem never crashes on arbitrary bytes" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            var list: std.ArrayList(u8) = .empty;
+            defer list.deinit(std.testing.allocator);
+            try appendPyListItem(std.testing.allocator, &list, &buf);
+            try testing.expect(list.items.len >= 2);
+        }
+    }.run, .{});
 }
 
 test "buildGitStatus marks dirty, detached and diverged repos invalid as Moonraker does" {
