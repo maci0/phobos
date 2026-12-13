@@ -1,6 +1,6 @@
 # phobos API Coverage
 
-Per-call implementation status of every Moonraker API surface element, with any behavioural difference. **Auto-generated** (`PYTHONPATH=tools uv run --locked python -m api_scanner table`) from the Moonraker baseline (`api/api_surface.json`) × phobos `--dump-api` × curated deltas. Do not hand-edit; update the deltas in `tools/api_scanner/table.py`.
+Per-call implementation status of every Moonraker API surface element, with any behavioural difference. **Auto-generated** (`PYTHONPATH=tools uv run --locked python -m api_scanner table`) from the Moonraker baseline (`api/api_surface.json`) x phobos `--dump-api` x curated deltas. Do not hand-edit; update the deltas in `tools/api_scanner/table.py`.
 
 - Moonraker baseline: `0.11.1.dev11+g73e8d79` (commit `73e8d797660c`).
 - Endpoints: 125 · JSON-RPC methods: 130 · notifications: 27 · remote methods: 14.

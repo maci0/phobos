@@ -73,7 +73,7 @@ command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Z
 # Export so `zig` calls below and child scripts resolve the same compiler.
 zig_bin_dir="$(dirname "$(command -v "${ZIG}")")"
 export PATH="${zig_bin_dir}:$PATH"
-command -v uv >/dev/null 2>&1 || fail "uv not found. Install uv (https://docs.astral.sh/uv/getting-started/installation/) then run: uv sync --locked"
+command -v uv >/dev/null 2>&1 || fail "uv not found. Fetch the pinned uv into this checkout: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)"
 command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck=0.9.0-1) — CI installs it too."
 command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep=14.1.0-1) — CI installs it too."
 command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq=1.7.1-3ubuntu0.24.04.2) — the perf-harness smoke step needs it."
@@ -104,9 +104,18 @@ zig_version="$("${ZIG}" version)"
 
 # Keep in step with version in .github/actions/setup/action.yml: a
 # floating uv would let an unreviewed toolchain resolve and install the
-# locked Python dependencies differently locally and in CI.
+# locked Python dependencies differently locally and in CI. Like the
+# pinned Zig and Vegeta, a missing/wrong ambient uv falls back to the
+# verified project-local fetch rather than demanding a global install.
 uv_version="$(uv --version)"
-[[ "$uv_version" == "uv 0.13.14 "* ]] || fail "uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml). Install that exact uv (see https://docs.astral.sh/uv/getting-started/installation/ for the installer; avoid a floating latest), then rerun."
+if [[ "$uv_version" != "uv 0.13.14 "* ]]; then
+    echo "check.sh: uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml); fetching pinned uv into .scratch/toolchains/ ..."
+    pinned_uv_dir="$(scripts/setup-ci-uv.sh)"
+    export PATH="${pinned_uv_dir}:$PATH"
+    hash -r 2>/dev/null || true
+    uv_version="$(uv --version)"
+    [[ "$uv_version" == "uv 0.13.14 "* ]] || fail "uv version is $uv_version, expected 0.13.14 after fetching pinned uv (pinned in .github/actions/setup/action.yml). Put the fetched uv first on PATH: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\", then rerun."
+fi
 
 step_start "uv sync --locked"
 uv sync --locked

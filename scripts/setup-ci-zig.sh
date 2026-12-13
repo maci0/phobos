@@ -3,6 +3,23 @@
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
+usage() {
+    cat <<'USAGE'
+Usage: scripts/setup-ci-zig.sh
+Fetch the pinned Zig 0.17.1 toolchain into .scratch/toolchains/ (verified
+SHA-256, no global install) and print its directory. In CI the directory
+is appended to $GITHUB_PATH instead. Put it on PATH for the session:
+  export PATH="$(scripts/setup-ci-zig.sh):$PATH"
+or set ZIG="$(scripts/setup-ci-zig.sh)/zig" for scripts/test.sh,
+scripts/check.sh, tools/coverage.sh and scripts/build-release.sh.
+USAGE
+}
+if (($#)); then
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        *) echo "setup-ci-zig.sh: unknown argument: $1 (try --help)" >&2; exit 1 ;;
+    esac
+fi
 BUILD_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
     [[ $BUILD_ROOT != / ]] || { echo 'build.zig.zon not found' >&2; exit 1; }

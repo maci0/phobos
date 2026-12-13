@@ -10,7 +10,7 @@ has the architecture rules; this file only collects the commands in order.
 | --- | --- | --- |
 | Zig | 0.17.1 | `build.zig.zon` (`minimum_zig_version`); CI downloads the exact archive in `scripts/setup-ci-zig.sh` |
 | Python | 3.12 | `.python-version`, `pyproject.toml` (`requires-python`) |
-| uv | 0.13.14 | CI pins it in `.github/actions/setup/action.yml` (`version`); `scripts/check.sh` enforces it locally. `uv.lock` pins the Python dependencies |
+| uv | 0.13.14 | CI pins it in `.github/actions/setup/action.yml` (`version`); `scripts/check.sh` enforces it locally (fetches the pinned release into `.scratch/toolchains/` via `scripts/setup-ci-uv.sh` when the ambient uv is missing or wrong). `uv.lock` pins the Python dependencies |
 
 System packages needed only by tests (CI installs the same set, pinned to
 exact Ubuntu versions in `.github/workflows/ci.yml`; `scripts/check.sh` and
@@ -42,6 +42,18 @@ Export `ZIG="$(scripts/setup-ci-zig.sh)/zig"` instead to point
 `scripts/test.sh`, `scripts/check.sh`, `tools/coverage.sh` and
 `scripts/build-release.sh` at it without touching `PATH`
 (`scripts/check.sh` and `tools/coverage.sh` honor `ZIG` like the others).
+
+No pinned uv installed yet (or a different uv is on `PATH`)? Fetch it
+into the checkout the same way and put it on `PATH`:
+
+```sh
+export PATH="$(scripts/setup-ci-uv.sh):$PATH"
+uv --version   # uv 0.13.14 ...
+```
+
+`scripts/check.sh` does this automatically when the ambient uv is
+missing or the wrong version; the explicit export is needed to run
+`uv sync --locked` and the Python tools directly.
 
 ## 2. Bootstrap (one-time)
 

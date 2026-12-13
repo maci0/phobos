@@ -38,8 +38,22 @@ set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
 
+usage() {
+  cat <<'USAGE'
+Usage: scripts/verify-backup-restore.sh <backup-file> [expected-namespace ...]
+Verify a phobos database backup can be opened by the current engine and
+contains the expected namespaces, without touching the live datadir.
+With no expected namespaces, every namespace found is listed and at
+least one must be present. Exit 0 = verified; non-zero = do not rely
+on this backup. See the header of this script for examples.
+USAGE
+}
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 <backup-file> [expected-namespace ...]" >&2
+  usage >&2
   exit 2
 fi
 

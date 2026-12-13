@@ -6,6 +6,22 @@ set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
 
+usage() {
+    cat <<'USAGE'
+Usage: scripts/install-vegeta.sh
+Install the pinned Vegeta 12.13.0 (verified SHA-256) into
+$VEGETA_INSTALL_DIR (default /usr/local/bin; requires permission there).
+For a project-local install use:
+  VEGETA_INSTALL_DIR=.scratch/toolchains/vegeta scripts/install-vegeta.sh
+scripts/check.sh fetches it there automatically when missing.
+USAGE
+}
+if (($#)); then
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        *) echo "install-vegeta.sh: unknown argument: $1 (try --help)" >&2; exit 1 ;;
+    esac
+fi
 case "$(uname -m)" in
     x86_64) arch=amd64; checksum=e8759ce45c14e18374bdccd3ba6068197bc3a9f9b7e484db3837f701b9d12e61 ;;
     aarch64) arch=arm64; checksum=950381173a5575e25e8e086f36fc03bf65d61a2433329b48e41e1cb5e4133bba ;;

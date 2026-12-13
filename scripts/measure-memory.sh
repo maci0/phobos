@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 # Measure an isolated idle ReleaseFast server and a bare Python interpreter.
 set -euo pipefail
+usage() {
+    cat <<'USAGE'
+Usage: scripts/measure-memory.sh [port]
+Build phobos in ReleaseFast, run it idle on 127.0.0.1:<port> (default
+7188; any port except the production 7125), and print resident memory
+plus a bare-Python comparison. $ZIG selects the compiler (0.17.1).
+USAGE
+}
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+esac
 # shellcheck source=tools/perf_harness/common.sh
 source "$(dirname -- "$0")/../tools/perf_harness/common.sh"
 
