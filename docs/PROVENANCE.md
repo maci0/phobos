@@ -3249,3 +3249,23 @@ a median increase of 60 KiB in file-backed proportional set size.
 Unchanged-binary controls showed no paired increase, and the sort-only
 comparison remained at zero. The numeric parser speedup was withdrawn
 because the cumulative result increased resident daemon memory.
+
+## 2026-12-14 — uv 0.13.15, ruff 0.17.7, ty 1.4.0
+
+Requested by the owner: update uv, ruff and ty. `pyproject.toml` pins ruff
+0.17.7 (was 0.17.6) and ty 1.4.0 (was 1.3.0); `uv.lock` refreshed with
+`uv lock --upgrade-package ruff --upgrade-package ty`. The uv pin moved from
+0.13.14 to 0.13.15 in `.github/actions/setup/action.yml`, `scripts/check.sh`,
+`scripts/setup-ci-uv.sh`, `tools/coverage.sh`,
+`tools/perf_harness/common.sh`, `CONTRIBUTING.md` and
+`docs/THREAT_MODEL.md`. `astral-sh/setup-uv` moved from v10.3.0 to v10.4.2
+(commit 36300bab3f61b84e19f32b6bd26b7897f3c7e951).
+
+The four archive checksums in `scripts/setup-ci-uv.sh` come from the asset
+digests of the astral-sh/uv 0.13.15 GitHub release
+(`gh release view 0.13.15 -R astral-sh/uv --json assets`) and matched both
+the published `.sha256` files and `sha256sum` of each downloaded archive.
+
+Verified: `scripts/check.sh` passed with uv 0.13.15 and the CI tool pins
+(ripgrep 14.1.0, shellcheck 0.9.0, jq 1.7.1, vegeta v12.13.0) first on
+PATH; Ruff, Black and ty reported no findings.

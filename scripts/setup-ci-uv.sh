@@ -9,7 +9,7 @@ export TZ=UTC
 usage() {
     cat <<'USAGE'
 Usage: scripts/setup-ci-uv.sh
-Fetch the pinned uv 0.13.14 into .scratch/toolchains/ (verified
+Fetch the pinned uv 0.13.15 into .scratch/toolchains/ (verified
 SHA-256, no global install) and print its directory. Put it on PATH
 for the session:
   export PATH="$(scripts/setup-ci-uv.sh):$PATH"
@@ -24,10 +24,10 @@ if (($#)); then
 fi
 [[ $(uname -s) == Linux || $(uname -s) == Darwin ]] || { echo 'setup-ci-uv.sh: requires Linux or macOS (hosted CI runners are Linux; macOS for local dev)' >&2; exit 1; }
 case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64) host_os=unknown-linux-gnu; arch=x86_64; checksum=7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595 ;;
-    Linux/aarch64) host_os=unknown-linux-gnu; arch=aarch64; checksum=491d65a789c851fd4c05d7bcd053086bcfd0c949f4bacf80dff267da2d2b16bc ;;
-    Darwin/x86_64) host_os=apple-darwin; arch=x86_64; checksum=6d070845aa31c6733cc1e6e1900ffbbbfbaad6069a5a52a6ce5f745f179c9c3b ;;
-    Darwin/aarch64|Darwin/arm64) host_os=apple-darwin; arch=aarch64; checksum=698daab0890891db80485b6f400c1952b322c651f0a2a0213ce933da91e6a368 ;;
+    Linux/x86_64) host_os=unknown-linux-gnu; arch=x86_64; checksum=0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab ;;
+    Linux/aarch64) host_os=unknown-linux-gnu; arch=aarch64; checksum=9c7ffc5ef480251577f6388ef1c09b5d717a61df5b23bdbd03ebf63ee9102767 ;;
+    Darwin/x86_64) host_os=apple-darwin; arch=x86_64; checksum=75e3ab5a3697d6dcc63c1a164d22e1737b7f3d14f81ee0a139eae6727f95def5 ;;
+    Darwin/aarch64|Darwin/arm64) host_os=apple-darwin; arch=aarch64; checksum=fd5de59c5e2bb987ee79ecfc4176973a0ad0befa8a8833e2dbf09a17678a6c21 ;;
     *) echo 'setup-ci-uv.sh: requires Linux or macOS x86-64 or AArch64' >&2; exit 1 ;;
 esac
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
@@ -40,7 +40,7 @@ elif command -v shasum >/dev/null 2>&1; then
 else
     echo 'setup-ci-uv.sh: required command missing: sha256sum (or shasum)' >&2; exit 1
 fi
-version=0.13.14
+version=0.13.15
 archive="uv-$arch-$host_os.tar.gz"
 directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/.scratch/toolchains"
 toolchain="$directory/uv-$arch-$host_os-$version"

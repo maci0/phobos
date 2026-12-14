@@ -49,13 +49,13 @@ zig_version="$("${ZIG}" version)"
 # only after the build, and a floating local uv diverges from CI's pin.
 command -v uv >/dev/null 2>&1 || { echo "coverage.sh: uv not found. Fetch the pinned uv into this checkout: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)" >&2; exit 1; }
 uv_version="$(uv --version)"
-if [[ "$uv_version" != "uv 0.13.14 "* ]]; then
-    echo "coverage.sh: uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml); fetching pinned uv into .scratch/toolchains/ ..."
+if [[ "$uv_version" != "uv 0.13.15 "* ]]; then
+    echo "coverage.sh: uv version is $uv_version, expected 0.13.15 (pinned in .github/actions/setup/action.yml); fetching pinned uv into .scratch/toolchains/ ..."
     pinned_uv_dir="$("${REPO_ROOT}/scripts/setup-ci-uv.sh")"
     export PATH="${pinned_uv_dir}:$PATH"
     hash -r 2>/dev/null || true
     uv_version="$(uv --version)"
-    [[ "$uv_version" == "uv 0.13.14 "* ]] || { echo "coverage.sh: uv version is $uv_version, expected 0.13.14 after fetching pinned uv (pinned in .github/actions/setup/action.yml). Put the fetched uv first on PATH: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\", then rerun." >&2; exit 1; }
+    [[ "$uv_version" == "uv 0.13.15 "* ]] || { echo "coverage.sh: uv version is $uv_version, expected 0.13.15 after fetching pinned uv (pinned in .github/actions/setup/action.yml). Put the fetched uv first on PATH: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\", then rerun." >&2; exit 1; }
 fi
 
 echo "==> Building phobos..."

@@ -118,13 +118,13 @@ zig_version="$("${ZIG}" version)"
 # pinned Zig and Vegeta, a missing/wrong ambient uv falls back to the
 # verified project-local fetch rather than demanding a global install.
 uv_version="$(uv --version)"
-if [[ "$uv_version" != "uv 0.13.14 "* ]]; then
-    echo "check.sh: uv version is $uv_version, expected 0.13.14 (pinned in .github/actions/setup/action.yml); fetching pinned uv into .scratch/toolchains/ ..."
+if [[ "$uv_version" != "uv 0.13.15 "* ]]; then
+    echo "check.sh: uv version is $uv_version, expected 0.13.15 (pinned in .github/actions/setup/action.yml); fetching pinned uv into .scratch/toolchains/ ..."
     pinned_uv_dir="$(scripts/setup-ci-uv.sh)"
     export PATH="${pinned_uv_dir}:$PATH"
     hash -r 2>/dev/null || true
     uv_version="$(uv --version)"
-    [[ "$uv_version" == "uv 0.13.14 "* ]] || fail "uv version is $uv_version, expected 0.13.14 after fetching pinned uv (pinned in .github/actions/setup/action.yml). Put the fetched uv first on PATH: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\", then rerun."
+    [[ "$uv_version" == "uv 0.13.15 "* ]] || fail "uv version is $uv_version, expected 0.13.15 after fetching pinned uv (pinned in .github/actions/setup/action.yml). Put the fetched uv first on PATH: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\", then rerun."
 fi
 
 step_start "uv sync --locked"
