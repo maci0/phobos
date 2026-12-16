@@ -20,6 +20,12 @@ const jv = @import("../json/value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const rounding = @import("../util/rounding.zig");
 const Value = std.json.Value;
+// JSON numbers cannot be empty. Use this render-only sentinel for missing
+// keys, keeping explicit JSON null distinct. Never pass it to native calls.
+const missing_value: Value = .{ .number_string = "" };
+fn missing(v: Value) bool {
+    return v == .number_string and v.number_string.len == 0;
+}
 
 pub const RenderError = error{ ParseError, EvalError, OutOfMemory };
 
@@ -334,14 +340,21 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
             },
             .for_ => |node_for| {
                 const seq = try evalExprSrc(ctx, node_for.seq);
-                const items: []const Value = switch (seq) {
+                const iterable = if (seq == .object or seq == .string) try applyNamedFilter(ctx.arena, "list", seq, null, null) else seq;
+                const items: []const Value = switch (iterable) {
                     .array => |a| a.items,
                     else => &.{},
                 };
                 if (items.len == 0) {
                     if (node_for.else_body) |eb| try exec(ctx, eb, w);
                 } else {
+                    const outer = ctx.vars;
+                    defer ctx.vars = outer;
+                    ctx.vars = .empty;
                     for (items, 0..) |item, idx| {
+                        ctx.vars.clearRetainingCapacity();
+                        var bindings = outer.iterator();
+                        while (bindings.next()) |e| try ctx.vars.put(ctx.arena, e.key_ptr.*, e.value_ptr.*);
                         try ctx.step();
                         try bindLoop(ctx, node_for, item, idx, items.len);
                         try exec(ctx, node_for.body, w);
@@ -669,7 +682,12 @@ const Parser = struct {
                     if (self.peek() == '(') {
                         const prefix = if (v == .object) v.object.get("__native") else null;
                         const path = if (prefix) |p| if (p == .string) try self.ctx.arena.print("{s}.{s}", .{ p.string, name }) else name else name;
-                        if (prefix == null and v == .object and std.mem.eql(u8, name, "get")) {
+                        if (prefix == null and v == .object and (std.mem.eql(u8, name, "items") or std.mem.eql(u8, name, "keys") or std.mem.eql(u8, name, "values"))) {
+                            self.pos += 1;
+                            if (self.peek() != ')') return error.ParseError;
+                            self.pos += 1;
+                            v = try applyNamedFilter(self.ctx.arena, name, v, null, null);
+                        } else if (prefix == null and v == .object and std.mem.eql(u8, name, "get")) {
                             self.pos += 1;
                             const key = try self.parseExpr();
                             var fallback: Value = .null;
@@ -722,7 +740,7 @@ const Parser = struct {
         // Jinja: an undefined name is the special "undefined" value — it renders
         // empty, `is defined` is false, and `|default(x)` rescues it. Only
         // *operations* on it (member/index/arithmetic) error.
-        return self.ctx.vars.get(name) orelse .null;
+        return self.ctx.vars.get(name) orelse missing_value;
     }
 
     fn parseListLiteral(self: *Parser) RenderError!Value {
@@ -730,7 +748,8 @@ const Parser = struct {
         var arr: std.json.Array = .init(self.ctx.arena);
         if (self.peek() != ']') {
             while (true) {
-                try arr.append(try self.parseExpr());
+                const elem = try self.parseExpr();
+                try arr.append(if (missing(elem)) .null else elem);
                 const sep = self.peek() orelse return error.ParseError;
                 if (sep == ',') {
                     self.pos += 1;
@@ -833,6 +852,12 @@ const Parser = struct {
         }
         if (std.mem.eql(u8, name, "range")) return self.makeRange(args[0..n]);
         if (self.ctx.native) |native| {
+            for (args[0..n]) |*arg| if (missing(arg.*)) {
+                arg.* = .null;
+            };
+            for (kwargs.values()) |*arg| if (missing(arg.*)) {
+                arg.* = .null;
+            };
             const result = try native.call(native.ctx, name, args[0..n], kwargs, self.ctx.arena);
             if (std.mem.endsWith(u8, name, ".__setitem__") and n == 2 and args[0] == .string) {
                 const root = name[0 .. name.len - ".__setitem__".len];
@@ -868,14 +893,14 @@ const Parser = struct {
     fn parseTest(self: *Parser, v: Value) RenderError!bool {
         const name = try self.parseIdent();
         if (self.skip > 0) return false;
-        if (std.mem.eql(u8, name, "defined")) return v != .null;
-        if (std.mem.eql(u8, name, "undefined")) return v == .null;
+        if (std.mem.eql(u8, name, "defined")) return !missing(v);
+        if (std.mem.eql(u8, name, "undefined")) return missing(v);
         if (std.mem.eql(u8, name, "none")) return v == .null;
         if (std.mem.eql(u8, name, "string")) return v == .string;
         if (std.mem.eql(u8, name, "number")) return v == .integer or v == .float;
         if (std.mem.eql(u8, name, "boolean")) return v == .bool;
         if (std.mem.eql(u8, name, "mapping")) return v == .object;
-        if (std.mem.eql(u8, name, "iterable")) return v == .array or v == .string;
+        if (std.mem.eql(u8, name, "iterable")) return v == .array or v == .string or v == .object;
         if (std.mem.eql(u8, name, "even")) return @rem(toInt(v) orelse return error.EvalError, 2) == 0;
         if (std.mem.eql(u8, name, "odd")) return @rem(toInt(v) orelse return error.EvalError, 2) != 0;
         return error.EvalError;
@@ -903,6 +928,24 @@ const Parser = struct {
 };
 
 fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?Value, arg2: ?Value) RenderError!Value {
+    if (std.mem.eql(u8, name, "tojson")) {
+        if (missing(v)) return error.EvalError;
+        return .{ .string = std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory };
+    }
+    if (v == .object and (std.mem.eql(u8, name, "items") or std.mem.eql(u8, name, "keys") or std.mem.eql(u8, name, "values") or std.mem.eql(u8, name, "list"))) {
+        var arr = try std.json.Array.initCapacity(arena, v.object.count());
+        var it = v.object.iterator();
+        while (it.next()) |entry| {
+            const key: Value = .{ .string = entry.key_ptr.* };
+            if (std.mem.eql(u8, name, "items")) {
+                var pair = try std.json.Array.initCapacity(arena, 2);
+                pair.appendAssumeCapacity(key);
+                pair.appendAssumeCapacity(entry.value_ptr.*);
+                arr.appendAssumeCapacity(.{ .array = pair });
+            } else arr.appendAssumeCapacity(if (std.mem.eql(u8, name, "values")) entry.value_ptr.* else key);
+        }
+        return .{ .array = arr };
+    }
     if (std.mem.eql(u8, name, "fromjson")) {
         const s = switch (v) {
             .string => |str| str,
@@ -911,13 +954,13 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         return std.json.parseFromSliceLeaky(Value, arena, s, .{}) catch return error.EvalError;
     } else if (std.mem.eql(u8, name, "float")) {
         // A failed conversion yields the default (the argument as given, else
-        // 0). Undefined (`.null` here) without a default is an error, as
+        // 0). Undefined without a default is an error, as
         // Jinja's Undefined raises on float().
         if (toFloat(v)) |f| return .{ .float = f };
-        return arg orelse if (v == .null) error.EvalError else .{ .float = 0 };
+        return arg orelse if (missing(v)) error.EvalError else .{ .float = 0 };
     } else if (std.mem.eql(u8, name, "int")) {
         if (toInt(v)) |i| return .{ .integer = i };
-        return arg orelse if (v == .null) error.EvalError else .{ .integer = 0 };
+        return arg orelse if (missing(v)) error.EvalError else .{ .integer = 0 };
     } else if (std.mem.eql(u8, name, "abs")) {
         // Jinja abs() on a string raises TypeError; only numbers pass.
         return switch (v) {
@@ -962,7 +1005,7 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         // Jinja `default(value, default_value='', boolean=False)`: the
         // second argument, when true, also substitutes falsy values.
         const use_boolean = if (arg2) |b| truthy(b) else false;
-        if (v == .null or (use_boolean and !truthy(v))) return arg orelse .{ .string = "" };
+        if (missing(v) or (use_boolean and !truthy(v))) return arg orelse .{ .string = "" };
         return v;
     } else if (std.mem.eql(u8, name, "string")) {
         return .{ .string = try toString(arena, v) };
@@ -1052,7 +1095,7 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         // strings list their code points, undefined lists empty; other
         // scalars error (not iterable).
         return switch (v) {
-            .array, .object => v,
+            .array => v,
             .null => .{ .array = .init(arena) },
             .string, .number_string => |s| blk: {
                 var arr: std.json.Array = .init(arena);
@@ -1250,7 +1293,7 @@ fn truthy(v: Value) bool {
 
 fn member(v: Value, name: []const u8) RenderError!Value {
     return switch (v) {
-        .object => |o| o.get(name) orelse .null,
+        .object => |o| o.get(name) orelse missing_value,
         else => error.EvalError,
     };
 }
@@ -1262,7 +1305,7 @@ fn indexValue(v: Value, idx: Value) RenderError!Value {
                 .string => |s| s,
                 else => return error.EvalError,
             };
-            return o.get(key) orelse .null;
+            return o.get(key) orelse missing_value;
         },
         .array => |a| {
             const i = toInt(idx) orelse return error.EvalError;
@@ -1488,10 +1531,17 @@ test "fuzz renderText with variables and keyword calls stays bounded" {
     }.run, .{});
 }
 
+const double_step = "{% set s = s ~ s %}";
+const double_steps = blk: {
+    var buf: [24 * double_step.len]u8 = undefined;
+    for (0..24) |i| @memcpy(buf[i * double_step.len ..][0..double_step.len], double_step);
+    break :blk buf;
+};
+
 test "Template render bounds repeated string expansion" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var template = try Template.init(testing.allocator, "{% set s = payload %}{% for i in range(20) %}{% set s = s ~ s %}{% endfor %}");
+    var template = try Template.init(testing.allocator, "{% set s = payload %}" ++ double_steps[0 .. 20 * double_step.len]);
     defer template.deinit();
     var out: std.json.ObjectMap = .empty;
     try testing.expectError(error.OutOfMemory, template.render(arena.allocator(), "x", &out));
@@ -1544,8 +1594,10 @@ test "fuzz Template render bounds expanding strings and owns successful results"
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
             const count = smith.valueRangeAtMostWithHash(u5, 0, 24, 0);
-            var source: [160]u8 = undefined;
-            const src = try std.mem.print(&source, "{{% set s = payload %}}{{% for i in range({d}) %}}{{% set s = s ~ s %}}{{% endfor %}}{{ set_result(\"length\", s|length) }}", .{count});
+            // Unroll assignments so each doubling is in the outer scope.
+            const steps = double_steps[0 .. 24 * double_step.len];
+            const src = try std.mem.concat(testing.allocator, u8, &.{ "{% set s = payload %}", steps[0 .. @as(usize, count) * double_step.len], "{ set_result(\"length\", s|length) }" });
+            defer testing.allocator.free(src);
             var template = try Template.init(testing.allocator, src);
             defer template.deinit();
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2022,4 +2074,31 @@ test "compare: int/float exact at 2^53, NaN per Python" {
     try lst.append(.{ .integer = 1 });
     try testing.expect(try contains(.{ .array = lst }, .{ .float = 1.0 }));
     try testing.expect(!(try contains(.{ .array = lst }, .{ .float = 1.5 })));
+}
+
+test "regression: nested loops preserve outer bindings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("01011202", try renderTextForTest(arena.allocator(), "{% for x in range(2) %}{ x }{ loop.index }{% for x in range(1) %}{ x }{% endfor %}{ loop.index }{% endfor %}", &.{}));
+}
+
+test "regression: missing and null differ, objects iterate in insertion order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("True False True", try renderTextForTest(a, "{ none is defined } { missing is none } { none|default(42) is none }", &.{}));
+    try testing.expectEqualStrings("a1b2", try renderTextForTest(a, "{% set d = payload|fromjson %}{% for k,v in d.items() %}{ k }{ v }{% endfor %}", &.{.{ "payload", .{ .string = "{\"a\":1,\"b\":2}" } }}));
+}
+test "fuzz nested bindings, null tests and object iteration" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const count = smith.valueRangeAtMostWithHash(u8, 0, 6, 0);
+            const result = try renderTextForTest(a, "{% for x in range(n) %}{% for x in d %}{ x }{% endfor %}{ loop.index }{% endfor %}{ m is undefined }", &.{ .{ "n", .{ .integer = count } }, .{ "d", try std.json.parseFromSliceLeaky(Value, a, "{\"k\":null}", .{}) } });
+            try testing.expectEqualSlices(u8, "True", result[count * 2 ..]);
+            for (0..count) |i| try testing.expectEqualSlices(u8, &.{ 'k', @as(u8, @intCast(i)) + '1' }, result[i * 2 ..][0..2]);
+        }
+    }.run, .{});
 }
