@@ -244,9 +244,9 @@ pub fn handlePrinter(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
                     break :blk try alloc.print("tool{d}", .{tool});
                 } else continue;
                 var data: std.json.ObjectMap = .empty;
-                try data.put(alloc, "actual", .{ .float = entry_ptr.temperature });
+                try data.put(alloc, "actual", if (std.math.isFinite(entry_ptr.temperature)) .{ .float = entry_ptr.temperature } else .null);
                 try data.put(alloc, "offset", .{ .integer = 0 });
-                try data.put(alloc, "target", .{ .float = entry_ptr.target });
+                try data.put(alloc, "target", if (std.math.isFinite(entry_ptr.target)) .{ .float = entry_ptr.target } else .null);
                 try temperatures.put(alloc, name, .{ .object = data });
             }
         }

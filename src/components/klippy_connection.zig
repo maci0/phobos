@@ -144,7 +144,8 @@ fn collectHeaterNames(result: std.json.Value, field: []const u8, alloc: std.mem.
     for (arr_v.array.items) |item| {
         if (item != .string) continue;
         const name = item.string;
-        if (name.len == 0) continue;
+        if (name.len == 0 or name.len > max_sub_object_name_len) continue;
+        if (out.items.len >= max_sub_objects) break;
         var seen = false;
         for (out.items) |n| if (std.mem.eql(u8, n, name)) {
             seen = true;
@@ -168,19 +169,6 @@ fn frameIdMatches(alloc: std.mem.Allocator, payload: []const u8, id: u64) bool {
 const FrameRoute = struct {
     id: std.json.Value = .null,
 };
-
-/// A JSON number (int or float) as f64; null for absent/non-numeric or
-/// non-finite (a peer sending 1e400 parses as +inf, which must not reach
-/// temperature history, where it has no JSON form).
-fn numField(obj: std.json.ObjectMap, key: []const u8) ?f64 {
-    const v = obj.get(key) orelse return null;
-    const n = switch (v) {
-        .float => |f| f,
-        .integer => |i| @as(f64, @floatFromInt(i)),
-        else => return null,
-    };
-    return if (std.math.isFinite(n)) n else null;
-}
 
 /// Serialize client `params` to JSON in `alloc` ("" for null), rejecting
 /// values nested deeper than std.json.Stringify's fixed 256-level stack.
@@ -365,6 +353,7 @@ pub const KlippyCtx = struct {
 
     /// Objects Klippy's heater list adds to the base subscription.
     /// Keys are gpa-owned; bounded by `max_sub_objects`. Guarded by `sub_mutex`.
+    heater_objects: std.StringHashMapUnmanaged(void) = .empty,
     extra_sub_objects: std.StringHashMapUnmanaged(void) = .empty,
     sub_mutex: std.Io.Mutex = std.Io.Mutex.init,
     subscribe_mutex: std.Io.Mutex = .init,
@@ -411,6 +400,9 @@ pub const KlippyCtx = struct {
         var sit = self.extra_sub_objects.keyIterator();
         while (sit.next()) |k| self.gpa.free(k.*);
         self.extra_sub_objects.deinit(self.gpa);
+        var heaters = self.heater_objects.keyIterator();
+        while (heaters.next()) |k| self.gpa.free(k.*);
+        self.heater_objects.deinit(self.gpa);
         self.pending.deinit(self.gpa);
     }
 
@@ -456,6 +448,10 @@ pub const KlippyCtx = struct {
             defer extras.deinit(alloc);
             var it = self.extra_sub_objects.keyIterator();
             while (it.next()) |k| try extras.append(alloc, k.*);
+            var heaters = self.heater_objects.keyIterator();
+            while (heaters.next()) |k| if (!objects.contains(k.*) and !self.extra_sub_objects.contains(k.*)) {
+                try extras.append(alloc, k.*);
+            };
             sort_strings.sort(extras.items);
             for (extras.items) |name| {
                 const owned = try alloc.dupe(u8, name);
@@ -578,6 +574,13 @@ pub const KlippyCtx = struct {
     /// error result does not abort the handshake; a socket error does.
     fn handshake(self: *KlippyCtx, io: std.Io) !void {
         try self.pollInfo(io);
+        {
+            self.sub_mutex.lockUncancelable(io);
+            defer self.sub_mutex.unlock(io);
+            var heaters = self.heater_objects.keyIterator();
+            while (heaters.next()) |k| self.gpa.free(k.*);
+            self.heater_objects.clearRetainingCapacity();
+        }
         {
             const params = try self.buildSubscribeParams(io, self.gpa);
             defer self.gpa.free(params);
@@ -708,14 +711,21 @@ pub const KlippyCtx = struct {
         defer monitors.deinit(self.gpa);
         try collectHeaterNames(result, "available_sensors", self.gpa, &sensors);
         try collectHeaterNames(result, "available_monitors", self.gpa, &monitors);
-        if (sensors.items.len == 0 and monitors.items.len == 0) return;
-
-        for ([_][]const []const u8{ sensors.items, monitors.items }) |names| {
-            for (names) |name| self.addSubscriptionObject(name) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                // A full set or an oversized name skips that sensor.
-                else => std.log.warn("skipping temperature sensor '{s}' registration: {s}", .{ name, @errorName(err) }),
-            };
+        if (sensors.items.len == 0 and monitors.items.len == 0) {
+            if (self.temp_store) |ts| try ts.reconcileTemperatures(io, &.{}, &.{}, .empty);
+            return;
+        }
+        {
+            self.sub_mutex.lockUncancelable(io);
+            defer self.sub_mutex.unlock(io);
+            for ([_][]const []const u8{ sensors.items, monitors.items }) |names| {
+                for (names) |name| {
+                    if (self.heater_objects.count() >= max_sub_objects) break;
+                    if (self.heater_objects.contains(name)) continue;
+                    try self.heater_objects.ensureUnusedCapacity(self.gpa, 1);
+                    self.heater_objects.putAssumeCapacity(try self.gpa.dupe(u8, name), {});
+                }
+            }
         }
         const params = try self.buildSubscribeParams(io, self.gpa);
         defer self.gpa.free(params);
@@ -723,7 +733,13 @@ pub const KlippyCtx = struct {
         defer self.gpa.free(sresp);
 
         if (self.temp_store) |ts| {
-            for (monitors.items) |n| ts.markTempMonitor(io, n);
+            const sub = try parseKlippyResult(arena.allocator(), sresp);
+            if (sub != .object) return;
+            const status = sub.object.get("status") orelse return;
+            if (status != .object) return;
+            try ts.reconcileTemperatures(io, sensors.items, monitors.items, status.object);
+            self.bus.core.run(io, seedSubscribedStatusLocked, .{ self, io, sub });
+            return;
         }
         self.seedSubscribedStatus(io, sresp);
     }
@@ -754,9 +770,7 @@ pub const KlippyCtx = struct {
         while (it.next()) |entry| {
             if (entry.value_ptr.* != .object) continue;
             const od = entry.value_ptr.object;
-            if (numField(od, "temperature")) |temp| {
-                ts.pushTemp(io, entry.key_ptr.*, temp, numField(od, "target"), numField(od, "power"), numField(od, "speed"));
-            }
+            ts.cacheReadings(io, entry.key_ptr.*, od);
         }
     }
 
@@ -859,7 +873,7 @@ pub const KlippyCtx = struct {
             if (self.temp_store) |ts| {
                 if (entry.value_ptr.* == .object) {
                     const od = entry.value_ptr.object;
-                    ts.pushTemp(io, obj_name, numField(od, "temperature"), numField(od, "target"), numField(od, "power"), numField(od, "speed"));
+                    ts.cacheReadings(io, obj_name, od);
                 }
             }
         }

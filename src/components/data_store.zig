@@ -154,11 +154,25 @@ pub const FieldRing = struct {
 
 /// One tracked sensor/heater. Heaters report target+power, fans report
 /// target+speed, plain sensors report only temperature.
+const temp_fields = .{ "temperature", "target", "power", "speed" };
+
+fn reading(obj: std.json.ObjectMap, key: []const u8) ?f64 {
+    const value = obj.get(key) orelse return null;
+    const number: f64 = switch (value) {
+        .null => return std.math.nan(f64),
+        .integer => |v| @floatFromInt(v),
+        .float => |v| v,
+        else => return null,
+    };
+    return if (std.math.isFinite(number)) round2(number) else null;
+}
+
 pub const SensorStore = struct {
     temperatures: FieldRing = .{},
     targets: FieldRing = .{},
     powers: FieldRing = .{},
     speeds: FieldRing = .{},
+    has_temperature: bool = false,
     has_target: bool = false,
     has_power: bool = false,
     has_speed: bool = false,
@@ -278,6 +292,81 @@ pub const DataStoreCtx = struct {
         };
     }
 
+    /// Rebuild membership on a successful ready handshake. Move retained
+    /// rings only after all new allocations succeed, preserving old history
+    /// on failure. NaN inside a ring encodes an explicit JSON null.
+    pub fn reconcileTemperatures(self: *DataStoreCtx, io: std.Io, names: []const []const u8, monitors: []const []const u8, status: std.json.ObjectMap) !void {
+        self.temp_mutex.lockUncancelable(io);
+        defer self.temp_mutex.unlock(io);
+        var next: std.StringHashMapUnmanaged(SensorStore) = .empty;
+        var hidden: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var it = next.iterator();
+            while (it.next()) |e| {
+                inline for (temp_fields) |field| @field(e.value_ptr.*, field ++ "s").deinit(self.gpa);
+                self.gpa.free(e.key_ptr.*);
+            }
+            next.deinit(self.gpa);
+            var keys = hidden.keyIterator();
+            while (keys.next()) |key| self.gpa.free(key.*);
+            hidden.deinit(self.gpa);
+        }
+        for ([_][]const []const u8{ names, monitors }, 0..) |list, index| {
+            for (list) |name| {
+                const value = status.get(name) orelse continue;
+                if (value != .object) continue;
+                if (!next.contains(name)) {
+                    if (next.count() >= max_tracked_sensors) continue;
+                    var reported = false;
+                    inline for (temp_fields) |field| reported = reported or reading(value.object, field) != null;
+                    if (!reported) continue;
+                    try next.ensureUnusedCapacity(self.gpa, 1);
+                    next.putAssumeCapacity(try self.gpa.dupe(u8, name), .{});
+                    const sensor = next.getPtr(name).?;
+                    const prev = self.sensors.getPtr(name);
+                    inline for (temp_fields) |field| {
+                        if (reading(value.object, field)) |v| {
+                            @field(sensor.*, field) = v;
+                            @field(sensor.*, "has_" ++ field) = true;
+                            if (prev == null or @field(prev.?.*, field ++ "s").values.buffer.len != self.temp_capacity)
+                                try @field(sensor.*, field ++ "s").ensure(self.gpa, self.temp_capacity);
+                        }
+                    }
+                }
+                if (index == 1 and !hidden.contains(name)) {
+                    try hidden.ensureUnusedCapacity(self.gpa, 1);
+                    hidden.putAssumeCapacity(try self.gpa.dupe(u8, name), {});
+                }
+            }
+        }
+        var it = next.iterator();
+        while (it.next()) |entry| {
+            const sensor = entry.value_ptr;
+            inline for (temp_fields) |field| {
+                if (@field(sensor.*, "has_" ++ field)) {
+                    const ring = &@field(sensor.*, field ++ "s");
+                    if (ring.values.buffer.len == 0) std.mem.swap(FieldRing, ring, &@field(self.sensors.getPtr(entry.key_ptr.*).?.*, field ++ "s"));
+                    ring.push(@field(sensor.*, field));
+                }
+            }
+        }
+        std.mem.swap(@TypeOf(next), &next, &self.sensors);
+        std.mem.swap(@TypeOf(hidden), &hidden, &self.monitors);
+    }
+
+    // Omitted fields retain the previous reading. Only fields in the
+    // current heater subscription are eligible for subsequent updates.
+    pub fn cacheReadings(self: *DataStoreCtx, io: std.Io, name: []const u8, obj: std.json.ObjectMap) void {
+        self.temp_mutex.lockUncancelable(io);
+        defer self.temp_mutex.unlock(io);
+        const sensor = self.sensors.getPtr(name) orelse return;
+        inline for (temp_fields) |field| {
+            if (@field(sensor.*, "has_" ++ field)) {
+                if (reading(obj, field)) |v| @field(sensor.*, field) = v;
+            }
+        }
+    }
+
     /// Cache partial status updates, seeding each field with its first sample.
     pub fn pushTemp(self: *DataStoreCtx, io: std.Io, name: []const u8, temperature: ?f64, target: ?f64, power: ?f64, speed: ?f64) void {
         self.temp_mutex.lockUncancelable(io);
@@ -302,6 +391,7 @@ pub const DataStoreCtx = struct {
             std.log.warn("temperature sample for '{s}' failed to initialise sensor state: {s}", .{ name, @errorName(err) });
             return;
         };
+        s.has_temperature = true;
         if (temperature) |t| s.temperature = round2(t);
         if (s.temperatures.values.len == 0) s.temperatures.push(s.temperature);
         if (target) |t| {
@@ -438,7 +528,7 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
         if (!include_monitors and c.monitors.contains(name)) continue;
         const s = c.sensors.getPtr(name).?;
         var obj: std.json.ObjectMap = .empty;
-        try putRing(alloc, &obj, "temperatures", &s.temperatures);
+        if (s.has_temperature) try putRing(alloc, &obj, "temperatures", &s.temperatures);
         if (s.has_target) try putRing(alloc, &obj, "targets", &s.targets);
         if (s.has_power) try putRing(alloc, &obj, "powers", &s.powers);
         if (s.has_speed) try putRing(alloc, &obj, "speeds", &s.speeds);
@@ -449,7 +539,7 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
 
 fn putRing(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, ring: *const FieldRing) !void {
     var arr = try std.json.Array.initCapacity(alloc, ring.values.len);
-    for (0..ring.values.len) |i| arr.appendAssumeCapacity(.{ .float = ring.values.at(i) });
+    for (0..ring.values.len) |i| arr.appendAssumeCapacity(if (std.math.isNan(ring.values.at(i))) .null else .{ .float = ring.values.at(i) });
     try obj.put(alloc, key, .{ .array = arr });
 }
 
@@ -1190,4 +1280,56 @@ test "regression: snapshot owns selected messages" {
     try testing.expect(msg.ptr != ctx.gcode_ring.entries.at(0).message.ptr);
     try ctx.pushGcodeResponse("new", 2);
     try testing.expectEqualStrings("old", msg);
+}
+
+test "temperature reconciliation retains shared fields and records null" {
+    const io = testing.io;
+    var ctx = try DataStoreCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.pushTemp(io, "old", 22, null, null, null);
+    ctx.pushTemp(io, "bed", 25, 50, null, null);
+    ctx.markTempMonitor(io, "bed");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const status = try mkParams(a, "{\"bed\":{\"temperature\":null,\"power\":0.5},\"extra\":{\"temperature\":42}}");
+    try ctx.reconcileTemperatures(io, &.{"bed"}, &.{}, status.object);
+    ctx.sampleTemperatures(io);
+    const res = try handleTempStore(&ctx, .null, a);
+    try testing.expectEqual(@as(usize, 1), res.object.count());
+    const bed = res.object.get("bed").?.object;
+    try testing.expect(!bed.contains("targets"));
+    const temps = bed.get("temperatures").?.array.items;
+    try testing.expectEqual(@as(usize, 3), temps.len);
+    try testing.expectEqual(@as(f64, 25), temps[0].float);
+    try testing.expect(temps[1] == .null and temps[2] == .null);
+    try ctx.reconcileTemperatures(io, &.{}, &.{}, .empty);
+    try testing.expectEqual(@as(usize, 0), ctx.sensors.count());
+}
+test "fuzz reconcile temperature snapshots and cache partial updates" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const io = testing.io;
+            var ctx = try DataStoreCtx.init(testing.allocator);
+            defer ctx.deinit();
+            ctx.setIo(io);
+            try ctx.setTemperatureStoreSize(2);
+            const init = try mkParams(a, "{\"s\":{\"temperature\":1,\"target\":2}}");
+            const change = try mkParams(a, "{\"target\":null}");
+            const count = smith.valueRangeAtMostWithHash(u8, 1, 12, 0);
+            for (0..count) |i| {
+                try ctx.reconcileTemperatures(io, &.{"s"}, if (i % 2 == 0) &.{"s"} else &.{}, init.object);
+                ctx.cacheReadings(io, "s", change.object);
+                ctx.sampleTemperatures(io);
+                const result = try handleTempStore(&ctx, try mkParams(a, "{\"include_monitors\":true}"), a);
+                const s = result.object.get("s").?.object;
+                try testing.expectEqual(@as(f64, 1), s.get("temperatures").?.array.items[1].float);
+                try testing.expect(s.get("targets").?.array.items[1] == .null);
+            }
+        }
+    }.run, .{});
 }
