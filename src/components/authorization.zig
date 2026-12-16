@@ -622,7 +622,7 @@ fn cidrContains(cidr: TrustedConfig.Cidr, ip: IpAddress) bool {
 }
 
 /// Parse a trusted_clients entry. Returns a single IP, a CIDR range, or error
-/// (domains are not resolved in phobos; they are skipped by the caller).
+/// or a hostname resolved by the transport before entering Core.
 pub const TrustedEntry = union(enum) {
     ip: IpAddress,
     cidr: TrustedConfig.Cidr,
@@ -648,7 +648,49 @@ pub fn parseTrustedEntry(val: []const u8) !TrustedEntry {
     if (parseIp(val)) |addr| {
         return .{ .ip = addr };
     } else |_| {}
+    std.Io.net.HostName.validate(val) catch return error.InvalidEntry;
+    if (std.mem.findNone(u8, val, "0123456789.") == null) return error.InvalidEntry;
     return .{ .domain = {} };
+}
+
+// Only allocated when hostname trust is configured. Never wait on the
+// system resolver under the auth mutex or Core. The bounded subprocess
+// runner supplies cancellation and reaping for NSS providers.
+const Domains = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    lookup: *const fn (std.Io, IpAddress, []u8) anyerror![]const u8 = reverseName,
+    cache: [32]Entry = @splat(.{}),
+    next: usize = 0,
+    active: usize = 0,
+    const Entry = struct {
+        ip: IpAddress = undefined,
+        expires: i64 = 0,
+        allowed: bool = false,
+    };
+    fn destroy(self: *Domains, a: std.mem.Allocator) void {
+        for (self.names.items) |name| a.free(name);
+        self.names.deinit(a);
+        a.destroy(self);
+    }
+    fn cached(self: *const Domains, ip: IpAddress, now: i64) ?bool {
+        for (&self.cache) |*e| if (e.expires > now and addrEql(ip, e.ip)) return e.allowed;
+        return null;
+    }
+};
+
+fn reverseName(io: std.Io, ip: IpAddress, buf: []u8) ![]const u8 {
+    var text: [80]u8 = undefined;
+    const addr = try std.mem.print(&text, "{f}", .{ip});
+    const host = if (ip == .ip4) addr[0 .. addr.len - 2] else addr[1 .. addr.len - 3];
+    const a = std.heap.smp_allocator;
+    const res = try @import("../util/process.zig").run(a, io, .{ .argv = &.{ "getent", "hosts", host }, .stdout_limit = .limited(4096), .stderr_limit = .limited(512), .timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) }) } });
+    defer a.free(res.stdout);
+    defer a.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) return error.UnknownHost;
+    var tokens = std.mem.tokenizeAny(u8, res.stdout, " \t\r\n");
+    const resolved = try parseIp(tokens.next() orelse return error.UnknownHost);
+    if (!addrEql(ip, resolved)) return error.UnknownHost;
+    return std.mem.print(buf, "{s}", .{tokens.next() orelse return error.UnknownHost});
 }
 
 // --- Oneshot tokens ---
@@ -685,6 +727,7 @@ pub const AuthCtx = struct {
     /// True when `trusted.ips` / `trusted.ranges` were allocated by
     /// `setTrustedClients` and must be freed in `deinit`.
     trusted_owned: bool = false,
+    domains: ?*Domains = null,
     oneshot: std.ArrayList(OneshotToken) = .empty,
     /// Recent `api_key` rotations keyed by client Idempotency-Key (gpa-owned
     /// key + minted key). Bounded FIFO; see `max_api_key_replays`.
@@ -753,6 +796,7 @@ pub const AuthCtx = struct {
             list.deinit(self.gpa);
         }
         self.login_failures.deinit(self.gpa);
+        if (self.domains) |d| d.destroy(self.gpa);
         if (self.trusted_owned) {
             self.gpa.free(self.trusted.ips);
             self.gpa.free(self.trusted.ranges);
@@ -773,14 +817,47 @@ pub const AuthCtx = struct {
         self.default_source_owned = true;
     }
 
-    /// Replace the trusted-client table from a Moonraker `trusted_clients`
-    /// list (whitespace or comma separated). `0.0.0.0/0` matches every IPv4
-    /// address. Domains are skipped (phobos does not resolve them). A
-    /// present value whose entries all fail to parse (invalid entry or
-    /// hostname) returns `error.InvalidEntry` without touching the current
-    /// table, so a typo cannot silently end up trusting nobody; an empty
-    /// present value still clears the table (explicit "trust nobody").
+    /// Prime the cache from an off-Core transport task. At most four
+    /// simultaneous lookups, including negative responses. Configuration
+    /// is immutable between startup and teardown.
+    pub fn resolvePeer(self: *AuthCtx, raw: ?[]const u8) void {
+        const d = self.domains orelse return;
+        const ip = parseIp(raw orelse return) catch return;
+        if (self.trusted.isTrusted(ip)) return;
+        self.mutex.lockUncancelable(self.io);
+        if (d.active >= 4 or d.cached(ip, std.Io.Clock.awake.now(self.io).toSeconds()) != null) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        d.active += 1;
+        self.mutex.unlock(self.io);
+        var buf: [256]u8 = undefined;
+        const fqdn = d.lookup(self.io, ip, &buf) catch "";
+        var match = false;
+        for (d.names.items) |name| if (std.ascii.eqlIgnoreCase(name, std.mem.trimEnd(u8, fqdn, "."))) {
+            match = true;
+            break;
+        };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        d.active -= 1;
+        const now = std.Io.Clock.awake.now(self.io).toSeconds();
+        if (d.cached(ip, now) != null) return;
+        d.cache[d.next] = .{ .ip = ip, .allowed = match, .expires = now + @as(i64, if (match) 84000 else 30) };
+        d.next = (d.next + 1) % d.cache.len;
+    }
+
+    /// Caller holds the auth mutex. Cache misses always fail closed.
+    fn trustedPeer(self: *AuthCtx, ip: IpAddress) bool {
+        if (self.trusted.isTrusted(ip)) return true;
+        const d = self.domains orelse return false;
+        return d.cached(ip, std.Io.Clock.awake.now(self.io).toSeconds()) orelse false;
+    }
+
+    /// Startup only. Replace the complete table after validating entries.
     pub fn setTrustedClients(self: *AuthCtx, raw: []const u8) !void {
+        var domains: ?*Domains = null;
+        errdefer if (domains) |d| d.destroy(self.gpa);
         var ips: std.ArrayList(IpAddress) = .empty;
         errdefer ips.deinit(self.gpa);
         var ranges: std.ArrayList(TrustedConfig.Cidr) = .empty;
@@ -803,10 +880,17 @@ pub const AuthCtx = struct {
                     saw_accepted = true;
                     try ranges.append(self.gpa, cidr);
                 },
-                // A hostname entry looks configured but can never match:
-                // warn (like an invalid entry) instead of silently
-                // dropping a trust the operator believes is in effect.
-                .domain => std.log.warn("[authorization]: trusted_clients domain '{s}' ignored (hostnames are not resolved)", .{entry}),
+                .domain => {
+                    if (domains == null) {
+                        domains = try self.gpa.create(Domains);
+                        domains.?.* = .{};
+                    }
+                    const d = domains.?;
+                    if (d.names.items.len >= 64) return error.InvalidEntry;
+                    try d.names.ensureUnusedCapacity(self.gpa, 1);
+                    d.names.appendAssumeCapacity(try self.gpa.dupe(u8, std.mem.trimEnd(u8, entry, ".")));
+                    saw_accepted = true;
+                },
             }
         }
         if (saw_entry and !saw_accepted) {
@@ -816,11 +900,13 @@ pub const AuthCtx = struct {
         const ip_slice = try ips.toOwnedSlice(self.gpa);
         errdefer self.gpa.free(ip_slice);
         const range_slice = try ranges.toOwnedSlice(self.gpa);
+        if (self.domains) |d| d.destroy(self.gpa);
         if (self.trusted_owned) {
             self.gpa.free(self.trusted.ips);
             self.gpa.free(self.trusted.ranges);
         }
         self.trusted = .{ .ips = ip_slice, .ranges = range_slice };
+        self.domains = domains;
         self.trusted_owned = true;
     }
 
@@ -1405,7 +1491,7 @@ pub fn handleInfo(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
             if (std.mem.eql(u8, user, trusted_user)) break :blk true;
         }
         if (currentIp(params)) |ip| {
-            break :blk c.trusted.isTrusted(ip);
+            break :blk c.trustedPeer(ip);
         }
         break :blk false;
     };
@@ -1869,10 +1955,10 @@ pub fn authenticateRequest(
     // A request without a client address is never trusted.
     if (creds.remote_ip) |ip_s| {
         if (parseIp(ip_s)) |ip| {
-            if (c.trusted.isTrusted(ip)) {
+            if (c.trustedPeer(ip)) {
                 if (creds.proxy_ip) |pip| {
                     if (parseIp(pip)) |proxy| {
-                        if (!c.trusted.isTrusted(proxy)) return .{ .unauthorized = {} };
+                        if (!c.trustedPeer(proxy)) return .{ .unauthorized = {} };
                     } else |_| return .{ .unauthorized = {} };
                 }
                 return .{ .user = trusted_user };
@@ -3098,7 +3184,7 @@ test "setTrustedClients rejects a list with no usable entry and keeps the old ta
     var ctx = try mkCtx(testing.allocator, &mem);
     defer ctx.deinit();
     try ctx.setTrustedClients("10.0.0.0/8");
-    try testing.expectError(error.InvalidEntry, ctx.setTrustedClients("printer.local"));
+    try testing.expectError(error.InvalidEntry, ctx.setTrustedClients("printer..local"));
     try testing.expectError(error.InvalidEntry, ctx.setTrustedClients("192.168.1.5/24"));
     // Previous table untouched: a typo must not silently trust nobody.
     try testing.expect(ctx.trusted.isTrusted(try parseIp("10.1.2.3")));
@@ -3719,6 +3805,46 @@ test "fuzz base32Encode: never overruns; only alphabet chars" {
                 const ok = (ch >= 'A' and ch <= 'Z') or (ch >= '2' and ch <= '7');
                 try testing.expect(ok);
             }
+        }
+    }.run, .{});
+}
+
+test "trusted domain configuration matches resolved hosts and expires" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    try ctx.setTrustedClients("Printer.local 192.0.2.1");
+    const domains = ctx.domains.?;
+    domains.lookup = struct {
+        fn run(_: std.Io, ip: IpAddress, buf: []u8) ![]const u8 {
+            if (ip.ip4.bytes[3] == 42) return std.mem.print(buf, "{s}", .{"PRINTER.local."});
+            return error.Timeout;
+        }
+    }.run;
+    ctx.resolvePeer("192.0.2.42");
+    try testing.expect(ctx.trustedPeer(try parseIp("192.0.2.42")));
+    domains.cache[0].expires = 0;
+    try testing.expect(!ctx.trustedPeer(try parseIp("192.0.2.42")));
+    ctx.resolvePeer("192.0.2.33");
+    try testing.expect(!ctx.trustedPeer(try parseIp("192.0.2.33")));
+    try testing.expect(ctx.trustedPeer(try parseIp("192.0.2.1")));
+    try ctx.setTrustedClients("");
+    try testing.expect(ctx.domains == null);
+}
+
+test "fuzz trusted domain parsing and bounded resolver cache" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var buf: [64]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            _ = parseTrustedEntry(&buf) catch {};
+            var cache = Domains{};
+            const peer = try parseIp("192.0.2.1");
+            const i = smith.valueRangeAtMostWithHash(u8, 0, 31, 1);
+            cache.cache[i] = .{ .ip = peer, .allowed = true, .expires = 1 };
+            try testing.expectEqual(@as(?bool, true), cache.cached(peer, 0));
+            try testing.expectEqual(@as(?bool, null), cache.cached(peer, 1));
         }
     }.run, .{});
 }

@@ -70,6 +70,17 @@ fn routeHasTransport(route: *const Route, kind: TransportType) bool {
 /// Without an authorization component (bare-Server tests) every request is
 /// anonymous and allowed.
 fn authenticate(srv: *Server, transport: TransportType, creds: HttpCreds, alloc: std.mem.Allocator, auth_required: bool) authz.AuthOutcome {
+    resolvePeers(srv, creds);
+    return authenticateCached(srv, transport, creds, alloc, auth_required);
+}
+
+fn resolvePeers(srv: *Server, creds: HttpCreds) void {
+    const ctx = srv.auth orelse return;
+    ctx.resolvePeer(creds.proxy_ip);
+    ctx.resolvePeer(creds.remote_ip);
+}
+
+fn authenticateCached(srv: *Server, transport: TransportType, creds: HttpCreds, alloc: std.mem.Allocator, auth_required: bool) authz.AuthOutcome {
     const auth_ctx = srv.auth orelse return .{ .anonymous = {} };
     return authz.authenticateRequest(auth_ctx, alloc, transport, .{
         .jwt = creds.jwt,
@@ -972,10 +983,11 @@ fn serveUpgrade(
 
 /// Keep authentication and registry insertion ordered with logout handlers.
 fn prepareWebSocket(srv: *Server, conns: *connections.Connections, creds: HttpCreds, alloc: std.mem.Allocator) !*connections.Connection {
+    resolvePeers(srv, creds);
     srv.core.lock(srv.io);
     defer srv.core.unlock(srv.io);
     if (conns.count(srv.io) >= srv.max_websocket_connections) return error.TooManyConnections;
-    const outcome = authenticate(srv, .HTTP, creds, alloc, true);
+    const outcome = authenticateCached(srv, .HTTP, creds, alloc, true);
     const conn = try conns.addLocked(srv.io, outcome == .unauthorized);
     errdefer conns.remove(srv.io, conn);
     conn.remote_ip = creds.remote_ip;
