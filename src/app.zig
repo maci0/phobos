@@ -257,6 +257,7 @@ fn onKlippyStatus(ctx: *anyopaque, _: std.Io, status: std.json.Value, eventtime:
     app.spoolman_ctx.onKlippyStateLocked(app.klippy_ctx.state == .ready and app.spoolman_ctx.api_url != null);
     app.spoolman_ctx.onKlippyStatusLocked(status, eventtime) catch |err|
         std.log.warn("Spoolman Klippy status: {}", .{err});
+    app.power_ctx.onKlippyStatus(status);
     app.paneldue.statusUpdate(status);
     app.timelapse_ctx.statusUpdate(status);
     if (status == .object) if (status.object.get("print_stats")) |ps| app.octoprint_ctx.statusUpdate(ps);
@@ -2341,6 +2342,12 @@ pub const App = struct {
         self.mqtt_ctx.on_connected_ctx = &self.sensor_mqtt_bridge;
         self.mqtt_ctx.on_connection = SensorMqttBridge.onConnection;
         self.mqtt_ctx.on_connection_ctx = &self.sensor_mqtt_bridge;
+        var power_devices = self.power_ctx.devices.valueIterator();
+        while (power_devices.next()) |dev| {
+            const driver = dev.driver orelse continue;
+            if (driver.kind == .klipper_device) self.klippy_ctx.addSubscriptionObject(driver.opt("object_name").?) catch |err|
+                std.log.warn("Klippy power subscription failed: {}", .{err});
+        }
         self.mqtt_ctx.start();
         var subscription_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer subscription_arena.deinit();
@@ -2433,6 +2440,7 @@ pub const SensorMqttBridge = struct {
         const io = app.mqtt_ctx.io orelse return;
         var arena = std.heap.ArenaAllocator.init(app.alloc);
         defer arena.deinit();
+        app.core.run(io, PowerCtx.onBrokerMessage, .{ app.power_ctx, topic, payload, arena.allocator() });
         app.core.run(io, SensorCtx.ingestMqttMessage, .{ app.sensor_ctx, topic, payload, arena.allocator() });
     }
 
@@ -2448,6 +2456,23 @@ pub const SensorMqttBridge = struct {
             return;
         };
         for (topics) |topic| app.mqtt_ctx.subscribeTopicLive(topic, null);
+        const drivers = app.core.run(io, copyPowerTopics, .{ self, arena.allocator() }) catch |err| {
+            std.log.warn("power topics not subscribed: {}", .{err});
+            return;
+        };
+        for (drivers) |d| app.mqtt_ctx.subscribeTopicLive(d.topic, d.qos);
+    }
+
+    const Topic = struct { topic: []const u8, qos: ?u2 };
+    fn copyPowerTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![]Topic {
+        var topics: std.ArrayList(Topic) = .empty;
+        var it = self.app.power_ctx.devices.valueIterator();
+        while (it.next()) |dev| {
+            const d = dev.driver orelse continue;
+            if (d.kind != .mqtt) continue;
+            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, d.opt("state_topic").?), .qos = if (d.opt("qos")) |q| try std.fmt.parseInt(u2, q, 10) else null });
+        }
+        return topics.toOwnedSlice(alloc);
     }
 
     fn copyTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![][]const u8 {

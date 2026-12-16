@@ -128,7 +128,12 @@ pub const MqttConfig = struct {
 /// One claimed keyed publish; inflight distinguishes concurrent duplicate (wait) from completed replay.
 const PublishKey = struct { fingerprint: [32]u8, inflight: bool };
 
+const ResponseFilter = struct {
+    ptr: *anyopaque,
+    accept: *const fn (*anyopaque, []const u8) bool,
+};
 const Waiter = struct {
+    filter: ?ResponseFilter = null,
     node: std.DoublyLinkedList.Node = .{},
     topic: []const u8,
     qos: u2,
@@ -675,7 +680,7 @@ pub const MqttCtx = struct {
         const cfg = self.config orelse return error.MqttNotConfigured;
         const qos = x.qos orelse cfg.default_qos;
         try validateTopic(x.topic);
-        var waiter: Waiter = .{ .topic = x.topic, .qos = qos };
+        var waiter: Waiter = .{ .topic = x.topic, .qos = qos, .filter = x.filter };
         try self.addWaiter(io, &waiter);
         var linked = true;
         defer if (linked) {
@@ -692,6 +697,7 @@ pub const MqttCtx = struct {
         const woken = sleep.untilStopped(io, x.timeout, &waiter.done);
         const msg = self.removeWaiter(io, &waiter);
         linked = false;
+        if (waiter.payload_failed) return error.OutOfMemory;
         const bytes = msg orelse return if (woken) error.ServiceUnavailable else error.MqttTimeout;
         defer self.gpa.free(bytes);
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
@@ -704,9 +710,12 @@ pub const MqttCtx = struct {
             self.waiters_mutex.unlock(io);
             return error.ServiceUnavailable;
         }
+        // Re-subscribing a command waiter can replay stale retained state.
+        const subscribed = if (self.permanent_topics.get(waiter.topic)) |qos| waiter.filter != null and qos >= waiter.qos else false;
         self.waiters.append(&waiter.node);
         self.waiter_count += 1;
         self.waiters_mutex.unlock(io);
+        if (subscribed) return;
         // The waiter is linked; a failed subscribe surfaces as no message
         // (subscribe timeout) unless we log it here.
         self.changeSubscription(io, waiter.topic, true) catch |err|
@@ -737,6 +746,7 @@ pub const MqttCtx = struct {
         while (it) |node| : (it = node.next) {
             const waiter: *Waiter = @fieldParentPtr("node", node);
             if (waiter.done.isSet() or !std.mem.eql(u8, waiter.topic, topic)) continue;
+            if (waiter.filter) |f| if (!f.accept(f.ptr, payload)) continue;
             // Wake with the failure flagged: a delivered-but-empty message
             // would make handleSubscribe report a spurious "service
             // unavailable" indistinguishable from shutdown. Surface
@@ -2276,6 +2286,7 @@ test "fuzz keyed publish fingerprint bounds ledger" {
 }
 
 pub const PowerExchange = struct {
+    filter: ?ResponseFilter = null,
     topic: []const u8,
     qos: ?u2,
     timeout: Io.Duration,
@@ -2285,3 +2296,36 @@ pub const PowerExchange = struct {
     query: ?[]const u8,
     query_payload: []const u8,
 };
+
+test "native power exchange keeps a permanent MQTT filter and skips discarded replies" {
+    const io = testing.io;
+    var broker = try mqtt_client.TestBroker.bind(io);
+    defer broker.deinit();
+    var peer = try io.concurrent(mqtt_client.TestBroker.run, .{ &broker, @as(usize, 32) });
+    defer peer.cancel(io);
+    var ctx = MqttCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.setConfig(.{ .address = "127.0.0.1", .port = broker.port(), .instance_name = "p", .enable_moonraker_api = false, .default_qos = 0 });
+    ctx.io = io;
+    ctx.start();
+    try waitConnected(&ctx, io);
+    ctx.subscribeTopicLive("state", 0);
+    try testing.expect(waitFor(io, &broker.subscribes, 1));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = @import("../config/confighelper.zig").ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[power d]\ncommand_topic: set\ncommand_payload: {command}\nstate_topic: state\nstate_timeout: 5\n");
+    const driver = try @import("power_driver.zig").Driver.init(&cfg, "power d", .mqtt);
+    var job = try io.concurrent(@import("power_driver.zig").Driver.run, .{ driver, @import("power_driver.zig").Links{ .mqtt = &ctx }, io, a, @as(?bool, true) });
+    defer if (job.cancel(io)) |_| {} else |_| {};
+    try testing.expect(waitFor(io, &broker.publishes, 2));
+    try testing.expectEqualStrings("set", broker.got_topic[0..broker.got_topic_len]);
+    try testing.expectEqualStrings("on", broker.got_payload[0..broker.got_payload_len]);
+    try broker.injectPublish("state", "discard");
+    try broker.injectPublish("state", "on");
+    try testing.expect(try job.await(io));
+    try testing.expectEqual(@as(u32, 1), broker.subscribes.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), broker.unsubscribes.load(.acquire));
+}

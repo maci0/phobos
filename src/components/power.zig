@@ -176,6 +176,10 @@ pub const Device = struct {
     locked_while_printing: bool = false,
     /// KlipperDevice-specific field; always false for other types.
     is_shutdown: bool = false,
+    external_change: bool = false,
+    exchanging: bool = false,
+    poll_interval: ?f64 = null,
+    next_poll: f64 = 0,
     /// Desired initial state on startup ("on" | "off" | null).
     initial_state: ?[]const u8 = null,
     /// HTTP device URLs. When non-null and io is wired, real HTTP GET
@@ -357,6 +361,7 @@ pub const PowerCtx = struct {
                 .state = if (disabled) "error" else if (driver != null and needs_opt_in) "init" else "off",
                 .disabled = disabled,
                 .configured = true,
+                .poll_interval = if (adapter != .gpio and adapter != .rf and adapter != .mqtt and adapter != .klipper_device and cfg.get(section, "poll_interval") != null) try configFloat(cfg, section, "poll_interval", 0, 1) else null,
                 .driver = driver,
                 .gpio_pin = if (pin) |p| p.line else null,
                 .gpio_active_low = if (pin) |p| p.inverted else false,
@@ -405,6 +410,55 @@ pub const PowerCtx = struct {
 
     pub fn onBrokerState(self: *PowerCtx, connected: bool) void {
         self.mqtt_ready = connected;
+        var it = self.devices.valueIterator();
+        while (it.next()) |dev| {
+            const driver = dev.driver orelse continue;
+            if (driver.kind != .mqtt) continue;
+            if (!connected) self.observe(dev, "error");
+            if (connected and driver.opt("query_topic") != null) dev.next_poll = 0;
+        }
+    }
+
+    // Reader callbacks only record state. Bound services run on the timer worker.
+    fn observe(self: *PowerCtx, dev: *Device, value: []const u8) void {
+        if (std.mem.eql(u8, dev.state, value)) return;
+        self.setStateForced(dev.name, value, true) catch |err| {
+            std.log.warn("power state update failed: {}", .{err});
+            return;
+        };
+        dev.external_change = true;
+    }
+
+    pub fn onBrokerMessage(self: *PowerCtx, topic: []const u8, payload: []const u8, arena: std.mem.Allocator) void {
+        var it = self.devices.valueIterator();
+        while (it.next()) |dev| {
+            const driver = dev.driver orelse continue;
+            if (dev.exchanging or driver.kind != .mqtt or !std.mem.eql(u8, driver.opt("state_topic").?, topic)) continue;
+            const result = driver.message(arena, payload, "", 1) catch {
+                self.observe(dev, "error");
+                continue;
+            };
+            if (result) |on| self.observe(dev, if (on) "on" else "off");
+        }
+    }
+
+    pub fn onKlippyStatus(self: *PowerCtx, status: std.json.Value) void {
+        if (status != .object or self.klippy_shutdown) return;
+        var it = self.devices.valueIterator();
+        while (it.next()) |dev| {
+            const driver = dev.driver orelse continue;
+            if (dev.exchanging or driver.kind != .klipper_device) continue;
+            const obj = status.object.get(driver.opt("object_name").?) orelse continue;
+            if (obj != .object) continue;
+            const value = obj.object.get("value") orelse continue;
+            const on = switch (value) {
+                .integer => value.integer != 0,
+                .float => value.float != 0,
+                .bool => value.bool,
+                else => continue,
+            };
+            self.observe(dev, if (on) "on" else "off");
+        }
     }
 
     /// Klippy callbacks run under Core and only schedule device work.
@@ -415,6 +469,10 @@ pub const PowerCtx = struct {
         var it = self.devices.valueIterator();
         while (it.next()) |dev| {
             if (std.mem.eql(u8, dev.type_str, "klipper_device")) dev.is_shutdown = self.klippy_shutdown;
+            if (dev.driver != null and dev.driver.?.kind == .klipper_device and !self.klippy_ready) {
+                dev.auto_off_at = null;
+                self.observe(dev, "error");
+            }
             if (self.klippy_shutdown and dev.off_when_shutdown) dev.shutdown_off_at = now_seconds + dev.off_when_shutdown_delay;
             if (!self.klippy_shutdown) dev.shutdown_off_at = null;
             if (self.klippy_started and dev.need_scheduled_restart) {
@@ -470,6 +528,11 @@ pub const PowerCtx = struct {
         for (names.items) |name| {
             var dev = self.findDevice(name) orelse continue;
             if (dev.disabled) continue;
+            if (dev.external_change) {
+                dev.external_change = false;
+                try self.processChanged(name, alloc, !dev.restrict_action_processing);
+                dev = self.findDevice(name) orelse continue;
+            }
             if (dev.pending_initial) {
                 const driver = dev.driver orelse continue;
                 if ((driver.kind == .mqtt and !self.mqtt_ready) or (driver.kind == .klipper_device and !self.klippy_ready)) continue;
@@ -483,6 +546,12 @@ pub const PowerCtx = struct {
             const off = (if (dev.auto_off_at) |at| at <= now_seconds else false) or
                 (self.klippy_shutdown and (if (dev.shutdown_off_at) |at| at <= now_seconds else false));
             const restart = if (dev.restart_at) |at| at <= now_seconds else false;
+            const init_query = if (dev.driver) |d| d.kind == .mqtt and self.mqtt_ready and d.opt("query_topic") != null and !std.mem.eql(u8, dev.state, "on") and !std.mem.eql(u8, dev.state, "off") else false;
+            if (!off and !queued and !restart and (dev.poll_interval != null or init_query) and dev.next_poll <= now_seconds) {
+                dev.next_poll = now_seconds + (dev.poll_interval orelse 2);
+                _ = self.processDevice(name, "status", false, alloc) catch |err| std.log.warn("power poll failed: {}", .{err});
+                continue;
+            }
             if (off or queued) _ = self.processDevice(name, if (off) "off" else "on", false, alloc) catch |err| {
                 std.log.warn("power device '{s}' scheduled request failed: {}", .{ name, err });
                 // Keep the scheduled actions pending so they retry next tick
@@ -566,7 +635,12 @@ pub const PowerCtx = struct {
                 if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.device, dev_name)) return r.result;
             }
         }
-        const result = try processRequest(self, self.findDevice(dev_name) orelse return error.NotFound, action, alloc, force);
+        const target = self.findDevice(dev_name) orelse return error.NotFound;
+        target.exchanging = true;
+        defer if (self.findDevice(dev_name)) |current| {
+            current.exchanging = false;
+        };
+        const result = try processRequest(self, target, action, alloc, force);
         const result_state = self.findDevice(dev_name).?.state;
         if (idem_key) |k| {
             // errdefer does not fire on plain `return`; free explicitly on
@@ -1013,7 +1087,7 @@ fn configBool(cfg: *const Config, section: []const u8, option: []const u8, defau
 
 fn configFloat(cfg: *const Config, section: []const u8, option: []const u8, default: f64, minimum: f64) !f64 {
     const value = cfg.getFloat(section, option) catch |err| if (err == error.NoOption) default else return err;
-    if (value < minimum) return error.InvalidValue;
+    if (!std.math.isFinite(value) or value < minimum) return error.InvalidValue;
     return value;
 }
 
@@ -1131,7 +1205,13 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         return error.DeviceRequestFailed;
     }
     if (dev.driver) |driver| {
-        if (driver.kind != .rf and !(driver.kind == .mqtt and !std.mem.eql(u8, req, "status"))) {
+        if (driver.kind == .klipper_device and dev.is_shutdown) {
+            if (std.mem.eql(u8, req, "status")) return "error";
+            return error.DeviceRequestFailed;
+        }
+        const refresh = driver.kind != .mqtt or (driver.opt("query_topic") != null and
+            (try driver.flag("query_after_command") or !(std.mem.eql(u8, before, "on") or std.mem.eql(u8, before, "off"))));
+        if (driver.kind != .rf and refresh) {
             const actual: ?bool = ctx.runDriver(driver, alloc, null) catch |err| blk: {
                 try ctx.recordError(name, err);
                 break :blk null;
@@ -3064,4 +3144,77 @@ test "power devices without a transport cannot simulate successful switching" {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     try testing.expectError(error.DeviceRequestFailed, ctx.processDevice("broken", "on", false, arena.allocator()));
+}
+
+test "native power subscriptions track external changes and disconnects" {
+    const a = testing.allocator;
+    var cfg = Config.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[power pin]\ntype: klipper_device\nobject_name: output_pin test\nenable_native_driver: true\n[power lamp]\ntype: mqtt\ncommand_topic: set\nstate_topic: state\ncommand_payload: {command}\nenable_native_driver: true\n");
+    var ctx = PowerCtx.init(a, null);
+    defer ctx.deinit();
+    try ctx.configure(&cfg);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    ctx.onBrokerState(true);
+    ctx.onBrokerMessage("state", "ON", tmp);
+    try testing.expectEqualStrings("on", try ctx.processDevice("lamp", "status", false, tmp));
+    ctx.onBrokerMessage("other", "off", tmp);
+    try testing.expectEqualStrings("on", ctx.findDevice("lamp").?.state);
+    ctx.onBrokerState(false);
+    try testing.expectEqualStrings("error", ctx.findDevice("lamp").?.state);
+    ctx.onKlippyState("ready", 0);
+    ctx.onKlippyStatus(try std.json.parseFromSliceLeaky(std.json.Value, tmp, "{\"output_pin test\":{\"value\":1.0}}", .{}));
+    try testing.expectEqualStrings("on", ctx.findDevice("pin").?.state);
+    ctx.onKlippyState("shutdown", 1);
+    try testing.expectError(error.DeviceRequestFailed, ctx.processDevice("pin", "on", false, tmp));
+    try testing.expectEqualStrings("error", ctx.findDevice("pin").?.state);
+    try ctx.tick(2, tmp);
+    try testing.expect(!ctx.findDevice("pin").?.external_change);
+}
+
+test "native power RF transmission returns the fixture pin to idle" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "gpio23");
+    for ([_][]const u8{ "export", "gpio23/direction", "gpio23/value" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = Config.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[power rf]\ntype: rf\npin: gpio23\non_code: 10\noff_code: 01\nenable_native_driver: true\ntimer: 10\n");
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.gpio_root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try ctx.configure(&cfg);
+    try testing.expectEqualStrings("on", try ctx.processDevice("rf", "on", false, a));
+    try testing.expect(ctx.findDevice("rf").?.auto_off_at != null);
+    try testing.expectEqualStrings("0", try tmp.dir.readFileAlloc(io, "gpio23/value", a, .limited(8)));
+}
+
+test "fuzz native power unsolicited MQTT and Klippy status" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var raw: [100]u8 = undefined;
+            smith.bytesWithHash(&raw, 1);
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var cfg = Config.init(a);
+            defer cfg.deinit();
+            try cfg.parseString("[power p]\ntype: mqtt\ncommand_topic: set\ncommand_payload: {command}\nstate_topic: state\nenable_native_driver: true\n[power k]\ntype: klipper_device\nobject_name: output_pin test\nenable_native_driver: true\n");
+            var ctx = PowerCtx.init(testing.allocator, null);
+            defer ctx.deinit();
+            try ctx.configure(&cfg);
+            ctx.onBrokerState(true);
+            ctx.onBrokerMessage("state", &raw, a);
+            ctx.onKlippyStatus(std.json.parseFromSliceLeaky(std.json.Value, a, &raw, .{}) catch .null);
+            ctx.onBrokerState(false);
+            try testing.expectEqualStrings("error", ctx.findDevice("p").?.state);
+        }
+    }.run, .{});
 }

@@ -27,7 +27,7 @@ pub const Driver = struct {
     timer: ?u32 = null,
     delay: f64 = 1,
 
-    fn opt(d: Driver, k: Str) ?Str {
+    pub fn opt(d: Driver, k: Str) ?Str {
         return d.cfg.get(d.section, k);
     }
     fn req(d: Driver, k: Str) !Str {
@@ -35,7 +35,7 @@ pub const Driver = struct {
         if (value.len == 0) return error.InvalidValue;
         return value;
     }
-    fn flag(d: Driver, k: Str) !bool {
+    pub fn flag(d: Driver, k: Str) !bool {
         if (d.opt(k) == null) return false;
         return d.cfg.getBoolean(d.section, k);
     }
@@ -264,7 +264,28 @@ pub const Driver = struct {
         var vars: std.json.ObjectMap = .empty;
         if (on) |b| try vars.put(a, "command", .{ .string = label(b) });
         const query = if (on == null or try d.flag("query_after_command")) d.opt("query_topic") else null;
+        const Filter = struct {
+            driver: Driver,
+            request: Str,
+            count: i64 = 0,
+            result: anyerror!bool = error.InvalidResponse,
+            // Called on the broker reader. No I/O or Core access.
+            fn accept(ptr: *anyopaque, bytes: Str) bool {
+                const f: *@This() = @ptrCast(@alignCast(ptr));
+                f.count +|= 1;
+                var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                defer scratch.deinit();
+                const value = f.driver.message(scratch.allocator(), bytes, f.request, f.count) catch |err| {
+                    f.result = err;
+                    return true;
+                };
+                f.result = value orelse return false;
+                return true;
+            }
+        };
+        var filter = Filter{ .driver = d, .request = if (on) |b| if (b) "power_on" else "power_off" else "refresh" };
         const bytes = try m.powerExchange(a, .{
+            .filter = .{ .ptr = &filter, .accept = Filter.accept },
             .topic = try d.req("state_topic"),
             .qos = if (d.opt("qos")) |q| try std.fmt.parseInt(u2, q, 10) else null,
             .timeout = .fromNanoseconds(@intFromFloat(d.delay * std.time.ns_per_s)),
@@ -274,10 +295,19 @@ pub const Driver = struct {
             .query = query,
             .query_payload = if (query != null) try render(a, d.opt("query_payload") orelse "", .empty) else "",
         });
+        defer a.free(bytes);
+        return filter.result;
+    }
+
+    pub fn message(d: Driver, a: Alloc, bytes: Str, request: Str, count: i64) !?bool {
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
+        var vars: std.json.ObjectMap = .empty;
         try vars.put(a, "payload", .{ .string = bytes });
-        try vars.put(a, "last_request", .{ .string = if (on) |b| if (b) "power_on" else "power_off" else "query" });
-        try vars.put(a, "response_count", .{ .integer = 1 });
-        return state(.{ .string = try render(a, d.opt("state_response_template") orelse "{payload}", vars) });
+        try vars.put(a, "last_request", .{ .string = request });
+        try vars.put(a, "response_count", .{ .integer = count });
+        const result = try @import("mqtt_credentials.zig").render(a, d.opt("state_response_template") orelse "{payload}", vars);
+        if (std.ascii.eqlIgnoreCase(result, "discard")) return null;
+        return try state(.{ .string = result });
     }
 
     fn hub(d: Driver, io: Io, a: Alloc, on: ?bool) !bool {
