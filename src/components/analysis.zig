@@ -11,7 +11,7 @@
 //! Execution requires an injected Runner. Commands run serially outside Core
 //! with a cancel-and-join deadline. Request files are copied to a private
 //! workspace; post-processing commits atomically after rechecking the source.
-//! No executable is downloaded and no default process runner is installed.
+//! Daemon execution and pinned downloads require explicit configuration.
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -37,7 +37,169 @@ const footer_bytes = 64 * 1024;
 const default_config_name = "default_estimator_cfg.json";
 const max_version_bytes = 64;
 
+const max_binary_bytes = 64 * 1024 * 1024;
+const Options = struct {
+    enabled: bool = false,
+    auto: bool = false,
+    dump: bool = false,
+    pin: ?Pin = null,
+    const Pin = struct { version: []const u8, digest: [32]u8 };
+};
+
+pub fn parseOptions(cfg: *const @import("../config/confighelper.zig").ConfigParser) !Options {
+    var opts: Options = .{};
+    inline for (.{ .{ "enable_estimator", "enabled" }, .{ "enable_auto_analysis", "auto" }, .{ "auto_dump_default_config", "dump" } }) |pair| {
+        if (cfg.get("analysis", pair[0]) != null) @field(opts, pair[1]) = try cfg.getBoolean("analysis", pair[0]);
+    }
+    if (cfg.get("analysis", "download_estimator") != null and try cfg.getBoolean("analysis", "download_estimator")) {
+        if (!opts.enabled) return error.InvalidValue;
+        const version = cfg.get("analysis", "estimator_version") orelse return error.InvalidValue;
+        const token = versionToken(version) orelse return error.InvalidValue;
+        if (token.len != version.len) return error.InvalidValue;
+        const hex = cfg.get("analysis", "estimator_sha256") orelse return error.InvalidValue;
+        if (hex.len != 64) return error.InvalidValue;
+        var digest: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&digest, hex) catch return error.InvalidValue;
+        opts.pin = .{ .version = version, .digest = digest };
+    }
+    return opts;
+}
+
+fn matchesDigest(dir: Io.Dir, io: Io, name: []const u8, expected: [32]u8) !bool {
+    const file = dir.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size == 0 or stat.size > max_binary_bytes) return false;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16384]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < stat.size) {
+        const n = try file.readPositionalAll(io, buf[0..@min(buf.len, stat.size - offset)], offset);
+        if (n == 0) return error.UnexpectedEndOfFile;
+        h.update(buf[0..n]);
+        offset += n;
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.mem.eql(u8, &expected, &digest);
+}
+
+// Only mark a verified candidate executable. Probe it inside the private
+// workspace before the single rename that publishes the replacement.
+fn installVerified(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Workspace, expected: [32]u8) !void {
+    if (!try matchesDigest(work.dir, io, "candidate", expected)) return error.ChecksumMismatch;
+    try work.dir.setFilePermissions(io, "candidate", .fromMode(0o700), .{ .follow_symlinks = false });
+    const path = try Io.Dir.path.join(a, &.{ work.path, "candidate" });
+    const output = try runCommand(ctx, io, a, &.{ path, "--version" }, probe_timeout);
+    defer a.free(output);
+    const prefix = "klipper_estimator ";
+    if (!std.mem.startsWith(u8, output, prefix)) return error.EstimatorInvalidOutput;
+    const version = versionToken(output[prefix.len..]) orelse return error.EstimatorInvalidOutput;
+    if (ctx.options.pin) |pin| if (!std.mem.eql(u8, std.mem.trimStart(u8, version, "v"), std.mem.trimStart(u8, pin.version, "v"))) return error.EstimatorInvalidOutput;
+    const dest = try toolPath(ctx, a, Io.Dir.path.basename(ctx.estimator_path));
+    var parent = try dest.parent(io, a, .{});
+    defer parent.close(io);
+    if ((try parent.dir.stat(io)).inode != (try work.base.stat(io)).inode) return error.Conflict;
+    try work.dir.rename("candidate", work.base, parent.name, io);
+    try parent.sync(io);
+}
+
+fn download(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Workspace, pin: Options.Pin) !void {
+    const name = Io.Dir.path.basename(ctx.estimator_path);
+    if (try matchesDigest(work.base, io, name, pin.digest)) return;
+    const url = try a.print("https://github.com/Annex-Engineering/klipper_estimator/releases/download/{s}/{s}", .{ pin.version, name });
+    {
+        const file = try work.dir.createFile(io, "candidate", .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer file.close(io);
+        const fetch = @import("http_get.zig").downloadToFile;
+        const Outcome = union(enum) { fetched: anyerror!usize, expired: Io.Cancelable!void };
+        var queue: [2]Outcome = undefined;
+        var tasks = Io.Select(Outcome).init(io, &queue);
+        defer tasks.cancelDiscard();
+        try tasks.concurrent(.fetched, fetch, .{ io, std.heap.smp_allocator, url, max_binary_bytes, file, true });
+        try tasks.concurrent(.expired, Io.sleep, .{ io, Io.Duration.fromSeconds(60), .awake });
+        switch (try tasks.await()) {
+            .expired => |r| {
+                try r;
+                return error.Timeout;
+            },
+            .fetched => |r| {
+                _ = try r;
+            },
+        }
+    }
+    try installVerified(ctx, io, a, work, pin.digest);
+}
+
+/// Returned stdout belongs to the caller. The enclosing runCommand joins
+/// cancellation and bounds the complete operation.
+fn nativeRun(raw: *anyopaque, io: Io, a: std.mem.Allocator, argv: []const []const u8) ![]u8 {
+    const ctx: *AnalysisCtx = @ptrCast(@alignCast(raw));
+    var url_buf: [320]u8 = undefined;
+    var dump: [4][]const u8 = undefined;
+    const args = if (argv.len == 2 and std.mem.eql(u8, argv[1], "dump-config")) blk: {
+        const host = if (std.mem.eql(u8, ctx.host, "0.0.0.0") or std.mem.eql(u8, ctx.host, "all")) "127.0.0.1" else if (std.mem.eql(u8, ctx.host, "::")) "::1" else ctx.host;
+        const url = if (std.mem.findScalar(u8, host, ':') != null) try std.mem.print(&url_buf, "http://[{s}]:{d}", .{ host, ctx.port }) else try std.mem.print(&url_buf, "http://{s}:{d}", .{ host, ctx.port });
+        dump = .{ argv[0], "--config_moonraker_url", url, argv[1] };
+        break :blk dump[0..];
+    } else argv;
+    const result = try @import("../util/process.zig").run(a, io, .{ .argv = args, .stdout_limit = .limited(max_output_bytes), .stderr_limit = .limited(4096) });
+    defer a.free(result.stderr);
+    errdefer a.free(result.stdout);
+    if (result.term != .exited or result.term.exited != 0) return error.EstimatorCommandFailed;
+    return result.stdout;
+}
+
+fn readyWorker(ctx: *AnalysisCtx, io: Io) void {
+    while (true) {
+        ctx.ready_event.wait(io) catch return;
+        ctx.ready_event.reset();
+        if (!ctx.klippy_ready.load(.acquire)) continue;
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (!ctx.options.dump) {
+            const path = toolPath(ctx, a, default_config_name) catch |err| {
+                std.log.warn("analysis path: {}", .{err});
+                continue;
+            };
+            if (path.openFile(io, a)) |file| {
+                file.close(io);
+                continue;
+            } else |err| if (err != error.FileNotFound) {
+                std.log.warn("analysis config: {}", .{err});
+                continue;
+            }
+        }
+        const core = ctx.core orelse return;
+        _ = core.run(io, handleDumpConfig, .{ ctx, .null, a }) catch |err| {
+            if (err == error.Canceled) return;
+            std.log.warn("automatic estimator configuration failed: {}", .{err});
+        };
+    }
+}
+
+// Called under Core on upload or explicit metadata rescan. A failed
+// optional estimator leaves the original available for normal parsing.
+pub fn autoProcess(raw: *anyopaque, a: std.mem.Allocator, filename: []const u8) void {
+    var params: std.json.ObjectMap = .empty;
+    params.put(a, "filename", .{ .string = filename }) catch |err| {
+        std.log.warn("analysis parameters: {}", .{err});
+        return;
+    };
+    _ = handleProcess(raw, .{ .object = params }, a) catch |err| std.log.warn("automatic estimator processing failed: {}", .{err});
+}
+
 pub const AnalysisCtx = struct {
+    options: Options = .{},
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 7125,
+    ready_event: Io.Event = .unset,
+    worker: ?Io.Future(void) = null,
+
     /// Borrowed datadir; workspaces must remain outside API-writable roots.
     data_path: []const u8 = "",
     /// Path to the `klipper_estimator` binary. Empty means `[analysis]` is absent.
@@ -61,6 +223,31 @@ pub const AnalysisCtx = struct {
     ready: bool = false,
     version_buf: [max_version_bytes]u8 = undefined,
     version_len: usize = 0,
+
+    /// Daemon-only startup, before serving or starting Klippy callbacks.
+    pub fn start(self: *AnalysisCtx, io: Io, host: []const u8, port: u16) !void {
+        if (self.runner == null and !self.options.enabled) return;
+        if (self.runner == null) {
+            self.host = host;
+            self.port = port;
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var work = try Workspace.init(self, io, a);
+            defer work.deinit(io);
+            self.setRunner(.{ .context = self, .run = nativeRun });
+            errdefer self.setRunner(null);
+            if (self.options.pin) |pin| try download(self, io, a, &work, pin);
+            const executable = try work.base.openFile(io, Io.Dir.path.basename(self.estimator_path), .{ .follow_symlinks = false, .allow_directory = false });
+            defer executable.close(io);
+            if ((try executable.stat(io)).kind != .file or !try ensureReady(self, io, a)) return error.EstimatorNotAvailable;
+        }
+        if (self.worker == null) self.worker = try io.concurrent(readyWorker, .{ self, io });
+    }
+    pub fn stop(self: *AnalysisCtx, io: Io) void {
+        if (self.worker) |*task| task.cancel(io);
+        self.worker = null;
+    }
 
     /// Configure before serving requests. The embedding owns the runner context.
     pub fn setRunner(self: *AnalysisCtx, runner: ?Runner) void {
@@ -1056,6 +1243,60 @@ test "fuzz injected estimate and processing use checked snapshots and retain byp
             try testing.expectEqualStrings(if (previous and !force) "v1.0" else "v0.4.0", result.object.get("version").?.string);
             const estimate = try mkParams(a, try ts.postJson(a, "/server/analysis/estimate", request));
             try testing.expectEqual(@as(f64, 42.5), estimate.object.get("result").?.object.get("total_time").?.float);
+        }
+    }.run, .{});
+}
+
+test "estimator pin rejects invalid installation and preserves prior executable" {
+    const ts = try fixtureServer();
+    defer ts.stop();
+    const ctx = ts.app.analysis_ctx;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var work = try Workspace.init(ctx, ts.io, a);
+    defer work.deinit(ts.io);
+    try work.dir.writeFile(ts.io, .{ .sub_path = "candidate", .data = fixture_script });
+    try testing.expectError(error.ChecksumMismatch, installVerified(ctx, ts.io, a, &work, @splat(0)));
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fixture_script, &hash, .{});
+    try testing.expect(try matchesDigest(work.base, ts.io, "klipper_estimator_linux", hash));
+    try installVerified(ctx, ts.io, a, &work, hash);
+    try testing.expect(try matchesDigest(work.base, ts.io, "klipper_estimator_linux", hash));
+}
+
+test "daemon estimator runner probes and automatically processes metadata" {
+    const ts = try fixtureServer();
+    defer ts.stop();
+    const ctx = ts.app.analysis_ctx;
+    ctx.setRunner(null);
+    ctx.options = .{ .enabled = true, .auto = true };
+    try ctx.start(ts.io, "127.0.0.1", 7126);
+    defer ctx.stop(ts.io);
+    try testing.expect(ctx.ready);
+    ts.app.file_ctx.auto_analysis = ctx;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const params = try mkParams(a, "{\"filename\":\"job ; $(touch nope).gcode\"}");
+    _ = try ts.app.core.run(ts.io, file_manager.handleMetascan, .{ ts.app.file_ctx, params, a });
+    const result = try ts.app.core.run(ts.io, handleProcess, .{ ctx, params, a });
+    try testing.expect(result.object.get("bypassed").?.bool);
+}
+
+test "fuzz analysis opt-in requires complete version and checksum" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var cfg = @import("../config/confighelper.zig").ConfigParser.init(testing.allocator);
+            defer cfg.deinit();
+            const n = smith.valueRangeAtMostWithHash(u8, 0, 65, 0);
+            const digest: [65]u8 = @splat('a');
+            var buf: [256]u8 = undefined;
+            try cfg.parseString(try std.mem.print(&buf, "[analysis]\nenable_estimator: true\ndownload_estimator: true\nestimator_version: v1.2.3\nestimator_sha256: {s}\n", .{digest[0..n]}));
+            if (n == 64) {
+                const opts = try parseOptions(&cfg);
+                try testing.expect(opts.enabled and opts.pin != null);
+            } else try testing.expectError(error.InvalidValue, parseOptions(&cfg));
         }
     }.run, .{});
 }

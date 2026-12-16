@@ -164,6 +164,7 @@ const CopyReplay = struct {
 };
 
 pub const FileCtx = struct {
+    auto_analysis: ?*anyopaque = null,
     gpa: std.mem.Allocator,
     /// Configured roots. Borrowed; owned by the App.
     roots: []const Root,
@@ -1845,9 +1846,11 @@ pub fn handleMetascan(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const filename = try webreq.required([]const u8, params, "filename");
     const req = try alloc.print("gcodes/{s}", .{filename});
     const resolved = try resolveRequestPath(ctx, alloc, req);
+    if (!isGcodeExt(filename)) return error.InvalidParams;
+    if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, filename);
     const file = resolved.openFile(io, alloc) catch |err| return accessError(err);
     defer file.close(io);
-    if (!isGcodeExt(filename)) return error.InvalidParams;
+
     const st = try file.stat(io);
     const value = try buildMetadata(io, ctx.gpa, alloc, file, st, resolved);
     ctx.cacheMetadata(resolved.abs, st.size, mtimeSecs(st), value);
@@ -2116,6 +2119,7 @@ fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.A
     if (std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) {
         var params: std.json.ObjectMap = .empty;
         try params.put(alloc, "filename", .{ .string = resolved.rel });
+        if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, resolved.rel);
         _ = try handleMetadata(ctx, .{ .object = params }, alloc);
     }
 }

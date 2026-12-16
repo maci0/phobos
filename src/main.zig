@@ -942,6 +942,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     try server_app.update_ctx.setGitEnvironment(init.environ_map);
 
     var srv = server_app.httpServer(aio);
+    try server_app.analysis_ctx.start(aio, startup.host, startup.port);
     // Validate bindings before any initial power state can start a service.
     try server_app.power_ctx.validateBoundServices(alloc);
     server_app.core.run(aio, @import("components/power.zig").PowerCtx.applyInitialStates, .{server_app.power_ctx});

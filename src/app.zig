@@ -229,6 +229,7 @@ fn onKlippyState(ctx: *anyopaque, aio: std.Io, state: klippy_connection_componen
         std.log.warn("MQTT Klippy state: {}", .{err});
     app.spoolman_ctx.onKlippyStateLocked(state == .ready and app.spoolman_ctx.api_url != null);
     app.analysis_ctx.klippy_ready.store(state == .ready, .release);
+    if (state == .ready) app.analysis_ctx.ready_event.set(aio);
     app.paneldue.onState(state);
     app.power_ctx.onKlippyState(@tagName(state), clock.monotonicSeconds(aio));
     switch (state) {
@@ -1731,6 +1732,7 @@ pub const App = struct {
     pub fn deinit(self: *App, io: std.Io) void {
         // Stop the callback producer while every consumer is still alive.
         self.klippy_ctx.stop(io);
+        self.analysis_ctx.stop(io);
         self.power_ctx.stopTimerWorker();
         self.button_ctx.stop();
         self.file_ctx.stopObserver();
@@ -2239,6 +2241,9 @@ pub const App = struct {
             self.alloc.free(cfg_path);
             cfg_path = custom;
         }
+        const options = try analysis_component.parseOptions(cfg);
+        self.analysis_ctx.options = options;
+        self.file_ctx.auto_analysis = if (options.auto) self.analysis_ctx else null;
         if (self.analysis_ctx.paths_owned) {
             self.alloc.free(self.analysis_ctx.estimator_path);
             self.alloc.free(self.analysis_ctx.estimator_config);
