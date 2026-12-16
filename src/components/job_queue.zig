@@ -652,93 +652,59 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     for (files) |filename| {
         if (!c.fileExists(filename)) return error.InvalidParams;
     }
-    {
-        c.lockJobs();
-        defer c.unlockJobs();
-        const resulting = if (reset) files.len else blk: {
-            const current = c.jobs.items.len;
-            break :blk current +| files.len;
-        };
-        if (resulting > max_queued_jobs) return error.TooManyJobs;
-    }
-
-    var pending: std.ArrayList(QueuedJob) = .empty;
-    defer {
-        for (pending.items) |*job| job.deinit(c.gpa);
-        pending.deinit(c.gpa);
-    }
-    try pending.ensureTotalCapacity(c.gpa, files.len);
-    for (files, 0..) |file, i| {
-        const job_id = if (client_ids) |ids| try c.gpa.dupe(u8, ids[i]) else try genJobId(c.clock_io, c.gpa, c.job_seq.fetchAdd(1, .monotonic));
-        errdefer c.gpa.free(job_id);
-        const filename = try c.gpa.dupe(u8, file);
-        errdefer c.gpa.free(filename);
-        pending.appendAssumeCapacity(.{
-            .filename = filename,
-            .job_id = job_id,
-            .time_added = nowSecs(c.clock_io),
-        });
-    }
-
+    if (files.len > max_queued_jobs) return error.TooManyJobs;
     var set_ready = false;
     var queued_count: usize = 0;
     {
         c.lockJobs();
         defer c.unlockJobs();
-        // Re-check at commit: a concurrent post_job may have filled the queue.
-        const retained: usize = if (reset) 0 else c.jobs.items.len;
-        if (retained +| pending.items.len > max_queued_jobs) return error.TooManyJobs;
-        if (reset) {
-            try c.jobs.ensureTotalCapacity(c.gpa, pending.items.len);
-        } else {
-            try c.jobs.ensureUnusedCapacity(c.gpa, pending.items.len);
+        // Stage all allocations before replacing jobs or committing replay keys.
+        // Active IDs stay unique even when they have aged out of the replay FIFO.
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(alloc);
+        if (client_ids != null and !reset) {
+            for (c.jobs.items) |job| try seen.put(alloc, job.job_id, {});
+            for (c.post_keys.items) |key| try seen.put(alloc, key, {});
+        }
+        var pending: std.ArrayList(QueuedJob) = .empty;
+        defer {
+            for (pending.items) |*job| job.deinit(c.gpa);
+            pending.deinit(c.gpa);
+        }
+        const retained = if (reset) 0 else c.jobs.items.len;
+        for (files, 0..) |file, i| {
+            if (client_ids) |ids| {
+                if ((try seen.getOrPut(alloc, ids[i])).found_existing) continue;
+            }
+            if (pending.items.len >= max_queued_jobs - retained) return error.TooManyJobs;
+            try pending.ensureUnusedCapacity(c.gpa, 1);
+            const job_id = if (client_ids) |ids| try c.gpa.dupe(u8, ids[i]) else try genJobId(c.clock_io, c.gpa, c.job_seq.fetchAdd(1, .monotonic));
+            errdefer c.gpa.free(job_id);
+            const filename = try c.gpa.dupe(u8, file);
+            pending.appendAssumeCapacity(.{ .filename = filename, .job_id = job_id, .time_added = nowSecs(c.clock_io) });
+        }
+
+        try c.jobs.ensureTotalCapacity(c.gpa, retained + pending.items.len);
+        const fresh = if (client_ids != null) @min(pending.items.len, max_post_keys) else 0;
+        const keep = if (reset) 0 else @min(c.post_keys.items.len, max_post_keys - fresh);
+        try c.post_keys.ensureTotalCapacity(c.gpa, keep + fresh);
+        var staged: [max_post_keys][]const u8 = undefined;
+        var copied: usize = 0;
+        errdefer for (staged[0..copied]) |key| c.gpa.free(key);
+        for (pending.items[pending.items.len - fresh ..]) |job| {
+            staged[copied] = try c.gpa.dupe(u8, job.job_id);
+            copied += 1;
         }
         if (reset) {
             for (c.jobs.items) |*j| j.deinit(c.gpa);
             c.jobs.clearRetainingCapacity();
-            // A reset replaces the queue; keys from before it must not
-            // suppress the replacement operation.
-            for (c.post_keys.items) |k| c.gpa.free(k);
-            c.post_keys.clearRetainingCapacity();
         }
-
-        if (client_ids) |ids| {
-            // Drop already-applied keys (whole replay or partial overlap) and
-            // within-request duplicates, under the jobs lock, so concurrent
-            // duplicates cannot both proceed. Record survivors FIFO-bounded.
-            var w: usize = 0;
-            for (pending.items, ids) |*job, id| {
-                var seen = false;
-                for (c.post_keys.items) |k| {
-                    if (std.mem.eql(u8, k, id)) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) {
-                    for (pending.items[0..w]) |kept| {
-                        if (std.mem.eql(u8, kept.job_id, id)) {
-                            seen = true;
-                            break;
-                        }
-                    }
-                }
-                if (seen) {
-                    job.deinit(c.gpa);
-                } else {
-                    try c.post_keys.append(c.gpa, try c.gpa.dupe(u8, id));
-                    if (c.post_keys.items.len > max_post_keys) {
-                        const excess = c.post_keys.items.len - max_post_keys;
-                        for (c.post_keys.items[0..excess]) |old| c.gpa.free(old);
-                        std.mem.copyForwards([]const u8, c.post_keys.items[0..max_post_keys], c.post_keys.items[excess..]);
-                        c.post_keys.shrinkRetainingCapacity(max_post_keys);
-                    }
-                    pending.items[w] = job.*;
-                    w += 1;
-                }
-            }
-            pending.shrinkRetainingCapacity(w);
-        }
+        const drop = c.post_keys.items.len - keep;
+        for (c.post_keys.items[0..drop]) |key| c.gpa.free(key);
+        std.mem.copyForwards([]const u8, c.post_keys.items[0..keep], c.post_keys.items[drop..]);
+        c.post_keys.shrinkRetainingCapacity(keep);
+        c.post_keys.appendSliceAssumeCapacity(staged[0..fresh]);
+        copied = 0;
         queued_count = pending.items.len;
         c.jobs.appendSliceAssumeCapacity(pending.items);
         pending.clearRetainingCapacity();
@@ -2825,6 +2791,54 @@ test "post_job allocation failures preserve the complete existing queue" {
             const replacement = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"filenames\":[\"one.gcode\",\"two.gcode\"],\"reset\":true}", .{});
             _ = handlePostJob(@ptrCast(&ctx), replacement, a) catch |err| {
                 try testing.expectEqual(@as(usize, 1), ctx.jobs.items.len);
+                try testing.expectEqualStrings("original.gcode", ctx.jobs.items[0].filename);
+                return err;
+            };
+            try testing.expectEqual(@as(usize, 2), ctx.jobs.items.len);
+            try testing.expectEqualStrings("one.gcode", ctx.jobs.items[0].filename);
+            try testing.expectEqualStrings("two.gcode", ctx.jobs.items[1].filename);
+        }
+    }.run, .{});
+}
+
+test "regression: full queue replay with same client job_ids does not re-enqueue" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(std.testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try JobQueueCtx.init(a, std.testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+
+    const p = try mkParams(a, "{\"filenames\":[\"a.gcode\"],\"job_ids\":[\"op-1\"]}");
+    _ = try handlePostJob(&ctx, p, a);
+    for (1..max_queued_jobs) |i| {
+        try ctx.jobs.append(a, .{ .filename = try a.dupe(u8, "b"), .job_id = try a.print("other-{d}", .{i}), .time_added = 1 });
+    }
+    _ = try handlePostJob(&ctx, p, a);
+    try testing.expectEqual(max_queued_jobs, ctx.jobs.items.len);
+}
+test "post_job keyed allocation failures preserve the complete existing queue" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+            defer db.deinit();
+            var bus: NotifyBus = undefined;
+            var ctx = try JobQueueCtx.init(alloc, testing.io, db.dataStore(), &bus);
+            defer ctx.deinit();
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const first = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"filenames\":[\"original.gcode\"]}", .{});
+            _ = try handlePostJob(@ptrCast(&ctx), first, a);
+            const replacement = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"filenames\":[\"one.gcode\",\"dup\",\"two.gcode\"],\"job_ids\":[\"a\",\"a\",\"b\"],\"reset\":true}", .{});
+            _ = handlePostJob(@ptrCast(&ctx), replacement, a) catch |err| {
+                try testing.expectEqual(@as(usize, 1), ctx.jobs.items.len);
+                try testing.expectEqual(@as(usize, 0), ctx.post_keys.items.len);
                 try testing.expectEqualStrings("original.gcode", ctx.jobs.items[0].filename);
                 return err;
             };
