@@ -107,14 +107,13 @@ fn installVerified(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Works
     try parent.sync(io);
 }
 
-fn download(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Workspace, pin: Options.Pin) !void {
+fn download(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Workspace, pin: Options.Pin, comptime fetch: anytype) !void {
     const name = Io.Dir.path.basename(ctx.estimator_path);
     if (try matchesDigest(work.base, io, name, pin.digest)) return;
     const url = try a.print("https://github.com/Annex-Engineering/klipper_estimator/releases/download/{s}/{s}", .{ pin.version, name });
     {
         const file = try work.dir.createFile(io, "candidate", .{ .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(io);
-        const fetch = @import("http_get.zig").downloadToFile;
         const Outcome = union(enum) { fetched: anyerror!usize, expired: Io.Cancelable!void };
         var queue: [2]Outcome = undefined;
         var tasks = Io.Select(Outcome).init(io, &queue);
@@ -154,9 +153,10 @@ fn nativeRun(raw: *anyopaque, io: Io, a: std.mem.Allocator, argv: []const []cons
 }
 
 fn readyWorker(ctx: *AnalysisCtx, io: Io) void {
-    while (true) {
+    while (!ctx.stopping.load(.acquire)) {
         ctx.ready_event.wait(io) catch return;
         ctx.ready_event.reset();
+        if (ctx.stopping.load(.acquire)) return;
         if (!ctx.klippy_ready.load(.acquire)) continue;
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
@@ -198,6 +198,7 @@ pub const AnalysisCtx = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 7125,
     ready_event: Io.Event = .unset,
+    stopping: std.atomic.Value(bool) = .init(false),
     worker: ?Io.Future(void) = null,
 
     /// Borrowed datadir; workspaces must remain outside API-writable roots.
@@ -237,15 +238,23 @@ pub const AnalysisCtx = struct {
             defer work.deinit(io);
             self.setRunner(.{ .context = self, .run = nativeRun });
             errdefer self.setRunner(null);
-            if (self.options.pin) |pin| try download(self, io, a, &work, pin);
+            if (self.options.pin) |pin| try download(self, io, a, &work, pin, @import("http_get.zig").downloadToFile);
             const executable = try work.base.openFile(io, Io.Dir.path.basename(self.estimator_path), .{ .follow_symlinks = false, .allow_directory = false });
             defer executable.close(io);
             if ((try executable.stat(io)).kind != .file or !try ensureReady(self, io, a)) return error.EstimatorNotAvailable;
         }
-        if (self.worker == null) self.worker = try io.concurrent(readyWorker, .{ self, io });
+        if (self.worker == null) {
+            self.stopping.store(false, .release);
+            self.worker = try io.concurrent(readyWorker, .{ self, io });
+        }
     }
     pub fn stop(self: *AnalysisCtx, io: Io) void {
-        if (self.worker) |*task| task.cancel(io);
+        if (self.worker) |*task| {
+            self.stopping.store(true, .release);
+            self.ready_event.set(io);
+            task.cancel(io);
+            self.ready_event.reset();
+        }
         self.worker = null;
     }
 
@@ -345,6 +354,7 @@ fn ensureReady(ctx: *AnalysisCtx, io: Io, alloc: std.mem.Allocator) !bool {
     const prefix = "klipper_estimator ";
     if (!std.mem.startsWith(u8, output, prefix)) return false;
     const version = versionToken(output[prefix.len..]) orelse return false;
+    if (ctx.options.pin) |pin| if (!std.mem.eql(u8, std.mem.trimStart(u8, version, "v"), std.mem.trimStart(u8, pin.version, "v"))) return false;
     @memcpy(ctx.version_buf[0..version.len], version);
     ctx.version_len = version.len;
     ctx.ready = true;
@@ -1299,4 +1309,49 @@ test "fuzz analysis opt-in requires complete version and checksum" {
             } else try testing.expectError(error.InvalidValue, parseOptions(&cfg));
         }
     }.run, .{});
+}
+
+test "estimator download stages a pinned asset and rejects stale installed versions" {
+    const ts = try fixtureServer();
+    defer ts.stop();
+    const ctx = ts.app.analysis_ctx;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fixture_script, &digest, .{});
+    ctx.options.pin = .{ .digest = digest, .version = "v0.5.0" };
+    try testing.expect(!try ensureReady(ctx, ts.io, a));
+    ctx.options.pin.?.version = "v0.4.0";
+    var work = try Workspace.init(ctx, ts.io, a);
+    defer work.deinit(ts.io);
+    try work.base.writeFile(ts.io, .{ .sub_path = "klipper_estimator_linux", .data = "previous" });
+    const Fixture = struct {
+        fn fetch(io: Io, _: std.mem.Allocator, url: []const u8, limit: usize, file: Io.File, nonempty: bool) !usize {
+            try testing.expect(std.mem.endsWith(u8, url, "/v0.4.0/klipper_estimator_linux"));
+            try testing.expect(limit == max_binary_bytes and nonempty);
+            try file.writePositionalAll(io, fixture_script, 0);
+            return fixture_script.len;
+        }
+    };
+    try download(ctx, ts.io, a, &work, ctx.options.pin.?, Fixture.fetch);
+    try testing.expect(try matchesDigest(work.base, ts.io, "klipper_estimator_linux", digest));
+}
+
+test "estimator ready worker refreshes the default configuration and stops" {
+    const ts = try fixtureServer();
+    defer ts.stop();
+    const ctx = ts.app.analysis_ctx;
+    ctx.options.dump = true;
+    try ctx.start(ts.io, "127.0.0.1", 7125);
+    defer ctx.stop(ts.io);
+    ctx.klippy_ready.store(true, .release);
+    ctx.ready_event.set(ts.io);
+    for (0..200) |_| {
+        const contents = try ts.tmp.dir.readFileAlloc(ts.io, "tools/klipper_estimator/default_estimator_cfg.json", testing.allocator, .limited(1024));
+        defer testing.allocator.free(contents);
+        if (std.mem.find(u8, contents, "max_velocity") != null) return;
+        try Io.sleep(ts.io, .fromMilliseconds(20), .awake);
+    }
+    return error.Timeout;
 }
