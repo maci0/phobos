@@ -167,6 +167,8 @@ fn validState(state: []const u8) bool {
 pub const Device = struct {
     driver: ?native.Driver = null,
     disabled: bool = false,
+    configured: bool = false,
+    pending_initial: bool = false,
 
     name: []const u8,
     type_str: []const u8,
@@ -241,6 +243,7 @@ pub const Device = struct {
 
 pub const PowerCtx = struct {
     links: native.Links = .{},
+    mqtt_ready: bool = false,
     gpa: std.mem.Allocator,
     bus: ?*NotifyBus,
     io: ?std.Io,
@@ -353,6 +356,7 @@ pub const PowerCtx = struct {
                 .type_str = kind,
                 .state = if (disabled) "error" else if (driver != null and needs_opt_in) "init" else "off",
                 .disabled = disabled,
+                .configured = true,
                 .driver = driver,
                 .gpio_pin = if (pin) |p| p.line else null,
                 .gpio_active_low = if (pin) |p| p.inverted else false,
@@ -397,6 +401,10 @@ pub const PowerCtx = struct {
         // from its requested timeline whenever io is wired.
         if (self.tick_time) |t| return t;
         return if (self.io) |io| clock.monotonicSeconds(io) else 0;
+    }
+
+    pub fn onBrokerState(self: *PowerCtx, connected: bool) void {
+        self.mqtt_ready = connected;
     }
 
     /// Klippy callbacks run under Core and only schedule device work.
@@ -462,6 +470,15 @@ pub const PowerCtx = struct {
         for (names.items) |name| {
             var dev = self.findDevice(name) orelse continue;
             if (dev.disabled) continue;
+            if (dev.pending_initial) {
+                const driver = dev.driver orelse continue;
+                if ((driver.kind == .mqtt and !self.mqtt_ready) or (driver.kind == .klipper_device and !self.klippy_ready)) continue;
+                dev.pending_initial = false;
+                const action = try alloc.dupe(u8, dev.initial_state orelse continue);
+                defer alloc.free(action);
+                _ = self.processDevice(name, action, true, alloc) catch |err| std.log.warn("delayed initial state for '{s}' failed: {}", .{ name, err });
+                continue;
+            }
             const queued = dev.queued_on;
             const off = (if (dev.auto_off_at) |at| at <= now_seconds else false) or
                 (self.klippy_shutdown and (if (dev.shutdown_off_at) |at| at <= now_seconds else false));
@@ -607,11 +624,17 @@ pub const PowerCtx = struct {
         var names: std.ArrayList([]const u8) = .empty;
         defer names.deinit(alloc);
         var kit = self.devices.keyIterator();
-        while (kit.next()) |k| names.append(alloc, k.*) catch return;
+        while (kit.next()) |k| names.append(alloc, alloc.dupe(u8, k.*) catch return) catch return;
         sort_strings.sort(names.items);
         for (names.items) |name| {
             const dev = self.devices.getPtr(name) orelse continue;
             const target = dev.initial_state orelse continue;
+            if (dev.driver) |driver| {
+                if (driver.kind == .mqtt or driver.kind == .klipper_device) {
+                    dev.pending_initial = true;
+                    continue;
+                }
+            }
             const on = std.mem.eql(u8, target, "on");
             if (!on and !std.mem.eql(u8, target, "off")) continue;
             self.setPower(alloc, name, on, true) catch |err| {
@@ -619,7 +642,7 @@ pub const PowerCtx = struct {
                 continue;
             };
             self.processServices(name, alloc) catch |err|
-                std.log.warn("power device '{s}' initial services failed: {}", .{ dev.name, err });
+                std.log.warn("power device '{s}' initial services failed: {}", .{ name, err });
         }
     }
 
@@ -674,6 +697,10 @@ pub const PowerCtx = struct {
             return;
         }
         const url: ?[]const u8 = if (on) dev.on_url else dev.off_url;
+        if (dev.configured and (self.io == null or (url == null and dev.gpio_pin == null))) {
+            try self.setStateForced(name, "error", true);
+            return error.DeviceRequestFailed;
+        }
         const owned_url = if (url) |u| try alloc.dupe(u8, u) else null;
         const ok = blk: {
             self.driveGpio(dev, on) catch |err| {
@@ -1152,6 +1179,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
     if (!std.mem.eql(u8, action, "on") and !std.mem.eql(u8, action, "off")) {
         return error.InvalidParams;
     }
+    if (current.configured and current.driver == null and current.gpio_pin == null and (if (std.mem.eql(u8, action, "on")) current.on_url else current.off_url) == null) return error.DeviceRequestFailed;
     if (std.mem.eql(u8, action, current.state)) {
         if (!std.mem.eql(u8, before, current.state)) try ctx.processChanged(name, alloc, !current.restrict_action_processing);
     } else {
@@ -2987,4 +3015,53 @@ test "power migration requires activation for simulated drivers" {
         try testing.expectEqualStrings("error", dev.state);
         try testing.expectError(error.DeviceRequestFailed, ctx.processDevice(dev.name, "on", true, arena.allocator()));
     }
+}
+
+test "native network drivers issue status requests with Core unlocked" {
+    const io = testing.io;
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "homeseer", "{\"Devices\":[{\"status\":\"On\"}]}", "/JSON?" },
+        .{ "homeassistant", "{\"state\":\"on\"}", "/api/states/1" },
+        .{ "loxonev1", "{\"LL\":{\"value\":\"1\"}}", "/jdev/sps/io/2" },
+        .{ "smartthings", "{\"switch\":{\"value\":\"on\"}}", "/v1/devices/1/components/main/capabilities/switch/status" },
+        .{ "hue", "{\"state\":{\"on\":true}}", "/api/test/lights/1" },
+        .{ "tasmota", "{\"POWER1\":\"OFF\",\"POWER2\":\"ON\"}", "/cm?" },
+        .{ "shelly", "{\"ison\":true}", "/relay/2" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var core = Core.init();
+        const reply = try a.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ case[1].len, case[1] });
+        var device = try DeviceDouble.bind(io, reply);
+        defer device.server.deinit(io);
+        device.core = &core;
+        var cfg = Config.init(a);
+        defer cfg.deinit();
+        try cfg.parseString(try a.print("[power test]\ntype: {s}\nenable_native_driver: true\nprotocol: http\naddress: 127.0.0.1\nport: {d}\nuser: test\ntoken: x\ndevice: 1\ndevice_id: 1\noutput_id: 2\n", .{ case[0], device.server.socket.address.getPort() }));
+        var ctx = PowerCtx.init(testing.allocator, null);
+        defer ctx.deinit();
+        ctx.core = &core;
+        ctx.setIo(io);
+        try ctx.configure(&cfg);
+        var serving = try io.concurrent(DeviceDouble.serveOne, .{&device});
+        defer serving.cancel(io);
+        const actual = try core.run(io, PowerCtx.processDevice, .{ &ctx, "test", "status", false, a });
+        try testing.expectEqualStrings("on", actual);
+        serving.await(io);
+        try testing.expect(std.mem.find(u8, device.request_line[0..device.request_len], case[2]) != null);
+    }
+}
+
+test "power devices without a transport cannot simulate successful switching" {
+    const a = testing.allocator;
+    var cfg = Config.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[power broken]\ntype: http\nstatus_url: http://127.0.0.1/status\n");
+    var ctx = PowerCtx.init(a, null);
+    defer ctx.deinit();
+    try ctx.configure(&cfg);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try testing.expectError(error.DeviceRequestFailed, ctx.processDevice("broken", "on", false, arena.allocator()));
 }

@@ -914,10 +914,7 @@ pub const App = struct {
         };
 
         // --- Power device context (machine.device_power.*) ---
-        // Devices come from [power <name>] config sections (none in the bare
-        // spine → empty list). HTTP-URL devices send real GET requests and
-        // `type: gpio` devices drive the sysfs line (see power.zig); other vendor
-        // types remain in-memory.
+        // Native adapters borrow the startup parser for their lifetime.
         const power_ctx = try alloc.create(PowerCtx);
         errdefer alloc.destroy(power_ctx);
         power_ctx.* = PowerCtx.init(alloc, bus);
@@ -2425,6 +2422,7 @@ pub const SensorMqttBridge = struct {
         const self: *SensorMqttBridge = @ptrCast(@alignCast(ctx));
         const app = self.app;
         const io = app.mqtt_ctx.io orelse return;
+        app.core.run(io, PowerCtx.onBrokerState, .{ app.power_ctx, connected });
         app.core.run(io, SensorCtx.onMqttConnection, .{ app.sensor_ctx, connected });
     }
 

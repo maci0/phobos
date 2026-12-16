@@ -247,13 +247,13 @@ pub const Driver = struct {
             const cmd = if (std.mem.startsWith(u8, name, "output_pin ")) try a.print("SET_PIN PIN={s}", .{name[11..]}) else name[12..];
             var params: std.json.ObjectMap = .empty;
             try params.put(a, "script", .{ .string = try a.print("{s} VALUE={d}", .{ cmd, @intFromBool(b) }) });
-            _ = try k.requestOffCore("gcode/script", .{ .object = params }, a);
+            _ = try k.requestQuiet("gcode/script", .{ .object = params }, a);
         }
         var objects: std.json.ObjectMap = .empty;
         try objects.put(a, name, .null);
         var params: std.json.ObjectMap = .empty;
         try params.put(a, "objects", .{ .object = objects });
-        const result = try k.requestOffCore("objects/query", .{ .object = params }, a);
+        const result = try k.requestQuiet("objects/query", .{ .object = params }, a);
         const value = try field(try field(try field(result, "status"), name), "value");
         return if (value == .float) value.float != 0 else state(value);
     }
