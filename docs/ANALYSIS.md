@@ -1,9 +1,42 @@
 # G-code analysis
 
-Analysis execution requires an embedding to call `App.setAnalysisRunner` before
-serving requests. The daemon installs no runner, downloads no estimator and has
-no CLI option that enables execution. Without a runner, status reports
-`estimator_ready: false`, and execution endpoints return `EstimatorNotAvailable`.
+Execution is disabled by default. An embedding can call `App.setAnalysisRunner`
+before serving requests. To enable the daemon runner with a locally installed
+executable, add the following settings.
+
+```ini
+[analysis]
+enable_estimator: true
+enable_auto_analysis: true
+auto_dump_default_config: true
+```
+
+The last two flags default to false. When enabled, automatic analysis runs on
+G-code upload before print dispatch and on explicit metadata rescans. An
+estimator error logs a warning and leaves the original available for metadata
+parsing. A processed footer prevents repeated processing. Ordinary metadata
+reads do not launch a process.
+
+The daemon probes the executable at startup. If the default configuration is
+missing, it requests one when Klippy becomes ready. The dump flag also
+refreshes existing default configurations on each ready transition. The
+estimator contacts the local daemon using its configured bind address and
+port. Wildcard listeners use loopback. Allow local read access if needed.
+No API key is passed on the command line.
+
+### Optional installation
+
+To fetch the executable, also set `download_estimator: true`,
+`estimator_version` to an exact numeric release tag (optional leading `v`)
+and `estimator_sha256` to the 64 hexadecimal characters of the independently
+verified digest for your platform. Never use a floating version. A matching
+installed binary skips the download. The daemon streams the official
+Annex-Engineering/klipper_estimator GitHub release asset to a private
+workspace with a 64 MiB limit and a 60-second deadline. It checks the digest
+before granting execute permission, probes the version, then atomically
+renames the verified file into place. Verification failure preserves the
+previous installation and fails startup. Disable the opt-in settings or
+correct the pin to recover.
 
 `[analysis] platform` selects `auto`, `linux`, `rpi` or `osx`; `auto` selects
 `rpi` on ARM and `linux` otherwise. The executable path is
@@ -19,7 +52,7 @@ The callback must return allocator-owned stdout, honor cancellation and join any
 child process before returning. It receives the stable `smp_allocator`, never a
 request allocator. Stdout is limited to `analysis.max_output_bytes` (1 MiB), must
 be UTF-8, and is copied into request storage only after the callback finishes.
-The embedding owns backend URLs and authentication; neither is added to argv.
+An embedding owns its backend URL and authentication. The daemon runner uses the local URL described above.
 
 Commands serialize through an analysis mutex while Core is released. A joined
 native timer bounds estimator calls. Version and config probes have ten-second
@@ -50,7 +83,5 @@ and atomically writes the requested config destination or the default tools
 config. Its response contains `dest_root`, `dest_config_path` and
 `klipper_estimator_config`.
 
-These are manual API operations. Automatic metadata post-processing and an
-automatic ready-triggered config dump are absent. Native fixture executables
-exercise execution, paths, cancellation and replacement; no real estimator or
-physical printer was used for this review.
+Tests use local fixture executables and private temporary directories.
+They do not certify physical printer behavior or external release availability.

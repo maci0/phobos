@@ -34,8 +34,8 @@ socket is absent. Test totals belong with the verified commit in
 - The Python-version fields remain a stub; phobos does not claim to run CPython.
 - CAN discovery returns an empty list when unavailable rather than copying a
   printer-specific missing-device 500 error.
-- Full Jinja2, LDAP and Apprise are outside the project scope. Estimator and
-  package execution require injected runners; the daemon installs none.
+- Full Jinja2, LDAP and Apprise are outside the project scope. Daemon
+  estimator execution is opt-in. Package execution requires an injected runner.
 - The API version remains 1.5.0 from the vendored Moonraker pin, and the default
   software version is `phobos`. These identify the implementation rather than
   imitating Forge-X's older API 1.4.0 and unknown software version.
@@ -58,8 +58,9 @@ Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.6.0](docs/releases/v0.6.0.md), [v0.6.1](docs/releases/v0.6.1.md), [v0.6.2](docs/releases/v0.6.2.md),
 [v0.7.0](docs/releases/v0.7.0.md),
 [v0.8.0](docs/releases/v0.8.0.md),
-[v0.9.0](docs/releases/v0.9.0.md), and
-[v0.10.0](docs/releases/v0.10.0.md).
+[v0.9.0](docs/releases/v0.9.0.md),
+[v0.10.0](docs/releases/v0.10.0.md), and
+[v0.11.0](docs/releases/v0.11.0.md).
 
 Versioned host and printer footprint/load measurements live
 in [MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -85,19 +86,19 @@ code and fixture coverage, not a new physical-printer conformance run.
 | Device errors | Resolved power states and WLED error details in [`power.zig`](src/components/power.zig), [`wled.zig`](src/components/wled.zig) and [`jsonrpc.zig`](src/jsonrpc.zig). |
 | Remote calls and agents | Independent owned remote tasks with 16 active calls and a 16-request queue; agent registration, bidirectional requests, remote methods and events in [`app.zig`](src/app.zig) and [`extensions.zig`](src/components/extensions.zig). |
 | PanelDue | Serial I/O, bounded command queues, Klippy state and panel responses in [`paneldue.zig`](src/components/paneldue.zig). |
-| Analysis | Manual estimate, post-process and config-dump operations through an injected runner, with private snapshots and joined deadlines. See [analysis](docs/ANALYSIS.md). |
+| Analysis | Optional daemon runner, pinned downloads, ready-time config generation and automatic processing on upload and rescan. See [analysis](docs/ANALYSIS.md). |
 | Files | Thumbnail files, atomic ZIP creation, external-change observation and upload/OctoPrint print queueing. See [file management](docs/FILE_MANAGEMENT.md). |
 | Startup and webcams | One parsed configuration transferred to App; routed public-address URL resolution and local-listener conversion in [`main.zig`](src/main.zig), [`app.zig`](src/app.zig) and [`webcam.zig`](src/components/webcam.zig). |
 | Forge-X compatibility | Explicit startup profile, native timelapse and 3MF uploads, service allowlists/preflight and Feather progress. See [tracker](docs/api/FORGE_X.md) and [timelapse](docs/TIMELAPSE.md) for fixture coverage and hardware limits. |
 
 ## Remaining behavior limits
 
-- Power backends without a native driver, including `tplink_smartplug` and
-  `homeseer`, keep state in memory unless explicit HTTP URLs are configured.
-- Authorization supports trusted IPs and CIDRs, but does not load
-  reverse-DNS `trusted_domains` entries.
-- Analysis has no default runner/download, automatic metadata post-processing
-  or automatic ready-triggered config dump. See [analysis](docs/ANALYSIS.md).
+- Previously simulated power types require explicit activation. Hardware tests
+  are still needed for electrical timing and firmware-specific replies. See [power and buttons](docs/POWER_BUTTONS.md).
+- Hostname trust requires an available system resolver and `getent hosts`.
+  IP and CIDR entries remain independent of the resolver.
+- Automatic processing covers uploads and explicit rescans. See
+  [analysis](docs/ANALYSIS.md) for installation and file handling.
 - The template engine implements a bounded subset. See [MQTT](docs/MQTT.md) and
   [power and buttons](docs/POWER_BUTTONS.md) for the supported contexts and limits.
 

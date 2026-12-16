@@ -82,7 +82,7 @@ The default topic is `<instance>/klipper/status` with
 Status handlers copy selected fields into a queue; a joined worker performs
 broker I/O outside Core. Each snapshot and merged cache is limited to 64 KiB.
 The pending queue holds up to 32 updates and 256 KiB, plus a disconnect marker.
-Rejected updates are logged. Persistent sensor filters are limited to 128
+Rejected updates are logged. Persistent sensor and power filters are limited to 128
 filters and 64 KiB of topic text. Concurrent one-shot subscription waits are
 limited to 16. Finite request timeouts above one day are capped to keep
 platform deadlines representable.
@@ -90,3 +90,25 @@ platform deadlines representable.
 Loopback broker tests cover all protocol versions, QoS acknowledgement and
 timeout behavior, shared subscription cleanup, retained status topics,
 initial snapshots, timed merges, disconnect flushes and bounded shutdown.
+
+## Template expressions
+
+Use Moonraker's single braces for values and `{% ... %}` for control flow.
+For a JSON payload such as `{"lamp":"ON","fan":"OFF"}`, this expression
+selects the lamp state for a [power device](POWER_BUTTONS.md).
+
+```ini
+state_response_template:
+    {% set readings = payload|fromjson %}
+    {% for name, value in readings.items() %}
+        {% if name == "lamp" %}{value|lower}{% endif %}
+    {% endfor %}
+```
+
+A loop binds its own variables and `loop`. Nested loops restore the enclosing
+bindings on exit. Iterating an object yields keys in insertion order. Use
+`keys()`, `values()` or `items()` to select keys, values or pairs. The
+`list` and `tojson` filters convert collections. An explicit JSON null is
+defined and passes `is none`. Missing names or keys pass `is undefined`
+and use the fallback in `default`. This bounded subset does not execute
+arbitrary Python or load Jinja extensions.

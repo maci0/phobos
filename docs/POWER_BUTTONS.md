@@ -1,12 +1,73 @@
 # Power and GPIO buttons
 
+## Upgrading from v0.10.0
+
+Previously simulated devices require `enable_native_driver: true` in each
+power section. Until activated, they report `error` and reject switching.
+Explicit HTTP URLs continue to use the URL adapter. A missing output URL
+cannot perform a switch. GPIO, generic HTTP, Tasmota and Shelly keep their
+existing activation behavior.
+
+**Review the target, initial state, timers, bound services and queue hooks
+before activating a driver.** Initial states can switch real equipment at
+startup. The following example leaves the new adapter disabled.
+
+```ini
+[power desk_light]
+type: homeassistant
+address: automation.local
+port: 8123
+device: switch.desk_light
+token: {secrets.homeassistant.token}
+enable_native_driver: false
+```
+
+| Native type | Main configuration |
+| --- | --- |
+| `tplink_smartplug` | `address`, optional `port` (9999), child `output_id`, countdown `timer` |
+| `homeseer` | `address`, `device`, `user`, `password` |
+| `homeassistant` | `address`, `device`, `token`, optional `domain` (switch) and `status_delay` |
+| `loxonev1` | `address`, `output_id`, `user`, `password` |
+| `smartthings` | `address`, `device`, `token`, HTTPS by default |
+| `hue` | `address`, `user`, `device_id`, `device_type` (light or group) |
+| `klipper_device` | `object_name` naming an output_pin or gcode_macro with a value field |
+| `rf` | `pin`, binary `on_code` and `off_code` up to 24 bits |
+| `uhubctl` | `location`, optional `port`, installed uhubctl with access to the hub |
+| `mqtt` | `command_topic`, `command_payload`, `state_topic`, optional `state_response_template`, `query_topic`, `query_payload`, `query_after_command`, `retain_command_state`, `qos` and `state_timeout` |
+
+HTTP, TP-Link and uhubctl devices accept an optional `poll_interval`
+in seconds (minimum 1). Klippy devices subscribe to the configured object's
+`value`. MQTT devices keep a state subscription and use a bounded wait for
+command replies. Use retained state or configure a query topic so a fresh
+connection can establish the initial state. Klippy and MQTT initial commands
+wait for their respective connections. Disconnects invalidate cached state.
+RF reports the last transmitted state and cannot confirm receipt. Timing and
+electrical behavior require device testing.
+
+Example for a switch that accepts and reports plain `on` and `off` messages
+with a configured MQTT broker. Choose the topics for your own device before
+enabling the driver.
+
+```ini
+[power lamp]
+type: mqtt
+enable_native_driver: false
+command_topic: lamp/set
+command_payload: {command}
+state_topic: lamp/state
+state_response_template: {payload|lower}
+state_timeout: 2
+```
+
+## Shared behavior
+
 `[power <name>]` reads `off_when_shutdown`, `off_when_shutdown_delay`,
 `on_when_job_queued`, `bound_services`, `restart_klipper_when_powered`,
 `restart_delay`, `restrict_action_processing`, and `timer`. The deprecated
 `bound_service` and `on_when_upload_queued` options are accepted. Bound service
 names lose a trailing `.service` and duplicate names run once per transition.
 Startup validates bindings before applying initial power states.
-GPIO timers turn an enabled device off; Shelly and Tasmota timers delay an off
+GPIO, RF and Klippy timers turn an enabled device off. Shelly and Tasmota timers delay an off
 command using their device protocols. A repeated request for the current state
 does not reset its timer or repeat its service actions.
 

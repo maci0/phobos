@@ -3269,3 +3269,62 @@ the published `.sha256` files and `sha256sum` of each downloaded archive.
 Verified: `scripts/check.sh` passed with uv 0.13.15 and the CI tool pins
 (ripgrep 14.1.0, shellcheck 0.9.0, jq 1.7.1, vegeta v12.13.0) first on
 PATH; Ruff, Black and ty reported no findings.
+
+## 2026-12-16 — v0.11.0 review and verification
+
+The requested review covered the maintained Zig code, transports, persistence,
+Python tools and release automation. Reference behavior came from Moonraker
+`73e8d797660c`. Changes through `fd6bf67` include queue retry and allocation
+handling, owned G-code windows, temperature reconciliation, template scope
+and null handling, bounded reverse lookups, the opt-in estimator and power
+adapters. See the [release notes](releases/v0.11.0.md) for upgrade steps.
+The ten previously simulated types require explicit activation. Reboot
+and shutdown remain unconditional no-ops.
+
+Verification used Ubuntu 24.04 KVM guests with disposable disks, no printer
+or hardware passthrough, Zig 0.17.1 and locked Python dependencies. The
+package version was set to 0.11.0 for the builds. Loopback and temporary
+fixtures covered HTTP devices, MQTT replies and discarded messages, Klippy
+status, GPIO and RF, TP-Link child selection, uhubctl port selection, and
+estimator staging, version and digest failures, configuration and processing.
+The estimator download fixture supplied the bytes locally. No third-party
+estimator binary was installed on a host or downloaded from a live release.
+
+`scripts/check.sh` passed, including 166 Python tests, Ruff, Black, ty,
+sample restore checks for both persistence backends and generated coverage
+verification. Upstream and Forge-X reached 100% registration coverage.
+The x86-64 release executable passed 54 of 54 events against a fresh capture
+and 54 of 54 against the committed golden in a guest with one serial port.
+The first guest exposed more serial ports than the committed recording.
+No expected events or coverage baselines were changed. All eight static
+musl profiles passed ELF, ABI and checksum checks. Bundle preparation and
+checksum verification covered the binaries, ZIPs and license notice.
+
+Physical Klippy, RF timing, electrical operation, device-specific firmware
+and execution on 32-bit ARM and MIPS remain hardware checks. Registration
+coverage and the capture sample do not establish full behavioral parity.
+
+Strict Debug, ReleaseSafe and ReleaseFast each reported 2,234 passes,
+424 fuzz tests collected, zero failures and one skip for the absent real
+Klippy socket. The local release bundle contained eight binaries and eight
+ZIP archives. All tests used isolated fixtures. No reboot or shutdown
+command was connected to a host service.
+
+### VM comparison with v0.10.0
+
+The previous x86-64 build matched the published v0.10.0 binary digest.
+The ReleaseFast executable grew from 6,357,800 to 6,492,968 bytes. Each
+trial used a fresh data directory, a six-second warmup and five read-only
+endpoints at 200 requests per second for ten seconds. The same KVM guest
+ran both versions. These are short x86-64 measurements, not printer figures.
+
+With concurrent builds in another guest, median idle RSS was 4,840 KiB
+for v0.10.0 and 5,092 KiB for v0.11.0. Median trial p95 latency increased
+from 306.5 to 395.7 microseconds. All 12,000 requests succeeded.
+
+Repeating the six trials in reverse order after compilation, median idle
+RSS was 4,840 versus 5,100 KiB. Median post-load RSS was 5,104 versus
+5,408 KiB. Median p95 was 239.7 versus 225.7 microseconds with trial
+ranges of 231.2–268.0 and 224.3–236.3 respectively. All 12,000 requests
+succeeded. The memory increase persisted. The latency difference changed
+direction between runs, so these results do not establish a speedup.

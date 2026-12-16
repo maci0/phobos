@@ -115,7 +115,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "component:analysis": (
         S_PARTIAL,
-        "Estimator execution requires an injected runner; the daemon provides no runner or download. See docs/ANALYSIS.md for execution, file-safety and lifecycle limits.",
+        "The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits.",
     ),
     "component:notifier": (
         S_PARTIAL,
@@ -128,7 +128,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     # Authentication and implementation identity.
     "component:authorization": (
         S_PARTIAL,
-        "JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. LDAP and reverse-DNS trusted_domains are not implemented.",
+        "JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported.",
     ),
     "access.post_user": (
         S_PARTIAL,
@@ -176,7 +176,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     # Native device backends and the bounded template subset.
     "component:power": (
         S_PARTIAL,
-        "HTTP, GPIO, Tasmota and Shelly perform device I/O with shutdown/queue hooks, service bindings, timers and HTTP templates. Other backends, including tplink_smartplug and homeseer, keep state in memory unless explicit HTTP URLs are configured. Templates use a bounded subset; see docs/POWER_BUTTONS.md.",
+        "All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md.",
     ),
     "remote:set_device_power": (
         S_FULL,
