@@ -380,37 +380,28 @@ pub const DataStoreCtx = struct {
 /// GET /server/gcode_store → {"gcode_store": [...]}
 pub fn handleGcodeStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DataStoreCtx = @ptrCast(@alignCast(ctx));
-    // Writers (Klippy reader) and resize are not Core-serialized with this
-    // handler, so snapshot the ring entries under the leaf lock first.
-    // Without io (bare tests) no other thread can be running.
-    var snapshot: []GcodeEntry = &.{};
-    if (c.io) |io| {
-        c.gcode_mutex.lockUncancelable(io);
-        defer c.gcode_mutex.unlock(io);
-        snapshot = try c.gpa.alloc(GcodeEntry, c.gcode_ring.entries.len);
-        for (0..c.gcode_ring.entries.len) |i| snapshot[i] = c.gcode_ring.entries.at(i);
-    } else {
-        snapshot = try c.gpa.alloc(GcodeEntry, c.gcode_ring.entries.len);
-        for (0..c.gcode_ring.entries.len) |i| snapshot[i] = c.gcode_ring.entries.at(i);
-    }
-    defer c.gpa.free(snapshot);
-    const n = snapshot.len;
+    // Copy only the selected window into request storage before eviction
+    // can invalidate any of its message strings.
+    const count = try webreq.optional(i64, params, "count");
+    if (c.io) |io| c.gcode_mutex.lockUncancelable(io);
+    defer if (c.io) |io| c.gcode_mutex.unlock(io);
+    const n = c.gcode_ring.entries.len;
     // data_store.py returns `list(queue)[-count:]`: 0 keeps every entry and a
     // negative count drops the oldest |count|. lossyCast clamps i64 counts a
     // 32-bit usize cannot hold.
-    const first: usize = if ((try webreq.optional(i64, params, "count"))) |cnt|
+    const first: usize = if (count) |cnt|
         if (cnt > 0) n - @min(std.math.lossyCast(usize, cnt), n) else @min(std.math.lossyCast(usize, @abs(cnt)), n)
     else
         0;
 
     var arr = try std.json.Array.initCapacity(alloc, n - first);
     for (first..n) |index| {
-        const entry = snapshot[index];
+        const entry = c.gcode_ring.entries.at(index);
         var obj: std.json.ObjectMap = .empty;
         // The fixed schema needs no growth slack.
         try obj.entries.setCapacity(alloc, @typeInfo(GcodeEntry).@"struct".field_names.len);
         try obj.reIndex(alloc);
-        obj.putAssumeCapacity("message", .{ .string = entry.message });
+        obj.putAssumeCapacity("message", .{ .string = try alloc.dupe(u8, entry.message) });
         obj.putAssumeCapacity("time", .{ .float = entry.time });
         obj.putAssumeCapacity("type", .{ .string = @tagName(entry.type) });
         arr.appendAssumeCapacity(.{ .object = obj });
@@ -1185,4 +1176,18 @@ test "fuzz handleTempStore: arbitrary params never crash" {
             _ = handleTempStore(@ptrCast(&ctx), p.value, a) catch {};
         }
     }.run, .{});
+}
+
+test "regression: snapshot owns selected messages" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = try DataStoreCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.setGcodeStoreSize(1);
+    try ctx.pushGcodeResponse("old", 1);
+    const result = try handleGcodeStore(&ctx, .null, arena.allocator());
+    const msg = result.object.get("gcode_store").?.array.items[0].object.get("message").?.string;
+    try testing.expect(msg.ptr != ctx.gcode_ring.entries.at(0).message.ptr);
+    try ctx.pushGcodeResponse("new", 2);
+    try testing.expectEqualStrings("old", msg);
 }
