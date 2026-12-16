@@ -668,6 +668,36 @@ pub const MqttCtx = struct {
         if (self.client) |client| client.shutdownRecv();
     }
 
+    /// Register before publishing so a fast reply cannot be lost.
+    /// Caller owns the returned payload. Called off Core.
+    pub fn powerExchange(self: *MqttCtx, alloc: std.mem.Allocator, x: PowerExchange) ![]const u8 {
+        const io = self.io orelse return error.ServiceUnavailable;
+        const cfg = self.config orelse return error.MqttNotConfigured;
+        const qos = x.qos orelse cfg.default_qos;
+        try validateTopic(x.topic);
+        var waiter: Waiter = .{ .topic = x.topic, .qos = qos };
+        try self.addWaiter(io, &waiter);
+        var linked = true;
+        defer if (linked) {
+            if (self.removeWaiter(io, &waiter)) |msg| self.gpa.free(msg);
+        };
+        if (x.command) |topic| {
+            try validateTopic(topic);
+            try self.publishAwait(topic, x.payload, qos, x.retain, x.timeout);
+        }
+        if (x.query) |topic| {
+            try validateTopic(topic);
+            try self.publishAwait(topic, x.query_payload, qos, false, x.timeout);
+        }
+        const woken = sleep.untilStopped(io, x.timeout, &waiter.done);
+        const msg = self.removeWaiter(io, &waiter);
+        linked = false;
+        const bytes = msg orelse return if (woken) error.ServiceUnavailable else error.MqttTimeout;
+        defer self.gpa.free(bytes);
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
+        return alloc.dupe(u8, bytes);
+    }
+
     fn addWaiter(self: *MqttCtx, io: Io, waiter: *Waiter) !void {
         self.waiters_mutex.lockUncancelable(io);
         if (self.waiters_closed or self.waiter_count == max_subscribe_waiters) {
@@ -2244,3 +2274,14 @@ test "fuzz keyed publish fingerprint bounds ledger" {
         }
     }.run, .{});
 }
+
+pub const PowerExchange = struct {
+    topic: []const u8,
+    qos: ?u2,
+    timeout: Io.Duration,
+    command: ?[]const u8,
+    payload: []const u8,
+    retain: bool,
+    query: ?[]const u8,
+    query_payload: []const u8,
+};

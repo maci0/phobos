@@ -10,14 +10,8 @@
 //!   GET  /machine/device_power/device  → machine.device_power.get_device (single)
 //!   POST /machine/device_power/device  → machine.device_power.post_device (single)
 //!
-//! HTTP power devices (type "http" or any type with on_url/off_url configured)
-//! send HTTP GET requests to the configured URLs. `tasmota` and `shelly` devices
-//! derive their URLs from the configured address (see tasmotaUrls/shellyUrls,
-//! wired in app.setConfig). `type: gpio` devices with a `pin` drive the line via
-//! the sysfs GPIO driver (`gpio_sysfs.zig`), honouring active-low ("!pin"). The
-//! remaining vendor types (tplink_smartplug, homeseer) track state in memory
-//! only. A failed device request sets the state to "error" and fails the request
-//! (Moonraker `set_power`).
+//! Configured devices use GPIO, explicit HTTP URLs or a native adapter.
+//! Formerly simulated adapters require enable_native_driver before any I/O.
 //!
 //! CORE LOCK. Handlers run under Core; device HTTP releases it for the round
 //! trip (as `KlippyCtx.requestConcurrent` does) and re-resolves the device by
@@ -31,6 +25,7 @@
 //! NOTIFICATIONS. State changes emit `notify_power_changed` with the per-device
 //! info payload via `bus.emitLocked` — handlers run under the held Core lock.
 
+const native = @import("power_driver.zig");
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
@@ -120,7 +115,7 @@ pub fn deviceRequestRateLimit(gpa: std.mem.Allocator, io: std.Io, url: []const u
     return deviceRequestHeadersRate(gpa, io, .GET, url, null, &.{}, timeout, body, null, rate_out);
 }
 
-fn deviceRequestHeaders(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, status_out: ?*std.http.Status) ![]u8 {
+pub fn deviceRequestHeaders(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, status_out: ?*std.http.Status) ![]u8 {
     return deviceRequestHeadersRate(gpa, io, method, url, payload, headers, timeout, body, status_out, null);
 }
 
@@ -170,6 +165,9 @@ fn validState(state: []const u8) bool {
 /// A configured power device. State is tracked in memory and, for HTTP and
 /// `type: gpio` devices, mirrored to real hardware on on/off (see setPower).
 pub const Device = struct {
+    driver: ?native.Driver = null,
+    disabled: bool = false,
+
     name: []const u8,
     type_str: []const u8,
     state: []const u8, // "on" | "off" | "init" | "error"
@@ -242,6 +240,7 @@ pub const Device = struct {
 // --- Context ---
 
 pub const PowerCtx = struct {
+    links: native.Links = .{},
     gpa: std.mem.Allocator,
     bus: ?*NotifyBus,
     io: ?std.Io,
@@ -310,12 +309,21 @@ pub const PowerCtx = struct {
             const name = section["power ".len..];
             if (name.len == 0) return error.InvalidValue;
             const kind = cfg.get(section, "type") orelse "gpio";
-            const pin = if (cfg.get(section, "pin")) |spec| gpio_sysfs.parsePin(spec) orelse {
+            const adapter = std.meta.stringToEnum(native.Kind, kind) orelse return error.InvalidValue;
+            const explicit = cfg.get(section, "on_url") != null or cfg.get(section, "off_url") != null or cfg.get(section, "status_url") != null;
+            const needs_opt_in = switch (adapter) {
+                .gpio, .http, .shelly, .tasmota => false,
+                .rf, .uhubctl, .klipper_device, .tplink_smartplug, .homeseer, .homeassistant, .loxonev1, .smartthings, .hue, .mqtt => true,
+            };
+            const disabled = needs_opt_in and !explicit and !try configBool(cfg, section, "enable_native_driver", false);
+            if (disabled) std.log.warn("power device '{s}' unavailable until enable_native_driver is set", .{name});
+            const driver = if (!disabled and !explicit and adapter != .gpio and adapter != .http) try native.Driver.init(cfg, section, adapter) else null;
+            const pin = if (adapter != .gpio) null else if (cfg.get(section, "pin")) |spec| gpio_sysfs.parsePin(spec) orelse {
                 std.log.warn("power device '{s}': invalid pin, device not added", .{name});
                 continue;
             } else null;
             var urls: ?ProtoUrls = null;
-            if (cfg.get(section, "on_url") == null) if (cfg.get(section, "address")) |address| {
+            if (!explicit and (adapter == .shelly or adapter == .tasmota)) if (cfg.get(section, "address")) |address| {
                 const id = cfg.getInt(section, "output_id") catch |err| if (err == error.NoOption) @as(i64, if (std.mem.eql(u8, kind, "shelly")) 0 else 1) else return err;
                 if (std.mem.eql(u8, kind, "tasmota")) urls = try tasmotaUrls(a, address, id, cfg.get(section, "password")) else if (std.mem.eql(u8, kind, "shelly")) urls = try shellyUrls(a, address, id);
             };
@@ -343,11 +351,13 @@ pub const PowerCtx = struct {
             try self.addDevice(.{
                 .name = name,
                 .type_str = kind,
-                .state = "off",
+                .state = if (disabled) "error" else if (driver != null and needs_opt_in) "init" else "off",
+                .disabled = disabled,
+                .driver = driver,
                 .gpio_pin = if (pin) |p| p.line else null,
                 .gpio_active_low = if (pin) |p| p.inverted else false,
                 .locked_while_printing = try configBool(cfg, section, "locked_while_printing", false),
-                .initial_state = if (cfg.get(section, "initial_state") != null) (if (try cfg.getBoolean(section, "initial_state")) "on" else "off") else null,
+                .initial_state = if (disabled) null else if (cfg.get(section, "initial_state") != null) (if (try cfg.getBoolean(section, "initial_state")) "on" else "off") else null,
                 .on_url = cfg.get(section, "on_url") orelse if (urls) |u| u.on else null,
                 .off_url = cfg.get(section, "off_url") orelse if (urls) |u| u.off else null,
                 .status_url = cfg.get(section, "status_url") orelse if (urls) |u| u.status else null,
@@ -450,7 +460,8 @@ pub const PowerCtx = struct {
         // actions in capacity-history order, not seed order (DST).
         sort_strings.sort(names.items);
         for (names.items) |name| {
-            const dev = self.findDevice(name) orelse continue;
+            var dev = self.findDevice(name) orelse continue;
+            if (dev.disabled) continue;
             const queued = dev.queued_on;
             const off = (if (dev.auto_off_at) |at| at <= now_seconds else false) or
                 (self.klippy_shutdown and (if (dev.shutdown_off_at) |at| at <= now_seconds else false));
@@ -461,6 +472,7 @@ pub const PowerCtx = struct {
                 // instead of being silently dropped.
                 continue;
             };
+            dev = self.findDevice(name) orelse continue;
             // Clear only after the scheduled request succeeded: clearing
             // auto_off_at/queued_on before the attempt dropped the intent
             // on a rejected action (e.g. locked_while_printing mid-print).
@@ -473,7 +485,7 @@ pub const PowerCtx = struct {
             // firmware restart must likewise retry, not vanish.
             if (restart) if (self.firmware_restart) |run| {
                 try run(self.action_ctx orelse return error.NotReady, alloc);
-                dev.restart_at = null;
+                if (self.findDevice(name)) |current| current.restart_at = null;
             };
         }
     }
@@ -602,9 +614,11 @@ pub const PowerCtx = struct {
             const target = dev.initial_state orelse continue;
             const on = std.mem.eql(u8, target, "on");
             if (!on and !std.mem.eql(u8, target, "off")) continue;
-            self.setPower(alloc, dev.name, on, true) catch |err|
-                std.log.warn("power device '{s}' initial state failed: {}", .{ dev.name, err });
-            self.processServices(dev.name, alloc) catch |err|
+            self.setPower(alloc, name, on, true) catch |err| {
+                std.log.warn("power device '{s}' initial state failed: {}", .{ name, err });
+                continue;
+            };
+            self.processServices(name, alloc) catch |err|
                 std.log.warn("power device '{s}' initial services failed: {}", .{ dev.name, err });
         }
     }
@@ -629,15 +643,36 @@ pub const PowerCtx = struct {
         return try deviceRequest(self.gpa, io, .GET, url, null, http_timeout, body);
     }
 
+    fn runDriver(self: *PowerCtx, driver: native.Driver, alloc: std.mem.Allocator, on: ?bool) !bool {
+        const io = self.io orelse return error.NotReady;
+        var links = self.links;
+        links.root = self.gpio_root;
+        if (self.core) |core| core.unlock(io);
+        defer if (self.core) |core| core.lock(io);
+        return driver.run(links, io, alloc, on);
+    }
+
     /// Switch device `name` on or off: drive its GPIO line or send its on/off
     /// URL, then record the new state. On a device failure the state becomes
     /// "error" and `error.DeviceRequestFailed` is returned. `name` must not
     /// borrow from a device: Core is released during HTTP.
     fn setPower(self: *PowerCtx, alloc: std.mem.Allocator, name: []const u8, on: bool, force: bool) !void {
         const dev = self.findDevice(name) orelse return error.NotFound;
+        if (dev.disabled) return error.DeviceRequestFailed;
         const requested = try self.gpa.dupe(u8, if (on) "on" else "off");
         if (dev.requested_state) |old| self.gpa.free(old);
         dev.requested_state = requested;
+        if (dev.driver) |driver| {
+            const actual = self.runDriver(driver, alloc, on) catch |err| {
+                try self.recordError(name, err);
+                try self.setStateForced(name, "error", true);
+                return error.DeviceRequestFailed;
+            };
+            try self.setStateForced(name, if (actual) "on" else "off", true);
+            const updated = self.findDevice(name) orelse return error.NotFound;
+            updated.auto_off_at = if (actual) if (updated.timer) |timer| self.now() + timer else null else null;
+            return;
+        }
         const url: ?[]const u8 = if (on) dev.on_url else dev.off_url;
         const owned_url = if (url) |u| try alloc.dupe(u8, u) else null;
         const ok = blk: {
@@ -1064,7 +1099,19 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
     // Device HTTP releases Core, which may replace `dev`; work by name.
     const name = try alloc.dupe(u8, dev.name);
     const before = try alloc.dupe(u8, dev.state);
-    if (dev.status_url != null) {
+    if (dev.disabled) {
+        if (std.mem.eql(u8, req, "status")) return "error";
+        return error.DeviceRequestFailed;
+    }
+    if (dev.driver) |driver| {
+        if (driver.kind != .rf and !(driver.kind == .mqtt and !std.mem.eql(u8, req, "status"))) {
+            const actual: ?bool = ctx.runDriver(driver, alloc, null) catch |err| blk: {
+                try ctx.recordError(name, err);
+                break :blk null;
+            };
+            try ctx.setStateForced(name, if (actual) |v| if (v) "on" else "off" else "error", true);
+        }
+    } else if (dev.status_url != null) {
         const url = try alloc.dupe(u8, dev.status_url.?);
         const type_str = try alloc.dupe(u8, dev.type_str);
         const generic = dev.response_template != null;
@@ -2919,4 +2966,25 @@ test "addDevice caps the registry at max_devices, replacements still work" {
     try ctx.addDevice(.{ .name = "dev0", .type_str = "gpio", .state = "on" });
     try testing.expectEqual(max_devices, ctx.devices.count());
     try testing.expectEqualStrings("on", ctx.findDevice("dev0").?.state);
+}
+
+test "power migration requires activation for simulated drivers" {
+    const a = testing.allocator;
+    var cfg = Config.init(a);
+    defer cfg.deinit();
+    var ctx = PowerCtx.init(a, null);
+    defer ctx.deinit();
+    for ([_][]const u8{ "tplink_smartplug", "homeseer", "homeassistant", "loxonev1", "smartthings", "hue", "rf", "mqtt", "uhubctl", "klipper_device" }) |kind| {
+        const section = try a.print("[power {s}]\ntype: {s}\ninitial_state: on\n", .{ kind, kind });
+        defer a.free(section);
+        try cfg.parseString(section);
+    }
+    try ctx.configure(&cfg);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var devices = ctx.devices.valueIterator();
+    while (devices.next()) |dev| {
+        try testing.expectEqualStrings("error", dev.state);
+        try testing.expectError(error.DeviceRequestFailed, ctx.processDevice(dev.name, "on", true, arena.allocator()));
+    }
 }

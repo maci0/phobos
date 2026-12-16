@@ -1431,6 +1431,7 @@ pub const App = struct {
         if (cfg.hasSection("mqtt")) self.applyMqttConfig(aio, cfg) catch |err|
             std.log.warn("invalid [mqtt] config: {}, MQTT disabled", .{err});
 
+        self.power_ctx.links = .{ .klippy = self.klippy_ctx, .mqtt = self.mqtt_ctx, .datadir = self.datadir, .home = self.mqtt_ctx.home_directory };
         try self.power_ctx.configure(cfg);
         try self.button_ctx.configure(cfg);
 

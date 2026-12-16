@@ -39,7 +39,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]co
     return .{ .arena = arena, .username = username, .password = password };
 }
 
-fn render(a: std.mem.Allocator, source: []const u8, globals: std.json.ObjectMap) ![]const u8 {
+pub fn render(a: std.mem.Allocator, source: []const u8, globals: std.json.ObjectMap) ![]const u8 {
     var template = try Template.init(a, source);
     defer template.deinit();
     return std.mem.trim(u8, try template.renderText(a, globals, null), &std.ascii.whitespace);
@@ -71,7 +71,7 @@ fn optionalFile(a: std.mem.Allocator, io: std.Io, path: []const u8) !?[]const u8
     return try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(max_credential_file));
 }
 
-fn loadSecrets(a: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]const u8, override: ?[]const u8) !std.json.Value {
+pub fn loadSecrets(a: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]const u8, override: ?[]const u8) !std.json.Value {
     const default_path = try std.Io.Dir.path.join(a, &.{ datadir, "moonraker.secrets" });
     const bytes = (try optionalFile(a, io, default_path)) orelse if (override) |path|
         (try optionalFile(a, io, try expandPath(a, path, home))) orelse return .{ .object = .empty }
