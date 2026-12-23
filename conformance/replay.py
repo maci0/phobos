@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -402,6 +403,16 @@ def _extract_method(req: dict) -> str:
     return path.lstrip("/").replace("/", ".")
 
 
+def require_free_port(port: int) -> None:
+    """Refuse a port that another process serves: it would answer instead."""
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as err:
+            raise RuntimeError(f"port {port} is not available: {err}") from err
+
+
 # ===========================================================================
 # Phobos process management
 # ===========================================================================
@@ -437,6 +448,7 @@ class PhobosRunner:
             f"provider: none\n"
         )
 
+        require_free_port(self.port)
         proc = self.proc = subprocess.Popen(
             [str(self.binary), "-c", str(cfg_path), "-d", str(data_path)],
             stdout=subprocess.DEVNULL,
@@ -446,12 +458,9 @@ class PhobosRunner:
         # Wait for phobos to accept connections.
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            # Another process may own the port, so a connection alone does not
-            # prove that this phobos is the one answering.
             if proc.poll() is not None:
                 raise RuntimeError(f"phobos exited with status {proc.returncode}")
             try:
-                import socket
                 s = socket.create_connection(("127.0.0.1", self.port), timeout=1)
                 s.close()
                 break

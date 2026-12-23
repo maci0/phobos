@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,16 @@ gcode_store_size: 0
 """
 
 
+def require_free_port(port: int) -> None:
+    """Refuse a port that another process serves: it would answer instead."""
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as err:
+            raise RuntimeError(f"port {port} is not available: {err}") from err
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -125,6 +136,7 @@ class OracleCapture:
                 "vendor/moonraker) or set MOONRAKER_PYTHON to an existing "
                 "Moonraker environment."
             )
+        require_free_port(self.port)
         self.proc = subprocess.Popen(
             [
                 moonraker_python,
@@ -158,7 +170,6 @@ class OracleCapture:
         httpx, _ws = _require_deps()
         assert self.proc is not None
         while time.monotonic() < deadline:
-            # Another process may own the port and answer in its place.
             if self.proc.poll() is not None:
                 raise RuntimeError(
                     f"Moonraker exited with status {self.proc.returncode}")
