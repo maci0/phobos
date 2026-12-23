@@ -48,7 +48,7 @@ curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1
 printf '%s  %s\n' "$checksum" "$tmp/$archive" | sha256_check
 # GNU tar takes --no-same-owner/--no-same-permissions; BSD tar (macOS)
 # extracts without them by default for non-root users.
-if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+if [[ $(tar --version 2>/dev/null) == *'GNU tar'* ]]; then
     tar --no-same-owner --no-same-permissions -xzf "$tmp/$archive" -C "$tmp"
 else
     tar -xzf "$tmp/$archive" -C "$tmp"

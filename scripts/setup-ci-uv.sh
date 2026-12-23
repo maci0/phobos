@@ -53,7 +53,7 @@ if [[ ! -x "$toolchain/uv" || $("$toolchain/uv" --version 2>/dev/null) != "uv $v
     printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >&2
     # GNU tar takes --no-same-owner/--no-same-permissions; BSD tar (macOS)
     # extracts without them by default for non-root users.
-    if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+    if [[ $(tar --version 2>/dev/null) == *'GNU tar'* ]]; then
         tar --no-same-owner --no-same-permissions -xzf "$directory/$archive" -C "$directory"
     else
         tar -xzf "$directory/$archive" -C "$directory"

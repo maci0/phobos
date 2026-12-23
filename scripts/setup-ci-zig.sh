@@ -61,7 +61,7 @@ if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1
     rm -rf -- "$toolchain"
     # GNU tar takes --no-same-owner/--no-same-permissions; BSD tar
     # (macOS) extracts without them by default for non-root users.
-    if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+    if [[ $(tar --version 2>/dev/null) == *'GNU tar'* ]]; then
         tar --no-same-owner --no-same-permissions -xJf "$directory/$archive" -C "$directory"
     else
         tar -xJf "$directory/$archive" -C "$directory"
