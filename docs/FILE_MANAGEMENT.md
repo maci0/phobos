@@ -87,8 +87,9 @@ coalesce before notification; `.thumbs`,
 overflow, a full pending table or an externally replaced root, the watches are
 rebuilt and clients get `root_update`. When that fails, for example with more
 than 512 directories, observation stops with a warning until restart and API
-mutation notifications resume. Shutdown cancels and joins the observer before
-freeing roots or connection state.
+mutation notifications resume. A tree already over a bound at startup is served
+without observation, also with a warning. Shutdown cancels and joins the
+observer before freeing roots or connection state.
 
 Inotify requires a kernel built with `CONFIG_INOTIFY_USER`. On kernels without
 it, select `none`; selecting `inotify` fails startup with `ObserverUnavailable`.

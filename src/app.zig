@@ -297,7 +297,10 @@ fn powerServiceAction(ctx: *anyopaque, alloc: std.mem.Allocator, action: []const
 
 fn powerServiceValidate(ctx: *anyopaque, alloc: std.mem.Allocator, name: []const u8) !void {
     const app: *App = @ptrCast(@alignCast(ctx));
-    try app.machine_ctx.validateBoundService(alloc, name);
+    app.machine_ctx.validateBoundService(alloc, name) catch |err| {
+        std.log.warn("bound service '{s}' cannot be used: {s}", .{ name, @errorName(err) });
+        return err;
+    };
 }
 
 fn powerFirmwareRestart(ctx: *anyopaque, alloc: std.mem.Allocator) !void {

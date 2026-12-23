@@ -907,6 +907,15 @@ fn stdoutIsPipe() bool {
     return st.mode & std.c.S.IFMT == std.c.S.IFIFO;
 }
 
+/// A tree over the observer's bounds is served without watching it. A kernel
+/// without inotify still fails startup.
+fn startObserver(files: *file_manager.FileCtx) !void {
+    files.startObserver() catch |err| switch (err) {
+        error.ObserverWatchLimit, error.ObserverPathLimit => std.log.warn("file changes made outside phobos are not reported: {s}; exclude directories or set [file_manager] file_system_observer: none", .{@errorName(err)}),
+        else => return err,
+    };
+}
+
 fn run(init: std.process.Init, cli: *const Cli) !void {
     const alloc = init.gpa;
     var threaded = listener.initThreaded(alloc, init.minimal.environ);
@@ -945,7 +954,9 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     var srv = server_app.httpServer(aio);
     try server_app.analysis_ctx.start(aio, startup.host, startup.port);
     // Validate bindings before any initial power state can start a service.
-    try server_app.power_ctx.validateBoundServices(alloc);
+    // Moonraker marks the power component failed here and keeps serving.
+    server_app.power_ctx.validateBoundServices(alloc) catch |err|
+        std.log.warn("[power] service bindings are invalid: {s}", .{@errorName(err)});
     server_app.core.run(aio, @import("components/power.zig").PowerCtx.applyInitialStates, .{server_app.power_ctx});
     try server_app.power_ctx.startTimerWorker();
     try server_app.button_ctx.start(aio);
@@ -958,7 +969,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     try server_app.klippy_ctx.start();
     try server_app.data_store_ctx.startSampler();
     try server_app.sensor_ctx.startSampler();
-    try server_app.file_ctx.startObserver();
+    try startObserver(server_app.file_ctx);
     try server_app.announcements_ctx.startWorkers();
     try server_app.update_ctx.startAutoRefresh();
     // Moonraker fetches announcements at startup; the refresh worker first
@@ -1982,6 +1993,47 @@ test "fuzz startup rejects malformed config without leaking its partial parser" 
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "startup serves a tree with more directories than the observer can watch" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var name: [16]u8 = undefined;
+    for (0..file_observer.max_watches) |index| try tmp.dir.createDir(io, try std.mem.print(&name, "dir-{d}", .{index}), .default_dir);
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const roots = [_]@import("components/file_roots.zig").Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    var files: file_manager.FileCtx = .{ .gpa = std.testing.allocator, .roots = &roots, .bus = null, .io = io };
+    defer files.deinit();
+    try startObserver(&files);
+    try std.testing.expect(files.observer == null);
+    try tmp.dir.deleteDir(io, "dir-0");
+    try startObserver(&files);
+    try std.testing.expect(files.observer != null);
+    files.stopObserver();
+    files.io = null;
+    try std.testing.expectError(error.NotReady, startObserver(&files));
+}
+
+test "fuzz startObserver: small trees are always watched" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var name: [8]u8 = undefined;
+            for (0..smith.valueRangeAtMostWithHash(u8, 0, 8, 0)) |index| try tmp.dir.createDir(io, try std.mem.print(&name, "{d}", .{index}), .default_dir);
+            const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+            defer std.testing.allocator.free(path);
+            const roots = [_]@import("components/file_roots.zig").Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+            var files: file_manager.FileCtx = .{ .gpa = std.testing.allocator, .roots = &roots, .bus = null, .io = io };
+            defer files.deinit();
+            defer files.stopObserver();
+            try startObserver(&files);
+            try std.testing.expect(files.observer != null);
+        }
+    }.run, .{});
 }
 
 test "startup releases every partial configuration on allocation failure" {
