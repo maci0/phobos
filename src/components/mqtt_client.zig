@@ -364,9 +364,12 @@ pub const MqttClient = struct {
     }
 
     /// Interrupt transport reads and writes from another thread. Call this
-    /// before joining the reader thread.
+    /// before joining the reader thread. A cancellation request must not skip
+    /// the shutdown: the reader would never return to its joiner.
     pub fn shutdownRecv(self: *MqttClient) void {
         self.cancelPending();
+        const previous = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(previous);
         self.stream.shutdown(self.io, .both) catch {};
     }
 
@@ -800,6 +803,28 @@ test "a broker that stops reading fails an untimed publish at the write timeout"
     try publish.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expectEqual(error.WriteFailed, publish.failure.?);
     try testing.expectError(error.Disconnected, client.subscribe("topic", 0));
+}
+
+test "shutdownRecv closes the socket when its task has a pending cancellation" {
+    const io = testing.io;
+    var broker: AckBroker = .{ .io = io, .server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{}), .protocol = .v311, .mode = .stop_reading };
+    defer broker.server.deinit(io);
+    var peer = try io.concurrent(AckBroker.run, .{&broker});
+    defer peer.cancel(io) catch {};
+    var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "shutdown" });
+    defer client.deinit();
+    const Closer = struct {
+        fn run(c: *MqttClient) void {
+            // Consume the request, then re-arm it for the shutdown itself.
+            Io.sleep(c.io, .fromSeconds(5), .awake) catch c.io.recancel();
+            c.shutdownRecv();
+        }
+    };
+    var closer = try io.concurrent(Closer.run, .{&client});
+    closer.cancel(io);
+    var bounded: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } } };
+    client.rdr.io = bounded.io();
+    try testing.expectError(error.EndOfStream, client.readOne());
 }
 
 test "cancelPending releases an unlimited publish wait and cancellation retires ids" {
