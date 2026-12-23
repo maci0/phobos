@@ -16,7 +16,7 @@ pub fn wallSecondsInt(io: Io) i64 {
     return Io.Clock.real.now(io).toSeconds();
 }
 
-/// Seconds on the awake (monotonic, suspend-inclusive) clock.
+/// Seconds on the awake (monotonic, stopped during suspend) clock.
 pub fn monotonicSeconds(io: Io) f64 {
     return seconds(io, .awake);
 }

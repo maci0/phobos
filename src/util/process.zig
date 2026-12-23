@@ -1,21 +1,15 @@
 //! Child-process deadlines include termination after the output pipes close.
 //!
 //! Children run in their own process group (`pgid: 0` at spawn). On
-//! timeout or cancellation the whole group is signalled (TERM, then KILL
-//! after a short grace), so grandchildren spawned by the child — e.g. a
-//! shell script's `sleep` or a pipeline stage — are not orphaned holding
-//! the output pipes open. `std.process.run`/`Child.kill` signals only the
+//! timeout or cancellation the whole group is killed, so grandchildren
+//! spawned by the child (a shell script's `sleep`, a pipeline stage) are
+//! not orphaned holding the output pipes open. `std.process.run`/`Child.kill` signals only the
 //! direct pid, which leaves those grandchildren behind.
 
 const builtin = @import("builtin");
 const std = @import("std");
 
 const group_capable = builtin.os.tag != .windows;
-
-fn signalGroup(pid: std.posix.pid_t, sig: std.posix.SIG) void {
-    if (!group_capable) return;
-    _ = std.posix.kill(-pid, sig) catch {};
-}
 
 /// Caller owns stdout and stderr. Cancellation kills and reaps the child
 /// (and its process group).
@@ -47,9 +41,8 @@ pub fn run(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOptions
 }
 
 /// `std.process.run` equivalent that spawns in a new process group and,
-/// on any exit path, kills the group before reaping (normal completion
-/// signals a group whose leader already exited but whose grandchildren
-/// may still hold the pipes: they get TERM, then the leader is waited).
+/// on any exit path, kills the group (after a normal completion that
+/// reaches only grandchildren that outlived the leader).
 fn runGroup(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOptions) !std.process.RunResult {
     var child = try std.process.spawn(io, .{
         .exe = options.exe,
@@ -104,8 +97,8 @@ fn runGroup(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOption
     };
 }
 
-/// Terminate the child's process group, escalating TERM -> KILL, then
-/// reap via `child.kill` (no-op if already waited). Best-effort: group
+/// Kill the child's process group without a grace period, then reap via
+/// `child.kill` (no-op if already waited). Best-effort: group
 /// signalling is unavailable on Windows, where `child.kill` alone applies.
 /// Exported for callers that spawn directly (e.g. machine's password
 /// check) and must not orphan grandchildren the way a leader-only
@@ -115,8 +108,7 @@ pub fn killGroup(io: std.Io, child: *std.process.Child, pid: std.posix.pid_t) vo
         child.kill(io);
         return;
     }
-    signalGroup(pid, .TERM);
-    signalGroup(pid, .KILL);
+    std.posix.kill(-pid, .KILL) catch {};
     child.kill(io);
 }
 
