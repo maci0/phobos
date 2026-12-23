@@ -49,7 +49,10 @@ pub const PrintConfig = struct {
     }
 
     fn gcodeFile(self: PrintConfig, rel: []const u8) !bool {
-        if (rel.len == 0 or std.mem.find(u8, rel, "..") != null or std.mem.findScalar(u8, rel, '/') != null) return false;
+        if (rel.len == 0) return false;
+        // Only decides which name Klipper gets, but never probe outside gcodes.
+        var parts = std.mem.splitScalar(u8, rel, '/');
+        while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
         const io = self.io orelse return false;
         var dir = std.Io.Dir.cwd().openDir(io, self.gcodes, .{}) catch return false;
         defer dir.close(io);
@@ -134,6 +137,13 @@ test "a packaged Forge-X start prints the extracted gcode" {
     const extracted = try config.printFilename(alloc, "bracket.gcode.3mf");
     defer if (extracted.ptr != "bracket.gcode.3mf".ptr) alloc.free(extracted);
     try std.testing.expectEqualStrings("bracket.gcode", extracted);
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/v1..2.gcode", .data = "; extracted\n" });
+    const nested = try config.printFilename(alloc, "/sub/v1..2.gcode.3mf");
+    defer if (nested.ptr != "/sub/v1..2.gcode.3mf".ptr) alloc.free(nested);
+    try std.testing.expectEqualStrings("sub/v1..2.gcode", nested);
+    const outside = try config.printFilename(alloc, "sub/../../bracket.gcode.3mf");
+    try std.testing.expectEqualStrings("sub/../../bracket.gcode.3mf", outside);
     const plain = try config.printFilename(alloc, "bracket.gcode");
     try std.testing.expectEqualStrings("bracket.gcode", plain);
     const missing = try config.printFilename(alloc, "other.gcode.3mf");
