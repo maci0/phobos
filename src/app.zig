@@ -476,6 +476,9 @@ fn canonicalPath(alloc: std.mem.Allocator, aio: std.Io, path: []u8) ![]u8 {
     return resolved;
 }
 
+/// config, logs, gcodes, config_examples, docs, timelapse and timelapse_frames.
+const max_file_roots = 7;
+
 /// SQLite is Moonraker database-compatible; file uses atomic-rename JSON.
 pub const StoreBackend = enum {
     sqlite,
@@ -564,7 +567,12 @@ pub const App = struct {
     /// Moonraker `.moonraker.uuid` (32 hex chars). Owned when `instance_uuid_owned`.
     instance_uuid: []u8 = &.{},
     instance_uuid_owned: bool = false,
+    /// Read off Core by file downloads and uploads. A published array or path
+    /// is therefore never freed or rewritten before deinit: `roots_arena` owns
+    /// them, the array has room for `max_file_roots`, and a changed path goes
+    /// into a copy.
     file_roots: []FileRoot,
+    roots_arena: std.heap.ArenaAllocator,
     /// Owns the active DataStore backend (SQLite or atomic-rename file).
     db_store: StoreHolder,
     /// Parsed configuration. Null when no file was loaded; owned until deinit.
@@ -846,19 +854,16 @@ pub const App = struct {
             .{ .name = "logs", .full = false },
             .{ .name = "gcodes", .full = true },
         };
-        const file_roots = try alloc.alloc(FileRoot, root_specs.len);
-        errdefer alloc.free(file_roots);
-        var roots_initialized: usize = 0;
-        errdefer for (file_roots[0..roots_initialized]) |r| alloc.free(r.path);
-        for (root_specs, 0..) |spec, i| {
-            const p = try std.Io.Dir.path.join(alloc, &.{ datadir, spec.name });
-            errdefer alloc.free(p);
+        var roots_arena: std.heap.ArenaAllocator = .init(alloc);
+        errdefer roots_arena.deinit();
+        const file_roots = (try roots_arena.allocator().alloc(FileRoot, max_file_roots))[0..root_specs.len];
+        for (root_specs, file_roots) |spec, *root| {
+            const p = try std.Io.Dir.path.join(roots_arena.allocator(), &.{ datadir, spec.name });
             var root_dir = try std.Io.Dir.cwd().createDirPathOpen(aio, p, .{});
             root_dir.close(aio);
             // Forge-x points printer_data/{config,logs,gcodes} at /opt/config,
             // /data/logFiles, and /data. Moonraker reports the symlink target.
-            file_roots[i] = .{ .name = spec.name, .path = try canonicalPath(alloc, aio, p), .full_access = spec.full };
-            roots_initialized += 1;
+            root.* = .{ .name = spec.name, .path = try canonicalPath(roots_arena.allocator(), aio, p), .full_access = spec.full };
         }
 
         const file_ctx = try alloc.create(FileCtx);
@@ -1018,6 +1023,7 @@ pub const App = struct {
             .datadir = datadir,
             .temp_datadir = data_path == null,
             .file_roots = file_roots,
+            .roots_arena = roots_arena,
             .db_store = db_store,
         };
 
@@ -1746,8 +1752,7 @@ pub const App = struct {
         self.alloc.destroy(self.auth_ctx);
         self.extensions_ctx.deinit();
         self.alloc.destroy(self.extensions_ctx);
-        for (self.file_roots) |r| self.alloc.free(r.path);
-        self.alloc.free(self.file_roots);
+        self.roots_arena.deinit();
         if (self.instance_uuid_owned) self.alloc.free(self.instance_uuid);
         self.file_ctx.deinit(); // frees the metadata cache
         self.alloc.destroy(self.file_ctx);
@@ -2056,46 +2061,41 @@ pub const App = struct {
     }
 
     fn addReadRoot(self: *App, io: std.Io, name: []const u8, parent: []const u8, child: []const u8) void {
-        const path = std.Io.Dir.path.join(self.alloc, &.{ parent, child }) catch return;
-        var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch {
-            self.alloc.free(path);
-            return;
-        };
+        const joined = std.Io.Dir.path.join(self.alloc, &.{ parent, child }) catch return;
+        defer self.alloc.free(joined);
+        var dir = std.Io.Dir.cwd().openDir(io, joined, .{}) catch return;
         dir.close(io);
-        for (self.file_roots) |*r| {
-            if (!std.mem.eql(u8, r.name, name)) continue;
-            if (std.mem.eql(u8, r.path, path)) {
-                self.alloc.free(path);
-                return;
-            }
-            self.alloc.free(r.path);
-            r.path = path;
-            r.full_access = false;
-            self.file_ctx.roots = self.file_roots;
-            self.file_ctx.observeRoot(name);
-            return;
-        }
-        const grown = self.alloc.realloc(self.file_roots, self.file_roots.len + 1) catch {
-            self.alloc.free(path);
-            return;
-        };
-        grown[grown.len - 1] = .{ .name = name, .path = path, .full_access = false };
-        self.file_roots = grown;
-        self.file_ctx.roots = grown;
+        const index = for (self.file_roots, 0..) |r, i| {
+            if (std.mem.eql(u8, r.name, name)) break i;
+        } else self.file_roots.len;
+        const arena = self.roots_arena.allocator();
+        if (index < self.file_roots.len) {
+            if (std.mem.eql(u8, self.file_roots[index].path, joined)) return;
+            const copy = arena.alloc(FileRoot, max_file_roots) catch return;
+            @memcpy(copy[0..self.file_roots.len], self.file_roots);
+            copy[index].path = arena.dupe(u8, joined) catch return;
+            self.publishRoots(copy[0..self.file_roots.len]);
+        } else self.appendRoot(name, joined, false) catch return;
         self.file_ctx.observeRoot(name);
-        self.syncRegisteredDirectories();
     }
 
     fn addTimelapseRoots(self: *App) !void {
-        const output = try self.alloc.dupe(u8, self.timelapse_ctx.output_path);
-        errdefer self.alloc.free(output);
-        const frames = try self.alloc.dupe(u8, self.timelapse_ctx.frame_path);
-        errdefer self.alloc.free(frames);
-        const grown = try self.alloc.realloc(self.file_roots, self.file_roots.len + 2);
-        grown[grown.len - 2] = .{ .name = "timelapse", .path = output, .full_access = true };
-        grown[grown.len - 1] = .{ .name = "timelapse_frames", .path = frames, .full_access = false };
-        self.file_roots = grown;
-        self.file_ctx.roots = grown;
+        try self.appendRoot("timelapse", self.timelapse_ctx.output_path, true);
+        try self.appendRoot("timelapse_frames", self.timelapse_ctx.frame_path, false);
+    }
+
+    /// Add one root in the spare capacity. `name` is a literal; `path` is copied.
+    fn appendRoot(self: *App, name: []const u8, path: []const u8, full_access: bool) !void {
+        const count = self.file_roots.len;
+        if (count == max_file_roots) return error.TooManyFileRoots;
+        const grown = self.file_roots.ptr[0 .. count + 1];
+        grown[count] = .{ .name = name, .path = try self.roots_arena.allocator().dupe(u8, path), .full_access = full_access };
+        self.publishRoots(grown);
+    }
+
+    fn publishRoots(self: *App, roots: []FileRoot) void {
+        self.file_roots = roots;
+        self.file_ctx.roots = roots;
         self.syncRegisteredDirectories();
     }
 
@@ -3685,6 +3685,35 @@ test "registerKlipperRoots adds config_examples and docs when those directories 
     app.registerKlipperRoots("/no/such/klipper");
     app.registerKlipperRoots("/no/such/klipper/../etc");
     try std.testing.expectEqual(@as(usize, 5), app.file_roots.len);
+}
+
+test "file roots held by a request stay valid while Klippy adds and moves roots" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "one/config", "one/docs", "two/config", "two/docs" }) |dir| try tmp.dir.createDirPath(io, dir);
+    const one = try tmp.dir.realPathFileAlloc(io, "one", alloc);
+    defer alloc.free(one);
+    const two = try tmp.dir.realPathFileAlloc(io, "two", alloc);
+    defer alloc.free(two);
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    app.file_ctx.setIo(io);
+    const initial = app.file_ctx.roots;
+    app.registerKlipperRoots(one);
+    const before = app.file_ctx.roots;
+    const examples = app.file_ctx.findRoot("config_examples").?;
+    app.registerKlipperRoots(two);
+    try std.testing.expectEqualStrings("config", initial[0].name);
+    try std.testing.expectEqual(@as(usize, 5), before.len);
+    try std.testing.expect(std.mem.endsWith(u8, before[3].path, "one/config"));
+    try std.testing.expect(std.mem.endsWith(u8, examples.path, "one/config"));
+    try std.testing.expect(std.mem.endsWith(u8, app.file_ctx.findRoot("config_examples").?.path, "two/config"));
+    try std.testing.expect(std.mem.endsWith(u8, app.file_ctx.findRoot("docs").?.path, "two/docs"));
+    try app.addTimelapseRoots();
+    try std.testing.expectEqual(@as(usize, max_file_roots), app.file_roots.len);
+    try std.testing.expectError(error.TooManyFileRoots, app.appendRoot("extra", "/x", false));
 }
 
 test "setConfig parses [sensor <name>] and wires topic + state_response_template" {
