@@ -1,4 +1,4 @@
-//! access.* (authorization) API component — Moonraker-compatible.
+//! access.* (authorization) API component, Moonraker-compatible.
 //!
 //! Reference: `vendor/moonraker/moonraker/components/authorization.py`.
 //!
@@ -32,7 +32,7 @@
 //!   `base64url(header) "." base64url(payload)`; the Ed25519 signature over that
 //!   message is base64url-appended. The Ed25519 secret is stored as a 64-char
 //!   hex of the 32-byte seed (libnacl Signer.hex_seed()); we reconstruct the
-//!   keypair with KeyPair.generateDeterministic(seed) — standard, interchangeable
+//!   keypair with KeyPair.generateDeterministic(seed): standard, interchangeable
 //!   with libnacl.
 //!
 //! API key (authorization.py): uuid4().hex (32 lowercase hex chars), stored in
@@ -428,7 +428,7 @@ pub const User = struct {
     ///
     /// Secret-bearing fields (the pbkdf2/api-key digest in `password`, its
     /// `salt`, and the Ed25519 `jwt_secret` seed) are wiped before release so
-    /// the material does not linger in freed heap — this also makes account
+    /// the material does not linger in freed heap; this also makes account
     /// deletion a true erasure of the secret, not just a logical unlink.
     fn freeValues(self: *User, alloc: std.mem.Allocator) void {
         std.crypto.secureZero(u8, @constCast(self.password));
@@ -1221,8 +1221,8 @@ fn loginOrCreate(
     if (new_user) {
         // Account creation mints a full credential (and a PBKDF2 hash);
         // throttle it per IP (username bucket would be fresh per name)
-        // so a caller who can reach creation at all — today only a
-        // privileged principal — cannot mint accounts unboundedly, and
+        // so a caller who can reach creation at all (today only a
+        // privileged principal) cannot mint accounts unboundedly, and
         // the per-IP bucket is shared with failed logins.
         if (remote_ip) |ip| {
             if (ipThrottled(c, ip, nowSecondsInt(c.io))) return error.TooManyAttempts;
@@ -1358,7 +1358,7 @@ fn issueTokens(
     return .{ .object = obj };
 }
 
-// --- Handlers — opaque-ctx entry points (registry signature) ---
+// --- Handlers: opaque-ctx entry points (registry signature) ---
 
 fn ctxOf(ptr: *anyopaque) *AuthCtx {
     return @ptrCast(@alignCast(ptr));
@@ -1620,8 +1620,8 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 }
 
 /// GET /access/oneshot_token → mint a single-use token bound to the caller IP.
-/// The token authenticates its bearer as the minter's principal, so — like
-/// the API key — only the reserved principals may mint one. A regular user
+/// The token authenticates its bearer as the minter's principal, so, like
+/// the API key, only the reserved principals may mint one. A regular user
 /// must not be able to mint a token bound to their own name and present it
 /// where the reserved identity is required. Unlike the sibling admin
 /// handlers, an absent identity is also rejected: a network caller always
@@ -1692,7 +1692,7 @@ fn jwtKid(alloc: std.mem.Allocator, token: []const u8) ?[]const u8 {
     return jsonStr(header.value, "kid");
 }
 
-// --- authenticateRequest — backs the transport auth hook ---
+// --- authenticateRequest: backs the transport auth hook ---
 
 pub const AuthOutcome = union(enum) {
     /// Authenticated as this username (static, or in the request allocator).

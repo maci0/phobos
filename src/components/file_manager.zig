@@ -1,4 +1,4 @@
-//! server.files.* (file_manager) API component — Moonraker-compatible file
+//! server.files.* (file_manager) API component: Moonraker-compatible file
 //! management endpoints.
 //!
 //! Mirrors the endpoints registered in
@@ -632,7 +632,7 @@ pub const Resolved = struct {
                     // fsync the new entry into its parent so a file later
                     // published inside it (callers sync this directory,
                     // not its ancestors) cannot lose its whole path in a
-                    // power loss — the directory entry must be durable
+                    // power loss: the directory entry must be durable
                     // before anything beneath it is acknowledged.
                     try dir_sync.syncHandle(dir, io);
                     break :blk try dir.openDir(io, part, .{ .follow_symlinks = false });
@@ -1305,7 +1305,7 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     // The loaded-file guard applies to both rmdir flavors: an empty
     // directory holding the active print's file is impossible, but the
     // check must not depend on the same `force` flag that selects
-    // recursive deletion — a guard skipped on one entry point is a guard
+    // recursive deletion: a guard skipped on one entry point is a guard
     // the other entry point can be used to bypass.
     try ctx.checkInUse(resolved, true);
     var parent = resolved.parent(io, alloc, .{}) catch |err| return accessError(err);

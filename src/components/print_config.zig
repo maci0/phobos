@@ -174,7 +174,7 @@ test "fuzz print filename sanitizer escapes backslashes before quotes" {
             const sanitized = try sanitizePrintFilename(alloc, &bytes);
             defer alloc.free(sanitized);
             // Pair assertion: unescaping sanitized must reproduce the input
-            // minus one leading slash — a quote-escape-order bug breaks this
+            // minus one leading slash; a quote-escape-order bug breaks this
             // even when the output still looks plausible.
             const stripped = if (std.mem.startsWith(u8, &bytes, "/")) bytes[1..] else &bytes;
             var roundtrip: [128]u8 = undefined;

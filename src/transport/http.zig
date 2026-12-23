@@ -1,9 +1,9 @@
 //! HTTP transport over `std.http.Server` (driven on top of an `std.Io.net`
-//! stream — no hand-rolled HTTP).
+//! stream).
 //!
 //! A single `Registry` + `Dispatcher` back both transports:
 //!   * REST: look up the route by (method, path), authenticate, run the
-//!     handler under the serialized `Core`, then respond — wrapping the result
+//!     handler under the serialized `Core`, then respond, wrapping the result
 //!     as `{"result": <r>}` unless the endpoint sets `wrap_result = false`.
 //!   * JSON-RPC: `POST /server/jsonrpc` authenticates like Moonraker's
 //!     `RPCHandler` (auth optional for the request, enforced per method) and
@@ -49,7 +49,7 @@ pub const default_max_websocket_connections = 50;
 /// 60 s is the conventional head deadline (nginx `client_header_timeout`
 /// default) and far above any real client's head time. Operators may raise it
 /// via `[server] http_header_timeout` (seconds, 1..3600; a present-but-
-/// out-of-range value fails startup — see `App.setParsedConfig`).
+/// out-of-range value fails startup; see `App.setParsedConfig`).
 pub const default_http_header_timeout: Io.Duration = .fromSeconds(60);
 
 /// Default idle timeout for one HTTP request body read: each underlying
@@ -104,7 +104,7 @@ pub const Response = struct {
     /// `allow`. Null on every other response.
     retry_after: ?[]const u8 = null,
     /// When set, the transport streams this file from disk in fixed-size chunks
-    /// instead of sending `body` — so large gcode downloads use constant memory
+    /// instead of sending `body`, so large gcode downloads use constant memory
     /// rather than buffering the whole file in the request arena. `body` is
     /// ignored when this is non-null.
     file_request: ?file_manager.Resolved = null,
@@ -177,7 +177,7 @@ pub const HttpCreds = struct {
     if_modified_since: ?[]const u8 = null,
 };
 
-/// Shared dispatch trampoline (see jsonrpc.callHandlerTramp) — one definition
+/// Shared dispatch trampoline (see jsonrpc.callHandlerTramp): one definition
 /// for both transports.
 const callHandler = jsonrpc.callHandlerTramp;
 
@@ -781,7 +781,7 @@ fn writeLogSafe(w: *std.Io.Writer, s: []const u8) !void {
 
 /// Redact `access_token`/`token` query values in a request target before it
 /// reaches the access log; a printed token is a reusable credential until
-/// expiry (access) — oneshot tokens are single-use but still secret.
+/// expiry (access); oneshot tokens are single-use but still secret.
 fn writeLogTarget(w: *std.Io.Writer, target: []const u8) !void {
     const q = std.mem.findScalar(u8, target, '?') orelse {
         try writeLogSafe(w, target);
@@ -1029,7 +1029,7 @@ fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[
 }
 
 /// Parsed single `Range: bytes=` request: `.satisfiable(start, end_incl)`,
-/// `.unsatisfiable` (416), or `.ignore` (serve the full body with 200 —
+/// `.unsatisfiable` (416), or `.ignore` (serve the full body with 200:
 /// other units, multi-range sets, and malformed values; RFC 9110 §14.2
 /// permits ignoring a Range header entirely).
 const ByteRange = union(enum) {
@@ -1480,14 +1480,14 @@ fn handleFileServe(
 
     // GET: resolve the path and hand it to the transport to stream from disk in
     // fixed-size chunks (constant memory), rather than buffering the whole file
-    // in the request arena — large gcode files would otherwise spike RSS by their
+    // in the request arena: large gcode files would otherwise spike RSS by their
     // full size. The streamed body is HTTP-only (serveConnInner); non-streaming
     // consumers of the Response (tests / INTERNAL transport) see an empty body.
     const resolved = file_manager.resolveRequestPath(fctx, alloc, request_path) catch |err| {
         return fileErrResponse(alloc, err);
     };
     // Verify the file exists here so the 404 is correct for ALL consumers, not
-    // only the streaming HTTP path (which opens it again — a tiny benign re-open).
+    // only the streaming HTTP path (which opens it again).
     const probe = resolved.openFile(srv.io, alloc) catch |err| {
         if (err == error.Forbidden or err == error.InvalidParams) return fileErrResponse(alloc, err);
         return errorResponse(alloc, .not_found, "File not found");
@@ -1535,7 +1535,7 @@ const UploadStreamError = error{ UploadTooLarge, MalformedUpload, WriteFailed };
 
 /// Read from `r` into `out` (or discard, when null) until `sep` is found,
 /// consuming `sep`. Holds back at most `sep.len - 1` bytes between reads, so it
-/// works in bounded memory regardless of the part size (the whole point — a
+/// works in bounded memory regardless of the part size (a
 /// gcode upload streams to disk instead of buffering). Errors if the stream ends
 /// before `sep` (a malformed body).
 fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8, max: usize) UploadStreamError!void {
@@ -1912,7 +1912,7 @@ test "fuzz streamUntilSeparator: arbitrary body + separator never crashes" {
             defer arena.deinit();
             var rdr = std.Io.Reader.fixed(body_buf[0..blen]);
             var out: std.Io.Writer.Allocating = .init(arena.allocator());
-            // Must return one of the typed errors or succeed — never panic, never
+            // Must return one of the typed errors or succeed: never panic, never
             // write past the separator, never over-read.
             _ = streamUntilSeparator(&rdr, &out.writer, sep_buf[0..slen], max_field_bytes) catch {};
         }
@@ -2272,7 +2272,7 @@ test "handleParsed: wrong verb on known path is 405 (exact, pattern, and unsuppo
     const put_unknown = try handleParsed(&srv, .HTTP, null, "/does/not/exist", "", .{}, a);
     try std.testing.expectEqual(std.http.Status.not_found, put_unknown.status);
     // Pattern route with a supported-but-wrong verb: register a DELETE-only
-    // pattern, then GET it — must be 405 via the pattern lookup, not 404.
+    // pattern, then GET it: must be 405 via the pattern lookup, not 404.
     const pat = struct {
         fn f(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
             return .null;

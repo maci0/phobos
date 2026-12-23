@@ -217,7 +217,7 @@ pub fn getConditional(
 
     // Send validators via `extra_headers` (the only tier stdlib emits);
     // when validators are present, do not follow redirects so they can
-    // never leak to a cross-origin target — a 3xx is returned as-is.
+    // never leak to a cross-origin target; a 3xx is returned as-is.
     const has_validator = extra.len != 0;
     var req = try client.request(.GET, uri, .{ .headers = identity_headers, .extra_headers = extra, .keep_alive = false, .redirect_behavior = if (has_validator) .unhandled else @fromBackingInt(3) });
     defer req.deinit();
@@ -254,7 +254,7 @@ pub fn getConditional(
 }
 
 // ===========================================================================
-// Tests — against a local raw-HTTP server double (no gzip; identity body).
+// Tests against a local raw-HTTP server double (no gzip; identity body).
 // ===========================================================================
 
 const testing = std.testing;

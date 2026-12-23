@@ -13,7 +13,7 @@ pub fn initThreaded(alloc: std.mem.Allocator, environ: std.process.Environ) std.
 }
 
 /// A connection handler carrying an opaque context pointer. Used to wire the
-/// HTTP transport (`serveConn`) — which needs the shared server state — into the
+/// HTTP transport (`serveConn`), which needs the shared server state, into the
 /// accept loop without globals.
 pub const CtxHandler = *const fn (ctx: *anyopaque, io: Io, stream: net.Stream) void;
 

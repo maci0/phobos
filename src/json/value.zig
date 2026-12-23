@@ -535,7 +535,7 @@ fn dupeSanitized(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}!
 
 /// Recursively copy a JSON Value into `alloc`, owning all strings/keys, so the
 /// copy is independent of the source's lifetime. Bounded inputs only (callers
-/// that accept untrusted JSON must `exceedsDepth`-guard first — this recurses per
+/// that accept untrusted JSON must `exceedsDepth`-guard first: this recurses per
 /// nesting level like the serializer). Strings/keys are sanitized to valid
 /// UTF-8 (U+FFFD for invalid sequences) so copies never serialize as byte arrays.
 /// Keys that become equal by sanitizing keep the last value, like duplicate
@@ -610,7 +610,7 @@ pub const max_value_depth = 100;
 
 /// True if `v` nests deeper than `max` levels. Recurses at most `max + 1` frames
 /// (early-out on the first over-deep branch), so the check itself can't overflow
-/// the stack on adversarial input — unlike serialization, which would.
+/// the stack on adversarial input, unlike serialization, which would.
 pub fn exceedsDepth(v: std.json.Value, max: usize) bool {
     switch (v) {
         .array => |a| {
@@ -656,7 +656,7 @@ test "fuzz exceedsDepth: never crashes on arbitrary nesting up to a large depth"
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const al = arena.allocator();
-    // 5000-deep — far past max_value_depth; the early-out keeps recursion bounded.
+    // 5000-deep, far past max_value_depth; the early-out keeps recursion bounded.
     var v: std.json.Value = .{ .integer = 1 };
     for (0..5000) |_| {
         var arr: std.json.Array = .init(al);
