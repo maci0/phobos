@@ -1163,6 +1163,12 @@ fn jsonStr(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (v == .string) v.string else null;
 }
 
+/// The object at `key`, or an empty one.
+fn jsonObj(o: std.json.ObjectMap, key: []const u8) std.json.ObjectMap {
+    const v = o.get(key) orelse return .empty;
+    return if (v == .object) v.object else .empty;
+}
+
 fn jsonInt(o: std.json.ObjectMap, key: []const u8) ?i64 {
     const v = o.get(key) orelse return null;
     return switch (v) {
@@ -1176,83 +1182,56 @@ fn jsonInt(o: std.json.ObjectMap, key: []const u8) ?i64 {
 /// network[ifname] = {mac_address, ip_addresses:[{family,address,is_link_local}]}
 /// for UP ethernet links; canbus[ifname] = {tx_queue_len, bitrate, driver} for
 /// CAN links. Mirrors machine.py `_parse_network_interfaces`. Pure given `text`;
-/// returns empty maps on any parse failure. Strings borrow `alloc`.
-fn parseIpAddrJson(alloc: std.mem.Allocator, text: []const u8) NetInfo {
+/// returns empty maps on any parse failure. `alloc` is an arena and owns the result.
+fn parseIpAddrJson(alloc: std.mem.Allocator, text: []const u8) !NetInfo {
     var net: std.json.ObjectMap = .empty;
     var can: std.json.ObjectMap = .empty;
-    const empty: NetInfo = .{ .network = .{ .object = net }, .canbus = .{ .object = can } };
+    const interfaces: []const std.json.Value = if (std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{ .allocate = .alloc_always })) |root|
+        (if (root == .array) root.array.items else &.{})
+    else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => &.{},
+    };
 
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, text, .{}) catch return empty;
-    if (parsed.value != .array) return empty;
-
-    for (parsed.value.array.items) |ifc| {
+    for (interfaces) |ifc| {
         if (ifc != .object) continue;
         const o = ifc.object;
         const name = jsonStr(o, "ifname") orelse continue;
         const link_type = jsonStr(o, "link_type") orelse "";
-
-        // Moonraker gates ALL interfaces on operstate == "UP" (machine.py:677),
-        // including canbus.
-        const operstate = jsonStr(o, "operstate") orelse "";
-        if (!std.mem.eql(u8, operstate, "UP")) continue;
+        // Moonraker gates all interfaces on operstate, CAN included.
+        if (!std.mem.eql(u8, jsonStr(o, "operstate") orelse "", "UP")) continue;
 
         if (std.mem.eql(u8, link_type, "can")) {
+            const info = jsonObj(jsonObj(o, "linkinfo"), "info_data");
             var c: std.json.ObjectMap = .empty;
-            // Real `ip -json` uses `txqlen`, not `txqueuelen` (machine.py:683).
-            c.put(alloc, "tx_queue_len", .{ .integer = jsonInt(o, "txqlen") orelse 0 }) catch continue;
-            // Moonraker reads bitrate from linkinfo.info_data.bittiming.bitrate
-            // (default -1) and driver from linkinfo.info_data.bittiming_const.name
-            // (default "unknown") — machine.py:684-689.
-            var bitrate: i64 = -1;
-            var driver: []const u8 = "unknown";
-            if (o.get("linkinfo")) |li| {
-                if (li == .object) {
-                    if (li.object.get("info_data")) |idv| {
-                        if (idv == .object) {
-                            if (idv.object.get("bittiming")) |bt| {
-                                if (bt == .object) bitrate = jsonInt(bt.object, "bitrate") orelse -1;
-                            }
-                            if (idv.object.get("bittiming_const")) |bc| {
-                                if (bc == .object) driver = jsonStr(bc.object, "name") orelse "unknown";
-                            }
-                        }
-                    }
-                }
-            }
-            c.put(alloc, "bitrate", .{ .integer = bitrate }) catch continue;
-            c.put(alloc, "driver", .{ .string = alloc.dupe(u8, driver) catch "unknown" }) catch continue;
-            can.put(alloc, alloc.dupe(u8, name) catch continue, .{ .object = c }) catch continue;
+            try c.put(alloc, "tx_queue_len", .{ .integer = jsonInt(o, "txqlen") orelse 0 });
+            try c.put(alloc, "bitrate", .{ .integer = jsonInt(jsonObj(info, "bittiming"), "bitrate") orelse -1 });
+            try c.put(alloc, "driver", .{ .string = jsonStr(jsonObj(info, "bittiming_const"), "name") orelse "unknown" });
+            try can.put(alloc, name, .{ .object = c });
             continue;
         }
 
-        // Only UP ethernet links with a MAC appear in `network` (machine.py:691-693).
         if (!std.mem.eql(u8, link_type, "ether")) continue;
-        if (o.get("address") == null) continue;
-
+        const mac = o.get("address") orelse continue;
+        const addresses = o.get("addr_info") orelse continue;
+        if (addresses != .array) continue;
         var ips: std.json.Array = .init(alloc);
-        if (o.get("addr_info")) |ai| {
-            if (ai == .array) {
-                for (ai.array.items) |a| {
-                    if (a != .object) continue;
-                    const fam = jsonStr(a.object, "family") orelse continue;
-                    const local = jsonStr(a.object, "local") orelse continue;
-                    const famname = if (std.mem.eql(u8, fam, "inet")) "ipv4" else if (std.mem.eql(u8, fam, "inet6")) "ipv6" else fam;
-                    // Moonraker uses the authoritative `scope` field (machine.py:699).
-                    const is_ll = std.mem.eql(u8, jsonStr(a.object, "scope") orelse "", "link");
-                    var e: std.json.ObjectMap = .empty;
-                    e.put(alloc, "family", .{ .string = famname }) catch continue;
-                    e.put(alloc, "address", .{ .string = alloc.dupe(u8, local) catch continue }) catch continue;
-                    e.put(alloc, "is_link_local", .{ .bool = is_ll }) catch continue;
-                    ips.append(.{ .object = e }) catch continue;
-                }
-            }
+        for (addresses.array.items) |a| {
+            if (a != .object) continue;
+            const fam = jsonStr(a.object, "family") orelse continue;
+            const local = jsonStr(a.object, "local") orelse continue;
+            const famname = if (std.mem.eql(u8, fam, "inet")) "ipv4" else if (std.mem.eql(u8, fam, "inet6")) "ipv6" else fam;
+            var e: std.json.ObjectMap = .empty;
+            try e.put(alloc, "family", .{ .string = famname });
+            try e.put(alloc, "address", .{ .string = local });
+            try e.put(alloc, "is_link_local", .{ .bool = std.mem.eql(u8, jsonStr(a.object, "scope") orelse "", "link") });
+            try ips.append(.{ .object = e });
         }
-        // Moonraker drops interfaces with no usable addresses (machine.py:704).
         if (ips.items.len == 0) continue;
         var n: std.json.ObjectMap = .empty;
-        n.put(alloc, "mac_address", .{ .string = alloc.dupe(u8, jsonStr(o, "address") orelse "") catch "" }) catch continue;
-        n.put(alloc, "ip_addresses", .{ .array = ips }) catch continue;
-        net.put(alloc, alloc.dupe(u8, name) catch continue, .{ .object = n }) catch continue;
+        try n.put(alloc, "mac_address", .{ .string = if (mac == .string) mac.string else "" });
+        try n.put(alloc, "ip_addresses", .{ .array = ips });
+        try net.put(alloc, name, .{ .object = n });
     }
     return .{ .network = .{ .object = net }, .canbus = .{ .object = can } };
 }
@@ -1260,22 +1239,21 @@ fn parseIpAddrJson(alloc: std.mem.Allocator, text: []const u8) NetInfo {
 /// Run `ip -json -det address` and parse it. Returns empty maps when io is
 /// absent or `ip` is unavailable/failed. Call without Core.
 pub fn buildNetworkInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) NetInfo {
-    const empty: NetInfo = .{ .network = .{ .object = .empty }, .canbus = .{ .object = .empty } };
+    var failure: anyerror = error.EmptyOutput;
     // Forge-X keeps `ip` in /usr/sbin, which is not on a chroot daemon PATH.
-    const tries = [_][]const []const u8{
-        &.{ "ip", "-json", "-det", "address" },
-        &.{ "/usr/sbin/ip", "-json", "-det", "address" },
-        &.{ "/sbin/ip", "-json", "-det", "address" },
-    };
-    for (tries) |argv| {
-        const res = ctx.runCmd(alloc, argv, cmd_timeout_s) catch |err| {
-            std.log.warn("network info probe '{s}' failed: {}", .{ argv[0], err });
+    for ([_][]const u8{ "ip", "/usr/sbin/ip", "/sbin/ip" }) |ip| {
+        const res = ctx.runCmd(alloc, &.{ ip, "-json", "-det", "address" }, cmd_timeout_s) catch |err| {
+            failure = err;
             continue;
         };
         if (res.stdout.len == 0) continue;
-        return parseIpAddrJson(alloc, res.stdout);
+        return parseIpAddrJson(alloc, res.stdout) catch |err| {
+            failure = err;
+            break;
+        };
     }
-    return empty;
+    if (ctx.io != null) std.log.warn("network info unavailable: {s}", .{@errorName(failure)});
+    return .{ .network = .{ .object = .empty }, .canbus = .{ .object = .empty } };
 }
 
 fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
@@ -2367,25 +2345,28 @@ fn buildUsbDevice(io: std.Io, alloc: std.mem.Allocator, base: []const u8, ids_pa
 }
 
 fn enumUsb(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array, ids_path: ?[]const u8) !void {
-    var dir = Dir.cwd().openDir(io, "/sys/bus/usb/devices", .{ .iterate = true }) catch |err| switch (err) {
+    const root = "/sys/bus/usb/devices";
+    const names = sortedEntries(io, alloc, root) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
-    defer dir.close(io);
-    // readdir order is filesystem-defined; sort names so the response
-    // bytes replay identically for a given simulated sysfs tree.
-    var names: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (names.items) |name| alloc.free(name);
-        names.deinit(alloc);
+    for (names) |name| {
+        const base = try std.Io.Dir.path.join(alloc, &.{ root, name });
+        if (try buildUsbDevice(io, alloc, base, ids_path)) |dev| try arr.append(dev);
     }
+}
+
+/// Entry names of the directory `path`. Sorted, because readdir order is
+/// filesystem-defined and the reply must be the same for the same tree.
+/// `alloc` is a request arena.
+fn sortedEntries(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+    var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
     sort_strings.sort(names.items);
-    for (names.items) |name| {
-        const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/bus/usb/devices", name });
-        if (try buildUsbDevice(io, alloc, base, ids_path)) |dev| try arr.append(dev);
-    }
+    return names.items;
 }
 
 /// The sysfs attribute `base/name` as a string, else `default` or null.
@@ -2397,9 +2378,7 @@ fn attrOrDefault(io: std.Io, alloc: std.mem.Allocator, base: []const u8, name: [
 
 /// Read a single sysfs attribute (one line), trimmed. null on any error.
 fn sysAttr(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]const u8 {
-    const raw = readFile(io, alloc, path) orelse return null;
-    const t = std.mem.trim(u8, raw, " \t\r\n");
-    return t;
+    return std.mem.trim(u8, readFile(io, alloc, path) orelse return null, " \t\r\n");
 }
 
 /// `sysfs_devs.find_usb_folder`: "<busnum>:<devnum>" from the nearest
@@ -2441,44 +2420,19 @@ fn readLinkBasename(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]c
 /// points at (e.g. link=/dev/serial/by-id/usb-Klipper..., target_base=ttyACM0).
 const DevLink = struct { link: []const u8, target_base: []const u8 };
 
-/// Scan a /dev/*/by-* directory into a list of (link, target-basename).
-/// Returns an empty slice when the directory is absent.
-fn collectDevLinks(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) []const DevLink {
-    var list: std.ArrayList(DevLink) = .empty;
-    var dir = Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return &.{},
-        else => {
-            std.log.warn("device link directory {s} open failed: {s}", .{ dir_path, @errorName(err) });
-            return &.{};
-        },
+/// The links of a /dev/*/by-* directory, sorted by path so that `findDevLink`
+/// picks the same one among duplicate targets. Empty when the directory is
+/// absent or unreadable. `alloc` is a request arena.
+fn collectDevLinks(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8) ![]const DevLink {
+    const names = sortedEntries(io, alloc, dir_path) catch |err| {
+        if (err != error.FileNotFound) std.log.warn("device link directory {s} read failed: {s}", .{ dir_path, @errorName(err) });
+        return &.{};
     };
-    defer dir.close(io);
-    // Sorted by link path: findDevLink returns the first match, so readdir
-    // order would pick among duplicate targets nondeterministically.
-    defer std.mem.sort(DevLink, list.items, {}, struct {
-        fn lessThan(_: void, a: DevLink, b: DevLink) bool {
-            return std.mem.lessThan(u8, a.link, b.link);
-        }
-    }.lessThan);
-    var it = dir.iterate();
-    while (it.next(io) catch |err| blk: {
-        std.log.warn("device link directory {s} iteration failed: {s}; returning partial list", .{ dir_path, @errorName(err) });
-        break :blk null;
-    }) |entry| {
-        const link = std.Io.Dir.path.join(alloc, &.{ dir_path, entry.name }) catch |err| {
-            std.log.warn("device link path for {s} allocation failed: {s}", .{ entry.name, @errorName(err) });
-            continue;
-        };
-        const target_base = readLinkBasename(io, alloc, link) orelse {
-            alloc.free(link);
-            continue;
-        };
-        list.append(alloc, .{ .link = link, .target_base = target_base }) catch |err| {
-            std.log.warn("device link entry {s} allocation failed: {s}", .{ link, @errorName(err) });
-            alloc.free(link);
-            alloc.free(target_base);
-            continue;
-        };
+    var list: std.ArrayList(DevLink) = .empty;
+    for (names) |name| {
+        const link = try std.Io.Dir.path.join(alloc, &.{ dir_path, name });
+        const target_base = readLinkBasename(io, alloc, link) orelse continue;
+        try list.append(alloc, .{ .link = link, .target_base = target_base });
     }
     return list.items;
 }
@@ -2536,89 +2490,26 @@ fn buildSerialDevice(
 }
 
 fn enumSerial(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
-    const by_id = collectDevLinks(io, alloc, "/dev/serial/by-id");
-    const by_path = collectDevLinks(io, alloc, "/dev/serial/by-path");
-    var dir = Dir.cwd().openDir(io, "/sys/class/tty", .{ .iterate = true }) catch |err| {
-        std.log.warn("serial device enumeration failed opening /sys/class/tty: {s}", .{@errorName(err)});
-        return err;
-    };
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (names.items) |name| alloc.free(name);
-        names.deinit(alloc);
-    }
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
-    sort_strings.sort(names.items);
-    for (names.items) |name| {
+    const by_id = try collectDevLinks(io, alloc, "/dev/serial/by-id");
+    const by_path = try collectDevLinks(io, alloc, "/dev/serial/by-path");
+    for (try sortedEntries(io, alloc, "/sys/class/tty")) |name| {
         if (try buildSerialDevice(io, alloc, "/sys/class/tty", name, by_id, by_path)) |dev| try arr.append(dev);
     }
 }
 
 /// GET /machine/peripherals/video → { v4l2_devices, libcamera_devices }
-/// Enumerates /sys/class/video4linux. Libcamera devices are the CSI nodes
-/// whose sysfs `name` attr names a libcamera pipeline (see `enumLibcamera`);
-/// empty when no such node is present.
+/// Both lists come from /sys/class/video4linux (see `enumVideo`).
 pub fn handleVideo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
     var v4l2: std.json.Array = .init(alloc);
     var libcamera: std.json.Array = .init(alloc);
     if (ctx.io) |io| {
-        enumVideo(io, alloc, &v4l2) catch |err| std.log.warn("video device enumeration failed: {s}", .{@errorName(err)});
-        enumLibcamera(io, alloc, &libcamera) catch |err| std.log.warn("libcamera device enumeration failed: {s}", .{@errorName(err)});
+        enumVideo(io, alloc, &v4l2, &libcamera) catch |err| std.log.warn("video device enumeration failed: {s}", .{@errorName(err)});
     }
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "libcamera_devices", .{ .array = libcamera });
     try obj.put(alloc, "v4l2_devices", .{ .array = v4l2 });
     return .{ .object = obj };
-}
-
-/// Libcamera captures appear in /sys/class/video4linux as V4L2 nodes whose
-/// sysfs `name` attribute differs from the QUERYCAP card name: libcamera
-/// pipeline nodes report the pipeline name in `name`, USB nodes report the
-/// card name. Mirror `enumVideo`'s object shape; the pipeline owns the
-/// sensor, so `modes` stays empty (no ioctl enumeration).
-fn enumLibcamera(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
-    const by_path = collectDevLinks(io, alloc, "/dev/v4l/by-path");
-    const by_id = collectDevLinks(io, alloc, "/dev/v4l/by-id");
-    var dir = Dir.cwd().openDir(io, "/sys/class/video4linux", .{ .iterate = true }) catch |err| {
-        std.log.warn("libcamera device enumeration failed opening /sys/class/video4linux: {s}", .{@errorName(err)});
-        return err;
-    };
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (names.items) |name| alloc.free(name);
-        names.deinit(alloc);
-    }
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| try names.append(alloc, try alloc.dupe(u8, entry.name));
-    sort_strings.sort(names.items);
-    for (names.items) |entry_name| {
-        const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", entry_name });
-        const alt = attrOrDefault(io, alloc, base, "name", null);
-        if (alt == .null or alt.string.len == 0) continue;
-        const dev_path = try std.Io.Dir.path.join(alloc, &.{ "/dev", entry_name });
-        const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
-        if (std.mem.eql(u8, alt.string, cap.card)) continue;
-        const name = entry_name;
-        var dev: std.json.ObjectMap = .empty;
-        try dev.put(alloc, "device_name", .{ .string = name });
-        try dev.put(alloc, "device_path", .{ .string = dev_path });
-        try dev.put(alloc, "camera_name", .{ .string = cap.card });
-        try dev.put(alloc, "driver_name", .{ .string = cap.driver });
-        try dev.put(alloc, "hardware_bus", .{ .string = cap.bus_info });
-        try dev.put(alloc, "capabilities", .{ .array = decodeV4l2Caps(alloc, cap.caps) });
-        try dev.put(alloc, "version", .{ .string = formatV4l2Version(alloc, cap.version) });
-        try dev.put(alloc, "path_by_hardware", findDevLink(by_path, name));
-        try dev.put(alloc, "path_by_id", findDevLink(by_id, name));
-        try dev.put(alloc, "alt_name", alt);
-        const loc = findUsbLocation(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "device" }));
-        try dev.put(alloc, "usb_location", if (loc) |l| .{ .string = l } else .null);
-        try dev.put(alloc, "modes", .{ .array = .init(alloc) });
-        try arr.append(.{ .object = dev });
-    }
 }
 
 // linux/videodev2.h; the standard library provides the ioctl encoder, not this ABI.
@@ -2672,7 +2563,7 @@ fn cField(buf: []const u8) []const u8 {
 
 /// Decode a v4l2 capability bitmask into the `V4L2Capability` flag names of
 /// `sysfs_devs.py`, in bit order.
-fn decodeV4l2Caps(alloc: std.mem.Allocator, caps: u32) std.json.Array {
+fn decodeV4l2Caps(alloc: std.mem.Allocator, caps: u32) !std.json.Array {
     const flags = [_]struct { bit: u32, name: []const u8 }{
         .{ .bit = 0x00000001, .name = "VIDEO_CAPTURE" },
         .{ .bit = 0x00000002, .name = "VIDEO_OUTPUT" },
@@ -2706,7 +2597,7 @@ fn decodeV4l2Caps(alloc: std.mem.Allocator, caps: u32) std.json.Array {
     };
     var arr: std.json.Array = .init(alloc);
     for (flags) |f| {
-        if (caps & f.bit != 0) arr.append(.{ .string = f.name }) catch |err| std.log.warn("v4l2 capability list append failed: {s}", .{@errorName(err)});
+        if (caps & f.bit != 0) try arr.append(.{ .string = f.name });
     }
     return arr;
 }
@@ -2716,56 +2607,49 @@ fn formatV4l2Version(alloc: std.mem.Allocator, v: u32) []const u8 {
     return alloc.print("{d}.{d}.{d}", .{ (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff }) catch "";
 }
 
-/// Issue VIDIOC_QUERYCAP on a /dev/videoN node. Read-only ioctl; returns null
-/// when the node can't be opened or the ioctl fails (no device / not a v4l2 cap).
-fn queryV4l2Cap(io: std.Io, alloc: std.mem.Allocator, dev_path: []const u8) ?V4l2Cap {
-    const f = Dir.cwd().openFile(io, dev_path, .{}) catch return null;
-    defer f.close(io);
-    return V4l2Cap.read(io, f, alloc) catch null;
-}
-
-/// Only nodes whose QUERYCAP succeeds with VIDEO_CAPTURE in device_caps.
-fn enumVideo(io: std.Io, alloc: std.mem.Allocator, arr: *std.json.Array) !void {
-    const by_path = collectDevLinks(io, alloc, "/dev/v4l/by-path");
-    const by_id = collectDevLinks(io, alloc, "/dev/v4l/by-id");
+/// List the V4L2 nodes. `v4l2` gets those with VIDEO_CAPTURE in device_caps.
+/// `libcamera` gets the pipeline nodes: their sysfs `name` is the pipeline's and
+/// differs from the QUERYCAP card, while a USB node reports its card in both. The
+/// pipeline owns the sensor, so `modes` stays empty there.
+fn enumVideo(io: std.Io, alloc: std.mem.Allocator, v4l2: *std.json.Array, libcamera: *std.json.Array) !void {
+    const by_path = try collectDevLinks(io, alloc, "/dev/v4l/by-path");
+    const by_id = try collectDevLinks(io, alloc, "/dev/v4l/by-id");
     var found: std.ArrayList(VideoEntry) = .empty;
-    var dir = Dir.cwd().openDir(io, "/sys/class/video4linux", .{ .iterate = true }) catch |err| {
-        std.log.warn("video device enumeration failed opening /sys/class/video4linux: {s}", .{@errorName(err)});
-        return err;
-    };
-    defer dir.close(io);
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        const dev_path = try std.Io.Dir.path.join(alloc, &.{ "/dev", entry.name });
-        const cap = queryV4l2Cap(io, alloc, dev_path) orelse continue;
-        if (cap.caps & V4L2_CAP_VIDEO_CAPTURE == 0) continue;
-        const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", entry.name });
-        const name = try alloc.dupe(u8, entry.name);
+    for (try sortedEntries(io, alloc, "/sys/class/video4linux")) |name| {
+        const dev_path = try std.Io.Dir.path.join(alloc, &.{ "/dev", name });
+        const file = Dir.cwd().openFile(io, dev_path, .{}) catch continue;
+        defer file.close(io);
+        const cap = (V4l2Cap.read(io, file, alloc) catch continue) orelse continue;
+        const base = try std.Io.Dir.path.join(alloc, &.{ "/sys/class/video4linux", name });
+        const alt = attrOrDefault(io, alloc, base, "name", null);
+        const loc = findUsbLocation(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "device" }));
         var dev: std.json.ObjectMap = .empty;
         try dev.put(alloc, "device_name", .{ .string = name });
         try dev.put(alloc, "device_path", .{ .string = dev_path });
         try dev.put(alloc, "camera_name", .{ .string = cap.card });
         try dev.put(alloc, "driver_name", .{ .string = cap.driver });
         try dev.put(alloc, "hardware_bus", .{ .string = cap.bus_info });
-        try dev.put(alloc, "capabilities", .{ .array = decodeV4l2Caps(alloc, cap.caps) });
+        try dev.put(alloc, "capabilities", .{ .array = try decodeV4l2Caps(alloc, cap.caps) });
         try dev.put(alloc, "version", .{ .string = formatV4l2Version(alloc, cap.version) });
         try dev.put(alloc, "path_by_hardware", findDevLink(by_path, name));
         try dev.put(alloc, "path_by_id", findDevLink(by_id, name));
-        try dev.put(alloc, "alt_name", attrOrDefault(io, alloc, base, "name", null));
-        const loc = findUsbLocation(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "device" }));
+        try dev.put(alloc, "alt_name", alt);
         try dev.put(alloc, "usb_location", if (loc) |l| .{ .string = l } else .null);
-        const video_file = Dir.cwd().openFile(io, dev_path, .{}) catch continue;
-        const modes = video_modes.enumerate(io, video_file, alloc) catch |err| {
-            video_file.close(io);
-            if (err == error.Canceled) return err;
-            continue;
+        if (alt == .string and alt.string.len != 0 and !std.mem.eql(u8, alt.string, cap.card)) {
+            var pipeline = try dev.clone(alloc);
+            try pipeline.put(alloc, "modes", .{ .array = .init(alloc) });
+            try libcamera.append(.{ .object = pipeline });
+        }
+        if (cap.caps & V4L2_CAP_VIDEO_CAPTURE == 0) continue;
+        const modes = video_modes.enumerate(io, file, alloc) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => continue,
         };
-        video_file.close(io);
         try dev.put(alloc, "modes", .{ .array = modes });
         try found.append(alloc, .{ .name = name, .dev = .{ .object = dev } });
     }
     std.mem.sort(VideoEntry, found.items, {}, VideoEntry.lessThan);
-    for (found.items) |e| try arr.append(e.dev);
+    for (found.items) |e| try v4l2.append(e.dev);
 }
 
 const VideoEntry = struct {
@@ -3010,12 +2894,12 @@ test "decodeV4l2Caps: sysfs_devs.py names in bit order" {
     defer arena.deinit();
     const a = arena.allocator();
     // A UVC capture node: VIDEO_CAPTURE | EXT_PIX_FORMAT | STREAMING, plus SET_DEVICE_CAPS.
-    const arr = decodeV4l2Caps(a, 0x00000001 | 0x00200000 | 0x04000000 | 0x80000000);
+    const arr = try decodeV4l2Caps(a, 0x00000001 | 0x00200000 | 0x04000000 | 0x80000000);
     try testing.expectEqual(@as(usize, 4), arr.items.len);
     for ([_][]const u8{ "VIDEO_CAPTURE", "EXT_PIX_FORMAT", "STREAMING", "SET_DEVICE_CAPS" }, arr.items) |want, got| {
         try testing.expectEqualStrings(want, got.string);
     }
-    try testing.expectEqual(@as(usize, 0), decodeV4l2Caps(a, 0).items.len);
+    try testing.expectEqual(@as(usize, 0), (try decodeV4l2Caps(a, 0)).items.len);
 }
 
 test "formatV4l2Version: KERNEL_VERSION u32 → major.minor.patch" {
@@ -3032,7 +2916,7 @@ test "fuzz decodeV4l2Caps: any bitmask never crashes" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
-            _ = decodeV4l2Caps(arena.allocator(), smith.valueWithHash(u32, 0));
+            _ = try decodeV4l2Caps(arena.allocator(), smith.valueWithHash(u32, 0));
         }
     }.run, .{});
 }
@@ -3073,7 +2957,10 @@ test "buildSerialDevice: device_type, port filter and usb_location from a sysfs 
     try tmp.dir.createDirPath(io, "by-id");
     try tmp.dir.symLink(io, "../tty/ttyACM0", "by-id/usb-Klipper_stm32-if00", .{});
     const byid_dir = try std.Io.Dir.path.join(a, &.{ root, "by-id" });
-    const by_id = collectDevLinks(io, a, byid_dir);
+    try tmp.dir.symLink(io, "../tty/ttyACM0", "by-id/usb-Klipper_other-if00", .{});
+    const by_id = try collectDevLinks(io, a, byid_dir);
+    try testing.expectEqual(@as(usize, 2), by_id.len);
+    try testing.expectEqual(@as(usize, 0), (try collectDevLinks(io, a, try std.Io.Dir.path.join(a, &.{ root, "absent" }))).len);
     const tty_root = try std.Io.Dir.path.join(a, &.{ root, "tty" });
 
     const acm = (try buildSerialDevice(io, a, tty_root, "ttyACM0", by_id, &.{})).?.object;
@@ -3081,7 +2968,7 @@ test "buildSerialDevice: device_type, port filter and usb_location from a sysfs 
     try testing.expectEqualStrings("cdc_acm", acm.get("driver_name").?.string);
     try testing.expectEqualStrings("usb", acm.get("device_type").?.string);
     try testing.expectEqualStrings("1:5", acm.get("usb_location").?.string);
-    try testing.expectEqualStrings(try std.Io.Dir.path.join(a, &.{ byid_dir, "usb-Klipper_stm32-if00" }), acm.get("path_by_id").?.string);
+    try testing.expectEqualStrings(try std.Io.Dir.path.join(a, &.{ byid_dir, "usb-Klipper_other-if00" }), acm.get("path_by_id").?.string);
     try testing.expectEqual(std.json.Value.null, acm.get("path_by_hardware").?);
 
     const uart = (try buildSerialDevice(io, a, tty_root, "ttyS0", &.{}, &.{})).?.object;
@@ -3183,7 +3070,7 @@ test "parseIpAddrJson: UP ethernet + CAN interfaces" {
         \\  "linkinfo":{"info_kind":"can","info_data":{"bittiming":{"bitrate":500000},"bittiming_const":{"name":"mcp251xfd"}}}}
         \\]
     ;
-    const r = parseIpAddrJson(a, txt);
+    const r = try parseIpAddrJson(a, txt);
     const net = r.network.object;
     // Only the UP ethernet link is present (lo/loopback + DOWN wlan0 excluded).
     try testing.expectEqual(@as(usize, 1), net.count());
@@ -3238,9 +3125,9 @@ test "parseIpAddrJson: garbage/empty yields empty maps" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqual(@as(usize, 0), parseIpAddrJson(a, "").network.object.count());
-    try testing.expectEqual(@as(usize, 0), parseIpAddrJson(a, "not json").network.object.count());
-    try testing.expectEqual(@as(usize, 0), parseIpAddrJson(a, "{}").canbus.object.count());
+    try testing.expectEqual(@as(usize, 0), (try parseIpAddrJson(a, "")).network.object.count());
+    try testing.expectEqual(@as(usize, 0), (try parseIpAddrJson(a, "not json")).network.object.count());
+    try testing.expectEqual(@as(usize, 0), (try parseIpAddrJson(a, "{}")).canbus.object.count());
 }
 
 test "fuzz parseIpAddrJson: arbitrary input never crashes" {
@@ -3251,7 +3138,7 @@ test "fuzz parseIpAddrJson: arbitrary input never crashes" {
             const a = arena.allocator();
             var buf: [96]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
-            _ = parseIpAddrJson(a, &buf);
+            _ = try parseIpAddrJson(a, &buf);
         }
     }.run, .{});
 }
@@ -4024,27 +3911,10 @@ test "fuzz supervisorState: arbitrary output never crashes" {
 }
 
 test "service polling observes external changes and emits only changes with Core released for commands" {
-    const Connections = @import("../server/connections.zig").Connections;
-    const Capture = struct {
-        frames: std.ArrayList([]u8) = .empty,
-        fn write(raw: *anyopaque, bytes: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            const copy = try testing.allocator.dupe(u8, bytes);
-            errdefer testing.allocator.free(copy);
-            try self.frames.append(testing.allocator, copy);
-        }
-    };
-    var core = Core.init();
-    var conns = Connections.init(testing.allocator, &core);
-    defer conns.deinit(testing.io);
-    var bus = NotifyBus.init(&core, &conns);
-    const conn = try conns.add(testing.io, false);
-    var capture: Capture = .{};
-    defer {
-        for (capture.frames.items) |frame| testing.allocator.free(frame);
-        capture.frames.deinit(testing.allocator);
-    }
-    conns.attachWriter(testing.io, conn, &capture, Capture.write);
+    var capture: FrameCapture = .{};
+    capture.init();
+    defer capture.deinit();
+    try capture.connect();
     const Mock = struct {
         core: *Core,
         status: []const u8 = "klipper RUNNING pid 1\n",
@@ -4055,8 +3925,8 @@ test "service polling observes external changes and emits only changes with Core
             return .{ .stdout = try alloc.dupe(u8, self.status), .stderr = &.{} };
         }
     };
-    var mock = Mock{ .core = &core };
-    var ctx = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .io = testing.io, .core = &core, .bus = &bus };
+    var mock = Mock{ .core = &capture.core };
+    var ctx = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .io = testing.io, .core = &capture.core, .bus = &capture.bus };
     defer ctx.deinit();
     try ctx.setProvider("supervisord_cli");
     ctx.setRunCmdFn(Mock.run, &mock);
