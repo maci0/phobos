@@ -1439,10 +1439,26 @@ fn arith(op: u8, left: Value, right: Value) RenderError!Value {
         '-' => .{ .float = a - b },
         '*' => .{ .float = a * b },
         '/' => if (b == 0) error.EvalError else .{ .float = a / b },
-        'F' => if (b == 0) error.EvalError else .{ .float = @floor(a / b) },
-        '%' => if (b == 0) error.EvalError else .{ .float = @mod(a, b) },
+        'F' => if (b == 0) error.EvalError else .{ .float = floatDivmod(a, b)[0] },
+        '%' => if (b == 0) error.EvalError else .{ .float = floatDivmod(a, b)[1] },
         else => error.EvalError,
     };
+}
+
+/// Python `divmod` for a nonzero divisor, whose sign the remainder takes. Float
+/// `@mod` is not used: with a negative divisor its result depends on the
+/// optimization mode.
+fn floatDivmod(a: f64, b: f64) [2]f64 {
+    var mod = @rem(a, @abs(b));
+    var div = (a - mod) / b;
+    if (mod == 0) {
+        mod = std.math.copysign(@as(f64, 0), b);
+    } else if ((b < 0) != (mod < 0)) {
+        mod += b;
+        div -= 1;
+    }
+    // `div` is integral up to rounding.
+    return .{ if (div == 0) std.math.copysign(@as(f64, 0), a / b) else @round(div), mod };
 }
 
 /// Three-way numeric comparison with Python semantics. Integer-vs-integer
@@ -1967,6 +1983,20 @@ test "sensor template: pow operator matches Jinja" {
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ (-8) ** 0.5 }", &.{}));
 }
 
+test "fuzz floatDivmod keeps the remainder within the divisor and its sign" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const a: f64 = @floatFromInt(smith.valueWithHash(i32, 0));
+            const b = @as(f64, @floatFromInt(smith.valueWithHash(i32, 1))) / 1024;
+            if (b == 0) return;
+            const div, const mod = floatDivmod(a / 1024, b);
+            try testing.expect(@abs(mod) <= @abs(b));
+            try testing.expect(mod == 0 or (mod < 0) == (b < 0));
+            try testing.expectEqual(div, @floor(div));
+        }
+    }.run, .{});
+}
+
 test "sensor template: inline conditional matches Jinja" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2143,6 +2173,11 @@ test "arithmetic counts booleans as integers and takes the divisor's sign" {
         .{ "{ 7.5 % -2 }", "-0.5" },
         .{ "{ -7.5 % 2 }", "0.5" },
         .{ "{ 7 // -2 }", "-4" },
+        .{ "{ 7.5 // -2 }", "-4.0" },
+        .{ "{ -7.5 // 2 }", "-4.0" },
+        .{ "{ 1 // 0.1 }", "9.0" },
+        .{ "{ 0.5 // 2 }", "0.0" },
+        .{ "{ 6.0 % 3 }", "0.0" },
     }) |case| try testing.expectEqualStrings(case[1], try renderTextForTest(a, case[0], &.{}));
 }
 
