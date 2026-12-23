@@ -322,7 +322,7 @@ pub const WledCtx = struct {
     io: ?std.Io = null,
     /// Held by the caller of every handler once wired; released for device I/O.
     core: ?*Core = null,
-    init_thread: ?std.Thread = null,
+    init_worker: ?std.Io.Future(void) = null,
     init_stop: std.Io.Event = .unset,
     /// Applied `toggle` idempotency keys (FIFO, bounded, gpa-owned).
     toggles: power.ToggleLedger = .{},
@@ -439,15 +439,17 @@ pub const WledCtx = struct {
     }
 
     pub fn startInitialization(self: *WledCtx) !void {
-        if (self.init_thread != null or self.io == null or self.core == null or self.strips.count() == 0) return;
+        if (self.init_worker != null or self.io == null or self.core == null or self.strips.count() == 0) return;
         self.init_stop.reset();
-        self.init_thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, initializationLoop, .{self});
+        self.init_worker = try self.io.?.concurrent(initializationLoop, .{self});
     }
 
+    /// Joins the startup worker, interrupting a strip that does not answer.
     pub fn stopInitialization(self: *WledCtx) void {
-        if (self.io) |io| self.init_stop.set(io);
-        if (self.init_thread) |thread| thread.join();
-        self.init_thread = null;
+        const io = self.io orelse return;
+        self.init_stop.set(io);
+        if (self.init_worker) |*worker| worker.cancel(io);
+        self.init_worker = null;
     }
 
     fn initializationLoop(self: *WledCtx) void {
@@ -1472,6 +1474,25 @@ test "startup retries pending strips every two seconds for 120 seconds" {
     try testing.expectEqual(@as(usize, 60), fake.attempts);
 }
 
+test "stopping the startup worker interrupts a strip that does not answer" {
+    const io = testing.io;
+    var device = try power.DeviceDouble.bind(io, null);
+    defer device.server.deinit(io);
+    var core = Core.init();
+    var ctx = WledCtx.init(std.heap.smp_allocator);
+    defer ctx.deinit();
+    ctx.io = io;
+    ctx.core = &core;
+    var url: [64]u8 = undefined;
+    try ctx.addStrip(.{ .name = "silent", .timeout = .fromSeconds(30), .transport = .{ .http = try device.url(&url, "/json") } });
+    try ctx.startInitialization();
+    const query = try device.server.accept(io);
+    defer query.close(io);
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    ctx.stopInitialization();
+    try testing.expect(start.untilNow(io).raw.toMilliseconds() < 1000);
+}
+
 test "startup worker applies initial states and joins before context teardown" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
@@ -1489,7 +1510,7 @@ test "startup worker applies initial states and joins before context teardown" {
         try std.Io.sleep(aio, .fromMilliseconds(1), .awake);
     }
     ctx.stopInitialization();
-    try testing.expect(ctx.init_thread == null);
+    try testing.expect(ctx.init_worker == null);
     const strip = ctx.findStrip("startup").?;
     try testing.expectEqual(@as(i64, 7), strip.preset);
     try testing.expect(strip.on);
