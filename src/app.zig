@@ -2079,7 +2079,8 @@ fn wsStubHandler(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerro
 /// Dispatch a parsed MQTT API request through the JSON-RPC dispatcher and
 /// return the response bytes. Wired into MqttCtx.api_dispatch; runs on the MQTT
 /// reader thread, which does not hold Core. The dispatcher takes Core per
-/// method, so wrapping this in core.run would deadlock.
+/// method, so wrapping this in core.run would deadlock. The reader handles one
+/// request at a time, so no method open to MQTT may wait for Klippy.
 fn mqttApiDispatch(ctx: *anyopaque, request: std.json.Value, alloc: std.mem.Allocator) anyerror![]u8 {
     const app: *App = @ptrCast(@alignCast(ctx));
     // MQTT requests carry no credentials: `need_auth` makes every
@@ -4082,6 +4083,22 @@ test "App.init: dispatcher has exactly the expected methods" {
     for (expected) |m| {
         try std.testing.expect(app.dispatcher.methods.get(m) != null);
     }
+}
+
+test "MQTT clients reach only methods that never wait for Klippy" {
+    const aio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = try testApp(std.testing.allocator, aio, &tmp);
+    defer app.deinit(aio);
+    var open: usize = 0;
+    var it = app.dispatcher.methods.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.auth_required or std.mem.findScalar(registry.TransportType, entry.value_ptr.transports, .MQTT) == null) continue;
+        try std.testing.expect(contains(&.{ "access.login", "access.refresh_jwt", "access.info" }, entry.key_ptr.*));
+        open += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), open);
 }
 
 test "Forge-X startup config registers native timelapse roots and behavior" {

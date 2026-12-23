@@ -1552,6 +1552,41 @@ test "PanelDue ready worker discovers heaters and preserves ordered gcode withou
     try testing.expect(started.untilNow(io).raw.toMilliseconds() < 1000);
 }
 
+test "PanelDue sends M112 while a script and queued lines wait for Klippy" {
+    const Pty = @import("../testutil/pty.zig").Pty;
+    const io = testing.io;
+    var pty = try Pty.init(io);
+    defer pty.deinit();
+    var slave = try Serial.open(io, pty.path(), 57600);
+    defer slave.close();
+    var server = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    const stream = try server.socket.address.connect(io, .{ .mode = .stream });
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &.{});
+    defer h.deinit();
+    h.klippy.stream = stream;
+    h.klippy.state = .ready;
+    h.klippy.connected.store(true, .release);
+    h.due.serial_path = pty.path();
+    try h.due.start();
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+    var deadline: @import("../util/socket_deadline.zig").SocketDeadline = .{ .base_io = io, .timeout = timeout };
+    var buffer: [1024]u8 = undefined;
+    var reader = peer.reader(deadline.io(), &buffer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "M109 S200\n", "G28\nM112\n" }, [_][]const u8{ "gcode/script", "emergency_stop" }) |lines, method| {
+        try pty.writeTimeout(lines, timeout);
+        // No request is answered.
+        const wire = try reader.interface.takeDelimiterInclusive(0x03);
+        try testing.expectEqualStrings(method, get(try json(arena.allocator(), wire[0 .. wire.len - 1]), "method").string);
+    }
+    try testing.expectEqual(@as(usize, 0), reader.interface.bufferedLen());
+}
+
 test "PanelDue reports no error while a script outlasts the request timeout" {
     const io = testing.io;
     var server = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
