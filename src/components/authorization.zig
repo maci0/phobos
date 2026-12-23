@@ -417,6 +417,9 @@ pub const User = struct {
     /// 64-char hex of the 32-byte Ed25519 seed, or empty when logged out.
     jwt_secret: []const u8 = "",
     jwk_id: []const u8 = "",
+    /// Derived from `jwt_secret` by `dupeValues`, because every token check
+    /// needs it. Null when logged out or when the secret is malformed.
+    public_key: ?Ed25519.PublicKey = null,
 
     /// Duplicate the *value* fields with `alloc`, leaving `username` borrowing
     /// the caller-supplied owned key (the hashmap key owns the username string).
@@ -426,6 +429,7 @@ pub const User = struct {
         inline for (.{ "password", "salt", "source", "jwt_secret", "jwk_id" }) |field| {
             @field(owned, field) = try alloc.dupe(u8, @field(self, field));
         }
+        owned.public_key = derivePublicKey(owned.jwt_secret);
         return owned;
     }
 
@@ -976,18 +980,11 @@ pub const AuthCtx = struct {
         _ = try self.store.deleteItem(a, user_namespace, username);
     }
 
-    /// Resolve the public key for a kid by searching users for a matching jwk_id.
+    /// The public key of the user whose `jwk_id` is `kid`.
     fn publicKeyForKid(self: *AuthCtx, kid: []const u8) ?Ed25519.PublicKey {
-        var it = self.users.iterator();
-        while (it.next()) |e| {
-            const u = e.value_ptr;
-            if (u.jwk_id.len == 0 or u.jwt_secret.len != 64) continue;
-            if (!std.mem.eql(u8, u.jwk_id, kid)) continue;
-            var seed: [32]u8 = undefined;
-            _ = std.fmt.hexToBytes(&seed, u.jwt_secret) catch continue;
-            const kp = Ed25519.KeyPair.generateDeterministic(seed) catch continue;
-            return kp.public_key;
-        }
+        if (kid.len == 0) return null;
+        var it = self.users.valueIterator();
+        while (it.next()) |user| if (std.mem.eql(u8, user.jwk_id, kid)) return user.public_key;
         return null;
     }
 
@@ -1314,6 +1311,15 @@ fn loginOrCreate(
         clearLoginFailures(c, username, remote_ip);
         return issueTokens(c, alloc, u.?.*, false);
     }
+}
+
+fn derivePublicKey(secret_hex: []const u8) ?Ed25519.PublicKey {
+    var seed: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    if (secret_hex.len != 2 * seed.len) return null;
+    _ = std.fmt.hexToBytes(&seed, secret_hex) catch return null;
+    const pair = Ed25519.KeyPair.generateDeterministic(seed) catch return null;
+    return pair.public_key;
 }
 
 /// Ensure the user has an Ed25519 keypair (jwt_secret/jwk_id), generating one
