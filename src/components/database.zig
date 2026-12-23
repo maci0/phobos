@@ -631,20 +631,7 @@ fn backupFilenameValid(filename: []const u8) bool {
 fn backupFileExists(io: std.Io, dir_path: []const u8, filename: []const u8, alloc: std.mem.Allocator) !bool {
     const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     defer alloc.free(path);
-    // `Dir.statFile` stats one leaf name in a directory; split the
-    // joined path so it works for relative and absolute backup dirs.
-    // Use the platform separator (Dir.path.dirname/basename) rather
-    // than a hardcoded '/': on Windows the joined path uses '\\' and a
-    // '/' search misses the split or mangles a root-relative parent.
-    const parent = std.Io.Dir.path.dirname(path) orelse return error.InvalidPath;
-    const leaf = std.Io.Dir.path.basename(path);
-    if (leaf.len == 0) return error.InvalidPath;
-    var dir = std.Io.Dir.cwd().openDir(io, parent, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    defer dir.close(io);
-    const st = dir.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
