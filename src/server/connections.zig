@@ -146,6 +146,10 @@ pub const Connections = struct {
         if (conn.dead) return error.ConnectionDead;
         const wfn = conn.write_fn orelse return;
         const ctx = conn.write_ctx orelse return;
+        // A cancelled frame ends the connection, and a cancelled broadcast
+        // would end every connection. The writer's deadline bounds the wait.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
         wfn(ctx, bytes) catch |err| {
             conn.dead = true;
             return err;
@@ -793,6 +797,43 @@ test "writeFrame flags the connection dead on write failure" {
     try std.testing.expect(c.dead);
     // Once dead, further writes short-circuit with ConnectionDead.
     try std.testing.expectError(error.ConnectionDead, conns.writeFrame(io, c, "y"));
+}
+
+test "a cancelled broadcast still reaches every connection" {
+    const io = std.testing.io;
+    // Fails like `DeadlineWriter`, which leaves its task cancelled.
+    const Writer = struct {
+        frames: usize = 0,
+        fn write(ctx: *anyopaque, _: []const u8) anyerror!void {
+            std.testing.io.checkCancel() catch |err| {
+                std.testing.io.recancel();
+                return err;
+            };
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frames += 1;
+        }
+        fn emit(conns: *Connections, started: *std.Io.Event) bool {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            started.set(std.testing.io);
+            std.testing.io.sleep(.fromSeconds(10), .awake) catch std.testing.io.recancel();
+            conns.broadcast(std.testing.io, arena.allocator(), .{ .frame = "x" }, null) catch return false;
+            std.testing.io.checkCancel() catch return true;
+            return false;
+        }
+    };
+    var core = Core.init();
+    var conns = Connections.init(std.testing.allocator, &core);
+    defer conns.deinit(io);
+    var writers: [3]Writer = @splat(.{});
+    for (&writers) |*writer| conns.attachWriter(io, try conns.add(io, false), writer, Writer.write);
+    var started: std.Io.Event = .unset;
+    var emitting = try io.concurrent(Writer.emit, .{ &conns, &started });
+    started.waitUncancelable(io);
+    // The task keeps its cancellation for its own next step.
+    try std.testing.expect(emitting.cancel(io));
+    for (writers) |writer| try std.testing.expectEqual(@as(usize, 1), writer.frames);
+    for (conns.list.items) |conn| try std.testing.expect(!conn.dead);
 }
 
 test "broadcast: connection removed during its own write is freed via deferred ref" {

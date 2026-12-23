@@ -31,10 +31,6 @@ pub const max_pending = proto.receive_maximum;
 /// Receive storage above this size is released before the next read, so one
 /// large message does not hold its memory for the life of the connection.
 const max_retained_body = 64 * 1024;
-/// Largest single socket write. `std.Io.Threaded` waits for writability until
-/// the deadline but then issues a blocking send, so a write that exceeds the
-/// free socket buffer would never time out.
-const max_write = 8 * 1024;
 
 /// TCP connect to `host:port` bounded by `deadline`. The connect runs as a
 /// concurrent task raced against the deadline; on expiry it is canceled and
@@ -197,8 +193,7 @@ pub const MqttClient = struct {
         }
         var wbuf: [256]u8 = undefined;
         var w = self.stream.writer(io, &wbuf);
-        var chunks = std.mem.window(u8, bytes, max_write, max_write);
-        while (chunks.next()) |chunk| try w.interface.writeAll(chunk);
+        try w.interface.writeAll(bytes);
         try w.interface.flush();
     }
 

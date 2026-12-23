@@ -80,11 +80,10 @@ pub const WsClient = struct {
                     error.ConcurrencyUnavailable => .{ .net_read = error.SystemResources },
                 };
             },
-            .net_write => return self.io.operateTimeout(operation, .{ .duration = .{ .raw = heartbeat.timeout, .clock = .awake } }) catch |err| switch (err) {
-                error.Timeout => .{ .net_write = error.ConnectionTimedOut },
-                error.Canceled => return error.Canceled,
-                error.ConcurrencyUnavailable => .{ .net_write = error.SystemResources },
-            },
+            .net_write => |o| return .{ .net_write = socket_deadline.write(self.io, o, .{ .duration = .{ .raw = heartbeat.timeout, .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| e,
+            } },
             else => unreachable,
         }
     }

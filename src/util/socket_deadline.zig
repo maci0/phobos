@@ -20,22 +20,82 @@ pub const SocketDeadline = struct {
 
     fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
         const self: *SocketDeadline = @ptrCast(@alignCast(userdata.?));
-        std.debug.assert(operation == .net_read or operation == .net_write);
-        return self.base_io.operateTimeout(operation, self.timeout) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            error.Timeout => switch (operation) {
-                .net_read => .{ .net_read = error.ConnectionTimedOut },
-                .net_write => .{ .net_write = error.ConnectionTimedOut },
-                else => unreachable,
+        switch (operation) {
+            .net_read => return self.base_io.operateTimeout(operation, self.timeout) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                error.Timeout => .{ .net_read = error.ConnectionTimedOut },
+                error.ConcurrencyUnavailable => .{ .net_read = error.SystemResources },
             },
-            error.ConcurrencyUnavailable => switch (operation) {
-                .net_read => .{ .net_read = error.SystemResources },
-                .net_write => .{ .net_write = error.SystemResources },
-                else => unreachable,
-            },
-        };
+            .net_write => |o| return .{ .net_write = write(self.base_io, o, self.timeout) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| e,
+            } },
+            else => unreachable,
+        }
     }
 };
+
+/// Send as much of `o` as the socket takes at once, waiting for room until
+/// `timeout`. The deadline of a `std.Io.Threaded` `net_write` covers only the
+/// wait for the first room: its send then blocks until everything is queued.
+pub fn write(io: Io, o: Io.Operation.NetWrite, timeout: Io.Timeout) (Io.Cancelable || Io.Operation.NetWrite.Error)!usize {
+    if (timeout == .none) return (try io.operate(.{ .net_write = o })).net_write;
+    const limit = timeout.toDeadline(io);
+    var waited = false;
+    while (true) {
+        try io.checkCancel();
+        if (limit.deadline.compare(.lte, .now(io, limit.deadline.clock))) return error.ConnectionTimedOut;
+        return sendAvailable(o) catch |err| switch (err) {
+            error.WouldBlock => {
+                // Short of memory, the kernel can refuse a send to a socket
+                // that polls as writable.
+                if (waited) try io.sleep(.fromMilliseconds(1), .awake);
+                waited = true;
+                // An empty write returns once the socket has room.
+                const ready = io.operateTimeout(.{ .net_write = .{ .socket_handle = o.socket_handle, .data = &.{""} } }, limit) catch |wait_err| switch (wait_err) {
+                    error.Canceled => |e| return e,
+                    error.Timeout => return error.ConnectionTimedOut,
+                    error.ConcurrencyUnavailable => return error.SystemResources,
+                };
+                _ = try ready.net_write;
+                continue;
+            },
+            else => |e| return e,
+        };
+    }
+}
+
+/// `std.Io` has no stream send that returns instead of blocking.
+fn sendAvailable(o: Io.Operation.NetWrite) (error{WouldBlock} || Io.Operation.NetWrite.Error)!usize {
+    std.debug.assert(o.control.len == 0);
+    var parts: [16]std.posix.iovec_const = undefined;
+    var count: usize = 0;
+    const pattern = o.data.len - 1;
+    for (0..1 + pattern + @min(o.splat, parts.len)) |i| {
+        const bytes = if (i == 0) o.header else o.data[@min(i - 1, pattern)];
+        if (bytes.len == 0) continue;
+        if (count == parts.len) break;
+        parts[count] = .{ .base = bytes.ptr, .len = bytes.len };
+        count += 1;
+    }
+    const message: std.c.msghdr_const = .{ .name = null, .namelen = 0, .iov = &parts, .iovlen = @intCast(count), .control = null, .controllen = 0, .flags = 0 };
+    while (true) {
+        const sent = std.c.sendmsg(o.socket_handle, &message, std.c.MSG.DONTWAIT | std.c.MSG.NOSIGNAL);
+        return switch (std.c.errno(sent)) {
+            .SUCCESS => @intCast(sent),
+            .INTR => continue,
+            .AGAIN => error.WouldBlock,
+            .PIPE, .NOTCONN => error.SocketUnconnected,
+            .CONNRESET => error.ConnectionResetByPeer,
+            .TIMEDOUT => error.ConnectionTimedOut,
+            .NOBUFS, .NOMEM => error.SystemResources,
+            .HOSTUNREACH => error.HostUnreachable,
+            .NETUNREACH => error.NetworkUnreachable,
+            .NETDOWN => error.NetworkDown,
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+}
 
 test "native socket reader fails at its absolute deadline" {
     const io = std.testing.io;
@@ -50,6 +110,42 @@ test "native socket reader fails at its absolute deadline" {
     var reader = server.reader(deadline.io(), &buffer);
     try std.testing.expectError(error.ReadFailed, reader.interface.takeByte());
     try std.testing.expectEqual(error.ConnectionTimedOut, reader.err.?);
+}
+
+test "one write larger than the send buffer ends at its deadline on a Unix socket" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [128]u8 = undefined;
+    const address = try Io.net.UnixAddress.init(try @import("../testutil/tmp_path.zig").path(&path, &tmp, "s"));
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const payload: [512 * 1024]u8 = @splat('x');
+    const limit: Io.Clock.Duration = .{ .raw = .fromMilliseconds(50), .clock = .awake };
+    for ([_]bool{ false, true }) |absolute| {
+        const timeout: Io.Timeout = if (absolute) .{ .deadline = .fromNow(io, limit) } else .{ .duration = limit };
+        const client = try address.connect(io);
+        defer client.close(io);
+        const server = try listener.accept(io);
+        defer server.close(io);
+        const Task = struct {
+            fn run(stream: Io.net.Stream, expiry: Io.Timeout, bytes: []const u8, done: *Io.Event) anyerror!void {
+                defer done.set(std.testing.io);
+                var deadline: SocketDeadline = .{ .base_io = std.testing.io, .timeout = expiry };
+                var writer = stream.writer(deadline.io(), &.{});
+                try std.testing.expectError(error.WriteFailed, writer.interface.writeAll(bytes));
+                try std.testing.expectEqual(error.ConnectionTimedOut, writer.err.?);
+            }
+        };
+        var done: Io.Event = .unset;
+        var writing = try io.concurrent(Task.run, .{ client, timeout, &payload, &done });
+        const ended = done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+        // Releases a sender that ignored the deadline.
+        client.shutdown(io, .both) catch {};
+        const result = writing.await(io);
+        try ended;
+        try result;
+    }
 }
 
 test "fuzz native deadline sockets preserve payloads and repeated writes" {

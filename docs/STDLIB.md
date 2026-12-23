@@ -85,6 +85,7 @@ API becomes available and passes both host and ARM checks.
 | Directory watches in `file_observer.zig` | No `std.Io` filesystem observer. The local adapter uses typed Linux inotify setup, masks and event layout; reads, deadlines, close and worker cancellation use `std.Io`. |
 | SQLite bindings in `sqlite_c.zig` | No standard SQLite driver. The translated `SQLITE_TRANSIENT` function-pointer sentinel fails ARM alignment checks; the local opaque-pointer declaration preserves the C sentinel. |
 | Network address enumeration | `std.Io.net.Interface` maps names and indices but does not enumerate addresses. The `ip -json` fallback remains. |
+| Deadline socket sends in `util/socket_deadline.zig` | `operateTimeout` applies its deadline to the wait for writability, then `std.Io.Threaded` sends in blocking mode. `net_send` sends without blocking but needs a peer address, which connected Unix sockets reject. `std.c.sendmsg` with `MSG_DONTWAIT` sends what fits; waiting, deadlines and cancellation use `std.Io`. |
 | WebSocket client frames | The standard server codec requires masked input and writes unmasked output. Client masking and bounded frame validation remain local. |
 
 Zig 0.17.1 has `std.Build.addTranslateC`; it does not have `@cImport`. Translation
@@ -349,7 +350,7 @@ Listener capacity waits remain cancellable and close the accepted stream if
 canceled before a handler starts.
 
 Klippy requests release Core before writing as well as waiting for a reply.
-Socket writes use a native stream writer with one absolute five-second deadline
+Socket writes use a stream writer with one absolute five-second deadline
 for the complete ETX frame. Each bridge shuts down the client socket when its
 Klippy connection ends, without waiting for the client's close response.
 Remote calls use a native `Io.Group` with a semaphore limiting active tasks to
@@ -374,8 +375,9 @@ Klippy method frames and parsed results pass the JSON depth bound before they
 can reach handlers or serializers.
 
 WebSocket responses, notifications, pongs and bridge close frames use one absolute
-five-second write budget per complete frame. Native `net_write` consumes buffered
-headers, payload vectors and repeated slices without resetting that deadline.
+five-second write budget per complete frame. `socket_deadline.write` sends buffered
+headers, payload vectors and repeated slices without resetting that deadline or
+blocking past it, whether the peer stops reading or reads slowly.
 Each frame starts its budget under the session's write mutex, including the first
 frame after an idle period. A timeout shuts down both socket directions.
 

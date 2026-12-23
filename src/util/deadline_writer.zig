@@ -1,7 +1,8 @@
 //! Native socket writes with one absolute deadline per complete frame.
 const std = @import("std");
 const Io = std.Io;
-const SocketDeadline = @import("socket_deadline.zig").SocketDeadline;
+const socket_deadline = @import("socket_deadline.zig");
+const SocketDeadline = socket_deadline.SocketDeadline;
 
 pub const write_timeout: Io.Duration = .fromSeconds(5);
 
@@ -24,19 +25,24 @@ pub const DeadlineWriter = struct {
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *DeadlineWriter = @alignCast(@fieldParentPtr("interface", w));
         if (self.deadline == null) self.beginFrame();
-        const deadline = self.deadline.?;
-        if (deadline.compare(.lte, .now(self.io, .awake))) return self.fail();
-        const result = self.io.operateTimeout(.{ .net_write = .{
+        return w.consume(socket_deadline.write(self.io, .{
             .socket_handle = self.stream.socket.handle,
             .header = w.buffered(),
             .data = data,
             .splat = splat,
-        } }, .{ .deadline = deadline }) catch return self.fail();
-        return w.consume(result.net_write catch return self.fail());
+        }, .{ .deadline = self.deadline.? }) catch |err| {
+            // The caller sees only WriteFailed, so its task must meet the
+            // cancellation again.
+            defer if (err == error.Canceled) self.io.recancel();
+            return self.fail();
+        });
     }
 
     fn fail(self: *DeadlineWriter) error{WriteFailed} {
-        // Shut down both directions to release the session's blocked reader.
+        // Shut down both directions to release the session's blocked reader,
+        // also when the task is being cancelled.
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
         self.stream.shutdown(self.io, .both) catch {};
         return error.WriteFailed;
     }
@@ -55,6 +61,11 @@ const LoopbackPair = struct {
         const client = try listener.socket.address.connect(io, .{ .mode = .stream });
         errdefer client.close(io);
         return .{ .listener = listener, .client = client, .server = try listener.accept(io) };
+    }
+
+    fn setBuffer(stream: Io.net.Stream, option: u32) !void {
+        const bytes: c_int = 4096;
+        if (std.c.setsockopt(stream.socket.handle, std.c.SOL.SOCKET, option, &bytes, @sizeOf(c_int)) != 0) return error.SocketOptionFailed;
     }
 
     fn deinit(self: *LoopbackPair, io: Io) void {
@@ -83,6 +94,106 @@ test "DeadlineWriter gives up on a peer that stops reading and shuts the socket 
     var rbuf: [64 * 1024]u8 = undefined;
     var r = pair.client.reader(read_deadline.io(), &rbuf);
     _ = try r.interface.discardRemaining();
+}
+
+/// Writes one frame on its own task, so a test can bound a write that hangs.
+const FrameTask = struct {
+    out: *DeadlineWriter,
+    frame: []const u8,
+    failed: bool = false,
+    done: Io.Event = .unset,
+
+    fn run(self: *FrameTask) void {
+        defer self.done.set(self.out.io);
+        self.out.beginFrame();
+        self.out.interface.writeAll(self.frame) catch {
+            self.failed = true;
+        };
+    }
+};
+
+/// One frame larger than the send buffer fails at its deadline. The peer reads
+/// nothing, or 64 bytes every 2 ms until long after the deadline.
+fn expectFrameTimeout(reads: bool) !void {
+    const io = std.testing.io;
+    const frame: [256 * 1024]u8 = @splat('x');
+    var pair = try LoopbackPair.init(io);
+    defer pair.deinit(io);
+    try LoopbackPair.setBuffer(pair.server, std.c.SO.SNDBUF);
+    try LoopbackPair.setBuffer(pair.client, std.c.SO.RCVBUF);
+    var out = DeadlineWriter.init(io, pair.server, &.{});
+    out.timeout = .fromMilliseconds(100);
+    var task: FrameTask = .{ .out = &out, .frame = &frame };
+    var writing = try io.concurrent(FrameTask.run, .{&task});
+    defer writing.await(io);
+    // Releases a sender that ignored the deadline.
+    defer pair.server.shutdown(io, .both) catch {};
+    const limit: Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(1), .clock = .awake });
+    var read_deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = limit } };
+    var buf: [64]u8 = undefined;
+    var reader = pair.client.reader(read_deadline.io(), &buf);
+    while (reads and !task.done.isSet() and limit.compare(.gt, .now(io, .awake))) {
+        reader.interface.fillMore() catch break;
+        reader.interface.tossBuffered();
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try task.done.waitTimeout(io, .{ .deadline = limit });
+    try std.testing.expect(task.failed);
+}
+
+test "DeadlineWriter ends a frame larger than the send buffer when the peer never reads" {
+    try expectFrameTimeout(false);
+}
+
+test "DeadlineWriter ends a frame larger than the send buffer when the peer reads slowly" {
+    try expectFrameTimeout(true);
+}
+
+test "DeadlineWriter delivers a frame larger than the send buffer whole" {
+    const io = std.testing.io;
+    var pair = try LoopbackPair.init(io);
+    defer pair.deinit(io);
+    try LoopbackPair.setBuffer(pair.server, std.c.SO.SNDBUF);
+    var frame: [256 * 1024]u8 = undefined;
+    for (&frame, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% i / 256);
+    var out = DeadlineWriter.init(io, pair.server, &.{});
+    var task: FrameTask = .{ .out = &out, .frame = &frame };
+    var writing = try io.concurrent(FrameTask.run, .{&task});
+    defer writing.await(io);
+    defer pair.server.shutdown(io, .both) catch {};
+    var read_deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    var buf: [4096]u8 = undefined;
+    var reader = pair.client.reader(read_deadline.io(), &buf);
+    var got: [frame.len]u8 = undefined;
+    try reader.interface.readSliceAll(&got);
+    try std.testing.expectEqualSlices(u8, &frame, &got);
+    try task.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expect(!task.failed);
+}
+
+test "DeadlineWriter shuts down a cancelled write and leaves the task cancelled" {
+    const io = std.testing.io;
+    var pair = try LoopbackPair.init(io);
+    defer pair.deinit(io);
+    try LoopbackPair.setBuffer(pair.server, std.c.SO.SNDBUF);
+    try LoopbackPair.setBuffer(pair.client, std.c.SO.RCVBUF);
+    const Writer = struct {
+        fn run(out: *DeadlineWriter, frame: []const u8) Io.Cancelable!bool {
+            out.interface.writeAll(frame) catch {
+                try out.io.checkCancel();
+                return false;
+            };
+            return true;
+        }
+    };
+    const frame: [256 * 1024]u8 = @splat('x');
+    var out = DeadlineWriter.init(io, pair.server, &.{});
+    var writing = try io.concurrent(Writer.run, .{ &out, &frame });
+    try std.testing.expectError(error.Canceled, writing.cancel(io));
+    var read_deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(1), .clock = .awake }) } };
+    var buf: [4096]u8 = undefined;
+    var reader = pair.client.reader(read_deadline.io(), &buf);
+    _ = try reader.interface.discardRemaining();
 }
 
 test "DeadlineWriter keeps the first deadline across successful partial frame writes" {
