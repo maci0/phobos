@@ -1325,6 +1325,54 @@ test "daemon estimator runner probes and automatically processes metadata" {
     try testing.expect(result.object.get("bypassed").?.bool);
 }
 
+test "a running estimator holds up no other upload, copy or move" {
+    const ts = try fixtureServer();
+    defer ts.stop();
+    const Backend = struct {
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+        gave_up: std.atomic.Value(bool) = .init(false),
+        fn run(ptr: *anyopaque, io: Io, alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (argv.len > 3 and std.mem.eql(u8, argv[3], "post-process")) {
+                self.entered.set(io);
+                // Ends a test whose requests wait for this call.
+                self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch self.gave_up.store(true, .release);
+            }
+            return NativeFixture.run(ptr, io, alloc, argv);
+        }
+    };
+    var backend: Backend = .{};
+    ts.app.setAnalysisRunner(.{ .context = &backend, .run = Backend.run });
+    ts.app.analysis_ctx.timeout = .fromSeconds(30);
+    ts.app.file_ctx.auto_analysis = ts.app.analysis_ctx;
+    ts.app.file_ctx.queue_gcode_uploads = true;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Upload = struct {
+        fn run(server: *@import("../testutil/server.zig").TestServer) ![]u8 {
+            return server.uploadFile(std.heap.smp_allocator, "gcodes\r\n------phobostestboundary\r\nContent-Disposition: form-data; name=\"print\"\r\n\r\ntrue", null, "first.gcode", "G1 X1\n");
+        }
+    };
+    var first = try ts.io.concurrent(Upload.run, .{ts});
+    defer if (first.cancel(ts.io)) |reply| std.heap.smp_allocator.free(reply) else |_| {};
+    try backend.entered.waitTimeout(ts.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+
+    try testing.expect(std.mem.find(u8, try ts.uploadFile(a, "config", null, "second.cfg", "x"), "\"create_file\"") != null);
+    try testing.expect(std.mem.find(u8, try ts.postJson(a, "/server/files/copy", "{\"source\":\"config/second.cfg\",\"dest\":\"config/copy.cfg\"}"), "\"create_file\"") != null);
+    try testing.expect(std.mem.find(u8, try ts.postJson(a, "/server/files/move", "{\"source\":\"gcodes/first.gcode\",\"dest\":\"gcodes/moved.gcode\"}"), "\"move_file\"") != null);
+    try testing.expect(!backend.gave_up.load(.acquire));
+    backend.release.set(ts.io);
+
+    // The move took the first file: its upload still succeeds, without a print.
+    const reply = (try mkParams(a, try first.await(ts.io))).object.get("result").?.object;
+    try testing.expectEqualStrings("first.gcode", reply.get("item").?.object.get("path").?.string);
+    try testing.expect(!reply.get("print_queued").?.bool);
+    try testing.expectEqualStrings("G1 X1\n", try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/moved.gcode", a, .limited(64)));
+    try testing.expectError(error.FileNotFound, ts.tmp.dir.access(ts.io, "gcodes/first.gcode", .{}));
+}
+
 test "fuzz analysis opt-in requires complete version and checksum" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {

@@ -138,7 +138,8 @@ pub const FileCtx = struct {
     /// io is unset.
     metadata_cache_mutex: std.Io.Mutex = .init,
     /// Serializes moves, copies and archives, which release Core while they
-    /// transfer data, and the publishing of uploads. Never wait for it with Core held; see `lockTransfers`.
+    /// transfer data, and uploads becoming visible. Never wait for it with Core
+    /// held; see `lockTransfers`.
     transfer_mutex: std.Io.Mutex = .init,
     /// `root/relative` paths omitted from listings. Forge-X `excludes`.
     excludes: [][]const u8 = &.{},
@@ -2130,7 +2131,8 @@ pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Reso
     const io = try ctx.requireIo();
     const info = try buildNotifyInfo(io, alloc, "create_file", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
-    const printing = if (start_print and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
+    // A move may have taken the file away since it was published.
+    const printing = if (start_print and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel) and ctx.fileExists("gcodes", resolved.rel)) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
 
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "item", info.object.get("item").?);
@@ -2147,7 +2149,7 @@ pub fn finishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, staged: *std.Io.Fil
     const requested = try std.Io.Dir.path.join(alloc, &.{ root, path, filename });
     const destination = try resolveRequestPath(ctx, alloc, requested);
     if (!packaged and std.mem.eql(u8, initial.abs, destination.abs)) {
-        try publishOffCore(ctx, io, alloc, staged, destination);
+        try publishUpload(ctx, alloc, staged, destination);
         return destination;
     }
     // Atomic's named staging descriptor may be write-only on ARM Linux.
@@ -2183,21 +2185,29 @@ pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.Fil
         try writer.end();
         try output.file.sync(io);
     }
-    try publishOffCore(ctx, io, alloc, &output, resolved);
+    try publishUpload(ctx, alloc, &output, resolved);
     return resolved;
 }
 
-/// Call off Core. Waits for a running transfer: a move deletes its source after
-/// copying it, and an upload that arrived there in between with it.
-fn publishOffCore(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
-    try ctx.transfer_mutex.lock(io);
-    defer ctx.transfer_mutex.unlock(io);
-    if (ctx.bus) |bus| return bus.core.run(io, publishUpload, .{ ctx, alloc, output, resolved });
-    return publishUpload(ctx, alloc, output, resolved);
+/// Make a complete upload visible, then scan it. Call off Core. The scan can take
+/// as long as the estimator, so it holds up no other transfer; a move may take the
+/// file away meanwhile.
+fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
+    const io = try ctx.requireIo();
+    {
+        // A move deletes its source after copying it, and with it an upload that
+        // became visible there in between.
+        try ctx.transfer_mutex.lock(io);
+        defer ctx.transfer_mutex.unlock(io);
+        if (ctx.bus) |bus| try bus.core.run(io, FileCtx.replaceUpload, .{ ctx, alloc, output, resolved }) else try ctx.replaceUpload(alloc, output, resolved);
+    }
+    if (ctx.bus) |bus| return bus.core.run(io, scanUpload, .{ ctx, alloc, resolved });
+    return scanUpload(ctx, alloc, resolved);
 }
 
-fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
-    try ctx.replaceUpload(alloc, output, resolved);
+/// Process a visible upload with the estimator and store its metadata. Call under
+/// Core, which is released meanwhile.
+fn scanUpload(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved) !void {
     if (std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) {
         if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, resolved.rel);
         // The file is already published: a metadata failure must not report
