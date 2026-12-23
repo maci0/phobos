@@ -840,8 +840,7 @@ step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM
 # host or under qemu), so on x86 hosts it is a compile check plus,
 # where qemu is present, a run, never a silent skip. The lanes are integer-only
 # (no float reassociation/FMA surface), so exact vs std.json is the
-# contract on every level. Mirror of the CI step in
-# .github/workflows/ci.yml (keep the two in step).
+# contract on every level.
 lane_level() {
   local label=$1 target=$2 cpu=$3 run_bin=${4:-}
   for lane_test in src/json/value.zig src/json/parse.zig; do
@@ -853,19 +852,17 @@ lane_level() {
       else
         "$run_bin" .scratch/lane-testbin >> "$lane_log" 2>&1 || { cat "$lane_log"; rm -f -- "$lane_log"; fail "lane tests failed for $lane_test at $label under $run_bin"; }
       fi
-      lane_ran=$(grep -Ec '^[0-9]+/[0-9]+ ' "$lane_log" || true)
-      lane_skips=$(grep -c 'SKIP ' "$lane_log" || true)
-      [[ $lane_ran =~ ^[0-9]+$ ]] || lane_ran=0
-      [[ $lane_skips =~ ^[0-9]+$ ]] || lane_skips=0
-      echo "check.sh: lane $lane_test ($label): $lane_ran test(s) reported, $lane_skips skip(s) (log: $lane_log)"
-      if (( lane_skips > 0 )); then
-        grep 'SKIP ' "$lane_log" || true
-        fail "lane tests skipped at $label ($lane_test): $lane_skips skip(s); a skipped lane test is not a pass"
+      if grep -a 'SKIP ' "$lane_log"; then
+        fail "lane tests skipped at $label ($lane_test); a skipped lane test is not a pass"
       fi
-      # A lane binary that collected zero tests exits 0 printing
-      # "All 0 tests passed." (verified locally), so an exit code
-      # alone cannot prove the lanes ran. Count per-test lines.
-      (( lane_ran >= 1 )) || fail "lane $lane_test ran $lane_ran tests at $label; refusing a zero-test pass (tests may have been lost from the lane binary)"
+      # The runner exits 0 on a binary that lost its tests, so require
+      # every number 1..total to be reported exactly once.
+      lane_total=$(grep -aEom1 '^[0-9]+/[0-9]+ ' "$lane_log" | tr -d ' ' | cut -d/ -f2 || true)
+      if [[ ! $lane_total =~ ^[1-9][0-9]*$ ]] ||
+        ! cmp -s <(grep -aEo '^[0-9]+/[0-9]+ ' "$lane_log") <(seq -f "%.0f/$lane_total " "$lane_total"); then
+        fail "lane $lane_test at $label did not report each of its ${lane_total:-0} numbered tests exactly once"
+      fi
+      echo "check.sh: lane $lane_test ($label): all $lane_total tests reported, none skipped"
     else
       echo "check.sh: lane $lane_test ($label): compiled at shipped level ($target); run requires matching hardware or qemu (not executed here)"
     fi

@@ -27,6 +27,8 @@ printer credentials and does not deploy to a printer.
   fixture may skip. OpenSSL, socat and FFmpeg are installed for TLS and native
   timelapse encoding/decoding fixtures.
   Logs are retained as artifacts. No test uses a live printer database.
+  `scripts/check.sh` also compiles the JSON SIMD tests for every shipped CPU
+  profile and runs the x86-64 ones at the shipped vector width.
 - All eight [Linux profiles](BUILDS.md) build independently. The build helper
   checks ELF class/machine, static linkage, ARM and MIPS ABI/FPU attributes and checksums.
 - The exact x86-64 and AArch64 release assets execute natively, check their
@@ -45,7 +47,8 @@ delaying the test/build matrices behind the full `check.sh` run.
 
 The workflow actions are pinned to full commits. Ordinary jobs have read-only
 repository permissions; checkout does not persist credentials. Only the final
-tag publication job receives `contents: write`. New main/PR runs cancel older
+tag publication job receives `contents: write` and the two permissions for
+signed build provenance. New main/PR runs cancel older
 runs for the same ref; tag runs are not canceled by this policy.
 
 ## Versioning
