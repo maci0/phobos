@@ -3,6 +3,26 @@
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
+usage() {
+    cat <<'USAGE'
+Usage: scripts/test.sh [Debug|ReleaseSafe|ReleaseFast]
+Build the standalone test artifact in the named mode (default Debug)
+and run it. Preflight names a missing or wrong-version zig and, in
+strict mode (CI or PHOBOS_TEST_STRICT=1), a missing openssl/socat/ffmpeg.
+Single test while editing: zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-filter="<text>" (fast loop only: a test that needs the shipped mode must not pass with nothing run there)
+USAGE
+}
+if (($#)); then
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        Debug|ReleaseSafe|ReleaseFast) ;;
+        *) echo "test.sh: unknown argument: $1 (expected Debug, ReleaseSafe or ReleaseFast; try --help)" >&2; exit 1 ;;
+    esac
+    if (($# > 1)); then
+        echo "test.sh: expected at most one argument (Debug, ReleaseSafe or ReleaseFast; try --help)" >&2
+        exit 1
+    fi
+fi
 BUILD_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 while [[ ! -f "$BUILD_ROOT/build.zig.zon" ]]; do
     [[ $BUILD_ROOT != / ]] || { echo 'build.zig.zon not found' >&2; exit 1; }
@@ -49,37 +69,12 @@ if command -v ffmpeg >/dev/null 2>&1; then
     ffmpeg_version="$(ffmpeg -version 2>/dev/null | head -n 1)"
     [[ "$ffmpeg_version" == ffmpeg\ version\ 6.1.1-3ubuntu5\ * ]] || missing_tools+=("ffmpeg(version:$ffmpeg_version)")
 fi
-# timelapse probes PATH locations (/usr/local/bin, /bin, /usr/bin, …),
-# not just this shell's PATH — but `command -v` above already covers
-# the PATH case; also accept a well-known absolute location so a
-# stripped-PATH CI host with /usr/bin/ffmpeg still counts as present.
-{ command -v ffmpeg >/dev/null 2>&1 || [[ -x /usr/bin/ffmpeg || -x /usr/local/bin/ffmpeg || -x /bin/ffmpeg ]]; } || { [[ " ${missing_tools[*]:-} " == *" ffmpeg "* ]] || missing_tools+=(ffmpeg); }
 if (( ${#missing_tools[@]} > 0 )); then
     if (( strict )); then
         echo "test.sh: error: missing test tool(s): ${missing_tools[*]}; their tests would skip silently (TLS mqtt/ws, timelapse ffmpeg). Install them (CI does) or unset CI/PHOBOS_TEST_STRICT for a local run." >&2
         exit 1
     fi
     echo "test.sh: warning: missing test tool(s): ${missing_tools[*]}; TLS/timelapse tests will SKIP and the runner will still exit 0. Install them for a full local run." >&2
-fi
-usage() {
-    cat <<'USAGE'
-Usage: scripts/test.sh [Debug|ReleaseSafe|ReleaseFast]
-Build the standalone test artifact in the named mode (default Debug)
-and run it. Preflight names a missing or wrong-version zig and, in
-strict mode (CI or PHOBOS_TEST_STRICT=1), a missing openssl/socat/ffmpeg.
-Single test while editing: zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug -Dtest-filter="<text>" (fast loop only: a test that needs the shipped mode must not pass with nothing run there)
-USAGE
-}
-if (($#)); then
-    case "$1" in
-        -h|--help) usage; exit 0 ;;
-        Debug|ReleaseSafe|ReleaseFast) ;;
-        *) echo "test.sh: unknown argument: $1 (expected Debug, ReleaseSafe or ReleaseFast; try --help)" >&2; exit 1 ;;
-    esac
-    if (($# > 1)); then
-        echo "test.sh: expected at most one argument (Debug, ReleaseSafe or ReleaseFast; try --help)" >&2
-        exit 1
-    fi
 fi
 mode=${1:-Debug}
 prefix=".scratch/tests-$mode"
