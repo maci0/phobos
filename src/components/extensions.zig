@@ -99,7 +99,7 @@ pub const ExtensionsCtx = struct {
         if (data) |value| if (value != .null) try event_data.put(alloc, "data", value);
         const frame = try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = notify.names.agent_event, .params = [_]std.json.Value{.{ .object = event_data }} }, .{});
         defer alloc.free(frame);
-        try bus.conns.broadcastExcept(io, alloc, frame, null, null, conn.id);
+        try bus.conns.broadcast(io, alloc, .{ .frame = frame }, conn.id);
     }
 
     /// Response correlation runs on the reader, independently of Core.

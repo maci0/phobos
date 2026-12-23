@@ -984,25 +984,13 @@ pub const KlippyCtx = struct {
         if (self.on_status) |callback| if (self.event_ctx) |ctx| callback(ctx, io, status_dict, eventtime);
 
         var it = status_dict.object.iterator();
-        while (it.next()) |entry| {
-            const obj_name = entry.key_ptr.*;
-            // Any object with a numeric `temperature` is a heater, sensor or fan.
-            if (self.temp_store) |ts| {
-                if (entry.value_ptr.* == .object) {
-                    const od = entry.value_ptr.object;
-                    ts.cacheReadings(io, obj_name, od);
-                }
-            }
-        }
+        // Any object with a numeric `temperature` is a heater, sensor or fan.
+        if (self.temp_store) |ts| while (it.next()) |entry| {
+            if (entry.value_ptr.* == .object) ts.cacheReadings(io, entry.key_ptr.*, entry.value_ptr.object);
+        };
 
-        if (status_dict.object.count() != 0) {
-            var params_arr = try std.json.Array.initCapacity(std.heap.smp_allocator, 2);
-            defer params_arr.deinit();
-            params_arr.appendAssumeCapacity(status_dict);
-            params_arr.appendAssumeCapacity(eventtime);
-            self.bus.emitStatusLocked(io, notify.names.status_update, .{ .array = params_arr }, exclude) catch |err|
-                std.log.warn("status_update notification failed: {s}", .{@errorName(err)});
-        }
+        self.bus.emitStatusLocked(io, status_dict, eventtime, exclude) catch |err|
+            std.log.warn("status_update notification failed: {s}", .{@errorName(err)});
 
         if (status_dict.object.get("print_stats")) |ps| {
             if (self.job_state) |js| js.statusUpdate(ps);

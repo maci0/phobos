@@ -29,8 +29,8 @@
 //! JSON-RPC response on the same socket.
 //!
 //! Subscription gating: `notify_status_update` is delivered only to connections
-//! subscribed to the relevant topics (Moonraker masks unsubscribed uids); every
-//! other notification broadcasts to all authenticated connections. `emitStatus`
+//! subscribed to one of its objects (Moonraker masks unsubscribed uids); every
+//! other notification broadcasts to all authenticated connections. `emitStatusLocked`
 //! filters a complete update by each client's object and field subscriptions.
 //!
 //! Backpressure / slow clients: Moonraker queues messages per connection
@@ -127,83 +127,32 @@ pub const NotifyBus = struct {
     }
 
     /// Broadcast a notification to ALL live connections in FIFO total order.
-    /// `params` must be a JSON array (or `.null` for no payload). Frames are
-    /// built once and fanned out; dead connections are skipped. The whole
+    /// `params` must be a JSON array (or `.null` for no payload). The whole
     /// emission runs under the `Core` lock so concurrent emits have one
     /// deterministic order.
-    pub fn emit(
-        self: *NotifyBus,
-        io: Io,
-        method: []const u8,
-        params: std.json.Value,
-    ) !void {
+    pub fn emit(self: *NotifyBus, io: Io, method: []const u8, params: std.json.Value) !void {
         self.core.lock(io);
         defer self.core.unlock(io);
-        return self.fanout(io, method, params, false, null);
+        return self.emitLocked(io, method, params);
     }
 
     /// Like `emit`, but assumes the caller ALREADY holds the `Core` lock (e.g.
     /// an API handler invoked through `Core.run`). Emitting via plain `emit`
     /// from such a context would deadlock on the non-reentrant Core mutex, so
-    /// handlers that mutate state under the lock must use this variant. The
-    /// fan-out still runs in the correct serialized order because the lock is
-    /// held for the duration of the enclosing handler.
-    pub fn emitLocked(
-        self: *NotifyBus,
-        io: Io,
-        method: []const u8,
-        params: std.json.Value,
-    ) !void {
-        return self.fanout(io, method, params, false, null);
-    }
-
-    /// Like `emit`, but send one filtered status update per subscribed client.
-    pub fn emitStatus(
-        self: *NotifyBus,
-        io: Io,
-        method: []const u8,
-        params: std.json.Value,
-    ) !void {
-        self.core.lock(io);
-        defer self.core.unlock(io);
-        return self.fanout(io, method, params, true, null);
-    }
-
-    /// Like `emitStatus`, but assumes the caller ALREADY holds the `Core` lock.
-    /// The connection with id `exclude` is skipped.
-    pub fn emitStatusLocked(
-        self: *NotifyBus,
-        io: Io,
-        method: []const u8,
-        params: std.json.Value,
-        exclude: ?u64,
-    ) !void {
-        return self.fanout(io, method, params, true, exclude);
-    }
-
-    /// Core fan-out. Assumes Core is held. Generic frames are built once;
-    /// status frames are filtered per client. The
-    /// registry is snapshotted first so per-connection write mutexes are never
-    /// taken while holding the registry mutex.
-    fn fanout(
-        self: *NotifyBus,
-        io: Io,
-        method: []const u8,
-        params: std.json.Value,
-        status: bool,
-        exclude: ?u64,
-    ) !void {
+    /// handlers that mutate state under the lock must use this variant.
+    pub fn emitLocked(self: *NotifyBus, io: Io, method: []const u8, params: std.json.Value) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
-        const a = arena.allocator();
+        const frame = try buildFrame(arena.allocator(), method, params);
+        try self.conns.broadcast(io, arena.allocator(), .{ .frame = frame }, null);
+    }
 
-        const frame = if (status) "" else try buildFrame(a, method, params);
-        // Refcounted fan-out: broadcast pins target connections under the registry
-        // mutex, releases it during the socket writes (so a slow client cannot
-        // stall connection add/remove), then drops the refs. A concurrent WS
-        // teardown (`Connections.remove`) defers the free while a ref is held, so
-        // there is no use-after-free against background-thread emits.
-        try self.conns.broadcastExcept(io, a, frame, null, if (status) .{ .method = method, .params = params } else null, exclude);
+    /// Send `notify_status_update` with the subscribed part of `objects` to each
+    /// client except the connection with id `exclude`. Caller holds Core.
+    pub fn emitStatusLocked(self: *NotifyBus, io: Io, objects: std.json.Value, eventtime: std.json.Value, exclude: ?u64) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        try self.conns.broadcast(io, arena.allocator(), .{ .status = .{ .objects = objects, .eventtime = eventtime } }, exclude);
     }
 };
 
@@ -331,7 +280,7 @@ test "emit broadcasts to all connections in FIFO order" {
     }
 }
 
-test "emitStatus delivers only to subscribed connections" {
+test "emitStatusLocked delivers only to subscribed connections" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
@@ -356,8 +305,10 @@ test "emitStatus delivers only to subscribed connections" {
     var requested: std.json.ObjectMap = .empty;
     try requested.put(arena.allocator(), "toolhead", .null);
     try conns.replaceSubscriptions(io, sub, .{ .object = requested });
-    const params = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "[{\"toolhead\":{\"position\":[1,2,3]}},12.5]", .{});
-    try bus.emitStatus(io, names.status_update, params);
+    const objects = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"toolhead\":{\"position\":[1,2,3]}}", .{});
+    core.lock(io);
+    defer core.unlock(io);
+    try bus.emitStatusLocked(io, objects, .{ .float = 12.5 }, null);
 
     try std.testing.expectEqual(@as(usize, 1), rs.frames.items.len);
     try std.testing.expectEqual(@as(usize, 0), ru.frames.items.len);

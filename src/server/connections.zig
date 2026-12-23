@@ -10,7 +10,6 @@
 //! share the one global monotonic sequence with the rest of the server.
 
 const std = @import("std");
-const sort_strings = @import("../util/sort_strings.zig");
 const Io = std.Io;
 const Core = @import("core.zig").Core;
 const jv = @import("../json/value.zig");
@@ -18,7 +17,12 @@ const jv = @import("../json/value.zig");
 pub const max_subscription_objects = 1024;
 pub const max_subscription_name_len = 256;
 
-pub const StatusMessage = struct { method: []const u8, params: std.json.Value };
+pub const Message = union(enum) {
+    /// One complete frame for every client.
+    frame: []const u8,
+    /// A `notify_status_update` built for each client from its subscription.
+    status: struct { objects: std.json.Value, eventtime: std.json.Value },
+};
 
 /// Identify metadata supplied by `server.connection.identify`. All fields are
 /// owned by the connection record (duped into the registry allocator) so they
@@ -148,40 +152,27 @@ pub const Connections = struct {
         };
     }
 
-    /// Write `frame` to every connection (optionally filtered by `topic`
-    /// subscription) WITHOUT holding the registry mutex during the (possibly
-    /// blocking) socket writes — so one slow client cannot stall connection
-    /// add/remove server-wide.
+    /// Send `message` to every authenticated connection but `exclude` WITHOUT
+    /// holding the registry mutex during the (possibly blocking) socket writes,
+    /// so one slow client cannot stall connection add/remove server-wide.
     ///
-    /// Safety: under the registry mutex we select the target connections, apply
-    /// the subscription filter, and bump each target's `refs` (so a concurrent
-    /// `remove` defers the free). We release the mutex, write to each target,
-    /// then re-take the mutex to drop the refs and perform any deferred free.
-    /// `targets` is built in `alloc` (the caller's per-broadcast arena).
+    /// Safety: under the registry mutex we select the target connections, build
+    /// their frames and bump each target's `refs` (so a concurrent `remove`
+    /// defers the free). We release the mutex, write to each target, then
+    /// re-take the mutex to drop the refs and perform any deferred free.
+    /// `alloc` is the caller's per-broadcast arena.
     /// Allocation failure returns `error.OutOfMemory` before any frame is written.
-    pub fn broadcast(self: *Connections, io: Io, alloc: std.mem.Allocator, frame: []const u8, topic: ?[]const u8, status: ?StatusMessage) error{OutOfMemory}!void {
-        return self.broadcastExcept(io, alloc, frame, topic, status, null);
-    }
-
-    pub fn broadcastExcept(self: *Connections, io: Io, alloc: std.mem.Allocator, frame: []const u8, topic: ?[]const u8, status: ?StatusMessage, exclude: ?u64) error{OutOfMemory}!void {
+    pub fn broadcast(self: *Connections, io: Io, alloc: std.mem.Allocator, message: Message, exclude: ?u64) error{OutOfMemory}!void {
         const Target = struct { conn: *Connection, frame: []const u8 };
         var targets: std.ArrayList(Target) = .empty;
-        defer targets.deinit(alloc);
-        // Filtered status frames dedupe by subscription-object set: clients
-        // subscribed to the same whole objects (`null` fields) get one
-        // shared frame instead of re-filtering + re-serializing per client.
-        // Field-filtered (`array`) subscriptions always build their own frame.
-        const StatusGroup = struct { key: []const u8, frame: []const u8 };
+        // Clients whose subscriptions select the same fields share one frame.
+        const StatusGroup = struct { selected: std.json.ObjectMap, frame: []const u8 };
         var status_groups: std.ArrayList(StatusGroup) = .empty;
-        defer status_groups.deinit(alloc);
-        defer for (status_groups.items) |group| alloc.free(group.key);
 
         // Phase 1: select + pin (refs) under the registry mutex.
         {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            // Count is known under the lock — size the list once instead of
-            // growing it by doubling on every broadcast.
             try targets.ensureTotalCapacity(alloc, self.list.items.len);
             // `remove` cannot run while the mutex is held, so no free is pending.
             errdefer for (targets.items) |target| {
@@ -190,66 +181,23 @@ pub const Connections = struct {
             for (self.list.items) |conn| {
                 if (exclude == conn.id) continue;
                 if (conn.need_auth.load(.acquire)) continue;
-                var message = frame;
-                if (topic) |t| {
-                    if (!conn.subs.contains(t)) continue;
-                }
-                if (status) |s| {
-                    if (s.params != .array or s.params.array.items.len != 2) continue;
-                    // Whole-object group key: sorted object names joined
-                    // with a separator. Names on the wire contain no NUL,
-                    // so the join is unambiguous. Field filters never
-                    // group (their frame differs per client).
-                    const group_key = blk: {
-                        if (conn.subs.count() == 0) break :blk null;
-                        var names: std.ArrayList([]const u8) = .empty;
-                        defer names.deinit(alloc);
-                        var it = conn.subs.iterator();
-                        while (it.next()) |entry| {
-                            if (entry.value_ptr.* != .null) break :blk null;
-                            try names.append(alloc, entry.key_ptr.*);
-                        }
-                        sort_strings.sort(names.items);
-                        var buf: std.ArrayList(u8) = .empty;
-                        for (names.items, 0..) |name, idx| {
-                            if (idx > 0) try buf.append(alloc, 0);
-                            try buf.appendSlice(alloc, name);
-                        }
-                        break :blk try buf.toOwnedSlice(alloc);
-                    };
-                    var shared: ?[]const u8 = null;
-                    var group_owned: ?[]u8 = group_key;
-                    if (group_key) |gk| {
-                        for (status_groups.items) |group| {
-                            if (std.mem.eql(u8, group.key, gk)) {
-                                shared = group.frame;
-                                break;
-                            }
-                        }
-                    }
-                    if (shared) |group_frame| {
-                        message = group_frame;
-                        if (group_owned) |owned| alloc.free(owned);
-                        group_owned = null;
-                    } else {
-                        const filtered = try filterStatus(alloc, conn.subs, s.params.array.items[0], false);
-                        if (filtered.object.count() == 0) {
-                            if (group_owned) |owned| alloc.free(owned);
-                            continue;
-                        }
-                        message = try std.json.Stringify.valueAlloc(alloc, .{
+                const frame = switch (message) {
+                    .frame => |frame| frame,
+                    .status => |s| frame: {
+                        const selected = (try filterStatus(alloc, conn.subs, s.objects, false)).object;
+                        if (selected.count() == 0) continue;
+                        for (status_groups.items) |group| if (sameSelection(group.selected, selected)) break :frame group.frame;
+                        const frame = try std.json.Stringify.valueAlloc(alloc, .{
                             .jsonrpc = "2.0",
-                            .method = s.method,
-                            .params = .{ jv.StringifyValue{ .value = filtered }, jv.StringifyValue{ .value = s.params.array.items[1] } },
+                            .method = @import("notify.zig").names.status_update,
+                            .params = .{ jv.StringifyValue{ .value = .{ .object = selected } }, jv.StringifyValue{ .value = s.eventtime } },
                         }, .{});
-                        if (group_owned) |owned| {
-                            try status_groups.append(alloc, .{ .key = owned, .frame = message });
-                            group_owned = null;
-                        }
-                    }
-                }
+                        try status_groups.append(alloc, .{ .selected = selected, .frame = frame });
+                        break :frame frame;
+                    },
+                };
                 conn.refs += 1;
-                targets.appendAssumeCapacity(.{ .conn = conn, .frame = message });
+                targets.appendAssumeCapacity(.{ .conn = conn, .frame = frame });
             }
         }
 
@@ -466,6 +414,23 @@ pub fn filterStatus(alloc: std.mem.Allocator, subscriptions: std.json.ObjectMap,
     return .{ .object = out };
 }
 
+/// True when two `filterStatus` results of one status hold the same fields. The
+/// order may differ only between field lists, and then they do not match.
+fn sameSelection(a: std.json.ObjectMap, b: std.json.ObjectMap) bool {
+    if (!sameNames(a.keys(), b.keys())) return false;
+    for (a.values(), b.values()) |x, y| {
+        if (x == .object and !sameNames(x.object.keys(), y.object.keys())) return false;
+    }
+    return true;
+}
+
+fn sameNames(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    if (a.ptr == b.ptr) return true;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
 // --- tests ---------------------------------------------------------------
 
 test "fuzz clearSubscriptions: one or every connection is emptied" {
@@ -581,10 +546,10 @@ test "broadcast skips unauthenticated connections until identify authenticates" 
     defer conns.detachWriter(io, conn);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    try conns.broadcast(io, arena.allocator(), "private output", null, null);
+    try conns.broadcast(io, arena.allocator(), .{ .frame = "private output" }, null);
     try std.testing.expectEqual(@as(usize, 0), writer.frames.items.len);
     try conns.setUser(io, conn, "authenticated");
-    try conns.broadcast(io, arena.allocator(), "private output", null, null);
+    try conns.broadcast(io, arena.allocator(), .{ .frame = "private output" }, null);
     try std.testing.expectEqual(@as(usize, 1), writer.frames.items.len);
     try std.testing.expectEqualStrings("private output", writer.frames.items[0]);
 }
@@ -860,7 +825,7 @@ test "broadcast: connection removed during its own write is freed via deferred r
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try conns.broadcast(io, arena.allocator(), "frame", null, null);
+    try conns.broadcast(io, arena.allocator(), .{ .frame = "frame" }, null);
 
     try std.testing.expect(rem.called);
     try std.testing.expectEqual(@as(usize, 0), conns.count(io));
@@ -902,12 +867,12 @@ test "broadcast reports allocation failure, writes nothing and releases every pi
         conns.attachWriter(io, conn.*, rec, RecordWriter.write);
         try conns.replaceSubscriptions(io, conn.*, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":null}", .{}));
     }
-    const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"toolhead\":{\"position\":[1,2,3]}},10]", .{});
+    const status = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":{\"position\":[1,2,3]}}", .{});
     // Fail each allocation in turn (target list, then each target's filter and
     // frame) until the broadcast completes.
     const failures = for (0..64) |fail_index| {
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-        conns.broadcast(io, failing.allocator(), "", null, .{ .method = "notify_status_update", .params = params }) catch |err| {
+        conns.broadcast(io, failing.allocator(), .{ .status = .{ .objects = status, .eventtime = .{ .integer = 10 } } }, null) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             for (pinned, recs) |conn, rec| {
                 try std.testing.expectEqual(@as(u32, 0), conn.refs);
@@ -943,8 +908,8 @@ test "subscription replacement filters fields and removes stale aggregate names"
     const a = arena.allocator();
     const objects = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":[\"position\"]}", .{});
     try conns.replaceSubscriptions(io, conn, objects);
-    const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"toolhead\":{\"position\":[1,2,3],\"velocity\":4},\"extruder\":{\"temperature\":21}},10]", .{});
-    try conns.broadcast(io, a, "unfiltered", "toolhead", .{ .method = "notify_status_update", .params = params });
+    const printer = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":{\"position\":[1,2,3],\"velocity\":4},\"extruder\":{\"temperature\":21}}", .{});
+    try conns.broadcast(io, a, .{ .status = .{ .objects = printer, .eventtime = .{ .integer = 10 } } }, null);
     try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
     const message = try std.json.parseFromSliceLeaky(std.json.Value, a, rec.frames.items[0], .{});
     const status = message.object.get("params").?.array.items[0].object;
@@ -953,8 +918,9 @@ test "subscription replacement filters fields and removes stale aggregate names"
     try std.testing.expectEqual(@as(usize, 1), toolhead.count());
     try std.testing.expect(toolhead.contains("position"));
     try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"extruder\":null}", .{}));
-    try conns.broadcast(io, a, "unfiltered", "toolhead", .{ .method = "notify_status_update", .params = params });
-    try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
+    try conns.broadcast(io, a, .{ .status = .{ .objects = printer, .eventtime = .{ .integer = 10 } } }, null);
+    try std.testing.expectEqual(@as(usize, 2), rec.frames.items.len);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"notify_status_update\",\"params\":[{\"extruder\":{\"temperature\":21}},10]}", rec.frames.items[1]);
     var aggregate: std.json.ObjectMap = .empty;
     try conns.appendSubscriptionObjects(io, a, &aggregate);
     try std.testing.expectEqual(@as(usize, 1), aggregate.count());
@@ -966,6 +932,68 @@ test "subscription replacement filters fields and removes stale aggregate names"
     aggregate = .empty;
     try conns.appendSubscriptionObjects(io, a, &aggregate);
     try std.testing.expectEqual(@as(usize, 0), aggregate.count());
+}
+
+test "clients selecting the same fields share one status frame" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var core = Core.init();
+    var conns = Connections.init(alloc, &core);
+    defer conns.deinit(io);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Pointer = struct {
+        frame: ?[*]const u8 = null,
+        fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frame = bytes.ptr;
+        }
+    };
+    const subs = [_][]const u8{
+        "{\"extruder\":null,\"fan\":null}",
+        "{\"idle\":null,\"fan\":null,\"extruder\":null}",
+        "{\"extruder\":[\"temperature\",\"target\"],\"fan\":null}",
+        "{\"extruder\":[\"temperature\"],\"fan\":null}",
+        "{\"extruder\":null}",
+    };
+    var seen: [subs.len]Pointer = @splat(.{});
+    for (subs, &seen) |text, *pointer| {
+        const conn = try conns.add(io, false);
+        conns.attachWriter(io, conn, pointer, Pointer.write);
+        try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}));
+    }
+    const status = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"extruder\":{\"temperature\":21,\"target\":0},\"fan\":{\"speed\":1}}", .{});
+    try conns.broadcast(io, a, .{ .status = .{ .objects = status, .eventtime = .{ .integer = 1 } } }, null);
+    try std.testing.expectEqual(seen[0].frame.?, seen[1].frame.?);
+    try std.testing.expectEqual(seen[0].frame.?, seen[2].frame.?);
+    try std.testing.expect(seen[3].frame.? != seen[0].frame.?);
+    try std.testing.expect(seen[4].frame.? != seen[0].frame.?);
+    try std.testing.expect(seen[4].frame.? != seen[3].frame.?);
+}
+
+test "fuzz sameSelection: a match means identical JSON" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const status = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"a\":{\"x\":1,\"y\":2},\"b\":{\"x\":3},\"c\":4}", .{});
+            const requests = [_][]const u8{ "null", "[]", "[\"x\"]", "[\"x\",\"y\"]", "[\"y\",\"x\"]" };
+            var selected: [2]std.json.ObjectMap = undefined;
+            for (&selected, 0..) |*one, i| {
+                var subs: std.json.ObjectMap = .empty;
+                for ([_][]const u8{ "a", "b", "c" }, 0..) |name, j| {
+                    const pick = smith.valueRangeAtMostWithHash(u8, 0, requests.len, @intCast(i * 3 + j));
+                    if (pick < requests.len) try subs.put(a, name, try std.json.parseFromSliceLeaky(std.json.Value, a, requests[pick], .{}));
+                }
+                one.* = (try filterStatus(a, subs, status, false)).object;
+            }
+            var texts: [2][]const u8 = undefined;
+            for (&texts, selected) |*text, one| text.* = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = one }, .{});
+            try std.testing.expectEqual(std.mem.eql(u8, texts[0], texts[1]), sameSelection(selected[0], selected[1]));
+        }
+    }.run, .{});
 }
 
 test "subscription replacement preserves old state on allocation failure" {
@@ -1029,10 +1057,7 @@ test "fuzz subscription replacement and status filtering keep only requested fie
             var record: RecordWriter = .{ .alloc = a };
             defer record.deinit();
             conns.attachWriter(io, conn, &record, RecordWriter.write);
-            var params: std.json.Array = .init(a);
-            try params.append(status);
-            try params.append(.{ .integer = 42 });
-            try conns.broadcast(io, a, "", null, .{ .method = "notify_status_update", .params = .{ .array = params } });
+            try conns.broadcast(io, a, .{ .status = .{ .objects = status, .eventtime = .{ .integer = 42 } } }, null);
             const expected = try filterStatus(a, conn.subs, status, false);
             try std.testing.expectEqual(@as(usize, if (expected.object.count() == 0) 0 else 1), record.frames.items.len);
             if (record.frames.items.len != 0) {
