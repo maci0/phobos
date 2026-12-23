@@ -1,4 +1,4 @@
-//! machine.* core API component — Moonraker-compatible machine management.
+//! machine.* core API component: Moonraker-compatible machine management.
 //!
 //! Mirrors the endpoints registered in
 //! `vendor/moonraker/moonraker/components/machine.py` and the `machine.proc_stats`
@@ -107,7 +107,7 @@ pub const default_allowed_services = [_][]const u8{
     "ratos-configurator",
 };
 
-/// System provider kind — which init/service manager drives machine.services.*
+/// System provider kind: which init/service manager drives machine.services.*
 /// (Moonraker's `provider` config). phobos collapses systemd_cli/systemd_dbus to
 /// one `systemd` path (both shell out to `systemctl`); `supervisord*` uses
 /// `supervisorctl`; Forge-X `simple` runs `<script_path>/<service> <action>`.
@@ -175,9 +175,8 @@ const state_intern_map = blk: {
 /// wired after the event loop starts (setIo); handlers fall back to empty
 /// shapes when io is absent (pure unit tests).
 ///
-/// run_cmd_fn, when non-null, replaces std.process.run calls in handlers
-/// (services.*, reboot, shutdown) so integration tests can intercept systemctl
-/// invocations without touching the host.
+/// run_cmd_fn, when non-null, replaces every `process.run` call so tests can
+/// intercept `systemctl` and `ip` invocations without touching the host.
 pub const MachineCtx = struct {
     pub const RunCmdResult = struct { stdout: []u8, stderr: []u8 };
     pub const RunCmdFn = *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, argv: []const []const u8) anyerror!RunCmdResult;
@@ -276,9 +275,8 @@ pub const MachineCtx = struct {
     /// harnesses before calling httpServer to avoid background-thread + thread-
     /// pool interactions that can deadlock tests.
     no_proc_stat_timer: bool = false,
-    /// Mockable command-runner. When non-null, service / reboot / shutdown
-    /// handlers call this instead of std.process.run. Opaque pointer is
-    /// typically the test harness. Caller owns returned stdout and stderr.
+    /// Mockable command-runner (see above). The opaque pointer is typically the
+    /// test harness. Caller owns returned stdout and stderr.
     run_cmd_fn: ?RunCmdFn = null,
     run_cmd_ctx: ?*anyopaque = null,
 
@@ -394,7 +392,7 @@ pub const MachineCtx = struct {
     }
 
     /// Set a mock command-runner for integration tests. When non-null,
-    /// handler functions call fn(ctx, alloc, argv) instead of std.process.run.
+    /// `runCmd` calls fn(ctx, alloc, argv) instead of `process.run`.
     pub fn setRunCmdFn(self: *MachineCtx, run_cmd_fn: RunCmdFn, ctx: *anyopaque) void {
         self.run_cmd_fn = run_cmd_fn;
         self.run_cmd_ctx = ctx;
@@ -410,12 +408,6 @@ pub const MachineCtx = struct {
     /// Call under Core when runtime is wired, or before runtime starts.
     pub fn serviceActionLocked(self: *MachineCtx, alloc: std.mem.Allocator, action: ServiceAction, name: []const u8) !void {
         try performServiceAction(self, name, alloc, action, null);
-    }
-
-    /// Keyed variant: replay of (idem_key, action, service) is a no-op
-    /// success. Caller holds Core (see serviceActionLocked).
-    pub fn serviceActionKeyedLocked(self: *MachineCtx, alloc: std.mem.Allocator, action: ServiceAction, name: []const u8, idem_key: ?[]const u8) !void {
-        try performServiceAction(self, name, alloc, action, idem_key);
     }
 
     /// Forge-X updater preflight. This action is never exposed as a public verb.
@@ -486,7 +478,7 @@ pub const MachineCtx = struct {
         return if (self.run_cmd_fn == null) self.io else null;
     }
 
-    /// Run a command via the mock (when set) or std.process.run. A real process
+    /// Run a command via the mock (when set) or `process.run`. A real process
     /// is killed after `timeout_s` seconds (error.Timeout) and fails with
     /// error.StreamTooLong once stdout or stderr exceeds `cmd_output_limit`.
     fn runCmd(self: *MachineCtx, alloc: std.mem.Allocator, argv: []const []const u8, timeout_s: f64) !RunCmdResult {
@@ -560,7 +552,7 @@ pub const MachineCtx = struct {
     }
 };
 
-// --- Proc stat timer — periodic notify_proc_stat_update emission ---
+// --- Proc stat timer: periodic notify_proc_stat_update emission ---
 
 /// Samples process statistics every second, emits `notify_proc_stat_update` and
 /// polls services every other tick. The first pass is immediate.
@@ -762,33 +754,22 @@ fn readFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
     return fr.interface.allocRemaining(alloc, .limited(max_file_bytes)) catch null;
 }
 
-/// `readFile` through the host-root seam: when the simulator has set
-/// `ctx.host_root`, fixed host paths (`/proc/...`, `/sys/...`,
-/// `/etc/os-release`, `/etc/passwd`) resolve under that root so the
-/// canned tree replaces the live host. Null root keeps live-host
-/// behaviour byte-identical.
-fn readHostFile(ctx: *MachineCtx, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
-    const io = ctx.io orelse return null;
-    if (ctx.host_root) |root| {
-        const joined = std.Io.Dir.path.join(alloc, &.{ root, path }) catch return null;
-        defer alloc.free(joined);
-        return readFile(io, alloc, joined);
-    }
-    return readFile(io, alloc, path);
+/// `path` on the live host, or under `ctx.host_root` when a simulator set it.
+/// Null when the joined path does not fit `buf`.
+fn hostPath(ctx: *const MachineCtx, buf: []u8, path: []const u8) ?[]const u8 {
+    const root = ctx.host_root orelse return path;
+    return std.mem.print(buf, "{s}{s}", .{ root, path }) catch null;
 }
 
-/// Existence probe through the host-root seam (see `readHostFile`).
-fn hostFileExists(ctx: *MachineCtx, path: []const u8) bool {
-    const io = ctx.io orelse return false;
-    if (ctx.host_root) |root| {
-        var buf: [512]u8 = undefined;
-        const joined = std.mem.print(&buf, "{s}{s}", .{ root, path }) catch return false;
-        const f = Dir.cwd().openFile(io, joined, .{}) catch return false;
-        f.close(io);
-        return true;
-    }
-    const f = Dir.cwd().openFile(io, path, .{}) catch return false;
-    f.close(io);
+/// `readFile` of a fixed host path, through `hostPath`. Null without io.
+fn readHostFile(ctx: *const MachineCtx, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+    var buf: [Dir.max_path_bytes]u8 = undefined;
+    return readFile(ctx.io orelse return null, alloc, hostPath(ctx, &buf, path) orelse return null);
+}
+
+fn hostFileExists(ctx: *const MachineCtx, path: []const u8) bool {
+    var buf: [Dir.max_path_bytes]u8 = undefined;
+    Dir.cwd().access(ctx.io orelse return false, hostPath(ctx, &buf, path) orelse return false, .{}) catch return false;
     return true;
 }
 
@@ -811,7 +792,7 @@ pub fn parseCpuinfo(text: []const u8) CpuParse {
     // cpu_desc: first "model name : <desc>" line.
     out.cpu_desc = matchKeyColon(text, "model name") orelse "";
     // ARM SBC fields, present only on the last cpuinfo block in practice but a
-    // line scan is sufficient and robust.
+    // line scan is sufficient.
     out.hardware_desc = matchKeyColon(text, "Hardware") orelse "";
     out.model = matchKeyColon(text, "Model") orelse "";
     if (matchKeyColon(text, "Serial")) |sn| {
@@ -840,17 +821,16 @@ fn matchKeyColon(text: []const u8, key: []const u8) ?[]const u8 {
 /// Parse MemTotal from /proc/meminfo. Returns (kib, units) or (0, "") on any
 /// failure. Units mirror Moonraker (`parts[2]`, typically "kB").
 pub fn parseMemTotal(text: []const u8) struct { total: i64, units: []const u8 } {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        if (!std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "MemTotal:")) continue;
-        var fields = std.mem.tokenizeAny(u8, line, " \t\r");
-        _ = fields.next(); // "MemTotal:"
-        const num = fields.next() orelse return .{ .total = 0, .units = "" };
-        const units = fields.next() orelse "";
-        const val = std.fmt.parseInt(i64, num, 10) catch return .{ .total = 0, .units = "" };
-        return .{ .total = val, .units = units };
-    }
-    return .{ .total = 0, .units = "" };
+    const total = parseMemKib(text, "MemTotal") orelse return .{ .total = 0, .units = "" };
+    var fields = std.mem.tokenizeAny(u8, matchKeyColon(text, "MemTotal").?, " \t");
+    _ = fields.next(); // the number
+    return .{ .total = total, .units = fields.next() orelse "" };
+}
+
+/// The number of a /proc/meminfo "<key>: <int> kB" line.
+fn parseMemKib(text: []const u8, key: []const u8) ?i64 {
+    var fields = std.mem.tokenizeAny(u8, matchKeyColon(text, key) orelse return null, " \t");
+    return std.fmt.parseInt(i64, fields.next().?, 10) catch null;
 }
 
 /// Count online CPUs from /proc/cpuinfo by counting "processor" lines. Falls
@@ -874,17 +854,15 @@ fn buildCpuInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     var total_memory: ?i64 = null;
     var mem_units: []const u8 = "";
 
-    if (ctx.io) |_| {
-        if (readHostFile(ctx, alloc, CPUINFO_PATH)) |txt| {
-            cpu = parseCpuinfo(txt);
-            cpu_count = parseCpuCount(txt);
-        }
-        if (readHostFile(ctx, alloc, MEMINFO_PATH)) |txt| {
-            const mem = parseMemTotal(txt);
-            if (mem.total > 0) {
-                total_memory = mem.total;
-                mem_units = mem.units;
-            }
+    if (readHostFile(ctx, alloc, CPUINFO_PATH)) |txt| {
+        cpu = parseCpuinfo(txt);
+        cpu_count = parseCpuCount(txt);
+    }
+    if (readHostFile(ctx, alloc, MEMINFO_PATH)) |txt| {
+        const mem = parseMemTotal(txt);
+        if (mem.total > 0) {
+            total_memory = mem.total;
+            mem_units = mem.units;
         }
     }
 
@@ -896,11 +874,7 @@ fn buildCpuInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
     try obj.put(alloc, "serial_number", .{ .string = cpu.serial_number });
     try obj.put(alloc, "hardware_desc", .{ .string = cpu.hardware_desc });
     try obj.put(alloc, "model", .{ .string = cpu.model });
-    if (total_memory) |tm| {
-        try obj.put(alloc, "total_memory", .{ .integer = tm });
-    } else {
-        try obj.put(alloc, "total_memory", .null);
-    }
+    try obj.put(alloc, "total_memory", if (total_memory) |total| .{ .integer = total } else .null);
     try obj.put(alloc, "memory_units", .{ .string = mem_units });
     return .{ .object = obj };
 }
@@ -972,7 +946,6 @@ pub fn parseOsRelease(text: []const u8) DistroParse {
 /// Build the `sd_info` object from /sys/block/mmcblk0/device/{cid,csd}.
 /// Returns an empty object when no SD card is detected (no cid file).
 fn buildSdInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
-    _ = ctx.io orelse return .{ .object = .empty };
     const cid_raw = readHostFile(ctx, alloc, SD_CID_PATH) orelse return .{ .object = .empty };
     return parseSdInfo(alloc, cid_raw, readHostFile(ctx, alloc, SD_CSD_PATH));
 }
@@ -1060,13 +1033,7 @@ fn parseCsdCapacity(csd_text: []const u8) ?SdCapacity {
 /// the `distro` library (name, id, version, codename, release_info, like,
 /// kernel_version).
 fn buildDistribution(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
-    var d: DistroParse = .{};
-    if (ctx.io) |_| {
-        if (readHostFile(ctx, alloc, OS_RELEASE_PATH)) |txt| {
-            d = parseOsRelease(txt);
-        }
-    }
-
+    const d: DistroParse = if (readHostFile(ctx, alloc, OS_RELEASE_PATH)) |txt| parseOsRelease(txt) else .{};
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "name", .{ .string = d.name });
     try obj.put(alloc, "id", .{ .string = d.id });
@@ -1078,11 +1045,11 @@ fn buildDistribution(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value
     try version_parts.put(alloc, "build_number", .{ .string = parts.build_number });
     try obj.put(alloc, "version_parts", .{ .object = version_parts });
     try obj.put(alloc, "codename", .{ .string = d.version_codename });
-    // release_info: distro.distro_release_info() — empty dict on os-release
+    // release_info: distro.distro_release_info() is an empty dict on os-release
     // based distros.
     try obj.put(alloc, "release_info", .{ .object = .empty });
     try obj.put(alloc, "like", .{ .string = d.like });
-    try obj.put(alloc, "kernel_version", .{ .string = readKernelVersion(ctx, alloc) });
+    try obj.put(alloc, "kernel_version", .{ .string = unameField(ctx, .release, alloc) });
     return .{ .object = obj };
 }
 
@@ -1106,11 +1073,6 @@ fn unameField(ctx: *MachineCtx, which: UnameField, alloc: std.mem.Allocator) []c
     return alloc.dupe(u8, raw) catch "";
 }
 
-/// Kernel release string from uname(2). Empty string on failure.
-fn readKernelVersion(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
-    return unameField(ctx, .release, alloc);
-}
-
 // ===========================================================================
 // Virtualization (/proc/1/cgroup container detection)
 // ===========================================================================
@@ -1123,7 +1085,7 @@ pub const VirtParse = struct {
 /// Pure container detection from /proc/1/cgroup contents. Matches machine.py's
 /// `_check_inside_container` cgroup branch (docker / lxc substrings). systemd's
 /// `systemd-detect-virt` (VM detection) is unavailable in phobos so VM types
-/// are not reported — faithful to Moonraker's "none" default with no dbus.
+/// are not reported, like Moonraker's "none" default with no dbus.
 pub fn parseVirtualization(cgroup_text: []const u8) VirtParse {
     const types = [_][]const u8{ "docker", "lxc" };
     for (types) |t| {
@@ -1256,18 +1218,11 @@ pub fn buildNetworkInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) NetInfo {
 }
 
 fn buildVirtualization(ctx: *MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
-    var v: VirtParse = .{};
-    if (ctx.io) |_| {
-        if (readHostFile(ctx, alloc, CGROUP_PATH)) |txt| {
-            v = parseVirtualization(txt);
-        }
-        // cgroup inconclusive (e.g. cgroup v2): fall back to /proc/1/sched + /.dockerenv.
-        if (std.mem.eql(u8, v.virt_type, "none")) {
-            if (readHostFile(ctx, alloc, "/proc/1/sched")) |sched| {
-                const nl = std.mem.findScalar(u8, sched, '\n') orelse sched.len;
-                const has_dockerenv = hostFileExists(ctx, "/.dockerenv");
-                v = parseSchedContainer(sched[0..nl], has_dockerenv);
-            }
+    var v: VirtParse = if (readHostFile(ctx, alloc, CGROUP_PATH)) |txt| parseVirtualization(txt) else .{};
+    // cgroup inconclusive (e.g. cgroup v2): fall back to /proc/1/sched + /.dockerenv.
+    if (std.mem.eql(u8, v.virt_type, "none")) {
+        if (readHostFile(ctx, alloc, "/proc/1/sched")) |sched| {
+            v = parseSchedContainer(std.mem.sliceTo(sched, '\n'), hostFileExists(ctx, "/.dockerenv"));
         }
     }
     // Moonraker's simple/none provider replaces a bare-metal "none" with
@@ -1542,17 +1497,8 @@ fn parseCpuStat(alloc: std.mem.Allocator, text: []const u8, gpa: std.mem.Allocat
 /// Parse MemTotal / MemAvailable into the system_memory shape
 /// { total, available, used }. Missing keys are omitted.
 pub fn parseSystemMemory(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
-    var total: ?i64 = null;
-    var avail: ?i64 = null;
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        const trimmed = std.mem.trimStart(u8, line, " \t");
-        if (std.mem.startsWith(u8, trimmed, "MemTotal:")) {
-            total = parseSecondInt(trimmed);
-        } else if (std.mem.startsWith(u8, trimmed, "MemAvailable:")) {
-            avail = parseSecondInt(trimmed);
-        }
-    }
+    const total = parseMemKib(text, "MemTotal");
+    const avail = parseMemKib(text, "MemAvailable");
     var obj: std.json.ObjectMap = .empty;
     if (total) |t| try obj.put(alloc, "total", .{ .integer = t });
     if (avail) |a| try obj.put(alloc, "available", .{ .integer = a });
@@ -1562,14 +1508,6 @@ pub fn parseSystemMemory(alloc: std.mem.Allocator, text: []const u8) !std.json.V
         try obj.put(alloc, "used", .{ .integer = @max(0, total.? - avail.?) });
     }
     return .{ .object = obj };
-}
-
-/// Extract the integer after the first token of a "Key: <int> kB" line.
-fn parseSecondInt(line: []const u8) ?i64 {
-    var fields = std.mem.tokenizeAny(u8, line, " \t\r");
-    _ = fields.next(); // key
-    const num = fields.next() orelse return null;
-    return std.fmt.parseInt(i64, num, 10) catch null;
 }
 
 /// Interfaces with a stored bandwidth baseline.
@@ -1827,7 +1765,7 @@ test "fuzz service allowlist rejects unsafe names" {
 
 /// Optimistic post-action state for a service when the manager can't be queried
 /// (the `none` provider, no io, or a failed status query).
-fn optimisticState(action: ServiceAction) struct { []const u8, []const u8 } {
+fn optimisticState(action: ServiceAction) StatePair {
     return switch (action) {
         .start, .restart => .{ "active", "running" },
         .stop => .{ "inactive", "dead" },
@@ -1895,7 +1833,7 @@ fn doServiceAction(ctx: *MachineCtx, params: std.json.Value, alloc: std.mem.Allo
     // check and the record run under service_mutex inside perform*, so
     // concurrent duplicates cannot both proceed. Keyless calls unguarded.
     const idem = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
-    try ctx.serviceActionKeyedLocked(alloc, action, name, idem);
+    try performServiceAction(ctx, name, alloc, action, idem);
     return .{ .string = "ok" };
 }
 
@@ -1917,7 +1855,7 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
     } else if (!ctx.listedService(name) and !std.mem.eql(u8, name, "moonraker")) {
         return error.ServiceNotAllowed;
     }
-    // This action changes service_state, so the cached system_info is now stale —
+    // This action changes service_state, so the cached system_info is now stale:
     // drop it (covers every exit below). Runs under Core, same as handleSystemInfo.
     defer invalidateSystemInfo(ctx);
 
@@ -1963,42 +1901,27 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
     }
 
     // Record before notifying: a notify failure must not leave a completed
-    // action re-runnable under the same key. Recording is best-effort — a
-    // failed dupe logs and proceeds (keyless behaviour), never fails a
+    // action re-runnable under the same key. A failed record must not fail a
     // command that already ran. Runs under service_mutex, so the check at
     // entry and this record bracket the whole command.
-    if (idem_key) |k| recordServiceActionReplay(ctx, k, action, name);
+    if (idem_key) |key| recordServiceActionReplay(ctx, key, action, name) catch |err| std.log.warn("service action replay record dropped: {s}", .{@errorName(err)});
 
     try emitServiceState(ctx, alloc, name, entry);
 }
 
-/// Best-effort ledger append (caller holds service_mutex): a failed dupe
-/// logs and proceeds as keyless, never fails a command that already ran.
-fn recordServiceActionReplay(ctx: *MachineCtx, k: []const u8, action: ServiceAction, name: []const u8) void {
-    const key_copy = ctx.gpa.dupe(u8, k) catch |err| {
-        std.log.warn("service action replay record dropped (key dupe failed: {s})", .{@errorName(err)});
-        return;
-    };
-    const svc_copy = ctx.gpa.dupe(u8, name) catch |err| {
-        std.log.warn("service action replay record dropped (service dupe failed: {s})", .{@errorName(err)});
-        ctx.gpa.free(key_copy);
-        return;
-    };
-    ctx.service_action_replays.append(ctx.gpa, .{ .key = key_copy, .action = action, .service = svc_copy }) catch |err| {
-        std.log.warn("service action replay record dropped (append failed: {s})", .{@errorName(err)});
-        ctx.gpa.free(key_copy);
-        ctx.gpa.free(svc_copy);
-        return;
-    };
-    if (ctx.service_action_replays.items.len > max_service_action_replays) {
-        const excess = ctx.service_action_replays.items.len - max_service_action_replays;
-        for (ctx.service_action_replays.items[0..excess]) |*old| {
-            ctx.gpa.free(old.key);
-            ctx.gpa.free(old.service);
-        }
-        std.mem.copyForwards(ServiceActionReplay, ctx.service_action_replays.items[0..max_service_action_replays], ctx.service_action_replays.items[excess..]);
-        ctx.service_action_replays.shrinkRetainingCapacity(max_service_action_replays);
+/// Append to the replay ledger, dropping its oldest entry when full. Caller
+/// holds service_mutex.
+fn recordServiceActionReplay(ctx: *MachineCtx, key: []const u8, action: ServiceAction, name: []const u8) !void {
+    const key_copy = try ctx.gpa.dupe(u8, key);
+    errdefer ctx.gpa.free(key_copy);
+    const name_copy = try ctx.gpa.dupe(u8, name);
+    errdefer ctx.gpa.free(name_copy);
+    if (ctx.service_action_replays.items.len == max_service_action_replays) {
+        const oldest = ctx.service_action_replays.orderedRemove(0);
+        ctx.gpa.free(oldest.key);
+        ctx.gpa.free(oldest.service);
     }
+    try ctx.service_action_replays.append(ctx.gpa, .{ .key = key_copy, .action = action, .service = name_copy });
 }
 
 fn emitServiceState(ctx: *MachineCtx, alloc: std.mem.Allocator, name: []const u8, entry: MachineCtx.ServiceEntry) !void {
@@ -2031,23 +1954,17 @@ pub const ServiceAction = enum {
     }
 };
 
-/// POST /machine/services/start → "ok"
-pub fn handleServiceStart(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
-    return doServiceAction(ctx, params, alloc, .start);
+/// POST /machine/services/<action> → "ok"
+fn serviceHandler(comptime action: ServiceAction) jsonrpc.HandlerFn {
+    return struct {
+        fn handle(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+            return doServiceAction(@ptrCast(@alignCast(ctx_ptr)), params, alloc, action);
+        }
+    }.handle;
 }
-
-/// POST /machine/services/stop → "ok"
-pub fn handleServiceStop(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
-    return doServiceAction(ctx, params, alloc, .stop);
-}
-
-/// POST /machine/services/restart → "ok"
-pub fn handleServiceRestart(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
-    return doServiceAction(ctx, params, alloc, .restart);
-}
+pub const handleServiceStart = serviceHandler(.start);
+pub const handleServiceStop = serviceHandler(.stop);
+pub const handleServiceRestart = serviceHandler(.restart);
 
 // ===========================================================================
 // sudo.info / sudo.password
@@ -2098,15 +2015,13 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
 /// musl target, so we resolve through passwd instead.)
 fn linuxUser(ctx: *MachineCtx, alloc: std.mem.Allocator) []const u8 {
     const uid = ctx.euid orelse std.os.linux.geteuid();
-    if (ctx.io) |_| {
-        if (readHostFile(ctx, alloc, "/etc/passwd")) |txt| {
-            if (userForUid(txt, uid)) |name| return name;
-        }
+    if (readHostFile(ctx, alloc, "/etc/passwd")) |txt| {
+        if (userForUid(txt, uid)) |name| return name;
     }
     return alloc.print("{d}", .{uid}) catch "";
 }
 
-/// Resolve a username for `uid` from /etc/passwd text. Pure & robust: scans
+/// Resolve a username for `uid` from /etc/passwd text. Scans
 /// "name:x:uid:..." lines, returns the name slice (borrowing `text`) or null.
 pub fn userForUid(text: []const u8, uid: u32) ?[]const u8 {
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -2128,7 +2043,7 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     // Setting (or probing) the host sudo credential is a privileged
     // action: only the API-key / trusted principals may do it. Any other
     // authenticated user is refused before the password is stored or
-    // validated against `sudo -S -l` — otherwise a low-privilege account
+    // validated against `sudo -S -l`. Otherwise a low-privilege account
     // could overwrite the stored credential and use the daemon to
     // oracle-test host passwords. Internal callers carry no
     // `_current_user` and are trusted (see database.zig backup gate).
@@ -2187,7 +2102,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
         .stdout = .pipe,
         .stderr = .ignore,
         // Own process group so a timeout kill reaches grandchildren
-        // (e.g. the command sudo runs), not just the leader — a
+        // (e.g. the command sudo runs), not just the leader: a
         // survivor would hold stdout open and outlive the check.
         .pgid = if (group_capable) 0 else null,
     }) catch return null;
@@ -2198,26 +2113,22 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     // A failed write/flush usually means the child already exited (e.g. it
     // rejected the password without reading further); record it and let the
     // exit status speak below instead of guessing from the write alone.
-    var input_delivered = true;
-    if (child.stdin) |sin| {
+    const input_delivered = delivered: {
+        const sin = child.stdin.?;
+        defer {
+            sin.close(io);
+            child.stdin = null;
+        }
         var wbuf: [128]u8 = undefined;
         var writer = sin.writer(io, &wbuf);
-        writer.interface.writeAll(password) catch {
-            input_delivered = false;
-        };
-        writer.interface.writeAll("\n") catch {
-            input_delivered = false;
-        };
-        writer.interface.flush() catch {
-            input_delivered = false;
-        };
-        sin.close(io);
-        child.stdin = null;
-    }
+        writer.interface.print("{s}\n", .{password}) catch break :delivered false;
+        writer.interface.flush() catch break :delivered false;
+        break :delivered true;
+    };
 
     // Drain stdout on a side task raced against the deadline. The child stays
     // owned here: on expiry we kill it, which closes its stdout write end and
-    // ends the drain — cancelling a task blocked in the pipe read would not.
+    // ends the drain. Cancelling a task blocked in the pipe read would not.
     const Outcome = union(enum) {
         drained: ?usize,
         expired: std.Io.Cancelable!void,
@@ -2225,26 +2136,15 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     var outcomes: [2]Outcome = undefined;
     var select: std.Io.Select(Outcome) = .init(io, &outcomes);
     defer select.cancelDiscard();
-    if (child.stdout) |sout| {
-        child.stdout = null;
-        select.concurrent(.drained, discardStdout, .{ io, sout }) catch {
-            sout.close(io);
-            return null;
-        };
-    } else {
-        select.concurrent(.drained, discardStdout, .{ io, null }) catch return null;
-    }
     select.concurrent(.expired, std.Io.sleep, .{ io, .fromSeconds(@intFromFloat(cmd_timeout_s)), .awake }) catch return null;
-    var out_len: usize = 0;
-    var output_unknown = false;
-    switch (select.await() catch return null) {
-        .drained => |len| {
-            if (len) |n| {
-                out_len = n;
-            } else {
-                output_unknown = true;
-            }
-        },
+    const sout = child.stdout.?;
+    child.stdout = null;
+    select.concurrent(.drained, discardStdout, .{ io, sout }) catch {
+        sout.close(io);
+        return null;
+    };
+    const output_len = switch (select.await() catch return null) {
+        .drained => |len| len,
         .expired => {
             // Deadline elapsed (or the sleep itself was cancelled): either
             // way the check is undetermined, never a verdict. Kill from here
@@ -2252,26 +2152,20 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
             process.killGroup(io, &child, pid);
             return null;
         },
-    }
+    };
     const term = child.wait(io) catch return null;
+    if (term != .exited) return null;
 
     // A non-zero exit is the child's own verdict (wrong password) and stands
     // even when stdin closed early. Acceptance (exit 0) is only trusted when
     // the password was actually delivered and the output actually read.
-    if (term == .exited and term.exited != 0) {
-        return false;
-    }
-    if (term == .exited and term.exited == 0 and input_delivered and !output_unknown and out_len > 0) {
-        return true;
-    }
-    return null;
+    if (term.exited != 0) return false;
+    return if (input_delivered and (output_len orelse 0) > 0) true else null;
 }
 
-/// Drain `file` to EOF; null when there is no file or the read fails, so an
-/// unreadable stdout is "unknown output", never "no output".
-fn discardStdout(io: std.Io, file: ?std.Io.File) ?usize {
-    const sout = file orelse return 0;
-    // Caller hands over its pipe handle, so this drain is its one release.
+/// Drain `sout` to EOF and close it. Null when the read fails, so an unreadable
+/// stdout is "unknown output", never "no output".
+fn discardStdout(io: std.Io, sout: std.Io.File) ?usize {
     defer sout.close(io);
     var rbuf: [256]u8 = undefined;
     var reader = sout.reader(io, &rbuf);
@@ -3716,6 +3610,30 @@ test "service restart: keyed replay runs the command once" {
     try testing.expectEqual(@as(usize, 1), counter.stops);
 }
 
+test "service action replays: the full ledger forgets its oldest key first" {
+    var ctx: MachineCtx = .{ .gpa = testing.allocator, .clock_io = testing.io };
+    defer ctx.deinit();
+    var buf: [32]u8 = undefined;
+    for (0..max_service_action_replays + 2) |i| {
+        try recordServiceActionReplay(&ctx, try std.mem.print(&buf, "key-{d}", .{i}), .restart, "klipper");
+    }
+    const replays = ctx.service_action_replays.items;
+    try testing.expectEqual(max_service_action_replays, replays.len);
+    try testing.expectEqualStrings("key-2", replays[0].key);
+    try testing.expectEqualStrings(try std.mem.print(&buf, "key-{d}", .{max_service_action_replays + 1}), replays[replays.len - 1].key);
+}
+
+test "parseMemTotal and parseSystemMemory: tabs, empty values and extra fields" {
+    const text = "MemTotal:\t2048\tkB\nMemAvailable:   512 kB extra\nMemFree:\n";
+    try testing.expectEqual(@as(i64, 2048), parseMemTotal(text).total);
+    try testing.expectEqualStrings("kB", parseMemTotal(text).units);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const memory = (try parseSystemMemory(arena.allocator(), text)).object;
+    try testing.expectEqual(@as(i64, 1536), memory.get("used").?.integer);
+    try testing.expectEqual(@as(?i64, null), parseMemKib(text, "MemFree"));
+}
+
 test "service handlers: start/stop/restart update state; disallowed names refused" {
     var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
     defer c.deinit();
@@ -4260,7 +4178,7 @@ test "service discovery: allowed systemd units only, discovered once" {
     try testing.expectEqualStrings("moonraker-2", state_keys[2]);
     // Sorted argv order is KlipperScreen, klipper, moonraker-2, so the
     // mock's positional blocks (slot0=running, slot1=dead, slot2=failed)
-    // pair in that order — the pre-sort pairing was hash-dependent.
+    // pair in that order: the pre-sort pairing was hash-dependent.
     try testing.expectEqualStrings("running", state.object.get("KlipperScreen").?.object.get("sub_state").?.string);
     try testing.expectEqualStrings("inactive", state.object.get("klipper").?.object.get("active_state").?.string);
     try testing.expectEqualStrings("failed", state.object.get("moonraker-2").?.object.get("active_state").?.string);
@@ -4509,7 +4427,7 @@ test "host identity seam: injected uname/euid replay byte-for-byte" {
     const si = try handleSystemInfo(@ptrCast(&c), .null, a);
     const cpu = si.object.get("system_info").?.object.get("cpu_info").?.object;
     try testing.expectEqualStrings("sim-arch", cpu.get("processor").?.string);
-    try testing.expectEqualStrings("sim-kernel", readKernelVersion(&c, a));
+    try testing.expectEqualStrings("sim-kernel", unameField(&c, .release, a));
     try testing.expectEqualStrings("4242", linuxUser(&c, a));
 }
 
