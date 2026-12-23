@@ -848,6 +848,8 @@ fn rateValue(value: ?i64) std.json.Value {
 fn storeRateLimit(ctx: *UpdateCtx, rate: http_get.RateLimit) void {
     // Leaf `rate_mutex`: safe whether or not the caller holds `commands`
     // (refresh/status hold it across fetches; `updateSource` holds it too).
+    // A request that never got response headers says nothing about the limits.
+    if (rate.limit == null and rate.remaining == null and rate.reset == null) return;
     ctx.rate_mutex.lockUncancelable(ctx.clock_io);
     defer ctx.rate_mutex.unlock(ctx.clock_io);
     ctx.github_rate_limit = rate.limit;
@@ -1004,11 +1006,7 @@ pub fn handleStatus(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.
         const recent = if (ctx.last_status_refresh) |last| last.untilNow(ctx.clock_io).raw.toSeconds() < status_refresh_interval_s else false;
         refresh = requested_refresh and !ctx.busy.load(.acquire) and !ctx.isPrinting() and !recent;
         if (refresh) {
-            for (ctx.sources) |src| {
-                if (src.type == .git_repo and src.repo_path.len > 0) {
-                    _ = gitFetch(ctx.io, alloc, src.repo_path, ctx);
-                } else if (src.type == .web or src.type == .zip) try refreshNet(ctx, alloc, src);
-            }
+            for (ctx.sources) |src| try refreshSource(ctx, alloc, src);
             ctx.last_status_refresh = .now(ctx.clock_io, .awake);
         }
         break :blk try buildStatusPayload(ctx, alloc);
@@ -1133,8 +1131,7 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
         for (ctx.sources) |src| {
             if (name) |n| if (!std.mem.eql(u8, src.name, n)) continue;
             if (automatic and try skipAutomaticRefreshCached(ctx, src.name, cached_own)) continue;
-            if (src.type == .git_repo) _ = gitFetch(ctx.io, alloc, src.repo_path, ctx);
-            if (src.type == .web or src.type == .zip) try refreshNet(ctx, alloc, src);
+            try refreshSource(ctx, alloc, src);
         }
         ctx.last_status_refresh = .now(ctx.clock_io, .awake);
         break :blk try buildStatusPayload(ctx, alloc);
@@ -1221,26 +1218,11 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
             const target = try net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment());
             defer target.close(io);
             const current = try target.read(alloc, io, src);
-            const cache = if (ctx.store) |store| blk: {
-                // Single-key reads, not whole-namespace decodes: the private
-                // cache key is one segment (`x<hex>`), the legacy key is the
-                // literal source name (segments form preserves literal dots).
-                const own_key = try netCacheKey(alloc, src.name);
-                if (try store.getItem(alloc, net_cache_namespace, own_key)) |v| {
-                    if (netCacheValid(v)) break :blk v;
-                }
-                const legacy_key: @import("../store/datastore.zig").Key = .{ .segments = &.{src.name} };
-                if (try store.getItem(alloc, "update_manager", legacy_key)) |v| {
-                    if (netCacheValid(v)) break :blk v;
-                }
-                break :blk std.json.Value{ .null = {} };
-            } else .null;
+            const cache = try storedNetCache(ctx, alloc, src.name);
             var rate: http_get.RateLimit = .{};
-            const release = if (net_update.cachedRelease(cache)) |r| r else blk: {
-                const r = try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
-                storeRateLimit(ctx, rate);
-                break :blk r;
-            };
+            defer storeRateLimit(ctx, rate);
+            const release = net_update.cachedRelease(cache) orelse
+                try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
             changed = try net_update.install(alloc, io, target, src, release, false);
             try saveNetCache(ctx, alloc, src, release, (try target.read(alloc, io, src)).version);
         }
@@ -1299,6 +1281,45 @@ fn netCacheEntry(alloc: std.mem.Allocator, name: []const u8, own: std.json.Value
     return null;
 }
 
+/// The stored record of a web or zip source, null when there is no valid one.
+/// Reads single keys: the private key is one segment (`x<hex>`), the legacy key
+/// is the source name with its dots taken literally.
+fn storedNetCache(ctx: *UpdateCtx, alloc: std.mem.Allocator, name: []const u8) !std.json.Value {
+    const store = ctx.store orelse return .null;
+    if (try store.getItem(alloc, net_cache_namespace, try netCacheKey(alloc, name))) |own| if (netCacheValid(own)) return own;
+    const legacy_key: @import("../store/datastore.zig").Key = .{ .segments = &.{name} };
+    if (try store.getItem(alloc, "update_manager", legacy_key)) |legacy| if (netCacheValid(legacy)) return legacy;
+    return .null;
+}
+
+/// Bring what is known about the remote of one source up to date. A failure is
+/// logged, and stored as `last_error` for a web or zip source, so the other
+/// sources and the status payload still go through, as in Moonraker.
+fn refreshSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
+    switch (src.type) {
+        .git_repo => _ = gitFetch(ctx.io, alloc, src.repo_path, ctx),
+        .web, .zip => refreshNet(ctx, alloc, src) catch |err| {
+            if (err == error.Canceled) return err;
+            std.log.warn("update refresh for '{s}' failed: {s}", .{ src.name, @errorName(err) });
+        },
+        .system => {},
+    }
+}
+
+/// Add `last_error` to the stored record, keeping the release it describes.
+fn saveNetError(ctx: *UpdateCtx, alloc: std.mem.Allocator, name: []const u8, version: []const u8, err: anyerror) !void {
+    const store = ctx.store orelse return;
+    const stored = try storedNetCache(ctx, alloc, name);
+    var record: std.json.ObjectMap = if (stored == .object) stored.object else .empty;
+    if (record.get("last_error")) |last| if (last == .string and std.mem.eql(u8, last.string, @errorName(err))) return;
+    if (stored != .object) {
+        try record.put(alloc, "version", .{ .string = version });
+        try record.put(alloc, "remote_version", .{ .string = "?" });
+    }
+    try record.put(alloc, "last_error", .{ .string = @errorName(err) });
+    try store.insertItem(alloc, net_cache_namespace, try netCacheKey(alloc, name), .{ .object = record });
+}
+
 fn refreshNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     const io = ctx.io orelse return;
     if (src.repo_path.len == 0) return;
@@ -1312,8 +1333,11 @@ fn refreshNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         return;
     };
     var rate: http_get.RateLimit = .{};
-    const release = try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
-    storeRateLimit(ctx, rate);
+    defer storeRateLimit(ctx, rate);
+    const release = net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate) catch |err| {
+        if (err != error.Canceled) try saveNetError(ctx, alloc, src.name, current.version, err);
+        return err;
+    };
     try saveNetCache(ctx, alloc, src, release, current.version);
 }
 
@@ -1509,8 +1533,8 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 fn recoverNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     const io = ctx.io orelse return error.IoUnavailable;
     var rate: http_get.RateLimit = .{};
+    defer storeRateLimit(ctx, rate);
     const release = try net_update.refreshRate(alloc, io, src, .{ .version = "?" }, ctx.github_api_base, &rate);
-    storeRateLimit(ctx, rate);
     {
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
@@ -1844,6 +1868,48 @@ test "fuzz cached update status: malformed fields keep their declared types" {
             }
         }
     }.run, .{});
+}
+
+test "a failed release lookup keeps the other sources and the status payload" {
+    var repo = try TestRepo.init();
+    defer repo.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "client", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "client/release_info.json", .data = "{\"project_owner\":\"o\",\"project_name\":\"r\",\"version\":\"v1.0\"}" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Bound and closed again: connecting to it is refused.
+    var closed = try (try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(testing.io, .{});
+    const port = closed.socket.address.getPort();
+    closed.deinit(testing.io);
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    const sources = [_]Source{
+        .{ .name = "client", .type = .web, .owner = "o", .repo_name = "r", .repo_path = try tmp.dir.realPathFileAlloc(testing.io, "client", a) },
+        .{ .name = "fixture", .type = .git_repo, .repo_path = repo.path, .branch = "main" },
+    };
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .store = db.dataStore(), .bus = null, .io = testing.io, .github_api_base = try a.print("http://127.0.0.1:{d}", .{port}) };
+    defer ctx.deinit();
+    storeRateLimit(&ctx, .{ .limit = 60, .remaining = 7 });
+
+    const status = try handleStatus(&ctx, try objParams(a, "{\"refresh\":true}"), a);
+    try testing.expect(ctx.last_status_refresh != null);
+    // The git source after the failing one was still fetched.
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "show-ref", "--verify", "refs/remotes/origin/main" }, null));
+    const client = status.object.get("version_info").?.object.get("client").?.object;
+    try testing.expectEqualStrings("v1.0", client.get("version").?.string);
+    try testing.expect(client.get("last_error").?.string.len > 0);
+    // No response headers arrived, so the known limits stay.
+    try testing.expectEqual(@as(i64, 7), status.object.get("github_requests_remaining").?.integer);
+
+    // A later failure keeps the release the record already describes.
+    try saveNetCache(&ctx, a, sources[0], .{ .version = "v2.0", .url = "http://127.0.0.1/client.zip", .size = 42 }, "v1.0");
+    _ = try handleRefresh(&ctx, .null, a);
+    const stored = try storedNetCache(&ctx, a, "client");
+    try testing.expectEqualStrings("v2.0", net_update.cachedRelease(stored).?.version);
+    try testing.expect(stored.object.get("last_error").?.string.len > 0);
 }
 
 test "fuzz overlayLiveGit: live fields replace cached ones and the rest stay" {
