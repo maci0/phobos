@@ -45,7 +45,7 @@ pub const KlippySim = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    /// How many server.info polls return "startup" before switching to
+    /// How many `info` polls return "startup" before switching to
     /// "ready" (default 2).
     startup_polls: u32 = 2,
 
@@ -164,211 +164,100 @@ pub const KlippySim = struct {
 
     // --- Handshake ---
 
+    /// Real Klippy handshake: `info` (identify + state polls), then
+    /// `objects/subscribe` and `gcode/subscribe_output` (each with a
+    /// response_template). No `server.connection.identify` exists.
     fn doHandshake(self: *Self, io: Io, stream: net.Stream, alloc: std.mem.Allocator) bool {
         var poll_count: u32 = 0;
-        var ready_sent: bool = false;
-        var sub_done: bool = false;
-        var gcode_done: bool = false;
-
-        while (!self.stop_flag.load(.acquire)) {
-            const payload = self.readFrame(alloc) catch {
-                return false;
-            };
-            defer alloc.free(payload);
-
-            const parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch {
-                return false;
-            };
+        var ready_sent = false;
+        var sub_done = false;
+        var gcode_done = false;
+        while (!(ready_sent and sub_done and gcode_done)) {
+            const parsed = self.readRequest(alloc) catch return false;
             defer parsed.deinit();
-            const frame = parsed.value;
-
-            const method = if (frame.object.get("method")) |m| m.string else "";
-            const id = if (frame.object.get("id")) |id_val| id_val else null;
-
-            // Real Klippy handshake: `info` (identify + state polls), then
-            // `objects/subscribe` and `gcode/subscribe_output` (each with a
-            // response_template). No `server.connection.identify` exists.
-            if (std.mem.eql(u8, method, "info")) {
-                const is_ready = poll_count >= self.startup_polls;
-                const state_str: []const u8 = if (is_ready) "ready" else "startup";
-                const id_str: []const u8 = idStrVal(id);
-                var buf: [512]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"state\":\"{s}\",\"state_message\":\"Printer is ready\",\"software_version\":\"v0.12.0-sim\",\"hostname\":\"sim\"}}}}",
-                    .{ id_str, state_str },
-                ) catch return false;
-                self.writeFrame(io, stream, resp) catch return false;
+            const request = parsed.value;
+            const result = if (std.mem.eql(u8, request.method, "info")) info: {
+                ready_sent = poll_count >= self.startup_polls;
                 poll_count += 1;
-                if (is_ready) ready_sent = true;
-            } else if (std.mem.eql(u8, method, "objects/subscribe")) {
-                const id_str: []const u8 = idStrVal(id);
-                var buf: [128]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"eventtime\":0.0,\"status\":{{}}}}}}",
-                    .{id_str},
-                ) catch return false;
-                self.writeFrame(io, stream, resp) catch return false;
+                break :info if (ready_sent) comptime infoResult("ready") else comptime infoResult("startup");
+            } else if (std.mem.eql(u8, request.method, "objects/subscribe")) subscribe: {
                 sub_done = true;
-            } else if (std.mem.eql(u8, method, "objects/query")) {
-                // Handshake asks heaters for the temperature store. No sensors
-                // here: the client skips the second subscribe and stays ready.
-                const id_str: []const u8 = idStrVal(id);
-                var buf: [256]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"eventtime\":1.0,\"status\":{{\"heaters\":{{\"available_sensors\":[],\"available_monitors\":[]}}}}}}}}",
-                    .{id_str},
-                ) catch return false;
-                self.writeFrame(io, stream, resp) catch return false;
-            } else if (std.mem.eql(u8, method, "gcode/subscribe_output")) {
-                const id_str: []const u8 = idStrVal(id);
-                var buf: [128]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{}}}}",
-                    .{id_str},
-                ) catch return false;
-                self.writeFrame(io, stream, resp) catch return false;
+                break :subscribe "\"result\":{\"eventtime\":0.0,\"status\":{}}";
+            } else if (std.mem.eql(u8, request.method, "objects/query"))
+                // Heaters for the temperature store. No sensors here: the
+                // client skips the second subscribe and stays ready.
+                "\"result\":{\"eventtime\":1.0,\"status\":{\"heaters\":{\"available_sensors\":[],\"available_monitors\":[]}}}"
+            else if (std.mem.eql(u8, request.method, "gcode/subscribe_output")) gcode: {
                 gcode_done = true;
-            } else {
-                return false;
-            }
-
-            // Handshake complete once Klippy is ready and both subscriptions
-            // have been acknowledged.
-            if (ready_sent and sub_done and gcode_done) return true;
+                break :gcode "\"result\":{}";
+            } else return false;
+            reply(io, stream, request, result) catch return false;
         }
-        return false;
+        return true;
+    }
+
+    fn infoResult(comptime state: []const u8) []const u8 {
+        return "\"result\":{\"state\":\"" ++ state ++ "\",\"state_message\":\"Printer is ready\",\"software_version\":\"v0.12.0-sim\",\"hostname\":\"sim\"}";
     }
 
     // --- Read/respond loop (post-handshake) ---
 
     fn readLoop(self: *Self, io: Io, stream: net.Stream, alloc: std.mem.Allocator) void {
-        var resp_id: u32 = 1000;
-
-        while (!self.stop_flag.load(.acquire)) {
-            // Read and handle one frame.
-            const payload = self.readFrame(alloc) catch {
-                return;
-            };
-            defer alloc.free(payload);
-
-            const parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch continue;
+        while (self.readRequest(alloc)) |parsed| {
             defer parsed.deinit();
-            const frame = parsed.value;
-
-            const method = if (frame.object.get("method")) |m| m.string else "";
-            const id = if (frame.object.get("id")) |id_val| id_val else null;
-
-            if (std.mem.eql(u8, method, "gcode/script")) {
-                const id_str: []const u8 = idStrVal(id);
-                const script = if (frame.object.get("params")) |p|
-                    if (p.object.get("script")) |s| s.string else ""
-                else
-                    "";
-                var buf: [256]u8 = undefined;
-                // Klipper answers an error object; Moonraker forwards its message.
-                // The print macro embeds the filename, so match it anywhere.
-                const busy = std.mem.find(u8, script, "SD_BUSY") != null;
-                const resp = if (busy)
-                    std.mem.print(
-                        &buf,
-                        "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"error\":{{\"code\":400,\"message\":\"SD busy\"}}}}",
-                        .{id_str},
-                    ) catch continue
-                else
-                    std.mem.print(
-                        &buf,
-                        "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":\"ok\"}}",
-                        .{id_str},
-                    ) catch continue;
-                self.writeFrame(io, stream, resp) catch return;
-                if (busy) continue;
-
-                resp_id += 1;
-                var gr_buf: [256]u8 = undefined;
-                const gr = std.mem.print(
-                    &gr_buf,
-                    "{{\"jsonrpc\":\"2.0\",\"method\":\"process_gcode_response\",\"id\":\"{d}\",\"params\":\"ok\"}}",
-                    .{resp_id},
-                ) catch continue;
-                self.writeFrame(io, stream, gr) catch return;
-
-                // Real Klippy restarts its connection after RESTART / FIRMWARE_RESTART.
-                if (std.mem.eql(u8, script, "RESTART") or std.mem.eql(u8, script, "FIRMWARE_RESTART")) {
-                    // Let the buffered result drain before the restart closes the socket.
-                    std.Io.sleep(io, .{ .nanoseconds = 50_000_000 }, .real) catch {};
-                    self.stop_flag.store(true, .release);
-                    return;
-                }
-            } else if (std.mem.eql(u8, method, "emergency_stop")) {
-                const id_str: []const u8 = idStrVal(id);
-                var buf: [256]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":\"ok\"}}",
-                    .{id_str},
-                ) catch continue;
-                self.writeFrame(io, stream, resp) catch return;
-            } else if (std.mem.startsWith(u8, method, "pause_resume/")) {
-                const id_str: []const u8 = idStrVal(id);
-                var buf: [256]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":\"ok\"}}",
-                    .{id_str},
-                ) catch continue;
-                self.writeFrame(io, stream, resp) catch return;
-            } else if (std.mem.eql(u8, method, "server.info")) {
-                const id_str: []const u8 = idStrVal(id);
-                var buf: [512]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{{\"state\":\"ready\",\"state_message\":\"sim\",\"version\":\"v0.12.0-sim\",\"hostname\":\"sim\"}}}}",
-                    .{id_str},
-                ) catch continue;
-                self.writeFrame(io, stream, resp) catch return;
-            } else if (std.mem.eql(u8, method, "objects/subscribe") or
-                std.mem.eql(u8, method, "objects/query") or
-                std.mem.eql(u8, method, "register_remote_method"))
-            {
-                const id_str: []const u8 = idStrVal(id);
-                const result = if (std.mem.eql(u8, method, "objects/subscribe"))
-                    "{\"eventtime\":1,\"status\":{}}"
-                else
-                    "null";
-                var buf: [128]u8 = undefined;
-                const resp = std.mem.print(
-                    &buf,
-                    "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",\"result\":{s}}}",
-                    .{ id_str, result },
-                ) catch continue;
-                self.writeFrame(io, stream, resp) catch return;
+            const request = parsed.value;
+            const script = if (std.mem.eql(u8, request.method, "gcode/script")) request.params.script orelse "" else null;
+            // Klipper answers an error object; Moonraker forwards its message.
+            // The print macro embeds the filename, so match it anywhere.
+            const busy = script != null and std.mem.find(u8, script.?, "SD_BUSY") != null;
+            const result = if (busy)
+                "\"error\":{\"code\":400,\"message\":\"SD busy\"}"
+            else if (script != null or std.mem.eql(u8, request.method, "emergency_stop") or std.mem.startsWith(u8, request.method, "pause_resume/"))
+                "\"result\":\"ok\""
+            else if (std.mem.eql(u8, request.method, "objects/subscribe"))
+                "\"result\":{\"eventtime\":1,\"status\":{}}"
+            else if (std.mem.eql(u8, request.method, "objects/query") or std.mem.eql(u8, request.method, "register_remote_method"))
+                "\"result\":null"
+            else
+                continue;
+            reply(io, stream, request, result) catch return;
+            if (busy or script == null) continue;
+            writeFrame(io, stream, "{\"method\":\"process_gcode_response\",\"params\":{\"response\":\"ok\"}}") catch return;
+            // Real Klippy restarts its connection after RESTART / FIRMWARE_RESTART.
+            if (std.mem.eql(u8, script.?, "RESTART") or std.mem.eql(u8, script.?, "FIRMWARE_RESTART")) {
+                // Let the buffered result drain before the restart closes the socket.
+                std.Io.sleep(io, .{ .nanoseconds = 50_000_000 }, .real) catch {};
+                return;
             }
-        }
+        } else |_| {}
     }
 
     // --- Wire helpers ---
 
-    fn readFrame(self: *Self, alloc: std.mem.Allocator) ![]const u8 {
+    const Request = struct {
+        method: []const u8,
+        id: []const u8 = "0",
+        params: struct { script: ?[]const u8 = null } = .{},
+    };
+
+    fn readRequest(self: *Self, alloc: std.mem.Allocator) !std.json.Parsed(Request) {
         if (self.stop_flag.load(.acquire)) return error.SimulatorStopped;
-        return framing.read(alloc, &self.reader.?.interface);
+        const payload = try framing.read(alloc, &self.reader.?.interface);
+        defer alloc.free(payload);
+        return std.json.parseFromSlice(Request, alloc, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
     }
 
-    fn writeFrame(_: *Self, io: Io, stream: net.Stream, payload: []const u8) !void {
+    /// `result` is the `"result":...` or `"error":...` member.
+    fn reply(io: Io, stream: net.Stream, request: Request, result: []const u8) !void {
+        var buf: [512]u8 = undefined;
+        try writeFrame(io, stream, try std.mem.print(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":\"{s}\",{s}}}", .{ request.id, result }));
+    }
+
+    fn writeFrame(io: Io, stream: net.Stream, payload: []const u8) !void {
         var wbuf: [4096]u8 = undefined;
         var w = stream.writer(io, &wbuf);
         try framing.write(&w.interface, payload);
         try w.interface.flush();
-    }
-
-    fn idStrVal(id: ?std.json.Value) []const u8 {
-        return if (id) |i| switch (i) {
-            .string => |s| s,
-            else => "0",
-        } else "0";
     }
 };
 
