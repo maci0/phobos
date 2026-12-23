@@ -20,8 +20,8 @@
 //!        `{files:{local:{…}},done:true}` shape)
 //!
 //! State tracking: `printer_state()` reports live Klippy+print_stats state.
-//! When Klippy is not connected/started → "Offline"; when Klippy is started
-//! but not ready → "Error"; otherwise it maps the last print_stats.state:
+//! While Klippy is disconnected or starting up → "Offline"; when it finished
+//! startup but is not ready → "Error"; otherwise it maps the last print_stats.state:
 //! standby/complete → "Operational", printing → "Printing", paused → "Paused",
 //! everything else → "Error".
 
@@ -89,7 +89,7 @@ pub const OctoPrintCtx = struct {
         const info = self.server_info orelse return .offline;
         if (info.io) |io| info.state_mutex.lockUncancelable(io);
         defer if (info.io) |io| info.state_mutex.unlock(io);
-        if (!info.klippy_connected) return .offline;
+        if (!info.klippy_connected or std.mem.eql(u8, info.klippy_state, "startup")) return .offline;
         return if (std.mem.eql(u8, info.klippy_state, "ready")) .ready else .failed;
     }
 
@@ -576,11 +576,11 @@ test "handleJob and handlePrinter: paused state" {
     try testing.expectEqual(false, flags.get("printing").?.bool);
 }
 
-test "handleJob and handlePrinter: error state (klippy started but not ready)" {
+test "handleJob and handlePrinter: error state (klippy shut down)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "startup" };
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "shutdown" };
     var ctx = OctoPrintCtx{ .server_info = &info };
     const job = try handleJob(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("Error", job.object.get("state").?.string);
@@ -670,10 +670,14 @@ test "printerState: maps states correctly" {
     // No klippy → Offline
     try testing.expectEqualStrings("Offline", ctx.printerState());
 
-    // Klippy connected but not ready → Error
+    // Klippy still starting → Offline, as KlippyState.startup_complete
     var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "startup" };
     ctx.server_info = &info;
-    try testing.expectEqualStrings("Error", ctx.printerState());
+    try testing.expectEqualStrings("Offline", ctx.printerState());
+    for ([_][]const u8{ "error", "shutdown" }) |state| {
+        info.klippy_state = state;
+        try testing.expectEqualStrings("Error", ctx.printerState());
+    }
 
     // Klippy ready, default state standby → Operational
     info.klippy_state = "ready";
