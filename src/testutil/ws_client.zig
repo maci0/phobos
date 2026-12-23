@@ -872,8 +872,8 @@ fn nextDataFrame(c: *WsTestConn) anyerror!DataFrame {
             return err;
         };
         if (f.opcode == .ping) {
+            defer c.alloc.free(f.data);
             try c.sendFrame(.pong, f.data);
-            c.alloc.free(f.data);
             continue;
         }
         return .{ .opcode = f.opcode, .data = f.data };

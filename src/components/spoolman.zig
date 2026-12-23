@@ -829,17 +829,11 @@ pub fn handleSpoolId(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     };
 
     if (is_post) {
-        const new_id = (try webreq.optional(i64, params, "spool_id"));
-        try c.setSpoolId(new_id);
+        try c.setSpoolId(try webreq.optional(i64, params, "spool_id"));
     }
 
     var obj: std.json.ObjectMap = .empty;
-    const spool_id = c.getSpoolId();
-    if (spool_id) |id| {
-        try obj.put(alloc, "spool_id", .{ .integer = id });
-    } else {
-        try obj.put(alloc, "spool_id", .null);
-    }
+    try obj.put(alloc, "spool_id", if (c.getSpoolId()) |id| .{ .integer = id } else .null);
     return .{ .object = obj };
 }
 
@@ -868,12 +862,12 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     const c: *SpoolmanCtx = @ptrCast(@alignCast(ctx));
     const method = proxy_methods.get(try webreq.required([]const u8, params, "request_method")) orelse return error.InvalidParams;
     const path = try webreq.required([]const u8, params, "path");
-    const query = (try webreq.optional([]const u8, params, "query"));
+    const query = try webreq.optional([]const u8, params, "query");
     const body: ?std.json.Value = if (params == .object) switch (params.object.get("body") orelse .null) {
         .null => null,
         else => |b| b,
     } else null;
-    const use_v2 = ((try webreq.optional(bool, params, "use_v2_response")) orelse false);
+    const use_v2 = (try webreq.optional(bool, params, "use_v2_response")) orelse false;
     if (body != null and method == .GET) return error.InvalidParams;
     if (!std.mem.startsWith(u8, path, "/v1/")) return error.InvalidParams;
     // Stay under the upstream `/api/v1/` prefix: reject `..` path segments
