@@ -77,6 +77,10 @@ fn authenticate(srv: *Server, transport: TransportType, creds: HttpCreds, alloc:
 
 fn resolvePeers(srv: *Server, creds: HttpCreds) void {
     const ctx = srv.auth orelse return;
+    // A JWT or an API key decides alone. A lookup can take seconds, which an
+    // emergency stop must not wait for.
+    if (creds.jwt) |token| if (token.len != 0) return;
+    if (creds.api_key) |key| if (ctx.enable_api_key and std.mem.trim(u8, key, " \t").len != 0) return;
     ctx.resolvePeer(creds.proxy_ip);
     ctx.resolvePeer(creds.remote_ip);
 }
@@ -154,6 +158,9 @@ pub const Server = struct {
     http_body_timeout: Io.Duration = default_http_body_timeout,
     /// Set by `onStop`: no connection waits for another request.
     stopping: std.atomic.Value(bool) = .init(false),
+    /// How long a peer on a reserved connection may take to send its request,
+    /// and after the answer the rest of its body.
+    reserve_timeout: Io.Duration = .fromSeconds(2),
 };
 
 /// Credentials and client headers carried by an HTTP request. All slices
@@ -495,9 +502,6 @@ pub fn onStop(ctx: *anyopaque) void {
     srv.stopping.store(true, .release);
 }
 
-/// How long a peer on a reserved connection may take to send its request.
-const reserve_timeout: Io.Duration = .fromSeconds(2);
-
 /// True when `body` is one JSON-RPC emergency stop request.
 fn isStopBody(body: []const u8, alloc: std.mem.Allocator) bool {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{}) catch return false;
@@ -541,7 +545,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
     var http_server = std.http.Server.init(&s_r.interface, &s_w.interface);
 
     while (!srv.stopping.load(.acquire)) {
-        read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = if (reserved) reserve_timeout else srv.http_header_timeout, .clock = .awake }) };
+        read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = if (reserved) srv.reserve_timeout else srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch |err| {
             // A connection that ends between requests (peer close, or the
             // deadline expiring while idle) is a normal keep-alive end.
@@ -726,9 +730,19 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
             logAccess(resp.status, req.head.method, target, creds, resp.user, started_ns, io);
         }
 
+        if (reserved and has_body and !is_jsonrpc) {
+            // Closing with unread input resets the connection, and the client
+            // may lose the answer.
+            stream.shutdown(io, .send) catch return;
+            read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = srv.reserve_timeout, .clock = .awake }) };
+            _ = s_r.interface.discardShort(max_discarded_body) catch return;
+        }
         if (!req.head.keep_alive or reserved) return;
     }
 }
+
+/// Unread body of an emergency stop that a reserved connection reads.
+const max_discarded_body = 64 * 1024;
 
 const too_many_connections = "Too many connections";
 
@@ -3044,6 +3058,30 @@ test "an unauthenticated /server/jsonrpc caller runs only auth-free methods" {
     try std.testing.expect(std.mem.find(u8, open, "\"result\"") != null);
 }
 
+test "a client that sends an API key or a JWT waits for no name lookup" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    const auth = ts.app.auth_ctx;
+    try auth.setTrustedClients("printer.local");
+    const Lookup = struct {
+        var count: usize = 0;
+        fn run(_: Io, _: net.IpAddress, _: []u8) ![]const u8 {
+            count += 1;
+            return error.UnknownHost;
+        }
+    };
+    Lookup.count = 0;
+    auth.domains.?.lookup = Lookup.run;
+    alloc.free(try ts.getWithHeaders(alloc, "/access/user", &.{.{ .name = "X-Api-Key", .value = &auth.api_key }}));
+    alloc.free(try ts.getWithHeaders(alloc, "/access/user", &.{.{ .name = "Authorization", .value = "Bearer x" }}));
+    try std.testing.expectEqual(0, Lookup.count);
+    const refused = try ts.get(alloc, "/access/user");
+    defer alloc.free(refused);
+    try std.testing.expect(std.mem.find(u8, refused, "\"code\":401") != null);
+    try std.testing.expectEqual(1, Lookup.count);
+}
+
 test "client-supplied _current_user does not make a request trusted" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
@@ -3864,12 +3902,32 @@ test "an emergency stop is served while every connection handler is in use" {
     defer alloc.free(rpc);
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"result\":\"ok\",\"id\":1}", rpc);
     try ts.klippy_sim.?.waitReceived(2);
+    // A body that arrives after the answer does not reset the connection.
+    const late = try address.connect(ts.io, .{ .mode = .stream });
+    defer late.close(ts.io);
+    var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    var writer = late.writer(deadline.io(), &.{});
+    try writer.interface.writeAll("POST /printer/emergency_stop HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n");
+    try ts.klippy_sim.?.waitReceived(3);
+    try ts.io.sleep(.fromMilliseconds(20), .awake);
+    try writer.interface.writeAll("{}");
+    try ts.io.sleep(.fromMilliseconds(20), .awake);
+    var answer_buf: [1024]u8 = undefined;
+    var reader = late.reader(deadline.io(), &answer_buf);
+    const answer = try reader.interface.allocRemaining(alloc, .limited(answer_buf.len));
+    defer alloc.free(answer);
+    try std.testing.expect(std.mem.endsWith(u8, answer, "{\"result\":\"ok\"}"));
+    // Linux keeps the answer after a reset, so look for the reset itself.
+    for (0..2) |_| {
+        try writer.interface.writeAll(" ");
+        try ts.io.sleep(.fromMilliseconds(20), .awake);
+    }
     // They check authorization like the others.
     try ts.app.auth_ctx.setTrustedClients("192.0.2.1");
     const denied = try ts.postJson(alloc, "/printer/emergency_stop", "{}");
     defer alloc.free(denied);
     try std.testing.expect(std.mem.find(u8, denied, "\"code\":401") != null);
-    try std.testing.expectEqual(2, ts.klippy_sim.?.received.items.len);
+    try std.testing.expectEqual(3, ts.klippy_sim.?.received.items.len);
 }
 
 test "fuzz isStopBody accepts one emergency stop only" {
