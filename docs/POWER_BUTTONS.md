@@ -70,7 +70,17 @@ state_timeout: 2
 `bound_service` and `on_when_upload_queued` options are accepted. Bound service
 names lose a trailing `.service` and duplicate names run once per transition.
 Startup validates bindings before applying initial power states and logs an
-invalid one; the server keeps running.
+invalid one; the server keeps running. A section with an invalid option is logged
+and skipped. An unsupported `type` logs a warning and stops loading at that
+section.
+
+At startup GPIO lines and RF transmitters are switched to `initial_state`, or off
+when it is not set. Network, Klipper and MQTT devices report `init` until their
+first state arrives, retrying every 5 seconds, and `initial_state` is applied
+after that. Klipper devices apply it again on every Klippy ready. Bound services
+follow a configured `initial_state` even when the device already matches it.
+Learning the first state of a device never runs its service actions.
+A scheduled action that fails is retried after 5 seconds.
 GPIO, RF and Klippy timers turn an enabled device off. Shelly and Tasmota timers delay an off
 command using their device protocols. A repeated request for the current state
 does not reset its timer or repeat its service actions.
@@ -82,20 +92,24 @@ method accepts `device`, `state`, and `force`; public power endpoints cannot
 bypass the printing lock. Failed single-device requests name the resolved state
 and a sanitized error name.
 
+`on_url`, `off_url`, `status_url`, `user`, `password` and `token` are templates
+that can read `secrets`. `http` devices send Basic credentials when both `user`
+and `password` are set. A `klipper_device` command waits up to one second for the
+object to report the requested value.
+
 Generic HTTP power devices can use `request_template` and `response_template`
 with the bounded template engine. Context variables are `command`, `urls`, and
 `http_request`. Request methods are `send`, `last_response`, `set_method`,
 `set_url`, `set_body`, `add_header`, `set_headers`, and `reset`. `send` accepts
 `method`, `url`, and `body` keyword overrides. Responses expose `json()`, `text`,
-`content`, `status_code`, and `url`. `async_sleep(seconds)` is available. HTTP
-requests have up to three attempts, a one-second retry pause, a 20-second deadline per
+`content`, `status_code`, and `url`. `async_sleep(seconds)` is available. On and
+off requests and template requests have up to three attempts, a one-second retry pause, a 20-second deadline per
 attempt, a 4096-byte response limit, and 64 KiB for template request settings.
 Retries never re-send a non-idempotent method (such as POST/PATCH) when the
-outcome is ambiguous — a timeout, a lost connection, or a truncated body may
-already have reached the device — so a template request is delivered at most
-once. Idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE) retry, and any
-method retries after a proven non-success answer (`HttpStatus`) or a connect
-refusal that never reached the device.
+outcome is ambiguous: after a timeout, a lost connection, or a truncated body the
+device may already have acted, so such a request is delivered at most once. Idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE) retry, and any
+method retries after a 4xx answer or a connect refusal. Status queries without a
+template are sent once per poll.
 The response template must render exactly `on` or `off`, ignoring case.
 
 `[button <name>]` requires `pin` and at least one of `on_press` or `on_release`.

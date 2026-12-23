@@ -2,9 +2,9 @@
 //! parser. Calls run off Core and all transient data belongs to the caller.
 const std = @import("std");
 const Config = @import("../config/confighelper.zig").ConfigParser;
-const tpl = @import("sensor_template.zig");
 const gpio = @import("gpio_sysfs.zig");
 const process = @import("../util/process.zig");
+const creds = @import("mqtt_credentials.zig");
 const Alloc = std.mem.Allocator;
 const Io = std.Io;
 const V = std.json.Value;
@@ -17,6 +17,8 @@ pub const Links = struct {
     root: Str = "/sys/class/gpio",
     datadir: Str = "",
     home: ?Str = null,
+    /// `secrets` for credential templates; owned by `PowerCtx`.
+    globals: std.json.ObjectMap = .empty,
 };
 pub const Driver = struct {
     kind: Kind,
@@ -99,24 +101,30 @@ pub const Driver = struct {
             .gpio, .http => error.InvalidValue,
             .uhubctl => d.hub(io, a, on),
             .rf => d.radio(links, io, on orelse return error.InvalidValue),
-            .klipper_device => d.klipper(links, a, on),
+            .klipper_device => d.klipper(links, io, a, on),
             .mqtt => d.broker(links, a, on),
             .tplink_smartplug => d.plug(io, a, on),
-            .tasmota, .shelly, .homeseer, .homeassistant, .loxonev1, .smartthings, .hue => d.http(links, io, a, on),
+            .tasmota, .shelly, .homeseer, .homeassistant, .loxonev1, .smartthings, .hue => d.http(links.globals, io, a, on),
         };
     }
 
-    fn http(d: Driver, links: Links, io: Io, a: Alloc, on: ?bool) anyerror!bool {
-        const creds = @import("mqtt_credentials.zig");
-        var globals: std.json.ObjectMap = .empty;
-        if (links.datadir.len != 0 and (d.opt("token") != null or d.opt("password") != null or d.opt("user") != null))
-            try globals.put(a, "secrets", try creds.loadSecrets(a, io, links.datadir, links.home, d.cfg.get("secrets", "secrets_path")));
+    /// `scheme://host[:port]` plus any path in `address` (power.py strips the
+    /// outer slashes). A port in the address wins over the default.
+    fn baseUrl(d: Driver, a: Alloc) !Str {
+        const scheme = d.opt("protocol") orelse if (d.kind == .smartthings) "https" else "http";
+        const address = std.mem.trim(u8, try d.req("address"), "/");
+        const split = std.mem.findScalar(u8, address, '/') orelse address.len;
+        const host = address[0..split];
+        const path = address[split..];
+        if (d.port == null and (std.mem.findScalar(u8, host, ':') != null or d.kind == .smartthings)) return a.print("{s}://{s}{s}", .{ scheme, host, path });
+        const port = d.port orelse @as(u16, if (d.kind == .homeassistant) 8123 else if (eql(u8, scheme, "https")) 443 else 80);
+        return a.print("{s}://{s}:{d}{s}", .{ scheme, host, port, path });
+    }
+
+    fn http(d: Driver, globals: std.json.ObjectMap, io: Io, a: Alloc, on: ?bool) anyerror!bool {
         const user = try creds.render(a, d.opt("user") orelse "admin", globals);
         const pass = try creds.render(a, d.opt("password") orelse if (d.kind == .loxonev1) "admin" else "", globals);
-        const scheme = d.opt("protocol") orelse if (d.kind == .smartthings) "https" else "http";
-        const addr = try d.req("address");
-        const port = d.port orelse @as(u16, if (d.kind == .homeassistant) 8123 else if (eql(u8, scheme, "https")) 443 else 80);
-        const base = if (d.port == null and (std.mem.findScalar(u8, addr, ':') != null or d.kind == .smartthings)) try a.print("{s}://{s}", .{ scheme, addr }) else try a.print("{s}://{s}:{d}", .{ scheme, addr, port });
+        const base = try d.baseUrl(a);
         var headers: [2]std.http.Header = undefined;
         var n: usize = 0;
         var method: std.http.Method = .GET;
@@ -130,11 +138,10 @@ pub const Driver = struct {
             headers[n] = .{ .name = "authorization", .value = try a.print("Bearer {s}", .{token}) };
             n += 1;
         } else if (d.kind == .homeseer or d.kind == .loxonev1 or d.kind == .shelly) {
-            const text = try a.print("{s}:{s}", .{ user, pass });
-            const enc = std.base64.standard.Encoder;
-            const auth = enc.encode(try a.alloc(u8, enc.calcSize(text.len)), text);
-            headers[n] = .{ .name = "authorization", .value = try a.print("Basic {s}", .{auth}) };
-            n += 1;
+            if (try basicAuthorization(a, user, pass)) |value| {
+                headers[n] = .{ .name = "authorization", .value = value };
+                n += 1;
+            }
         }
         switch (d.kind) {
             .homeseer => {
@@ -186,10 +193,15 @@ pub const Driver = struct {
             n += 1;
         }
         var buf: [16384]u8 = undefined;
-        const body = try @import("power.zig").deviceRequestHeaders(std.heap.smp_allocator, io, method, url, payload, headers[0..n], .fromSeconds(20), &buf, null);
+        const power = @import("power.zig");
+        // Status queries are repeated by the timer worker, commands are not.
+        const body = if (on == null)
+            try power.deviceRequestHeaders(std.heap.smp_allocator, io, method, url, payload, headers[0..n], power.http_timeout, &buf, null)
+        else
+            try power.requestWithRetry(std.heap.smp_allocator, io, method, url, payload, headers[0..n], &buf, null);
         if (d.kind == .homeassistant and on != null) {
             try Io.sleep(io, .fromNanoseconds(@intFromFloat(d.delay * std.time.ns_per_s)), .awake);
-            return d.http(links, io, a, null);
+            return d.http(globals, io, a, null);
         }
         const v = try std.json.parseFromSliceLeaky(V, a, body, .{});
         return d.response(a, v, on);
@@ -240,7 +252,7 @@ pub const Driver = struct {
             .rf, .mqtt, .klipper_device, .tplink_smartplug, .gpio, .http, .uhubctl => return error.InvalidValue,
         }
     }
-    fn klipper(d: Driver, links: Links, a: Alloc, on: ?bool) !bool {
+    fn klipper(d: Driver, links: Links, io: Io, a: Alloc, on: ?bool) !bool {
         const k = links.klippy orelse return error.NotReady;
         const name = try d.req("object_name");
         if (on) |b| {
@@ -253,14 +265,20 @@ pub const Driver = struct {
         try objects.put(a, name, .null);
         var params: std.json.ObjectMap = .empty;
         try params.put(a, "objects", .{ .object = objects });
-        const result = try k.requestQuiet("objects/query", .{ .object = params }, a);
-        const value = try field(try field(try field(result, "status"), name), "value");
-        return if (value == .float) value.float != 0 else state(value);
+        // SET_PIN can return before Klipper's motion queue applies the value;
+        // power.py waits one second for the object to report it.
+        const deadline = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(1), .clock = .awake });
+        while (true) {
+            const result = try k.requestQuiet("objects/query", .{ .object = params }, a);
+            const value = try truthy(try field(try field(try field(result, "status"), name), "value"));
+            if (on == null or value == on.?) return value;
+            if (deadline.compare(.lte, .now(io, .awake))) return error.Timeout;
+            try Io.sleep(io, .fromMilliseconds(100), .awake);
+        }
     }
 
     fn broker(d: Driver, links: Links, a: Alloc, on: ?bool) !bool {
         const m = links.mqtt orelse return error.NotReady;
-        const render = @import("mqtt_credentials.zig").render;
         var vars: std.json.ObjectMap = .empty;
         if (on) |b| try vars.put(a, "command", .{ .string = label(b) });
         const query = if (on == null or try d.flag("query_after_command")) d.opt("query_topic") else null;
@@ -290,10 +308,10 @@ pub const Driver = struct {
             .qos = if (d.opt("qos")) |q| try std.fmt.parseInt(u2, q, 10) else null,
             .timeout = .fromNanoseconds(@intFromFloat(d.delay * std.time.ns_per_s)),
             .command = if (on != null) try d.req("command_topic") else null,
-            .payload = if (on != null) try render(a, try d.req("command_payload"), vars) else "",
+            .payload = if (on != null) try creds.render(a, try d.req("command_payload"), vars) else "",
             .retain = try d.flag("retain_command_state"),
             .query = query,
-            .query_payload = if (query != null) try render(a, d.opt("query_payload") orelse "", .empty) else "",
+            .query_payload = if (query != null) try creds.render(a, d.opt("query_payload") orelse "", .empty) else "",
         });
         defer a.free(bytes);
         return filter.result;
@@ -305,7 +323,7 @@ pub const Driver = struct {
         try vars.put(a, "payload", .{ .string = bytes });
         try vars.put(a, "last_request", .{ .string = request });
         try vars.put(a, "response_count", .{ .integer = count });
-        const result = try @import("mqtt_credentials.zig").render(a, d.opt("state_response_template") orelse "{payload}", vars);
+        const result = try creds.render(a, d.opt("state_response_template") orelse "{payload}", vars);
         if (std.ascii.eqlIgnoreCase(result, "discard")) return null;
         return try state(.{ .string = result });
     }
@@ -463,6 +481,22 @@ fn at(v: V, i: usize) !V {
     if (v != .array or i >= v.array.items.len) return error.InvalidResponse;
     return v.array.items[i];
 }
+/// Python truth of a Klipper object's `value`.
+pub fn truthy(v: V) !bool {
+    return switch (v) {
+        .bool => v.bool,
+        .integer => v.integer != 0,
+        .float => v.float != 0,
+        else => error.InvalidResponse,
+    };
+}
+/// Null unless both parts are set (power.py `enable_basic_authentication`).
+pub fn basicAuthorization(a: Alloc, user: Str, password: Str) !?Str {
+    if (user.len == 0 or password.len == 0) return null;
+    const text = try a.print("{s}:{s}", .{ user, password });
+    defer a.free(text);
+    return try a.print("Basic {b64}", .{text});
+}
 fn label(b: bool) Str {
     return if (b) "on" else "off";
 }
@@ -513,6 +547,34 @@ test "native power responses select only configured output and respect timers" {
     try testing.expectEqualStrings("abc", &bytes);
 }
 
+test "device base URLs keep address paths and drop outer slashes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { Kind, Str, Str }{
+        .{ .tasmota, "10.0.0.2/", "http://10.0.0.2:80" },
+        .{ .tasmota, "10.0.0.2:8080", "http://10.0.0.2:8080" },
+        .{ .shelly, "host/proxy/plug", "http://host:80/proxy/plug" },
+        .{ .smartthings, "api.smartthings.com", "https://api.smartthings.com" },
+    }) |case| {
+        var cfg = Config.init(a);
+        defer cfg.deinit();
+        try cfg.parseString(try a.print("[power d]\naddress: {s}\ntoken: t\ndevice: lamp\n", .{case[1]}));
+        try testing.expectEqualStrings(case[2], try (try Driver.init(&cfg, "power d", case[0])).baseUrl(a));
+    }
+}
+
+test "basic credentials need both parts and object values follow Python truth" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(?Str, null), try basicAuthorization(a, "admin", ""));
+    const value = (try basicAuthorization(a, "admin", "pw")).?;
+    defer a.free(value);
+    try testing.expectEqualStrings("Basic YWRtaW46cHc=", value);
+    try testing.expect(try truthy(.{ .integer = 2 }));
+    try testing.expect(!try truthy(.{ .float = 0 }));
+    try testing.expectError(error.InvalidResponse, truthy(.null));
+}
+
 test "native adapters fail without providers or invalid radio codes" {
     var cfg = Config.init(testing.allocator);
     defer cfg.deinit();
@@ -545,6 +607,9 @@ test "fuzz native power response and plug frame handling" {
             const v = std.json.parseFromSliceLeaky(V, a, &raw, .{}) catch V{ .string = &raw };
             _ = d.response(a, v, null) catch false;
             _ = state(v) catch false;
+            _ = truthy(v) catch false;
+            const authorization = (try basicAuthorization(a, raw[0..40], raw[40..])).?;
+            try testing.expect(std.mem.findAny(u8, authorization, "\r\n") == null);
         }
     }.run, .{});
 }

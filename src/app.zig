@@ -1417,7 +1417,7 @@ pub const App = struct {
 
         self.power_ctx.links = .{ .klippy = self.klippy_ctx, .mqtt = self.mqtt_ctx, .datadir = self.datadir, .home = self.mqtt_ctx.home_directory };
         // Moonraker serves without a component whose configuration is rejected.
-        self.power_ctx.configure(cfg) catch |err| switch (err) {
+        self.power_ctx.configure(aio, cfg) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => std.log.warn("invalid [power] config: {}, remaining power devices not loaded", .{err}),
         };
@@ -3336,8 +3336,8 @@ test "setConfig [power] reads pin and protocol URLs without leaking" {
     try std.testing.expectEqualStrings("on", psu.initial_state.?);
     try std.testing.expectEqualStrings("off", psu.state);
     const plug = app.power_ctx.findDevice("plug").?;
-    try std.testing.expectEqualStrings("http://10.0.0.9/relay/2?turn=on", plug.on_url.?);
-    try std.testing.expectEqualStrings("http://10.0.0.9/relay/2", plug.status_url.?);
+    try std.testing.expectEqualStrings("10.0.0.9", plug.driver.?.opt("address").?);
+    try std.testing.expectEqual(@as(?u16, 2), plug.driver.?.output);
     try std.testing.expect(app.power_ctx.findDevice("bad") == null);
 }
 
