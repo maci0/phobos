@@ -160,6 +160,12 @@ fi
 [[ -n "${PHOBOS_API_KEY:-}" ]] && api_key="$PHOBOS_API_KEY"
 [[ -n "$api_key" ]] || fail "PHOBOS_API_KEY or PHOBOS_API_KEY_FILE is required (privileged API key; keep the key file 0600)"
 [[ -n "${PHOBOS_BACKUP_DEST:-}" ]] || fail "PHOBOS_BACKUP_DEST is required (e.g. user@host:/backups/phobos/)"
+# Refuse a silent database-only run early when a datadir-scoped knob was
+# configured without PHOBOS_DATADIR (the bundle those knobs feed would
+# never be built, and the operator thinks renders/secrets are covered).
+if [[ -z "${PHOBOS_DATADIR:-}" && ( -n "${PHOBOS_SECRETS_FILE:-}" || -n "${PHOBOS_PASSWORD_FILE:-}" || -n "${PHOBOS_TIMELAPSE_OUTPUT_DIR:-}" ) ]]; then
+  fail "PHOBOS_SECRETS_FILE/PHOBOS_PASSWORD_FILE/PHOBOS_TIMELAPSE_OUTPUT_DIR set but PHOBOS_DATADIR is unset; no files bundle will be built and those files are NOT backed up"
+fi
 # Bound every network leg: an unbounded ssh/scp against a hung host
 # would hold the cron/systemd slot forever, and each later missed run
 # is silent. Connect timeout covers TCP/auth stalls; the outer
@@ -236,13 +242,6 @@ case "$PHOBOS_BACKUP_DEST" in
 esac
 
 # Verify what actually arrived off-device, not the local original.
-# Refuse a silent database-only run early when a datadir-scoped knob was
-# configured without PHOBOS_DATADIR (the bundle those knobs feed would
-# never be built, and the operator thinks renders/secrets are covered).
-if [[ -z "${PHOBOS_DATADIR:-}" && ( -n "${PHOBOS_SECRETS_FILE:-}" || -n "${PHOBOS_PASSWORD_FILE:-}" || -n "${PHOBOS_TIMELAPSE_OUTPUT_DIR:-}" ) ]]; then
-  fail "PHOBOS_SECRETS_FILE/PHOBOS_PASSWORD_FILE/PHOBOS_TIMELAPSE_OUTPUT_DIR set but PHOBOS_DATADIR is unset; no files bundle will be built and those files are NOT backed up"
-fi
-
 if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
   case "$dest_file" in
     *:*)

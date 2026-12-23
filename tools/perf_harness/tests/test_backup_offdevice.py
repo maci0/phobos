@@ -559,6 +559,7 @@ def test_timelapse_output_missing_dir_fails_loudly(tmp_path: Path) -> None:
 def test_datadir_knob_without_datadir_fails_before_backup(tmp_path: Path) -> None:
     # A bundle knob set without PHOBOS_DATADIR would silently never
     # bundle; refuse before any backup work instead.
-    result, _ = _run(tmp_path, timelapse_output_missing=True, allow_db_only=False)
+    result, key = _run(tmp_path, timelapse_output_missing=True, allow_db_only=False)
     assert result.returncode != 0
     assert "PHOBOS_DATADIR is unset" in result.stderr
+    assert key is None, "the backup API was called"
