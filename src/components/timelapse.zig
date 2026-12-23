@@ -840,15 +840,11 @@ pub const Timelapse = struct {
         var archive = @import("../util/zip_writer.zig").Archive.init(a, &writer, true);
         defer archive.deinit();
         for (frames) |frame| {
-            // Inner block: `defer` at loop-body level runs only at function
-            // exit, holding one fd per frame until the archive call returns.
-            {
-                try Io.checkCancel(self.io);
-                if (!self.validGeneration(generation)) return error.Canceled;
-                const input = try dir.openFile(self.io, frame, .{ .allow_directory = false, .follow_symlinks = false });
-                defer input.close(self.io);
-                try archive.addFile(input, frame);
-            }
+            try Io.checkCancel(self.io);
+            if (!self.validGeneration(generation)) return error.Canceled;
+            const input = try dir.openFile(self.io, frame, .{ .allow_directory = false, .follow_symlinks = false });
+            defer input.close(self.io);
+            try archive.addFile(input, frame);
         }
         try archive.finish();
         try writer.end();
@@ -883,15 +879,11 @@ pub const Timelapse = struct {
     fn checkSpace(self: *Timelapse, out: Io.Dir, dir: Io.Dir, frames: []const []const u8) !void {
         var bytes: u64 = reserve_bytes;
         for (frames) |name| {
-            // Inner block: `defer` at loop-body level runs only at function
-            // exit, holding one fd per frame until checkSpace returns.
-            {
-                const file = try dir.openFile(self.io, name, .{ .allow_directory = false, .follow_symlinks = false });
-                defer file.close(self.io);
-                const stat = try file.stat(self.io);
-                if (stat.kind != .file or stat.size > max_snapshot_bytes) return error.InvalidSnapshot;
-                bytes += stat.size;
-            }
+            const file = try dir.openFile(self.io, name, .{ .allow_directory = false, .follow_symlinks = false });
+            defer file.close(self.io);
+            const stat = try file.stat(self.io);
+            if (stat.kind != .file or stat.size > max_snapshot_bytes) return error.InvalidSnapshot;
+            bytes += stat.size;
         }
         if (try files.availableBytes(out) < bytes) return error.InsufficientSpace;
     }
