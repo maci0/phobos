@@ -716,16 +716,6 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             logAccess(.unsupported_media_type, req.head.method, target, creds, null, started_ns, io);
             return;
         }
-        // Uploads must be multipart/form-data; reject before streaming.
-        if (req.head.method == .POST and (std.mem.eql(u8, path, "/server/files/upload") or std.mem.eql(u8, path, "/api/files/local")) and
-            !contentTypeIs(creds.content_type, "multipart/form-data"))
-        {
-            req.head.expect = null;
-            const eb = try errorBody(alloc, 415, "Unsupported Media Type");
-            req.respond(eb, .{ .status = .unsupported_media_type, .extra_headers = headers, .keep_alive = false }) catch {};
-            logAccess(.unsupported_media_type, req.head.method, target, creds, null, started_ns, io);
-            return;
-        }
 
         const body = readBody(&req, alloc) catch |err| {
             // The body is not fully consumed: answer and close so its
