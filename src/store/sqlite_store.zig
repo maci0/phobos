@@ -111,22 +111,17 @@ pub const SqliteStore = struct {
         self.rmw_lock.unlock(self.io);
     }
 
-    pub fn open(io: std.Io, raw_path: [:0]const u8) Error!SqliteStore {
-        if (std.mem.findScalar(u8, raw_path, 0) != null) return Error.BackendError;
-        // Resolve a relative `[database] path` against the process
-        // working directory, so a later path use cannot name another file.
-        var owned_path: ?[:0]const u8 = null;
-        defer if (owned_path) |p| std.heap.smp_allocator.free(p);
-        const path: [:0]const u8 = if (std.mem.eql(u8, raw_path, ":memory:") or std.mem.startsWith(u8, raw_path, "file:") or std.Io.Dir.path.isAbsolute(raw_path))
-            raw_path
-        else blk: {
-            // smp_allocator: SqliteStore owns no allocator; path must outlive open only.
-            const abs = std.Io.Dir.cwd().realPathFileAlloc(io, ".", std.heap.smp_allocator) catch return Error.BackendError;
-            defer std.heap.smp_allocator.free(abs);
-            const joined = std.Io.Dir.path.joinZ(std.heap.smp_allocator, &.{ abs, raw_path }) catch return Error.BackendError;
-            owned_path = joined;
-            break :blk joined;
-        };
+    const namespace_store_columns =
+        \\(
+        \\    namespace TEXT NOT NULL CHECK (length(namespace) > 0),
+        \\    key TEXT NOT NULL CHECK (length(key) > 0),
+        \\    value record NOT NULL CHECK (length(value) > 0),
+        \\    PRIMARY KEY (namespace, key)
+        \\);
+    ;
+
+    pub fn open(io: std.Io, path: [:0]const u8) Error!SqliteStore {
+        if (std.mem.findScalar(u8, path, 0) != null) return Error.BackendError;
         if (std.Io.Dir.path.dirname(path)) |parent| {
             var parent_dir = std.Io.Dir.cwd().createDirPathOpen(io, parent, .{}) catch return Error.BackendError;
             parent_dir.close(io);
@@ -134,203 +129,110 @@ pub const SqliteStore = struct {
         // Built with SQLITE_OMIT_AUTOINIT: opening after a failed initialize
         // is undefined.
         if (c.sqlite3_initialize() != c.SQLITE_OK) return Error.BackendError;
-        var db: ?*c.sqlite3 = null;
-        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
-        if (c.sqlite3_open_v2(path.ptr, &db, flags, null) != c.SQLITE_OK) {
-            if (db) |d| _ = c.sqlite3_close(d);
-            return Error.BackendError;
-        }
-        errdefer _ = c.sqlite3_close(db.?);
-        // Live DB holds API keys/JWT seeds (same secrets as backup staging,
-        // restricted at sqlite_store.zig createBackup): sqlite3_open_v2
-        // creates it with umask-derived permissions (typically 0644).
-        // Restrict before any WAL pragma writes secrets into sidecars.
-        // Best-effort: :memory:/URI paths have no named file; a stat
-        // failure on a real path still fails open below via sqlite.
-        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:") and std.Io.Dir.path.isAbsolute(path)) {
-            std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{}) catch |err| {
-                std.log.warn("sqlite database permissions could not be restricted to 0600: {}", .{err});
-                return Error.BackendError;
-            };
-        }
-        var self = SqliteStore{ .io = io, .db = db.? };
-        // sqlite3_close refuses a handle that still has prepared statements.
-        errdefer self.finalizeAllStmts();
-        // First: switching to WAL and creating the schema below need locks too.
+        var self = SqliteStore{ .io = io, .db = try openDb(path) };
+        errdefer self.deinit();
+        // The database holds API keys and JWT seeds, and SQLite creates it
+        // with umask permissions. Restrict it before anything is written;
+        // SQLite then gives new -wal and -shm files the same mode.
+        const on_disk = !std.mem.eql(u8, path, ":memory:");
+        if (on_disk) try restrictToOwner(io, path);
+        // Wait up to 5s on a lock held by another process instead of failing
+        // at once. First, so that it also covers the statements below.
         self.execSql("PRAGMA busy_timeout=5000;") catch |err|
             std.log.warn("sqlite PRAGMA busy_timeout failed: {}; writes may fail under contention", .{err});
-        // WAL for crash-safety + concurrency; create the namespace table to match
-        // Moonraker's schema (the `record` declared type drives no behaviour here
-        // — we encode/decode the blobs ourselves — but keeps the schema identical).
-        self.execSql("PRAGMA journal_mode=WAL;") catch |err|
-            std.log.warn("sqlite PRAGMA journal_mode=WAL failed: {} — reduced crash-safety", .{err});
-        const wal_ok = blk: {
-            const stmt = (self.prepare("PRAGMA journal_mode") catch break :blk false);
-            defer _ = c.sqlite3_finalize(stmt);
-            if (c.sqlite3_step(stmt) != c.SQLITE_ROW) break :blk false;
-            const mode = colTextRaw(stmt, 0) orelse break :blk false;
-            break :blk std.mem.eql(u8, mode, "wal") or std.mem.eql(u8, mode, "memory");
-        };
-        if (wal_ok) {
+        if (try self.enableWal()) {
             self.execSql("PRAGMA synchronous=NORMAL;") catch |err|
                 std.log.warn("sqlite PRAGMA synchronous=NORMAL failed: {}", .{err});
         } else {
             // Without WAL, synchronous=NORMAL can lose committed transactions
             // on power loss; FULL is the rollback-journal durability mode.
-            std.log.warn("sqlite WAL unavailable \u{2014} using synchronous=FULL", .{});
+            std.log.warn("sqlite WAL unavailable, using synchronous=FULL", .{});
             self.execSql("PRAGMA synchronous=FULL;") catch |err|
                 std.log.warn("sqlite PRAGMA synchronous=FULL failed: {}", .{err});
         }
-        // Bound WAL growth on a long-lived database: the default 1000-page
-        // autocheckpoint bounds it only when WAL mode was actually granted.
-        if (wal_ok) {
-            self.execSql("PRAGMA wal_autocheckpoint=1000;") catch |err|
-                std.log.warn("sqlite PRAGMA wal_autocheckpoint failed: {}", .{err});
-        }
         // Enforce FOREIGN KEY constraints on migrated Moonraker tables;
-        // SQLite defaults this off per-connection, so a stray FK clause
-        // would silently not constrain anything.
+        // SQLite defaults this off per connection.
         self.execSql("PRAGMA foreign_keys=ON;") catch |err|
             std.log.warn("sqlite PRAGMA foreign_keys=ON failed: {}", .{err});
-        try self.execSql(
-            \\CREATE TABLE IF NOT EXISTS namespace_store (
-            \\    namespace TEXT NOT NULL CHECK (length(namespace) > 0),
-            \\    key TEXT NOT NULL CHECK (length(key) > 0),
-            \\    value record NOT NULL CHECK (length(value) > 0),
-            \\    PRIMARY KEY (namespace, key)
-            \\);
-        );
-        // Migrate a pre-CHECK table in place (CREATE IF NOT EXISTS above is
-        // a no-op for it): rebuild under the tx below, copying only rows
-        // that satisfy the CHECKs (see the guarded WHERE) so a legacy DB
-        // with empty rows still opens instead of failing on data a
-        // constraint cannot retroactively reject; dropped rows are warned.
-        // A wrong-shape table skips the rebuild entirely.
-        // Foreign keys are ON on this connection: namespace_store is never
-        // a FK parent in this schema, so the rebuild cannot orphan rows.
-        const need_rebuild = blk: {
-            const stmt = try self.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name='namespace_store'");
-            defer _ = c.sqlite3_finalize(stmt);
-            if (c.sqlite3_step(stmt) != c.SQLITE_ROW) break :blk false;
-            const sql = colTextRaw(stmt, 0) orelse break :blk false;
-            if (containsCi(sql, "length(namespace)") and containsCi(sql, "length(key)") and containsCi(sql, "length(value)")) break :blk false;
-            // Exact shape only: a wrong-shape table (restore tests/models
-            // recreate it, extra columns included) must not be rebuilt —
-            // the copy names only namespace/key/value, so rebuilding
-            // would silently drop every other column's data. Such tables
-            // skip the rebuild and restoreDatabase refuses them later.
-            const cols = try tableColumnsIn(&self, "main", "namespace_store");
-            defer freeColumnNames(cols);
-            break :blk cols.len == 3 and containsStr(cols, "namespace") and containsStr(cols, "key") and containsStr(cols, "value");
+        try self.execSql("CREATE TABLE IF NOT EXISTS namespace_store " ++ namespace_store_columns);
+        // Exact shape only: the rebuild copies three columns and would drop
+        // the data of any other.
+        const exact_shape = try self.queryInt("SELECT count(*)=3 AND sum(name IN ('namespace','key','value'))=3 FROM pragma_table_info('namespace_store')", &.{}) != 0;
+        if (exact_shape) {
+            const has_checks = try self.queryInt("SELECT sql LIKE '%length(namespace)%' AND sql LIKE '%length(key)%' AND sql LIKE '%length(value)%' " ++
+                "FROM sqlite_schema WHERE type='table' AND name='namespace_store'", &.{}) != 0;
+            if (!has_checks) try self.rebuildNamespaceStore();
+            // getHistoryPage walks keys in (length(key), key) order. The
+            // primary key orders them as text, so without this index every
+            // page sorts the whole history namespace.
+            try self.execSql("CREATE INDEX IF NOT EXISTS idx_namespace_store_ns_lenkey ON namespace_store (namespace, length(key), key);");
+        }
+        // Moonraker's job_totals has PRIMARY KEY(provider,field,instance_id).
+        // Index a variant without it; a plain index cannot fail on duplicates.
+        if (try self.queryInt("SELECT count(*)=2 AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sqlite_autoindex_job_totals_1') " ++
+            "FROM pragma_table_info('job_totals') WHERE name IN ('provider','field')", &.{}) != 0)
+            try self.execSql("CREATE INDEX IF NOT EXISTS idx_job_totals_provider_field ON job_totals (provider, field);");
+        // Sidecars left by an earlier process keep the mode they had.
+        if (on_disk) for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const sidecar = std.mem.print(&buf, "{s}{s}", .{ path, suffix }) catch return Error.BackendError;
+            try restrictToOwner(io, sidecar);
         };
-        if (need_rebuild) {
-            // Guarded copy: INSERT..SELECT with the CHECK predicates in
-            // WHERE so a violating legacy row is skipped, never blocking
-            // open. OR IGNORE likewise skips a duplicate (namespace,key)
-            // from a PK-less legacy table (which could hold duplicates a
-            // plain INSERT would abort the whole rebuild on); the first
-            // row wins. Count rows first — a partial copy must be
-            // visible, so warn rather than silently drop.
-            const total_stmt = try self.prepare("SELECT count(*) FROM namespace_store");
-            if (c.sqlite3_step(total_stmt) != c.SQLITE_ROW) {
-                _ = c.sqlite3_finalize(total_stmt);
-                return Error.BackendError;
-            }
-            const total = c.sqlite3_column_int64(total_stmt, 0);
-            _ = c.sqlite3_finalize(total_stmt);
-            try self.execSql("BEGIN IMMEDIATE;");
-            errdefer self.execSql("ROLLBACK;") catch |err|
-                std.log.warn("namespace_store rebuild rollback failed: {}", .{err});
-            try self.execSql(
-                \\CREATE TABLE namespace_store_new (
-                \\    namespace TEXT NOT NULL CHECK (length(namespace) > 0),
-                \\    key TEXT NOT NULL CHECK (length(key) > 0),
-                \\    value record NOT NULL CHECK (length(value) > 0),
-                \\    PRIMARY KEY (namespace, key)
-                \\);
-            );
-            try self.execSql(
-                \\INSERT OR IGNORE INTO namespace_store_new(namespace,key,value)
-                \\SELECT namespace,key,value FROM namespace_store
-                \\WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0;
-            );
-            const kept_stmt = try self.prepare("SELECT count(*) FROM namespace_store_new");
-            if (c.sqlite3_step(kept_stmt) != c.SQLITE_ROW) {
-                _ = c.sqlite3_finalize(kept_stmt);
-                return Error.BackendError;
-            }
-            const kept = c.sqlite3_column_int64(kept_stmt, 0);
-            _ = c.sqlite3_finalize(kept_stmt);
-            try self.execSql("DROP TABLE namespace_store;");
-            try self.execSql("ALTER TABLE namespace_store_new RENAME TO namespace_store;");
-            try self.execSql("COMMIT;");
-            if (kept != total)
-                std.log.warn("namespace_store schema migration dropped {d} empty/invalid/duplicate row(s) of {d}; remaining rows kept", .{ total - kept, total });
-        }
-        // Moonraker's job_totals declares PRIMARY KEY(provider,field,
-        // instance_id), whose autoindex leads with provider — the column
-        // totalsFromTable filters on. A PK-less variant (older/hand-made
-        // schema) has no such index, so that lookup scans the table.
-        // Add a plain (non-unique) index there: it cannot fail on legacy
-        // duplicate rows the way a UNIQUE index could block open, and
-        // IF NOT EXISTS keeps it idempotent/reversible (DROP INDEX).
-        if (try self.hasTable("job_totals")) {
-            const totals_cols = try tableColumnsIn(&self, "main", "job_totals");
-            defer freeColumnNames(totals_cols);
-            const has_provider_field = containsStr(totals_cols, "provider") and containsStr(totals_cols, "field");
-            var has_pk_index = false;
-            {
-                const stmt = try self.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='job_totals' AND name='sqlite_autoindex_job_totals_1' LIMIT 1");
-                defer _ = c.sqlite3_finalize(stmt);
-                has_pk_index = c.sqlite3_step(stmt) == c.SQLITE_ROW;
-            }
-            if (has_provider_field and !has_pk_index) {
-                try self.execSql("CREATE INDEX IF NOT EXISTS idx_job_totals_provider_field ON job_totals (provider, field);");
-            }
-        }
-        // getHistoryPage walks the `history` KV keys in (length(key), key)
-        // order — numeric order for canonical fixed-width hex ids — in
-        // both directions, stopping after `start + limit` candidates.
-        // The PRIMARY KEY(namespace, key) autoindex leads with namespace
-        // but orders by key as TEXT, so every page re-sorts the whole
-        // history namespace in a temp B-tree (mixed 6/7-digit ids make
-        // plain text order wrong, which is why length() is in the key).
-        // One expression index in ASC order serves both directions (the
-        // DESC walk is a backward index scan). Plain and IF NOT EXISTS:
-        // it cannot fail on existing rows and is idempotent — the same
-        // treatment as the job_totals index above. Shape-gated so a
-        // wrong-shape namespace_store (restore tests recreate it) is
-        // left alone; a fresh table carries the exact shape by the
-        // CREATE above (the CHECK rebuild recreates it too).
-        {
-            const ns_cols = try tableColumnsIn(&self, "main", "namespace_store");
-            defer freeColumnNames(ns_cols);
-            if (ns_cols.len == 3 and containsStr(ns_cols, "namespace") and containsStr(ns_cols, "key") and containsStr(ns_cols, "value")) {
-                try self.execSql("CREATE INDEX IF NOT EXISTS idx_namespace_store_ns_lenkey ON namespace_store (namespace, length(key), key);");
-            }
-        }
-        // WAL pass above may have created -wal/-shm sidecars with umask
-        // permissions; restrict them too before returning the live handle.
-        if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:") and std.Io.Dir.path.isAbsolute(path)) {
-            for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
-                var sbuf: [1024]u8 = undefined;
-                const side = std.mem.printSentinel(&sbuf, "{s}{s}", .{ std.mem.sliceTo(path, 0), suffix }, 0) catch {
-                    std.log.warn("sqlite WAL sidecar path too long to restrict permissions", .{});
-                    return Error.BackendError;
-                };
-                // By path: closing any descriptor on these files drops the POSIX
-                // locks SQLite holds on them in this process, and another
-                // process may then reset the live shared-memory file.
-                std.Io.Dir.cwd().setFilePermissions(io, side, .fromMode(0o600), .{}) catch |err| switch (err) {
-                    error.FileNotFound => {},
-                    else => {
-                        std.log.warn("sqlite WAL sidecar permissions could not be restricted to 0600: {}", .{err});
-                        return Error.BackendError;
-                    },
-                };
-            }
-        }
         return self;
+    }
+
+    fn openDb(path: [:0]const u8) Error!*c.sqlite3 {
+        var db: ?*c.sqlite3 = null;
+        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
+        if (c.sqlite3_open_v2(path.ptr, &db, flags, null) != c.SQLITE_OK) {
+            _ = c.sqlite3_close(db);
+            return Error.BackendError;
+        }
+        return db orelse Error.BackendError;
+    }
+
+    /// Set mode 0600 by path. Never open a live database file for this:
+    /// closing any descriptor on it drops the POSIX locks SQLite holds in this
+    /// process, and another process may then truncate the shared-memory file.
+    fn restrictToOwner(io: std.Io, path: []const u8) Error!void {
+        std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{}) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                std.log.warn("sqlite file permissions could not be restricted to 0600: {}", .{err});
+                return Error.BackendError;
+            },
+        };
+    }
+
+    /// True when the database runs in WAL mode, or in memory.
+    fn enableWal(self: *SqliteStore) Error!bool {
+        const stmt = try self.prepare("PRAGMA journal_mode=WAL");
+        defer _ = c.sqlite3_finalize(stmt);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return false;
+        const mode = colBytes(stmt, 0);
+        return std.mem.eql(u8, mode, "wal") or std.mem.eql(u8, mode, "memory");
+    }
+
+    /// Add the CHECK constraints to a table that lacks them. Empty rows and
+    /// duplicates (possible without a primary key; the first wins) are dropped
+    /// with a warning so that the database still opens.
+    fn rebuildNamespaceStore(self: *SqliteStore) Error!void {
+        try self.beginWriteTx();
+        errdefer self.rollbackWriteTx();
+        try self.execSql("CREATE TABLE namespace_store_new " ++ namespace_store_columns);
+        try self.copyNamespaceRows("namespace_store_new", "namespace_store");
+        try self.execSql("DROP TABLE namespace_store; ALTER TABLE namespace_store_new RENAME TO namespace_store;");
+        try self.execSql("COMMIT");
+    }
+
+    /// Copy every row the CHECK constraints accept into the empty table `to`.
+    fn copyNamespaceRows(self: *SqliteStore, comptime to: []const u8, comptime from: []const u8) Error!void {
+        const total = try self.queryInt("SELECT count(*) FROM " ++ from, &.{});
+        try self.execSql("INSERT OR IGNORE INTO " ++ to ++ "(namespace,key,value) SELECT namespace,key,value FROM " ++ from ++
+            " WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0");
+        const kept = try self.queryInt("SELECT count(*) FROM " ++ to, &.{});
+        if (kept != total)
+            std.log.warn("skipped {d} empty or duplicate row(s) of {d} copying {s}", .{ total - kept, total, from });
     }
 
     /// Finalize every cached statement. Caller holds rmw_lock (except deinit,
@@ -360,6 +262,15 @@ pub const SqliteStore = struct {
         _ = c.sqlite3_clear_bindings(stmt);
     }
 
+    /// First column of the first row, with text arguments bound in order.
+    fn queryInt(self: *SqliteStore, sql: []const u8, args: []const []const u8) Error!i64 {
+        const stmt = try self.prepare(sql);
+        defer _ = c.sqlite3_finalize(stmt);
+        for (args, 1..) |arg, index| try bindText(stmt, @intCast(index), arg);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return Error.BackendError;
+        return c.sqlite3_column_int64(stmt, 0);
+    }
+
     /// Test/fixture entry point: history tests in components drive a real
     /// store, so the raw-SQL helper must be visible across modules.
     pub fn execSql(self: *SqliteStore, sql: [:0]const u8) Error!void {
@@ -367,8 +278,12 @@ pub const SqliteStore = struct {
     }
 
     fn prepare(self: *SqliteStore, sql: []const u8) Error!*c.sqlite3_stmt {
+        return prepareOn(self.db, sql);
+    }
+
+    fn prepareOn(db: *c.sqlite3, sql: []const u8) Error!*c.sqlite3_stmt {
         var stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) return Error.BackendError;
+        if (c.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) return Error.BackendError;
         return stmt orelse Error.BackendError;
     }
 
@@ -1265,22 +1180,6 @@ pub const SqliteStore = struct {
 
     fn containsStr(items: []const []const u8, needle: []const u8) bool {
         for (items) |it| if (std.mem.eql(u8, it, needle)) return true;
-        return false;
-    }
-
-    fn containsCi(haystack: []const u8, needle_lower: []const u8) bool {
-        if (needle_lower.len > haystack.len) return false;
-        var i: usize = 0;
-        while (i + needle_lower.len <= haystack.len) : (i += 1) {
-            var ok = true;
-            for (needle_lower, 0..) |ch, j| {
-                if (std.ascii.toLower(haystack[i + j]) != ch) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) return true;
-        }
         return false;
     }
 
