@@ -352,42 +352,34 @@ pub const HistoryCtx = struct {
 
     /// Record a value for any aux field matching (provider, field).
     pub fn recordAuxValue(self: *HistoryCtx, provider: []const u8, field: []const u8, value: f64) void {
-        if (!std.math.isFinite(value)) return;
-        const active = self.current_job != null;
         for (self.aux_fields.items) |*f| {
-            if (!std.mem.eql(u8, f.provider, provider) or !std.mem.eql(u8, f.field, field)) continue;
-            f.latest = value;
-            if (f.options.sensor_config and (!active or (f.options.exclude_paused and self.aux_paused))) {
-                if (f.strategy == .delta) f.delta_previous = value;
-                continue;
-            }
-            f.record(value);
+            if (std.mem.eql(u8, f.provider, provider) and std.mem.eql(u8, f.field, field)) self.recordReading(f, value);
         }
     }
 
     /// Keep reset callbacks in step with the complete latest MQTT message.
     pub fn recordSensorValues(self: *HistoryCtx, provider: []const u8, values: ?*const std.StringHashMap(f64)) void {
-        const active = self.current_job != null;
         for (self.aux_fields.items) |*f| {
             if (!f.options.sensor_config or !std.mem.eql(u8, f.provider, provider)) continue;
-            const value = if (values) |map| map.get(f.field) else null;
-            const reading = value orelse {
-                // Field absent from this message (or sensor disconnected):
-                // clear the stale reading so a later init_tracker job does
-                // not seed from a fabricated 0. latest is ?f64 precisely so
-                // "no reading" is representable separately from 0.
+            if (if (values) |map| map.get(f.field) else null) |reading| {
+                self.recordReading(f, reading);
+            } else {
+                // Absent from this message, or the sensor disconnected: a job
+                // with init_tracker must not start from a stale reading.
                 f.latest = null;
                 if (f.strategy == .delta) f.delta_previous = null;
-                continue;
-            };
-            if (!std.math.isFinite(reading)) continue;
-            f.latest = reading;
-            if (!active or (f.options.exclude_paused and self.aux_paused)) {
-                if (f.strategy == .delta) f.delta_previous = reading;
-                continue;
             }
-            f.record(reading);
         }
+    }
+
+    /// A reading outside a job, or in a pause that the field leaves out, only
+    /// moves the start of the next delta.
+    fn recordReading(self: *const HistoryCtx, f: *AuxField, value: f64) void {
+        if (!std.math.isFinite(value)) return;
+        const idle = f.options.sensor_config and self.current_job == null;
+        if (!idle and !(f.options.exclude_paused and self.aux_paused)) return f.record(value);
+        f.latest = value;
+        if (f.strategy == .delta) f.delta_previous = value;
     }
 
     fn resetAuxJob(self: *HistoryCtx) void {
@@ -1120,6 +1112,21 @@ test "history aux fields: non-finite values via recordAuxValue never reach total
     try testing.expectEqual(@as(f64, 55), aux.items[0].object.get("value").?.float);
     ctx.accumulateAux();
     try testing.expectEqual(@as(f64, 55), ctx.aux_fields.items[0].total);
+}
+
+test "a [history_field] with exclude_paused ignores readings while the job is paused" {
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = undefined, .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
+    defer ctx.deinit();
+    try ctx.registerAuxFieldOptions("env", "peak", "value", null, .maximum, .{ .exclude_paused = true });
+    try ctx.registerAuxFieldOptions("env", "peak_all", "value", null, .maximum, .{});
+    ctx.recordAuxValue("env", "value", 10);
+    ctx.onJobStateChanged(.paused, .empty, .empty);
+    ctx.recordAuxValue("env", "value", 30);
+    ctx.onJobStateChanged(.resumed, .empty, .empty);
+    ctx.recordAuxValue("env", "value", 20);
+    try testing.expectEqual(@as(f64, 20), ctx.aux_fields.items[0].jobValue());
+    try testing.expectEqual(@as(f64, 30), ctx.aux_fields.items[1].jobValue());
 }
 
 test "sensor history trackers honor initial readings, pauses, collection and report flags" {
