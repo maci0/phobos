@@ -247,6 +247,8 @@ pub const MachineCtx = struct {
     /// Counters of the previous host reading, for per-tick CPU and bandwidth deltas.
     cpu_prev: std.ArrayList(CpuSample) = .empty,
     net_prev: [max_net_ifaces]NetSample = @splat(.{}),
+    /// Resolved at the first reading. Owned by `gpa`.
+    cpu_temp_path: ?[]const u8 = null,
     /// Cached system_info, invalidated by service actions and polled changes.
     /// Cache replacement and copies hold Core; provider I/O releases it.
     /// Network identity remains a snapshot until the next cache invalidation.
@@ -527,6 +529,7 @@ pub const MachineCtx = struct {
         if (self.system_info_arena) |*ar| ar.deinit();
         if (self.host_stats) |*stats| stats.arena.deinit();
         self.cpu_prev.deinit(self.gpa);
+        if (self.cpu_temp_path) |path| self.gpa.free(path);
         if (self.sudo_password) |p| self.gpa.free(p);
         if (self.provider_owned) self.gpa.free(self.provider_name);
         if (self.script_path_owned) self.gpa.free(self.script_path);
@@ -624,7 +627,8 @@ fn refreshHostStats(self: *MachineCtx, io: std.Io, scratch: std.mem.Allocator) !
     var next: HostStats = .{ .arena = .init(self.gpa), .time = now };
     errdefer next.arena.deinit();
     const alloc = next.arena.allocator();
-    if (readFile(io, scratch, TEMPERATURE_PATH)) |txt| {
+    if (self.cpu_temp_path == null) self.cpu_temp_path = try cpuTempPath(self.gpa, io, "/sys/class/hwmon");
+    if (readFile(io, scratch, self.cpu_temp_path.?)) |txt| {
         if (parseCpuTemp(txt)) |t| next.cpu_temp = .{ .float = t };
     }
     if (readFile(io, scratch, NET_DEV_PATH)) |txt| {
@@ -636,6 +640,26 @@ fn refreshHostStats(self: *MachineCtx, io: std.Io, scratch: std.mem.Allocator) !
     if (self.host_stats) |*stats| stats.arena.deinit();
     self.host_stats = next;
     return &self.host_stats.?;
+}
+
+/// The CPU temperature file: the hwmon node of a known CPU driver (proc_stats.py
+/// HWMON_PLATFORMS), else the first thermal zone. Caller frees with `alloc`.
+fn cpuTempPath(alloc: std.mem.Allocator, io: std.Io, hwmon_root: []const u8) ![]const u8 {
+    scan: {
+        var dir = Dir.cwd().openDir(io, hwmon_root, .{ .iterate = true }) catch break :scan;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            var path_buf: [Dir.max_path_bytes]u8 = undefined;
+            var name_buf: [32]u8 = undefined;
+            const name_path = std.mem.print(&path_buf, "{s}/{s}/name", .{ hwmon_root, entry.name }) catch continue;
+            const name = std.mem.trim(u8, Dir.cwd().readFile(io, name_path, &name_buf) catch continue, " \t\r\n");
+            for ([_][]const u8{ "coretemp", "k10temp", "cpu_thermal" }) |driver| {
+                if (std.mem.eql(u8, name, driver)) return alloc.print("{s}/{s}/temp1_input", .{ hwmon_root, entry.name });
+            }
+        }
+    }
+    return alloc.dupe(u8, TEMPERATURE_PATH);
 }
 
 /// Parse RSS (resident set size in kB) from /proc/self/statm field 1.
@@ -3618,6 +3642,43 @@ test "moonraker_stats keeps the newest samples in order after the ring wraps" {
         try testing.expectEqual(@min(i + 1, len), items.len);
         for (items, i + 1 - items.len..) |item, want| try testing.expectEqual(@as(i64, @intCast(want)), item.object.get("memory").?.integer);
     }
+}
+
+test "cpuTempPath: a known CPU driver wins over the thermal zone" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "hwmon0");
+    try tmp.dir.createDirPath(io, "hwmon1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hwmon0/name", .data = "nvme\n" });
+    const zone = try cpuTempPath(testing.allocator, io, root);
+    defer testing.allocator.free(zone);
+    try testing.expectEqualStrings(TEMPERATURE_PATH, zone);
+    try tmp.dir.writeFile(io, .{ .sub_path = "hwmon1/name", .data = "cpu_thermal\n" });
+    const node = try cpuTempPath(testing.allocator, io, root);
+    defer testing.allocator.free(node);
+    try testing.expect(std.mem.endsWith(u8, node, "/hwmon1/temp1_input"));
+}
+
+test "fuzz cpuTempPath: arbitrary driver names keep the thermal zone" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var bytes: [48]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const n = smith.valueRangeAtMostWithHash(u8, 0, bytes.len, 1);
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            try tmp.dir.createDirPath(testing.io, "hwmon0");
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "hwmon0/name", .data = bytes[0..n] });
+            const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+            defer testing.allocator.free(root);
+            const path = try cpuTempPath(testing.allocator, testing.io, root);
+            defer testing.allocator.free(path);
+            try testing.expect(std.mem.eql(u8, path, TEMPERATURE_PATH) or std.mem.endsWith(u8, path, "/hwmon0/temp1_input"));
+        }
+    }.run, .{});
 }
 
 // AGENT: NEVER implement this test for real. machine.reboot and
