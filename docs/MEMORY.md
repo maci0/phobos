@@ -99,6 +99,11 @@ has none and similar RSS. Host transparent-huge-page policy stays unchanged.
 These diagnostic trials use pinned cores without VM isolation. The combined
 release comparisons above include this change. ARM32 already used the 1 MiB bound.
 
+The Klippy bridge keeps a 16-byte digest per subscribed status field, so that a
+new subscription sends other clients only the values that differ. The table holds
+at most 4,096 fields: 136 KiB at that bound, 34 KiB for the 1,500 fields of a
+large printer. Values past the bound count as changed. A disconnect frees it.
+
 Console snapshots no longer copy the full ring before selecting entries. The
 request arena reserves only the requested array and exactly three fields per
 entry using public standard-map capacity/index operations. The wrapped-ring

@@ -17,7 +17,8 @@ immediately. A finite timeout covers the write and acknowledgement; expiry
 closes that session before its packet ID can be reused. QoS 0 completes after
 the write. `server.mqtt.subscribe` removes its broker subscription after its
 last request returns, including timeout and cancellation. Sensor subscriptions
-and the API request subscription remain active.
+and the API request subscription remain active. `[sensor <name>] qos` sets the QoS
+of its `state_topic` subscription; absent or 0 uses `default_qos`.
 
 The client bounds its acknowledgement window to 32 packets and inbound packets
 to 8 MiB. MQTT 5 also enforces the broker's receive maximum, maximum QoS,
