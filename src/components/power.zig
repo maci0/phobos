@@ -21,7 +21,8 @@
 //! STARTUP. GPIO lines are driven before the timer worker starts. The worker
 //! reads the state of network devices, retrying until they answer, and then
 //! applies `initial_state`. It runs each device's scheduled work as its own
-//! task: a device that does not answer cannot lengthen a GPIO `timer` pulse.
+//! task, at most `max_running` at once: a device that does not answer cannot
+//! lengthen a GPIO `timer` pulse.
 //!
 //! DEVICES FROM CONFIG. Without `[power <name>]` config sections (the spine
 //! carries none), the devices map is empty and the list endpoint returns [].
@@ -142,9 +143,10 @@ fn genericRequestRetryable(method: std.http.Method, err: anyerror) bool {
 /// Send one HTTP request to a power or WLED device and return the 2xx response
 /// body, a slice of `body`. A longer body, a non-2xx status or an expired
 /// `timeout` is an error: 4xx yields `error.HttpStatusBeforeEffect`, other
-/// non-2xx yields `error.HttpStatus` (see `genericRequestRetryable`). The request runs as a concurrent task cancelled at
-/// the deadline: the installed `std.Io.Threaded` backend panics on a socket
-/// connect timeout, so cancelation bounds the connect.
+/// non-2xx yields `error.HttpStatus` (see `genericRequestRetryable`). The request
+/// runs as a concurrent task canceled at the deadline: the installed
+/// `std.Io.Threaded` backend panics on a socket connect timeout, so cancelation
+/// bounds the connect.
 pub fn deviceRequest(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -689,7 +691,9 @@ pub const PowerCtx = struct {
         return driver.kind == .mqtt and self.mqtt_ready and driver.opt("query_topic") != null and !isDriven(dev.state);
     }
 
+    /// A request on the wire goes first: it replaces the initial state.
     fn initialReady(self: *const PowerCtx, dev: *const Device) bool {
+        if (dev.busy) return false;
         const driver = dev.driver orelse return !dev.awaiting_status;
         return switch (driver.kind) {
             .mqtt => self.mqtt_ready,
@@ -1400,15 +1404,15 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
     };
     if (!isDriven(action)) return error.InvalidParams;
     if (current.configured and current.driver == null and current.gpio_pin == null and (if (std.mem.eql(u8, action, "on")) current.on_url else current.off_url) == null) return error.DeviceRequestFailed;
-    if (std.mem.eql(u8, action, current.state)) {
-        if (!std.mem.eql(u8, before, current.state)) try ctx.processChanged(name, alloc, externalActions(current, before));
-    } else {
+    const unchanged = std.mem.eql(u8, action, current.state);
+    if (!unchanged) {
         if (!force) try ctx.checkPrintingLock(current);
         try ctx.setPower(alloc, name, std.mem.eql(u8, action, "on"));
-        // An explicit request supersedes an initial state still waiting for its transport.
-        (ctx.findDevice(name) orelse return error.NotFound).pending_initial = false;
-        try ctx.processChanged(name, alloc, true);
     }
+    const dev_now = ctx.findDevice(name) orelse return error.NotFound;
+    // An explicit request supersedes an initial state still waiting for its transport.
+    dev_now.pending_initial = false;
+    if (!unchanged or !std.mem.eql(u8, before, dev_now.state)) try ctx.processChanged(name, alloc, !unchanged or externalActions(dev_now, before));
     return (ctx.findDevice(name) orelse return error.NotFound).state;
 }
 
@@ -3037,6 +3041,33 @@ test "worker reads the first state before applying initial_state and never runs 
     try testing.expectEqual(@as(usize, 0), actions.calls);
     // Nothing left to do: the worker sleeps until an event.
     try testing.expectEqual(@as(?f64, null), ctx.nextDelay(11));
+}
+
+test "a request replaces an initial_state that still waits for the device" {
+    const io = testing.io;
+    var device = try DeviceDouble.bind(io, "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"POWER\":\"ON\"}");
+    defer device.server.deinit(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var url: [96]u8 = undefined;
+    const target = try device.url(&url, "/");
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    try ctx.addDevice(.{ .name = "plug", .type_str = "tasmota", .state = "init", .awaiting_status = true, .initial_state = "off", .on_url = target, .off_url = target, .status_url = target });
+    ctx.applyInitialStates();
+    try testing.expect(ctx.findDevice("plug").?.pending_initial);
+    var serving = try io.concurrent(DeviceDouble.serveAll, .{&device});
+    defer serving.cancel(io);
+    // The device is already on, so the request itself sends nothing more.
+    try testing.expectEqualStrings("on", try ctx.processDevice("plug", "on", false, a));
+    const dev = ctx.findDevice("plug").?;
+    try testing.expect(!dev.pending_initial);
+    try testing.expectEqual(@as(?f64, null), ctx.nextDelay(1));
+    dev.pending_initial = true;
+    dev.busy = true;
+    try testing.expectEqual(@as(?f64, null), ctx.nextDelay(1));
 }
 
 test "nextDelay follows the earliest deadline and paces failed actions" {
