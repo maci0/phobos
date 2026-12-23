@@ -208,9 +208,20 @@ response="$(
     "$url/server/database/backup"
 )" || fail "backup API call failed (daemon down, refused mid-print, or bad key)"
 
-backup_path="$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("backup_path",""))')"
+# Print a text field of the backup result, or nothing when it is not there.
+result_field() {
+  printf '%s' "$response" | python3 -c '
+import json, sys
+try:
+    print(json.load(sys.stdin)["result"].get(sys.argv[1], ""))
+except (AttributeError, KeyError, TypeError, ValueError):
+    pass
+' "$1"
+}
+
+backup_path="$(result_field backup_path)"
 [[ -n "$backup_path" && -f "$backup_path" ]] || fail "backup API returned no usable backup_path: $response"
-prune_failed="$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("prune_failed",""))')"
+prune_failed="$(result_field prune_failed)"
 # Copy first: a retention delete that fails must not cost the off-device copy.
 [[ -z "$prune_failed" ]] || echo "backup-offdevice: warning: local prune failed: $prune_failed" >&2
 

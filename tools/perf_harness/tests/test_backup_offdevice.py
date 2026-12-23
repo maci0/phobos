@@ -9,6 +9,8 @@ import tarfile
 import threading
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "examples" / "backup-offdevice.sh"
 KEY_ENV = "PHOBOS_API" + "_KEY"
@@ -43,6 +45,7 @@ def _run(
     allow_db_only: bool = True,
     prune_failed: str = "",
     tmpdir: Path | None = None,
+    body: bytes | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     captured: dict[str, str | None] = {}
     backup = tmp_path / "backup.db"
@@ -54,12 +57,12 @@ def _run(
             reply = {"backup_path": str(backup)}
             if prune_failed:
                 reply["prune_failed"] = prune_failed
-            body = json.dumps(reply).encode()
+            sent = json.dumps({"result": reply}).encode() if body is None else body
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(sent)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(sent)
 
         def log_message(self, format: str, *args: object) -> None:
             pass
@@ -382,6 +385,16 @@ def test_prune_failure_is_reported_after_the_copies(tmp_path: Path) -> None:
     captured = [p.name for p in (tmp_path / "captured").iterdir()]
     assert "backup.db" in captured, captured
     assert any(name.startswith("files-") for name in captured), captured
+
+
+@pytest.mark.parametrize("body", [b"{}", b"[]", b'{"result": "ok"}', b"<html>", b""])
+def test_unusable_response_is_reported_without_a_traceback(
+    tmp_path: Path, body: bytes
+) -> None:
+    result, _ = _run(tmp_path, body=body)
+    assert result.returncode != 0
+    assert "no usable backup_path" in result.stderr, result.stderr
+    assert "Traceback" not in result.stderr, result.stderr
 
 
 def test_secrets_override_outside_datadir_is_bundled(tmp_path: Path) -> None:
