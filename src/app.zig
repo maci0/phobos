@@ -395,9 +395,8 @@ fn runRemoteCall(app: *App, req: []u8) void {
     var arena = std.heap.ArenaAllocator.init(app.alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    // `remoteMethodRequest` built `req`, so its shape is known -- but a
-    // parse failure here silently drops a Klipper-initiated call with no
-    // trace, so log it (never the payload: it may carry params).
+    // `remoteMethodRequest` built `req`, so its shape is known. Log a
+    // parse failure, but never the payload: it may carry params.
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, req, .{}) catch |err| {
         std.log.warn("Klipper remote method dropped, unparseable request: {}", .{err});
         return;
@@ -1311,22 +1310,16 @@ pub const App = struct {
             } else if (std.ascii.eqlIgnoreCase(raw, "none")) {
                 self.file_ctx.observer_kind = .none;
             } else {
-                // Fail fast: silently mapping a typo to `none` disables
-                // file watching the operator believes is on.
                 return error.InvalidValue;
             }
         }
 
         if (cfg.get("file_manager", "excludes")) |raw| {
-            self.file_ctx.setExcludes(raw) catch |err| {
-                std.log.warn("file excludes not applied: {}", .{err});
-            };
+            try self.file_ctx.setExcludes(raw);
         }
 
         if (cfg.get("klippy_apis", "hidden_objects")) |raw| {
-            self.printer_ctx.setHiddenObjects(self.alloc, raw) catch |err| {
-                std.log.warn("hidden_objects not applied: {}", .{err});
-            };
+            try self.printer_ctx.setHiddenObjects(self.alloc, raw);
         }
 
         if (cfg.hasSection("octoprint_compat")) {
@@ -1343,7 +1336,6 @@ pub const App = struct {
         }
 
         if (cfg.hasSection("feather_updates")) {
-            self.klippy_ctx.remote_methods = &klippy_remote_methods;
             self.feather.enabled = true;
             if (cfg.get("feather_updates", "update_key")) |key| {
                 if (key.len == 0 or key.len > 64) return error.InvalidValue;
@@ -1724,9 +1716,7 @@ pub const App = struct {
             std.debug.assert(std.mem.eql(u8, ws.websocket_id_method, "server.websocket.id"));
         }
 
-        // Forge-X Feather callbacks. The three remote method names are
-        // installed on the heap KlippyCtx here. httpServer/setConfig rebind
-        // the handler pointer once App is at its final address.
+        // `bindFeather` sets the handler once App is at its final address.
         self.klippy_ctx.remote_methods = &klippy_remote_methods;
         try self.dispatcher.registerEntry("paneldue_beep", .{ .ctx = self.info, .handler = wsStubHandler, .transports = &.{.INTERNAL} });
     }
