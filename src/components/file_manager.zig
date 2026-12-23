@@ -499,7 +499,7 @@ pub const FileCtx = struct {
         const resolved = bus.core.run(io, resolveGcode, .{ self, arena.allocator(), filename }) catch return;
         _ = fileRecord(self, arena.allocator(), resolved, .parse) catch |err| switch (err) {
             error.MetadataNotAvailable => {},
-            else => std.log.warn("no metadata for the print of {s}: {}", .{ resolved.rel, err }),
+            else => std.log.warn("no metadata of {s}: {}", .{ resolved.rel, err }),
         };
     }
 
