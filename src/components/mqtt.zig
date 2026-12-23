@@ -592,38 +592,31 @@ pub const MqttCtx = struct {
             std.log.warn("MQTT sensor subscription to '{s}' refused: {s}", .{ topic, @errorName(err) });
             return;
         };
-        const requested = cfg.effectiveQos(qos orelse 0);
-        self.waiters_mutex.lockUncancelable(io);
-        if (self.permanent_topics.getPtr(topic)) |existing| {
-            if (existing.* >= requested) {
-                self.waiters_mutex.unlock(io);
-                return;
-            }
-            existing.* = requested;
-        } else {
-            if (self.permanent_topics.count() == max_permanent_topics or topic.len > max_permanent_topic_bytes - self.permanent_topic_bytes) {
-                self.waiters_mutex.unlock(io);
-                std.log.warn("MQTT sensor subscription limit exceeded", .{});
-                return;
-            }
-            const owned = self.gpa.dupe(u8, topic) catch |err| {
-                self.waiters_mutex.unlock(io);
-                std.log.warn("MQTT sensor subscription to '{s}' not registered: {s}", .{ topic, @errorName(err) });
-                return;
-            };
-            self.permanent_topics.put(self.gpa, owned, requested) catch |err| {
-                self.gpa.free(owned);
-                self.waiters_mutex.unlock(io);
-                std.log.warn("MQTT sensor subscription to '{s}' not registered: {s}", .{ topic, @errorName(err) });
-                return;
-            };
-            self.permanent_topic_bytes += owned.len;
-        }
-        self.waiters_mutex.unlock(io);
+        if (!(self.addPermanentTopic(io, topic, cfg.effectiveQos(qos orelse 0)) catch |err| {
+            std.log.warn("MQTT sensor subscription to '{s}' not registered: {s}", .{ topic, @errorName(err) });
+            return;
+        })) return;
         // The topic stays registered either way; connectBroker resubscribes
         // permanent topics after every reconnect.
         self.changeSubscription(io, topic, true) catch |err|
             std.log.warn("mqtt permanent subscription to '{s}' failed: {s}", .{ topic, @errorName(err) });
+    }
+
+    /// False when `topic` already has at least `qos`.
+    fn addPermanentTopic(self: *MqttCtx, io: Io, topic: []const u8, qos: u2) !bool {
+        self.waiters_mutex.lockUncancelable(io);
+        defer self.waiters_mutex.unlock(io);
+        if (self.permanent_topics.getPtr(topic)) |existing| {
+            if (existing.* >= qos) return false;
+            existing.* = qos;
+            return true;
+        }
+        if (self.permanent_topics.count() == max_permanent_topics or topic.len > max_permanent_topic_bytes - self.permanent_topic_bytes) return error.TooManySubscriptions;
+        const owned = try self.gpa.dupe(u8, topic);
+        errdefer self.gpa.free(owned);
+        try self.permanent_topics.put(self.gpa, owned, qos);
+        self.permanent_topic_bytes += owned.len;
+        return true;
     }
 
     fn subscriptionQosLocked(self: *MqttCtx, topic: []const u8) ?u2 {
@@ -687,10 +680,7 @@ pub const MqttCtx = struct {
         try validateTopic(x.topic);
         var waiter: Waiter = .{ .topic = x.topic, .qos = qos, .filter = x.filter };
         try self.addWaiter(io, &waiter);
-        var linked = true;
-        defer if (linked) {
-            if (self.removeWaiter(io, &waiter)) |msg| self.gpa.free(msg);
-        };
+        defer self.removeWaiter(io, &waiter);
         if (x.command) |topic| {
             try validateTopic(topic);
             try self.publishAwait(topic, x.payload, qos, x.retain, x.timeout);
@@ -699,14 +689,23 @@ pub const MqttCtx = struct {
             try validateTopic(topic);
             try self.publishAwait(topic, x.query_payload, qos, false, x.timeout);
         }
-        const woken = sleep.untilStopped(io, x.timeout, &waiter.done);
-        const msg = self.removeWaiter(io, &waiter);
-        linked = false;
-        if (waiter.payload_failed) return error.OutOfMemory;
-        const bytes = msg orelse return if (woken) error.ServiceUnavailable else error.MqttTimeout;
-        defer self.gpa.free(bytes);
+        const bytes = try self.awaitMessage(io, &waiter, x.timeout);
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         return alloc.dupe(u8, bytes);
+    }
+
+    /// The first message for `waiter`, which owns it until `removeWaiter`.
+    fn awaitMessage(self: *MqttCtx, io: Io, waiter: *Waiter, timeout: ?Io.Duration) ![]const u8 {
+        const woken = if (timeout) |t| sleep.untilStopped(io, t, &waiter.done) else blk: {
+            waiter.done.wait(io) catch {};
+            break :blk true;
+        };
+        self.waiters_mutex.lockUncancelable(io);
+        defer self.waiters_mutex.unlock(io);
+        // A message that arrives from here on is not wanted.
+        waiter.done.set(io);
+        if (waiter.payload_failed) return error.OutOfMemory;
+        return waiter.payload orelse if (woken) error.ServiceUnavailable else error.MqttTimeout;
     }
 
     fn addWaiter(self: *MqttCtx, io: Io, waiter: *Waiter) !void {
@@ -728,8 +727,9 @@ pub const MqttCtx = struct {
             std.log.warn("mqtt subscription to '{s}' failed: {s}", .{ waiter.topic, @errorName(err) });
     }
 
-    /// Remove a one-shot subscription only after its last waiter exits.
-    fn removeWaiter(self: *MqttCtx, io: Io, waiter: *Waiter) ?[]u8 {
+    /// Free the message of `waiter` and unlink it. The one-shot subscription
+    /// ends with its last waiter.
+    fn removeWaiter(self: *MqttCtx, io: Io, waiter: *Waiter) void {
         self.waiters_mutex.lockUncancelable(io);
         self.waiters.remove(&waiter.node);
         const last = self.subscriptionQosLocked(waiter.topic) == null;
@@ -741,7 +741,7 @@ pub const MqttCtx = struct {
         self.waiter_count -= 1;
         if (waiter.filter == null) self.subscribe_count -= 1;
         if (self.waiter_count == 0) self.waiters_idle.broadcast(io);
-        return waiter.payload;
+        if (waiter.payload) |message| self.gpa.free(message);
     }
 
     /// Hand a copy of `payload` to every unfinished waiter on `topic`.
@@ -860,10 +860,10 @@ fn requestQos(cfg: *const MqttConfig, params: std.json.Value) error{InvalidParam
     return cfg.effectiveQos(try qosValue(raw));
 }
 
-fn requestTimeout(params: std.json.Value) error{InvalidParams}!?f64 {
+fn requestTimeout(params: std.json.Value) error{InvalidParams}!?Io.Duration {
     const seconds = (try webreq.optional(f64, params, "timeout")) orelse return null;
     if (!std.math.isFinite(seconds)) return error.InvalidParams;
-    return seconds;
+    return .fromNanoseconds(std.math.lossyCast(i96, @min(seconds, timeout_s_max) * std.time.ns_per_s));
 }
 
 /// paho's payload encoding: JSON for objects and arrays, raw strings,
@@ -923,14 +923,13 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
         error.WriteFailed => error.OutOfMemory,
     };
     const timeout = try requestTimeout(params);
-    if (timeout) |seconds| if (seconds <= 0) return error.MqttPublishTimeout;
-    const deadline: ?Io.Duration = if (timeout) |seconds| .fromNanoseconds(std.math.lossyCast(i96, @min(seconds, timeout_s_max) * std.time.ns_per_s)) else null;
+    if (timeout) |t| if (t.nanoseconds <= 0) return error.MqttPublishTimeout;
     // Replay safety: transport-injected Idempotency-Key scopes one logical
     // publish. Claim before send (concurrent duplicate waits), keep on
     // success, forget on failure so a genuine retry may re-send.
     const key = (webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null) orelse "";
     if (key.len == 0) {
-        try ctx.publishAwait(topic, aw.written(), qos, retain, deadline);
+        try ctx.publishAwait(topic, aw.written(), qos, retain, timeout);
         return;
     }
     const io = ctx.io orelse return error.ServiceUnavailable;
@@ -947,25 +946,16 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
     ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
     ctx.publish_key_next = (ctx.publish_key_next + 1) % max_publish_replays;
     ctx.publish_mutex.unlock(io);
-    ctx.publishAwait(topic, aw.written(), qos, retain, deadline) catch |err| {
-        removePublishKey(ctx, io, fingerprint);
-        return err;
-    };
-    finishPublish(ctx, io, fingerprint);
+    errdefer settlePublish(ctx, io, fingerprint, .{});
+    try ctx.publishAwait(topic, aw.written(), qos, retain, timeout);
+    settlePublish(ctx, io, fingerprint, .{ .fingerprint = fingerprint });
 }
 
-fn removePublishKey(self: *MqttCtx, io: Io, fingerprint: [32]u8) void {
-    self.publish_mutex.lockUncancelable(io);
-    defer self.publish_mutex.unlock(io);
-    if (publishLookup(self, fingerprint)) |entry| entry.* = .{};
-    self.publish_idle.broadcast(io);
-}
-
-fn finishPublish(self: *MqttCtx, io: Io, fingerprint: [32]u8) void {
-    self.publish_mutex.lockUncancelable(io);
-    defer self.publish_mutex.unlock(io);
-    if (publishLookup(self, fingerprint)) |entry| entry.inflight = false;
-    self.publish_idle.broadcast(io);
+fn settlePublish(ctx: *MqttCtx, io: Io, fingerprint: [32]u8, outcome: PublishKey) void {
+    ctx.publish_mutex.lockUncancelable(io);
+    defer ctx.publish_mutex.unlock(io);
+    if (publishLookup(ctx, fingerprint)) |entry| entry.* = outcome;
+    ctx.publish_idle.broadcast(io);
 }
 
 // --- Handlers ---
@@ -995,18 +985,8 @@ pub fn handleSubscribe(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.m
 
     var waiter: Waiter = .{ .topic = topic, .qos = qos };
     try ctx.addWaiter(io, &waiter);
-    const woken = if (timeout) |t|
-        sleep.untilStopped(io, .fromNanoseconds(std.math.lossyCast(i96, @min(t, timeout_s_max) * std.time.ns_per_s)), &waiter.done)
-    else blk: {
-        waiter.done.wait(io) catch {};
-        break :blk true;
-    };
-    const message = ctx.removeWaiter(io, &waiter);
-    defer if (message) |m| ctx.gpa.free(m);
-    if (waiter.payload_failed) return error.OutOfMemory;
-    const bytes = message orelse return if (woken) error.ServiceUnavailable else error.MqttTimeout;
-
-    const payload = try decodePayload(alloc, bytes);
+    defer ctx.removeWaiter(io, &waiter);
+    const payload = try decodePayload(alloc, try ctx.awaitMessage(io, &waiter, timeout));
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "topic", .{ .string = topic });
     try obj.put(alloc, "payload", payload);
@@ -1353,8 +1333,8 @@ test "MQTT handlers reject invalid timeout before network I/O" {
         try testing.expectError(error.InvalidParams, handleSubscribe(@ptrCast(&ctx), params, a));
         try testing.expectEqual(@as(usize, 0), ctx.waiter_count);
     }
-    try testing.expectEqual(@as(?f64, null), try requestTimeout(.null));
-    try testing.expectEqual(@as(?f64, -0.5), try requestTimeout(try mkParams(a, "{\"timeout\":\"-0.5\"}")));
+    try testing.expectEqual(@as(?Io.Duration, null), try requestTimeout(.null));
+    try testing.expectEqual(@as(?Io.Duration, .fromMilliseconds(-500)), try requestTimeout(try mkParams(a, "{\"timeout\":\"-0.5\"}")));
 }
 
 test "fuzz MQTT timeout accepts only finite converted values" {
@@ -1367,7 +1347,8 @@ test "fuzz MQTT timeout accepts only finite converted values" {
             try params.put(arena.allocator(), "timeout", .{ .float = seconds });
             const result = requestTimeout(.{ .object = params });
             if (std.math.isFinite(seconds)) {
-                try testing.expectEqual(seconds, (try result).?);
+                const nanoseconds = @min(seconds, timeout_s_max) * std.time.ns_per_s;
+                try testing.expectEqual(std.math.lossyCast(i96, nanoseconds), (try result).?.nanoseconds);
             } else {
                 try testing.expectError(error.InvalidParams, result);
             }
@@ -1393,13 +1374,13 @@ test "subscribe waiters are bounded and released by shutdown" {
         }
     }.accept } };
     try ctx.addWaiter(testing.io, &power);
-    try testing.expectEqual(@as(?[]u8, null), ctx.removeWaiter(testing.io, &power));
+    try testing.expectError(error.MqttTimeout, ctx.awaitMessage(testing.io, &power, .zero));
+    ctx.removeWaiter(testing.io, &power);
     try testing.expectError(error.ServiceUnavailable, ctx.addWaiter(testing.io, &extra));
     ctx.wakeWaiters("t", "msg");
     for (&waiters) |*w| {
-        const payload = ctx.removeWaiter(testing.io, w).?;
-        defer testing.allocator.free(payload);
-        try testing.expectEqualStrings("msg", payload);
+        defer ctx.removeWaiter(testing.io, w);
+        try testing.expectEqualStrings("msg", try ctx.awaitMessage(testing.io, w, .zero));
     }
     ctx.deinit();
     try testing.expectError(error.ServiceUnavailable, ctx.addWaiter(testing.io, &extra));
@@ -2293,8 +2274,7 @@ test "fuzz keyed publish fingerprint bounds ledger" {
             ctx.io = testing.io;
             const fp = publishFingerprint(&key_buf, "t/x", 1, true, .{ .string = &key_buf });
             _ = publishLookup(&ctx, fp);
-            removePublishKey(&ctx, testing.io, fp);
-            finishPublish(&ctx, testing.io, fp);
+            settlePublish(&ctx, testing.io, fp, .{});
             try testing.expectEqual(@as(?*PublishKey, null), publishLookup(&ctx, fp));
         }
     }.run, .{});
@@ -2316,7 +2296,7 @@ test "a failed keyed publish frees its slot without hiding later keys" {
     // A key claimed after a failure is found again.
     const fingerprint = publishFingerprint("later", "t", 0, false, .null);
     ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
-    finishPublish(&ctx, testing.io, fingerprint);
+    settlePublish(&ctx, testing.io, fingerprint, .{ .fingerprint = fingerprint });
     try testing.expect(!publishLookup(&ctx, fingerprint).?.inflight);
 }
 
