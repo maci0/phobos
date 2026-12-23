@@ -1357,7 +1357,10 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         defer sp.close(io);
         var dp = target.parent(io, alloc, .{}) catch |err| return accessError(err);
         defer dp.close(io);
-        sp.dir.rename(sp.name, dp.dir, dp.name, io) catch |err| return accessError(err);
+        sp.dir.rename(sp.name, dp.dir, dp.name, io) catch |err| switch (err) {
+            error.CrossDevice => moveByCopy(io, alloc, src, target, sp, dp, src_kind) catch |copy_err| return accessError(copy_err),
+            else => return accessError(err),
+        };
         // Directory entries are not durable until the directories sync;
         // fsync both sides so the move survives power loss. When source and
         // destination share a directory the second sync is a no-op flush.
@@ -1377,6 +1380,21 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const info = try buildNotifyInfo(io, alloc, action, target.root, target.rel, target.abs, if (is_move) .{ .root = src.root, .rel = src.rel } else null);
     emitFilelistChanged(ctx, io, alloc, info);
     return info;
+}
+
+/// Move between filesystems. The source is removed only after the whole copy
+/// succeeded; a failed directory copy is discarded.
+fn moveByCopy(io: std.Io, alloc: std.mem.Allocator, source: Resolved, target: Resolved, source_parent: Resolved.Parent, target_parent: Resolved.Parent, kind: StatKind) !void {
+    if (kind != .dir) {
+        try source.copyTo(io, alloc, target);
+        return source_parent.dir.deleteFile(io, source_parent.name);
+    }
+    if (try resolvedKind(io, alloc, target) != .missing) return error.InvalidParams;
+    copyTree(io, alloc, source, target) catch |err| {
+        target_parent.dir.deleteTree(io, target_parent.name) catch |cleanup| std.log.warn("partial copy {s} left behind: {s}", .{ target.rel, @errorName(cleanup) });
+        return err;
+    };
+    try source_parent.dir.deleteTree(io, source_parent.name);
 }
 
 fn resolvedKind(io: std.Io, alloc: std.mem.Allocator, path: Resolved) !StatKind {
@@ -3129,6 +3147,40 @@ test "handleCopy/Move: an occupied destination is refused like shutil" {
     // Naming the file itself still overwrites it.
     _ = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/sub/a.gcode\"}"), a);
     try testing.expectEqualStrings("new\n", try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/sub/a.gcode", a, .limited(32)));
+}
+
+test "handleMove: a move between filesystems copies, then removes the source" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/a.gcode", "G28\n");
+    try tr.writeFile("gcodes/tree/sub/b.gcode", "G1\n");
+    try tr.writeFile("gcodes/looped/c.gcode", "G2\n");
+    try tr.tmp.dir.symLink(tr.io, ".", "gcodes/looped/self", .{});
+    var c = tr.ctx();
+    defer c.deinit();
+    var vtable = testing.io.vtable.*;
+    vtable.dirRename = struct {
+        fn rename(userdata: ?*anyopaque, old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Dir.RenameError!void {
+            for ([_][]const u8{ "a.gcode", "tree", "looped" }) |name| if (std.mem.eql(u8, old_name, name)) return error.CrossDevice;
+            return testing.io.vtable.dirRename(userdata, old_dir, old_name, new_dir, new_name);
+        }
+    }.rename;
+    c.io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    const file = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"config/a.gcode\"}"), a);
+    try testing.expectEqualStrings("move_file", file.object.get("action").?.string);
+    try testing.expectEqualStrings("G28\n", try tr.tmp.dir.readFileAlloc(tr.io, "config/a.gcode", a, .limited(32)));
+    try testing.expectEqual(StatKind.missing, tr.exists("gcodes/a.gcode"));
+    const tree = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"config/tree\"}"), a);
+    try testing.expectEqualStrings("move_dir", tree.object.get("action").?.string);
+    try testing.expectEqualStrings("G1\n", try tr.tmp.dir.readFileAlloc(tr.io, "config/tree/sub/b.gcode", a, .limited(32)));
+    try testing.expectEqual(StatKind.missing, tr.exists("gcodes/tree"));
+    // A copy that cannot finish keeps the source and leaves no partial target.
+    try testing.expectError(error.InvalidParams, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/looped\",\"dest\":\"config/looped\"}"), a));
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/looped/c.gcode"));
+    try testing.expectEqual(StatKind.missing, tr.exists("config/looped"));
 }
 
 test "handleCopy: source == destination is rejected (no self-truncation)" {
