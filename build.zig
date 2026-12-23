@@ -71,9 +71,6 @@ pub fn build(b: *std.Build) void {
     }.f;
 
     const exe = b.addExecutable(.{ .name = "phobos", .root_module = mkmod(b, target, optimize, build_opts, release, softfp) });
-    // Link-time optimization in release: lets the linker drop unreachable code
-    // across the Zig + vendored-C boundary and inline across objects (smaller
-    // binary, tighter code). Skipped in Debug (slow, and we want fast iteration).
     // Pin PIE explicitly: module `pic=true` alone yields EXEC on some
     // musl targets (compiler default), DYN on others. `pie` is a
     // Compile-step field (no addExecutable option in 0.17.1), same
@@ -85,6 +82,9 @@ pub fn build(b: *std.Build) void {
     // (scripts/build-release.sh verifies GNU_RELRO+BIND_NOW on every profile).
     exe.link_z_relro = true;
     exe.link_z_lazy = false;
+    // Link-time optimization in release: lets the linker drop unreachable code
+    // across the Zig + vendored-C boundary and inline across objects (smaller
+    // binary, tighter code). Skipped in Debug (slow, and we want fast iteration).
     exe.lto = releaseLtoMode(optimize, softfp);
     b.installArtifact(exe);
 
@@ -141,10 +141,7 @@ pub fn build(b: *std.Build) void {
     // (incl. the local-time-probe path input), built but never run
     // or installed. Sharing `unit` (not a second addTest) avoids a
     // cold full recompile+relink of the whole module when a filter
-    // makes the twin's key diverge. A caller needing a compile check
-    // without spending the test run (and without overwriting
-    // zig-out/) names this step; `test` stays the run-one-test path
-    // on both sides of this split.
+    // makes the twin's key diverge.
     b.step("test-check", "Compile the test binary without running it (installs nothing)").dependOn(&unit.step);
     // Graph-wide compile check for the unoptimized edit-loop mode:
     // depends on the default install (phobos) and every off-default
