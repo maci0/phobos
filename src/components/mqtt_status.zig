@@ -239,7 +239,7 @@ pub const StatusCtx = struct {
                 error.Timeout => std.log.warn("MQTT status worker did not stop within {d}s; cancelling", .{@divTrunc(shutdown_timeout.nanoseconds, std.time.ns_per_s)}),
                 error.Canceled => {},
             };
-            _ = worker.cancel(self.io);
+            worker.cancel(self.io);
             self.worker = null;
         }
     }
@@ -356,8 +356,8 @@ pub const StatusCtx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const alloc = arena.allocator();
-        const status = (try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{})).value;
         if (cfg.split) {
+            const status = (try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{})).value;
             var frame_arena = std.heap.ArenaAllocator.init(self.gpa);
             defer frame_arena.deinit();
             var objects = status.object.iterator();
@@ -374,7 +374,8 @@ pub const StatusCtx = struct {
                 }
             }
         } else {
-            const payload = try std.json.Stringify.valueAlloc(alloc, .{ .eventtime = eventtime, .status = status }, .{});
+            // `bytes` is already serialized; splice it in instead of reparsing.
+            const payload = try alloc.print("{{\"eventtime\":{f},\"status\":{s}}}", .{ std.json.fmt(eventtime, .{}), bytes });
             try publisher(context, cfg.topic, payload, cfg.qos, false);
         }
     }
