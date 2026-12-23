@@ -790,11 +790,10 @@ pub const PanelDue = struct {
                         if (self.core.?.run(io, takeEmergency, .{self})) {
                             var arena = std.heap.ArenaAllocator.init(self.gpa);
                             defer arena.deinit();
-                            _ = self.request("emergency_stop", .null, arena.allocator()) catch |err| {
+                            if (self.request("emergency_stop", .null, arena.allocator())) |_| {} else |err| {
                                 if (err == error.Canceled) return err;
                                 std.log.warn("PanelDue emergency stop: {}", .{err});
-                                continue;
-                            };
+                            }
                         }
                     }
                     length = 0;
@@ -1261,6 +1260,29 @@ test "PanelDue allocation failures free queued scripts and responses" {
             try h.due.beep(try json(arena.allocator(), "{\"frequency\":440,\"duration\":0.25}"));
         }
     }.run, .{});
+}
+
+test "PanelDue answers the next line after an emergency stop that failed" {
+    const Pty = @import("../testutil/pty.zig").Pty;
+    const io = testing.io;
+    var pty = try Pty.init(io);
+    defer pty.deinit();
+    var slave = try Serial.open(io, pty.path(), 57600);
+    defer slave.close();
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &.{});
+    defer h.deinit();
+    h.due.serial_path = pty.path();
+    try h.due.start();
+    // Klippy is not connected, so the stop request fails at once.
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+    try pty.writeTimeout("M112\nM408 S1\n", timeout);
+    var response: [2048]u8 = undefined;
+    var n: usize = 0;
+    while (n < response.len and !std.mem.endsWith(u8, response[0..n], "\r\n")) n += try pty.readSomeTimeout(response[n..], timeout);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("O", get(try json(arena.allocator(), response[0..n]), "status").string);
 }
 
 test "PanelDue PTY reads fragmented lines, returns CRLF JSON and joins silent workers" {
