@@ -514,6 +514,41 @@ const StoreHolder = union(StoreBackend) {
 
 /// The fully-assembled server application. All fields are heap-allocated and
 /// owned by this struct; call `deinit` to release them.
+/// Null when the option is absent. A present but invalid value stays an error.
+fn optional(value: anytype) !?@typeInfo(@TypeOf(value)).error_union.payload {
+    return value catch |err| if (err == error.NoOption) return null else return err;
+}
+
+/// Options of one `[<kind> <name>]` section. Failures log the option name.
+const Section = struct {
+    cfg: *const config_helper.ConfigParser,
+    name: []const u8,
+
+    fn text(self: Section, key: []const u8) ?[]const u8 {
+        return self.cfg.get(self.name, key);
+    }
+
+    fn required(self: Section, key: []const u8) ![]const u8 {
+        return self.text(key) orelse {
+            std.log.warn("[{s}] needs {s}", .{ self.name, key });
+            return error.NoOption;
+        };
+    }
+
+    fn value(self: Section, comptime T: type, key: []const u8, default: T) !T {
+        const found = optional(switch (T) {
+            bool => self.cfg.getBoolean(self.name, key),
+            i64, ?i64 => self.cfg.getInt(self.name, key),
+            f64 => self.cfg.getFloat(self.name, key),
+            else => comptime unreachable,
+        }) catch |err| {
+            std.log.warn("[{s}] has an invalid {s}", .{ self.name, key });
+            return err;
+        };
+        return found orelse default;
+    }
+};
+
 pub const App = struct {
     alloc: std.mem.Allocator,
 
@@ -1074,10 +1109,7 @@ pub const App = struct {
             self.alloc.destroy(cfg);
         };
         if (self.cfg != null) return error.ConfigAlreadyLoaded;
-        const queue_gcode_uploads = if (cfg.get("file_manager", "queue_gcode_uploads") != null)
-            try cfg.getBoolean("file_manager", "queue_gcode_uploads")
-        else
-            false;
+        const queue_gcode_uploads = try optional(cfg.getBoolean("file_manager", "queue_gcode_uploads")) orelse false;
         const owned_path = try self.alloc.dupe(u8, config_path);
         self.cfg = cfg;
         published = true;
@@ -1091,46 +1123,39 @@ pub const App = struct {
         // `server.config` report): `/debug/database/*` handlers refuse while
         // off, so their namespace-guard bypass cannot be reached by any
         // authenticated principal. Fail-fast on a present-but-invalid value.
-        if (cfg.getBoolean("database", "enable_database_debug")) |v| {
-            self.db_ctx.enable_database_debug = v;
-        } else |err| if (err != error.NoOption) return err;
+        if (try optional(cfg.getBoolean("database", "enable_database_debug"))) |v| self.db_ctx.enable_database_debug = v;
 
         // [server] use_xheaders defaults true. False keeps the socket peer
         // even when X-Forwarded-For / X-Real-Ip are present. Fail-fast on a
-        // present-but-invalid value (distinguish NoOption from InvalidValue):
+        // present-but-invalid value:
         // silently keeping the default inverts the operator's intent.
-        if (cfg.getBoolean("server", "use_xheaders")) |v| {
-            self.use_xheaders = v;
-        } else |err| if (err != error.NoOption) return err;
-        if (cfg.getInt("server", "max_websocket_connections")) |n| {
+        if (try optional(cfg.getBoolean("server", "use_xheaders"))) |v| self.use_xheaders = v;
+        if (try optional(cfg.getInt("server", "max_websocket_connections"))) |n| {
             // Present-but-non-positive is a startup error, not a silent
             // default: 0 would refuse every WebSocket.
             if (n <= 0) return error.InvalidValue;
             self.max_websocket_connections = std.math.cast(usize, n) orelse return error.InvalidValue;
-        } else |err| if (err != error.NoOption) return err;
-        if (cfg.getInt("server", "http_header_timeout")) |n| {
+        }
+        if (try optional(cfg.getInt("server", "http_header_timeout"))) |n| {
             // Seconds, bounded: below 1 s would race real clients, above the
             // old 3600 s Tornado default reopens the slow-loris pin. A
             // present-but-out-of-range value fails startup like every other
             // validated key; silently keeping the default inverts intent.
             if (n < 1 or n > 3600) return error.InvalidValue;
             self.http_header_timeout = .fromSeconds(@intCast(n));
-        } else |err| if (err != error.NoOption) return err;
-        if (cfg.getInt("server", "http_body_timeout")) |n| {
+        }
+        if (try optional(cfg.getInt("server", "http_body_timeout"))) |n| {
             // Same bounds rationale as http_header_timeout.
             if (n < 1 or n > 3600) return error.InvalidValue;
             self.http_body_timeout = .fromSeconds(@intCast(n));
-        } else |err| if (err != error.NoOption) return err;
+        }
 
         if (cfg.get("server", "klippy_uds_address")) |uds| {
             if (uds.len > 0) self.klippy_ctx.uds_path = uds;
         }
 
         if (cfg.hasSection("td1")) {
-            const baud = std.math.cast(u32, cfg.getInt("td1", "baudrate") catch |err| switch (err) {
-                error.NoOption => 115200,
-                else => return err,
-            }) orelse return error.InvalidConfig;
+            const baud = std.math.cast(u32, try optional(cfg.getInt("td1", "baudrate")) orelse 115200) orelse return error.InvalidConfig;
             _ = try serial_component.Serial.baudToSpeed(baud);
             self.td1_ctx.baud = baud;
         }
@@ -1147,7 +1172,7 @@ pub const App = struct {
         if (cfg.hasSection("spoolman")) {
             const url = cfg.get("spoolman", "server") orelse return error.NoOption;
             try self.spoolman_ctx.setServerUrl(url);
-            try self.spoolman_ctx.setSyncRate(if (cfg.get("spoolman", "sync_rate") != null) try cfg.getInt("spoolman", "sync_rate") else spoolman_component.default_sync_rate_seconds);
+            try self.spoolman_ctx.setSyncRate(try optional(cfg.getInt("spoolman", "sync_rate")) orelse spoolman_component.default_sync_rate_seconds);
         }
 
         // System provider for machine.services.* ([machine] provider): selects
@@ -1166,13 +1191,13 @@ pub const App = struct {
                 std.log.warn("failed to set machine script_path: {}", .{err});
             };
         }
-        if (cfg.getFloat("machine", "script_timeout")) |t| {
+        if (try optional(cfg.getFloat("machine", "script_timeout"))) |t| {
             // `t <= 0` is false for NaN, so finiteness needs its own gate:
             // NaN would become a 0ns deadline (instant kill) and +inf
             // would saturate to ~292 years in `runCmd`'s lossyCast.
             if (!std.math.isFinite(t) or t <= 0) return error.InvalidValue;
             self.machine_ctx.script_timeout_s = t;
-        } else |err| if (err != error.NoOption) return err;
+        }
 
         // CORS allow-list ([authorization] cors_domains): a
         // whitespace/newline/comma separated list of origins (`*`, `*.dom`,
@@ -1188,26 +1213,22 @@ pub const App = struct {
         // Wire [authorization] security options into the auth context. Without
         // this an operator who sets force_logins / enable_api_key /
         // login_timeout / default_source in the config has those values
-        // silently ignored — a
+        // silently ignored: a
         // login requirement that is never enforced, or an API key that stays
         // enabled after being disabled, is a security misconfiguration.
         if (cfg.hasSection("authorization")) {
             // Fail-fast on present-but-invalid security values: `force_logins:
             // ture` must not leave logins off while the operator believes
-            // they are on. NoOption (absent) keeps the documented default.
-            if (cfg.getBoolean("authorization", "force_logins")) |v| {
-                self.auth_ctx.force_logins = v;
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getBoolean("authorization", "enable_api_key")) |v| {
-                self.auth_ctx.enable_api_key = v;
-            } else |err| if (err != error.NoOption) return err;
+            // they are on. An absent option keeps the documented default.
+            if (try optional(cfg.getBoolean("authorization", "force_logins"))) |v| self.auth_ctx.force_logins = v;
+            if (try optional(cfg.getBoolean("authorization", "enable_api_key"))) |v| self.auth_ctx.enable_api_key = v;
             // login_timeout is expressed in days (Moonraker default 90); a
             // non-positive or unparseable present value is a startup error,
             // not a silently-kept default, for the same reason.
-            if (cfg.getInt("authorization", "login_timeout")) |days| {
+            if (try optional(cfg.getInt("authorization", "login_timeout"))) |days| {
                 if (days <= 0) return error.InvalidValue;
                 self.auth_ctx.login_timeout_days = days;
-            } else |err| if (err != error.NoOption) return err;
+            }
             // default_source names the source assumed at login when the
             // request omits one; an empty present value fails startup like
             // the other present-but-invalid values above.
@@ -1240,12 +1261,8 @@ pub const App = struct {
 
         self.bindFeather();
         if (cfg.hasSection("announcements")) {
-            if (cfg.getBoolean("announcements", "dev_mode")) |v| {
-                self.announcements_ctx.dev_mode = v;
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getBoolean("announcements", "enable_moonlight")) |v| {
-                self.announcements_ctx.moonlight_enabled = v;
-            } else |err| if (err != error.NoOption) return err;
+            if (try optional(cfg.getBoolean("announcements", "dev_mode"))) |v| self.announcements_ctx.dev_mode = v;
+            if (try optional(cfg.getBoolean("announcements", "enable_moonlight"))) |v| self.announcements_ctx.moonlight_enabled = v;
             if (cfg.get("announcements", "subscriptions")) |raw| {
                 var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
                 while (it.next()) |name| {
@@ -1259,35 +1276,29 @@ pub const App = struct {
         if (cfg.hasSection("data_store")) {
             // 0 is Moonraker's "keep default" sentinel (conformance configs
             // use it); a negative present value is a startup error.
-            // The size setters lock with the wired io; setConfig may run
-            // before the late startIo wiring, so wire it here first or the
-            // operator's sizes are silently dropped with IoNotSet.
-            self.data_store_ctx.setIo(aio);
-            if (cfg.getInt("data_store", "gcode_store_size")) |n| {
+            if (try optional(cfg.getInt("data_store", "gcode_store_size"))) |n| {
                 if (n < 0) return error.InvalidValue;
                 if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
                     if (err == error.InvalidCapacity) return error.InvalidValue;
                     std.log.warn("gcode_store_size not applied: {}", .{err});
                 };
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getInt("data_store", "temperature_store_size")) |n| {
+            }
+            if (try optional(cfg.getInt("data_store", "temperature_store_size"))) |n| {
                 if (n < 0) return error.InvalidValue;
                 if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
                     if (err == error.InvalidCapacity) return error.InvalidValue;
                     std.log.warn("temperature_store_size not applied: {}", .{err});
                 };
-            } else |err| if (err != error.NoOption) return err;
+            }
         }
 
         if (cfg.hasSection("update_manager")) {
             self.info.addComponent("update_manager");
-            if (cfg.getBoolean("update_manager", "enable_auto_refresh")) |v| {
-                self.update_ctx.auto_refresh = v;
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getInt("update_manager", "refresh_interval")) |hours| {
+            if (try optional(cfg.getBoolean("update_manager", "enable_auto_refresh"))) |v| self.update_ctx.auto_refresh = v;
+            if (try optional(cfg.getInt("update_manager", "refresh_interval"))) |hours| {
                 if (hours <= 0) return error.InvalidValue;
                 self.update_ctx.refresh_interval_hours = hours;
-            } else |err| if (err != error.NoOption) return err;
+            }
             if (cfg.get("update_manager", "refresh_window")) |raw| {
                 var nums: [2]i64 = .{ 0, 0 };
                 var n: usize = 0;
@@ -1343,21 +1354,11 @@ pub const App = struct {
 
         if (cfg.hasSection("octoprint_compat")) {
             self.info.addComponent("octoprint_compat");
-            if (cfg.getBoolean("octoprint_compat", "enable_ufp")) |v| {
-                self.octoprint_ctx.enable_ufp = v;
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getBoolean("octoprint_compat", "flip_h")) |v| {
-                self.octoprint_ctx.flip_h = v;
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getBoolean("octoprint_compat", "flip_v")) |v| {
-                self.octoprint_ctx.flip_v = v;
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getBoolean("octoprint_compat", "rotate_90")) |v| {
-                self.octoprint_ctx.rotate_90 = v;
-            } else |err| if (err != error.NoOption) return err;
-            if (cfg.getBoolean("octoprint_compat", "webcam_enabled")) |v| {
-                self.octoprint_ctx.webcam_enabled = v;
-            } else |err| if (err != error.NoOption) return err;
+            if (try optional(cfg.getBoolean("octoprint_compat", "enable_ufp"))) |v| self.octoprint_ctx.enable_ufp = v;
+            if (try optional(cfg.getBoolean("octoprint_compat", "flip_h"))) |v| self.octoprint_ctx.flip_h = v;
+            if (try optional(cfg.getBoolean("octoprint_compat", "flip_v"))) |v| self.octoprint_ctx.flip_v = v;
+            if (try optional(cfg.getBoolean("octoprint_compat", "rotate_90"))) |v| self.octoprint_ctx.rotate_90 = v;
+            if (try optional(cfg.getBoolean("octoprint_compat", "webcam_enabled"))) |v| self.octoprint_ctx.webcam_enabled = v;
             if (cfg.get("octoprint_compat", "stream_url")) |url| {
                 self.octoprint_ctx.stream_url = try self.alloc.dupe(u8, url);
                 self.octoprint_ctx.stream_url_owned = true;
@@ -1378,10 +1379,7 @@ pub const App = struct {
         // [job_queue] section.
         if (cfg.hasSection("job_queue")) {
             const tg = cfg.get("job_queue", "job_transition_gcode");
-            const td: f64 = cfg.getFloat("job_queue", "job_transition_delay") catch |err| switch (err) {
-                error.NoOption => 0.01,
-                else => return err,
-            };
+            const td: f64 = try optional(cfg.getFloat("job_queue", "job_transition_delay")) orelse 0.01;
             // getFloat already rejects non-finite text, but a negative
             // present value parses fine and setTransitionConfig would
             // silently clamp it to 0 — the operator's delay never applies.
@@ -1390,15 +1388,8 @@ pub const App = struct {
             if (td < 0 or !std.math.isFinite(td)) return error.InvalidValue;
             self.job_queue_ctx.setTransitionConfig(tg, td);
             // Moonraker defaults: both false.
-            const automatic = cfg.getBoolean("job_queue", "automatic_transition") catch |err| switch (err) {
-                error.NoOption => false,
-                else => return err,
-            };
-            self.job_queue_ctx.setAutomaticTransition(automatic);
-            self.job_queue_ctx.load_on_startup = if (cfg.get("job_queue", "load_on_startup") != null)
-                try cfg.getBoolean("job_queue", "load_on_startup")
-            else
-                false;
+            self.job_queue_ctx.setAutomaticTransition(try optional(cfg.getBoolean("job_queue", "automatic_transition")) orelse false);
+            self.job_queue_ctx.load_on_startup = try optional(cfg.getBoolean("job_queue", "load_on_startup")) orelse false;
         }
 
         // [mqtt] (mqtt.py MQTTClient). Moonraker fails the component on a bad
@@ -1417,185 +1408,8 @@ pub const App = struct {
             else => std.log.warn("invalid [button] config: {}, remaining buttons not loaded", .{err}),
         };
 
-        // Wire WLED strips, webcams, and notifiers from prefixed sections.
         self.notifier_ctx.deinit(self.alloc);
-        if (cfg.sectionNames(self.alloc)) |names| {
-            defer self.alloc.free(names);
-            for (names) |sect| {
-                if (std.mem.startsWith(u8, sect, "notifier ")) {
-                    const nname = sect["notifier ".len..];
-                    if (nname.len == 0) continue;
-                    // `url` and `events` are required (notifier.py NotifierInstance).
-                    const url = cfg.get(sect, "url");
-                    const events = cfg.get(sect, "events");
-                    if (url == null or events == null) {
-                        std.log.warn("[{s}] needs url and events, notifier skipped", .{sect});
-                        continue;
-                    }
-                    self.notifier_ctx.addNotifier(self.alloc, .{
-                        .name = nname,
-                        .url = url.?,
-                        .title = cfg.get(sect, "title"),
-                        .body = cfg.get(sect, "body"),
-                        .body_format = cfg.get(sect, "body_format"),
-                        .events = events.?,
-                    }) catch |err| {
-                        std.log.warn("failed to add notifier '{s}': {}", .{ nname, err });
-                    };
-                    continue;
-                }
-                if (std.mem.startsWith(u8, sect, "webcam ")) {
-                    const cam_name = sect["webcam ".len..];
-                    if (cam_name.len == 0) continue;
-                    const stream = cfg.get(sect, "stream_url") orelse {
-                        std.log.warn("webcam '{s}': stream_url required, webcam not added", .{cam_name});
-                        continue;
-                    };
-                    const enabled = cfg.getBoolean(sect, "enabled") catch |err| if (err == config_helper.ConfigError.NoOption) true else {
-                        std.log.warn("webcam '{s}': invalid enabled, webcam not added", .{cam_name});
-                        continue;
-                    };
-                    const target_fps = cfg.getInt(sect, "target_fps") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 15) else {
-                        std.log.warn("webcam '{s}': invalid target_fps, webcam not added", .{cam_name});
-                        continue;
-                    };
-                    const target_fps_idle = cfg.getInt(sect, "target_fps_idle") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 5) else {
-                        std.log.warn("webcam '{s}': invalid target_fps_idle, webcam not added", .{cam_name});
-                        continue;
-                    };
-                    const flip_horizontal = cfg.getBoolean(sect, "flip_horizontal") catch |err| if (err == config_helper.ConfigError.NoOption) false else {
-                        std.log.warn("webcam '{s}': invalid flip_horizontal, webcam not added", .{cam_name});
-                        continue;
-                    };
-                    const flip_vertical = cfg.getBoolean(sect, "flip_vertical") catch |err| if (err == config_helper.ConfigError.NoOption) false else {
-                        std.log.warn("webcam '{s}': invalid flip_vertical, webcam not added", .{cam_name});
-                        continue;
-                    };
-                    const rotation = cfg.getInt(sect, "rotation") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 0) else {
-                        std.log.warn("webcam '{s}': invalid rotation, webcam not added", .{cam_name});
-                        continue;
-                    };
-                    self.webcam_ctx.addFromConfig(.{
-                        .name = cam_name,
-                        .enabled = enabled,
-                        .icon = cfg.get(sect, "icon") orelse "mdiWebcam",
-                        .aspect_ratio = cfg.get(sect, "aspect_ratio") orelse "4:3",
-                        .target_fps = target_fps,
-                        .target_fps_idle = target_fps_idle,
-                        .location = cfg.get(sect, "location") orelse "printer",
-                        .service = cfg.get(sect, "service") orelse "mjpegstreamer",
-                        .stream_url = stream,
-                        .snapshot_url = cfg.get(sect, "snapshot_url") orelse "",
-                        .flip_horizontal = flip_horizontal,
-                        .flip_vertical = flip_vertical,
-                        .rotation = rotation,
-                    }) catch |err| {
-                        std.log.warn("failed to add webcam '{s}': {}", .{ cam_name, err });
-                    };
-                    continue;
-                }
-                if (!std.mem.startsWith(u8, sect, "wled ")) continue;
-                const strip_name = sect["wled ".len..];
-                if (strip_name.len == 0) continue;
-                // Moonraker wled.py: `type` http (address/port/protocol) or
-                // serial (serial/baud); other types fail the strip.
-                const strip_type = cfg.get(sect, "type") orelse "http";
-                var url_buf: [512]u8 = undefined;
-                const transport: wled_component.Transport = if (std.ascii.eqlIgnoreCase(strip_type, "http")) http: {
-                    const address = cfg.get(sect, "address") orelse {
-                        std.log.warn("wled strip '{s}': address required, strip not added", .{strip_name});
-                        continue;
-                    };
-                    const port_raw = cfg.getInt(sect, "port") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 80) else {
-                        std.log.warn("wled strip '{s}': invalid port, strip not added", .{strip_name});
-                        continue;
-                    };
-                    if (port_raw < 1 or port_raw > 65535) {
-                        std.log.warn("wled strip '{s}': invalid port, strip not added", .{strip_name});
-                        continue;
-                    }
-                    const port: u16 = @intCast(port_raw);
-                    const protocol = cfg.get(sect, "protocol") orelse "http";
-                    break :http .{ .http = std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ protocol, address, port }) catch {
-                        std.log.warn("wled strip '{s}': address too long, strip not added", .{strip_name});
-                        continue;
-                    } };
-                } else if (std.ascii.eqlIgnoreCase(strip_type, "serial")) serial: {
-                    const path = cfg.get(sect, "serial") orelse {
-                        std.log.warn("wled strip '{s}': serial required, strip not added", .{strip_name});
-                        continue;
-                    };
-                    const baud_raw = cfg.getInt(sect, "baud") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, wled_component.default_baud) else {
-                        std.log.warn("wled strip '{s}': invalid baud, strip not added", .{strip_name});
-                        continue;
-                    };
-                    const baud = std.math.cast(u32, baud_raw) orelse {
-                        std.log.warn("wled strip '{s}': invalid baud, strip not added", .{strip_name});
-                        continue;
-                    };
-                    break :serial .{ .serial = .{ .path = path, .baud = baud } };
-                } else {
-                    std.log.warn("wled strip '{s}': unsupported type '{s}', strip not added", .{ strip_name, strip_type });
-                    continue;
-                };
-                const timeout_s = cfg.getFloat(sect, "timeout") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 2.0) else {
-                    std.log.warn("wled strip '{s}': invalid timeout, strip not added", .{strip_name});
-                    continue;
-                };
-                // NaN/inf/huge finite timeouts saturate via lossyCast to a
-                // positive max, slipping past the <=0 check below as a
-                // ~292-year strip timeout. Reject non-finite up front.
-                if (!std.math.isFinite(timeout_s)) {
-                    std.log.warn("wled strip '{s}': invalid timeout, strip not added", .{strip_name});
-                    continue;
-                }
-                const timeout_ms = std.math.lossyCast(i64, timeout_s * std.time.ms_per_s);
-                const chain_raw = cfg.getInt(sect, "chain_count") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, 1) else {
-                    std.log.warn("wled strip '{s}': invalid chain_count, strip not added", .{strip_name});
-                    continue;
-                };
-                const chain_count = std.math.cast(usize, chain_raw) orelse 0;
-                if (timeout_ms <= 0 or chain_count == 0) {
-                    std.log.warn("wled strip '{s}': chain_count and timeout must be positive, strip not added", .{strip_name});
-                    continue;
-                }
-                const initial_preset = cfg.getInt(sect, "initial_preset") catch |err| if (err == config_helper.ConfigError.NoOption) @as(i64, -1) else {
-                    std.log.warn("wled strip '{s}': invalid initial_preset, strip not added", .{strip_name});
-                    continue;
-                };
-                const initial_red = cfg.getFloat(sect, "initial_red") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.log.warn("wled strip '{s}': invalid initial_red, strip not added", .{strip_name});
-                    continue;
-                };
-                const initial_green = cfg.getFloat(sect, "initial_green") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.log.warn("wled strip '{s}': invalid initial_green, strip not added", .{strip_name});
-                    continue;
-                };
-                const initial_blue = cfg.getFloat(sect, "initial_blue") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.log.warn("wled strip '{s}': invalid initial_blue, strip not added", .{strip_name});
-                    continue;
-                };
-                const initial_white = cfg.getFloat(sect, "initial_white") catch |err| if (err == config_helper.ConfigError.NoOption) @as(f64, 0.5) else {
-                    std.log.warn("wled strip '{s}': invalid initial_white, strip not added", .{strip_name});
-                    continue;
-                };
-                self.wled_ctx.addStrip(.{
-                    .name = strip_name,
-                    .chain_count = chain_count,
-                    .initial_preset = initial_preset,
-                    .initial_color = .{
-                        initial_red,
-                        initial_green,
-                        initial_blue,
-                        initial_white,
-                    },
-                    .transport = transport,
-                    .timeout = .fromMilliseconds(timeout_ms),
-                }) catch |err| {
-                    std.log.warn("failed to add wled strip '{s}': {}", .{ strip_name, err });
-                };
-            }
-        } else |_| {}
+        try self.applyNamedSections(cfg);
 
         if (cfg.hasSection("timelapse")) {
             self.timelapse_ctx.webcams = self.webcam_ctx;
@@ -1603,110 +1417,122 @@ pub const App = struct {
             try self.addTimelapseRoots();
             self.info.addComponent("timelapse");
         }
+    }
 
-        // Register history auxiliary fields from [history_field <name>] sections.
-        if (cfg.sectionNames(self.alloc)) |names| {
-            defer self.alloc.free(names);
-            for (names) |sect| {
-                if (std.mem.startsWith(u8, sect, "history_field ")) {
-                    const field_name = sect["history_field ".len..];
-                    if (field_name.len == 0) continue;
-                    const provider = cfg.get(sect, "provider") orelse {
-                        std.log.warn("history_field '{s}': provider required, field not added", .{field_name});
-                        continue;
-                    };
-                    const parameter = cfg.get(sect, "parameter") orelse {
-                        std.log.warn("history_field '{s}': parameter required, field not added", .{field_name});
-                        continue;
-                    };
-                    const units = cfg.get(sect, "units");
-                    const strategy = history_component.AuxStrategy.parse(cfg.get(sect, "strategy") orelse "basic") catch {
-                        std.log.warn("failed to add history_field '{s}': invalid strategy", .{field_name});
-                        continue;
-                    };
-                    // Same AuxOptions the [sensor] subsections carry
-                    // (sensor.zig addSensor): init_tracker/exclude_paused/
-                    // report_*/precision/description. Invalid present values
-                    // skip the field, like the strategy above.
-                    const boolOpt = struct {
-                        fn f(c: *const config_helper.ConfigParser, section: []const u8, key: []const u8, default: bool) !bool {
-                            return c.getBoolean(section, key) catch |err| switch (err) {
-                                error.NoOption => default,
-                                else => return err,
-                            };
-                        }
-                    }.f;
-                    const init_tracker = boolOpt(cfg, sect, "init_tracker", false) catch {
-                        std.log.warn("failed to add history_field '{s}': invalid init_tracker", .{field_name});
-                        continue;
-                    };
-                    const exclude_paused = boolOpt(cfg, sect, "exclude_paused", false) catch {
-                        std.log.warn("failed to add history_field '{s}': invalid exclude_paused", .{field_name});
-                        continue;
-                    };
-                    const report_total = boolOpt(cfg, sect, "report_total", true) catch {
-                        std.log.warn("failed to add history_field '{s}': invalid report_total", .{field_name});
-                        continue;
-                    };
-                    const report_maximum = boolOpt(cfg, sect, "report_maximum", false) catch {
-                        std.log.warn("failed to add history_field '{s}': invalid report_maximum", .{field_name});
-                        continue;
-                    };
-                    const precision: ?i64 = blk: {
-                        break :blk cfg.getInt(sect, "precision") catch |err| switch (err) {
-                            error.NoOption => null,
-                            else => {
-                                std.log.warn("failed to add history_field '{s}': invalid precision", .{field_name});
-                                continue;
-                            },
-                        };
-                    };
-                    self.history_ctx.registerAuxFieldOptions(provider, field_name, parameter, units, strategy, .{
-                        .description = cfg.get(sect, "description"),
-                        .init_tracker = init_tracker,
-                        .exclude_paused = exclude_paused,
-                        .report_total = report_total,
-                        .report_maximum = report_maximum,
-                        .precision = precision,
-                    }) catch |err| {
-                        std.log.warn("failed to add history_field '{s}': {}", .{ field_name, err });
-                    };
-                } else if (std.mem.startsWith(u8, sect, "sensor ")) {
-                    // [sensor <name>]: register the sensor + its MQTT topic and
-                    // optional state_response_template. Subscribed on MQTT connect.
-                    const sname = sect["sensor ".len..];
-                    if (sname.len == 0) continue;
-                    // Present-but-invalid store size fails startup like
-                    // [data_store] sizes: `catch default` would silently
-                    // keep 1200 for a typo'd value, and skipping the sensor
-                    // drops a configured monitor with only stdout noise.
-                    const store_size_raw = cfg.getInt(sect, "sensor_store_size") catch |err| switch (err) {
-                        error.NoOption => @as(i64, @intCast(sensor_component.default_store_size)),
-                        else => return err,
-                    };
-                    if (store_size_raw <= 0 or store_size_raw > sensor_component.max_store_size) return error.InvalidValue;
-                    const store_size: usize = @intCast(store_size_raw);
-                    // sensor.py skips a sensor whose `qos` is not 0, 1 or 2.
-                    const qos = cfg.getInt(sect, "qos") catch |err| if (err == error.NoOption) @as(i64, 0) else -1;
-                    if (qos < 0 or qos > 2) {
-                        std.log.warn("failed to add sensor '{s}': qos must be 0, 1 or 2", .{sname});
-                        continue;
-                    }
-                    _ = self.sensor_ctx.addSensor(sname, .{
-                        .type = cfg.get(sect, "type") orelse "mqtt",
-                        .name = cfg.get(sect, "name"),
-                        .store_size = store_size,
-                        .state_topic = cfg.get(sect, "state_topic"),
-                        .state_response_template = cfg.get(sect, "state_response_template"),
-                        .config = cfg,
-                        .section = sect,
-                    }) catch |err| {
-                        std.log.warn("failed to add sensor '{s}': {}", .{ sname, err });
-                        continue;
-                    };
-                }
-            }
-        } else |_| {}
+    /// Load every `[<kind> <name>]` section in file order. Moonraker serves
+    /// without a section it rejects.
+    fn applyNamedSections(self: *App, cfg: *const config_helper.ConfigParser) !void {
+        const loaders = std.StaticStringMap(*const fn (*App, Section, []const u8) anyerror!void).initComptime(.{
+            .{ "notifier", addNotifierSection },
+            .{ "webcam", addWebcamSection },
+            .{ "wled", addWledSection },
+            .{ "history_field", addHistoryFieldSection },
+            .{ "sensor", addSensorSection },
+        });
+        const names = try cfg.sectionNames(self.alloc);
+        defer self.alloc.free(names);
+        for (names) |section| {
+            const kind, const name = std.mem.cutScalar(u8, section, ' ') orelse continue;
+            if (name.len == 0) continue;
+            const load = loaders.get(kind) orelse continue;
+            load(self, .{ .cfg = cfg, .name = section }, name) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidStoreSize => return error.InvalidValue,
+                else => std.log.warn("[{s}] not loaded: {s}", .{ section, @errorName(err) }),
+            };
+        }
+    }
+
+    fn addNotifierSection(self: *App, section: Section, name: []const u8) !void {
+        try self.notifier_ctx.addNotifier(self.alloc, .{
+            .name = name,
+            .url = try section.required("url"),
+            .title = section.text("title"),
+            .body = section.text("body"),
+            .body_format = section.text("body_format"),
+            .events = try section.required("events"),
+        });
+    }
+
+    fn addWebcamSection(self: *App, section: Section, name: []const u8) !void {
+        try self.webcam_ctx.addFromConfig(.{
+            .name = name,
+            .enabled = try section.value(bool, "enabled", true),
+            .icon = section.text("icon") orelse "mdiWebcam",
+            .aspect_ratio = section.text("aspect_ratio") orelse "4:3",
+            .target_fps = try section.value(i64, "target_fps", 15),
+            .target_fps_idle = try section.value(i64, "target_fps_idle", 5),
+            .location = section.text("location") orelse "printer",
+            .service = section.text("service") orelse "mjpegstreamer",
+            .stream_url = try section.required("stream_url"),
+            .snapshot_url = section.text("snapshot_url") orelse "",
+            .flip_horizontal = try section.value(bool, "flip_horizontal", false),
+            .flip_vertical = try section.value(bool, "flip_vertical", false),
+            .rotation = try section.value(i64, "rotation", 0),
+        });
+    }
+
+    /// Moonraker wled.py: `type` http (address/port/protocol) or serial
+    /// (serial/baud); other types fail the strip.
+    fn addWledSection(self: *App, section: Section, name: []const u8) !void {
+        const strip_type = section.text("type") orelse "http";
+        var url_buf: [512]u8 = undefined;
+        const transport: wled_component.Transport = if (std.ascii.eqlIgnoreCase(strip_type, "http")) http: {
+            const address = try section.required("address");
+            const port = try section.value(i64, "port", 80);
+            if (port < 1 or port > 65535) return error.InvalidPort;
+            break :http .{ .http = try std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ section.text("protocol") orelse "http", address, port }) };
+        } else if (std.ascii.eqlIgnoreCase(strip_type, "serial")) .{ .serial = .{
+            .path = try section.required("serial"),
+            .baud = std.math.cast(u32, try section.value(i64, "baud", wled_component.default_baud)) orelse return error.InvalidBaud,
+        } } else return error.UnsupportedType;
+        // lossyCast turns infinity into a ~292-year timeout.
+        const timeout_s = try section.value(f64, "timeout", 2.0);
+        if (!std.math.isFinite(timeout_s)) return error.InvalidTimeout;
+        try self.wled_ctx.addStrip(.{
+            .name = name,
+            .chain_count = std.math.cast(usize, try section.value(i64, "chain_count", 1)) orelse return error.InvalidChainCount,
+            .initial_preset = try section.value(i64, "initial_preset", -1),
+            .initial_color = .{
+                try section.value(f64, "initial_red", 0.5),
+                try section.value(f64, "initial_green", 0.5),
+                try section.value(f64, "initial_blue", 0.5),
+                try section.value(f64, "initial_white", 0.5),
+            },
+            .transport = transport,
+            .timeout = .fromMilliseconds(std.math.lossyCast(i64, timeout_s * std.time.ms_per_s)),
+        });
+    }
+
+    fn addHistoryFieldSection(self: *App, section: Section, name: []const u8) !void {
+        const strategy = try history_component.AuxStrategy.parse(section.text("strategy") orelse "basic");
+        try self.history_ctx.registerAuxFieldOptions(try section.required("provider"), name, try section.required("parameter"), section.text("units"), strategy, .{
+            .description = section.text("description"),
+            .init_tracker = try section.value(bool, "init_tracker", false),
+            .exclude_paused = try section.value(bool, "exclude_paused", false),
+            .report_total = try section.value(bool, "report_total", true),
+            .report_maximum = try section.value(bool, "report_maximum", false),
+            .precision = try section.value(?i64, "precision", null),
+        });
+    }
+
+    /// The state topic is subscribed when the broker connects.
+    fn addSensorSection(self: *App, section: Section, name: []const u8) !void {
+        // Fails startup like the `[data_store]` sizes: a default would hide
+        // the mistyped value.
+        const store_size = section.value(i64, "sensor_store_size", sensor_component.default_store_size) catch return error.InvalidStoreSize;
+        if (store_size <= 0 or store_size > sensor_component.max_store_size) return error.InvalidStoreSize;
+        const qos = try section.value(i64, "qos", 0);
+        if (qos < 0 or qos > 2) return error.InvalidQos;
+        _ = try self.sensor_ctx.addSensor(name, .{
+            .type = section.text("type") orelse "mqtt",
+            .name = section.text("name"),
+            .store_size = @intCast(store_size),
+            .state_topic = section.text("state_topic"),
+            .state_response_template = section.text("state_response_template"),
+            .config = section.cfg,
+            .section = section.name,
+        });
     }
 
     /// Set a mock command-runner on the machine component so tests don't
@@ -2067,36 +1893,18 @@ pub const App = struct {
     /// defaults to the host name and `api_qos` to `default_qos`.
     fn applyMqttConfig(self: *App, aio: std.Io, cfg: *const config_helper.ConfigParser) !void {
         const address = cfg.get("mqtt", "address") orelse return error.MissingAddress;
-        const port = cfg.getInt("mqtt", "port") catch |err| switch (err) {
-            error.NoOption => 1883,
-            else => return err,
-        };
-        const default_qos = cfg.getInt("mqtt", "default_qos") catch |err| switch (err) {
-            error.NoOption => 0,
-            else => return err,
-        };
-        const api_qos: ?i64 = cfg.getInt("mqtt", "api_qos") catch |err| switch (err) {
-            error.NoOption => null,
-            else => return err,
-        };
-        const enable_api = cfg.getBoolean("mqtt", "enable_moonraker_api") catch |err| switch (err) {
-            error.NoOption => true,
-            else => return err,
-        };
-        const enable_tls = cfg.getBoolean("mqtt", "enable_tls") catch |err| switch (err) {
-            error.NoOption => false,
-            else => return err,
-        };
+        const port = try optional(cfg.getInt("mqtt", "port")) orelse 1883;
+        const default_qos = try optional(cfg.getInt("mqtt", "default_qos")) orelse 0;
+        const api_qos: ?i64 = try optional(cfg.getInt("mqtt", "api_qos"));
+        const enable_api = try optional(cfg.getBoolean("mqtt", "enable_moonraker_api")) orelse true;
+        const enable_tls = try optional(cfg.getBoolean("mqtt", "enable_tls")) orelse false;
         const protocol = try mqtt_proto.Protocol.parse(cfg.get("mqtt", "mqtt_protocol") orelse "v3.1.1");
         const status_interval = if (cfg.hasOption("mqtt", "status_interval")) blk: {
             const value = try cfg.getFloat("mqtt", "status_interval");
             if (!std.math.isFinite(value) or value <= 0.25) return error.InvalidStatusInterval;
             break :blk value;
         } else 0;
-        const split_status = cfg.getBoolean("mqtt", "publish_split_status") catch |err| switch (err) {
-            error.NoOption => false,
-            else => return err,
-        };
+        const split_status = try optional(cfg.getBoolean("mqtt", "publish_split_status")) orelse false;
         var config_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer config_arena.deinit();
         const objects = try mqtt_component.parseStatusObjects(config_arena.allocator(), cfg.get("mqtt", "status_objects") orelse "");
@@ -2153,10 +1961,7 @@ pub const App = struct {
             "rpi"
         else
             "linux";
-        const seconds = cfg.getInt("analysis", "estimator_timeout") catch |err| switch (err) {
-            error.NoOption => 600,
-            else => return err,
-        };
+        const seconds = try optional(cfg.getInt("analysis", "estimator_timeout")) orelse 600;
         if (seconds <= 0) return error.InvalidValue;
         const bin_name = try self.alloc.print("klipper_estimator_{s}", .{plat});
         defer self.alloc.free(bin_name);
