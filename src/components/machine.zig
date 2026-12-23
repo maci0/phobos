@@ -145,10 +145,18 @@ const service_poll_ticks = 2;
 /// inventory must not grow this map without bound.
 const max_registered_services = 512;
 
-/// Known systemd ActiveState values (systemctl show -p ActiveState).
-const known_active_states = [_][]const u8{ "active", "inactive", "failed", "activating", "deactivating", "reloading" };
-/// Known systemd SubState values (systemctl show -p SubState).
-const known_sub_states = [_][]const u8{ "running", "dead", "exited", "plugged", "mounted", "waiting", "auto-restart" };
+/// systemd ActiveState values (unit_active_state_table).
+const known_active_states = [_][]const u8{ "active", "reloading", "inactive", "failed", "activating", "deactivating", "maintenance", "refreshing" };
+/// systemd SubState values of a service unit (service_state_table).
+const known_sub_states = [_][]const u8{
+    "dead",                  "condition",     "start-pre",                "start",
+    "start-post",            "running",       "exited",                   "refresh-extensions",
+    "refresh-credentials",   "reload",        "reload-signal",            "reload-notify",
+    "reload-post",           "mounting",      "stop",                     "stop-watchdog",
+    "stop-sigterm",          "stop-sigkill",  "stop-post",                "final-watchdog",
+    "final-sigterm",         "final-sigkill", "dead-before-auto-restart", "failed-before-auto-restart",
+    "dead-resources-pinned", "auto-restart",  "auto-restart-queued",      "cleaning",
+};
 
 /// Comptime perfect-hash intern map: a known systemd state string → its static
 /// literal. Derived from the arrays above at compile time (no duplication, no
@@ -3908,6 +3916,8 @@ test "providerKind + supervisorState parsing" {
     try testing.expectEqualStrings("active", MachineCtx.internState(trimCr("active\r")));
     try testing.expectEqualStrings("running", MachineCtx.internState(trimCr("running\r")));
     try testing.expectEqualStrings("unknown", MachineCtx.internState("bogus"));
+    // A stopping or restarting service reports these between polls.
+    for ([_][]const u8{ "stop-sigterm", "start-post", "final-sigkill", "auto-restart-queued" }) |state| try testing.expectEqualStrings(state, MachineCtx.internState(state));
     const run = supervisorState("klipper                          RUNNING   pid 1, uptime 0:00:05");
     try testing.expectEqualStrings("active", run[0]);
     try testing.expectEqualStrings("running", run[1]);
