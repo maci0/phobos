@@ -572,15 +572,29 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
     while (true) {
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch |err| {
-            // Clean peer close (EOF) is the normal keep-alive end and stays
-            // silent, as before. Everything else -- header timeout (slowloris
-            // probe), malformed head, reset -- is attributable only with a
-            // line: peer IP and the failure-class error name, never head bytes.
-            if (err != error.EndOfStream) {
-                std.log.warn("http head read from {s} failed ({s})", .{ peer_ip, @errorName(err) });
+            // A connection that ends between requests (peer close, or the
+            // deadline expiring while idle) is a normal keep-alive end.
+            if (err == error.HttpConnectionClosing or (err == error.ReadFailed and s_r.interface.buffered().len == 0)) return;
+            std.log.warn("http head read from {s} failed ({s})", .{ peer_ip, @errorName(err) });
+            switch (err) {
+                error.HttpHeadersInvalid => refuseHead(&s_w.interface, .bad_request),
+                error.HttpHeadersOversize => refuseHead(&s_w.interface, .request_header_fields_too_large),
+                else => {},
             }
             return;
         };
+        if (!headUnambiguous(req.head_buffer)) {
+            std.log.warn("http request from {s} refused: ambiguous framing", .{peer_ip});
+            return refuseHead(&s_w.interface, .bad_request);
+        }
+        if (req.head.expect) |expect| {
+            if (!std.ascii.eqlIgnoreCase(expect, "100-continue")) return refuseHead(&s_w.interface, .expectation_failed);
+            // std.http compares case-sensitively; HTTP/1.0 has no interim responses.
+            req.head.expect = if (req.head.version == .@"HTTP/1.0") null else "100-continue";
+        }
+        // std.http never reads a HEAD request's body, so the connection is not
+        // byte-synced for another request.
+        if (req.head.method == .HEAD and (req.head.content_length != null or req.head.transfer_encoding != .none)) req.head.keep_alive = false;
         read_deadline.timeout = .none; // upgraded sessions set their own bounds
         const started_ns = clock.monotonicNanos(io);
 
@@ -706,7 +720,6 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             }
             const status: std.http.Status, const message: []const u8 = switch (err) {
                 error.StreamTooLong => .{ .payload_too_large, "Request body too large" },
-                error.HttpExpectationFailed => .{ .expectation_failed, "Expectation Failed" },
                 error.OutOfMemory => .{ .internal_server_error, "Internal Server Error" },
                 error.ReadFailed, error.WriteFailed => unreachable,
             };
@@ -781,6 +794,43 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
 
         if (!req.head.keep_alive) return;
     }
+}
+
+/// Answer a request that cannot be parsed safely. The caller closes the
+/// connection: its remaining bytes have no known framing.
+fn refuseHead(w: *std.Io.Writer, status: std.http.Status) void {
+    w.print("HTTP/1.1 {d} {s}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", .{ @backingInt(status), status.phrase() orelse "" }) catch return;
+    w.flush() catch return;
+}
+
+/// False for a head that a proxy in front could frame differently from
+/// std.http (request smuggling, RFC 9112 §6 and §11.2): both body-length
+/// headers, a transfer coding other than plain `chunked`, a Content-Length
+/// that is not all digits, a name that is not a token, or a bare CR, LF or NUL.
+/// `head` is a complete head that std.http already parsed.
+fn headUnambiguous(head: []const u8) bool {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    const request_line = lines.first();
+    if (std.mem.findAny(u8, request_line, "\r\n\x00") != null) return false;
+    var has_length = false;
+    var has_coding = false;
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.findScalar(u8, line, ':') orelse return false;
+        const name = line[0..colon];
+        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.mem.findAny(u8, value, "\r\n\x00") != null) return false;
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            has_length = true;
+            for (value) |c| if (!std.ascii.isDigit(c)) return false;
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            has_coding = true;
+            if (!std.mem.eql(u8, value, "chunked")) return false;
+        }
+    }
+    if (has_coding and std.mem.endsWith(u8, request_line, "HTTP/1.0")) return false;
+    return !(has_length and has_coding);
 }
 
 /// Moonraker's `PrimaryRouter.log_request` without verbose logging: 200,
@@ -1404,7 +1454,10 @@ const max_boundary_line = 2 + 70;
 fn readBody(req: *std.http.Server.Request, alloc: std.mem.Allocator) ![]const u8 {
     if (req.head.transfer_encoding == .none and (req.head.content_length orelse 0) == 0) return &.{};
     var rbuf: [16 * 1024]u8 = undefined;
-    const reader = try req.readerExpectContinue(&rbuf);
+    const reader = req.readerExpectContinue(&rbuf) catch |err| switch (err) {
+        error.HttpExpectationFailed => unreachable, // serveConnInner refused it
+        error.WriteFailed => return error.WriteFailed,
+    };
     return reader.allocRemaining(alloc, .limited(max_request_body));
 }
 
@@ -1541,11 +1594,7 @@ fn handleUploadStreaming(
     const io = srv.io;
     var rbuf: [64 * 1024]u8 = undefined;
     const r = req.readerExpectContinue(&rbuf) catch |err| switch (err) {
-        error.HttpExpectationFailed => {
-            req.head.expect = null;
-            const b = try errorBody(alloc, 417, "Expectation Failed");
-            return req.respond(b, .{ .status = .expectation_failed, .extra_headers = headers, .keep_alive = false });
-        },
+        error.HttpExpectationFailed => unreachable, // serveConnInner refused it
         error.WriteFailed => return err,
     };
     const bad = struct {
@@ -2936,6 +2985,83 @@ test "Expect: 100-continue gets an interim response, then the body is read" {
     try w.interface.writeAll(body);
     try w.interface.flush();
     try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\n", try r.interface.takeDelimiterInclusive('\n'));
+}
+
+test "headUnambiguous: accepts ordinary heads and refuses smuggling shapes" {
+    const post = "POST / HTTP/1.1\r\n";
+    for ([_][]const u8{
+        "GET / HTTP/1.1\r\n\r\n",
+        post ++ "Host: x\r\nContent-Length: 5\r\nX-Empty:\r\nX-Odd!#$: a:b\tc\r\n\r\n",
+        post ++ "Transfer-Encoding: chunked\r\n\r\n",
+    }) |head| try std.testing.expect(headUnambiguous(head));
+    for ([_][]const u8{
+        post ++ "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        post ++ "Transfer-Encoding: gzip, chunked\r\n\r\n",
+        post ++ "Transfer-Encoding: gzip\r\n\r\n",
+        post ++ "Content-Length: +5\r\n\r\n",
+        post ++ "Content-Length: 1_0\r\n\r\n",
+        post ++ "Content-Length : 5\r\n\r\n",
+        post ++ "Content-Length\r\n\r\n",
+        post ++ "X: a\nContent-Length: 5\r\n\r\n",
+        post ++ "X: a\rb\r\n\r\n",
+        post ++ "X: a\x00b\r\n\r\n",
+        "GET /\n HTTP/1.1\r\n\r\n",
+        "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+    }) |head| try std.testing.expect(!headUnambiguous(head));
+}
+
+test "fuzz headUnambiguous: accepted heads never carry two body lengths" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [128]u8 = undefined;
+            const pieces = [_][]const u8{ "Content-Length", "Transfer-Encoding", ":", " ", "5", "chunked", "\r\n", "\r", "\n", "X", "\x00", "+" };
+            var w = std.Io.Writer.fixed(&buf);
+            try w.writeAll("POST / HTTP/1.1\r\n");
+            for (0..smith.valueRangeAtMostWithHash(u8, 0, 7, 0)) |i|
+                try w.writeAll(pieces[smith.valueRangeAtMostWithHash(u8, 0, pieces.len - 1, @intCast(i + 1))]);
+            try w.writeAll("\r\n\r\n");
+            const head = w.buffered();
+            if (!headUnambiguous(head)) return;
+            const end = std.mem.find(u8, head, "\r\n\r\n").?;
+            try std.testing.expect(std.mem.find(u8, head[0..end], "\nContent-Length:") == null or
+                std.mem.find(u8, head[0..end], "\nTransfer-Encoding:") == null);
+        }
+    }.run, .{});
+}
+
+test "unparsable, ambiguous and unsupported heads are answered and closed" {
+    const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    var buf: [1024]u8 = undefined;
+    const Case = struct { request: []const u8, status: []const u8 };
+    for ([_]Case{
+        .{ .request = "NOPE / HTTP/1.1\r\n\r\n", .status = "HTTP/1.1 400 Bad Request" },
+        .{ .request = "GET / HTTP/1.1\r\nX: " ++ @as([16 * 1024 - 19]u8, @splat('a')), .status = "HTTP/1.1 431 Request Header Fields Too Large" },
+        .{ .request = "POST /server/jsonrpc HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", .status = "HTTP/1.1 400 Bad Request" },
+        .{ .request = "GET /server/info HTTP/1.1\r\nExpect: teapot\r\n\r\n", .status = "HTTP/1.1 417 Expectation Failed" },
+    }) |case| try std.testing.expectEqualStrings(case.status, try rawStatusLine(ts.io, ts.port(), case.request, &buf));
+}
+
+test "a HEAD request with body headers is answered and closes the connection" {
+    const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    for ([_][]const u8{ "Content-Length: 0", "Content-Length: 4", "Transfer-Encoding: chunked" }) |framing| {
+        const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+        defer stream.close(ts.io);
+        var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+        var writer = stream.writer(deadline.io(), &.{});
+        try writer.interface.print("HEAD / HTTP/1.1\r\nHost: x\r\n{s}\r\n\r\n", .{framing});
+        var rb: [2048]u8 = undefined;
+        var reader = stream.reader(deadline.io(), &rb);
+        var closes = false;
+        while (true) {
+            const line = try reader.interface.takeDelimiterInclusive('\n');
+            if (std.mem.eql(u8, line, "\r\n")) break;
+            if (std.ascii.eqlIgnoreCase(line, "connection: close\r\n")) closes = true;
+        }
+        try std.testing.expect(closes);
+        try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+    }
 }
 
 test "an oversized body gets 413 and the connection closes before its remainder" {
