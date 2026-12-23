@@ -2641,26 +2641,26 @@ test "SqliteStore: concurrent dotted write does not lose a committed update" {
     try conn1.insertItem(a, "test", "rec.x", .{ .integer = 1 });
     try conn2.execSql("BEGIN IMMEDIATE;");
     try conn2.execSql("UPDATE namespace_store SET value=x'7b2278223a312c2279223a327d' WHERE namespace='test' AND key='rec';");
-    const done = struct {
-        var flag: std.atomic.Value(bool) = .init(false);
-    };
     const Worker = struct {
         store: *SqliteStore,
         alloc: std.mem.Allocator,
-        fn run(w: @This()) void {
-            w.store.insertItem(w.alloc, "test", "rec.z", .{ .integer = 3 }) catch {};
-            done.flag.store(true, .release);
+        io: std.Io,
+        done: std.Io.Event = .unset,
+        result: Error!void = {},
+        fn run(w: *@This()) void {
+            w.result = w.store.insertItem(w.alloc, "test", "rec.z", .{ .integer = 3 });
+            w.done.set(w.io);
         }
     };
-    const th = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Worker.run, .{Worker{ .store = &conn1, .alloc = a }});
-    var spins: usize = 0;
-    while (!done.flag.load(.acquire) and spins < 20000) : (spins += 1) {
-        std.Thread.yield() catch {};
-    }
-    try testing.expect(!done.flag.load(.acquire));
-    try conn2.execSql("COMMIT;");
+    var worker: Worker = .{ .store = &conn1, .alloc = a, .io = io };
+    const th = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Worker.run, .{&worker});
+    // Far below the busy timeout, after which the write would fail.
+    const early = worker.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } });
+    const committed = conn2.execSql("COMMIT;");
     th.join();
-    try testing.expect(done.flag.load(.acquire));
+    try testing.expectError(error.Timeout, early);
+    try committed;
+    try worker.result;
     const rec = (try conn1.getItem(a, "test", "rec")).?.object;
     try testing.expectEqual(@as(i64, 1), rec.get("x").?.integer);
     try testing.expectEqual(@as(i64, 2), rec.get("y").?.integer);
