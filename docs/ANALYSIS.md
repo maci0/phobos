@@ -42,7 +42,7 @@ correct the pin to recover.
 `rpi` on ARM and `linux` otherwise. The executable path is
 `<data_path>/tools/klipper_estimator/klipper_estimator_<platform>`.
 `estimator_config` optionally names a file under the config root; otherwise the
-default is `<data_path>/tools/klipper_estimator/default_estimator_cfg.json`. `estimator_timeout` is a positive integer in seconds, defaulting to 600.
+default is `<data_path>/tools/klipper_estimator/default_estimator_cfg.json`. `estimator_timeout` is a positive integer in seconds, defaulting to 600; more than one year counts as one year.
 
 ## Runner ownership
 

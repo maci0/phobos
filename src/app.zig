@@ -1173,8 +1173,8 @@ pub const App = struct {
         if (cfg.get("machine", "script_path")) |p| try self.machine_ctx.setScriptPath(p);
         if (try optional(cfg.getFloat("machine", "script_timeout"))) |t| {
             // `t <= 0` is false for NaN, so finiteness needs its own gate:
-            // NaN would become a 0ns deadline (instant kill) and +inf
-            // would saturate to ~292 years in `runCmd`'s lossyCast.
+            // NaN would become a 0ns deadline (instant kill) and +inf a
+            // year-long one.
             if (!std.math.isFinite(t) or t <= 0) return error.InvalidValue;
             self.machine_ctx.script_timeout_s = t;
         }
@@ -1452,7 +1452,6 @@ pub const App = struct {
             .path = try section.required("serial"),
             .baud = std.math.cast(u32, try section.value(i64, "baud", wled_component.default_baud)) orelse return error.InvalidBaud,
         } } else return error.UnsupportedType;
-        // lossyCast turns infinity into a ~292-year timeout.
         const timeout_s = try section.value(f64, "timeout", 2.0);
         if (!std.math.isFinite(timeout_s)) return error.InvalidTimeout;
         try self.wled_ctx.addStrip(.{
@@ -1466,7 +1465,7 @@ pub const App = struct {
                 try section.value(f64, "initial_white", 0.5),
             },
             .transport = transport,
-            .timeout = .fromMilliseconds(std.math.lossyCast(i64, timeout_s * std.time.ms_per_s)),
+            .timeout = .fromMilliseconds(std.math.lossyCast(i64, @min(timeout_s, machine_component.max_timeout_s) * std.time.ms_per_s)),
         });
     }
 
@@ -1933,7 +1932,7 @@ pub const App = struct {
         self.analysis_ctx.estimator_path = bin;
         self.analysis_ctx.estimator_config = cfg_path;
         self.analysis_ctx.paths_owned = true;
-        self.analysis_ctx.timeout = .fromSeconds(seconds);
+        self.analysis_ctx.timeout = .fromSeconds(@min(seconds, machine_component.max_timeout_s));
     }
 
     /// Returns the HTTP transport Server configured with this App's components.
@@ -3141,6 +3140,7 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
         \\[wled shelf]
         \\type: serial
         \\serial: /dev/ttyWLED
+        \\timeout: 1e300
         \\
         \\[wled nowhere]
         \\type: serial
@@ -3169,6 +3169,7 @@ test "setConfig [wled] builds http and serial transports and rejects bad strips"
     const shelf = app.wled_ctx.findStrip("shelf").?;
     try std.testing.expectEqualStrings("/dev/ttyWLED", shelf.transport.serial.path);
     try std.testing.expectEqual(wled_component.default_baud, shelf.transport.serial.baud);
+    try std.testing.expectEqual(machine_component.max_timeout_s, shelf.timeout.toSeconds());
     try std.testing.expect(app.wled_ctx.findStrip("nowhere") == null);
     try std.testing.expect(app.wled_ctx.findStrip("odd") == null);
     try std.testing.expect(app.wled_ctx.findStrip("broken") == null);
@@ -3369,6 +3370,12 @@ test "analysis config validates timeout platform and checked custom paths" {
     try std.testing.expect(std.mem.endsWith(u8, app.analysis_ctx.estimator_config, "/config/my..settings.json"));
     try std.testing.expect(app.analysis_ctx.core == null);
     try std.testing.expect(app.analysis_ctx.runner == null);
+
+    var longest = config_helper.ConfigParser.init(alloc);
+    defer longest.deinit();
+    try longest.parseString("[analysis]\nestimator_timeout: 9223372036854775807\n");
+    try app.applyAnalysisConfig(&longest);
+    try std.testing.expectEqual(machine_component.max_timeout_s, app.analysis_ctx.timeout.toSeconds());
 }
 
 test "fuzz analysis config accepts positive estimator timeouts without changing runner ownership" {

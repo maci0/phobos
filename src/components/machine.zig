@@ -138,6 +138,9 @@ pub fn providerKind(name: []const u8) Provider {
 const cmd_timeout_s: f64 = 6;
 /// Cap on the stdout and on the stderr bytes one spawned command may buffer.
 const cmd_output_limit = 256 * 1024;
+/// Longest configured timeout honoured, in seconds (one year). A 32-bit
+/// `timespec` cannot hold a deadline more than 68 years away.
+pub const max_timeout_s = 365 * std.time.s_per_day;
 const service_poll_ticks = 2;
 /// Seconds between the timer's discovery attempts while the provider command
 /// fails, as `systemctl` does on a host without systemd. Requests always try.
@@ -487,16 +490,16 @@ pub const MachineCtx = struct {
     }
 
     /// Run a command via the mock (when set) or `process.run`. A real process
-    /// is killed after `timeout_s` seconds (error.Timeout) and fails with
-    /// error.StreamTooLong once stdout or stderr exceeds `cmd_output_limit`.
+    /// is killed after `timeout_s` (at most `max_timeout_s`) seconds with
+    /// error.Timeout, and fails with error.StreamTooLong once stdout or stderr
+    /// exceeds `cmd_output_limit`.
     fn runCmd(self: *MachineCtx, alloc: std.mem.Allocator, argv: []const []const u8, timeout_s: f64) !RunCmdResult {
         if (self.run_cmd_fn) |f| {
             return f(self.run_cmd_ctx.?, alloc, argv);
         }
         if (self.io) |io| {
             const timeout: std.Io.Clock.Duration = .{
-                // Leave timestamp headroom even for enormous finite config values.
-                .raw = .fromNanoseconds(std.math.lossyCast(i64, timeout_s * std.time.ns_per_s)),
+                .raw = .fromNanoseconds(std.math.lossyCast(i64, @min(timeout_s, max_timeout_s) * std.time.ns_per_s)),
                 .clock = .awake,
             };
             const result = try process.run(alloc, io, .{
@@ -4349,7 +4352,7 @@ test "service action failures preserve state and reach the caller" {
     }
 }
 
-test "runCmd: enormous finite timeouts leave timestamp headroom" {
+test "runCmd: enormous finite timeouts fit a 32-bit timespec" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
