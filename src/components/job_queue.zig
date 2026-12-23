@@ -390,6 +390,18 @@ pub const JobQueueCtx = struct {
         self.mutex.unlock(self.clock_io);
     }
 
+    /// Whether the replay ledger holds every one of `keys`.
+    fn hasPostKeys(self: *JobQueueCtx, keys: []const []const u8) bool {
+        self.lockJobs();
+        defer self.unlockJobs();
+        for (keys) |key| {
+            for (self.post_keys.items) |used| {
+                if (std.mem.eql(u8, used, key)) break;
+            } else return false;
+        }
+        return true;
+    }
+
     /// Set `queue_state` and announce a change (job_queue.py
     /// `_set_queue_state`). Callers must NOT hold `mutex`.
     fn setQueueState(self: *JobQueueCtx, s: []const u8) void {
@@ -650,6 +662,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // lost response re-sends the same keys; without this it enqueues (and
     // eventually prints) a second copy. Absent keys keep Moonraker behavior.
     var client_ids = try webreq.optionalList(alloc, params, "job_ids");
+    var keyed_request = false;
     if (client_ids) |ids| {
         if (ids.len != files.len) return error.InvalidParams;
         for (ids) |id| {
@@ -668,6 +681,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
                 derived.appendAssumeCapacity(try alloc.print("{s}:{d}:{s}", .{ op_key, idx, file }));
             }
             client_ids = derived.toOwnedSlice(alloc) catch return error.OutOfMemory;
+            keyed_request = files.len != 0;
         }
     }
 
@@ -678,6 +692,8 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         if (!c.fileExists(filename)) return error.InvalidParams;
     }
     if (files.len > max_queued_jobs) return error.TooManyJobs;
+    // A retried reset must not queue files that have been printed since.
+    if (reset and keyed_request and c.hasPostKeys(client_ids.?)) return buildResponse(c, alloc);
     var set_ready = false;
     var queued_count: usize = 0;
     {
@@ -2961,6 +2977,57 @@ test "post_job allocation failures preserve the complete existing queue" {
             try testing.expectEqual(@as(usize, 2), ctx.jobs.items.len);
             try testing.expectEqualStrings("one.gcode", ctx.jobs.items[0].filename);
             try testing.expectEqualStrings("two.gcode", ctx.jobs.items[1].filename);
+        }
+    }.run, .{});
+}
+
+test "handlePostJob: a retried keyed reset queues nothing again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = try JobQueueCtx.init(testing.allocator, testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    const reset = try mkParams(a, "{\"filenames\":[\"a.gcode\",\"b.gcode\"],\"reset\":true,\"_idempotency_key\":\"op\"}");
+    _ = try handlePostJob(&ctx, reset, a);
+    // The first file was printed before the client retried.
+    var printed = ctx.jobs.orderedRemove(0);
+    printed.deinit(testing.allocator);
+    const retried = try handlePostJob(&ctx, reset, a);
+    const jobs = retried.object.get("queued_jobs").?.array.items;
+    try testing.expectEqual(@as(usize, 1), jobs.len);
+    try testing.expectEqualStrings("b.gcode", jobs[0].object.get("filename").?.string);
+    // Another key, or body ids, still replaces the queue.
+    for ([_][]const u8{ "\"_idempotency_key\":\"next\"", "\"job_ids\":[\"op:0:a.gcode\"]", "\"job_ids\":[\"op:0:a.gcode\"]" }) |keys| {
+        const result = try handlePostJob(&ctx, try mkParams(a, try a.print("{{\"filenames\":[\"a.gcode\"],\"reset\":true,{s}}}", .{keys})), a);
+        try testing.expectEqualStrings("a.gcode", result.object.get("queued_jobs").?.array.items[0].object.get("filename").?.string);
+    }
+}
+
+test "fuzz hasPostKeys: agrees with a search of the ledger" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var bus: NotifyBus = undefined;
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var ctx = try JobQueueCtx.init(testing.allocator, testing.io, mem.dataStore(), &bus);
+            defer ctx.deinit();
+            const names = [_][]const u8{ "a", "b", "c", "d" };
+            const used = smith.valueRangeAtMostWithHash(u8, 0, 15, 0);
+            const asked = smith.valueRangeAtMostWithHash(u8, 0, 15, 1);
+            var keys: [4][]const u8 = undefined;
+            var len: usize = 0;
+            for (names, 0..) |name, i| {
+                const bit = @as(u8, 1) << @intCast(i);
+                if (used & bit != 0) try ctx.post_keys.append(testing.allocator, try testing.allocator.dupe(u8, name));
+                if (asked & bit != 0) {
+                    keys[len] = name;
+                    len += 1;
+                }
+            }
+            try testing.expectEqual(asked & ~used == 0, ctx.hasPostKeys(keys[0..len]));
         }
     }.run, .{});
 }
