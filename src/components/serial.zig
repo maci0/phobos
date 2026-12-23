@@ -20,23 +20,24 @@ pub const read_timeout_ds: u8 = 10;
 pub const Serial = struct {
     io: Io,
     file: std.Io.File,
+    /// False for a regular file, whose reads never wait.
+    tty: bool,
 
     pub fn open(io: Io, path: []const u8, baud: u32) !Serial {
         const speed = try baudToSpeed(baud);
         const file = try Dir.cwd().openFile(io, path, .{ .mode = .read_write });
-        configureRaw(file.handle, speed);
-        return .{ .io = io, .file = file };
+        return .{ .io = io, .file = file, .tty = configureRaw(file.handle, speed) };
     }
 
-    /// Best-effort raw 8N1 configuration. Returns without configuring when
+    /// Best-effort raw 8N1 configuration. Returns false without configuring when
     /// the fd is not a terminal (e.g. a regular file in tests) or termios is
     /// unavailable; the tcgetattr failure is logged at debug so a real
     /// device that silently keeps cooked settings is diagnosable, while
     /// regular-file test paths stay quiet in normal logs.
-    fn configureRaw(handle: std.posix.fd_t, spd: std.posix.speed_t) void {
+    fn configureRaw(handle: std.posix.fd_t, spd: std.posix.speed_t) bool {
         var t = std.posix.tcgetattr(handle) catch |err| {
             std.log.debug("serial termios not configured (not a tty?): {s}", .{@errorName(err)});
-            return;
+            return false;
         };
         t.iflag = .{};
         t.oflag = .{};
@@ -59,6 +60,7 @@ pub const Serial = struct {
         t.cc[@backingInt(std.posix.V.MIN)] = 0;
         t.cc[@backingInt(std.posix.V.TIME)] = read_timeout_ds;
         std.posix.tcsetattr(handle, .NOW, t) catch |err| std.log.warn("serial termios raw-mode setup failed: {s}", .{@errorName(err)});
+        return true;
     }
 
     /// Map a numeric rate to its termios constant. `B0` (hang up) is excluded.
@@ -165,6 +167,7 @@ test "Serial: open/write then reopen/read round-trips bytes" {
         defer s.close();
         var buf: [64]u8 = undefined;
         const n = try s.readSome(&buf);
+        try testing.expect(!s.tty);
         try testing.expectEqualStrings("{\"on\":true}", buf[0..n]);
     }
 }

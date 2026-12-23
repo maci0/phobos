@@ -33,7 +33,6 @@ const max_macros = 64;
 const default_confirmed_macros = "RESTART\nFIRMWARE_RESTART";
 const max_heaters = 32;
 const reconnect_delay: Io.Duration = .fromSeconds(2);
-const serial_timeout: Io.Duration = .fromMilliseconds(100);
 const write_timeout: Io.Duration = .fromSeconds(2);
 const initialize_timeout = 10;
 const initialize_attempts = 10;
@@ -85,6 +84,9 @@ pub const PanelDue = struct {
     klippy: ?*Klippy.KlippyCtx = null,
     files: ?*Files.FileCtx = null,
     bound: bool = false,
+    /// A worker's canceled request can fail with another error, which uses up
+    /// the cancellation, so the loops check this as well.
+    stopping: std.atomic.Value(bool) = .init(false),
     output: Io.Queue([]u8) = .init(&.{}),
     output_buffer: [queue_capacity][]u8 = undefined,
     gcodes: Io.Queue(Work) = .init(&.{}),
@@ -191,6 +193,7 @@ pub const PanelDue = struct {
 
     pub fn deinit(self: *PanelDue) void {
         const io = self.io orelse return;
+        self.stopping.store(true, .release);
         self.output.close(io);
         self.gcodes.close(io);
         // `cancel` joins each worker before the queues are drained below;
@@ -625,6 +628,7 @@ pub const PanelDue = struct {
                 .initialize => {},
                 .script => |script| self.gpa.free(script),
             };
+            if (self.stopping.load(.acquire)) return;
             if (self.core.?.run(io, takeInitialization, .{self})) {
                 self.initializeWithRetries() catch |err| {
                     if (err == error.Canceled) return;
@@ -756,12 +760,16 @@ pub const PanelDue = struct {
 
     fn serialLoop(self: *PanelDue) void {
         const io = self.io.?;
-        while (true) {
+        var logged: ?anyerror = null;
+        while (!self.stopping.load(.acquire)) {
             var serial = Serial.open(io, self.serial_path.?, self.baud) catch |err| {
-                std.log.warn("PanelDue serial open failed for {s}: {}", .{ self.serial_path.?, err });
+                if (logged == null or logged.? != err) std.log.warn("PanelDue serial open failed for {s}: {}", .{ self.serial_path.?, err });
+                logged = err;
                 io.sleep(reconnect_delay, .awake) catch return;
                 continue;
             };
+            logged = null;
+            self.core.?.run(io, startSession, .{self});
             self.serialSession(&serial) catch |err| {
                 if (err == error.Canceled) {
                     serial.close();
@@ -770,14 +778,34 @@ pub const PanelDue = struct {
                 std.log.warn("PanelDue serial: {}", .{err});
             };
             serial.close();
-            self.core.?.run(io, resetSerial, .{self});
             io.sleep(reconnect_delay, .awake) catch return;
         }
     }
 
-    fn resetSerial(self: *PanelDue) void {
+    /// Core held. Responses queued while no panel was attached are stale.
+    fn startSession(self: *PanelDue) void {
         self.initialized = false;
+        var stale: [1][]u8 = undefined;
+        while ((self.output.getUncancelable(self.io.?, &stale, 0) catch 0) != 0) self.gpa.free(stale[0]);
     }
+
+    /// Sends queued responses until the port fails or the queue closes.
+    const Writer = struct {
+        due: *PanelDue,
+        serial: *Serial,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *Writer) void {
+            while (self.due.output.getOne(self.due.io.?)) |bytes| {
+                defer self.due.gpa.free(bytes);
+                self.serial.writeTimeout(bytes, .{ .duration = .{ .raw = write_timeout, .clock = .awake } }) catch |err| {
+                    if (err != error.Canceled) std.log.warn("PanelDue serial write: {}", .{err});
+                    self.failed.store(true, .release);
+                    return;
+                };
+            } else |_| {}
+        }
+    };
 
     fn takeEmergency(self: *PanelDue) bool {
         const emergency = self.emergency_stop;
@@ -793,17 +821,16 @@ pub const PanelDue = struct {
         var emergency_match: u32 = 0;
         var has_emergency = false;
         var bytes: [1024]u8 = undefined;
+        var writer: Writer = .{ .due = self, .serial = serial };
+        var writing = try io.concurrent(Writer.run, .{&writer});
+        defer writing.cancel(io);
         while (true) {
-            var pending: [1][]u8 = undefined;
-            if (try self.output.get(io, &pending, 0) > 0) {
-                defer self.gpa.free(pending[0]);
-                try serial.writeTimeout(pending[0], .{ .duration = .{ .raw = write_timeout, .clock = .awake } });
-            }
-            const count = serial.readSomeTimeout(&bytes, .{ .duration = .{ .raw = serial_timeout, .clock = .awake } }) catch |err| switch (err) {
-                error.Timeout => continue,
-                else => return err,
-            };
-            if (count == 0) return error.EndOfStream;
+            // Returns at least once a second, which bounds how late a failed
+            // write ends the session.
+            const count = try serial.readSome(&bytes);
+            if (self.stopping.load(.acquire)) return error.Canceled;
+            if (writer.failed.load(.acquire)) return error.WriteFailed;
+            if (count == 0 and !serial.tty) return error.EndOfStream;
             for (bytes[0..count]) |byte| {
                 if (byte == '\n') {
                     if (discard and !has_emergency) {
@@ -1323,6 +1350,36 @@ test "PanelDue allocation failures free queued scripts and responses" {
             try h.due.beep(try json(arena.allocator(), "{\"frequency\":440,\"duration\":0.25}"));
         }
     }.run, .{});
+}
+
+test "PanelDue drops stale responses on connect and reopens after an unplug" {
+    const Pty = @import("../testutil/pty.zig").Pty;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try @import("../testutil/tmp_path.zig").path(&path_buf, &tmp, "panel");
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &.{});
+    defer h.deinit();
+    h.due.serial_path = path;
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+    for (0..2) |_| {
+        var pty = try Pty.init(io);
+        defer pty.deinit();
+        tmp.dir.deleteFile(io, "panel") catch |err| if (err != error.FileNotFound) return err;
+        // Queued while no panel is attached.
+        if (h.due.serial_worker == null) h.core.run(io, PanelDue.onState, .{ &h.due, Klippy.State.disconnected });
+        try tmp.dir.symLink(io, pty.path(), "panel", .{});
+        try h.due.start();
+        var response: [2048]u8 = undefined;
+        var n: usize = 0;
+        try pty.writeTimeout("M408 S1\n", timeout);
+        while (n < response.len and !std.mem.endsWith(u8, response[0..n], "\r\n")) n += try pty.readSomeTimeout(response[n..], timeout);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        try testing.expectEqualStrings("/macros", get(try json(arena.allocator(), response[0..n]), "dir").string);
+    }
 }
 
 test "PanelDue answers the next line after an emergency stop that failed" {
