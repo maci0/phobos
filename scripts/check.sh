@@ -100,7 +100,7 @@ if command -v sha256sum >/dev/null 2>&1; then
     sha256_check() { sha256sum --check "$@"; }
 elif command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
-    sha256_check() { shasum -a 256 --check - "$@"; }
+    sha256_check() { shasum -a 256 --check "$@"; }
 else
     fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum — the SQLite hash step needs it."
 fi
