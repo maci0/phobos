@@ -8,8 +8,9 @@ Explicit HTTP URLs continue to use the URL adapter. A missing output URL
 cannot perform a switch. GPIO, generic HTTP, Tasmota and Shelly keep their
 existing activation behavior.
 
-An invalid `[power]` or `[button]` section logs a warning and stops loading at
-that section. The server and the devices read before it keep working.
+An invalid `[power]` or `[button]` section logs a warning and is skipped; the
+server and the other sections keep working. An unsupported power `type` also stops
+the `[power]` sections after it from loading.
 
 **Review the target, initial state, timers, bound services and queue hooks
 before activating a driver.** Initial states can switch real equipment at
@@ -70,9 +71,7 @@ state_timeout: 2
 `bound_service` and `on_when_upload_queued` options are accepted. Bound service
 names lose a trailing `.service` and duplicate names run once per transition.
 Startup validates bindings before applying initial power states and logs an
-invalid one; the server keeps running. A section with an invalid option is logged
-and skipped. An unsupported `type` logs a warning and stops loading at that
-section.
+invalid one; the server keeps running.
 
 At startup GPIO lines and RF transmitters are switched to `initial_state`, or off
 when it is not set. Network, Klipper and MQTT devices report `init` until their
