@@ -858,9 +858,10 @@ fn arrayParam(alloc: std.mem.Allocator, s: []const u8) !std.json.Value {
     return .{ .array = arr };
 }
 
-/// Read the next non-ping frame from a client (auto-replies to pings).
 const DataFrame = struct { opcode: Opcode, data: []u8 };
 
+/// Read the next non-ping frame from a client (auto-replies to pings).
+/// Caller frees `data` with `c.alloc`.
 fn nextDataFrame(c: *WsTestConn) anyerror!DataFrame {
     c.read_deadline = .fromNow(c.io, .{ .raw = .fromSeconds(c.read_timeout_secs), .clock = .awake });
     defer c.read_deadline = null;
