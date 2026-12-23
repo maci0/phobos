@@ -17,9 +17,8 @@
 //!
 //! COMMANDS. git runs only when `io` is set and the source has a `repo_path`:
 //! refresh and `status?refresh=true` run `git fetch origin --prune`; a single
-//! update runs fetch and `git reset --hard origin/<branch>`; recover and
-//! rollback run the `git reset`/`clean`/`checkout` steps documented at their
-//! handlers. apt-get and pip lines go only to an installed `shell` runner; the
+//! update runs the steps of `updateRepo`; recover and rollback run the `git
+//! reset`/`clean`/`checkout` steps documented at their handlers. apt-get and pip lines go only to an installed `shell` runner; the
 //! daemon installs none, so system and requirements updates are refused with
 //! error.NoPackageProvider. Each handler emits Moonraker's
 //! `notify_update_response` lines and returns the bare "ok" ack. Tests fetch
@@ -279,8 +278,11 @@ fn autoRefreshThread(ctx: *UpdateCtx) void {
 
 /// Kill bound for a local git command, in seconds (Moonraker `_run_git_cmd`).
 const git_local_timeout_s = 20;
-/// Kill bound for `git fetch`, in seconds; the command runs outside Core.
+/// Kill bound for a refresh `git fetch`, in seconds; the command runs outside Core.
 pub const git_fetch_timeout_s = 60;
+/// Kill bound for one git step of an update (Moonraker GIT_ASYNC_TIMEOUT). A
+/// slow link needs more than a refresh gets to transfer a large update.
+const git_update_timeout_s = 300;
 /// Cap on the stdout and on the stderr bytes one git command may buffer.
 const git_output_limit = 512 * 1024;
 
@@ -403,6 +405,27 @@ fn gitRefSafe(ref: []const u8) bool {
     for (ref) |c| if (c <= ' ' or c == ':' or c == '~' or c == '^') return false;
     if (std.mem.find(u8, ref, "..") != null) return false;
     return true;
+}
+
+/// The checked-out branch, null for a detached HEAD. Reads the full ref because
+/// a release tag can share the branch name.
+fn currentBranch(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ctx: ?*const UpdateCtx) ?[]const u8 {
+    const ref = gitOutput(io, alloc, repo_path, &.{ "symbolic-ref", "-q", "HEAD" }, ctx) orelse return null;
+    return std.mem.cutPrefix(u8, ref, "refs/heads/");
+}
+
+/// Whether `ancestor` is reachable from `descendant`. Null when either commit is
+/// unknown or git failed.
+fn gitIsAncestor(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ancestor: []const u8, descendant: []const u8, ctx: ?*const UpdateCtx) ?bool {
+    const result = gitRun(io, alloc, repo_path, &.{ "merge-base", "--is-ancestor", ancestor, descendant }, git_local_timeout_s, ctx) catch return null;
+    alloc.free(result.stdout);
+    alloc.free(result.stderr);
+    if (result.term != .exited) return null;
+    return switch (result.term.exited) {
+        0 => true,
+        1 => false,
+        else => null,
+    };
 }
 
 /// Run `git reset --hard <ref>` in a repo. Destructive: overwrites local
@@ -1173,9 +1196,8 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
     emitResponse(ctx, a, notification);
 }
 
-/// Run a single-target update for `app`. With io and a repo_path, a git_repo
-/// source runs `git fetch origin --prune` then `git reset --hard
-/// origin/<branch>`; either failing is error.GitFailed. The system source runs
+/// Run a single-target update for `app`: `updateRepo` for a git source with io
+/// and a repo_path, a release install for web and zip. The system source runs
 /// apt-get through `shell`, and a source with `requirements` runs pip. A
 /// failure after the start line sends Moonraker's "Error updating <app>: <err>"
 /// completion line.
@@ -1189,7 +1211,7 @@ fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerro
 
     notifyLine(ctx, alloc, app, proc_id, false, "Updating {s}...", .{app});
     updateSource(ctx, alloc, src) catch |err| {
-        notifyLine(ctx, alloc, app, proc_id, true, "Error updating {s}: {s}", .{ app, @errorName(err) });
+        notifyLine(ctx, alloc, app, proc_id, true, "Error updating {s}: {s}", .{ app, failureText(ctx, alloc, err) });
         return err;
     };
     notifyLine(ctx, alloc, app, proc_id, true, "{s} update finished", .{app});
@@ -1211,20 +1233,7 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         defer ctx.commands.unlock(ctx.clock_io);
         if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
         if (src.type == .git_repo and src.repo_path.len > 0) {
-            if (ctx.io) |io| {
-                const previous = gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx) orelse return error.GitFailed;
-                defer alloc.free(previous);
-                const dirty = gitOutput(io, alloc, src.repo_path, &.{ "status", "--porcelain" }, ctx);
-                defer if (dirty) |bytes| alloc.free(bytes);
-                notifyLine(ctx, alloc, src.name, 0, false, "Fetching {s}...", .{src.name});
-                try updateGit(ctx, alloc, src.repo_path, &.{ "fetch", "origin", "--prune" });
-                const ref = try alloc.print("origin/{s}", .{src.branch});
-                defer alloc.free(ref);
-                try updateGit(ctx, alloc, src.repo_path, &.{ "reset", "--hard", ref });
-                const current = gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx) orelse return error.GitFailed;
-                defer alloc.free(current);
-                changed = !std.mem.eql(u8, previous, current) or (dirty != null and dirty.?.len > 0);
-            }
+            if (ctx.io) |io| changed = try updateRepo(ctx, alloc, io, src);
         }
         if (src.type == .web or src.type == .zip) {
             const io = ctx.io orelse return error.IoUnavailable;
@@ -1242,6 +1251,34 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         try updatePackages(ctx, alloc, src);
     }
     if (changed) try restartServices(ctx, alloc, src);
+}
+
+const invalid_repo = "Update aborted, repo not valid";
+
+/// GitDeploy.update: refuse a detached, diverged or modified repository, fetch,
+/// then move the checked-out branch to its upstream commit. A remote whose
+/// history was rewritten is followed with a hard reset. Returns whether
+/// HEAD moved. `alloc` is a request arena.
+fn updateRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, io: std.Io, src: Source) !bool {
+    const path = src.repo_path;
+    const branch = currentBranch(io, alloc, path, ctx) orelse return gitFailed(ctx, invalid_repo);
+    const remote_ref = try alloc.print("refs/remotes/origin/{s}", .{branch});
+    const previous = gitOutput(io, alloc, path, &.{ "rev-parse", "HEAD" }, ctx) orelse return error.GitFailed;
+    const version = gitOutput(io, alloc, path, &describe_head, ctx) orelse return error.GitFailed;
+    if (gitIsAncestor(io, alloc, path, previous, remote_ref, ctx) == false) return gitFailed(ctx, invalid_repo);
+    if (std.mem.endsWith(u8, version, "-dirty")) return gitFailed(ctx, "Update aborted, repo has been modified");
+    notifyLine(ctx, alloc, src.name, 0, false, "Fetching {s}...", .{src.name});
+    try updateGit(ctx, alloc, path, &.{ "fetch", "origin", "--prune" });
+    const upstream = gitOutput(io, alloc, path, &.{ "rev-parse", "--verify", remote_ref }, ctx) orelse
+        return gitFailed(ctx, try alloc.print("origin has no branch {s}", .{branch}));
+    if (std.mem.eql(u8, upstream, previous)) return false;
+    if (gitIsAncestor(io, alloc, path, previous, upstream, ctx) orelse return error.GitFailed) {
+        try updateGit(ctx, alloc, path, &.{ "merge", "--ff-only", upstream });
+    } else {
+        notifyLine(ctx, alloc, src.name, 0, false, "Repo has diverged, attempting git reset", .{});
+        try updateGit(ctx, alloc, path, &.{ "reset", "--hard", upstream });
+    }
+    return true;
 }
 
 fn saveNetCache(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, release: net_update.Release, version: []const u8) !void {
@@ -1364,12 +1401,19 @@ fn restartServices(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void
     }
 }
 
+/// Run one git step of an update, storing its output as the failure text when it
+/// fails.
 fn updateGit(ctx: *UpdateCtx, alloc: std.mem.Allocator, path: []const u8, argv: []const []const u8) !void {
-    const result = try gitRun(ctx.io orelse return error.IoUnavailable, alloc, path, argv, git_fetch_timeout_s, ctx);
+    const result = try gitRun(ctx.io orelse return error.IoUnavailable, alloc, path, argv, git_update_timeout_s, ctx);
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     if (result.term == .exited and result.term.exited == 0) return;
-    const detail = if (result.stderr.len != 0) result.stderr else result.stdout;
+    return gitFailed(ctx, if (result.stderr.len != 0) result.stderr else result.stdout);
+}
+
+/// Store `detail` as the failure text of the running operation and return
+/// error.GitFailed.
+fn gitFailed(ctx: *UpdateCtx, detail: []const u8) error{ OutOfMemory, GitFailed } {
     // Cut on a code-point boundary: a byte cap inside a multi-byte sequence
     // would store invalid UTF-8 that later JSON encoding rejects/mangles.
     const copy = try ctx.gpa.dupe(u8, unicode_case.truncateUtf8(detail, 32768));
@@ -1378,6 +1422,16 @@ fn updateGit(ctx: *UpdateCtx, alloc: std.mem.Allocator, path: []const u8, argv: 
     if (ctx.git_failure) |old| ctx.gpa.free(old);
     ctx.git_failure = copy;
     return error.GitFailed;
+}
+
+/// The text a completion line gives for `err`: the stored git failure, or the
+/// error name.
+fn failureText(ctx: *UpdateCtx, alloc: std.mem.Allocator, err: anyerror) []const u8 {
+    if (err == error.GitFailed) if (ctx.copyGitFailure(alloc) catch null) |detail| {
+        const trimmed = std.mem.trim(u8, detail, &std.ascii.whitespace);
+        if (trimmed.len > 0 and std.unicode.utf8ValidateSlice(trimmed)) return trimmed;
+    };
+    return @errorName(err);
 }
 
 /// apt-get for the system source, then pip for a source with `requirements`.
@@ -1491,7 +1545,7 @@ fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Va
     for (ctx.sources) |src| {
         notifyLine(ctx, alloc, "full", proc_id, false, "Updating {s}...", .{src.name});
         updateSource(ctx, alloc, src) catch |err| {
-            notifyLine(ctx, alloc, "full", proc_id, true, "Error updating {s}: {s}", .{ src.name, @errorName(err) });
+            notifyLine(ctx, alloc, "full", proc_id, true, "Error updating {s}: {s}", .{ src.name, failureText(ctx, alloc, err) });
             return err;
         };
     }
@@ -2531,6 +2585,17 @@ const TestRepo = struct {
         return .{ .tmp = tmp, .path = path };
     }
 
+    /// A clone of `upstream` whose `main` is reset to `commit`.
+    fn cloneAt(upstream: *const TestRepo, commit: []const u8) !TestRepo {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        errdefer testing.allocator.free(path);
+        try testing.expect(gitCheck(testing.io, testing.allocator, path, &.{ "clone", "-q", upstream.path, "." }, null));
+        try testing.expect(gitCheck(testing.io, testing.allocator, path, &.{ "reset", "-q", "--hard", commit }, null));
+        return .{ .tmp = tmp, .path = path };
+    }
+
     fn deinit(self: *TestRepo) void {
         self.tmp.cleanup();
         testing.allocator.free(self.path);
@@ -3042,8 +3107,14 @@ test "full update applies the Git source in a local fixture" {
     try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked", .data = "original" });
     try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "add", "tracked" }, null));
     try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "tracked" }, null));
-    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked", .data = "modified" });
-    const sources = [_]Source{.{ .name = "fixture", .type = .git_repo, .repo_path = repo.path, .branch = "main", .managed_services = &.{"klipper"} }};
+    // The clone starts one commit behind its origin.
+    const base = gitOutput(testing.io, testing.allocator, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
+    defer testing.allocator.free(base);
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked", .data = "updated" });
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-am", "updated" }, null));
+    var clone = try TestRepo.cloneAt(&repo, base);
+    defer clone.deinit();
+    const sources = [_]Source{.{ .name = "fixture", .type = .git_repo, .repo_path = clone.path, .branch = "main", .managed_services = &.{"klipper"} }};
     var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io };
     defer ctx.deinit();
     ctx.compatibility = .forge_x;
@@ -3055,11 +3126,77 @@ test "full update applies the Git source in a local fixture" {
     defer arena_state.deinit();
     try testing.expectEqualStrings("ok", (try handleFull(&ctx, .null, arena_state.allocator())).string);
     var bytes: [32]u8 = undefined;
-    const data = try repo.tmp.dir.readFile(testing.io, "tracked", &bytes);
-    try testing.expectEqualStrings("original", data);
+    const data = try clone.tmp.dir.readFile(testing.io, "tracked", &bytes);
+    try testing.expectEqualStrings("updated", data);
     try testing.expectEqual(@as(usize, 1), restarted.calls);
     _ = try handleFull(&ctx, .null, arena_state.allocator());
     try testing.expectEqual(@as(usize, 1), restarted.calls);
+}
+
+test "an update refuses a modified, detached or diverged repository and keeps its content" {
+    var origin = try TestRepo.init();
+    defer origin.deinit();
+    try origin.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked", .data = "original" });
+    try testing.expect(gitCheck(testing.io, testing.allocator, origin.path, &.{ "add", "tracked" }, null));
+    try testCommit(origin.path, "tracked");
+    var repo = try TestRepo.cloneAt(&origin, "HEAD");
+    defer repo.deinit();
+    try testCommit(origin.path, "upstream");
+    const sources = [_]Source{.{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main" }};
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io };
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked", .data = "local edit" });
+    try testing.expectError(error.GitFailed, handleUpdateMoonraker(&ctx, .null, a));
+    try testing.expectEqualStrings("Update aborted, repo has been modified", (try ctx.copyGitFailure(a)).?);
+    var bytes: [32]u8 = undefined;
+    try testing.expectEqualStrings("local edit", try repo.tmp.dir.readFile(testing.io, "tracked", &bytes));
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "checkout", "-q", "--", "." }, null));
+
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "checkout", "-q", "--detach" }, null));
+    try testing.expectError(error.GitFailed, handleUpdateMoonraker(&ctx, .null, a));
+    try testing.expectEqualStrings(invalid_repo, (try ctx.copyGitFailure(a)).?);
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "checkout", "-q", "main" }, null));
+
+    try testCommit(repo.path, "local only");
+    const local = gitOutput(testing.io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
+    try testing.expectError(error.GitFailed, handleUpdateMoonraker(&ctx, .null, a));
+    try testing.expectEqualStrings(invalid_repo, (try ctx.copyGitFailure(a)).?);
+    try testing.expectEqualStrings(local, gitOutput(testing.io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?);
+}
+
+test "an update follows a rewritten upstream and refuses to overwrite untracked files" {
+    var origin = try TestRepo.init();
+    defer origin.deinit();
+    const base = gitOutput(testing.io, testing.allocator, origin.path, &.{ "rev-parse", "HEAD" }, null).?;
+    defer testing.allocator.free(base);
+    try testCommit(origin.path, "replaced");
+    var repo = try TestRepo.cloneAt(&origin, "HEAD");
+    defer repo.deinit();
+    try testing.expect(gitCheck(testing.io, testing.allocator, origin.path, &.{ "reset", "-q", "--hard", base }, null));
+    try testCommit(origin.path, "rewritten");
+    const sources = [_]Source{.{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main" }};
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io };
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = [_][]const u8{ "rev-parse", "HEAD" };
+    _ = try handleUpdateMoonraker(&ctx, .null, a);
+    try testing.expectEqualStrings(gitOutput(testing.io, a, origin.path, &head, null).?, gitOutput(testing.io, a, repo.path, &head, null).?);
+
+    // The new upstream commit adds a file that exists here untracked.
+    try origin.tmp.dir.writeFile(testing.io, .{ .sub_path = "local.cfg", .data = "upstream" });
+    try testing.expect(gitCheck(testing.io, testing.allocator, origin.path, &.{ "add", "local.cfg" }, null));
+    try testCommit(origin.path, "adds a file");
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "local.cfg", .data = "mine" });
+    try testing.expectError(error.GitFailed, handleUpdateMoonraker(&ctx, .null, a));
+    try testing.expect(std.mem.find(u8, (try ctx.copyGitFailure(a)).?, "local.cfg") != null);
+    var bytes: [32]u8 = undefined;
+    try testing.expectEqualStrings("mine", try repo.tmp.dir.readFile(testing.io, "local.cfg", &bytes));
 }
 
 test "source services parse explicit choices and disabled defaults" {
@@ -3344,21 +3481,24 @@ test "update failures send Moonraker's completion lines" {
     defer repo.deinit();
     var sources = [_]Source{
         .{ .name = "system", .type = .system },
-        // origin/missing does not exist, so the reset after the fetch fails.
-        .{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "missing", .rollback_ref = "missing" },
+        .{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main", .rollback_ref = "missing" },
         .{ .name = "client", .type = .zip, .repo_path = repo.path },
     };
     var dummy: u8 = 0;
     var ctx: UpdateCtx = .{ .clock_io = io, .gpa = testing.allocator, .sources = &sources, .bus = &bus, .io = io, .shell = Rec.failShell, .shell_ctx = &dummy };
+    defer ctx.deinit();
 
     try testing.expectError(error.ShellFailed, handleUpdateSystem(&ctx, .null, a));
     var l = try rec.line(a, 0);
     try testing.expectEqualStrings("Error updating system: ShellFailed", l[0]);
     try testing.expect(l[1]);
 
+    // The line carries git's own message for a remote that cannot be fetched.
+    try testing.expect(gitCheck(io, testing.allocator, repo.path, &.{ "remote", "set-url", "origin", "/nonexistent/origin" }, null));
     try testing.expectError(error.GitFailed, handleUpdateMoonraker(&ctx, .null, a));
     l = try rec.line(a, 0);
-    try testing.expectEqualStrings("Error updating moonraker: GitFailed", l[0]);
+    try testing.expect(std.mem.startsWith(u8, l[0], "Error updating moonraker: "));
+    try testing.expect(std.mem.find(u8, l[0], "/nonexistent/origin") != null);
     try testing.expect(l[1]);
     try testing.expect(!ctx.busy.load(.monotonic));
 

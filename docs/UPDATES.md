@@ -11,6 +11,13 @@ Successful Git or ZIP changes, recovery and rollback restart managed services th
 the machine provider after releasing the command mutex. An unchanged Git update
 does not restart services. Provider failures reach the update caller.
 
+A Git update follows Moonraker's checks. It refuses a detached HEAD, local
+commits that `origin/<branch>` lacks, and modified tracked files, leaving the
+checkout as it is. Otherwise it fetches and fast-forwards the checked-out branch;
+a remote whose history was rewritten is followed with a hard reset. An untracked
+file that the update would overwrite stops it. Each Git step may take 300 seconds,
+a refresh fetch 60. The completion line carries Git's message.
+
 Git status starts from Moonraker's cached `update_manager` database record when
 one exists. Phobos never rewrites that record, so for a readable repository the
 branch, versions, hashes, dirty and detached state and the commits-behind list
