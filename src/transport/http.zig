@@ -642,7 +642,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             .websocket => |key| {
                 // /klippysocket is the bridge; any other path is the client
                 // socket. The session consumes the connection.
-                serveUpgrade(srv, &req, key orelse "", path, creds, headers, alloc, stream, &wbuf);
+                serveUpgrade(srv, &req, key, path, creds, headers, alloc, stream, &wbuf);
                 return;
             },
             .other, .none => {},
@@ -975,7 +975,7 @@ test "accessLine matches Moonraker's access-log text" {
 fn serveUpgrade(
     srv: *Server,
     req: *std.http.Server.Request,
-    key: []const u8,
+    client_key: ?[]const u8,
     path: []const u8,
     creds: HttpCreds,
     headers: []const std.http.Header,
@@ -998,6 +998,11 @@ fn serveUpgrade(
             r.respond(b, .{ .status = status, .extra_headers = h, .keep_alive = false }) catch {};
         }
     }.f;
+    const key = client_key orelse return refuse(req, alloc, headers, .bad_request, "Sec-WebSocket-Key missing");
+    if (!webSocketVersionSupported(req)) {
+        const with_version = std.mem.concat(alloc, std.http.Header, &.{ headers, &.{.{ .name = "Sec-WebSocket-Version", .value = "13" }} }) catch headers;
+        return refuse(req, alloc, with_version, .upgrade_required, "Unsupported WebSocket version");
+    }
     if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, true)) return refuse(req, alloc, headers, .forbidden, "Cross origin websockets not allowed");
     const conns = srv.conns orelse return refuse(req, alloc, headers, .bad_request, "WebSocket unsupported");
     if (std.mem.eql(u8, path, "/klippysocket")) {
@@ -1041,6 +1046,15 @@ fn serveUpgrade(
         .extensions = srv.extensions_ctx,
     };
     ws.serveWebSocket(&ws_srv, &web_socket, conn);
+}
+
+/// Version 13 is RFC 6455, the only framing implemented here.
+fn webSocketVersionSupported(req: *const std.http.Server.Request) bool {
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-version")) return std.mem.eql(u8, h.value, "13");
+    }
+    return false;
 }
 
 /// Keep authentication and registry insertion ordered with logout handlers.
@@ -3172,6 +3186,8 @@ test "WebSocket upgrades check the origin and the bridge requires auth" {
     const upgrade = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
     var buf: [1024]u8 = undefined;
 
+    try std.testing.expectEqualStrings("HTTP/1.1 400 Bad Request", try rawStatusLine(ts.io, ts.port(), "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n", &buf));
+    try std.testing.expectEqualStrings("HTTP/1.1 426 Upgrade Required", try rawStatusLine(ts.io, ts.port(), "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n", &buf));
     try std.testing.expectEqualStrings("HTTP/1.1 403 Forbidden", try rawStatusLine(ts.io, ts.port(), "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://evil.example\r\n" ++ upgrade ++ "\r\n", &buf));
     var req_buf: [512]u8 = undefined;
     const same = try std.mem.print(&req_buf, "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\n" ++ upgrade ++ "\r\n", .{ ts.port(), ts.port() });
