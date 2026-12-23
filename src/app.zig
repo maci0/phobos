@@ -1688,6 +1688,12 @@ pub const App = struct {
                     };
                     if (store_size_raw <= 0 or store_size_raw > sensor_component.max_store_size) return error.InvalidValue;
                     const store_size: usize = @intCast(store_size_raw);
+                    // sensor.py skips a sensor whose `qos` is not 0, 1 or 2.
+                    const qos = cfg.getInt(sect, "qos") catch |err| if (err == error.NoOption) @as(i64, 0) else -1;
+                    if (qos < 0 or qos > 2) {
+                        std.log.warn("failed to add sensor '{s}': qos must be 0, 1 or 2", .{sname});
+                        continue;
+                    }
                     _ = self.sensor_ctx.addSensor(sname, .{
                         .type = cfg.get(sect, "type") orelse "mqtt",
                         .name = cfg.get(sect, "name"),
@@ -2432,7 +2438,7 @@ pub const SensorMqttBridge = struct {
             std.log.warn("sensor topics not subscribed: {}", .{err});
             return;
         };
-        for (topics) |topic| app.mqtt_ctx.subscribeTopicLive(topic, null);
+        for (topics) |t| app.mqtt_ctx.subscribeTopicLive(t.topic, t.qos);
         const drivers = app.core.run(io, copyPowerTopics, .{ self, arena.allocator() }) catch |err| {
             std.log.warn("power topics not subscribed: {}", .{err});
             return;
@@ -2440,6 +2446,8 @@ pub const SensorMqttBridge = struct {
         for (drivers) |d| app.mqtt_ctx.subscribeTopicLive(d.topic, d.qos);
     }
 
+    /// A null `qos` selects `[mqtt] default_qos`, as a configured 0 does
+    /// (mqtt.py `qos or self.qos`).
     const Topic = struct { topic: []const u8, qos: ?u2 };
     fn copyPowerTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![]Topic {
         var topics: std.ArrayList(Topic) = .empty;
@@ -2447,18 +2455,30 @@ pub const SensorMqttBridge = struct {
         while (it.next()) |dev| {
             const d = dev.driver orelse continue;
             if (d.kind != .mqtt) continue;
-            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, d.opt("state_topic").?), .qos = if (d.opt("qos")) |q| try std.fmt.parseInt(u2, q, 10) else null });
+            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, d.opt("state_topic").?), .qos = subscriptionQos(if (d.opt("qos")) |q| try std.fmt.parseInt(i64, q, 10) else null) });
         }
         return topics.toOwnedSlice(alloc);
     }
 
-    fn copyTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![][]const u8 {
-        var topics: std.ArrayList([]const u8) = .empty;
-        var it = self.app.sensor_ctx.sensors.valueIterator();
-        while (it.next()) |s| {
-            if (s.state_topic) |topic| try topics.append(alloc, try alloc.dupe(u8, topic));
+    fn copyTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![]Topic {
+        var topics: std.ArrayList(Topic) = .empty;
+        var it = self.app.sensor_ctx.sensors.iterator();
+        while (it.next()) |entry| {
+            const topic = entry.value_ptr.*.state_topic orelse continue;
+            const section = try alloc.print("sensor {s}", .{entry.key_ptr.*});
+            const qos: ?i64 = if (self.app.cfg) |cfg| cfg.getInt(section, "qos") catch null else null;
+            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, topic), .qos = subscriptionQos(qos) });
         }
         return topics.toOwnedSlice(alloc);
+    }
+
+    /// `configured` was range-checked when its section was read.
+    fn subscriptionQos(configured: ?i64) ?u2 {
+        return switch (configured orelse 0) {
+            1 => 1,
+            2 => 2,
+            else => null,
+        };
     }
 };
 
@@ -3688,6 +3708,65 @@ test "registerKlipperRoots adds config_examples and docs when those directories 
     app.registerKlipperRoots("/no/such/klipper");
     app.registerKlipperRoots("/no/such/klipper/../etc");
     try std.testing.expectEqual(@as(usize, 5), app.file_roots.len);
+}
+
+test "MQTT subscriptions use the qos of their sensor and power sections" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_buf: [64]u8 = undefined;
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data =
+        \\[sensor two]
+        \\type: mqtt
+        \\state_topic: s/2
+        \\qos: 2
+        \\[sensor zero]
+        \\type: mqtt
+        \\state_topic: s/0
+        \\qos: 0
+        \\[sensor unset]
+        \\type: mqtt
+        \\state_topic: s/-
+        \\[sensor bad]
+        \\type: mqtt
+        \\state_topic: s/3
+        \\qos: 3
+        \\[power plug]
+        \\type: mqtt
+        \\enable_native_driver: true
+        \\command_topic: p/c
+        \\command_payload: {command}
+        \\state_topic: p/1
+        \\qos: 1
+        \\
+    });
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    try app.setConfig(io, cfg_path);
+    var bridge: SensorMqttBridge = .{ .app = &app };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const topics = try bridge.copyTopics(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 3), topics.len);
+    for (topics) |t| try std.testing.expectEqual(@as(?u2, if (std.mem.eql(u8, t.topic, "s/2")) 2 else null), t.qos);
+    const power = try bridge.copyPowerTopics(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), power.len);
+    try std.testing.expectEqual(@as(?u2, 1), power[0].qos);
+}
+
+test "fuzz subscriptionQos: only 1 and 2 override the default" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var bytes: [8]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            for ([_]i64{ @bitCast(bytes), bytes[0] % 4 }) |value| {
+                const expected: ?u2 = if (value == 1 or value == 2) @intCast(value) else null;
+                try std.testing.expectEqual(expected, SensorMqttBridge.subscriptionQos(value));
+            }
+        }
+    }.run, .{});
 }
 
 test "file roots held by a request stay valid while Klippy adds and moves roots" {
