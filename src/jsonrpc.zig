@@ -135,6 +135,7 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.Forbidden => .{ .forbidden, "Forbidden" },
         // file_manager.py _handle_operation_check.
         error.FileInUse => .{ .forbidden, "File currently in use" },
+        error.SourceNotRemoved => .{ .internal_server_error, "The copy is complete, but the source could not be removed" },
         error.NotFound => .{ .not_found, "Not Found" },
         // file_manager.py get_file_metadata.
         error.MetadataNotAvailable => .{ .not_found, try alloc.print("Metadata not available for <{s}>", .{paramStr(params, "filename")}) },
@@ -1363,6 +1364,10 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(@as(i64, 500), unknown.rpc_code);
     // A missing namespace param does not crash the message builder.
     try std.testing.expectEqualStrings("Namespace  not found", (try errorReply(error.UnknownDbNamespace, .null, a)).message);
+
+    const kept = try errorReply(error.SourceNotRemoved, .null, a);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, kept.status);
+    try std.testing.expectEqualStrings("The copy is complete, but the source could not be removed", kept.message);
 
     // Moonraker's ServerError texts for service, log, power and WLED requests.
     const params = try std.json.parseFromSliceLeaky(std.json.Value, a,

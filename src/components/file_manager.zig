@@ -1434,25 +1434,31 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     return info;
 }
 
-/// Move between filesystems. The source is removed only after the whole copy
-/// succeeded; a failed directory copy is discarded. Call under Core, which is
-/// released during the copy.
+/// Move between filesystems. A copy that fails is discarded. The source is
+/// removed only after the whole copy succeeded, and from then on the copy stays:
+/// a removal that fails or is canceled may already have deleted part of the
+/// source. Call under Core, which is released during the copy.
 fn moveByCopy(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, source: Resolved, target: Resolved, source_parent: Resolved.Parent, target_parent: Resolved.Parent, kind: StatKind) !void {
-    if (kind != .dir) {
+    if (kind == .dir) {
+        if (try resolvedKind(io, alloc, target) != .missing) return error.InvalidParams;
+        errdefer target_parent.dir.deleteTree(io, target_parent.name) catch |cleanup|
+            std.log.warn("partial copy {s} left behind: {s}", .{ target.rel, @errorName(cleanup) });
+        try ctx.outsideCore(io, copyTree, .{ io, alloc, source, target });
+        try ctx.checkInUse(source, true);
+    } else {
         var staged = try ctx.outsideCore(io, Resolved.stageCopy, .{ source, io, alloc, target });
         defer staged.deinit(io);
         // Printing may have started during the copy.
         try ctx.checkInUse(source, false);
         try ctx.checkInUse(target, false);
         try staged.publish(io);
-        return source_parent.dir.deleteFile(io, source_parent.name);
     }
-    if (try resolvedKind(io, alloc, target) != .missing) return error.InvalidParams;
-    errdefer target_parent.dir.deleteTree(io, target_parent.name) catch |cleanup|
-        std.log.warn("partial copy {s} left behind: {s}", .{ target.rel, @errorName(cleanup) });
-    try ctx.outsideCore(io, copyTree, .{ io, alloc, source, target });
-    try ctx.checkInUse(source, true);
-    try source_parent.dir.deleteTree(io, source_parent.name);
+    const removed = if (kind == .dir) source_parent.dir.deleteTree(io, source_parent.name) else source_parent.dir.deleteFile(io, source_parent.name);
+    removed catch |err| {
+        if (err == error.Canceled) return err;
+        std.log.warn("moved {s} but could not remove it: {s}", .{ source.abs, @errorName(err) });
+        return error.SourceNotRemoved;
+    };
 }
 
 fn resolvedKind(io: std.Io, alloc: std.mem.Allocator, path: Resolved) !StatKind {
@@ -3327,6 +3333,61 @@ test "handleMove: a move between filesystems copies, then removes the source" {
     try testing.expectError(error.InvalidParams, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/looped\",\"dest\":\"config/looped\"}"), a));
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/looped/c.gcode"));
     try testing.expectEqual(StatKind.missing, tr.exists("config/looped"));
+}
+
+test "handleMove: a source that cannot be removed leaves the whole copy" {
+    const Fault = struct {
+        var after: usize = undefined;
+        var injected: ?Dir.DeleteFileError = undefined;
+
+        fn rename(userdata: ?*anyopaque, old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Dir.RenameError!void {
+            for ([_][]const u8{ "tree", "single.gcode" }) |name| if (std.mem.eql(u8, old_name, name)) return error.CrossDevice;
+            return testing.io.vtable.dirRename(userdata, old_dir, old_name, new_dir, new_name);
+        }
+
+        /// Fails once after `after` deletions, as a cancellation does.
+        fn deleteFile(userdata: ?*anyopaque, dir: Dir, name: []const u8) Dir.DeleteFileError!void {
+            if (after == 0) if (injected) |err| {
+                injected = null;
+                return err;
+            };
+            try testing.io.vtable.dirDeleteFile(userdata, dir, name);
+            after -|= 1;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.dirRename = Fault.rename;
+    vtable.dirDeleteFile = Fault.deleteFile;
+    for ([_]struct { Dir.DeleteFileError, anyerror }{ .{ error.AccessDenied, error.SourceNotRemoved }, .{ error.Canceled, error.Canceled } }) |case| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tr = try TestRoots.init(a);
+        defer tr.deinit();
+        const names = [_][]const u8{ "a.gcode", "b.gcode", "sub/c.gcode", "sub/d.gcode" };
+        for (names) |name| try tr.writeFile(try std.Io.Dir.path.join(a, &.{ "gcodes/tree", name }), name);
+        try tr.writeFile("gcodes/single.gcode", "G28\n");
+        var c = tr.ctx();
+        defer c.deinit();
+        c.io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+
+        Fault.after = 2;
+        Fault.injected = case[0];
+        try testing.expectError(case[1], handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"config/tree\"}"), a));
+        try testing.expectEqual(null, Fault.injected);
+        var left: usize = 0;
+        for (names) |name| {
+            if (tr.exists(try std.Io.Dir.path.join(a, &.{ "gcodes/tree", name })) == .file) left += 1;
+            try testing.expectEqualStrings(name, try tr.tmp.dir.readFileAlloc(tr.io, try std.Io.Dir.path.join(a, &.{ "config/tree", name }), a, .limited(32)));
+        }
+        try testing.expectEqual(names.len - 2, left);
+
+        Fault.after = 0;
+        Fault.injected = case[0];
+        try testing.expectError(case[1], handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/single.gcode\",\"dest\":\"config/single.gcode\"}"), a));
+        try testing.expectEqualStrings("G28\n", try tr.tmp.dir.readFileAlloc(tr.io, "config/single.gcode", a, .limited(32)));
+        try testing.expectEqual(StatKind.file, tr.exists("gcodes/single.gcode"));
+    }
 }
 
 test "handleCopy: source == destination is rejected (no self-truncation)" {

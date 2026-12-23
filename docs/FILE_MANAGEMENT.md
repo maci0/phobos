@@ -58,7 +58,9 @@ omitted; canonical file aliases deduplicate. Escaping links are rejected for
 explicit selections and omitted while listing a selected directory.
 
 Listings, metadata parsing, copies and archives run outside Core. Moves, copies
-and archives run one at a time. The source list is
+and archives run one at a time. A move between filesystems copies first and then
+deletes the source. When the copy fails it is discarded; once it is complete it
+stays, and a source that cannot be removed answers 500. The archive source list is
 bounded to 4096 files, 1 MiB of retained paths and 65536 examined directory
 entries; ZIP64 extents are rejected. Failed requests preserve an existing
 destination and remove the temporary file. The loaded-file guard is checked
