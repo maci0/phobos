@@ -15,7 +15,7 @@
 //!
 //! `job_state.zig` reports print_stats transitions through `onJobStateChanged`,
 //! which adds and finishes jobs. notify_history_changed is emitted when a job
-//! is added, finished or deleted.
+//! is added or finished.
 //!
 //! Job record shape (matches history.py PrinterJob / _prep_requested_job):
 //!   job_id, filename, status, start_time, end_time, print_duration,
@@ -1206,7 +1206,8 @@ pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
     return handleGetJob(ctx, params, alloc);
 }
 
-/// DELETE /server/history/job — delete by uid or all=true
+/// DELETE /server/history/job: delete by uid or all=true. Moonraker sends no
+/// notification for this.
 pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
     // An in-progress job is live aggregate state, not deletable history:
@@ -1222,21 +1223,10 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
 
     if (all) {
         const all_jobs = try loadAllJobs(c, alloc);
-        // Prepped shapes are captured before deleting so notifications
-        // carry full data; the records themselves go in ONE bulk delete
-        // (one transaction / namespace save) instead of one store
-        // round-trip per job. A failed bulk delete is reported, never
-        // listed as deleted.
         try deleted.ensureTotalCapacity(all_jobs.len);
-        var prepped_jobs: std.ArrayList(std.json.Value) = .empty;
-        defer prepped_jobs.deinit(alloc);
-        try prepped_jobs.ensureTotalCapacity(alloc, all_jobs.len);
-        for (all_jobs) |je| {
-            try prepped_jobs.append(alloc, try prepJob(c, alloc, je.val, je.key));
-            try deleted.append(.{ .string = je.key });
-        }
+        for (all_jobs) |je| try deleted.append(.{ .string = je.key });
+        // One bulk delete. A failure is reported, never listed as deleted.
         try c.store.deleteAllHistoryJobs(alloc);
-        for (prepped_jobs.items) |prepped| emitHistoryChanged(c, alloc, "deleted", prepped);
     } else {
         const uid_raw = ((try webreq.optional([]const u8, params, "uid"))) orelse return error.InvalidParams;
         const job_id_int = std.fmt.parseInt(u64, uid_raw, 16) catch return error.InvalidParams;
@@ -1244,19 +1234,11 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
         const job_id_tmp = std.mem.print(&id_buf, "{X:0>6}", .{job_id_int}) catch return error.InvalidParams;
         const job_id = try alloc.dupe(u8, job_id_tmp);
 
-        // Capture the prepped job before deleting.
-        const val = c.store.getItem(alloc, ns_history, job_id) catch |err| switch (err) {
-            ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return error.NotFound,
-            else => return err,
-        };
-        const job_to_emit: ?std.json.Value = if (val) |v| try prepJob(c, alloc, v, job_id) else null;
-
         _ = c.store.deleteItem(alloc, ns_history, job_id) catch |err| switch (err) {
             ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return error.NotFound,
             else => return err,
         };
         try deleted.append(.{ .string = job_id });
-        if (job_to_emit) |job| emitHistoryChanged(c, alloc, "deleted", job);
     }
 
     var obj: std.json.ObjectMap = .empty;
