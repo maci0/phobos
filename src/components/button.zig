@@ -114,7 +114,8 @@ pub const ButtonCtx = struct {
     }
 
     fn configureButton(self: *ButtonCtx, cfg: *const Config, section: []const u8) !void {
-        const name = section["button ".len..];
+        // button.py names a button after the last word of its section.
+        const name = section[std.mem.findScalarLast(u8, section, ' ').? + 1 ..];
         if (name.len == 0 or self.buttons.contains(name)) return error.InvalidButton;
         if (self.buttons.count() >= max_buttons) return error.InvalidButton;
         const press = cfg.get(section, "on_press");
@@ -348,7 +349,7 @@ test "button templates dispatch methods, persist user data and debounce GPIO edg
     };
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[button test]\npin: !gpiochip0/gpio23\nminimum_event_time: 0.1\non_press:\n {% do user_data.__setitem__('count', user_data.count|default(0) + 1) %}\n {% do call_method('test.action', device='psu') %}\non_release:\n {% do user_data.__setitem__('released', event.pressed) %}\n");
+    try cfg.parseString("[button front test]\npin: !gpiochip0/gpio23\nminimum_event_time: 0.1\non_press:\n {% do user_data.__setitem__('count', user_data.count|default(0) + 1) %}\n {% do call_method('test.action', device='psu') %}\non_release:\n {% do user_data.__setitem__('released', event.pressed) %}\n");
     var ctx = ButtonCtx.init(std.testing.allocator, null);
     defer ctx.deinit();
     try ctx.configure(&cfg);
