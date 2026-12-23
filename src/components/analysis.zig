@@ -220,7 +220,8 @@ pub const AnalysisCtx = struct {
     runner: ?Runner = null,
     timeout: Io.Duration = default_estimator_timeout,
     command_mutex: Io.Mutex = .init,
-    version_checked: bool = false,
+    /// Released after `ready` and the version buffer reach their final value.
+    version_checked: std.atomic.Value(bool) = .init(false),
     ready: bool = false,
     version_buf: [max_version_bytes]u8 = undefined,
     version_len: usize = 0,
@@ -261,7 +262,7 @@ pub const AnalysisCtx = struct {
     /// Configure before serving requests. The embedding owns the runner context.
     pub fn setRunner(self: *AnalysisCtx, runner: ?Runner) void {
         self.runner = runner;
-        self.version_checked = false;
+        self.version_checked.store(false, .release);
         self.ready = false;
         self.version_len = 0;
     }
@@ -341,16 +342,16 @@ fn versionToken(text: []const u8) ?[]const u8 {
 
 fn ensureReady(ctx: *AnalysisCtx, io: Io, alloc: std.mem.Allocator) !bool {
     if (ctx.runner == null or ctx.estimator_path.len == 0) return false;
-    if (ctx.version_checked) return ctx.ready;
+    if (ctx.version_checked.load(.acquire)) return ctx.ready;
     const output = runCommand(ctx, io, alloc, &.{ ctx.estimator_path, "--version" }, probe_timeout) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => {
-            ctx.version_checked = true;
+            ctx.version_checked.store(true, .release);
             return false;
         },
     };
     defer alloc.free(output);
-    ctx.version_checked = true;
+    defer ctx.version_checked.store(true, .release);
     const prefix = "klipper_estimator ";
     if (!std.mem.startsWith(u8, output, prefix)) return false;
     const version = versionToken(output[prefix.len..]) orelse return false;
@@ -537,9 +538,13 @@ fn hasDotDot(path: []const u8) bool {
 pub fn handleStatus(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *AnalysisCtx = @ptrCast(@alignCast(ctx_ptr));
     const aio = ctx.io;
-    if (aio) |io| try ctx.begin(io);
-    defer if (aio) |io| ctx.end(io);
-    if (aio) |io| _ = try ensureReady(ctx, io, alloc);
+    // Only the first probe needs the command lock, which a running estimate
+    // can hold for the whole estimator timeout.
+    if (aio) |io| if (!ctx.version_checked.load(.acquire)) {
+        try ctx.begin(io);
+        defer ctx.end(io);
+        _ = try ensureReady(ctx, io, alloc);
+    };
     const exec: []const u8 = if (ctx.estimator_path.len == 0) "unknown" else std.Io.Dir.path.basename(ctx.estimator_path);
     const cfg_exists = if (aio) |io| exists: {
         const path = configPath(ctx, alloc, null) catch break :exists false;
@@ -803,6 +808,33 @@ test "analysis injected runner detects readiness and version" {
     const status = try handleStatus(&ctx, .null, arena.allocator());
     try testing.expect(status.object.get("estimator_ready").?.bool);
     try testing.expectEqualStrings("v0.4.0", status.object.get("estimator_version").?.string);
+}
+
+test "analysis status answers while a command holds the estimator" {
+    const Backend = struct {
+        fn run(_: *anyopaque, _: Io, alloc: std.mem.Allocator, _: []const []const u8) ![]u8 {
+            return alloc.dupe(u8, "klipper_estimator v0.4.0\n");
+        }
+    };
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dummy: u8 = 0;
+    var ctx: AnalysisCtx = .{ .io = io, .estimator_path = "/injected/klipper_estimator" };
+    ctx.setRunner(.{ .context = &dummy, .run = Backend.run });
+    _ = try handleStatus(&ctx, .null, arena.allocator());
+    try ctx.command_mutex.lock(io);
+    defer ctx.command_mutex.unlock(io);
+    const Outcome = union(enum) { status: anyerror!std.json.Value, expired: Io.Cancelable!void };
+    var outcomes: [2]Outcome = undefined;
+    var tasks: Io.Select(Outcome) = .init(io, &outcomes);
+    defer tasks.cancelDiscard();
+    try tasks.concurrent(.status, handleStatus, .{ @as(*anyopaque, &ctx), .null, arena.allocator() });
+    try tasks.concurrent(.expired, Io.sleep, .{ io, Io.Duration.fromSeconds(5), .awake });
+    switch (try tasks.await()) {
+        .expired => return error.StatusBlocked,
+        .status => |result| try testing.expectEqualStrings("v0.4.0", (try result).object.get("estimator_version").?.string),
+    }
 }
 
 const fixture_script =
