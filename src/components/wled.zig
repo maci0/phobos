@@ -30,7 +30,6 @@
 //! Strip-specific requests return a not-found error.
 
 const std = @import("std");
-const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const Core = @import("../server/core.zig").Core;
@@ -406,24 +405,13 @@ pub const WledCtx = struct {
         }
     }
 
-    /// Map keys in `alloc`, in name order: hash order depends on insertion
-    /// history, so a seeded run would not replay (DST).
-    fn sortedNames(self: *WledCtx, alloc: std.mem.Allocator) ![][]const u8 {
-        var names: std.ArrayList([]const u8) = .empty;
-        errdefer names.deinit(alloc);
-        var it = self.strips.keyIterator();
-        while (it.next()) |name| try names.append(alloc, name.*);
-        sort_strings.sort(names.items);
-        return names.toOwnedSlice(alloc);
-    }
-
     /// One initialization pass. Core must be held when wired. Failed strips
     /// retain their error and are retried by the startup worker.
     pub fn applyInitialStates(self: *WledCtx) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const names = self.sortedNames(a) catch return;
+        const names = power.sortedKeys(a, self.strips) catch return;
         for (names) |name| {
             if (self.init_stop.isSet()) return;
             const strip = self.findStrip(name) orelse continue;
@@ -699,7 +687,7 @@ fn processKeyed(
 pub fn handleStrips(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *WledCtx = @ptrCast(@alignCast(ctx_ptr));
     var strips_obj: std.json.ObjectMap = .empty;
-    const names = try ctx.sortedNames(alloc);
+    const names = try power.sortedKeys(alloc, ctx.strips);
     defer alloc.free(names);
     for (names) |name| {
         const s = ctx.strips.getPtr(name).?;

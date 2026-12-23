@@ -218,6 +218,17 @@ pub fn requestWithRetry(gpa: std.mem.Allocator, io: std.Io, method: std.http.Met
     return deviceRequestHeaders(gpa, io, method, url, payload, headers, http_timeout, body, status);
 }
 
+/// The keys of a string map in name order; the caller frees the slice only.
+/// Hash order would make side effects depend on insertion history instead
+/// of the seed (DST). Also serves WLED strips.
+pub fn sortedKeys(alloc: std.mem.Allocator, map: anytype) ![][]const u8 {
+    const names = try alloc.alloc([]const u8, map.count());
+    var it = map.keyIterator();
+    for (names) |*name| name.* = it.next().?.*;
+    sort_strings.sort(names);
+    return names;
+}
+
 // --- Device types (matches power.py dev_types) ---
 
 /// The static text for `state`, or null when no power device may report it.
@@ -613,7 +624,7 @@ pub const PowerCtx = struct {
     /// Run every due action. One failing device does not hold back the rest;
     /// the first error is returned.
     fn runDue(self: *PowerCtx, now_seconds: f64, alloc: std.mem.Allocator) !void {
-        const names = try self.sortedNames(alloc);
+        const names = try sortedKeys(alloc, self.devices);
         defer alloc.free(names);
         var failure: ?anyerror = null;
         for (names) |name| self.runDevice(name, now_seconds, alloc) catch |err| {
@@ -626,18 +637,6 @@ pub const PowerCtx = struct {
     /// Do not repeat a failed action at once.
     fn retryLater(self: *PowerCtx, name: []const u8) void {
         if (self.findDevice(name)) |dev| dev.retry_at = self.now() + retry_interval;
-    }
-
-    /// Map keys, which live as long as the context; the caller frees the slice.
-    /// Hash order would make side effects depend on insertion history instead
-    /// of the seed (DST).
-    fn sortedNames(self: *PowerCtx, alloc: std.mem.Allocator) ![][]const u8 {
-        var names: std.ArrayList([]const u8) = .empty;
-        errdefer names.deinit(alloc);
-        var it = self.devices.keyIterator();
-        while (it.next()) |name| try names.append(alloc, name.*);
-        sort_strings.sort(names.items);
-        return names.toOwnedSlice(alloc);
     }
 
     fn runDevice(self: *PowerCtx, name: []const u8, now_seconds: f64, alloc: std.mem.Allocator) !void {
@@ -842,7 +841,7 @@ pub const PowerCtx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const alloc = arena.allocator();
-        const names = self.sortedNames(alloc) catch |err| {
+        const names = sortedKeys(alloc, self.devices) catch |err| {
             std.log.warn("power initial states not applied: {}", .{err});
             return;
         };
@@ -1439,7 +1438,7 @@ pub fn canonicalAction(text: []const u8, actions: []const []const u8) ?[]const u
 pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     var arr: std.json.Array = .init(alloc);
-    for (try ctx.sortedNames(alloc)) |name| {
+    for (try sortedKeys(alloc, ctx.devices)) |name| {
         try arr.append(try buildDeviceInfo(alloc, ctx.devices.getPtr(name).?));
     }
     var obj: std.json.ObjectMap = .empty;
@@ -3248,6 +3247,32 @@ test "the timer worker runs at most max_running devices at once" {
     try tasks.await(io);
     var it = ctx.devices.valueIterator();
     while (it.next()) |dev| try testing.expectEqualStrings("on", dev.state);
+}
+
+test "sortedKeys returns every key in byte order and survives allocation failure" {
+    var map = std.StringHashMap(u8).init(testing.allocator);
+    defer map.deinit();
+    for ([_][]const u8{ "b", "aa", "\xff", "", "a" }) |key| try map.put(key, 0);
+    const keys = try sortedKeys(testing.allocator, map);
+    defer testing.allocator.free(keys);
+    for ([_][]const u8{ "", "a", "aa", "b", "\xff" }, keys) |want, got| try testing.expectEqualStrings(want, got);
+    try testing.expectError(error.OutOfMemory, sortedKeys(testing.failing_allocator, map));
+}
+
+test "fuzz sortedKeys: ordered and complete" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var bytes: [48]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            var map = std.StringHashMap(void).init(testing.allocator);
+            defer map.deinit();
+            for (0..bytes.len / 3) |i| try map.put(bytes[i * 3 ..][0 .. 1 + bytes[i * 3] % 3], {});
+            const keys = try sortedKeys(testing.allocator, map);
+            defer testing.allocator.free(keys);
+            try testing.expectEqual(map.count(), keys.len);
+            for (keys[1..], keys[0 .. keys.len - 1]) |next, previous| try testing.expect(std.mem.lessThan(u8, previous, next));
+        }
+    }.run, .{});
 }
 
 test "fuzz canonicalAction: returns a listed action or null" {
