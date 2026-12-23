@@ -26,33 +26,29 @@ before handing control to print macros. Metadata and print handling run after
 publication, so a later failure does not restore the previous file. See
 [Forge-X compatibility](api/FORGE_X.md).
 
-Embedded `thumbnail begin` PNG blocks are decoded into
-`<gcode directory>/.thumbs/<gcode stem>-<width>x<height>.png`. Metadata returns
-`width`, `height`, decoded `size` and `relative_path`; `server.files.thumbnails`
-returns `thumbnail_path` relative to the gcodes root. Clients download those
-paths through `/server/files/gcodes/...`, with `image/png` content type. Deleting
-or moving a G-code file removes its images; the next metadata request for the
-moved file stores them again. Invalid
-base64, size mismatches and non-positive dimensions are omitted.
+Embedded `thumbnail` (PNG) and `thumbnail_JPG` blocks are decoded into
+`<gcode directory>/.thumbs/<gcode stem>-<width>x<height>.<png|jpg>`. Metadata
+returns `width`, `height`, decoded `size` and `relative_path`;
+`server.files.thumbnails` returns `thumbnail_path` relative to the gcodes root.
+Clients download those paths through `/server/files/gcodes/...`. Deleting or
+moving a G-code file removes its images; the next metadata request for the moved
+file stores them again. Invalid base64, size mismatches and zero dimensions are
+omitted. Moonraker also converts QOI blocks and adds a 32x32 image; phobos has no
+image codec and does neither.
 
-Metadata parsing and image decoding use a per-file scratch arena backed by the
-stable file-manager allocator. Only result fields reach the request arena and
-metadata cache. Thumbnail bytes stay on disk rather than in cached JSON.
+G-code metadata uses Moonraker's slicer rules (`gcode_metadata.zig`): the slicer
+named in the header selects which comments fill each field, and a field that
+slicer does not write is absent. Files are read at both ends, 256 KiB each, and
+the start is extended to 1 MiB when a thumbnail block would be cut. Moonraker
+reads 1 MiB at each end. Lists over 100 entries and strings over 10 KiB omit
+their field and add `{field, message}` to `parsing_errors`. The estimated time
+must be a comment at the start of its line, which skips the unresolved templates
+in OrcaSlicer's embedded settings. `print_start_time` and `job_id` are null, and
+`file_processors` is empty because phobos runs no processors.
 
-`filament_weights` lists per-filament grams from `; filament used [g] =` up to
-`;` or the line end (PrusaSlicer forks except BambuStudio) or from Simplify3D's
-`;Filament weight = [...]`. Past 100 entries the field is omitted and
-`parsing_errors` gets `{field, message}` with Moonraker's text; a Simplify3D
-`filament_weight_total` fails with it, since Moonraker sums that list. Phobos
-extracts no filament name, type, color, tool or printer-profile field, so the
-10 KiB string limit never applies.
-
-`object_height` takes, in order, a header height declaration (`; max_z_height:`
-and similar), the largest `;LAYER_CHANGE` `;Z:` value, the largest
-`;BEFORE_LAYER_CHANGE` Z comment, then the largest `G1 Z` move.
-
-Print-time metadata reads standalone estimate comments in the G-code header or
-footer. This skips unresolved estimates in OrcaSlicer's embedded settings.
+Parsing and image decoding use a per-file scratch arena backed by the stable
+file-manager allocator. Only result fields reach the request arena and metadata
+cache. Thumbnail bytes stay on disk rather than in cached JSON.
 
 `server.files.zip` writes an atomic ZIP32 archive, with DEFLATE by default and
 stored entries when `store_only` is true. Entries retain the root prefix, CRC32

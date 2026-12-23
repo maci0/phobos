@@ -113,7 +113,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "server.files.metadata": (
         S_PARTIAL,
-        "Extracts slicer, scalar print fields, filament_weights (PrusaSlicer forks and Simplify3D) and thumbnails. Filament names, types and colors, referenced tools and printer profile strings are not extracted, so parsing_errors reports only the 100-entry filament_weights limit.",
+        "Extracts every Moonraker slicer field, start and end bytes and PNG or JPG thumbnails from the first and last 256 KiB. print_start_time and job_id stay null, file_processors stays empty, QOI thumbnails are skipped and no 32x32 thumbnail is generated. See docs/FILE_MANAGEMENT.md.",
     ),
     "component:analysis": (
         S_PARTIAL,

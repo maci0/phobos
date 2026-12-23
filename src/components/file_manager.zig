@@ -1534,10 +1534,8 @@ pub fn handleMetadata(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     return value;
 }
 
-/// Build the metadata record with stat-derived fields plus deep gcode-parsed
-/// fields (slicer, layer_height, estimated_time, filament_total, thumbnails,
-/// temperatures). Reads the first 256 KiB of the file to extract comment-header
-/// metadata via `gcode_metadata.parse`. `st` is the open file's stat.
+/// Build the metadata record: file stat, then the fields `gcode_metadata` finds
+/// in the first and last part of the file. `st` is the open file's stat.
 /// Transient reads use gpa; only the returned JSON survives in response_alloc.
 fn buildMetadata(io: std.Io, gpa: std.mem.Allocator, response_alloc: std.mem.Allocator, file: std.Io.File, st: std.Io.File.Stat, resolved: Resolved) !std.json.Value {
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -1550,73 +1548,41 @@ fn buildMetadata(io: std.Io, gpa: std.mem.Allocator, response_alloc: std.mem.All
     try obj.put(alloc, "print_start_time", .null);
     try obj.put(alloc, "job_id", .null);
     try obj.put(alloc, "filename", .{ .string = resolved.rel });
+    try obj.put(alloc, "file_processors", .{ .array = .init(alloc) });
 
-    // Deep gcode header parsing: read up to 256 KiB of the file header
-    // to extract slicer info, layer count, estimated time, filament usage,
-    // temperatures, layer height, and embedded thumbnails. Real
-    // PrusaSlicer/Orca/Bambu files carry their config block at the end, so
-    // also scan the footer for est-time/filament/height/temps.
-    const header_text = try readFileHeader(io, alloc, file, st.size);
-    const footer_text = try readFileFooter(io, alloc, file, st.size);
-    const meta = gcode_metadata.parseFull(alloc, header_text, footer_text);
-
-    try obj.put(alloc, "slicer", .{ .string = meta.slicer orelse "Unknown" });
-    if (meta.slicer != null) {
-        if (meta.slicer_version) |v| try obj.put(alloc, "slicer_version", .{ .string = v });
+    const header = try readMetadataHeader(io, alloc, file, st.size);
+    const footer = if (st.size <= header.len) header else try readWindow(io, alloc, file, st.size -| metadata_window_bytes, metadata_window_bytes);
+    const parsed = try gcode_metadata.parse(alloc, header, footer, st.size);
+    inline for (@typeInfo(gcode_metadata.Metadata).@"struct".field_names) |name| {
+        if (@field(parsed.metadata, name)) |value| try obj.put(alloc, name, try metadataValue(alloc, value));
     }
-    if (meta.layer_count) |lc| try obj.put(alloc, "layer_count", .{ .integer = lc });
-    if (meta.estimated_time) |et| try obj.put(alloc, "estimated_time", .{ .float = et });
-    if (meta.filament_total) |ft| try obj.put(alloc, "filament_total", .{ .float = ft });
-    // Moonraker's regex_find_floats raises past 100 matches; the field is
-    // then omitted and named in parsing_errors. Simplify3D derives its total
-    // from the same list, so that field fails first.
+    try obj.put(alloc, "thumbnails", try thumbnailsJson(io, alloc, resolved, parsed.thumbnails));
     var parsing_errors: std.json.Array = .init(alloc);
-    var weights: std.json.Array = .init(alloc);
-    var weights_count: usize = 0;
-    if (meta.filament_weights) |text| {
-        var tokens: gcode_metadata.FloatTokens = .{ .text = text };
-        while (tokens.next()) |w| {
-            weights_count += 1;
-            // Python would emit Infinity, which is not JSON.
-            if (weights_count <= max_metadata_list_len and std.math.isFinite(w)) try weights.append(.{ .float = w });
-        }
+    for (parsed.errors) |failure| {
+        var entry: std.json.ObjectMap = .empty;
+        try entry.put(alloc, "field", .{ .string = failure.field });
+        try entry.put(alloc, "message", .{ .string = failure.message });
+        try parsing_errors.append(.{ .object = entry });
     }
-    const weights_error: ?[]const u8 = if (weights_count > max_metadata_list_len)
-        try alloc.print("Parsed value contains too many elements. Detected Count: {d}, Max Allowed: {d}", .{ weights_count, max_metadata_list_len })
-    else
-        null;
-    const total_from_weights = meta.slicer != null and std.mem.eql(u8, meta.slicer.?, "Simplify3D");
-    if (weights_error != null and total_from_weights) {
-        try parsing_errors.append(try metadataError(alloc, "filament_weight_total", weights_error.?));
-    } else if (meta.filament_weight_total) |fw| try obj.put(alloc, "filament_weight_total", .{ .float = fw });
-    if (weights_error) |msg| {
-        try parsing_errors.append(try metadataError(alloc, "filament_weights", msg));
-    } else if (weights.items.len > 0) try obj.put(alloc, "filament_weights", .{ .array = weights });
-    if (meta.first_layer_extr_temp) |t| try obj.put(alloc, "first_layer_extr_temp", .{ .float = t });
-    if (meta.first_layer_bed_temp) |t| try obj.put(alloc, "first_layer_bed_temp", .{ .float = t });
-    if (meta.layer_height) |lh| try obj.put(alloc, "layer_height", .{ .float = lh });
-    if (meta.object_height) |oh| try obj.put(alloc, "object_height", .{ .float = oh });
-    if (meta.nozzle_diameter) |nd| try obj.put(alloc, "nozzle_diameter", .{ .float = nd });
-    try obj.put(alloc, "thumbnails", try thumbnailsJson(io, alloc, resolved, meta.thumbnails));
-    // Moonraker's string-length limit covers fields this parser does not
-    // extract, so only the list limit above can add entries.
     try obj.put(alloc, "parsing_errors", .{ .array = parsing_errors });
 
     return jv.deepCopy(response_alloc, .{ .object = obj });
 }
 
-/// Moonraker's MAX_FIELD_CONTAINER_LENGTH for parsed metadata lists.
-const max_metadata_list_len = 100;
-
-/// One `parsing_errors` entry: `{field, message}`.
-fn metadataError(alloc: std.mem.Allocator, field: []const u8, message: []const u8) !std.json.Value {
-    var entry: std.json.ObjectMap = .empty;
-    try entry.put(alloc, "field", .{ .string = field });
-    try entry.put(alloc, "message", .{ .string = message });
-    return .{ .object = entry };
+fn metadataValue(alloc: std.mem.Allocator, value: anytype) !std.json.Value {
+    return switch (@TypeOf(value)) {
+        i64 => .{ .integer = value },
+        f64 => .{ .float = value },
+        []const u8 => .{ .string = value },
+        else => blk: {
+            var list: std.json.Array = try .initCapacity(alloc, value.len);
+            for (value) |item| list.appendAssumeCapacity(try metadataValue(alloc, item));
+            break :blk .{ .array = list };
+        },
+    };
 }
 
-/// Persist embedded PNGs; the returned paths and JSON belong to alloc. An image
+/// Persist embedded images; the returned paths and JSON belong to alloc. An image
 /// that cannot be stored (full or read-only filesystem) is left out.
 fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbnails: []const gcode_metadata.Thumbnail) !std.json.Value {
     var thumbs: std.json.Array = try .initCapacity(alloc, thumbnails.len);
@@ -1625,11 +1591,11 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
         // Inner block: `defer` at loop-body level runs only at function
         // exit, holding one fd per thumbnail until thumbnailsJson returns.
         {
-            if (t.width <= 0 or t.height <= 0 or t.size != t.data.len) continue;
+            if (t.width <= 0 or t.height <= 0) continue;
             const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
             const image = try alloc.alloc(u8, size);
             std.base64.standard.Decoder.decode(image, t.data) catch continue;
-            const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.png", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height });
+            const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.{s}", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height, t.extension });
             const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
             storeThumbnail(io, alloc, .{ .root = gcode.root, .rel = image_rel, .abs = "" }, image) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled, error.Forbidden => return err,
@@ -1678,9 +1644,9 @@ fn removeThumbnailsIn(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved) !vo
     for (names.items) |name| try dir.deleteFile(io, name);
 }
 
-/// True for `<stem>-<width>x<height>.png`, the name `thumbnailsJson` stores.
+/// True for `<stem>-<width>x<height>.<png|jpg>`, the name `thumbnailsJson` stores.
 fn isThumbnailOf(name: []const u8, stem: []const u8) bool {
-    if (!std.mem.startsWith(u8, name, stem) or !std.mem.endsWith(u8, name, ".png")) return false;
+    if (!std.mem.startsWith(u8, name, stem) or !(std.mem.endsWith(u8, name, ".png") or std.mem.endsWith(u8, name, ".jpg"))) return false;
     if (name.len < stem.len + "-1x1.png".len or name[stem.len] != '-') return false;
     const size = name[stem.len + 1 .. name.len - ".png".len];
     const x = std.mem.findScalar(u8, size, 'x') orelse return false;
@@ -1718,28 +1684,25 @@ fn fileHolds(io: std.Io, dir: Dir, name: []const u8, bytes: []const u8) !bool {
     return true;
 }
 
-/// Read the first max_bytes of a file of `size` bytes into `alloc`-owned
-/// memory. Returns an error if the file cannot be read (best-effort enrichment).
-const header_max_bytes = 256 * 1024;
-const footer_max_bytes = 32 * 1024;
+/// Bytes parsed at each end of a G-code file. Moonraker reads 1 MiB; slicer
+/// headers and config blocks fit in this, except large embedded thumbnails.
+const metadata_window_bytes = 256 * 1024;
+const max_metadata_header_bytes = 1024 * 1024;
 
-fn readFileHeader(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, size: u64) ![]u8 {
-    const buf = try alloc.alloc(u8, @intCast(@min(size, header_max_bytes)));
-    errdefer alloc.free(buf);
-    const got = try file.readPositionalAll(io, buf, 0);
-    return alloc.realloc(buf, got);
+/// The first window, longer when it would cut a thumbnail block.
+fn readMetadataHeader(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, size: u64) ![]u8 {
+    const header = try readWindow(io, alloc, file, 0, @min(size, metadata_window_bytes));
+    if (size <= header.len or !gcode_metadata.endsInsideThumbnail(header)) return header;
+    alloc.free(header);
+    return readWindow(io, alloc, file, 0, @min(size, max_metadata_header_bytes));
 }
 
-/// Read the last `footer_max_bytes` of a file of `size` bytes (slicer config
-/// block for PrusaSlicer/Orca/Bambu). Returns "" when the file is no larger
-/// than the header window (the header already covers it).
-fn readFileFooter(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, size: u64) ![]u8 {
-    if (size <= header_max_bytes) return ""; // header already has the whole file
-    const n: usize = @intCast(@min(size, @as(u64, footer_max_bytes)));
-    const buf = try alloc.alloc(u8, n);
+/// Up to `len` bytes at `offset`; shorter when the file shrank.
+fn readWindow(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, offset: u64, len: u64) ![]u8 {
+    const buf = try alloc.alloc(u8, @intCast(len));
     errdefer alloc.free(buf);
-    const got = try file.readPositionalAll(io, buf, size - n);
-    return try alloc.realloc(buf, got);
+    const got = try file.readPositionalAll(io, buf, offset);
+    return alloc.realloc(buf, got);
 }
 
 /// A deterministic uuid-shaped string derived from the filename (NOT a parsed
@@ -2371,7 +2334,7 @@ test "root handles retain in-root aliases and reject link loops and recursive co
     const indirect = try resolveRequestPath(&ctx, alloc, "gcodes/indirect");
     const opened = try indirect.openFile(tr.io, alloc);
     defer opened.close(tr.io);
-    try testing.expectEqualStrings("correct\n", try readFileHeader(tr.io, alloc, opened, (try opened.stat(tr.io)).size));
+    try testing.expectEqualStrings("correct\n", try readMetadataHeader(tr.io, alloc, opened, (try opened.stat(tr.io)).size));
     try tr.tmp.dir.symLink(tr.io, "loop_b.gcode", "gcodes/loop_a.gcode", .{});
     try tr.tmp.dir.symLink(tr.io, "loop_a.gcode", "gcodes/loop_b.gcode", .{});
     try testing.expectError(error.Forbidden, handleMetadata(@ptrCast(&ctx), try objParams(alloc, "{\"filename\":\"loop_a.gcode\"}"), alloc));
@@ -2681,7 +2644,7 @@ test "fuzz root file access: links cannot expose another registered root" {
             const path = try resolveRequestPath(&ctx, alloc, "gcodes/alias");
             const file = path.openFile(tr.io, alloc) catch return;
             defer file.close(tr.io);
-            try testing.expectEqualStrings("inside\n", try readFileHeader(tr.io, alloc, file, (try file.stat(tr.io)).size));
+            try testing.expectEqualStrings("inside\n", try readMetadataHeader(tr.io, alloc, file, (try file.stat(tr.io)).size));
             var parent = try path.parent(tr.io, alloc, .{ .follow_leaf = true });
             defer parent.close(tr.io);
             const canonical = try parent.dir.realPathFileAlloc(tr.io, parent.name, alloc);
@@ -3498,7 +3461,7 @@ test "extended directory metadata releases per-file parsing buffers" {
     defer tr.deinit();
     const header = "; generated by PrusaSlicer 2.7.4 on 2026-10-20 at 12:00:00 UTC\n; thumbnail begin 1x1 4\n; QUJD\n; thumbnail end\n";
     const footer = "; estimated printing time (normal mode) = 5s\n; layer_height = 0.2\n";
-    const body = try a.alloc(u8, header_max_bytes + footer_max_bytes + 64);
+    const body = try a.alloc(u8, 2 * metadata_window_bytes + 64);
     @memset(body, '\n');
     @memcpy(body[0..header.len], header);
     @memcpy(body[body.len - footer.len ..], footer);
@@ -3663,7 +3626,7 @@ test "handleMetadata: gcode header parsing extracts slicer and stats" {
 
     const gcode =
         \\; generated by PrusaSlicer 2.7.4 on 2024-01-15 at 08:30:00 UTC
-        \\;LAYER_COUNT: 42
+        \\; total layers count = 42
         \\; estimated printing time (normal mode) = 5025s
         \\; filament used [mm] = 1234.5
         \\; total filament used [g] = 150.0
@@ -3723,15 +3686,16 @@ test "handleMetadata: filament_weights and the 100-entry parsing error" {
     try testing.expectEqual(@as(usize, 2), weights.len);
     try testing.expectEqual(@as(f64, 1.5), weights[0].float);
     try testing.expectEqual(@as(f64, 2.25), weights[1].float);
-    try testing.expectEqual(@as(f64, 3.75), two.get("filament_weight_total").?.float);
+    // PrusaSlicer writes the total on its own line; Moonraker does not derive it.
+    try testing.expect(two.get("filament_weight_total") == null);
     try testing.expectEqual(@as(usize, 0), two.get("parsing_errors").?.array.items.len);
 
-    // Simplify3D: 101 weights fail both the list and the total built from it.
-    var s3d: std.ArrayList(u8) = .empty;
-    try s3d.appendSlice(a, "; Simplify3D(R) Version 5.1.2\n;Filament weight = [");
-    for (0..101) |i| try s3d.appendSlice(a, if (i == 0) "1.0" else ", 1.0");
-    try s3d.appendSlice(a, "]\n");
-    try tr.writeFile("gcodes/many.gcode", s3d.items);
+    // Cura: 101 weights fail both the list and the total built from it.
+    var weighted: std.ArrayList(u8) = .empty;
+    try weighted.appendSlice(a, ";Generated with Cura_SteamEngine 5.6.0\n;Filament weight = [");
+    for (0..101) |i| try weighted.appendSlice(a, if (i == 0) "1.0" else ", 1.0");
+    try weighted.appendSlice(a, "]\n");
+    try tr.writeFile("gcodes/many.gcode", weighted.items);
     const many = (try handleMetadata(@ptrCast(&c), try objParams(a, "{\"filename\":\"many.gcode\"}"), a)).object;
     try testing.expect(many.get("filament_weights") == null);
     try testing.expect(many.get("filament_weight_total") == null);
@@ -3765,7 +3729,7 @@ test "handleMetadata: large gcodes parse bounded header and footer" {
     defer tr.deinit();
     const prefix = "; generated by PrusaSlicer 2.7.4 on 2024-01-15 at 08:30:00 UTC\n";
     const footer = "; estimated printing time (normal mode) = 5025s\n";
-    const content = try a.alloc(u8, header_max_bytes + footer_max_bytes);
+    const content = try a.alloc(u8, 2 * metadata_window_bytes);
     @memset(content, '\n');
     @memcpy(content[0..prefix.len], prefix);
     @memcpy(content[content.len - footer.len ..], footer);
@@ -3778,23 +3742,38 @@ test "handleMetadata: large gcodes parse bounded header and footer" {
     try testing.expectEqual(@as(f64, 5025), result.object.get("estimated_time").?.float);
 }
 
-test "fuzz readFileHeader: reads a bounded prefix of any file size" {
+test "a thumbnail block cut by the first window is read whole" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    const encoded = try a.alloc(u8, metadata_window_bytes);
+    @memset(encoded, 'A');
+    try tr.writeFile("gcodes/big.gcode", try a.print("; thumbnail begin 9x9 {d}\n; {s}\n; thumbnail end\nG28\nG1 X1\n", .{ encoded.len, encoded }));
+    var ctx = tr.ctx();
+    defer ctx.deinit();
+    const value = try handleMetadata(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"big.gcode\"}"), a);
+    try testing.expectEqual(@as(i64, metadata_window_bytes / 4 * 3), value.object.get("thumbnails").?.array.items[0].object.get("size").?.integer);
+}
+
+test "fuzz readWindow: returns exactly the file bytes in range" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var arena = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-            var tr = try TestRoots.init(a);
-            defer tr.deinit();
-            const size: usize = smith.valueRangeAtMostWithHash(u32, 0, header_max_bytes + 32, 0);
-            const content = try a.alloc(u8, size);
-            @memset(content, 'G');
-            try tr.writeFile("gcodes/prefix.gcode", content);
-            const abs = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "prefix.gcode" });
-            const file = try Dir.cwd().openFile(tr.io, abs, .{});
-            defer file.close(tr.io);
-            const header = try readFileHeader(tr.io, a, file, size);
-            try testing.expectEqualSlices(u8, content[0..@min(size, header_max_bytes)], header);
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var content: [200]u8 = undefined;
+            for (&content, 0..) |*c, i| c.* = @truncate(i);
+            const size = smith.valueRangeAtMostWithHash(u8, 0, content.len, 0);
+            const offset = smith.valueRangeAtMostWithHash(u8, 0, 255, 1);
+            const len = smith.valueRangeAtMostWithHash(u8, 0, 255, 2);
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = content[0..size] });
+            const file = try tmp.dir.openFile(testing.io, "f", .{});
+            defer file.close(testing.io);
+            const got = try readWindow(testing.io, testing.allocator, file, offset, len);
+            defer testing.allocator.free(got);
+            const start = @min(offset, size);
+            try testing.expectEqualSlices(u8, content[start..@min(start + @as(usize, len), size)], got);
         }
     }.run, .{});
 }
@@ -3962,8 +3941,9 @@ test "deleting or moving a gcode removes its stored thumbnails only" {
 
 test "isThumbnailOf matches only the stored name format" {
     try testing.expect(isThumbnailOf("a-32x32.png", "a"));
+    try testing.expect(isThumbnailOf("a-32x32.jpg", "a"));
     try testing.expect(isThumbnailOf("a-1-300x300.png", "a-1"));
-    for ([_][]const u8{ "a-1-300x300.png", "a.png", "a-x1.png", "a-1x.png", "a-1x1x1.png", "ab-1x1.png", "a-1x1.jpg", "a-1.png" }) |name| {
+    for ([_][]const u8{ "a-1-300x300.png", "a.png", "a-x1.png", "a-1x.png", "a-1x1x1.png", "ab-1x1.png", "a-1x1.gif", "a-1.png" }) |name| {
         try testing.expect(!isThumbnailOf(name, "a"));
     }
     try testing.fuzz({}, struct {
@@ -3992,7 +3972,7 @@ test "fuzz thumbnail persistence validates dimensions and base64 before writing"
             const thumbnails = [_]gcode_metadata.Thumbnail{.{
                 .width = smith.value(i8),
                 .height = smith.value(i8),
-                .size = if (smith.value(bool)) @intCast(encoded.len) else smith.value(i8),
+                .extension = if (smith.value(bool)) "png" else "jpg",
                 .data = encoded,
             }};
             const value = try thumbnailsJson(tr.io, a, .{ .root = tr.roots[0], .rel = "model.gcode", .abs = "" }, &thumbnails);
