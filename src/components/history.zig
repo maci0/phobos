@@ -847,7 +847,8 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const wanted = if (limited) std.math.lossyCast(usize, limit) else std.math.maxInt(usize);
     const first = if (limited) std.math.lossyCast(usize, start) else 0;
     // Matches of a filter can be anywhere: walk the history in chunks, so that
-    // a small window decodes only the jobs up to its end.
+    // a small window decodes only the jobs up to its end. The store steps over
+    // the jobs before each chunk again, so the chunks grow.
     const chunked = limited and (since >= 0 or before >= 0);
     var page: ds.HistoryPage = .{ .limit = if (chunked) 64 else limit, .start = if (chunked) 0 else start, .ascending = ascending };
     var skip = if (chunked) first else 0;
@@ -873,6 +874,7 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         }
         if (stored == null or !chunked or found.len < page.limit) break;
         page.start += page.limit;
+        page.limit *|= 2;
     }
 
     var obj: std.json.ObjectMap = .empty;
