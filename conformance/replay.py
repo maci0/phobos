@@ -204,6 +204,12 @@ def _norm_sort_array(value: Any) -> Any:
     return value
 
 
+def _mask_leaf(value: Any) -> Any:
+    if isinstance(value, bool):
+        return False
+    return 0 if isinstance(value, (int, float)) else "MASKED"
+
+
 def _norm_structure_compare(value: Any) -> Any:
     """For container values: keep count and structure, mask all leaf values.
 
@@ -218,37 +224,10 @@ def _norm_structure_compare(value: Any) -> Any:
         items = sorted(value, key=lambda x: json.dumps(x, sort_keys=True))
     except (TypeError, ValueError):
         items = value
-    result = []
-    for item in items:
-        if isinstance(item, dict):
-            new_item = {}
-            for k, v in item.items():
-                if isinstance(v, dict):
-                    new_item[k] = _norm_object_compare(v)
-                elif isinstance(v, list):
-                    new_item[k] = _norm_structure_compare(v)
-                elif v is None:
-                    new_item[k] = "MASKED"
-                elif isinstance(v, bool):
-                    new_item[k] = False
-                elif isinstance(v, (int, float)):
-                    new_item[k] = 0
-                elif isinstance(v, str):
-                    new_item[k] = "MASKED"
-                else:
-                    new_item[k] = "MASKED"
-            result.append(new_item)
-        elif item is None:
-            result.append("MASKED")
-        elif isinstance(item, bool):
-            result.append(False)
-        elif isinstance(item, (int, float)):
-            result.append(0)
-        elif isinstance(item, str):
-            result.append("MASKED")
-        else:
-            result.append("MASKED")
-    return result
+    return [
+        _norm_object_compare(item) if isinstance(item, dict) else _mask_leaf(item)
+        for item in items
+    ]
 
 
 def _norm_files_compare(value: Any) -> Any:
@@ -277,25 +256,17 @@ def _norm_object_compare(value: Any) -> Any:
     and dicts are recursed into.  The goal is structural identity: same keys at
     every level, same nesting, but no value-dependent comparison.
     """
-    if isinstance(value, dict):
-        result = {}
-        for k, v in value.items():
-            if isinstance(v, dict):
-                result[k] = _norm_object_compare(v)
-            elif isinstance(v, list):
-                result[k] = _norm_structure_compare(v)
-            elif v is None:
-                result[k] = "MASKED"
-            elif isinstance(v, bool):
-                result[k] = False
-            elif isinstance(v, (int, float)):
-                result[k] = 0
-            elif isinstance(v, str):
-                result[k] = "MASKED"
-            else:
-                result[k] = "MASKED"
-        return result
-    return value
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for k, v in value.items():
+        if isinstance(v, dict):
+            result[k] = _norm_object_compare(v)
+        elif isinstance(v, list):
+            result[k] = _norm_structure_compare(v)
+        else:
+            result[k] = _mask_leaf(v)
+    return result
 
 
 def normalize(obj: Any, method: str, path: str = "") -> Any:
