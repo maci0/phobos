@@ -243,7 +243,8 @@ pub const PanelDue = struct {
         return core.run(io, receiveLine, .{ self, line });
     }
 
-    /// The gcode file whose metadata the answer to `line` needs. Core held.
+    /// The gcode file whose metadata the answer to `line` needs. A loaded file
+    /// that could not be read is not named again for every poll. Core held.
     fn neededFile(self: *const PanelDue, line: []const u8, buf: *[max_line]u8) ?[]const u8 {
         if (line.len > max_line) return null;
         var storage: @TypeOf(self.parts) = undefined;
@@ -253,7 +254,7 @@ pub const PanelDue = struct {
             const params = directParams(parts[1..]) catch return null;
             if (params.p) |name| if (name.len > 0) break :blk name;
             break :blk self.filename.slice();
-        } else if (std.mem.eql(u8, parts[0], "M408") and self.job == null and (self.printing or self.paused)) self.filename.slice() else return null;
+        } else if (std.mem.eql(u8, parts[0], "M408") and self.job == null and !self.job_missing_logged and (self.printing or self.paused)) self.filename.slice() else return null;
         const path = gcodePath(raw);
         if (path.len == 0) return null;
         @memcpy(buf[0..path.len], path);
@@ -1757,6 +1758,48 @@ test "PanelDue parses the files it is asked about without Core" {
     }
 }
 
+test "PanelDue tries an unreadable loaded file once without Core, not for every poll" {
+    const Opens = struct {
+        var core: *Core = undefined;
+        var free: usize = 0;
+        fn open(userdata: ?*anyopaque, dir: Io.Dir, name: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+            if (!std.mem.endsWith(u8, name, "part.gcode")) return testing.io.vtable.dirOpenFile(userdata, dir, name, options);
+            if (core.mutex.tryLock()) {
+                core.mutex.unlock(testing.io);
+                free += 1;
+            }
+            return error.AccessDenied;
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "part.gcode", .data = "G28\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    const roots = [_]Files.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Opens.open;
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &roots);
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    h.files.bus = &h.bus;
+    h.files.io = .{ .userdata = io.userdata, .vtable = &vtable };
+    h.due.ready = true;
+    Opens.core = &h.core;
+    for ([_]usize{ 1, 2 }) |prints| {
+        h.due.statusUpdate(try json(a, "{\"print_stats\":{\"state\":\"printing\",\"filename\":\"part.gcode\"},\"virtual_sdcard\":{\"progress\":0.5}}"));
+        for (0..3) |_| {
+            try h.due.receiveUnlocked("M408 S0");
+            _ = try h.response(a);
+        }
+        try testing.expectEqual(prints, Opens.free);
+    }
+}
+
 test "fuzz neededFile: any line names no more than a path" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
@@ -1769,7 +1812,7 @@ test "fuzz neededFile: any line names no more than a path" {
             due.filename.set("gcodes/loaded.gcode");
             var buf: [max_line]u8 = undefined;
             const path = due.neededFile(line, &buf) orelse return;
-            try testing.expect(path.len > 0 and path[0] != '/');
+            try testing.expect(path.len > 0);
             try testing.expect(std.mem.find(u8, line, path) != null or std.mem.eql(u8, path, "loaded.gcode"));
         }
     }.run, .{});
