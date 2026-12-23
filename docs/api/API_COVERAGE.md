@@ -111,7 +111,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/history/list` | GET | HTTP, WEBSOCKET, INTERNAL | history | ✅ Full | No recorded behavior difference. |
 | `/server/history/reset_totals` | POST | HTTP, WEBSOCKET, INTERNAL | history | ✅ Full | No recorded behavior difference. |
 | `/server/history/totals` | GET | HTTP, WEBSOCKET, INTERNAL | history | ✅ Full | No recorded behavior difference. |
-| `/server/info` | GET | HTTP, WEBSOCKET, INTERNAL | server | ✅ Full | Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. |
+| `/server/info` | GET | HTTP, WEBSOCKET, INTERNAL | server | ✅ Full | Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. A section for `ldap`, `simplyprint` or `zeroconf`, which phobos does not implement, puts its component in `failed_components`. |
 | `/server/job_queue/job` | POST, DELETE | HTTP, WEBSOCKET, INTERNAL | job_queue | ✅ Full | No recorded behavior difference. |
 | `/server/job_queue/jump` | POST | HTTP, WEBSOCKET, INTERNAL | job_queue | ✅ Full | No recorded behavior difference. |
 | `/server/job_queue/pause` | POST | HTTP, WEBSOCKET, INTERNAL | job_queue | ✅ Full | No recorded behavior difference. |
@@ -247,7 +247,7 @@ _Endpoints: 80 full, 42 partial, 3 no-op, 0 missing._
 | `server.history.list` | history | ✅ Full | No recorded behavior difference. |
 | `server.history.reset_totals` | history | ✅ Full | No recorded behavior difference. |
 | `server.history.totals` | history | ✅ Full | No recorded behavior difference. |
-| `server.info` | server | ✅ Full | Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. |
+| `server.info` | server | ✅ Full | Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. A section for `ldap`, `simplyprint` or `zeroconf`, which phobos does not implement, puts its component in `failed_components`. |
 | `server.job_queue.delete_job` | job_queue | ✅ Full | No recorded behavior difference. |
 | `server.job_queue.jump` | job_queue | ✅ Full | No recorded behavior difference. |
 | `server.job_queue.pause` | job_queue | ✅ Full | No recorded behavior difference. |

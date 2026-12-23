@@ -179,7 +179,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "server.info": (
         S_FULL,
-        "Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values.",
+        "Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. A section for `ldap`, `simplyprint` or `zeroconf`, which phobos does not implement, puts its component in `failed_components`.",
     ),
     "machine.system_info": (
         S_PARTIAL,

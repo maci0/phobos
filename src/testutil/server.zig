@@ -559,6 +559,143 @@ test "GET /server/info returns result with disconnected klippy state" {
     try std.testing.expect(std.mem.find(u8, body, "\"klippy_connected\":false") != null);
 }
 
+test "server.info names every configured section like Moonraker, and the calls clients then make succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "moonraker.conf", .data =
+        \\[server]
+        \\[machine]
+        \\provider: none
+        \\[authorization]
+        \\trusted_clients:
+        \\  127.0.0.1
+        \\[file_manager]
+        \\[data_store]
+        \\[database]
+        \\[job_queue]
+        \\[announcements]
+        \\[history]
+        \\[klippy_apis]
+        \\[secrets]
+        \\[webcam front]
+        \\stream_url: /webcam/?action=stream
+        \\[analysis]
+        \\[button door]
+        \\pin: gpiochip0/gpio1
+        \\on_press: {% do call_method("printer.emergency_stop") %}
+        \\[feather_updates]
+        \\[history_field spool_ids]
+        \\provider: spoolman
+        \\parameter: spool_ids
+        \\[mqtt]
+        \\address: 127.0.0.1
+        \\[notifier done]
+        \\url: json://127.0.0.1:1/note
+        \\events: complete
+        \\[octoprint_compat]
+        \\[paneldue]
+        \\serial: missing-panel
+        \\[power psu]
+        \\type: gpio
+        \\pin: gpiochip0/gpio2
+        \\[sensor room]
+        \\type: mqtt
+        \\state_topic: home/room
+        \\state_response_template: {set_result("temperature", 20.0)}
+        \\[spoolman]
+        \\server: http://127.0.0.1:1
+        \\[td1]
+        \\[timelapse]
+        \\frame_path: frames
+        \\output_path: timelapse
+        \\[update_manager]
+        \\enable_auto_refresh: False
+        \\[wled desk]
+        \\address: 127.0.0.1
+        \\[ldap]
+        \\[simplyprint]
+        \\[zeroconf]
+        \\
+    });
+    const config_path = try tmp.dir.realPathFileAlloc(std.testing.io, "moonraker.conf", alloc);
+    defer alloc.free(config_path);
+    const ts = try TestServer.initWithConfig(alloc, config_path);
+    defer ts.stop();
+
+    const body = try ts.get(alloc, "/server/info");
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const info = parsed.value.object.get("result").?.object;
+    // What Moonraker 73e8d79 answers for these sections, sorted. Left out are
+    // `gpio`, which it lists once a button or a GPIO output loads it, and
+    // `history_field`, which it reports as failed although the history
+    // component reads the section. feather_updates and timelapse are separate
+    // components that Moonraker names after their file.
+    try expectNames(&.{
+        "analysis",   "announcements",   "application",       "authorization", "button",        "data_store",         "database",         "dbus_manager",
+        "extensions", "feather_updates", "file_manager",      "history",       "http_client",   "internal_transport", "job_queue",        "job_state",
+        "jsonrpc",    "klippy_apis",     "klippy_connection", "machine",       "mqtt",          "notifier",           "octoprint_compat", "paneldue",
+        "power",      "proc_stats",      "secrets",           "sensor",        "shell_command", "spoolman",           "td1",              "template",
+        "timelapse",  "update_manager",  "webcam",            "websockets",    "wled",
+    }, info.get("components").?);
+    try expectNames(&.{ "ldap", "simplyprint", "zeroconf" }, info.get("failed_components").?);
+
+    // The first calls Mainsail, Fluidd and KlipperScreen make for a reported
+    // component. An error becomes a message on the page.
+    for ([_][]const u8{
+        \\"method":"machine.device_power.devices"
+        ,
+        \\"method":"machine.device_power.status","params":{"psu":null}
+        ,
+        \\"method":"server.sensors.list"
+        ,
+        \\"method":"server.sensors.list","params":{"extended":true}
+        ,
+        \\"method":"server.spoolman.status"
+        ,
+        \\"method":"server.spoolman.get_spool_id"
+        ,
+        \\"method":"server.spoolman.proxy","params":{"use_v2_response":true,"request_method":"GET","path":"/v1/spool"}
+        ,
+        \\"method":"machine.timelapse.get_settings"
+        ,
+        \\"method":"machine.timelapse.lastframeinfo"
+        ,
+        \\"method":"server.analysis.status"
+        ,
+        \\"method":"machine.update.status","params":{"refresh":false}
+        ,
+    }) |call| {
+        const request = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,{s}}}", .{call});
+        defer alloc.free(request);
+        const reply = try ts.postJson(alloc, "/server/jsonrpc", request);
+        defer alloc.free(reply);
+        const answer = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+        defer answer.deinit();
+        errdefer std.debug.print("{s}\n{s}\n", .{ call, reply });
+        try std.testing.expect(answer.value.object.contains("result"));
+    }
+}
+
+/// Compare a JSON array of strings with `expected`, which is sorted.
+fn expectNames(expected: []const []const u8, value: std.json.Value) !void {
+    var names: [64][]const u8 = undefined;
+    const items = value.array.items;
+    try std.testing.expect(items.len <= names.len);
+    for (items, names[0..items.len]) |item, *name| name.* = item.string;
+    const actual = names[0..items.len];
+    std.mem.sort([]const u8, actual, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    for (0..@max(expected.len, actual.len)) |i| {
+        try std.testing.expectEqualStrings(if (i < expected.len) expected[i] else "", if (i < actual.len) actual[i] else "");
+    }
+}
+
 test "Klippy task cancellation joins a stalled handshake" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);

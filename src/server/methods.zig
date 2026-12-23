@@ -5,7 +5,7 @@
 //! `klippy_state` are live fields the KlippyCtx updates on connection-state
 //! transitions; they default to the disconnected shape until Klippy connects. The
 //! reported component set is `components` plus the optional ones whose config
-//! section is present (`ServerInfo.addComponent`).
+//! section is present (`ServerInfo.loadSections`).
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -24,7 +24,7 @@ pub const api_version_string = "1.5.0";
 
 /// Components Moonraker loads without a config section. Moonraker reports
 /// `list(self.components.keys())`; optional components join through
-/// `ServerInfo.addComponent` when their section is configured.
+/// `ServerInfo.loadSections` when their section is configured.
 pub const components = [_][]const u8{
     "application",
     "websockets",
@@ -51,9 +51,31 @@ pub const components = [_][]const u8{
     "jsonrpc",
 };
 
-/// Optional components phobos loads from config: update_manager,
-/// octoprint_compat, feather_updates and timelapse.
-const max_extra_components = 4;
+/// Components that Moonraker loads for a section `[<name>]` or `[<name> ...]`.
+/// Clients show power devices, sensors, the spool and more only for a reported
+/// component.
+pub const OptionalComponent = enum {
+    analysis,
+    button,
+    feather_updates,
+    mqtt,
+    notifier,
+    octoprint_compat,
+    paneldue,
+    power,
+    sensor,
+    spoolman,
+    td1,
+    timelapse,
+    update_manager,
+    wled,
+    // Not implemented in phobos, so a section for one of these is a failure.
+    ldap,
+    simplyprint,
+    zeroconf,
+
+    const unsupported: std.EnumSet(OptionalComponent) = .initMany(&.{ .ldap, .simplyprint, .zeroconf });
+};
 
 /// Server-wide context shared by the core handlers. Owns the bits of state the
 /// `server.info` payload needs (websocket count, warnings). Allocated and held
@@ -77,9 +99,10 @@ pub const ServerInfo = struct {
     /// Live io handle (set by App.httpServer). Needed to lock the
     /// Connections mutex for count queries.
     io: ?std.Io = null,
-    /// Optional component names whose config section is present, in load order.
-    extra_components: [max_extra_components][]const u8 = undefined,
-    extra_count: u8 = 0,
+    /// Optional components whose config section is present.
+    loaded: std.EnumSet(OptionalComponent) = .empty,
+    /// Optional components whose section is present but cannot be used.
+    failed: std.EnumSet(OptionalComponent) = .empty,
     /// Live file-manager root names. Empty means the default config/logs/gcodes
     /// list. Updated under `state_mutex` when Klippy registers more roots.
     directory_names: [8][]const u8 = .{ "", "", "", "", "", "", "", "" },
@@ -93,15 +116,21 @@ pub const ServerInfo = struct {
         return @ptrCast(self);
     }
 
-    /// Report an optional component as loaded. Called once per section during
-    /// config load; more than `max_extra_components` names is a programming error.
-    pub fn addComponent(self: *ServerInfo, name: []const u8) void {
-        self.extra_components[self.extra_count] = name;
-        self.extra_count += 1;
+    /// Report the optional components of the configured sections, before the
+    /// server accepts requests.
+    pub fn loadSections(self: *ServerInfo, sections: []const []const u8) void {
+        for (sections) |section| {
+            const word = section[0 .. std.mem.findAny(u8, section, " \t") orelse section.len];
+            const component = std.meta.stringToEnum(OptionalComponent, word) orelse continue;
+            (if (OptionalComponent.unsupported.contains(component)) &self.failed else &self.loaded).insert(component);
+        }
     }
 
-    pub fn extraComponents(self: *const ServerInfo) []const []const u8 {
-        return self.extra_components[0..self.extra_count];
+    /// Report a component as failed instead of loaded, before the server
+    /// accepts requests.
+    pub fn failComponent(self: *ServerInfo, component: OptionalComponent) void {
+        self.loaded.remove(component);
+        self.failed.insert(component);
     }
 };
 
@@ -117,10 +146,14 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
 
     var comps: std.json.Array = .init(alloc);
     for (components) |c| try comps.append(.{ .string = c });
-    for (info.extraComponents()) |c| try comps.append(.{ .string = c });
+    var loaded = info.loaded.iterator();
+    while (loaded.next()) |c| try comps.append(.{ .string = @tagName(c) });
     try obj.put(alloc, "components", .{ .array = comps });
 
-    try obj.put(alloc, "failed_components", .{ .array = .init(alloc) });
+    var failures: std.json.Array = .init(alloc);
+    var failed = info.failed.iterator();
+    while (failed.next()) |c| try failures.append(.{ .string = @tagName(c) });
+    try obj.put(alloc, "failed_components", .{ .array = failures });
     var dirs: std.json.Array = .init(alloc);
     if (info.directory_count > 0) {
         for (info.directory_names[0..info.directory_count]) |d| try dirs.append(.{ .string = d });
@@ -375,8 +408,8 @@ pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
         .warnings = info.warnings,
         .klippy_connected = info.klippy_connected,
         .klippy_state = info.klippy_state,
-        .extra_components = info.extra_components,
-        .extra_count = info.extra_count,
+        .loaded = info.loaded,
+        .failed = info.failed,
         .directory_names = info.directory_names,
         .directory_count = info.directory_count,
     };
@@ -445,6 +478,39 @@ test "buildServerInfo: disconnected shape and keys" {
 
     try std.testing.expectEqual(@as(i64, 0), o.get("websocket_count").?.integer);
     try std.testing.expect(o.get("moonraker_version") != null);
+}
+
+test "server.info reports the component of every configured section once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var info = ServerInfo{};
+    info.loadSections(&.{ "server", "power psu", "power lamp", "spoolman", "sensor\troom", "mqtt", "simplyprint", "unknown", "webcam front", "powerful" });
+    info.failComponent(.mqtt);
+    const result = (try buildServerInfo(&info, 0, false, arena.allocator())).object;
+    const reported = result.get("components").?.array.items[components.len..];
+    try std.testing.expectEqual(@as(usize, 3), reported.len);
+    for ([_][]const u8{ "power", "sensor", "spoolman" }, reported) |expected, c| try std.testing.expectEqualStrings(expected, c.string);
+    const failed = result.get("failed_components").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), failed.len);
+    for ([_][]const u8{ "mqtt", "simplyprint" }, failed) |expected, c| try std.testing.expectEqualStrings(expected, c.string);
+}
+
+test "fuzz loadSections: a component is loaded or failed, never both" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var noise: [16]u8 = undefined;
+            smith.bytesWithHash(&noise, 0);
+            const component = smith.valueWithHash(OptionalComponent, 1);
+            var buf: [64]u8 = undefined;
+            const section = try std.mem.print(&buf, "{s} {s}", .{ @tagName(component), noise });
+            var info = ServerInfo{};
+            info.loadSections(&.{ &noise, section });
+            try std.testing.expect(info.loaded.contains(component) != info.failed.contains(component));
+            info.failComponent(component);
+            try std.testing.expect(!info.loaded.contains(component) and info.failed.contains(component));
+            try std.testing.expectEqual(@as(usize, 0), info.loaded.intersectWith(info.failed).count());
+        }
+    }.run, .{});
 }
 
 test "buildServerInfo: websocket count reflected" {

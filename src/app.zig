@@ -1117,6 +1117,11 @@ pub const App = struct {
         self.config_path_owned = owned_path;
         self.info.cfg = cfg;
         self.info.config_file_path = owned_path;
+        {
+            const sections = try cfg.sectionNames(self.alloc);
+            defer self.alloc.free(sections);
+            self.info.loadSections(sections);
+        }
         self.data_store_ctx.setIo(aio);
         self.ensureInstanceUuid(aio);
 
@@ -1284,7 +1289,6 @@ pub const App = struct {
         }
 
         if (cfg.hasSection("update_manager")) {
-            self.info.addComponent("update_manager");
             if (try optional(cfg.getBoolean("update_manager", "enable_auto_refresh"))) |v| self.update_ctx.auto_refresh = v;
             if (try optional(cfg.getInt("update_manager", "refresh_interval"))) |hours| {
                 if (hours <= 0) return error.InvalidValue;
@@ -1338,7 +1342,6 @@ pub const App = struct {
         }
 
         if (cfg.hasSection("octoprint_compat")) {
-            self.info.addComponent("octoprint_compat");
             if (try optional(cfg.getBoolean("octoprint_compat", "enable_ufp"))) |v| self.octoprint_ctx.enable_ufp = v;
             if (try optional(cfg.getBoolean("octoprint_compat", "flip_h"))) |v| self.octoprint_ctx.flip_h = v;
             if (try optional(cfg.getBoolean("octoprint_compat", "flip_v"))) |v| self.octoprint_ctx.flip_v = v;
@@ -1353,7 +1356,6 @@ pub const App = struct {
                 if (key.len == 0 or key.len > 64) return error.InvalidValue;
                 self.feather.update_key = key;
             }
-            self.info.addComponent("feather_updates");
         }
 
         // Wire job_queue transition gcode/delay + behaviour flags from the
@@ -1375,8 +1377,10 @@ pub const App = struct {
 
         // [mqtt] (mqtt.py MQTTClient). Moonraker fails the component on a bad
         // option; phobos warns and leaves MQTT unconfigured.
-        if (cfg.hasSection("mqtt")) self.applyMqttConfig(aio, cfg) catch |err|
+        if (cfg.hasSection("mqtt")) self.applyMqttConfig(aio, cfg) catch |err| {
             std.log.warn("invalid [mqtt] config: {}, MQTT disabled", .{err});
+            self.info.failComponent(.mqtt);
+        };
 
         self.power_ctx.links = .{ .klippy = self.klippy_ctx, .mqtt = self.mqtt_ctx, .datadir = self.datadir, .home = self.mqtt_ctx.home_directory };
         // Moonraker serves without a component whose configuration is rejected.
@@ -1398,7 +1402,6 @@ pub const App = struct {
             self.timelapse_ctx.webcams = self.webcam_ctx;
             try self.timelapse_ctx.configure(cfg, self.datadir, self.mqtt_ctx.home_directory orelse self.datadir);
             try self.addTimelapseRoots();
-            self.info.addComponent("timelapse");
         }
     }
 
@@ -3474,6 +3477,22 @@ test "setConfig reads Moonraker's [mqtt] address and defaults" {
     try std.testing.expect(app2.mqtt_ctx.config == null);
 }
 
+test "setConfig reports the components of the configured sections" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_buf: [64]u8 = undefined;
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    // [mqtt] lacks its address.
+    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[mqtt]\n[power psu]\ntype: gpio\npin: gpiochip0/gpio1\n[power lamp]\ntype: gpio\npin: gpiochip0/gpio2\n[spoolman]\nserver: http://spool.lan:7912\n[simplyprint]\n" });
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    try app.setConfig(io, cfg_path);
+    try std.testing.expect(app.info.loaded.eql(.initMany(&.{ .power, .spoolman })));
+    try std.testing.expect(app.info.failed.eql(.initMany(&.{ .mqtt, .simplyprint })));
+}
+
 test "canonicalPath follows a directory symlink" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
@@ -4137,7 +4156,7 @@ test "Forge-X startup config registers native timelapse roots and behavior" {
     try std.testing.expectEqualStrings("timelapse_frames", instance.file_ctx.roots[4].name);
     try std.testing.expect(!instance.file_ctx.roots[4].full_access);
     try std.testing.expect(instance.file_ctx.roots[3].full_access);
-    try std.testing.expectEqual(@as(usize, 2), instance.info.extra_count);
+    try std.testing.expectEqual(@as(usize, 2), instance.info.loaded.count());
     try std.testing.expectEqual(.forge_x, instance.printer_ctx.print_config.profile);
     try std.testing.expectEqual(.forge_x, instance.file_ctx.print_config.profile);
     try std.testing.expectEqual(.forge_x, instance.job_queue_ctx.print_config.profile);
