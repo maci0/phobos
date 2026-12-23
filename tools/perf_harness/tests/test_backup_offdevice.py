@@ -267,6 +267,29 @@ def test_datadir_bundle_covers_logs_devfeeds_and_secrets_once(
     assert names.count(secrets) == 1, names
 
 
+def test_datadir_bundle_keeps_nested_backup_and_database_directories(
+    tmp_path: Path,
+) -> None:
+    datadir = tmp_path / "datadir"
+    for rel in (
+        "config/backup/printer.cfg",
+        "gcodes/database/part.gcode",
+        "database/moonraker-sql.db",
+        "backup/database/backup_1",
+    ):
+        f = datadir / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    result, _ = _run(tmp_path, datadir=datadir)
+    assert result.returncode == 0, result.stderr
+    (archive,) = (tmp_path / "captured").glob("files-*.tar")
+    with tarfile.open(archive) as tf:
+        names = tf.getnames()
+    assert "config/backup/printer.cfg" in names, names
+    assert "gcodes/database/part.gcode" in names, names
+    assert not any(n.startswith(("database", "backup")) for n in names), names
+
+
 def test_datadir_bundle_includes_timelapse_renders_and_usb_cache(
     tmp_path: Path,
 ) -> None:

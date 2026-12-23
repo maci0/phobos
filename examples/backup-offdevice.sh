@@ -378,11 +378,11 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   fi
   [[ ${#bundle_tar_members[@]} -gt 0 ]] \
     || fail "files bundle: nothing to bundle under $PHOBOS_DATADIR (no config/, logs/, gcodes/, .moonraker.uuid, moonraker.asvc, MQTT secrets, development/announcements, misc/, or timelapse/)"
+  # Only the listed members are archived, so database/ and backup/ stay out
+  # without an exclude; one would also drop config/backup or gcodes/backup.
   # -h: dereference symlinked roots (Forge-X config/logs/gcodes point
   # outside the datadir) so the bundle holds real content.
   tar -h -C "$PHOBOS_DATADIR" \
-      --exclude='database' --exclude='database/*' \
-      --exclude='backup' --exclude='backup/*' \
       --exclude='timelapse/frame*.jpg' \
       --exclude='*.db-wal' --exclude='*.db-shm' \
       -cf "$bundle/files-$stamp.tar" \
