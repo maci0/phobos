@@ -257,11 +257,12 @@ pub const MachineCtx = struct {
     net_prev: [max_net_ifaces]NetSample = @splat(.{}),
     /// Resolved at the first reading. Owned by `gpa`.
     cpu_temp_path: ?[]const u8 = null,
-    /// Cached system_info, invalidated by service actions and polled changes.
-    /// Cache replacement and copies hold Core; provider I/O releases it.
-    /// Network identity remains a snapshot until the next cache invalidation.
+    /// Cached system_info, invalidated by service actions, polled changes and age
+    /// (`system_info_max_age_s`). Cache replacement and copies hold Core; provider
+    /// I/O releases it.
     system_info_cache: ?std.json.Value = null,
     system_info_arena: ?std.heap.ArenaAllocator = null,
+    system_info_time: f64 = 0,
     /// Service state: name → { active_state, sub_state }, in discovery order.
     /// Holds discovered allowed services, or a fixed allowed name for providers
     /// without discovery. Requests cannot add arbitrary names. Keys own `gpa` storage.
@@ -1255,7 +1256,7 @@ fn parseIpAddrJson(alloc: std.mem.Allocator, text: []const u8) NetInfo {
 }
 
 /// Run `ip -json -det address` and parse it. Returns empty maps when io is
-/// absent or `ip` is unavailable/failed.
+/// absent or `ip` is unavailable/failed. Call without Core.
 pub fn buildNetworkInfo(ctx: *MachineCtx, alloc: std.mem.Allocator) NetInfo {
     const empty: NetInfo = .{ .network = .{ .object = .empty }, .canbus = .{ .object = .empty } };
     // Forge-X keeps `ip` in /usr/sbin, which is not on a chroot daemon PATH.
@@ -1442,12 +1443,14 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
 /// network, canbus, python, available_services, service_state, instance_ids,
 /// provider. Real values where readable; empty/default for systemd/dbus-only
 /// fields.
+///
+/// The cached value saves two subprocesses per call. Callers get a copy, because
+/// an invalidation may free the cache while their response is written.
 pub fn handleSystemInfo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
-    // See the MachineCtx.system_info_cache doc comment for the full rationale
-    // (cache to avoid 2 subprocesses/call; invalidated on service actions; runs
-    // under Core; deep-copied per request so an invalidate can't free it mid-use).
-    if (ctx.io == null) return buildSystemInfoValue(ctx, alloc); // bare tests
+    const io = ctx.io orelse return buildSystemInfoValue(ctx, alloc); // bare tests
+    const now = clock.monotonicSeconds(io);
+    if (now - ctx.system_info_time >= system_info_max_age_s) invalidateSystemInfo(ctx);
     if (ctx.system_info_cache == null) {
         var arena = std.heap.ArenaAllocator.init(ctx.gpa);
         errdefer arena.deinit(); // build failure must not leak the arena
@@ -1455,15 +1458,16 @@ pub fn handleSystemInfo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.A
         if (ctx.system_info_cache == null) {
             ctx.system_info_arena = arena;
             ctx.system_info_cache = built;
+            ctx.system_info_time = now;
         } else arena.deinit();
     }
     return jv.deepCopy(alloc, ctx.system_info_cache.?);
 }
 
-/// Drop the cached system_info so the next request rebuilds it with fresh
-/// service_state / network. Called under Core whenever a service action mutates
-/// ctx.services. Safe to free here because handleSystemInfo runs under Core too
-/// (it never serializes the cache directly — it returns a deep copy).
+/// Moonraker's NETWORK_UPDATE_SEQUENCE: addresses in system_info are at most this old.
+const system_info_max_age_s = 10;
+
+/// Drop the cached system_info. Caller holds Core.
 fn invalidateSystemInfo(ctx: *MachineCtx) void {
     if (ctx.system_info_arena) |*ar| ar.deinit();
     ctx.system_info_arena = null;
@@ -1478,7 +1482,12 @@ fn buildSystemInfoValue(ctx: *MachineCtx, alloc: std.mem.Allocator) anyerror!std
     try sys.put(alloc, "distribution", try buildDistribution(ctx, alloc));
     try sys.put(alloc, "virtualization", try buildVirtualization(ctx, alloc));
     // network/canbus from `ip -json -det address` (empty when ip is absent).
-    const netinfo = buildNetworkInfo(ctx, alloc);
+    const netinfo = blk: {
+        // The probe may block for its whole timeout.
+        if (ctx.core) |core| core.unlock(ctx.clock_io);
+        defer if (ctx.core) |core| core.lock(ctx.clock_io);
+        break :blk buildNetworkInfo(ctx, alloc);
+    };
     try sys.put(alloc, "network", netinfo.network);
     try sys.put(alloc, "canbus", netinfo.canbus);
     try sys.put(alloc, "python", try buildPython(alloc));
@@ -3723,6 +3732,43 @@ test "service polling spawns nothing without clients and drops the cached system
     pollServicesForClients(&ctx, testing.io);
     try testing.expect(mock.calls != 0);
     try testing.expectEqual(@as(usize, 1), capture.frames.items.len);
+}
+
+test "system_info: the address probe runs without Core and is repeated once the cache is old" {
+    const Mock = struct {
+        core: *Core,
+        probes: usize = 0,
+        fn run(raw: *anyopaque, alloc: std.mem.Allocator, argv: []const []const u8) !MachineCtx.RunCmdResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.core.mutex.tryLock()) return error.CoreWasHeld;
+            self.core.unlock(testing.io);
+            if (!std.mem.eql(u8, argv[0], "ip")) return error.CommandFailed;
+            self.probes += 1;
+            const out = if (self.probes == 1) "[]" else
+                \\[{"ifname":"wlan0","link_type":"ether","operstate":"UP","address":"aa:bb:cc:dd:ee:ff","addr_info":[{"family":"inet","local":"192.0.2.7","scope":"global"}]}]
+            ;
+            return .{ .stdout = try alloc.dupe(u8, out), .stderr = &.{} };
+        }
+    };
+    var core = Core.init();
+    var mock: Mock = .{ .core = &core };
+    var ctx = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .io = testing.io, .core = &core, .provider_name = "simple" };
+    defer ctx.deinit();
+    ctx.setRunCmdFn(Mock.run, &mock);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    core.lock(testing.io);
+    defer core.unlock(testing.io);
+    // The first request comes before the network is up.
+    for (0..2) |_| {
+        const info = (try handleSystemInfo(&ctx, .null, a)).object.get("system_info").?.object;
+        try testing.expectEqual(@as(usize, 0), info.get("network").?.object.count());
+    }
+    try testing.expectEqual(@as(usize, 1), mock.probes);
+    ctx.system_info_time -= system_info_max_age_s;
+    const info = (try handleSystemInfo(&ctx, .null, a)).object.get("system_info").?.object;
+    try testing.expect(info.get("network").?.object.contains("wlan0"));
 }
 
 // AGENT: NEVER implement this test for real. machine.reboot and
