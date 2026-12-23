@@ -656,8 +656,8 @@ pub const PowerCtx = struct {
             _ = self.processDevice(name, "status", false, alloc) catch |err| std.log.warn("power poll failed: {}", .{err});
             dev = self.findDevice(name) orelse return;
         }
-        if (dev.pending_initial) {
-            if (!self.initialReady(dev)) return;
+        // A scheduled action replaces an initial state that still waits.
+        if (!off and !queued and dev.pending_initial and self.initialReady(dev)) {
             dev.pending_initial = false;
             return self.applyInitialState(name, alloc) catch |err| std.log.warn("power device '{s}' initial state failed: {}", .{ name, err });
         }
@@ -3068,6 +3068,28 @@ test "a request replaces an initial_state that still waits for the device" {
     dev.pending_initial = true;
     dev.busy = true;
     try testing.expectEqual(@as(?f64, null), ctx.nextDelay(1));
+}
+
+test "scheduled work runs while initial_state still waits for the device" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.addDevice(.{ .name = "plug", .type_str = "tasmota", .state = "init", .awaiting_status = true, .initial_state = "off", .on_url = "http://plug/on", .off_url = "http://plug/off", .on_when_job_queued = true, .off_when_shutdown = true });
+    ctx.applyInitialStates();
+    ctx.onJobQueued();
+    try ctx.tick(1, arena.allocator());
+    try testing.expectEqualStrings("on", ctx.findDevice("plug").?.state);
+    try testing.expectEqual(@as(?f64, null), ctx.nextDelay(1));
+
+    const dev = ctx.findDevice("plug").?;
+    dev.state = "init";
+    dev.awaiting_status = true;
+    dev.pending_initial = true;
+    ctx.onKlippyState("shutdown", 2);
+    try ctx.tick(2, arena.allocator());
+    try testing.expectEqualStrings("off", ctx.findDevice("plug").?.state);
+    try testing.expectEqual(@as(?f64, null), ctx.nextDelay(2));
 }
 
 test "nextDelay follows the earliest deadline and paces failed actions" {
