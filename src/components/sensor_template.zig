@@ -487,22 +487,21 @@ const Parser = struct {
     /// evaluated until the condition is known, so: skip-parse A in
     /// skip mode to find `if`, evaluate cond, then rewind and parse
     /// only the chosen branch for real. The unchosen branch is still
-    /// syntax-checked in skip mode. Steps spent in the throwaway
-    /// pass are refunded by re-parsing; the bound still applies to
-    /// the real pass, and skip passes are themselves step-bounded
-    /// via ctx.step() in postfixOps.
+    /// syntax-checked in skip mode. A skipped expression is parsed once:
+    /// probing it again would double the work at every nesting level.
     fn parseConditional(self: *Parser) RenderError!Value {
         const start = self.pos;
         const outer_skip = self.skip;
         // Probe pass: was there an `if` after the true-branch expression?
         self.skip += 1;
-        _ = self.parseOr() catch |err| {
+        const probed = self.parseOr() catch |err| {
             self.skip = outer_skip;
             return err;
         };
         const has_if = self.match("if");
         self.skip = outer_skip;
         if (!has_if) {
+            if (outer_skip > 0) return probed;
             // No conditional: parse for real from the start.
             self.pos = start;
             return self.parseOr();
@@ -1696,6 +1695,15 @@ test "set_result converts text like float() and rejects anything else" {
     try testing.expectEqual(@as(f64, 21), (try renderToMap(a, template, "{\"t\":\"21\"}")).get("t").?.float);
     for ([_][]const u8{ "{\"t\":\"n/a\"}", "{\"t\":null}", "{}" }) |payload|
         try testing.expectError(error.EvalError, renderToMap(a, template, payload));
+}
+
+test "nested parentheses cost no exponential number of steps" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const open: [20]u8 = @splat('(');
+    const close: [20]u8 = @splat(')');
+    try testing.expectEqualStrings("2", try renderTextForTest(a, try a.print("{{ {s}1 + 1{s} }}", .{ &open, &close }), &.{}));
 }
 
 test "sensor template: chained comparisons match Jinja" {
