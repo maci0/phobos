@@ -87,11 +87,6 @@ pub const JobStateCtx = struct {
         return self.isActive();
     }
 
-    /// Called when Klippy disconnects or shuts down while a job is active.
-    /// Updates internal state to error so that getLastStats() reflects the
-    /// forced error. Does NOT fire a JobEvent — the caller (klippy_connection
-    /// or history) is responsible for calling the appropriate history handler
-    /// (handleKlippyDisconnect / handleKlippyShutdown).
     fn lock(self: *JobStateCtx) void {
         if (self.io) |io| self.mutex.lockUncancelable(io);
     }
@@ -99,6 +94,9 @@ pub const JobStateCtx = struct {
         if (self.io) |io| self.mutex.unlock(io);
     }
 
+    /// Force an active job's state to error after Klippy disconnects, so that
+    /// getLastStats() reflects it. Sends no JobEvent: the caller reports the
+    /// disconnect to history.
     pub fn handleDisconnect(self: *JobStateCtx) void {
         self.lock();
         defer self.unlock();
