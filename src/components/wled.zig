@@ -56,35 +56,60 @@ const init_retry_time: std.Io.Duration = .fromSeconds(120);
 /// also pin a reader task once used.
 pub const max_strips: usize = 128;
 
-/// A stable, pinned serial port. Core protects strip state; this mutex protects
-/// a command and its reply while Core is released.
-const SerialLink = struct {
+/// The way to one device, pinned while a command uses it. Core protects strip
+/// state; `turns` lets one command and its reply at a time reach the device, in
+/// the order the commands changed the strip.
+const Link = struct {
     gpa: std.mem.Allocator,
     refs: std.atomic.Value(u32) = .init(1),
+    /// Guards `turns`.
     mutex: std.Io.Mutex = .init,
+    turns: std.DoublyLinkedList = .{},
+    turn_ended: std.Io.Condition = .init,
     port: ?serial_mod.Serial = null,
     reader: ?std.Io.Future(void) = null,
     reply_ready: std.Io.Event = .unset,
     waiting: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
 
-    fn create(gpa: std.mem.Allocator) !*SerialLink {
-        const self = try gpa.create(SerialLink);
+    fn create(gpa: std.mem.Allocator) !*Link {
+        const self = try gpa.create(Link);
         self.* = .{ .gpa = gpa };
         return self;
     }
 
-    fn retain(self: *SerialLink) void {
+    fn retain(self: *Link) void {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
 
-    fn release(self: *SerialLink) void {
+    fn release(self: *Link) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         self.closePort();
         self.gpa.destroy(self);
     }
 
-    fn closePort(self: *SerialLink) void {
+    /// Queue a command. Call under Core, then `awaitTurn` with Core released and
+    /// `endTurn` whatever came of it.
+    fn takeTurn(self: *Link, io: std.Io, turn: *std.DoublyLinkedList.Node) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.turns.append(turn);
+    }
+
+    fn awaitTurn(self: *Link, io: std.Io, turn: *std.DoublyLinkedList.Node) std.Io.Cancelable!void {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        while (self.turns.first != turn) try self.turn_ended.wait(io, &self.mutex);
+    }
+
+    fn endTurn(self: *Link, io: std.Io, turn: *std.DoublyLinkedList.Node) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.turns.remove(turn);
+        self.turn_ended.broadcast(io);
+    }
+
+    fn closePort(self: *Link) void {
         const port = if (self.port) |*port| port else return;
         if (self.reader) |*reader| reader.cancel(port.io);
         self.reader = null;
@@ -94,7 +119,7 @@ const SerialLink = struct {
 
     /// Runs until canceled: a device whose replies nobody reads stalls on its
     /// next write.
-    fn readReplies(self: *SerialLink) void {
+    fn readReplies(self: *Link) void {
         const port = &self.port.?;
         var reply: [max_reply_bytes]u8 = undefined;
         var len: usize = 0;
@@ -129,9 +154,7 @@ const SerialLink = struct {
         }
     }
 
-    fn send(self: *SerialLink, io: std.Io, path: []const u8, baud: u32, timeout: std.Io.Duration, body: []const u8, query: bool) !void {
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
+    fn send(self: *Link, io: std.Io, path: []const u8, baud: u32, timeout: std.Io.Duration, body: []const u8, query: bool) !void {
         if (self.failed.load(.acquire)) self.closePort();
         if (self.port == null) {
             self.port = try serial_mod.Serial.open(io, path, baud);
@@ -196,7 +219,8 @@ pub const Strip = struct {
     send_full_chain_data: bool = true,
     transport: Transport,
     timeout: std.Io.Duration,
-    serial_link: ?*SerialLink = null,
+    /// Null without a device.
+    link: ?*Link = null,
     /// The device accepted a command, so the initial state no longer applies.
     initialized: bool = false,
 
@@ -204,7 +228,7 @@ pub const Strip = struct {
         alloc.free(self.name);
         alloc.free(self.chain_data);
         if (self.error_state) |value| alloc.free(value);
-        if (self.serial_link) |link| link.release();
+        if (self.link) |link| link.release();
         switch (self.transport) {
             .none => {},
             .http => |url| alloc.free(url),
@@ -279,7 +303,7 @@ fn setWledBody(alloc: std.mem.Allocator, strip: *Strip, index: ?usize) std.Io.Wr
 }
 
 /// Send `body` over `transport`.
-fn transmit(gpa: std.mem.Allocator, io: std.Io, transport: Transport, link: ?*SerialLink, timeout: std.Io.Duration, body: []const u8, query: bool) !void {
+fn transmit(gpa: std.mem.Allocator, io: std.Io, transport: Transport, link: *Link, timeout: std.Io.Duration, body: []const u8, query: bool) !void {
     switch (transport) {
         .none => {},
         .http => |url| {
@@ -310,7 +334,7 @@ fn transmit(gpa: std.mem.Allocator, io: std.Io, transport: Transport, link: ?*Se
             return last_error;
         },
         .serial => |s| {
-            try link.?.send(io, s.path, s.baud, timeout, body, query);
+            try link.send(io, s.path, s.baud, timeout, body, query);
         },
     }
 }
@@ -397,7 +421,7 @@ pub const WledCtx = struct {
             .serial => |s| .{ .serial = .{ .path = try self.gpa.dupe(u8, s.path), .baud = s.baud } },
         };
         strip.transport = transport;
-        if (transport == .serial) strip.serial_link = try SerialLink.create(self.gpa);
+        if (transport != .none) strip.link = try Link.create(self.gpa);
         if (try self.strips.fetchPut(k, strip)) |prior| {
             self.gpa.free(k); // Replacements retain the map's existing key.
             var old = prior.value;
@@ -477,12 +501,16 @@ pub const WledCtx = struct {
             .serial => |s| .{ .serial = .{ .path = try alloc.dupe(u8, s.path), .baud = s.baud } },
         };
         const timeout = strip.timeout;
-        const link = strip.serial_link;
-        if (link) |pinned| pinned.retain();
-        defer if (link) |pinned| pinned.release();
+        const link = strip.link.?;
+        link.retain();
+        defer link.release();
+        var turn: std.DoublyLinkedList.Node = .{};
+        link.takeTurn(io, &turn);
         const result = blk: {
             if (self.core) |core| core.unlock(io);
             defer if (self.core) |core| core.lock(io);
+            defer link.endTurn(io, &turn);
+            link.awaitTurn(io, &turn) catch |err| break :blk err;
             break :blk transmit(self.gpa, io, transport, link, timeout, body, query);
         };
         const fresh = self.findStrip(name) orelse return error.NotFound;
@@ -1200,6 +1228,73 @@ test "http strip: POSTs JSON with Core released" {
     try testing.expect(ctx.findStrip("s").?.error_state == null);
 }
 
+test "commands for one strip reach the device one at a time and in order" {
+    const DeviceDouble = power.DeviceDouble;
+    const io = testing.io;
+    const Shared = struct {
+        var ctx: WledCtx = undefined;
+        var core: Core = undefined;
+        var second: ?std.Io.Future(void) = null;
+        var active: std.atomic.Value(u32) = undefined;
+        var overlapped: std.atomic.Value(bool) = undefined;
+
+        fn send(action: []const u8) void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            core.lock(io);
+            defer core.unlock(io);
+            processRequest(&ctx, arena.allocator(), "s", action, 1, -1, -1, -1) catch |err| std.debug.panic("send {s}: {}", .{ action, err });
+        }
+        fn onRequest(_: *DeviceDouble) void {
+            if (active.fetchAdd(1, .acq_rel) != 0) overlapped.store(true, .release);
+            defer _ = active.fetchSub(1, .acq_rel);
+            if (second != null) return;
+            second = io.concurrent(send, .{"on"}) catch unreachable;
+            // Long enough for the second command to reach an idle device.
+            io.sleep(.fromMilliseconds(50), .awake) catch {};
+        }
+    };
+    Shared.active = .init(0);
+    Shared.overlapped = .init(false);
+    Shared.second = null;
+    Shared.core = .init();
+    Shared.ctx = WledCtx.init(testing.allocator);
+    defer Shared.ctx.deinit();
+    Shared.ctx.setIo(io);
+    Shared.ctx.core = &Shared.core;
+    var devices: [2]DeviceDouble = @splat(try DeviceDouble.bind(io, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"));
+    defer devices[0].server.deinit(io);
+    var serving: [2]std.Io.Future(void) = undefined;
+    for (&devices, &serving) |*device, *task| {
+        device.on_request = Shared.onRequest;
+        task.* = try io.concurrent(DeviceDouble.serveOne, .{device});
+    }
+    defer for (&serving) |*task| task.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    try Shared.ctx.addStrip(.{ .name = "s", .transport = .{ .http = try devices[0].url(&url_buf, "/json") } });
+    Shared.send("off");
+    Shared.second.?.await(io);
+    try testing.expect(!Shared.overlapped.load(.acquire));
+    try testing.expect(Shared.ctx.findStrip("s").?.on);
+}
+
+test "a canceled command gives its turn to the next" {
+    const io = testing.io;
+    const link = try Link.create(testing.allocator);
+    defer link.release();
+    var turns: [3]std.DoublyLinkedList.Node = @splat(.{});
+    for (&turns) |*turn| link.takeTurn(io, turn);
+    try link.awaitTurn(io, &turns[0]);
+    var canceled = try io.concurrent(Link.awaitTurn, .{ link, io, &turns[1] });
+    try testing.expectError(error.Canceled, canceled.cancel(io));
+    link.endTurn(io, &turns[1]);
+    var last = try io.concurrent(Link.awaitTurn, .{ link, io, &turns[2] });
+    link.endTurn(io, &turns[0]);
+    try last.await(io);
+    link.endTurn(io, &turns[2]);
+    try testing.expectEqual(@as(?*std.DoublyLinkedList.Node, null), link.turns.first);
+}
+
 test "a toggle repeated under its key during the send is not applied again" {
     const DeviceDouble = power.DeviceDouble;
     const io = testing.io;
@@ -1324,11 +1419,11 @@ test "serial initialization queries state and retains the same connection for la
     ctx.applyInitialStates();
     try testing.expect(ctx.findStrip("serial").?.initialized);
     try peer.initial_received.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    const handle = ctx.findStrip("serial").?.serial_link.?.port.?.file.handle;
+    const handle = ctx.findStrip("serial").?.link.?.port.?.file.handle;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try ctx.wledOff(arena.allocator(), "serial");
-    try testing.expectEqual(handle, ctx.findStrip("serial").?.serial_link.?.port.?.file.handle);
+    try testing.expectEqual(handle, ctx.findStrip("serial").?.link.?.port.?.file.handle);
     try peer.done.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try serving.await(aio);
     try testing.expectEqualStrings("{\"v\":true}", peer.commands[0][0..peer.lengths[0]]);
@@ -1555,7 +1650,7 @@ test "fuzz serial query discards arbitrary startup lines before a JSON reply" {
             var peer: Peer = .{ .pty = &pty, .bytes = &bytes };
             var serving = try aio.concurrent(Peer.run, .{&peer});
             defer _ = serving.cancel(aio) catch {};
-            const link = try SerialLink.create(testing.allocator);
+            const link = try Link.create(testing.allocator);
             defer link.release();
             try link.send(aio, pty.path(), default_baud, .fromSeconds(2), "{\"v\":true}", true);
             try serving.await(aio);
@@ -1572,7 +1667,7 @@ test "serial link release joins a reader blocked on a silent device" {
     defer pty.deinit();
     var keepalive = try serial_mod.Serial.open(aio, pty.path(), default_baud);
     defer keepalive.close();
-    const link = try SerialLink.create(std.heap.smp_allocator);
+    const link = try Link.create(std.heap.smp_allocator);
     // Open the port and its reader via a non-query send; the silent PTY
     // never replies, so readReplies blocks in its read.
     try link.send(aio, pty.path(), default_baud, .fromSeconds(2), "{\"v\":true}", false);
