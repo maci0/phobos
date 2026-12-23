@@ -122,6 +122,8 @@ pub const SqliteStore = struct {
             };
         }
         var self = SqliteStore{ .io = io, .db = db.? };
+        // sqlite3_close refuses a handle that still has prepared statements.
+        errdefer self.finalizeAllStmts();
         // First: switching to WAL and creating the schema below need locks too.
         self.execSql("PRAGMA busy_timeout=5000;") catch |err|
             std.log.warn("sqlite PRAGMA busy_timeout failed: {}; writes may fail under contention", .{err});
