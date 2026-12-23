@@ -73,10 +73,14 @@ pub fn parseUsbHex(s: []const u8) ?u16 {
     return std.fmt.parseInt(u16, std.mem.trim(u8, s, " \t\r\n"), 16) catch null;
 }
 
-/// Read the first line of a sysfs attribute file into `out`, trimmed. Returns
-/// null on any error / empty. (sysfs files report size 0, so read the line.)
-fn readSysfsLine(io: std.Io, path: []const u8, out: []u8) ?[]const u8 {
-    const f = Dir.cwd().openFile(io, path, .{}) catch return null;
+/// Read the first line of a sysfs attribute file into `out`, trimmed. Null
+/// when it is empty or cannot be read, an error when the system is out of
+/// descriptors or memory. (sysfs files report size 0, so read the line.)
+fn readSysfsLine(io: std.Io, path: []const u8, out: []u8) !?[]const u8 {
+    const f = Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => return err,
+        else => return null,
+    };
     defer f.close(io);
     var rbuf: [256]u8 = undefined;
     var fr = f.reader(io, &rbuf);
@@ -102,7 +106,7 @@ const UsbIds = struct { vid: u16, pid: u16, serial: []const u8 };
 /// interface). Returns the ids + serial (serial duped into `alloc`). Paths are
 /// built into stack buffers so no per-iteration allocations are made (only the
 /// returned serial is allocated).
-fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: []const u8) ?UsbIds {
+fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: []const u8) !?UsbIds {
     var base_buf: [512]u8 = undefined;
     var path_buf: [560]u8 = undefined;
     var base = std.mem.print(&base_buf, "{s}/{s}/device", .{ tty_root, name }) catch return null;
@@ -111,16 +115,16 @@ fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: 
         var vbuf: [16]u8 = undefined;
         var pbuf: [16]u8 = undefined;
         const vpath = std.mem.print(&path_buf, "{s}/idVendor", .{base}) catch return null;
-        if (readSysfsLine(io, vpath, &vbuf)) |vs| {
+        if (try readSysfsLine(io, vpath, &vbuf)) |vs| {
             // vs is copied into vbuf, so path_buf is free to reuse for ppath.
             const ppath = std.mem.print(&path_buf, "{s}/idProduct", .{base}) catch return null;
-            if (readSysfsLine(io, ppath, &pbuf)) |ps| {
+            if (try readSysfsLine(io, ppath, &pbuf)) |ps| {
                 const vid = parseUsbHex(vs) orelse return null;
                 const pid = parseUsbHex(ps) orelse return null;
                 var sbuf: [128]u8 = undefined;
                 const spath = std.mem.print(&path_buf, "{s}/serial", .{base}) catch return null;
-                const ser = readSysfsLine(io, spath, &sbuf) orelse "";
-                return .{ .vid = vid, .pid = pid, .serial = alloc.dupe(u8, ser) catch return null };
+                const ser = try readSysfsLine(io, spath, &sbuf) orelse "";
+                return .{ .vid = vid, .pid = pid, .serial = try alloc.dupe(u8, ser) };
             }
         }
         // Append "/.." for the next level up. Build into path_buf, then copy back
@@ -138,37 +142,24 @@ fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: 
 /// Only USB tty names are probed: every scan would otherwise open several
 /// attribute paths for each of the kernel's 64 virtual consoles.
 /// Device paths are formed as `<dev_prefix>/<tty-name>` (e.g. /dev/ttyACM0).
-/// Returned slice + its strings are owned by `alloc`.
-pub fn findTd1Devices(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, dev_prefix: []const u8) []Td1Device {
+/// A failure to look (out of descriptors or memory) is an error, so that it
+/// cannot pass for unplugged devices.
+pub fn findTd1Devices(io: std.Io, arena: std.mem.Allocator, tty_root: []const u8, dev_prefix: []const u8) ![]Td1Device {
     var list: std.ArrayList(Td1Device) = .empty;
-    var dir = Dir.cwd().openDir(io, tty_root, .{ .iterate = true }) catch return &.{};
+    var dir = Dir.cwd().openDir(io, tty_root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
     defer dir.close(io);
     var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
+    while (try it.next(io)) |entry| {
         if (list.items.len == max_devices) break;
         if (!std.mem.startsWith(u8, entry.name, "ttyACM") and !std.mem.startsWith(u8, entry.name, "ttyUSB")) continue;
-        const ids = readTd1Ids(io, alloc, tty_root, entry.name) orelse continue;
-        if (!isTd1VidPid(ids.vid, ids.pid) or ids.serial.len == 0 or !std.unicode.utf8ValidateSlice(ids.serial)) {
-            alloc.free(ids.serial);
-            continue;
-        }
-        const path = std.Io.Dir.path.join(alloc, &.{ dev_prefix, entry.name }) catch {
-            alloc.free(ids.serial);
-            continue;
-        };
-        list.append(alloc, .{ .path = path, .serial = ids.serial }) catch {
-            alloc.free(path);
-            alloc.free(ids.serial);
-        };
+        const ids = try readTd1Ids(io, arena, tty_root, entry.name) orelse continue;
+        if (!isTd1VidPid(ids.vid, ids.pid) or ids.serial.len == 0 or !std.unicode.utf8ValidateSlice(ids.serial)) continue;
+        try list.append(arena, .{ .path = try Dir.path.join(arena, &.{ dev_prefix, entry.name }), .serial = ids.serial });
     }
-    return list.toOwnedSlice(alloc) catch {
-        for (list.items) |device| {
-            alloc.free(device.path);
-            alloc.free(device.serial);
-        }
-        list.deinit(alloc);
-        return &.{};
-    };
+    return list.items;
 }
 
 // --- Connection ---
@@ -405,6 +396,8 @@ pub const Td1Ctx = struct {
     core: ?*Core = null,
     poll_thread: ?std.Thread = null,
     poll_stop: std.Io.Event = .unset,
+    /// Whether the last scan failed. A repeated failure is logged once.
+    scan_failed: bool = false,
     tty_root: []const u8 = "/sys/class/tty",
     dev_prefix: []const u8 = "/dev",
     baud: u32 = 115200,
@@ -551,7 +544,12 @@ pub const Td1Ctx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const devs = findTd1Devices(io, a, self.tty_root, self.dev_prefix);
+        const devs = findTd1Devices(io, a, self.tty_root, self.dev_prefix) catch |err| {
+            if (!self.scan_failed) std.log.warn("TD1 scan failed, devices left as they are: {}", .{err});
+            self.scan_failed = true;
+            return;
+        };
+        self.scan_failed = false;
         for (devs) |device| {
             if (self.poll_stop.isSet()) return;
             core.lock(io);
@@ -685,6 +683,8 @@ fn objParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
     return p.value;
 }
 
+const tmp_path = @import("../testutil/tmp_path.zig");
+
 /// sysfs tty tree with one tty per entry (name, vid, pid, serial) under
 /// `sys`, and a `dev` directory for device nodes, in a temp dir.
 const FakeTtys = struct {
@@ -744,28 +744,16 @@ test "findTd1Devices: matches TD-1 vid/pid in a temp sysfs tree, skips others" {
     defer ttys.deinit();
     try ttys.tmp.dir.createDirPath(testing.io, "sys/ttyACM3");
 
-    const devs = findTd1Devices(testing.io, testing.allocator, ttys.sys, "/dev");
-    defer {
-        for (devs) |device| {
-            testing.allocator.free(device.path);
-            testing.allocator.free(device.serial);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator, sys: []const u8) !void {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const devs = try findTd1Devices(testing.io, arena.allocator(), sys, "/dev");
+            try testing.expectEqual(@as(usize, 1), devs.len);
+            try testing.expectEqualStrings("/dev/ttyACM0", devs[0].path);
+            try testing.expectEqualStrings("TD1ABC", devs[0].serial);
         }
-        testing.allocator.free(devs);
-    }
-    try testing.expectEqual(@as(usize, 1), devs.len);
-    try testing.expectEqualStrings("/dev/ttyACM0", devs[0].path);
-    try testing.expectEqualStrings("TD1ABC", devs[0].serial);
-    for (0..8) |index| {
-        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
-        const alloc = failing.allocator();
-        const devices = findTd1Devices(testing.io, alloc, ttys.sys, "/dev");
-        for (devices) |device| {
-            alloc.free(device.path);
-            alloc.free(device.serial);
-        }
-        alloc.free(devices);
-        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-    }
+    }.run, .{@as([]const u8, ttys.sys)});
 }
 
 test "fuzz parseUsbHex: arbitrary inputs never crash" {
@@ -904,6 +892,27 @@ test "scanOnce: a device node that cannot be opened is still listed" {
     ctx.dev_prefix = ttys.dev;
     ctx.scanOnce(testing.io, &core);
     try testing.expect(!ctx.conns.get("NODEV").?.done_initializing);
+}
+
+test "scanOnce: a failed scan keeps the known devices" {
+    var ttys = try FakeTtys.init(&.{.{ "ttyACM0", "e4b2\n", "0045\n", "KEPT\n" }});
+    defer ttys.deinit();
+    var core = Core.init();
+    var ctx = Td1Ctx.init(std.heap.smp_allocator, testing.io);
+    defer ctx.deinit();
+    ctx.tty_root = ttys.sys;
+    ctx.dev_prefix = ttys.dev;
+    ctx.scanOnce(testing.io, &core);
+    var buf: [256]u8 = undefined;
+    // Not a directory, so it cannot be listed.
+    ctx.tty_root = try tmp_path.path(&buf, &ttys.tmp, "sys/ttyACM0/device/serial");
+    ctx.scanOnce(testing.io, &core);
+    try testing.expect(ctx.readers.contains("KEPT") and ctx.conns.contains("KEPT"));
+    // Without the directory, nothing is plugged in.
+    ctx.tty_root = ttys.sys;
+    try ttys.tmp.dir.deleteTree(testing.io, "sys");
+    ctx.scanOnce(testing.io, &core);
+    try testing.expectEqual(@as(usize, 0), ctx.readers.count());
 }
 
 test "TD1 errors.txt blocks are acknowledged and exposed before any reading" {
