@@ -2270,7 +2270,7 @@ test "filters: upper, lower, title, length, first and last handle non-ASCII" {
     // parsing returned the 0 default for e.g. an Arabic-Indic payload.
     try testing.expectEqualStrings("123", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{661}\u{662}\u{663}" } }}));
     try testing.expectEqualStrings("1.5", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{ff11}.5" } }}));
-    // `std.fmt` reads both of these; Python refuses them and Jinja falls back.
+    // `std.fmt` accepts some of these; Python refuses them and Jinja falls back.
     for ([_][]const u8{ "0x10", "1__0", "_1", "1_" }) |bad| {
         try testing.expectEqualStrings("0 0.0", try renderTextForTest(a, "{ s|int } { s|float }", &.{.{ "s", .{ .string = bad } }}));
     }
