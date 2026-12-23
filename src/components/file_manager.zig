@@ -220,6 +220,8 @@ pub const FileCtx = struct {
                 return;
             },
         };
+        if (std.mem.eql(u8, action, "delete_file")) removeThumbnails(io, self.gpa, resolved);
+        if (std.mem.eql(u8, action, "move_file")) if (source) |src| removeThumbnails(io, self.gpa, .{ .root = src.root, .rel = src.rel, .abs = "" });
         self.forgetMetadata(action, abs, if (source) |src| try std.Io.Dir.path.join(alloc, &.{ src.root.path, src.rel }) else null);
         const info = try buildNotifyInfo(io, alloc, action, root, rel, abs, source);
         var params: std.json.Array = .init(alloc);
@@ -1380,6 +1382,11 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         sp.sync(io) catch |err| return accessError(err);
         dp.sync(io) catch |err| return accessError(err);
         action = if (src_kind == .dir) "move_dir" else "move_file";
+        // The next metadata request stores them again under the new name.
+        if (src_kind != .dir) {
+            removeThumbnails(io, ctx.gpa, src);
+            removeThumbnails(io, ctx.gpa, target);
+        }
         ctx.move_replays.record(ctx.gpa, idem_key, identity, action);
     } else if (src_kind == .dir) {
         try copyTree(io, alloc, src, target);
@@ -1490,6 +1497,7 @@ pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8)
     defer parent.close(io);
     parent.dir.deleteFile(io, parent.name) catch |err| return accessError(err);
     parent.sync(io) catch |err| return accessError(err);
+    removeThumbnails(io, ctx.gpa, resolved);
 
     const info = try buildNotifyInfo(io, alloc, "delete_file", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -1639,6 +1647,46 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
         }
     }
     return .{ .array = thumbs };
+}
+
+/// Delete the images stored for a gcode file that was deleted, moved or
+/// replaced. Best effort: a leftover image is only wasted space.
+fn removeThumbnails(io: std.Io, gpa: std.mem.Allocator, gcode: Resolved) void {
+    if (!std.mem.eql(u8, gcode.root.name, "gcodes") or !isGcodeExt(gcode.rel)) return;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    removeThumbnailsIn(io, arena.allocator(), gcode) catch |err| switch (err) {
+        error.NotFound => {},
+        else => std.log.warn("thumbnails of {s} not removed: {s}", .{ gcode.rel, @errorName(err) }),
+    };
+}
+
+fn removeThumbnailsIn(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved) !void {
+    const directory: Resolved = .{
+        .root = gcode.root,
+        .rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", ".thumbs" }),
+        .abs = "",
+    };
+    const dir = try directory.openDirectory(io, alloc);
+    defer dir.close(io);
+    // Deleting while iterating may skip entries on some filesystems.
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (isThumbnailOf(entry.name, std.Io.Dir.path.stem(gcode.rel))) try names.append(alloc, try alloc.dupe(u8, entry.name));
+    }
+    for (names.items) |name| try dir.deleteFile(io, name);
+}
+
+/// True for `<stem>-<width>x<height>.png`, the name `thumbnailsJson` stores.
+fn isThumbnailOf(name: []const u8, stem: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, stem) or !std.mem.endsWith(u8, name, ".png")) return false;
+    if (name.len < stem.len + "-1x1.png".len or name[stem.len] != '-') return false;
+    const size = name[stem.len + 1 .. name.len - ".png".len];
+    const x = std.mem.findScalar(u8, size, 'x') orelse return false;
+    if (x == 0 or x + 1 == size.len) return false;
+    for (size, 0..) |byte, i| if (i != x and !std.ascii.isDigit(byte)) return false;
+    return true;
 }
 
 /// Not synced: an image lost or cut short by a power failure differs from its
@@ -3888,6 +3936,46 @@ test "storeThumbnail keeps an identical image and repairs a different one" {
     image[8999] +%= 1;
     try storeThumbnail(tr.io, a, target, image);
     try testing.expectEqualSlices(u8, image, try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/.thumbs/m-1x1.png", a, .limited(image.len + 1)));
+}
+
+test "deleting or moving a gcode removes its stored thumbnails only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var ctx = tr.ctx();
+    defer ctx.deinit();
+    const gcode = "; thumbnail begin 1x1 4\n; QUJD\n; thumbnail end\n";
+    for ([_][]const u8{ "sub/a.gcode", "sub/a-1.gcode", "sub/b.gcode" }) |name| {
+        try tr.writeFile(try a.print("gcodes/{s}", .{name}), gcode);
+        _ = try handleMetadata(@ptrCast(&ctx), try objParams(a, try a.print("{{\"filename\":\"{s}\"}}", .{name})), a);
+    }
+    _ = try deleteFileImpl(&ctx, a, "gcodes/sub/a.gcode");
+    try testing.expectEqual(StatKind.missing, tr.exists("gcodes/sub/.thumbs/a-1x1.png"));
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/sub/.thumbs/a-1-1x1.png"));
+    _ = try handleMove(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/sub/b.gcode\",\"dest\":\"gcodes/c.gcode\"}"), a);
+    try testing.expectEqual(StatKind.missing, tr.exists("gcodes/sub/.thumbs/b-1x1.png"));
+    _ = try handleMetadata(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"c.gcode\"}"), a);
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/.thumbs/c-1x1.png"));
+}
+
+test "isThumbnailOf matches only the stored name format" {
+    try testing.expect(isThumbnailOf("a-32x32.png", "a"));
+    try testing.expect(isThumbnailOf("a-1-300x300.png", "a-1"));
+    for ([_][]const u8{ "a-1-300x300.png", "a.png", "a-x1.png", "a-1x.png", "a-1x1x1.png", "ab-1x1.png", "a-1x1.jpg", "a-1.png" }) |name| {
+        try testing.expect(!isThumbnailOf(name, "a"));
+    }
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var bytes: [16]u8 = undefined;
+            smith.bytes(&bytes);
+            _ = isThumbnailOf(&bytes, bytes[0 .. bytes[0] % bytes.len]);
+            var buf: [48]u8 = undefined;
+            const name = try std.mem.print(&buf, "{s}-{d}x{d}.png", .{ bytes[0..4], bytes[5], bytes[6] });
+            try testing.expect(isThumbnailOf(name, bytes[0..4]));
+        }
+    }.run, .{});
 }
 
 test "fuzz thumbnail persistence validates dimensions and base64 before writing" {

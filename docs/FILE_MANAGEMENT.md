@@ -30,7 +30,9 @@ Embedded `thumbnail begin` PNG blocks are decoded into
 `<gcode directory>/.thumbs/<gcode stem>-<width>x<height>.png`. Metadata returns
 `width`, `height`, decoded `size` and `relative_path`; `server.files.thumbnails`
 returns `thumbnail_path` relative to the gcodes root. Clients download those
-paths through `/server/files/gcodes/...`, with `image/png` content type. Invalid
+paths through `/server/files/gcodes/...`, with `image/png` content type. Deleting
+or moving a G-code file removes its images; the next metadata request for the
+moved file stores them again. Invalid
 base64, size mismatches and non-positive dimensions are omitted.
 
 Metadata parsing and image decoding use a per-file scratch arena backed by the
