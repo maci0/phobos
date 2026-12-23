@@ -107,6 +107,12 @@ pub fn parseKey(value: anytype) Error!ParsedKey {
     };
 }
 
+/// The part of `key` after `old` when `key` is `old` or a path below it.
+pub fn pathBelow(key: []const u8, old: []const u8) ?[]const u8 {
+    const rest = std.mem.cutPrefix(u8, key, old) orelse return null;
+    return if (rest.len == 0 or rest[0] == '/') rest else null;
+}
+
 /// Walk a dotted path (segments after the first) into a decoded JSON value.
 /// Each intermediate step must be an object. Returns the addressed sub-value
 /// (a borrow into `root`) or `KeyNotFound`.
@@ -250,6 +256,8 @@ pub const VTable = struct {
     /// Sorted.
     listNamespaces: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error![][]const u8,
     getNamespace: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value,
+    /// Optional; the in-memory test store has no such operation.
+    moveRecords: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, old: []const u8, new: ?[]const u8) Error!void = null,
     /// Optional; for a backend that reads the whole namespace on every `getItem`.
     readWhole: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value = null,
     /// Optional unfiltered history page. Null selects the namespace fallback.
@@ -346,6 +354,14 @@ pub const DataStore = struct {
     }
     pub fn deleteItem(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         return self.vtable.deleteItem(self.ctx, arena, namespace, Key.init(key));
+    }
+    /// Rename the record `old` and those of the paths below it, `old/...`, to
+    /// `new`, replacing records there. A null `new` deletes them. All in one
+    /// write, and none when there is no such record. Not for `history`, whose
+    /// records may also come from migrated tables.
+    pub fn moveRecords(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, old: []const u8, new: ?[]const u8) Error!void {
+        const op = self.vtable.moveRecords orelse return Error.BackendError;
+        return op(self.ctx, arena, namespace, old, new);
     }
     pub fn listNamespaces(self: DataStore, arena: std.mem.Allocator) Error![][]const u8 {
         return self.vtable.listNamespaces(self.ctx, arena);

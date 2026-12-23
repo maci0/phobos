@@ -161,6 +161,22 @@ pub const FileStore = struct {
         try self.save(arena, namespace, obj);
     }
 
+    pub fn moveRecords(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, old: []const u8, new: ?[]const u8) Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const obj = try self.load(arena, namespace);
+        var kept: json.ObjectMap = .empty;
+        var moved: json.ObjectMap = .empty;
+        for (obj.keys(), obj.values()) |key, value| {
+            if (ds.pathBelow(key, old)) |rest| {
+                try moved.put(arena, try arena.print("{s}{s}", .{ new orelse old, rest }), value);
+            } else try kept.put(arena, key, value);
+        }
+        if (moved.count() == 0) return;
+        if (new != null) for (moved.keys(), moved.values()) |key, value| try kept.put(arena, key, value);
+        try self.save(arena, namespace, kept);
+    }
+
     pub fn deleteItem(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         const pk = try ds.parseKey(key);
         const segs = pk.slice();
@@ -422,6 +438,77 @@ test "FileStore: insert / get / update / delete round-trip + persistence" {
         };
         try testing.expect(found);
     }
+}
+
+/// The records below as JSON, on either backend.
+fn movedRecords(a: std.mem.Allocator, store: ds.DataStore, keys: []const []const u8, old: []const u8, new: ?[]const u8) ![]const u8 {
+    var records: json.ObjectMap = .empty;
+    for (keys, 0..) |key, i| try records.put(a, key, .{ .integer = @intCast(i) });
+    try store.insertItems(a, "ns", records);
+    try store.insertItem(a, "other", ds.Key{ .segments = &.{old} }, .{ .integer = 7 });
+    try store.moveRecords(a, "ns", old, new);
+    try testing.expectEqual(7, (try store.getItem(a, "other", ds.Key{ .segments = &.{old} })).?.integer);
+    const left = (try store.getNamespace(a, "ns")).object;
+    const names = try a.dupe([]const u8, left.keys());
+    sort_strings.sort(names);
+    var out: std.Io.Writer.Allocating = .init(a);
+    for (names) |name| {
+        try out.writer.print("{s}={d} ", .{ name, left.get(name).?.integer });
+        _ = try store.deleteItem(a, "ns", ds.Key{ .segments = &.{name} });
+    }
+    return out.written();
+}
+
+test "moveRecords: moves or deletes a path with everything below it on both backends" {
+    const SqliteStore = @import("sqlite_store.zig").SqliteStore;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files = try FileStore.open(testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", a));
+    defer files.deinit();
+    var sqlite = try SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    const keys = [_][]const u8{ "a", "a-b", "a.g", "a/b.g", "a/c/\u{e9}.g", "a0", "b/b.g", "%", "z" };
+    for ([_]ds.DataStore{ files.dataStore(), sqlite.dataStore() }) |store| {
+        for ([_]struct { []const u8, ?[]const u8, []const u8 }{
+            .{ "a", null, "%=7 a-b=1 a.g=2 a0=5 b/b.g=6 z=8 " },
+            .{ "a", "b", "%=7 a-b=1 a.g=2 a0=5 b=0 b/b.g=3 b/c/\u{e9}.g=4 z=8 " },
+            .{ "a/c/\u{e9}.g", "\u{e9}/x", "%=7 a=0 a-b=1 a.g=2 a/b.g=3 a0=5 b/b.g=6 z=8 \u{e9}/x=4 " },
+            .{ "z", "a", "%=7 a=8 a-b=1 a.g=2 a/b.g=3 a/c/\u{e9}.g=4 a0=5 b/b.g=6 " },
+            .{ "none", "a", "%=7 a=0 a-b=1 a.g=2 a/b.g=3 a/c/\u{e9}.g=4 a0=5 b/b.g=6 z=8 " },
+        }) |case| try testing.expectEqualStrings(case[2], try movedRecords(a, store, &keys, case[0], case[1]));
+    }
+}
+
+test "fuzz moveRecords: both backends agree" {
+    const SqliteStore = @import("sqlite_store.zig").SqliteStore;
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var files = try FileStore.open(testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", a));
+            defer files.deinit();
+            var sqlite = try SqliteStore.open(testing.io, ":memory:");
+            defer sqlite.deinit();
+            const parts = [_][]const u8{ "a", "b", "a/b", "a/a", "a0", "a-", "\u{e9}", "\u{e9}/a" };
+            var keys: [4][]const u8 = undefined;
+            for (&keys, 0..) |*key, i| key.* = parts[smith.valueRangeAtMostWithHash(u8, 0, parts.len - 1, @intCast(i))];
+            const old = parts[smith.valueRangeAtMostWithHash(u8, 0, parts.len - 1, 4)];
+            const pick = smith.valueRangeAtMostWithHash(u8, 0, parts.len, 5);
+            const new = if (pick < parts.len) parts[pick] else null;
+            // A path does not move onto itself, below itself or onto its parent.
+            if (new) |path| if (ds.pathBelow(path, old) != null or ds.pathBelow(old, path) != null) return;
+            try testing.expectEqualStrings(
+                try movedRecords(a, files.dataStore(), &keys, old, new),
+                try movedRecords(a, sqlite.dataStore(), &keys, old, new),
+            );
+        }
+    }.run, .{});
 }
 
 test "insertItems: replaces whole records on both backends and keeps the others" {

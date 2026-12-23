@@ -653,6 +653,16 @@ pub const HistoryCtx = struct {
         return file[0].job;
     }
 
+    /// Let the stored metadata records follow a file or directory that moved from
+    /// `old` to `new`, or delete them when it is gone.
+    pub fn moveFileRecords(self: *const HistoryCtx, old: []const u8, new: ?[]const u8) void {
+        if (old.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        self.store.moveRecords(arena.allocator(), ns_file_metadata, old, new) catch |err|
+            std.log.warn("stored metadata of {s} not updated: {}", .{ old, err });
+    }
+
     /// The largest stored job id plus one. The store answers from its keys;
     /// only one that cannot makes this read every record.
     fn nextJobId(self: *HistoryCtx, alloc: std.mem.Allocator) !u64 {

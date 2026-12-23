@@ -54,6 +54,7 @@ const confighelper = @import("../config/confighelper.zig");
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
 const gcode_metadata = @import("gcode_metadata.zig");
 const HistoryCtx = @import("history.zig").HistoryCtx;
+const pathBelow = @import("../store/datastore.zig").pathBelow;
 const job_state_component = @import("job_state.zig");
 const ServerInfo = @import("../server/methods.zig").ServerInfo;
 const zip_writer = @import("../util/zip_writer.zig");
@@ -221,6 +222,9 @@ pub const FileCtx = struct {
                 return;
             },
         };
+        const item: SourceItem = .{ .root = root, .rel = rel };
+        if (source) |src| self.moveObservedRecords(io, alloc, src, item);
+        if (std.mem.startsWith(u8, action, "delete_")) self.moveObservedRecords(io, alloc, item, null);
         if (std.mem.eql(u8, action, "delete_file")) removeThumbnails(io, self.gpa, resolved);
         if (std.mem.eql(u8, action, "move_file")) if (source) |src| removeThumbnails(io, self.gpa, .{ .root = src.root, .rel = src.rel, .abs = "" });
         self.forgetMetadata(action, abs, if (source) |src| try std.Io.Dir.path.join(alloc, &.{ src.root.path, src.rel }) else null);
@@ -355,6 +359,40 @@ pub const FileCtx = struct {
             return;
         };
         self.metadata_cache_bytes += json.len;
+    }
+
+    /// The stored metadata records follow gcode files that moved within gcodes,
+    /// and go when the files are deleted or leave it.
+    fn moveRecords(self: *const FileCtx, source: SourceItem, target: ?SourceItem) void {
+        const history = self.history orelse return;
+        if (!std.mem.eql(u8, source.root.name, "gcodes")) return;
+        const kept = if (target) |item| std.mem.eql(u8, item.root.name, "gcodes") else false;
+        history.moveFileRecords(source.rel, if (kept) target.?.rel else null);
+    }
+
+    /// `moveRecords` for a directory that was copied to `target` and then removed
+    /// only in part. Files that are still at the source keep their records.
+    fn moveRemovedRecords(self: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, source: Resolved, target: Resolved) !void {
+        var walker = try RootWalker.init(io, alloc, target, .list);
+        defer walker.deinit(io);
+        var moved: ?[]const u8 = null;
+        while (try walker.next(io)) |entry| {
+            if (moved) |path| if (pathBelow(entry.path, path) != null) continue;
+            if (entry.kind != .directory and !isGcodeExt(entry.basename)) continue;
+            const from = try childResolved(alloc, source, entry.path);
+            if (try resolvedKind(io, alloc, from) != .missing) continue;
+            const to = try childResolved(alloc, target, entry.path);
+            self.moveRecords(.{ .root = from.root, .rel = from.rel }, .{ .root = to.root, .rel = to.rel });
+            moved = try alloc.dupe(u8, entry.path);
+        }
+    }
+
+    /// `moveRecords` for a change that was observed, perhaps some time ago. A
+    /// path that exists again keeps its records.
+    fn moveObservedRecords(self: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, source: SourceItem, target: ?SourceItem) void {
+        const path: Resolved = .{ .root = source.root, .rel = source.rel, .abs = "" };
+        const kind = resolvedKind(io, alloc, path) catch return;
+        if (kind == .missing) self.moveRecords(source, target);
     }
 
     /// Drop the records an observed change can affect. Records are also
@@ -1361,6 +1399,7 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
         parent.dir.deleteDir(io, parent.name) catch |err| return accessError(err);
     }
     parent.sync(io) catch |err| return accessError(err);
+    ctx.moveRecords(.{ .root = resolved.root, .rel = resolved.rel }, null);
 
     const info = try buildNotifyInfo(io, alloc, "delete_dir", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -1444,7 +1483,11 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         var dp = target.parent(io, alloc, .{}) catch |err| return accessError(err);
         defer dp.close(io);
         sp.dir.rename(sp.name, dp.dir, dp.name, io) catch |err| switch (err) {
-            error.CrossDevice => moveByCopy(ctx, io, alloc, src, target, sp, dp, src_kind) catch |copy_err| return accessError(copy_err),
+            error.CrossDevice => moveByCopy(ctx, io, alloc, src, target, sp, dp, src_kind) catch |copy_err| {
+                if (copy_err == error.SourceNotRemoved and src_kind == .dir) ctx.moveRemovedRecords(io, alloc, src, target) catch |record_err|
+                    std.log.warn("stored metadata below {s} not updated: {s}", .{ src.rel, @errorName(record_err) });
+                return accessError(copy_err);
+            },
             else => return accessError(err),
         };
         // Directory entries are not durable until the directories sync;
@@ -1452,6 +1495,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         // destination share a directory the second sync is a no-op flush.
         sp.sync(io) catch |err| return accessError(err);
         dp.sync(io) catch |err| return accessError(err);
+        ctx.moveRecords(.{ .root = src.root, .rel = src.rel }, .{ .root = target.root, .rel = target.rel });
         action = if (src_kind == .dir) "move_dir" else "move_file";
         // The next metadata request stores them again under the new name.
         if (src_kind != .dir) {
@@ -1592,6 +1636,7 @@ pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8)
     parent.dir.deleteFile(io, parent.name) catch |err| return accessError(err);
     parent.sync(io) catch |err| return accessError(err);
     removeThumbnails(io, ctx.gpa, resolved);
+    ctx.moveRecords(.{ .root = resolved.root, .rel = resolved.rel }, null);
 
     const info = try buildNotifyInfo(io, alloc, "delete_file", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -3823,6 +3868,119 @@ test "a directory listing reads the stored metadata records once and keeps only 
         }
         try testing.expect(kept.allocated_bytes <= 4 * 1024 * 1024);
         try testing.expect(scratch.allocated_bytes <= 4 * 1024 * 1024);
+    }
+}
+
+test "stored metadata records follow moved files and go with deleted ones" {
+    const FileStore = @import("../store/file_store.zig").FileStore;
+    const SqliteStore = @import("../store/sqlite_store.zig").SqliteStore;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |file_backend| {
+        var tr = try TestRoots.init(a);
+        defer tr.deinit();
+        var files = try FileStore.open(tr.io, try std.Io.Dir.path.join(a, &.{ tr.base_path, "db" }));
+        defer files.deinit();
+        var sqlite = try SqliteStore.open(tr.io, ":memory:");
+        defer sqlite.deinit();
+        const store = if (file_backend) files.dataStore() else sqlite.dataStore();
+        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .job_user = "", .gpa = testing.allocator };
+        var core: @import("../server/core.zig").Core = .{};
+        var conns = @import("../server/connections.zig").Connections.init(testing.allocator, &core);
+        defer conns.deinit(tr.io);
+        var bus = NotifyBus.init(&core, &conns);
+        var ctx = tr.ctx();
+        defer ctx.deinit();
+        ctx.history = &history;
+        ctx.bus = &bus;
+        core.lock(tr.io);
+        defer core.unlock(tr.io);
+        var records: std.json.ObjectMap = .empty;
+        for ([_][]const u8{ "a.gcode", "b.gcode", "c.gcode", "d/e.gcode", "d/f/g.gcode", "d2/h.gcode", "i.gcode", "j.gcode" }) |name| {
+            try tr.writeFile(try a.print("gcodes/{s}", .{name}), name);
+            const modified = ctx.fileModified("gcodes", name).?;
+            try records.put(a, name, try objParams(a, try a.print("{{\"modified\":{d},\"print_start_time\":1.5,\"job_id\":\"{s}\"}}", .{ modified, name })));
+        }
+        try store.insertItems(a, "gcode_metadata", records);
+
+        _ = try handleMove(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/k.gcode\"}"), a);
+        _ = try handleMove(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/d\",\"dest\":\"gcodes/d2\"}"), a);
+        _ = try handleMove(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/b.gcode\",\"dest\":\"config\"}"), a);
+        _ = try deleteFileImpl(&ctx, a, "gcodes/c.gcode");
+        try testing.expectEqualStrings("a.gcode", (try history.fileJob(a, "k.gcode", ctx.fileModified("gcodes", "k.gcode").?)).?.job_id);
+        // The observer reports the same moves later, and changes made by others.
+        const gcodes = tr.roots[0];
+        try ctx.notifyObservedLocked("move_file", gcodes, "k.gcode", .{ .root = gcodes, .rel = "a.gcode" });
+        try ctx.notifyObservedLocked("move_dir", gcodes, "d2/d", .{ .root = gcodes, .rel = "d" });
+        // This path exists again.
+        try ctx.notifyObservedLocked("delete_file", gcodes, "i.gcode", null);
+        try tr.tmp.dir.deleteFile(tr.io, "gcodes/j.gcode");
+        try ctx.notifyObservedLocked("delete_file", gcodes, "j.gcode", null);
+        const kept = (try store.getNamespace(a, "gcode_metadata")).object;
+        try testing.expectEqual(5, kept.count());
+        for ([_][2][]const u8{ .{ "k.gcode", "a.gcode" }, .{ "d2/d/e.gcode", "d/e.gcode" }, .{ "d2/d/f/g.gcode", "d/f/g.gcode" }, .{ "d2/h.gcode", "d2/h.gcode" }, .{ "i.gcode", "i.gcode" } }) |pair|
+            try testing.expectEqualStrings(pair[1], kept.get(pair[0]).?.object.get("job_id").?.string);
+
+        _ = try handleDeleteDirectory(@ptrCast(&ctx), try objParams(a, "{\"path\":\"gcodes/d2\",\"force\":true}"), a);
+        try testing.expectEqual(2, (try store.getNamespace(a, "gcode_metadata")).object.count());
+    }
+}
+
+test "stored metadata records of files that a move could not remove stay" {
+    const SqliteStore = @import("../store/sqlite_store.zig").SqliteStore;
+    const Fault = struct {
+        var after: usize = undefined;
+
+        fn rename(userdata: ?*anyopaque, old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Dir.RenameError!void {
+            if (std.mem.eql(u8, old_name, "tree")) return error.CrossDevice;
+            return testing.io.vtable.dirRename(userdata, old_dir, old_name, new_dir, new_name);
+        }
+
+        fn deleteFile(userdata: ?*anyopaque, dir: Dir, name: []const u8) Dir.DeleteFileError!void {
+            if (after == 0) return error.AccessDenied;
+            try testing.io.vtable.dirDeleteFile(userdata, dir, name);
+            after -= 1;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.dirRename = Fault.rename;
+    vtable.dirDeleteFile = Fault.deleteFile;
+    const names = [_][]const u8{ "a.gcode", "b.gcode", "sub/c.gcode", "sub/d.gcode" };
+    for (0..names.len + 1) |removed| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var tr = try TestRoots.init(a);
+        defer tr.deinit();
+        var sqlite = try SqliteStore.open(tr.io, ":memory:");
+        defer sqlite.deinit();
+        const store = sqlite.dataStore();
+        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .job_user = "", .gpa = testing.allocator };
+        var ctx = tr.ctx();
+        defer ctx.deinit();
+        ctx.io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+        ctx.history = &history;
+        var records: std.json.ObjectMap = .empty;
+        for (names) |name| {
+            try tr.writeFile(try a.print("gcodes/tree/{s}", .{name}), name);
+            try records.put(a, try a.print("tree/{s}", .{name}), .{ .string = name });
+        }
+        try store.insertItems(a, "gcode_metadata", records);
+
+        Fault.after = removed;
+        const result = handleMove(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"gcodes/new\"}"), a);
+        if (removed < names.len) try testing.expectError(error.SourceNotRemoved, result) else _ = try result;
+        const stored = (try store.getNamespace(a, "gcode_metadata")).object;
+        try testing.expectEqual(names.len, stored.count());
+        var left: usize = 0;
+        for (names) |name| {
+            const kept = tr.exists(try a.print("gcodes/tree/{s}", .{name})) == .file;
+            if (kept) left += 1;
+            const key = try a.print("{s}/{s}", .{ if (kept) "tree" else "new", name });
+            try testing.expectEqualStrings(name, stored.get(key).?.string);
+        }
+        try testing.expectEqual(names.len - removed, left);
     }
 }
 

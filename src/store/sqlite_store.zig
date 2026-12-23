@@ -43,6 +43,8 @@ pub const SqliteStore = struct {
         record_get,
         record_put,
         record_delete,
+        records_delete,
+        records_move,
         namespace_rows,
         history_keys,
         history_keys_asc,
@@ -57,6 +59,8 @@ pub const SqliteStore = struct {
         table_max_id,
         table_totals,
 
+        /// The record ?2 and those below it: '0' is the character after '/'.
+        const path_records = "namespace=?1 AND key>=?2 AND key<?2||'0' AND (key=?2 OR key>?2||'/')";
         /// Canonical keys are minimum-width-6 hex, so numeric order is
         /// (length, text). The flag reads only the first value byte, never a
         /// whole record.
@@ -72,6 +76,8 @@ pub const SqliteStore = struct {
                 .record_put => "INSERT INTO namespace_store (namespace,key,value) VALUES (?1,?2,?3) " ++
                     "ON CONFLICT DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
                 .record_delete => "DELETE FROM namespace_store WHERE namespace=?1 AND key=?2",
+                .records_delete => "DELETE FROM namespace_store WHERE " ++ path_records,
+                .records_move => "UPDATE OR REPLACE namespace_store SET key=?3||substr(key,length(?2)+1) WHERE " ++ path_records,
                 .namespace_rows => "SELECT key, value FROM namespace_store WHERE namespace=?1",
                 .history_keys => "SELECT key FROM namespace_store WHERE namespace='history'",
                 .history_keys_asc => page_keys ++ "length(key) ASC, key ASC",
@@ -438,6 +444,17 @@ pub const SqliteStore = struct {
         errdefer self.rollbackWriteTx();
         for (records.keys(), records.values()) |key, value| try self.putRecord(arena, namespace, key, value);
         try self.execSql("COMMIT");
+    }
+
+    pub fn moveRecords(self: *SqliteStore, _: std.mem.Allocator, namespace: [:0]const u8, old: []const u8, new: ?[]const u8) Error!void {
+        self.lockRmw();
+        defer self.unlockRmw();
+        const stmt = try self.cachedStmt(if (new == null) .records_delete else .records_move);
+        defer resetStmt(stmt);
+        try bindText(stmt, 1, namespace);
+        try bindText(stmt, 2, old);
+        if (new) |key| try bindText(stmt, 3, key);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return Error.BackendError;
     }
 
     pub fn deleteItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
