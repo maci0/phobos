@@ -88,7 +88,7 @@ zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -t
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl src/json/value.zig
 zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -target x86_64-linux-musl --test-filter "JSON copy cleans" src/json/value.zig
 
-# API coverage gate (must stay at 100%)
+# API name coverage gate (must stay at 100%)
 tools/coverage.sh
 ```
 

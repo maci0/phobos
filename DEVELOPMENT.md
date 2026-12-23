@@ -215,7 +215,7 @@ Every component has the same layout. Templates: `src/components/power.zig`
 5. **Verify**:
    ```sh
    timeout 220 zig build test --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug
-   tools/coverage.sh            # must stay at 100%
+   tools/coverage.sh            # every name registered
    ```
    Pin the mode explicitly: a bare `zig build test` defaults to Debug
    anyway, but spells it nowhere, so the next editor cannot tell which
@@ -240,7 +240,7 @@ PYTHONPATH=tools uv run --locked python -m api_scanner baseline --source vendor/
 PYTHONPATH=tools uv run --locked python -m api_scanner diff --source vendor/moonraker/moonraker \
   --baseline api/api_surface.json
 
-# coverage of phobos vs the baseline (exit 0 == 100%)
+# names phobos registers vs the baseline (exit 0: all of them)
 tools/coverage.sh
 
 # scanner's own tests
@@ -249,7 +249,7 @@ uv run --locked python -m pytest tools/api_scanner/tests -q \
 ```
 
 When upstream Moonraker adds or changes endpoints, `diff` lists what moved:
-implement the delta, regenerate the baseline, and confirm coverage is back to 100%.
+implement the delta, regenerate the baseline, and confirm that every name is covered again.
 
 Forge-X uses a separate [`api/forge_x_surface.json`](api/forge_x_surface.json)
 baseline and [behavior tracker](docs/api/FORGE_X.md). Pass that baseline

@@ -31,6 +31,10 @@ socket is absent. Test totals belong with the verified commit in
 
 - `machine.reboot` and `machine.shutdown` remain no-ops. The daemon does not
   execute apt or pip.
+- `server.restart` answers `ok` without a restart. `server.logs.rollover` always
+  reports a failure and the SSDP description is always 404.
+- `notify_sudo_alert` and `notify_cpu_throttled` are never sent: phobos has no
+  systemd installation check and does not read the Raspberry Pi firmware flags.
 - The Python-version fields remain a stub; phobos does not claim to run CPython.
 - CAN discovery returns an empty list when unavailable rather than copying a
   printer-specific missing-device 500 error.

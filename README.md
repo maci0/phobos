@@ -6,31 +6,33 @@
 
 A Zig 0.17 reimplementation of [Moonraker](https://github.com/Arksine/moonraker), the API
 server for [Klipper](https://www.klipper3d.org/) 3D printers. It aims to match Moonraker's
-API exactly while idling in a few megabytes of RAM on 32-bit ARM printer hosts.
+API while idling in a few megabytes of RAM on 32-bit ARM printer hosts. The
+[per-call API table](docs/api/API_COVERAGE.md) lists where it does not.
 
 > phobos is the smaller, faster of Mars' two moons.
 
 ## Why
 
 Moonraker is about 36k lines of Python on asyncio and Tornado. On a printer-class host it
-brings the Python runtime, an event loop, and a heap that grows with load. phobos serves the
-same HTTP, WebSocket, and JSON-RPC endpoints and notifications from one static musl binary
-with bounded buffers, sized for a Cortex-A7.
+brings the Python runtime, an event loop, and a heap that grows with load. phobos registers
+the same HTTP and WebSocket endpoints and JSON-RPC methods in one static musl binary with
+bounded buffers, sized for a Cortex-A7. Some of them behave differently, see
+[Status](#status).
 
 ## Status
 
 The coverage gate checks registered endpoint paths, JSON-RPC method names and
 notification names against Moonraker `73e8d797660c`. It does not prove behavioral
-parity. The [per-call API table](docs/api/API_COVERAGE.md) records implemented,
-partial and missing behavior; [TODO.md](TODO.md) records completed work and
-remaining limits.
+parity. The per-call API table records implemented, partial and missing behavior;
+[TODO.md](TODO.md) records completed work and remaining limits.
 
 The live paths include the Klippy bridge, SQLite persistence, HTTP and WebSocket
 transports, MQTT 3.1/3.1.1/5, Spoolman accounting, RSS feeds, GPIO buttons,
 PanelDue, extension agents, all 14 upstream power types, WLED and TD-1. Git and
-Web/ZIP updates can replace configured installations. Host reboot and shutdown
-remain no-ops. Package execution requires an injected runner. Full Jinja2, LDAP
-and Apprise are out of scope.
+Web/ZIP updates can replace configured installations. Host reboot, host
+shutdown and `server.restart` answer `ok` and do nothing. Some notifications are
+never sent; the table names them. Package execution requires an injected runner.
+Full Jinja2, LDAP and Apprise are out of scope.
 
 Use `--compat forge-x` to enable Forge-X upload conversion, stock print macros
 and update behavior. Native [timelapse](docs/TIMELAPSE.md) and Feather support
@@ -117,7 +119,7 @@ scripts/test.sh Debug
 zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/api-dump && .scratch/api-dump/bin/phobos --data-path "$PWD/.scratch/api-dump-data" --dump-api | less
 .scratch/api-dump/bin/phobos schema
 
-# API coverage against the Moonraker baseline (exit 0 means 100%)
+# API coverage against the Moonraker baseline (exit 0: every name is registered)
 tools/coverage.sh
 
 # Everything CI's checks job runs, locally (see CONTRIBUTING.md)
