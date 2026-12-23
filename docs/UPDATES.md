@@ -75,7 +75,8 @@ Web and ZIP sources read their installed `release_info.json`. Fluidd and Mainsai
 web installs can instead use `.version` with their manifest. The configured repo
 must match the bundle identity. Refresh selects a GitHub release ZIP, respecting
 the installed `asset_name` when present; `remote_version` is the release
-`tag_name`, or its `name` when the tag field is absent. Updates first use Moonraker's cached
+`tag_name`, or its `name` when the tag field is absent. `channel: beta` also
+takes prereleases; any other value follows the latest stable release. Updates first use Moonraker's cached
 `remote_version` and `dl_info`, so an existing cached asset needs no API refresh.
 New client records use the `phobos_update_cache` database namespace with hex
 source-name keys. This keeps `foo.bar` separate from `foo` despite the database's

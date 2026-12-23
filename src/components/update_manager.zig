@@ -800,10 +800,11 @@ fn buildSystemStatus(alloc: std.mem.Allocator, src: Source) !std.json.Value {
 fn buildWebStatus(alloc: std.mem.Allocator, src: Source) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     // AppDeploy base keys.
-    const channel = if (src.channel.len > 0) src.channel else "stable";
-    try obj.put(alloc, "channel", .{ .string = channel });
+    const beta = std.mem.eql(u8, src.channel, "beta");
+    const invalid = !beta and src.channel.len > 0 and !std.mem.eql(u8, src.channel, "stable");
+    try obj.put(alloc, "channel", .{ .string = if (beta) "beta" else "stable" });
     try obj.put(alloc, "debug_enabled", .{ .bool = false });
-    try obj.put(alloc, "channel_invalid", .{ .bool = false });
+    try obj.put(alloc, "channel_invalid", .{ .bool = invalid });
     try obj.put(alloc, "is_valid", .{ .bool = true });
     try obj.put(alloc, "configured_type", .{ .string = src.type.name() });
     try obj.put(alloc, "info_tags", .{ .array = .init(alloc) });
@@ -2398,6 +2399,21 @@ test "buildWebStatus: web key set" {
     try testing.expectEqualStrings("mainsail", o.get("name").?.string);
     try testing.expect(o.get("last_error") != null);
     try testing.expect(o.get("warnings").? == .array);
+}
+
+test "buildWebStatus: a channel web clients do not have falls back to stable" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { channel: []const u8, reported: []const u8, invalid: bool }{
+        .{ .channel = "", .reported = "stable", .invalid = false },
+        .{ .channel = "stable", .reported = "stable", .invalid = false },
+        .{ .channel = "beta", .reported = "beta", .invalid = false },
+        .{ .channel = "dev", .reported = "stable", .invalid = true },
+    }) |case| {
+        const status = (try buildWebStatus(arena.allocator(), .{ .name = "ui", .type = .web, .channel = case.channel })).object;
+        try testing.expectEqualStrings(case.reported, status.get("channel").?.string);
+        try testing.expectEqual(case.invalid, status.get("channel_invalid").?.bool);
+    }
 }
 
 test "startWorkers puts back a web client whose update was interrupted" {

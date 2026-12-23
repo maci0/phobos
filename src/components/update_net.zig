@@ -273,7 +273,7 @@ fn repoPartValid(part: []const u8) bool {
 
 pub fn refresh(alloc: Allocator, io: Io, src: Source, current: Installed, api_base: []const u8, rate_out: *http_get.RateLimit) !Release {
     if (!repoPartValid(src.owner) or !repoPartValid(src.repo_name)) return error.InvalidRelease;
-    const url = try alloc.print("{s}/repos/{s}/{s}/releases{s}", .{ api_base, src.owner, src.repo_name, if (std.mem.eql(u8, src.channel, "dev")) "?per_page=1" else "/latest" });
+    const url = try alloc.print("{s}/repos/{s}/{s}/releases{s}", .{ api_base, src.owner, src.repo_name, if (std.mem.eql(u8, src.channel, "beta")) "?per_page=1" else "/latest" });
     const buffer = try alloc.alloc(u8, 256 * 1024);
     const body = try power.deviceRequestRateLimit(alloc, io, url, .fromSeconds(30), buffer, rate_out);
     return parseRelease(alloc, body, current.asset_name);
@@ -607,6 +607,9 @@ const FixtureHttp = struct {
     status: u16 = 200,
     extra_length: u64 = 0,
     rate_headers: []const u8 = "",
+    /// Request line of the last request.
+    request: [256]u8 = undefined,
+    request_len: usize = 0,
 
     fn init(io: Io) !FixtureHttp {
         return .{ .io = io, .server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{}) };
@@ -619,9 +622,13 @@ const FixtureHttp = struct {
         defer stream.close(self.io);
         var input: [4096]u8 = undefined;
         var reader = stream.reader(self.io, &input);
+        self.request_len = 0;
         while (true) {
             const line = reader.interface.takeDelimiterInclusive('\n') catch return;
             if (line.len <= 2) break;
+            if (self.request_len != 0) continue;
+            self.request_len = @min(line.len, self.request.len);
+            @memcpy(self.request[0..self.request_len], line[0..self.request_len]);
         }
         var output: [32768]u8 = undefined;
         var writer = stream.writer(self.io, &output);
@@ -973,6 +980,37 @@ test "refresh retains GitHub rate-limit headers" {
     try testing.expectEqual(@as(?i64, 60), rate.limit);
     try testing.expectEqual(@as(?i64, 59), rate.remaining);
     try testing.expectEqual(@as(?i64, 1893456000), rate.reset);
+}
+
+test "only the beta channel considers prereleases" {
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var server = try FixtureHttp.init(io);
+    defer server.server.deinit(io);
+    var url_buffer: [96]u8 = undefined;
+    const url = try server.url(&url_buffer);
+    const release = try alloc.print("{{\"name\":\"2.0\",\"assets\":[{{\"name\":\"client.zip\",\"browser_download_url\":\"{s}/client.zip\",\"size\":10}}]}}", .{url});
+    for ([_]struct { channel: []const u8, target: []const u8 }{
+        .{ .channel = "", .target = "/latest " },
+        .{ .channel = "stable", .target = "/latest " },
+        .{ .channel = "dev", .target = "/latest " },
+        .{ .channel = "beta", .target = "?per_page=1 " },
+    }) |case| {
+        server.body = if (std.mem.eql(u8, case.channel, "beta")) try alloc.print("[{s}]", .{release}) else release;
+        var source = fixture_source;
+        source.channel = case.channel;
+        var serving = try io.concurrent(FixtureHttp.serve, .{&server});
+        defer serving.cancel(io);
+        var rate: http_get.RateLimit = .{};
+        try testing.expectEqualStrings("2.0", (try refresh(alloc, io, source, .{ .version = "1.0" }, url, &rate)).version);
+        serving.await(io);
+        const expected = try alloc.print("GET /repos/owner/project/releases{s}", .{case.target});
+        try testing.expectStringStartsWith(server.request[0..server.request_len], expected);
+    }
 }
 
 test "release API refresh uses loopback metadata and truncated downloads retain the installation" {
