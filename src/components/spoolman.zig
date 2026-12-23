@@ -1625,7 +1625,7 @@ test "Spoolman accounts toolhead extrusion across retractions, flow and restarts
         "{\"toolhead\":{\"position\":[0,0,0,105]}}",
         "{\"toolhead\":{\"position\":[0,0,0,103]}}",
         "{\"toolhead\":{\"position\":[0,0,0,105]}}",
-        "{\"toolhead\":{\"position\":[0,0,0,107]}}",
+        "{\"toolhead\":{\"position\":[0,0,0,107,9]}}",
         "{\"toolhead\":{\"position\":[0,0,0,108]},\"gcode_move\":{\"extrude_factor\":0.5}}",
         "{\"toolhead\":{\"position\":[0,0,0,1000],\"extruder\":\"extruder1\"}}",
         "{\"toolhead\":{\"position\":[0,0,0,1002]}}",
