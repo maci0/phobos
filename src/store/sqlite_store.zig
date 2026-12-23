@@ -122,6 +122,9 @@ pub const SqliteStore = struct {
             };
         }
         var self = SqliteStore{ .io = io, .db = db.? };
+        // First: switching to WAL and creating the schema below need locks too.
+        self.execSql("PRAGMA busy_timeout=5000;") catch |err|
+            std.log.warn("sqlite PRAGMA busy_timeout failed: {}; writes may fail under contention", .{err});
         // WAL for crash-safety + concurrency; create the namespace table to match
         // Moonraker's schema (the `record` declared type drives no behaviour here
         // — we encode/decode the blobs ourselves — but keeps the schema identical).
@@ -144,11 +147,6 @@ pub const SqliteStore = struct {
             self.execSql("PRAGMA synchronous=FULL;") catch |err|
                 std.log.warn("sqlite PRAGMA synchronous=FULL failed: {}", .{err});
         }
-        // Block (up to 5s) on a contended lock instead of failing a write
-        // immediately with SQLITE_BUSY → BackendError. Covers WAL checkpoints
-        // and any concurrent reader holding the DB momentarily.
-        self.execSql("PRAGMA busy_timeout=5000;") catch |err|
-            std.log.warn("sqlite PRAGMA busy_timeout failed: {} — writes may fail under contention", .{err});
         // Bound WAL growth on a long-lived database: the default 1000-page
         // autocheckpoint bounds it only when WAL mode was actually granted.
         if (wal_ok) {
