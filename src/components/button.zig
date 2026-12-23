@@ -699,8 +699,12 @@ test "a button waiting on its method does not delay another button" {
     const now = clock.monotonicSeconds(io);
     try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "heat", false, now });
     try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "heat", true, now + 1 });
-    try std.testing.expectEqual(@as(usize, 2), button.event_count);
-    try std.testing.expectApproxEqAbs(now + 0.01, button.events[1].event.received_time, 1e-6);
+    {
+        calls.core.lock(io);
+        defer calls.core.unlock(io);
+        try std.testing.expectEqual(@as(usize, 2), button.event_count);
+        try std.testing.expectApproxEqAbs(now + 0.01, button.events[1].event.received_time, 1e-6);
+    }
     ctx.stop();
     try std.testing.expectEqual(@as(usize, 1), calls.repeats);
 }

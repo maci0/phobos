@@ -3111,6 +3111,7 @@ test "generic non-idempotent request is not retried after an ambiguous timeout" 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectError(error.DeviceRequestFailed, ctx.processDevice("plug", "on", false, arena.allocator()));
+    serving.cancel(io);
     // The server read the request but never replied; the client timed out.
     // A POST has no idempotency key, so exactly one attempt may be made.
     try testing.expectEqual(@as(usize, 1), counting.count);
