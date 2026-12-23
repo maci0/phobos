@@ -847,7 +847,7 @@ const Parser = struct {
                 .string => |s| s,
                 else => return error.EvalError,
             };
-            try out.put(self.ctx.arena, try self.ctx.arena.dupe(u8, key), toNumber(args[1]));
+            try out.put(self.ctx.arena, try self.ctx.arena.dupe(u8, key), try toNumber(args[1]));
             return .null;
         }
         if (std.mem.eql(u8, name, "range")) return self.makeRange(args[0..n]);
@@ -1331,11 +1331,12 @@ fn indexValue(v: Value, idx: Value) RenderError!Value {
     }
 }
 
-fn toNumber(v: Value) Value {
+/// sensor.py `_set_result`: numbers pass, anything else goes through float().
+fn toNumber(v: Value) RenderError!Value {
     return switch (v) {
         .integer, .float => v,
         .bool => |b| .{ .integer = if (b) 1 else 0 },
-        else => if (toInt(v)) |i| .{ .integer = i } else if (toFloat(v)) |f| .{ .float = f } else .{ .integer = 0 },
+        else => .{ .float = toFloat(v) orelse return error.EvalError },
     };
 }
 
@@ -1684,6 +1685,17 @@ test "sensor template: inline conditional matches Jinja" {
     // Syntax errors in the unchosen branch still fail, nested conditionals work.
     try testing.expectError(error.ParseError, renderTextForTest(a, "{ 1 if true else (2 }", &.{}));
     try testing.expectEqualStrings("b", try renderTextForTest(a, "{ \"a\" if false else \"b\" if true else \"c\" }", &.{}));
+}
+
+test "set_result converts text like float() and rejects anything else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const template = "{% set d = payload|fromjson %}{ set_result(\"t\", d.t) }";
+    try testing.expectEqual(@as(f64, 21.7), (try renderToMap(a, template, "{\"t\":\"21.7\"}")).get("t").?.float);
+    try testing.expectEqual(@as(f64, 21), (try renderToMap(a, template, "{\"t\":\"21\"}")).get("t").?.float);
+    for ([_][]const u8{ "{\"t\":\"n/a\"}", "{\"t\":null}", "{}" }) |payload|
+        try testing.expectError(error.EvalError, renderToMap(a, template, payload));
 }
 
 test "sensor template: chained comparisons match Jinja" {
