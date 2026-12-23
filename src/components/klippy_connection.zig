@@ -915,16 +915,20 @@ pub const KlippyCtx = struct {
 
     // --- I/O primitives ---
 
-    /// Write a framed message to the Klippy socket.
+    /// Write a framed message to the Klippy socket. A failed write may leave part
+    /// of a frame behind, so it ends the connection; the reader then reconnects.
     fn writeFrame(self: *KlippyCtx, io: std.Io, payload: []const u8) !void {
+        // Nothing is written yet, so an oversized request keeps the connection.
+        if (payload.len >= framing.max_size) return error.FrameTooLarge;
         self.write_mutex.lockUncancelable(io);
         defer self.write_mutex.unlock(io);
         const stream = self.stream orelse return error.KlippyDisconnected;
         var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = write_timeout, .clock = .awake }) } };
         var wbuf: [4096]u8 = undefined;
         var w = stream.writer(deadline.io(), &wbuf);
-        try framing.write(&w.interface, payload);
-        try w.interface.flush();
+        errdefer stream.shutdown(io, .both) catch {};
+        framing.write(&w.interface, payload) catch return error.KlippyDisconnected;
+        w.interface.flush() catch return error.KlippyDisconnected;
     }
 
     /// Read one framed payload (gpa-owned). Klippy task only.
@@ -2236,6 +2240,56 @@ test "postMethod sends a frame without waiting for a reply" {
     const frame = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, wire[0 .. wire.len - 1], .{});
     defer frame.deinit();
     try std.testing.expectEqualStrings("feather/update_status", frame.value.object.get("method").?.string);
+}
+
+test "a failed write ends the connection and reports Klippy as disconnected" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const addr = try net.UnixAddress.init(try tmpSocketPath(&path_buf, &tmp, "klippy.sock"));
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const nb = try NullBus.init(std.testing.allocator);
+    defer nb.deinit(std.testing.allocator);
+    var ctx = try KlippyCtx.init(std.testing.allocator, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.stream = try addr.connect(io);
+    var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+    ctx.reader = ctx.stream.?.reader(deadline.io(), &ctx.read_buffer);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    ctx.connected.store(true, .release);
+    // Klippy stops reading but keeps its write side open.
+    try peer.shutdown(io, .recv);
+    try std.testing.expectError(error.KlippyDisconnected, ctx.requestOffCore("info", .null, std.testing.allocator));
+    try std.testing.expectError(error.EndOfStream, ctx.readFrame());
+}
+
+test "an oversized request is refused and leaves the connection usable" {
+    const io = std.testing.io;
+    const nb = try NullBus.init(std.testing.allocator);
+    defer nb.deinit(std.testing.allocator);
+    var ctx = try KlippyCtx.init(std.testing.allocator, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    ctx.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    const large = try std.testing.allocator.alloc(u8, framing.max_size);
+    defer std.testing.allocator.free(large);
+    @memset(large, 'x');
+    try std.testing.expectError(error.FrameTooLarge, ctx.writeFrame(io, large));
+    try ctx.writeFrame(io, "{}");
+    var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+    var buffer: [16]u8 = undefined;
+    var reader = peer.reader(deadline.io(), &buffer);
+    const frame = try framing.read(std.testing.allocator, &reader.interface);
+    defer std.testing.allocator.free(frame);
+    try std.testing.expectEqualStrings("{}", frame);
 }
 
 test "requests are refused once waiters are failed, without writing" {
