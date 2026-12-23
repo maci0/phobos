@@ -118,8 +118,6 @@ pub fn build(b: *std.Build) void {
     // install: `zig build` alone still installs only `phobos`.
     b.step("float-abi-probe", "Build the C/Zig floating-point ABI runtime check (not installed by default)").dependOn(&b.addInstallArtifact(float_probe, .{}).step);
 
-    // `zig build test --fuzz` runs the std.testing.fuzz harnesses in this
-    // artifact with coverage-guided input.
     const timezone_probe_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true, .stack_protector = hasStackProtector(target.result) });
     timezone_probe_module.addCSourceFiles(.{ .files = &.{ "src/local_time.c", "tests/fixtures/local_time_probe.c" }, .flags = if (softfp) &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", "-mfloat-abi=softfp", probe_prefix_map, probe_debug_prefix_map } else &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-error=gcc-install-dir-libstdcxx", "-D_FORTIFY_SOURCE=2", probe_prefix_map, probe_debug_prefix_map } });
     const timezone_probe = b.addExecutable(.{ .name = "local-time-probe", .root_module = timezone_probe_module });
@@ -139,6 +137,8 @@ pub fn build(b: *std.Build) void {
     test_opts.addOption([]const u8, "moonraker_version", moonraker_version);
     test_opts.addOption([]const u8, "phobos_version", @import("build.zig.zon").version);
     test_opts.addOptionPath("local_time_probe", timezone_probe.getEmittedBin());
+    // `zig build test --fuzz` runs the std.testing.fuzz harnesses in this
+    // artifact with coverage-guided input.
     const unit = b.addTest(.{ .root_module = mkmod(b, target, optimize, test_opts, false, softfp), .filters = if (test_filter) |filter| &.{filter} else &.{} });
     // Compile-only twin of the test step over the same artifact
     // (incl. the local-time-probe path input), built but never run
