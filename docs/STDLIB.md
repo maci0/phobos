@@ -325,9 +325,11 @@ are cleared promptly. SQLite's `prepare_v2` schema invalidation remains active,
 and teardown finalizes both statements before closing the database. Tests check
 new namespaces, table creation/deletion, preparation counts and allocation failures.
 
-TCP listeners set `TCP_NODELAY` through `std.c.setsockopt`; the installed
-`std.Io.net` exposes no socket-option setter. Linux inherits the flag on accepted
-connections, including WebSocket upgrades. Tests read it back on accepted IPv4
+TCP listeners set `TCP_NODELAY` and a 60 s `TCP_USER_TIMEOUT` through
+`std.c.setsockopt`; the installed `std.Io.net` exposes no socket-option setter.
+The timeout drops a peer that stops reading a response or vanishes, which would
+otherwise hold its handler. Linux inherits both options on accepted
+connections, including WebSocket upgrades. Tests read them back on accepted IPv4
 and IPv6 sockets through the typed `std.c.getsockopt` binding. Transfers,
 deadlines, close and cancellation still use `std.Io`.
 

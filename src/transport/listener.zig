@@ -1,6 +1,6 @@
 //! TCP listener bootstrap: a thin listener over `std.Io.net` running on the
 //! `std.Io.Threaded` backend. Owns the accept loop and per-connection task
-//! spawning. Socket I/O uses `std.Io`; TCP_NODELAY and SO_REUSEADDR use typed libc because
+//! spawning. Socket I/O uses `std.Io`; TCP options and SO_REUSEADDR use typed libc because
 //! `std.Io.net` has no socket-option setter for them, and its `reuse_address`
 //! would also set SO_REUSEPORT, letting a second daemon bind the same port.
 
@@ -69,10 +69,21 @@ fn listenExclusive(address: net.IpAddress) ListenError!net.Socket {
     return .{ .handle = fd, .address = bound };
 }
 
-fn tcpNoDelay(socket: net.Socket) error{SocketOptionFailed}!void {
-    const enabled: c_int = 1;
-    if (std.c.setsockopt(socket.handle, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, &enabled, @sizeOf(c_int)) != 0)
-        return error.SocketOptionFailed;
+/// How long sent data may stay unacknowledged, or wait on a closed receive
+/// window, before the kernel drops the connection. HTTP response writes have no
+/// deadline of their own, so this frees the handler of a peer that stops
+/// reading or vanishes. A slow reader that makes progress is unaffected.
+const stalled_peer_timeout_ms: c_uint = 60_000;
+
+fn setTcpOptions(socket: net.Socket, stalled_ms: c_uint) error{SocketOptionFailed}!void {
+    const options = [_]struct { u32, c_uint }{
+        .{ std.c.TCP.NODELAY, 1 },
+        .{ std.c.TCP.USER_TIMEOUT, stalled_ms },
+    };
+    for (options) |option| {
+        if (std.c.setsockopt(socket.handle, std.c.IPPROTO.TCP, option[0], &option[1], @sizeOf(c_uint)) != 0)
+            return error.SocketOptionFailed;
+    }
 }
 
 pub const Listener = struct {
@@ -85,8 +96,8 @@ pub const Listener = struct {
         const addr = try net.IpAddress.parse(host, bind_port);
         var server: net.Server = .{ .socket = try listenExclusive(addr), .options = {} };
         errdefer server.deinit(io);
-        // Linux inherits this flag on accept, including after WebSocket upgrade.
-        try tcpNoDelay(server.socket);
+        // Linux inherits these on accept, including after WebSocket upgrade.
+        try setTcpOptions(server.socket, stalled_peer_timeout_ms);
         return .{ .server = server };
     }
 
@@ -164,7 +175,7 @@ pub const Listener = struct {
 
 // --- tests ---------------------------------------------------------------
 
-test "accepted TCP sockets inherit NODELAY on both IP families" {
+test "accepted TCP sockets inherit the listener options on both IP families" {
     const io = std.testing.io;
     for ([_][]const u8{ "127.0.0.1", "::1" }) |host| {
         var listener = try Listener.bind(io, host, 0);
@@ -177,8 +188,30 @@ test "accepted TCP sockets inherit NODELAY on both IP families" {
         var len: std.c.socklen_t = @sizeOf(c_int);
         try std.testing.expectEqual(@as(c_int, 0), std.c.getsockopt(accepted.socket.handle, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, &enabled, &len));
         try std.testing.expectEqual(@as(c_int, 1), enabled);
+        var stalled: c_uint = 0;
+        len = @sizeOf(c_uint);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.getsockopt(accepted.socket.handle, std.c.IPPROTO.TCP, std.c.TCP.USER_TIMEOUT, &stalled, &len));
+        try std.testing.expectEqual(stalled_peer_timeout_ms, stalled);
     }
-    try std.testing.expectError(error.SocketOptionFailed, tcpNoDelay(.{ .handle = -1, .address = try net.IpAddress.parse("127.0.0.1", 0) }));
+    try std.testing.expectError(error.SocketOptionFailed, setTcpOptions(.{ .handle = -1, .address = try net.IpAddress.parse("127.0.0.1", 0) }, 1));
+}
+
+test "a write to a peer that stops reading fails instead of blocking forever" {
+    const io = std.testing.io;
+    var listener = try Listener.bind(io, "127.0.0.1", 0);
+    defer listener.deinit(io);
+    try setTcpOptions(listener.server.socket, 200);
+    const client = try listener.server.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const accepted = try listener.server.accept(io);
+    defer accepted.close(io);
+    // Only bounds a failing test; the kernel timeout must come first.
+    var deadline: @import("../util/socket_deadline.zig").SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(20), .clock = .awake }) } };
+    var writer = accepted.writer(deadline.io(), &.{});
+    const chunk: [64 * 1024]u8 = @splat('x');
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    while (true) writer.interface.writeAll(&chunk) catch break;
+    try std.testing.expect(started.untilNow(io).raw.toMilliseconds() < 15_000);
 }
 
 test "a second listener on a bound port fails with AddressInUse" {
