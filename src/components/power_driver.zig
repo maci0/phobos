@@ -121,54 +121,60 @@ pub const Driver = struct {
         return a.print("{s}://{s}:{d}{s}", .{ scheme, host, port, path });
     }
 
-    fn http(d: Driver, globals: std.json.ObjectMap, io: Io, a: Alloc, on: ?bool) anyerror!bool {
+    const Request = struct {
+        method: std.http.Method = .GET,
+        url: Str = "",
+        payload: ?Str = null,
+        headers: [2]std.http.Header = undefined,
+        header_count: usize = 0,
+
+        fn header(self: *Request, name: Str, value: Str) void {
+            self.headers[self.header_count] = .{ .name = name, .value = value };
+            self.header_count += 1;
+        }
+    };
+
+    /// The request for a switch (`on` set) or a state query, built in the arena `a`.
+    fn httpRequest(d: Driver, globals: std.json.ObjectMap, a: Alloc, on: ?bool) !Request {
         const user = try creds.render(a, d.opt("user") orelse "admin", globals);
         const pass = try creds.render(a, d.opt("password") orelse if (d.kind == .loxonev1) "admin" else "", globals);
         const base = try d.baseUrl(a);
-        var headers: [2]std.http.Header = undefined;
-        var n: usize = 0;
-        var method: std.http.Method = .GET;
-        var payload: ?Str = null;
+        var request: Request = .{};
         const action = if (on) |b| label(b) else "";
         const device = d.opt("device") orelse "";
-        var url: Str = undefined;
         if (d.kind == .smartthings or d.kind == .homeassistant) {
             const token = try creds.render(a, try d.req("token"), globals);
             if (std.mem.findAny(u8, token, "\r\n") != null) return error.InvalidValue;
-            headers[n] = .{ .name = "authorization", .value = try a.print("Bearer {s}", .{token}) };
-            n += 1;
+            request.header("authorization", try a.print("Bearer {s}", .{token}));
         } else if (d.kind == .homeseer or d.kind == .loxonev1 or d.kind == .shelly) {
-            if (try basicAuthorization(a, user, pass)) |value| {
-                headers[n] = .{ .name = "authorization", .value = value };
-                n += 1;
-            }
+            if (try basicAuthorization(a, user, pass)) |value| request.header("authorization", value);
         }
         switch (d.kind) {
             .homeseer => {
                 const cmd = if (on) |b| if (b) "controldevicebylabel&label=On" else "controldevicebylabel&label=Off" else "getstatus";
-                url = try a.print("{s}/JSON?user={f}&pass={f}&ref={f}&request={s}", .{ base, escape(user), escape(pass), escape(device), cmd });
+                request.url = try a.print("{s}/JSON?user={f}&pass={f}&ref={f}&request={s}", .{ base, escape(user), escape(pass), escape(device), cmd });
             },
             .homeassistant => {
                 if (on != null) {
-                    method = .POST;
-                    url = try a.print("{s}/api/services/{f}/turn_{s}", .{ base, escape(d.opt("domain") orelse "switch"), action });
-                    payload = try std.json.Stringify.valueAlloc(a, .{ .entity_id = device }, .{});
-                } else url = try a.print("{s}/api/states/{f}", .{ base, escape(device) });
+                    request.method = .POST;
+                    request.url = try a.print("{s}/api/services/{f}/turn_{s}", .{ base, escape(d.opt("domain") orelse "switch"), action });
+                    request.payload = try std.json.Stringify.valueAlloc(a, .{ .entity_id = device }, .{});
+                } else request.url = try a.print("{s}/api/states/{f}", .{ base, escape(device) });
             },
             .smartthings => {
-                url = try a.print("{s}/v1/devices/{f}/{s}", .{ base, escape(device), if (on != null) "commands" else "components/main/capabilities/switch/status" });
+                request.url = try a.print("{s}/v1/devices/{f}/{s}", .{ base, escape(device), if (on != null) "commands" else "components/main/capabilities/switch/status" });
                 if (on != null) {
-                    method = .POST;
-                    payload = try std.json.Stringify.valueAlloc(a, .{.{ .component = "main", .capability = "switch", .command = action }}, .{});
+                    request.method = .POST;
+                    request.payload = try std.json.Stringify.valueAlloc(a, .{.{ .component = "main", .capability = "switch", .command = action }}, .{});
                 }
             },
-            .loxonev1 => url = try a.print("{s}/jdev/sps/io/{f}{s}{s}", .{ base, escape(try d.req("output_id")), if (on != null) "/" else "", action }),
+            .loxonev1 => request.url = try a.print("{s}/jdev/sps/io/{f}{s}{s}", .{ base, escape(try d.req("output_id")), if (on != null) "/" else "", action }),
             .hue => {
-                url = try a.print("{s}/api/{f}/{s}s/{f}", .{ base, escape(user), d.opt("device_type") orelse "light", escape(try d.req("device_id")) });
+                request.url = try a.print("{s}/api/{f}/{s}s/{f}", .{ base, escape(user), d.opt("device_type") orelse "light", escape(try d.req("device_id")) });
                 if (on) |b| {
-                    method = .PUT;
-                    url = try a.print("{s}/{s}", .{ url, if (d.group()) "action" else "state" });
-                    payload = if (b) "{\"on\":true}" else "{\"on\":false}";
+                    request.method = .PUT;
+                    request.url = try a.print("{s}/{s}", .{ request.url, if (d.group()) "action" else "state" });
+                    request.payload = if (b) "{\"on\":true}" else "{\"on\":false}";
                 }
             },
             .shelly => {
@@ -176,7 +182,7 @@ pub const Driver = struct {
                 if (on == false) {
                     if (d.opt("timer")) |t| query = try a.print("?turn=on&timer={f}", .{escape(t)});
                 }
-                url = try a.print("{s}/relay/{d}{s}", .{ base, d.output orelse 0, query });
+                request.url = try a.print("{s}/relay/{d}{s}", .{ base, d.output orelse 0, query });
             },
             .tasmota => {
                 const relay = try a.print("Power{d}", .{d.output orelse 1});
@@ -184,21 +190,24 @@ pub const Driver = struct {
                 if (on == false) {
                     if (d.opt("timer")) |t| command = try a.print("Backlog Delay {s}0; {s}", .{ t, command });
                 }
-                url = try a.print("{s}/cm?user={f}&password={f}&cmnd={f}", .{ base, escape(user), escape(pass), escape(command) });
+                request.url = try a.print("{s}/cm?user={f}&password={f}&cmnd={f}", .{ base, escape(user), escape(pass), escape(command) });
             },
             .rf, .uhubctl, .mqtt, .klipper_device, .tplink_smartplug, .gpio, .http => return error.InvalidValue,
         }
-        if (payload != null) {
-            headers[n] = .{ .name = "content-type", .value = "application/json" };
-            n += 1;
-        }
+        if (request.payload != null) request.header("content-type", "application/json");
+        return request;
+    }
+
+    fn http(d: Driver, globals: std.json.ObjectMap, io: Io, a: Alloc, on: ?bool) anyerror!bool {
+        const request = try d.httpRequest(globals, a, on);
+        const headers = request.headers[0..request.header_count];
         var buf: [16384]u8 = undefined;
         const power = @import("power.zig");
         // Status queries are repeated by the timer worker, commands are not.
         const body = if (on == null)
-            try power.deviceRequestHeaders(std.heap.smp_allocator, io, method, url, payload, headers[0..n], power.http_timeout, &buf, null)
+            try power.deviceRequestHeaders(std.heap.smp_allocator, io, request.method, request.url, request.payload, headers, power.http_timeout, &buf, null)
         else
-            try power.requestWithRetry(std.heap.smp_allocator, io, method, url, payload, headers[0..n], &buf, null);
+            try power.requestWithRetry(std.heap.smp_allocator, io, request.method, request.url, request.payload, headers, &buf, null);
         if (d.kind == .homeassistant and on != null) {
             try Io.sleep(io, .fromNanoseconds(@intFromFloat(d.delay * std.time.ns_per_s)), .awake);
             return d.http(globals, io, a, null);
@@ -562,6 +571,87 @@ test "device base URLs keep address paths and drop outer slashes" {
         try cfg.parseString(try a.print("[power d]\naddress: {s}\ntoken: t\ndevice: lamp\n", .{case[1]}));
         try testing.expectEqualStrings(case[2], try (try Driver.init(&cfg, "power d", case[0])).baseUrl(a));
     }
+}
+
+fn testRequest(a: Alloc, kind: Kind, options: Str, on: ?bool) !Driver.Request {
+    var cfg = Config.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[power d]\naddress: host\n");
+    try cfg.parseString(options);
+    return (try Driver.init(&cfg, "power d", kind)).httpRequest(.empty, a, on);
+}
+
+test "Tasmota and Shelly requests name the relay, state, timer and escaped password" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long: [256]u8 = @splat('p');
+    for ([_]struct { Kind, Str, ?bool, Str }{
+        .{ .tasmota, "", true, "http://host:80/cm?user=admin&password=&cmnd=Power1%20on" },
+        .{ .tasmota, "", false, "http://host:80/cm?user=admin&password=&cmnd=Power1%20off" },
+        .{ .tasmota, "", null, "http://host:80/cm?user=admin&password=&cmnd=Power1" },
+        .{ .tasmota, "[power d]\noutput_id: 2\npassword: a&b+c=d\n", true, "http://host:80/cm?user=admin&password=a%26b%2Bc%3Dd&cmnd=Power2%20on" },
+        .{ .tasmota, "[power d]\ntimer: 5\n", false, "http://host:80/cm?user=admin&password=&cmnd=Backlog%20Delay%2050%3B%20Power1%20off" },
+        .{ .tasmota, "[power d]\npassword: " ++ long ++ "\n", null, "http://host:80/cm?user=admin&password=" ++ long ++ "&cmnd=Power1" },
+        .{ .shelly, "", true, "http://host:80/relay/0?turn=on" },
+        .{ .shelly, "", false, "http://host:80/relay/0?turn=off" },
+        .{ .shelly, "", null, "http://host:80/relay/0" },
+        .{ .shelly, "[power d]\noutput_id: 1\ntimer: 5\n", true, "http://host:80/relay/1?turn=on" },
+        .{ .shelly, "[power d]\noutput_id: 1\ntimer: 5\n", false, "http://host:80/relay/1?turn=on&timer=5" },
+        .{ .shelly, "[power d]\ntimer: 5\n", null, "http://host:80/relay/0" },
+    }) |case| {
+        const request = try testRequest(a, case[0], case[1], case[2]);
+        try testing.expectEqualStrings(case[3], request.url);
+        try testing.expectEqual(std.http.Method.GET, request.method);
+        try testing.expectEqual(@as(usize, 0), request.header_count);
+    }
+}
+
+test "device requests release partial allocations" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: Alloc) !void {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const options = "[power d]\npassword: a&b\ntoken: t\ndevice: lamp\ndevice_id: 1\nuser: u\noutput_id: 1\n";
+            for ([_]Kind{ .tasmota, .shelly, .homeseer, .homeassistant, .loxonev1, .smartthings, .hue }) |kind|
+                for ([_]?bool{ true, false, null }) |on| {
+                    _ = try testRequest(arena.allocator(), kind, options, on);
+                };
+        }
+    }.run, .{});
+}
+
+test "fuzz device requests: arbitrary addresses never crash and passwords stay one query value" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var raw: [24]u8 = undefined;
+            smith.bytesWithHash(&raw, 0);
+            // Printable, so the bytes survive as one option line.
+            for (&raw) |*byte| byte.* = '!' + byte.* % ('~' - '!' + 1);
+            const on: ?bool = switch (smith.valueRangeAtMostWithHash(u8, 0, 2, 1)) {
+                0 => null,
+                1 => false,
+                else => true,
+            };
+            for ([_]Kind{ .tasmota, .shelly }) |kind|
+                _ = testRequest(a, kind, try a.print("[power d]\naddress: {s}\n", .{raw}), on) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                };
+            var vars: std.json.ObjectMap = .empty;
+            try vars.put(a, "secret", .{ .string = &raw });
+            var cfg = Config.init(a);
+            defer cfg.deinit();
+            try cfg.parseString("[power d]\naddress: host\npassword: {secret}\n");
+            const url = (try (try Driver.init(&cfg, "power d", .tasmota)).httpRequest(vars, a, on)).url;
+            const start = std.mem.find(u8, url, "password=").? + "password=".len;
+            const encoded = url[start..std.mem.findPos(u8, url, start, "&cmnd=").?];
+            try testing.expect(std.mem.findAny(u8, encoded, "&+#? ") == null);
+            try testing.expectEqualStrings(&raw, try (std.Uri.Component{ .percent_encoded = encoded }).toRawMaybeAlloc(a));
+        }
+    }.run, .{});
 }
 
 test "basic credentials need both parts and object values follow Python truth" {
