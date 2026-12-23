@@ -222,14 +222,20 @@ pub const PanelDue = struct {
         self.part_count = (try parseLine(trimmed, self.enable_checksum, &self.parts)).len;
     }
 
-    /// Core held. Serial errors become the next sequenced M408 response.
+    /// Core held. An error becomes the next sequenced M408 response.
     pub fn receiveLine(self: *PanelDue, line: []const u8) !void {
-        if (line.len > max_line) return error.LineTooLong;
-        self.emergency_stop = false;
-        self.processLine(line) catch |err| {
-            self.processingError(line);
+        self.runLine(line) catch |err| {
+            std.log.warn("PanelDue command failed: {}", .{err});
+            var buf: [max_line]u8 = undefined;
+            self.last_response.set(std.mem.print(&buf, "!! GCode Processing Error: {s}", .{line}) catch "!! GCode Processing Error");
             return err;
         };
+    }
+
+    fn runLine(self: *PanelDue, line: []const u8) !void {
+        if (line.len > max_line) return error.LineTooLong;
+        self.emergency_stop = false;
+        try self.processLine(line);
         if (self.emergency_stop or self.part_count == 0) return;
         var storage: [scratch_size]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&storage);
@@ -246,20 +252,11 @@ pub const PanelDue = struct {
             const offset = @intFromPtr(cmd.ptr) - @intFromPtr(raw.ptr);
             break :blk raw[offset..end];
         } else raw;
-        const prepared = self.prepare(a, cmd, args, script) catch |err| {
-            self.processingError(line);
-            return err;
-        };
+        const prepared = try self.prepare(a, cmd, args, script);
         if (prepared.len == 0) return;
         const owned = try self.gpa.dupe(u8, prepared);
         errdefer self.gpa.free(owned);
         if (try self.gcodes.put(self.io.?, &.{.{ .script = owned }}, 0) == 0) return error.QueueFull;
-    }
-
-    fn processingError(self: *PanelDue, line: []const u8) void {
-        var buf: [max_line]u8 = undefined;
-        const text = std.mem.print(&buf, "!! GCode Processing Error: {s}", .{line}) catch "!! GCode Processing Error";
-        self.last_response.set(text);
     }
 
     fn prepare(self: *PanelDue, a: Allocator, cmd: []const u8, args: []const []const u8, script: []const u8) ![]const u8 {
@@ -831,9 +828,7 @@ pub const PanelDue = struct {
                     } else {
                         var utf8: [max_line]u8 = undefined;
                         const decoded = if (has_emergency) "M112" else validUtf8(line[0..length], &utf8);
-                        self.core.?.run(io, receiveLine, .{ self, decoded }) catch |err| {
-                            if (err != error.InvalidChecksum) self.core.?.run(io, processingError, .{ self, line[0..length] });
-                        };
+                        self.core.?.run(io, receiveLine, .{ self, decoded }) catch {}; // the panel has the error
                         if (self.core.?.run(io, takeEmergency, .{self})) {
                             var arena = std.heap.ArenaAllocator.init(self.gpa);
                             defer arena.deinit();
