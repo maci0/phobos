@@ -66,9 +66,10 @@ pub const Template = struct {
         var storage: [max_render_bytes]u8 = undefined;
         var bounded = std.heap.FixedBufferAllocator.init(&storage);
         const scratch = bounded.allocator();
-        var ctx = Ctx{ .arena = scratch, .out = null, .native = native };
+        var scope: Scope = .{};
+        var ctx = Ctx{ .arena = scratch, .scope = &scope, .out = null, .native = native };
         var it = vars.iterator();
-        while (it.next()) |entry| try ctx.vars.put(scratch, entry.key_ptr.*, try jv.deepCopy(scratch, entry.value_ptr.*));
+        while (it.next()) |entry| try scope.vars.put(scratch, entry.key_ptr.*, try jv.deepCopy(scratch, entry.value_ptr.*));
         var output: [max_render_bytes]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&output);
         try exec(&ctx, self.nodes, &writer);
@@ -83,8 +84,9 @@ pub const Template = struct {
         var bounded = std.heap.FixedBufferAllocator.init(&storage);
         const scratch = bounded.allocator();
         var results: std.json.ObjectMap = .empty;
-        var ctx = Ctx{ .arena = scratch, .out = &results };
-        try ctx.vars.put(scratch, "payload", .{ .string = payload });
+        var scope: Scope = .{};
+        var ctx = Ctx{ .arena = scratch, .scope = &scope, .out = &results };
+        try scope.vars.put(scratch, "payload", .{ .string = payload });
         var sink = std.Io.Writer.Discarding.init(&.{});
         try exec(&ctx, self.nodes, &sink.writer);
         var it = results.iterator();
@@ -317,9 +319,21 @@ fn firstWord(s: []const u8) []const u8 {
 // Execution
 // ===========================================================================
 
+/// A loop opens a scope: names it sets end with the iteration.
+const Scope = struct {
+    vars: std.StringHashMapUnmanaged(Value) = .empty,
+    parent: ?*Scope = null,
+
+    fn find(self: *Scope, name: []const u8) ?*Value {
+        var scope: ?*Scope = self;
+        while (scope) |s| : (scope = s.parent) if (s.vars.getPtr(name)) |value| return value;
+        return null;
+    }
+};
+
 const Ctx = struct {
     arena: std.mem.Allocator,
-    vars: std.StringHashMapUnmanaged(Value) = .empty,
+    scope: *Scope,
     out: ?*std.json.ObjectMap, // set_result target (sensor path); null otherwise
     native: ?Native = null,
     depth: u16 = 0,
@@ -349,7 +363,7 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
             .set => |st| {
                 const v = try evalExprSrc(ctx, st.expr);
                 if (!std.mem.eql(u8, st.name, "_")) {
-                    try ctx.vars.put(ctx.arena, try ctx.arena.dupe(u8, st.name), v);
+                    try ctx.scope.vars.put(ctx.arena, try ctx.arena.dupe(u8, st.name), v);
                 }
             },
             .expr_stmt => |src| _ = try evalExprSrc(ctx, src),
@@ -376,11 +390,10 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
                     .object, .string => (try applyNamedFilter(ctx.arena, "list", seq, null, null)).array.items,
                     else => if (missing(seq)) &.{} else return error.EvalError,
                 };
-                const outer = ctx.vars;
-                ctx.vars = .empty;
-                defer ctx.vars = outer;
+                var scope: Scope = .{ .parent = ctx.scope };
+                ctx.scope = &scope;
+                defer ctx.scope = scope.parent.?;
                 if (condition) |source| {
-                    try copyVars(ctx, outer);
                     var kept: std.ArrayList(Value) = .empty;
                     for (items) |item| {
                         try bindTargets(ctx, node_for, item);
@@ -390,8 +403,7 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
                 }
                 var loop: std.json.ObjectMap = .empty;
                 for (items, 0..) |item, idx| {
-                    ctx.vars.clearRetainingCapacity();
-                    try copyVars(ctx, outer);
+                    scope.vars.clearRetainingCapacity();
                     try ctx.step();
                     try bindTargets(ctx, node_for, item);
                     try bindLoop(ctx, &loop, idx, items.len);
@@ -399,18 +411,12 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
                 }
                 if (items.len == 0) if (node_for.else_body) |eb| {
                     // A `set` in the else body stays inside the block.
-                    ctx.vars.clearRetainingCapacity();
-                    try copyVars(ctx, outer);
+                    scope.vars.clearRetainingCapacity();
                     try exec(ctx, eb, w);
                 };
             },
         }
     }
-}
-
-fn copyVars(ctx: *Ctx, from: std.StringHashMapUnmanaged(Value)) RenderError!void {
-    var it = from.iterator();
-    while (it.next()) |e| try ctx.vars.put(ctx.arena, e.key_ptr.*, e.value_ptr.*);
 }
 
 fn bindTargets(ctx: *Ctx, nf: anytype, item: Value) RenderError!void {
@@ -419,13 +425,13 @@ fn bindTargets(ctx: *Ctx, nf: anytype, item: Value) RenderError!void {
         // index unpacking only when item is a 2-element array.
         switch (item) {
             .array => |a| if (a.items.len == 2) {
-                try ctx.vars.put(ctx.arena, nf.vars[0], a.items[0]);
-                try ctx.vars.put(ctx.arena, nf.vars[1], a.items[1]);
+                try ctx.scope.vars.put(ctx.arena, nf.vars[0], a.items[0]);
+                try ctx.scope.vars.put(ctx.arena, nf.vars[1], a.items[1]);
             } else return error.EvalError,
             else => return error.EvalError,
         }
     } else {
-        try ctx.vars.put(ctx.arena, nf.vars[0], item);
+        try ctx.scope.vars.put(ctx.arena, nf.vars[0], item);
     }
 }
 
@@ -439,7 +445,7 @@ fn bindLoop(ctx: *Ctx, loop: *std.json.ObjectMap, idx: usize, total: usize) Rend
     try loop.put(ctx.arena, "first", .{ .bool = idx == 0 });
     try loop.put(ctx.arena, "last", .{ .bool = idx + 1 == total });
     try loop.put(ctx.arena, "length", .{ .integer = @intCast(total) });
-    try ctx.vars.put(ctx.arena, "loop", .{ .object = loop.* });
+    try ctx.scope.vars.put(ctx.arena, "loop", .{ .object = loop.* });
 }
 
 fn evalExprSrc(ctx: *Ctx, src: []const u8) RenderError!Value {
@@ -806,7 +812,7 @@ const Parser = struct {
         // Jinja: an undefined name is the special "undefined" value: it renders
         // empty, `is defined` is false, and `|default(x)` rescues it. Only
         // *operations* on it (member/index/arithmetic) error.
-        return self.ctx.vars.get(name) orelse missing_value;
+        return if (self.ctx.scope.find(name)) |value| value.* else missing_value;
     }
 
     /// Comma separated items up to `close`; a trailing comma is allowed.
@@ -986,10 +992,15 @@ const Parser = struct {
             const result = try native.call(native.ctx, name, args[0..n], kwargs, self.ctx.arena);
             if (std.mem.endsWith(u8, name, ".__setitem__") and n == 2 and args[0] == .string) {
                 const root = name[0 .. name.len - ".__setitem__".len];
-                if (self.ctx.vars.get(root)) |value| if (value == .object) {
-                    var object = value.object;
-                    try object.put(self.ctx.arena, args[0].string, args[1]);
-                    try self.ctx.vars.put(self.ctx.arena, root, .{ .object = object });
+                if (self.ctx.scope.find(root)) |value| if (value.* == .object) {
+                    if (value.object.getPtr(args[0].string)) |slot| {
+                        slot.* = args[1];
+                    } else {
+                        // Copies of the map share its index, which cannot
+                        // hold an entry that only one of them has.
+                        value.object = try value.object.clone(self.ctx.arena);
+                        try value.object.put(self.ctx.arena, args[0].string, args[1]);
+                    }
                 };
             }
             return result;
@@ -1773,6 +1784,32 @@ test "renderText calls native methods with positional and keyword arguments" {
     try testing.expectEqual(@as(usize, 1), calls.count);
 }
 
+test "a native __setitem__ inside a loop is visible after it" {
+    const Store = struct {
+        fn call(_: *anyopaque, _: []const u8, _: []const Value, _: std.json.ObjectMap, _: std.mem.Allocator) RenderError!Value {
+            return .null;
+        }
+    };
+    var unused: u8 = 0;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var data: std.json.ObjectMap = .empty;
+    try data.put(a, "__native", .{ .string = "data" });
+    var vars: std.json.ObjectMap = .empty;
+    try vars.put(a, "data", .{ .object = data });
+    const cases = [_][2][]const u8{
+        .{ "{% for i in range(3) %}{% do data.__setitem__('n', data.n|default(0) + i) %}{% endfor %}{ data.n }", "3" },
+        // More keys than a map holds without a hash index, and an older copy of it.
+        .{ "{% set old = data %}{% for i in range(20) %}{% do data.__setitem__('k' ~ i, i) %}{% endfor %}{ data.k19 }{ old.k19 is defined }{ data|length }", "19False21" },
+    };
+    for (cases) |case| {
+        var template = try Template.init(testing.allocator, case[0]);
+        defer template.deinit();
+        try testing.expectEqualStrings(case[1], try template.renderText(a, vars, .{ .ctx = &unused, .call = Store.call }));
+    }
+}
+
 test "renderText supports do statements and object get without changing borrowed variables" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1838,7 +1875,8 @@ test "Template execution shares its step budget across nested loops" {
     defer arena.deinit();
     const a = arena.allocator();
     const nodes = try parse(a, "{% for i in range(10) %}{% for j in range(10) %}{% endfor %}{% endfor %}");
-    var ctx = Ctx{ .arena = a, .out = null, .steps_left = 32 };
+    var scope: Scope = .{};
+    var ctx = Ctx{ .arena = a, .scope = &scope, .out = null, .steps_left = 32 };
     var sink = std.Io.Writer.Discarding.init(&.{});
     try testing.expectError(error.EvalError, exec(&ctx, nodes, &sink.writer));
     try testing.expectEqual(@as(usize, 0), ctx.steps_left);
@@ -1917,8 +1955,9 @@ fn renderToMap(arena: std.mem.Allocator, tmpl: []const u8, payload: []const u8) 
 /// sensor path discards text).
 fn renderTextForTest(arena: std.mem.Allocator, tmpl: []const u8, vars: []const struct { []const u8, Value }) RenderError![]const u8 {
     const nodes = try parse(arena, tmpl);
-    var ctx = Ctx{ .arena = arena, .out = null };
-    for (vars) |kv| try ctx.vars.put(arena, kv[0], kv[1]);
+    var scope: Scope = .{};
+    var ctx = Ctx{ .arena = arena, .scope = &scope, .out = null };
+    for (vars) |kv| try scope.vars.put(arena, kv[0], kv[1]);
     var aw = std.Io.Writer.Allocating.init(arena);
     try exec(&ctx, nodes, &aw.writer);
     return aw.written();
