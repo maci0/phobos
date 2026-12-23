@@ -256,7 +256,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
 
 ### 3.1 server (server.py, loghelper.py, data_store.py)
 
-- `server.info`: GET. No params. Returns klippy_connected, klippy_state,
+- `server.info`: GET. Params: `raw` (bool). Returns klippy_connected, klippy_state,
   components[], failed_components[], registered_directories[], warnings[],
   websocket_count, moonraker_version, api_version (tuple), api_version_string, type.
 - `server.config`: GET. Returns the full server config dict + orig/file sections.
@@ -323,7 +323,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
 
 ### 3.5 job_queue (job_queue.py)
 
-- `server.job_queue.post_job` / `delete_job`: Params: `filenames[]` (post),
+- `server.job_queue.post_job` / `delete_job`: Params: `filenames[]`, `reset` (post),
   `job_ids[]` or `all` (delete).
 - `server.job_queue.pause` / `start`: POST. Pause/resume queue processing.
 - `server.job_queue.status`: GET. Returns queued_jobs[] and queue_state.
@@ -334,7 +334,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
 - `machine.reboot`, `machine.shutdown`: POST.
 - `machine.services.restart` / `stop` / `start`: POST. Params: `service`.
 - `machine.system_info`: GET. Returns system_info (cpu, distro, network, etc).
-- `machine.sudo.info`: GET; `machine.sudo.password`: POST (params: `password`).
+- `machine.sudo.info`: GET (params: `check_access`); `machine.sudo.password`: POST (params: `password`).
 - `machine.peripherals.serial` / `usb` / `canbus` (params: `interface`) / `video`: GET.
 - Remote methods exposed to Klipper: `shutdown_machine`, `reboot_machine`.
 
@@ -351,7 +351,8 @@ lives in those docs; this section captures the load-bearing parameters per metho
 - `machine.update.status`: GET. Params: `refresh`. Returns version_info per item.
 - `machine.update.moonraker|klipper|system|client`: POST (client params: `name`).
 - `machine.update.full`: POST. Update all.
-- `machine.update.upgrade`: POST. Params: `name` (apt upgrade variant).
+- `machine.update.upgrade`: POST. Params: `name`. The same handler as `client`: without
+  `name` both update everything.
 - `machine.update.refresh`: POST. Params: `name`.
 - `machine.update.recover`: POST. Params: `name`, `hard`.
 - `machine.update.rollback`: POST. Params: `name`.
@@ -360,7 +361,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
 
 - `server.announcements.list`: GET. Params: `include_dismissed`.
 - `server.announcements.dismiss`: POST. Params: `entry_id`, `wake_time`.
-- `server.announcements.update`: POST. Force-refresh feeds.
+- `server.announcements.update`: POST. Params: `subscriptions[]`. Force-refresh feeds.
 - `server.announcements.post_feed` / `delete_feed`: Params: `name`.
 - `server.announcements.feeds`: GET. List configured feeds.
 
@@ -379,7 +380,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
 ### 3.12 sensor (sensor.py)
 
 - `server.sensors.list`: GET. Params: `extended`.
-- `server.sensors.info`: GET. Params: `sensor`.
+- `server.sensors.info`: GET. Params: `sensor`, `extended`.
 - `server.sensors.measurements`: GET. Params: `sensor` (optional).
 
 ### 3.13 spoolman (spoolman.py)
@@ -392,7 +393,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
 ### 3.14 analysis (analysis.py)
 
 - `server.analysis.status`: GET.
-- `server.analysis.estimate`: POST. Params: `filename`, `update_metadata`.
+- `server.analysis.estimate`: POST. Params: `filename`, `estimator_config`.
 - `server.analysis.process`: POST. Params: `filename`, `force`, `estimator_config`.
 - `server.analysis.dump_config`: POST. Params: `dest_config`.
 
@@ -403,7 +404,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
   Forwards a method call to a connected agent.
 - `connection.register_remote_method`: POST, **WebSocket only**. Params: `method_name`.
   An agent registers a method callable by Klipper.
-- `connection.send_event`: POST, **WebSocket only**. Params: `event_name`, `data`.
+- `connection.send_event`: POST, **WebSocket only**. Params: `event`, `data`.
   An agent emits `agent_event`.
 
 ### 3.16 klippy_apis (klippy_apis.py), Moonraker-side print control
@@ -428,7 +429,7 @@ See §6.
 
 ### 3.20 td1 (td1.py)
 
-- `machine.td1.data`: GET; `machine.td1.reboot`: POST. TD-1 filament sensor device.
+- `machine.td1.data`: GET; `machine.td1.reboot`: POST (params: `serial`). TD-1 filament sensor device.
 
 ### 3.21 octoprint_compat (octoprint_compat.py)
 
@@ -496,7 +497,7 @@ Optional component `[authorization]`. When absent, all requests are allowed.
 1. **OPTIONS** requests → no auth (CORS preflight).
 2. **JSON Web Token (JWT)**: header `X-Access-Token: <jwt>` or
    `Authorization: Bearer <jwt>` or query `?access_token=<jwt>`. Decoded with
-   per-user ES256-style signature; 1-hour access token (`JWT_EXP_TIME`), separate
+   per-user EdDSA (Ed25519) key; 1-hour access token (`JWT_EXP_TIME`), separate
    refresh token. JWK id + jwt_secret stored per user.
 3. **Oneshot token**: query `?token=<token>`. Single-use, IP-bound, short-lived
    (obtained from `access.oneshot_token`). Useful for `<img>`/download URLs.
