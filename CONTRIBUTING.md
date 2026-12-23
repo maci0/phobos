@@ -10,7 +10,7 @@ has the architecture rules; this file only collects the commands in order.
 | --- | --- | --- |
 | Zig | 0.17.1 | `build.zig.zon` (`minimum_zig_version`); CI downloads the exact archive in `scripts/setup-ci-zig.sh` |
 | Python | 3.12 | `.python-version`, `pyproject.toml` (`requires-python`) |
-| uv | 0.13.15 | CI pins it in `.github/actions/setup/action.yml` (`version`); `scripts/check.sh` enforces it locally (fetches the pinned release into `.scratch/toolchains/` via `scripts/setup-ci-uv.sh` when the ambient uv is missing or wrong). `uv.lock` pins the Python dependencies |
+| uv | 0.14.0 | CI pins it in `.github/actions/setup/action.yml` (`version`); `scripts/check.sh` enforces it locally (fetches the pinned release into `.scratch/toolchains/` via `scripts/setup-ci-uv.sh` when the ambient uv is missing or wrong). `uv.lock` pins the Python dependencies |
 
 System packages needed only by tests (CI installs the same set, pinned to
 exact Ubuntu versions in `.github/workflows/ci.yml`; `scripts/check.sh` and
@@ -48,7 +48,7 @@ into the checkout the same way and put it on `PATH`:
 
 ```sh
 export PATH="$(scripts/setup-ci-uv.sh):$PATH"
-uv --version   # uv 0.13.15 ...
+uv --version   # uv 0.14.0 ...
 ```
 
 `scripts/check.sh` does this automatically when the ambient uv is

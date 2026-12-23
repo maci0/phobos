@@ -36,7 +36,7 @@ mkdir -p -- "$XDG_CACHE_HOME"
 # shellcheck disable=SC2016 # literal $(...) instruction for the user, not an expansion here
 command -v uv >/dev/null 2>&1 || { echo 'common.sh: uv not found. Fetch the pinned uv into this checkout: export PATH="$(scripts/setup-ci-uv.sh):$PATH" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)' >&2; exit 1; }
 uv_version="$(uv --version 2>/dev/null || true)"
-[[ "$uv_version" == "uv 0.13.15 "* ]] || echo "common.sh: warning: uv version is '${uv_version:-unknown}', expected 0.13.15 (pinned in .github/actions/setup/action.yml); measurement figures may diverge from CI" >&2
+[[ "$uv_version" == "uv 0.14.0 "* ]] || echo "common.sh: warning: uv version is '${uv_version:-unknown}', expected 0.14.0 (pinned in .github/actions/setup/action.yml); measurement figures may diverge from CI" >&2
 
 # Timing builds must use the pinned Zig 0.17.1 (see scripts/test.sh):
 # an ambient zig of another version would measure a different binary

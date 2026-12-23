@@ -22,7 +22,7 @@ runs:
         # uv, so CI would run an unreviewed installer on every run. Bump
         # with Dependabot (github-actions) and the local pin in
         # scripts/check.sh together. Local dev uv must match.
-        version: '0.13.15'
+        version: '0.14.0'
         # Exact patch matching .python-version: '3.12' floats to the newest
         # patch release, so CI and local could run different interpreters.
         python-version: '3.12.11'

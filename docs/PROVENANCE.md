@@ -3435,3 +3435,13 @@ each: the process id stayed the same, only the standard streams passed the exec,
 SIGTERM sent right after a third request ended the process with status 0. Commands that
 phobos started, such as a timelapse render, are not ended by a restart. Neither the
 restart nor the release was tried on a printer.
+
+## 2026-12-24: uv 0.14.0
+
+Requested by the owner: move every repository that uses uv to the latest
+release. The uv pin moved from 0.13.15 to 0.14.0 in
+`.github/actions/setup/action.yml`, `scripts/check.sh`,
+`scripts/setup-ci-uv.sh`, `tools/coverage.sh`, `tools/perf_harness/common.sh`,
+`CONTRIBUTING.md` and `docs/THREAT_MODEL.md`. The four archive checksums in
+`scripts/setup-ci-uv.sh` come from the release's `.sha256` assets. `uv.lock` is
+unchanged. Verified with `scripts/check.sh` on uv 0.14.0.
