@@ -174,13 +174,6 @@ fn isCredentialOption(name: []const u8) bool {
     return false;
 }
 
-fn isCredentialQueryName(name: []const u8) bool {
-    inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "auth", "key" }) |needle| {
-        if (unicode_case.eqlFoldToken(name, needle)) return true;
-    }
-    return false;
-}
-
 /// Replace credentials in URL userinfo and credential query values (power
 /// `on_url`, device URLs with `?password=`) with `********`. Everything else is
 /// kept as it is. Caller owns the result.
@@ -191,7 +184,8 @@ fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
     if (std.mem.find(u8, rest, "://")) |scheme_end| {
         const after = rest[scheme_end + 3 ..];
         const authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
-        if (std.mem.findScalar(u8, after[0..authority_end], '@')) |at| {
+        // A password may hold an unescaped '@'; the host follows the last one.
+        if (std.mem.findScalarLast(u8, after[0..authority_end], '@')) |at| {
             try out.print(alloc, "{s}********{s}", .{ rest[0 .. scheme_end + 3], after[at..authority_end] });
             rest = after[authority_end..];
         }
@@ -202,7 +196,7 @@ fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
     while (pairs.next()) |pair| {
         if (pair.ptr != rest[query_start..].ptr) try out.append(alloc, '&');
         const name, _ = std.mem.cutScalar(u8, pair, '=') orelse .{ "", "" };
-        if (isCredentialQueryName(name)) try out.print(alloc, "{s}=********", .{name}) else try out.appendSlice(alloc, pair);
+        if (isCredentialOption(name) or unicode_case.eqlFoldToken(name, "auth")) try out.print(alloc, "{s}=********", .{name}) else try out.appendSlice(alloc, pair);
     }
     return out.toOwnedSlice(alloc);
 }
@@ -663,7 +657,25 @@ test "isCredentialOption: compound and URL-embedded credentials redact" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("http://********@10.0.0.9/relay/0", try scrubUrlCredential(a, "http://user:pass@10.0.0.9/relay/0"));
     try std.testing.expectEqualStrings("http://host/cm?cmnd=Power0&password=********", try scrubUrlCredential(a, "http://host/cm?cmnd=Power0&password=hunter2"));
+    try std.testing.expectEqualStrings("http://********@host/", try scrubUrlCredential(a, "http://user:p@ss@host/"));
+    try std.testing.expectEqualStrings("http://host/?access_token=********&auth=********&username=me", try scrubUrlCredential(a, "http://host/?access_token=abc&auth=def&username=me"));
     try std.testing.expectEqualStrings("http://host/path", try scrubUrlCredential(a, "http://host/path"));
+}
+
+test "fuzz scrubUrlCredential: no part of a password or token survives" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const alphabet = "@a:%=.";
+            var around: [8]u8 = undefined;
+            for (&around, 0..) |*c, i| c.* = alphabet[smith.valueRangeAtMostWithHash(u8, 0, alphabet.len - 1, @intCast(i))];
+            const secret = try a.print("{s}S3CRET{s}", .{ around[0..4], around[4..] });
+            const url = try a.print("http://user:{s}@host/path?x=1&api_token={s}&y=2", .{ secret, secret });
+            try std.testing.expectEqualStrings("http://********@host/path?x=1&api_token=********&y=2", try scrubUrlCredential(a, url));
+        }
+    }.run, .{});
 }
 
 test "isCredentialOption: long and non-ASCII spellings still redact" {
