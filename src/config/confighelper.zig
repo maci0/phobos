@@ -363,13 +363,13 @@ pub const ConfigParser = struct {
         base_file: []const u8,
         visited: *std.ArrayList(u64),
     ) ConfigError!void {
-        const dir_path = std.Io.Dir.path.dirname(base_file) orelse ".";
+        // Moonraker expands wildcards in the last component of an absolute
+        // path and in every component of a relative one.
+        const absolute = std.Io.Dir.path.isAbsolute(glob_pat);
+        const dir_path = std.Io.Dir.path.dirname(if (absolute) glob_pat else base_file) orelse ".";
+        const pattern = if (absolute) std.Io.Dir.path.basename(glob_pat) else glob_pat;
 
-        const base_path_owned: ?[]u8 = if (std.Io.Dir.path.isAbsolute(glob_pat)) null else std.Io.Dir.path.join(self.alloc, &.{ dir_path, glob_pat }) catch return ConfigError.OutOfMemory;
-        defer if (base_path_owned) |p| self.alloc.free(p);
-        const base_path: []const u8 = base_path_owned orelse glob_pat;
-
-        var paths = globExpandIo(self.alloc, io, base_path) catch |err| return switch (err) {
+        var paths = globExpandIo(self.alloc, io, dir_path, pattern) catch |err| return switch (err) {
             error.OutOfMemory => ConfigError.OutOfMemory,
             else => ConfigError.ParseError,
         };
@@ -609,10 +609,13 @@ fn stripInlineComment(src: []const u8, buf: []u8) []const u8 {
     return buf[0..wi];
 }
 
-/// Glob expander using std.Io.Dir.  Returns sorted owned paths.
+/// Paths matching `pattern` below `dir`, in the order Python sorts `Path`s: by
+/// name, one component at a time. `*` and `?` match within a component; `**`
+/// is `*`. Unreadable directories hold no match. Caller frees paths and list.
 fn globExpandIo(
     alloc: std.mem.Allocator,
     io: std.Io,
+    dir: []const u8,
     pattern: []const u8,
 ) !std.ArrayList([]const u8) {
     var result: std.ArrayList([]const u8) = .empty;
@@ -620,31 +623,55 @@ fn globExpandIo(
         for (result.items) |p| alloc.free(p);
         result.deinit(alloc);
     }
-
-    const dir_part = std.Io.Dir.path.dirname(pattern) orelse ".";
-    const file_pat = std.Io.Dir.path.basename(pattern);
-    const has_wildcard = std.mem.findAny(u8, file_pat, "*?") != null;
-
-    if (!has_wildcard) {
-        // Single file: verify it exists.
-        std.Io.Dir.cwd().access(io, pattern, .{}) catch return result;
-        try result.ensureUnusedCapacity(alloc, 1);
-        result.appendAssumeCapacity(try alloc.dupe(u8, pattern));
-        return result;
-    }
-
-    var dir = std.Io.Dir.cwd().openDir(io, dir_part, .{ .iterate = true }) catch return result;
-    defer dir.close(io);
-
-    var it = dir.iterateAssumeFirstIteration();
-    while (try it.next(io)) |entry| {
-        if (!globMatch(file_pat, entry.name)) continue;
-        try result.ensureUnusedCapacity(alloc, 1);
-        result.appendAssumeCapacity(try std.Io.Dir.path.join(alloc, &.{ dir_part, entry.name }));
-    }
-
-    sort_strings.sort(result.items);
+    try globInto(alloc, io, dir, pattern, &result);
     return result;
+}
+
+fn globInto(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    pattern: []const u8,
+    out: *std.ArrayList([]const u8),
+) (std.Io.Dir.Iterator.Error || std.mem.Allocator.Error)!void {
+    const wildcard = std.mem.findAny(u8, pattern, "*?") orelse {
+        const path = try std.Io.Dir.path.join(alloc, &.{ dir, pattern });
+        errdefer alloc.free(path);
+        std.Io.Dir.cwd().access(io, path, .{}) catch {
+            alloc.free(path);
+            return;
+        };
+        return out.append(alloc, path);
+    };
+    // Literal components, the first component with a wildcard, the rest.
+    const start = if (std.mem.findScalarLast(u8, pattern[0..wildcard], '/')) |slash| slash + 1 else 0;
+    const end = std.mem.findScalarPos(u8, pattern, wildcard, '/') orelse pattern.len;
+    const rest = std.mem.trimStart(u8, pattern[end..], "/");
+    const base = try std.Io.Dir.path.join(alloc, &.{ dir, pattern[0..start] });
+    defer alloc.free(base);
+
+    var matches: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (matches.items) |p| alloc.free(p);
+        matches.deinit(alloc);
+    }
+    {
+        var handle = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch return;
+        defer handle.close(io);
+        var it = handle.iterateAssumeFirstIteration();
+        while (try it.next(io)) |entry| {
+            if (!globMatch(pattern[start..end], entry.name)) continue;
+            try matches.ensureUnusedCapacity(alloc, 1);
+            matches.appendAssumeCapacity(try std.Io.Dir.path.join(alloc, &.{ base, entry.name }));
+        }
+    }
+    sort_strings.sort(matches.items);
+    if (rest.len > 0) {
+        for (matches.items) |match| try globInto(alloc, io, match, rest, out);
+        return;
+    }
+    try out.appendSlice(alloc, matches.items);
+    matches.clearRetainingCapacity();
 }
 
 fn globMatch(pattern: []const u8, name: []const u8) bool {
@@ -1056,6 +1083,26 @@ test "parse: include glob with .inc extension merges multiple files" {
     try std.testing.expectEqualStrings("2", p.get("sec_b", "v").?);
 }
 
+test "parse: include wildcards match in every component, in component order" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // "a-b/x" sorts before "a/x" as bytes and after it as path components.
+    for ([_][]const u8{ "parts/a", "parts/a-b", "parts/empty" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "parts/a/x.inc", .data = "[server]\nport: 1\n[only_a]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "parts/a-b/x.inc", .data = "[server]\nport: 2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "parts/plain", .data = "" });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "[include parts/*/x.inc]\n", "[include part?/a*/*.inc]\n" }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = text });
+        var p = ConfigParser.init(std.testing.allocator);
+        defer p.deinit();
+        try p.parseFile(io, path_buf[0..try tmp.dir.realPathFile(io, "main.conf", &path_buf)]);
+        try std.testing.expect(p.hasSection("only_a"));
+        try std.testing.expectEqualStrings("2", p.get("server", "port").?);
+    }
+}
+
 test "parse: include missing file returns ParseError" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1177,7 +1224,9 @@ test "parseFile: include glob frees every path on allocation failure" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.inc", .data = "[a]\nv: 1\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.inc", .data = "[b]\nv: 2\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = "[include *.inc]\n" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/c.conf", .data = "[c]\nv: 3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = "[include *.inc]\n[include s*/*.conf]\n" });
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const main_path = path_buf[0..try tmp.dir.realPathFile(io, "main.conf", &path_buf)];
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
