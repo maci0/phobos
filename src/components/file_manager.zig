@@ -339,6 +339,19 @@ pub const FileCtx = struct {
         return record;
     }
 
+    /// The metadata of a gcode file as it was last read, without a look at the
+    /// file. Null when it is not cached.
+    pub fn knownMetadata(self: *FileCtx, alloc: std.mem.Allocator, filename: []const u8) ?std.json.Value {
+        const resolved = resolveGcode(self, alloc, filename) catch return null;
+        const size, const mtime = blk: {
+            self.lockMeta();
+            defer self.unlockMeta();
+            const entry = self.metadata_cache.getPtr(resolved.abs) orelse return null;
+            break :blk .{ entry.size, entry.mtime };
+        };
+        return self.cachedMetadata(alloc, resolved.abs, size, mtime);
+    }
+
     /// Cache a freshly built record, replacing the one for this path. Out of
     /// memory only means the record is parsed again next time.
     fn cacheMetadata(self: *FileCtx, abs: []const u8, size: u64, mtime: f64, value: std.json.Value) void {
@@ -4107,6 +4120,28 @@ test "handleMetadata: thumbnail-heavy records keep the cache under its byte cap"
         try testing.expectEqual(sum, c.metadata_cache_bytes);
     }
     try testing.expectEqual(names.len, c.metadata_cache.count());
+}
+
+test "fuzz knownMetadata: answers only for cached gcode files" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const roots = [_]Root{.{ .name = "gcodes", .path = "/r", .full_access = true }};
+            var c: FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null };
+            defer c.deinit();
+            var record: std.json.ObjectMap = .empty;
+            try record.put(a, "estimated_time", .{ .float = 90 });
+            c.cacheMetadata("/r/a.gcode", 1, 1, .{ .object = record });
+            // The answer needs neither an io nor the file.
+            try testing.expectEqual(@as(f64, 90), c.knownMetadata(a, "a.gcode").?.object.get("estimated_time").?.float);
+            var bytes: [24]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const name = try a.print("{s}{s}", .{ bytes[0..smith.valueRangeAtMostWithHash(u8, 0, bytes.len, 1)], if (smith.value(bool)) "/../a.gcode" else ".gcode" });
+            if (c.knownMetadata(a, name) != null) try testing.expectEqualStrings("a.gcode", (try resolveGcode(&c, a, name)).rel);
+        }
+    }.run, .{});
 }
 
 test "cacheMetadata: capacity pressure evicts only enough to fit, not the whole cache" {
