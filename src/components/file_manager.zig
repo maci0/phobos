@@ -68,6 +68,7 @@ const gcode_3mf = @import("gcode_3mf.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const clock = @import("../util/clock.zig");
 const jsonrpc = @import("../jsonrpc.zig");
+const ReplayLedger = @import("../util/replay_ledger.zig").ReplayLedger;
 
 const Registry = registry.Registry;
 const Dir = std.Io.Dir;
@@ -112,56 +113,15 @@ const MetaEntry = struct {
 const metadata_cache_cap = 256;
 const metadata_cache_max_bytes = 512 * 1024;
 
-/// Bounded FIFO replay ledger for `POST /server/files/directory` (mkdir).
-/// Mirrors the power/wled toggle ledgers: a transport-injected
-/// `_idempotency_key` lets a lost-response retry of the same logical mkdir
-/// succeed instead of failing with `PathAlreadyExists`, and suppresses the
-/// duplicate `create_dir` notification. Keys without one keep Moonraker's
-/// exact os.mkdir semantics (existing entry is a 400). Bounded so the
-/// ledger cannot grow without limit; same retention as power/wled.
-const max_mkdir_replays: usize = 128;
+/// Applied `_idempotency_key` values per operation. Handlers run under Core,
+/// so no extra lock is needed.
+const Replays = ReplayLedger(128);
 
-const MkdirReplay = struct { key: []const u8, root: []const u8, rel: []const u8 };
-
-/// Bounded FIFO replay ledger for `POST /server/files/move`. A move is not
-/// naturally replayable: after it applies, the source is gone, so a
-/// lost-response retry with the same transport-injected `_idempotency_key`
-/// gets a misleading 404 instead of the first success. A keyed replay (same
-/// key, source and computed target, source now missing, target present)
-/// reports the recorded result without re-moving or re-notifying. Keyless
-/// retries keep Moonraker semantics. Bounded like the mkdir ledger.
-/// `action` is a static literal (`move_file`/`move_dir`), never freed.
-const max_move_replays: usize = 128;
-
-const MoveReplay = struct {
-    key: []const u8,
-    src_root: []const u8,
-    src_rel: []const u8,
-    tgt_root: []const u8,
-    tgt_rel: []const u8,
-    action: []const u8,
-};
-
-/// Bounded FIFO replay ledger for `POST /server/files/copy`. Copy overwrites
-/// its destination (`createFileAtomic` with replace), so a keyless retry is
-/// naturally convergent and keeps Moonraker semantics. A keyed retry of the
-/// same logical copy must instead replay the recorded result without
-/// re-copying or re-notifying: if the source changed after the first attempt
-/// applied, re-copying would silently overwrite the destination with newer
-/// bytes the caller never asked this operation to write, and the duplicate
-/// `modify_file` notification misreports a fresh change. Keyless retries
-/// still re-copy (existing `modify_file` behaviour). Bounded like move.
-/// `action` is a static literal (`create_file`/`modify_file`/`create_dir`).
-const max_copy_replays: usize = 128;
-
-const CopyReplay = struct {
-    key: []const u8,
-    src_root: []const u8,
-    src_rel: []const u8,
-    tgt_root: []const u8,
-    tgt_rel: []const u8,
-    action: []const u8,
-};
+/// What an idempotency key was applied to. Paths cannot contain NUL.
+fn replayIdentity(alloc: std.mem.Allocator, source: ?Resolved, target: Resolved) ![]const u8 {
+    if (source) |src| return std.mem.join(alloc, "\x00", &.{ src.root.name, src.rel, target.root.name, target.rel });
+    return std.mem.join(alloc, "\x00", &.{ target.root.name, target.rel });
+}
 
 pub const FileCtx = struct {
     auto_analysis: ?*anyopaque = null,
@@ -197,15 +157,14 @@ pub const FileCtx = struct {
     klippy: ?*KlippyCtx = null,
     observer_kind: file_observer.Kind = .inotify,
     observer: ?*file_observer.Observer = null,
-    /// Applied mkdir idempotency keys (FIFO, bounded, gpa-owned). Handlers
-    /// run under Core, so no extra lock is needed here.
-    mkdir_replays: std.ArrayList(MkdirReplay) = .empty,
-    /// Applied move idempotency keys (FIFO, bounded, gpa-owned; `action`
-    /// is a static literal). Handlers run under Core, as for mkdir.
-    move_replays: std.ArrayList(MoveReplay) = .empty,
-    /// Applied copy idempotency keys (FIFO, bounded, gpa-owned; `action`
-    /// is a static literal). Handlers run under Core, as for move/mkdir.
-    copy_replays: std.ArrayList(CopyReplay) = .empty,
+    /// A keyed retry of an applied mkdir succeeds instead of failing on the
+    /// existing directory.
+    mkdir_replays: Replays = .{},
+    /// A keyed retry of an applied move succeeds instead of answering 404 for
+    /// the source it already moved.
+    move_replays: Replays = .{},
+    /// A keyed retry of an applied copy does not copy a source changed since.
+    copy_replays: Replays = .{},
 
     pub fn startObserver(self: *FileCtx) !void {
         if (self.observer_kind == .none) return;
@@ -345,156 +304,9 @@ pub const FileCtx = struct {
         defer self.unlockMeta();
         self.evictMetadata();
         self.metadata_cache.deinit(self.gpa);
-        for (self.mkdir_replays.items) |r| {
-            self.gpa.free(r.key);
-            self.gpa.free(r.root);
-            self.gpa.free(r.rel);
-        }
         self.mkdir_replays.deinit(self.gpa);
-        for (self.move_replays.items) |r| {
-            self.gpa.free(r.key);
-            self.gpa.free(r.src_root);
-            self.gpa.free(r.src_rel);
-            self.gpa.free(r.tgt_root);
-            self.gpa.free(r.tgt_rel);
-        }
         self.move_replays.deinit(self.gpa);
-        for (self.copy_replays.items) |r| {
-            self.gpa.free(r.key);
-            self.gpa.free(r.src_root);
-            self.gpa.free(r.src_rel);
-            self.gpa.free(r.tgt_root);
-            self.gpa.free(r.tgt_rel);
-        }
         self.copy_replays.deinit(self.gpa);
-    }
-
-    fn mkdirSeen(self: *FileCtx, key: ?[]const u8, root_name: []const u8, rel: []const u8) bool {
-        const k = key orelse return false;
-        if (k.len == 0) return false;
-        for (self.mkdir_replays.items) |r| {
-            if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.root, root_name) and std.mem.eql(u8, r.rel, rel)) return true;
-        }
-        return false;
-    }
-
-    fn recordMkdir(self: *FileCtx, key: ?[]const u8, root_name: []const u8, rel: []const u8) void {
-        const k = key orelse return;
-        if (k.len == 0) return;
-        // errdefer does not fire on plain `return`; free explicitly on each
-        // non-error exit so a later dupe/append failure cannot leak copies.
-        const key_copy = self.gpa.dupe(u8, k) catch |err| {
-            std.log.warn("mkdir replay record dropped (key dupe failed: {s})", .{@errorName(err)});
-            return;
-        };
-        const root_copy = self.gpa.dupe(u8, root_name) catch |err| {
-            std.log.warn("mkdir replay record dropped (root dupe failed: {s})", .{@errorName(err)});
-            self.gpa.free(key_copy);
-            return;
-        };
-        const rel_copy = self.gpa.dupe(u8, rel) catch |err| {
-            std.log.warn("mkdir replay record dropped (path dupe failed: {s})", .{@errorName(err)});
-            self.gpa.free(key_copy);
-            self.gpa.free(root_copy);
-            return;
-        };
-        self.mkdir_replays.append(self.gpa, .{ .key = key_copy, .root = root_copy, .rel = rel_copy }) catch |err| {
-            std.log.warn("mkdir replay record dropped (append failed: {s})", .{@errorName(err)});
-            self.gpa.free(key_copy);
-            self.gpa.free(root_copy);
-            self.gpa.free(rel_copy);
-            return;
-        };
-        if (self.mkdir_replays.items.len > max_mkdir_replays) {
-            const excess = self.mkdir_replays.items.len - max_mkdir_replays;
-            for (self.mkdir_replays.items[0..excess]) |old| {
-                self.gpa.free(old.key);
-                self.gpa.free(old.root);
-                self.gpa.free(old.rel);
-            }
-            std.mem.copyForwards(MkdirReplay, self.mkdir_replays.items[0..max_mkdir_replays], self.mkdir_replays.items[excess..]);
-            self.mkdir_replays.shrinkRetainingCapacity(max_mkdir_replays);
-        }
-    }
-
-    const moveReplayHit = struct { action: []const u8 };
-
-    fn moveReplay(self: *FileCtx, key: ?[]const u8, src: Resolved, tgt: Resolved) ?moveReplayHit {
-        const k = key orelse return null;
-        if (k.len == 0) return null;
-        for (self.move_replays.items) |r| {
-            if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.src_root, src.root.name) and std.mem.eql(u8, r.src_rel, src.rel) and std.mem.eql(u8, r.tgt_root, tgt.root.name) and std.mem.eql(u8, r.tgt_rel, tgt.rel)) {
-                return .{ .action = r.action };
-            }
-        }
-        return null;
-    }
-
-    fn recordMove(self: *FileCtx, key: ?[]const u8, src: Resolved, tgt: Resolved, action: []const u8) void {
-        const k = key orelse return;
-        if (k.len == 0) return;
-        const key_copy = self.gpa.dupe(u8, k) catch return;
-        errdefer self.gpa.free(key_copy);
-        const src_root_copy = self.gpa.dupe(u8, src.root.name) catch return;
-        errdefer self.gpa.free(src_root_copy);
-        const src_rel_copy = self.gpa.dupe(u8, src.rel) catch return;
-        errdefer self.gpa.free(src_rel_copy);
-        const tgt_root_copy = self.gpa.dupe(u8, tgt.root.name) catch return;
-        errdefer self.gpa.free(tgt_root_copy);
-        const tgt_rel_copy = self.gpa.dupe(u8, tgt.rel) catch return;
-        errdefer self.gpa.free(tgt_rel_copy);
-        self.move_replays.append(self.gpa, .{ .key = key_copy, .src_root = src_root_copy, .src_rel = src_rel_copy, .tgt_root = tgt_root_copy, .tgt_rel = tgt_rel_copy, .action = action }) catch return;
-        if (self.move_replays.items.len > max_move_replays) {
-            const excess = self.move_replays.items.len - max_move_replays;
-            for (self.move_replays.items[0..excess]) |old| {
-                self.gpa.free(old.key);
-                self.gpa.free(old.src_root);
-                self.gpa.free(old.src_rel);
-                self.gpa.free(old.tgt_root);
-                self.gpa.free(old.tgt_rel);
-            }
-            std.mem.copyForwards(MoveReplay, self.move_replays.items[0..max_move_replays], self.move_replays.items[excess..]);
-            self.move_replays.shrinkRetainingCapacity(max_move_replays);
-        }
-    }
-
-    fn copyReplay(self: *FileCtx, idem: ?[]const u8, src: Resolved, tgt: Resolved) ?[]const u8 {
-        const k = idem orelse return null;
-        if (k.len == 0) return null;
-        for (self.copy_replays.items) |r| {
-            if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.src_root, src.root.name) and std.mem.eql(u8, r.src_rel, src.rel) and std.mem.eql(u8, r.tgt_root, tgt.root.name) and std.mem.eql(u8, r.tgt_rel, tgt.rel)) {
-                return r.action;
-            }
-        }
-        return null;
-    }
-
-    fn recordCopy(self: *FileCtx, idem: ?[]const u8, src: Resolved, tgt: Resolved, action: []const u8) void {
-        const k = idem orelse return;
-        if (k.len == 0) return;
-        const key_copy = self.gpa.dupe(u8, k) catch return;
-        errdefer self.gpa.free(key_copy);
-        const src_root_copy = self.gpa.dupe(u8, src.root.name) catch return;
-        errdefer self.gpa.free(src_root_copy);
-        const src_rel_copy = self.gpa.dupe(u8, src.rel) catch return;
-        errdefer self.gpa.free(src_rel_copy);
-        const tgt_root_copy = self.gpa.dupe(u8, tgt.root.name) catch return;
-        errdefer self.gpa.free(tgt_root_copy);
-        const tgt_rel_copy = self.gpa.dupe(u8, tgt.rel) catch return;
-        errdefer self.gpa.free(tgt_rel_copy);
-        self.copy_replays.append(self.gpa, .{ .key = key_copy, .src_root = src_root_copy, .src_rel = src_rel_copy, .tgt_root = tgt_root_copy, .tgt_rel = tgt_rel_copy, .action = action }) catch return;
-        if (self.copy_replays.items.len > max_copy_replays) {
-            const excess = self.copy_replays.items.len - max_copy_replays;
-            for (self.copy_replays.items[0..excess]) |oldrec| {
-                self.gpa.free(oldrec.key);
-                self.gpa.free(oldrec.src_root);
-                self.gpa.free(oldrec.src_rel);
-                self.gpa.free(oldrec.tgt_root);
-                self.gpa.free(oldrec.tgt_rel);
-            }
-            std.mem.copyForwards(CopyReplay, self.copy_replays.items[0..max_copy_replays], self.copy_replays.items[excess..]);
-            self.copy_replays.shrinkRetainingCapacity(max_copy_replays);
-        }
     }
 
     fn lockMeta(self: *FileCtx) void {
@@ -1419,7 +1231,8 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     // success without re-creating or re-notifying; an unkeyed replay keeps
     // Moonraker os.mkdir semantics below (400 on existing entry).
     const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
-    if (ctx.mkdirSeen(idem_key, resolved.root.name, resolved.rel)) {
+    const identity = try replayIdentity(alloc, null, resolved);
+    if (ctx.mkdir_replays.find(idem_key, identity) != null) {
         return buildNotifyInfo(io, alloc, "create_dir", resolved.root, resolved.rel, resolved.abs, null);
     }
 
@@ -1431,7 +1244,7 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     defer parent.close(io);
     parent.dir.createDir(io, parent.name, .default_dir) catch |err| return accessError(err);
     parent.sync(io) catch |err| return accessError(err);
-    ctx.recordMkdir(idem_key, resolved.root.name, resolved.rel);
+    ctx.mkdir_replays.record(ctx.gpa, idem_key, identity, "create_dir");
 
     const info = try buildNotifyInfo(io, alloc, "create_dir", resolved.root, resolved.rel, resolved.abs, null);
     emitFilelistChanged(ctx, io, alloc, info);
@@ -1503,9 +1316,9 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
                 tgt0.rel = try std.Io.Dir.path.join(alloc, &.{ dst.rel, base });
                 tgt0.abs = try std.Io.Dir.path.join(alloc, &.{ dst.abs, base });
             }
-            if (ctx.moveReplay(idem_key, src, tgt0)) |hit| {
+            if (ctx.move_replays.find(idem_key, try replayIdentity(alloc, src, tgt0))) |recorded| {
                 if (try resolvedKind(io, alloc, tgt0) != .missing) {
-                    return buildNotifyInfo(io, alloc, hit.action, tgt0.root, tgt0.rel, tgt0.abs, .{ .root = src.root, .rel = src.rel });
+                    return buildNotifyInfo(io, alloc, recorded, tgt0.root, tgt0.rel, tgt0.abs, .{ .root = src.root, .rel = src.rel });
                 }
             }
         }
@@ -1528,6 +1341,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     if (src_kind == .dir and std.mem.startsWith(u8, target.abs, src.abs) and
         target.abs.len > src.abs.len and target.abs[src.abs.len] == std.Io.Dir.path.sep) return error.InvalidParams;
 
+    const identity = try replayIdentity(alloc, src, target);
     if (!is_move) {
         // Keyed lost-response retry of an applied copy: replay the recorded
         // result without re-copying or re-notifying. Copy overwrites its
@@ -1536,7 +1350,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         // proves this retry is the same logical operation. Guarded like
         // move: a recorded target that vanished falls through to a fresh
         // copy, and a reused key for a different source/target misses.
-        if (ctx.copyReplay(idem_key, src, target)) |recorded| {
+        if (ctx.copy_replays.find(idem_key, identity)) |recorded| {
             if (try resolvedKind(io, alloc, target) != .missing) {
                 return buildNotifyInfo(io, alloc, recorded, target.root, target.rel, target.abs, null);
             }
@@ -1556,15 +1370,15 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         sp.sync(io) catch |err| return accessError(err);
         dp.sync(io) catch |err| return accessError(err);
         action = if (src_kind == .dir) "move_dir" else "move_file";
-        ctx.recordMove(idem_key, src, target, action);
+        ctx.move_replays.record(ctx.gpa, idem_key, identity, action);
     } else if (src_kind == .dir) {
         try copyTree(io, alloc, src, target);
         action = "create_dir";
-        ctx.recordCopy(idem_key, src, target, action);
+        ctx.copy_replays.record(ctx.gpa, idem_key, identity, action);
     } else {
         action = if (try resolvedKind(io, alloc, target) == .file) "modify_file" else "create_file";
         src.copyTo(io, alloc, target) catch |err| return accessError(err);
-        ctx.recordCopy(idem_key, src, target, action);
+        ctx.copy_replays.record(ctx.gpa, idem_key, identity, action);
     }
     const info = try buildNotifyInfo(io, alloc, action, target.root, target.rel, target.abs, if (is_move) .{ .root = src.root, .rel = src.rel } else null);
     emitFilelistChanged(ctx, io, alloc, info);
