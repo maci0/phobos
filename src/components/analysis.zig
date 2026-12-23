@@ -93,12 +93,8 @@ fn installVerified(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Works
     if (!try matchesDigest(work.dir, io, "candidate", expected)) return error.ChecksumMismatch;
     try work.dir.setFilePermissions(io, "candidate", .fromMode(0o700), .{ .follow_symlinks = false });
     const path = try Io.Dir.path.join(a, &.{ work.path, "candidate" });
-    const output = try runCommand(ctx, io, a, &.{ path, "--version" }, probe_timeout);
-    defer a.free(output);
-    const prefix = "klipper_estimator ";
-    if (!std.mem.startsWith(u8, output, prefix)) return error.EstimatorInvalidOutput;
-    const version = versionToken(output[prefix.len..]) orelse return error.EstimatorInvalidOutput;
-    if (ctx.options.pin) |pin| if (!std.mem.eql(u8, std.mem.trimStart(u8, version, "v"), std.mem.trimStart(u8, pin.version, "v"))) return error.EstimatorInvalidOutput;
+    var version: [max_version_bytes]u8 = undefined;
+    _ = try probeVersion(ctx, io, a, path, &version);
     const dest = try toolPath(ctx, a, Io.Dir.path.basename(ctx.estimator_path));
     var parent = try dest.parent(io, a, .{});
     defer parent.close(io);
@@ -340,25 +336,32 @@ fn versionToken(text: []const u8) ?[]const u8 {
     return text[0..i];
 }
 
+/// Version reported by the executable at `path`, copied into `buf`.
+/// Fails unless it satisfies the configured pin.
+fn probeVersion(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, path: []const u8, buf: *[max_version_bytes]u8) ![]const u8 {
+    const output = try runCommand(ctx, io, a, &.{ path, "--version" }, probe_timeout);
+    defer a.free(output);
+    const prefix = "klipper_estimator ";
+    if (!std.mem.startsWith(u8, output, prefix)) return error.EstimatorInvalidOutput;
+    const version = versionToken(output[prefix.len..]) orelse return error.EstimatorInvalidOutput;
+    if (ctx.options.pin) |pin| if (!std.mem.eql(u8, std.mem.trimStart(u8, version, "v"), std.mem.trimStart(u8, pin.version, "v"))) return error.EstimatorInvalidOutput;
+    @memcpy(buf[0..version.len], version);
+    return buf[0..version.len];
+}
+
 fn ensureReady(ctx: *AnalysisCtx, io: Io, alloc: std.mem.Allocator) !bool {
     if (ctx.runner == null or ctx.estimator_path.len == 0) return false;
     if (ctx.version_checked.load(.acquire)) return ctx.ready;
-    const output = runCommand(ctx, io, alloc, &.{ ctx.estimator_path, "--version" }, probe_timeout) catch |err| switch (err) {
+    const version = probeVersion(ctx, io, alloc, ctx.estimator_path, &ctx.version_buf) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => {
             ctx.version_checked.store(true, .release);
             return false;
         },
     };
-    defer alloc.free(output);
-    defer ctx.version_checked.store(true, .release);
-    const prefix = "klipper_estimator ";
-    if (!std.mem.startsWith(u8, output, prefix)) return false;
-    const version = versionToken(output[prefix.len..]) orelse return false;
-    if (ctx.options.pin) |pin| if (!std.mem.eql(u8, std.mem.trimStart(u8, version, "v"), std.mem.trimStart(u8, pin.version, "v"))) return false;
-    @memcpy(ctx.version_buf[0..version.len], version);
     ctx.version_len = version.len;
     ctx.ready = true;
+    ctx.version_checked.store(true, .release);
     return true;
 }
 
