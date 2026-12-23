@@ -1499,14 +1499,9 @@ pub fn handleUserPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
-    // Creating an account is privileged: only the reserved principals may
-    // mint new users. A logged-in regular user must not create accounts
-    // (horizontal escalation to other identities). An absent identity is
-    // an internal caller (see handleUserDelete); network callers always
-    // carry the identity the transport authenticated.
-    if (currentUser(params)) |cur| {
-        if (!isPrivilegedUser(cur)) return error.Forbidden;
-    }
+    // A logged-in regular user must not create accounts (horizontal
+    // escalation to other identities).
+    try requirePrivileged(params);
     return loginOrCreate(c, params, alloc, true);
 }
 
@@ -1515,15 +1510,9 @@ pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     c.mutex.lockUncancelable(c.io);
     errdefer c.mutex.unlock(c.io);
     const username = webreq.required([]const u8, params, "username") catch return error.InvalidParams;
-    // Only the reserved principals may delete another account; a regular
-    // user must not delete anyone (not even themselves — Moonraker has no
-    // self-delete route). An absent identity is an internal caller: the
-    // transports guarantee authentication before dispatch, so network
-    // callers always carry one.
-    if (currentUser(params)) |cur| {
-        if (!isPrivilegedUser(cur)) return error.Forbidden;
-        if (std.mem.eql(u8, cur, username)) return error.Forbidden;
-    }
+    // A regular user must not delete anyone, not even themselves: Moonraker
+    // has no self-delete route.
+    try requirePrivileged(params);
     if (isReservedUser(username)) return error.Forbidden;
     const entry = c.users.getEntry(username) orelse return error.NotFound;
     var obj: std.json.ObjectMap = .empty;
@@ -1544,12 +1533,8 @@ pub fn handleUsersList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
-    // Enumerating accounts is privileged, like create/delete/api_key:
-    // a regular user must not learn other users' usernames. An absent
-    // identity is an internal caller (see handleUserPost).
-    if (currentUser(params)) |cur| {
-        if (!isPrivilegedUser(cur)) return error.Forbidden;
-    }
+    // A regular user must not learn other users' usernames.
+    try requirePrivileged(params);
     var arr: std.json.Array = .init(alloc);
     // Sorted usernames: StringHashMap iteration is hash order, so an
     // unsorted walk makes response bytes depend on insertion history (DST).
@@ -1608,9 +1593,7 @@ pub fn handleGetApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     // The API key is the shared credential for the reserved principal;
     // only that principal (or the trusted-IP identity) may read it. A
     // regular user's JWT must not disclose or rotate it.
-    if (currentUser(params)) |cur| {
-        if (!isPrivilegedUser(cur)) return error.Forbidden;
-    }
+    try requirePrivileged(params);
     return .{ .string = try alloc.dupe(u8, &c.api_key) };
 }
 
@@ -1619,9 +1602,7 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
-    if (currentUser(params)) |cur| {
-        if (!isPrivilegedUser(cur)) return error.Forbidden;
-    }
+    try requirePrivileged(params);
     // Lost-response retry of the same logical rotation (transport-injected
     // `_idempotency_key`): return the key minted by the first attempt
     // instead of rotating again, which would invalidate the returned key.
@@ -1692,8 +1673,12 @@ pub fn currentUser(params: std.json.Value) ?[]const u8 {
 /// identities allowed to administer accounts and the global API key. A
 /// logged-in regular user may only touch their own record (and, via
 /// `handlePasswordReset`, their own password).
-pub fn isPrivilegedUser(name: []const u8) bool {
-    return std.mem.eql(u8, name, api_user) or std.mem.eql(u8, name, trusted_user);
+pub const isPrivilegedUser = isReservedUser;
+
+/// Refuse a caller without a reserved identity. An absent identity is an
+/// internal caller; the transports inject one for every network request.
+fn requirePrivileged(params: std.json.Value) error{Forbidden}!void {
+    if (currentUser(params)) |user| if (!isPrivilegedUser(user)) return error.Forbidden;
 }
 
 fn currentIp(params: std.json.Value) ?IpAddress {
@@ -1921,84 +1906,21 @@ pub fn authenticateRequest(
 pub fn registerAuthorization(reg: *Registry, ctx: *AuthCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    try reg.registerEndpoint(
-        .{ .path = "/access/login", .methods = &.{.POST}, .auth_required = false },
-        c,
-        handleLogin,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/access/logout", .methods = &.{.POST} },
-        c,
-        handleLogout,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/access/refresh_jwt", .methods = &.{.POST}, .auth_required = false },
-        c,
-        handleRefreshJwt,
-    );
-
-    // /access/user — Moonraker verb-prefixes the trio: access.get_user /
-    // post_user / delete_user (Fluidd calls these over WS). multi_verb on each.
-    try reg.registerEndpoint(
-        .{ .path = "/access/user", .methods = &.{.GET}, .multi_verb = true },
-        c,
-        handleUserGet,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/access/user", .methods = &.{.POST}, .multi_verb = true },
-        c,
-        handleUserPost,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/access/user", .methods = &.{.DELETE}, .multi_verb = true },
-        c,
-        handleUserDelete,
-    );
-
-    try reg.registerEndpoint(
-        .{ .path = "/access/users/list", .methods = &.{.GET} },
-        c,
-        handleUsersList,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/access/user/password", .methods = &.{.POST} },
-        c,
-        handlePasswordReset,
-    );
-
-    // /access/api_key — GET+POST → multi-verb → access.get_api_key / access.post_api_key.
-    try reg.registerEndpoint(
-        .{ .path = "/access/api_key", .methods = &.{ .GET, .POST } },
-        c,
-        handleApiKeyDispatch,
-    );
-
-    try reg.registerEndpoint(
-        .{ .path = "/access/oneshot_token", .methods = &.{.GET} },
-        c,
-        handleOneshot,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/access/info", .methods = &.{.GET}, .auth_required = false },
-        c,
-        handleInfo,
-    );
-}
-
-/// Multi-verb dispatcher for /access/api_key (GET vs POST share a handler slot
-/// in the registry; we distinguish by the injected request type). When the
-/// transport injects no method hint we default to GET semantics (read).
-pub fn handleApiKeyDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    // The transport injects "_method" = "POST" for regeneration. Absent → GET.
-    const is_post = switch (params) {
-        .object => |o| switch (o.get("_method") orelse std.json.Value{ .null = {} }) {
-            .string => |s| unicode_case.eqlFoldToken(s, "post"),
-            else => false,
-        },
-        else => false,
-    };
-    if (is_post) return handlePostApiKey(ctx, params, alloc);
-    return handleGetApiKey(ctx, params, alloc);
+    // Moonraker verb-prefixes multi-verb paths: access.get_user, access.post_user.
+    inline for (.{
+        .{ registry.ApiDef{ .path = "/access/login", .methods = &.{.POST}, .auth_required = false }, handleLogin },
+        .{ registry.ApiDef{ .path = "/access/logout", .methods = &.{.POST} }, handleLogout },
+        .{ registry.ApiDef{ .path = "/access/refresh_jwt", .methods = &.{.POST}, .auth_required = false }, handleRefreshJwt },
+        .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.GET}, .multi_verb = true }, handleUserGet },
+        .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.POST}, .multi_verb = true }, handleUserPost },
+        .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.DELETE}, .multi_verb = true }, handleUserDelete },
+        .{ registry.ApiDef{ .path = "/access/users/list", .methods = &.{.GET} }, handleUsersList },
+        .{ registry.ApiDef{ .path = "/access/user/password", .methods = &.{.POST} }, handlePasswordReset },
+        .{ registry.ApiDef{ .path = "/access/api_key", .methods = &.{.GET}, .multi_verb = true }, handleGetApiKey },
+        .{ registry.ApiDef{ .path = "/access/api_key", .methods = &.{.POST}, .multi_verb = true }, handlePostApiKey },
+        .{ registry.ApiDef{ .path = "/access/oneshot_token", .methods = &.{.GET} }, handleOneshot },
+        .{ registry.ApiDef{ .path = "/access/info", .methods = &.{.GET}, .auth_required = false }, handleInfo },
+    }) |endpoint| try reg.registerEndpoint(endpoint[0], c, endpoint[1]);
 }
 
 // ===========================================================================
@@ -3643,10 +3565,9 @@ test "fuzz auth handlers: arbitrary params never crash and replies stay serializ
             const v: std.json.Value = .{ .object = params };
 
             const handlers = [_]*const fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value{
-                handleLogin,          handleLogout,    handleRefreshJwt, handleInfo,
-                handleUserGet,        handleUserPost,  handleUserDelete, handleUsersList,
-                handlePasswordReset,  handleGetApiKey, handlePostApiKey, handleOneshot,
-                handleApiKeyDispatch,
+                handleLogin,         handleLogout,    handleRefreshJwt, handleInfo,
+                handleUserGet,       handleUserPost,  handleUserDelete, handleUsersList,
+                handlePasswordReset, handleGetApiKey, handlePostApiKey, handleOneshot,
             };
             for (handlers) |h| {
                 if (h(@ptrCast(&ctx), v, a)) |result| {
