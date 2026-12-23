@@ -249,25 +249,36 @@ pub const WsServer = struct {
     extensions: ?*ExtensionsCtx = null,
 };
 
-/// Serve an upgraded connection prepared by the HTTP transport. The caller
-/// owns the registry entry and removes it after this function returns.
-///
-/// `ws` is an already-handshaked `std.http.Server.WebSocket`. Its input buffer
-/// (the HTTP reader buffer) bounds the largest message accepted; oversize
-/// frames terminate the connection.
-pub fn serveWebSocket(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) void {
+/// Accept the upgrade in `req`, whose server writes to `srv.writer`, and serve
+/// the connection. The caller owns the registry entry and removes it after
+/// this function returns.
+pub fn serveWebSocket(srv: *WsServer, req: *std.http.Server.Request, key: []const u8, conn: *Connection) void {
+    var web_socket: std.http.Server.WebSocket = undefined;
     // Bind the live socket as the connection's frame writer so the notification
     // bus can push notifications to it (under the per-connection write mutex)
     // while this loop is blocked in readSmallMessage. Detach on exit.
-    var fw = FrameWriter{ .ws = ws, .writer = srv.writer };
-    srv.conns.attachWriter(srv.io, conn, &fw, FrameWriter.write);
+    var fw = FrameWriter{ .ws = &web_socket, .writer = srv.writer };
+    acceptUpgrade(srv, req, key, conn, &fw) catch |err|
+        return std.log.warn("websocket upgrade handshake failed: {s}", .{@errorName(err)});
     defer srv.conns.detachWriter(srv.io, conn);
     defer if (srv.extensions) |extensions| {
         srv.conns.core.run(srv.io, ExtensionsCtx.removeAgent, .{ extensions, conn }) catch |err|
             std.log.warn("agent disconnect notification failed: {s}", .{@errorName(err)});
     };
 
-    serveLoop(srv, ws, conn);
+    serveLoop(srv, &web_socket, conn);
+}
+
+/// Send the 101 and attach `fw` under one hold of the write mutex: a client
+/// that has the 101 gets every notification published after it.
+fn acceptUpgrade(srv: *WsServer, req: *std.http.Server.Request, key: []const u8, conn: *Connection, fw: *FrameWriter) !void {
+    conn.write_mutex.lockUncancelable(srv.io);
+    defer conn.write_mutex.unlock(srv.io);
+    if (srv.writer) |writer| writer.beginFrame();
+    fw.ws.* = try req.respondWebSocket(.{ .key = key });
+    try fw.ws.flush();
+    conn.write_ctx = fw;
+    conn.write_fn = FrameWriter.write;
 }
 
 /// Adapter exposing a `std.http.Server.WebSocket` as a `connections.WriteFn`.
@@ -534,6 +545,98 @@ fn deinitFixture(f: *Fixture) void {
     f.reg.deinit();
     f.dispatcher.deinit();
     f.threaded.deinit();
+}
+
+/// The peer of one upgrade. With `publishes`, a broadcast starts as soon as it
+/// has the 101.
+const UpgradePeer = struct {
+    input: Io.Reader,
+    output: Io.Writer,
+    server: std.http.Server = undefined,
+    received: std.ArrayList(u8) = .empty,
+    io: Io,
+    conns: *Connections,
+    publishes: bool = false,
+    publisher: ?Io.Future(void) = null,
+    published: Io.Event = .unset,
+
+    fn init(self: *UpgradePeer, io: Io, conns: *Connections, request: []const u8, buffer: []u8) !std.http.Server.Request {
+        self.* = .{ .input = .fixed(request), .output = .{ .vtable = &.{ .drain = drain }, .buffer = buffer }, .io = io, .conns = conns };
+        self.server = .init(&self.input, &self.output);
+        return self.server.receiveHead();
+    }
+
+    fn deinit(self: *UpgradePeer) void {
+        if (self.publisher) |*publisher| publisher.await(self.io);
+        self.received.deinit(std.testing.allocator);
+    }
+
+    fn publish(self: *UpgradePeer) void {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        self.conns.broadcast(self.io, arena.allocator(), .{ .frame = "after" }, null) catch {};
+        self.published.set(self.io);
+    }
+
+    /// The wait ends early only for a broadcast that did not wait for the
+    /// handshake.
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *UpgradePeer = @alignCast(@fieldParentPtr("output", w));
+        const alloc = std.testing.allocator;
+        self.received.appendSlice(alloc, w.buffered()) catch return error.WriteFailed;
+        for (data[0 .. data.len - 1]) |bytes| self.received.appendSlice(alloc, bytes) catch return error.WriteFailed;
+        for (0..splat) |_| self.received.appendSlice(alloc, data[data.len - 1]) catch return error.WriteFailed;
+        if (self.publishes) {
+            self.publishes = false;
+            self.publisher = self.io.concurrent(publish, .{self}) catch return error.WriteFailed;
+            self.published.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+        }
+        return w.consume(w.end + Io.Writer.countSplat(data, splat));
+    }
+};
+
+test "a notification published while the 101 is being sent follows it" {
+    var f: Fixture = undefined;
+    try initFixture(&f, std.testing.allocator);
+    defer deinitFixture(&f);
+    const conn = try f.conns.add(f.io(), false);
+    var buffer: [512]u8 = undefined;
+    var peer: UpgradePeer = undefined;
+    var req = try peer.init(f.io(), &f.conns, "GET /websocket HTTP/1.1\r\n\r\n", &buffer);
+    defer peer.deinit();
+    peer.publishes = true;
+    var web_socket: std.http.Server.WebSocket = undefined;
+    var fw: FrameWriter = .{ .ws = &web_socket, .writer = null };
+    try acceptUpgrade(&f.srv, &req, "dGhlIHNhbXBsZSBub25jZQ==", conn, &fw);
+    peer.publisher.?.await(f.io());
+    peer.publisher = null;
+    try std.testing.expectStringStartsWith(peer.received.items, "HTTP/1.1 101 Switching Protocols\r\n");
+    try std.testing.expect(std.mem.find(u8, peer.received.items, "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != null);
+    try std.testing.expectStringEndsWith(peer.received.items, "\r\n\r\n\x81\x05after");
+}
+
+test "fuzz acceptUpgrade: any key gets one 101 and an attached writer" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var f: Fixture = undefined;
+            try initFixture(&f, std.testing.allocator);
+            defer deinitFixture(&f);
+            const conn = try f.conns.add(f.io(), false);
+            var buffer: [256]u8 = undefined;
+            var peer: UpgradePeer = undefined;
+            var req = try peer.init(f.io(), &f.conns, "GET /websocket HTTP/1.1\r\n\r\n", &buffer);
+            defer peer.deinit();
+            var key: [64]u8 = undefined;
+            const key_len = smith.sliceWithHash(&key, 0);
+            var web_socket: std.http.Server.WebSocket = undefined;
+            var fw: FrameWriter = .{ .ws = &web_socket, .writer = null };
+            try acceptUpgrade(&f.srv, &req, key[0..key_len], conn, &fw);
+            const head = "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: ".len + 28 + "\r\n\r\n".len;
+            try std.testing.expectEqual(head, peer.received.items.len);
+            try f.conns.writeFrame(f.io(), conn, "x");
+            try std.testing.expectEqualStrings("\x81\x01x", peer.received.items[head..]);
+        }
+    }.run, .{});
 }
 
 test "server.websocket.id returns the connection's id" {

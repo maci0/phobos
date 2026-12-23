@@ -872,7 +872,7 @@ fn serveUpgrade(
     headers: []const std.http.Header,
     alloc: std.mem.Allocator,
     stream: net.Stream,
-    /// The HTTP writer buffer, free once the handshake is flushed.
+    /// The HTTP writer buffer, empty between responses.
     out_buf: []u8,
 ) void {
     const refuse = struct {
@@ -896,6 +896,8 @@ fn serveUpgrade(
     }
     if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, true)) return refuse(req, alloc, headers, .forbidden, "Cross origin websockets not allowed");
     const conns = srv.conns orelse return refuse(req, alloc, headers, .bad_request, "WebSocket unsupported");
+    var out = DeadlineWriter.init(srv.io, stream, out_buf);
+    req.server.out = &out.interface;
     if (std.mem.eql(u8, path, "/klippysocket")) {
         if (conns.count(srv.io) >= srv.max_websocket_connections) return refuse(req, alloc, headers, .service_unavailable, "Maximum Number of Websocket Connections Reached");
         const outcome = authenticate(srv, .HTTP, creds, alloc, true);
@@ -909,24 +911,12 @@ fn serveUpgrade(
             std.log.warn("klippysocket upgrade flush failed: {s}", .{@errorName(err)});
             return;
         };
-        var out = DeadlineWriter.init(srv.io, stream, out_buf);
-        bridge.output = &out.interface;
         kc.serveBridge(srv.io, &bridge, stream, &out);
         return;
     }
 
     const conn = prepareWebSocket(srv, conns, creds, alloc) catch |err| return refuse(req, alloc, headers, if (err == error.TooManyConnections) .service_unavailable else .internal_server_error, if (err == error.TooManyConnections) "Maximum Number of Websocket Connections Reached" else "Internal Server Error");
     defer conns.remove(srv.io, conn);
-    var web_socket = req.respondWebSocket(.{ .key = key }) catch |err| {
-        std.log.warn("websocket upgrade handshake failed: {s}", .{@errorName(err)});
-        return;
-    };
-    web_socket.flush() catch |err| {
-        std.log.warn("websocket upgrade flush failed: {s}", .{@errorName(err)});
-        return;
-    };
-    var out = DeadlineWriter.init(srv.io, stream, out_buf);
-    web_socket.output = &out.interface;
     var ws_srv = ws.WsServer{
         .io = srv.io,
         .dispatcher = srv.dispatcher,
@@ -936,7 +926,7 @@ fn serveUpgrade(
         .writer = &out,
         .extensions = srv.extensions_ctx,
     };
-    ws.serveWebSocket(&ws_srv, &web_socket, conn);
+    ws.serveWebSocket(&ws_srv, req, key, conn);
 }
 
 /// Version 13 is RFC 6455, the only framing implemented here.
