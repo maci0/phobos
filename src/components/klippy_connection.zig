@@ -544,8 +544,8 @@ pub const KlippyCtx = struct {
     /// Klippy Unix connection, relaying ETX-framed payloads both ways until
     /// either side closes. Klippy keeps one subscription per connection, so a
     /// bridge client never replaces phobos's. Refused with close 1001 while
-    /// phobos itself is not connected.
-    pub fn serveBridge(self: *KlippyCtx, io: std.Io, ws: *std.http.Server.WebSocket, client_stream: net.Stream, writer: ?*DeadlineWriter) void {
+    /// phobos itself is not connected. `session` is registered with the bus.
+    pub fn serveBridge(self: *KlippyCtx, io: std.Io, ws: *std.http.Server.WebSocket, session: *connections.Bridge, writer: ?*DeadlineWriter) void {
         if (!self.isConnected()) return closeBridge(ws, writer);
         const addr = net.UnixAddress.init(self.uds_path) catch |err| {
             std.log.warn("klippysocket bridge: bad klippy address {s}: {s}", .{ self.uds_path, @errorName(err) });
@@ -556,12 +556,14 @@ pub const KlippyCtx = struct {
             return closeBridge(ws, writer);
         };
         defer stream.close(io);
+        if (!self.bus.conns.setBridgeKlippy(io, session, stream)) return;
+        defer _ = self.bus.conns.setBridgeKlippy(io, session, null);
         // Send the upgrade response: Klippy says nothing until the client does.
         ws.flush() catch |err| {
             std.log.warn("klippysocket bridge: websocket flush failed: {s}", .{@errorName(err)});
             return;
         };
-        var bridge: Bridge = .{ .gpa = self.gpa, .io = io, .ws = ws, .stream = stream, .client_stream = client_stream, .writer = writer };
+        var bridge: Bridge = .{ .gpa = self.gpa, .io = io, .ws = ws, .stream = stream, .client_stream = session.client, .writer = writer };
         var klippy_side = io.concurrent(Bridge.relayKlippy, .{&bridge}) catch |err| {
             std.log.warn("klippysocket bridge: spawn relay failed: {s}", .{@errorName(err)});
             return closeBridge(ws, writer);
@@ -3194,7 +3196,10 @@ test "serveBridge relays over a dedicated Klippy connection" {
     var swbuf: [4096]u8 = undefined;
     var sw = server_side.writer(io, &swbuf);
     var ws: std.http.Server.WebSocket = .{ .key = "", .input = &sr.interface, .output = &sw.interface };
-    var bridge_task = try io.concurrent(KlippyCtx.serveBridge, .{ &ctx, io, &ws, server_side, null });
+    var session: connections.Bridge = .{ .client = server_side };
+    try nb.conns_obj.addBridge(io, &session, null);
+    defer nb.conns_obj.removeBridge(io, &session);
+    var bridge_task = try io.concurrent(KlippyCtx.serveBridge, .{ &ctx, io, &ws, &session, null });
 
     const klippy_side = try klippy_server.accept(io);
     var krbuf: [512]u8 = undefined;
@@ -3244,7 +3249,8 @@ test "serveBridge refuses while Klippy is not connected" {
     var out_buf: [64]u8 = undefined;
     var out: std.Io.Writer = .fixed(&out_buf);
     var ws: std.http.Server.WebSocket = .{ .key = "", .input = &in, .output = &out };
-    ctx.serveBridge(std.testing.io, &ws, undefined, null);
+    var session: connections.Bridge = .{ .client = undefined };
+    ctx.serveBridge(std.testing.io, &ws, &session, null);
     const frame = out.buffered();
     try std.testing.expectEqual(@as(u8, 0x88), frame[0]);
     try std.testing.expectEqualStrings(bridge_close_reason, frame[4..]);

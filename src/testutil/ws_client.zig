@@ -189,6 +189,11 @@ pub const WsTestConn = struct {
 
 /// Open a WebSocket connection to `ts` and complete the handshake.
 pub fn connect(ts: *TestServer, alloc: std.mem.Allocator) !*WsTestConn {
+    return connectTo(ts, alloc, "/");
+}
+
+/// `connect` with a request target.
+pub fn connectTo(ts: *TestServer, alloc: std.mem.Allocator, target: []const u8) !*WsTestConn {
     const io = ts.io;
     var addr = try net.IpAddress.parseIp4("127.0.0.1", ts.port());
     const stream = try addr.connect(io, .{ .mode = .stream });
@@ -218,12 +223,14 @@ pub fn connect(ts: *TestServer, alloc: std.mem.Allocator) !*WsTestConn {
     // (16 bytes encoded); the server computes the accept hash but we don't
     // verify it (the handshake either succeeds with 101 or the read fails).
     const handshake =
-        "GET / HTTP/1.1\r\n" ++
+        " HTTP/1.1\r\n" ++
         "Host: 127.0.0.1\r\n" ++
         "Upgrade: websocket\r\n" ++
         "Connection: Upgrade\r\n" ++
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
         "Sec-WebSocket-Version: 13\r\n\r\n";
+    try self.writer.interface.writeAll("GET ");
+    try self.writer.interface.writeAll(target);
     try self.writer.interface.writeAll(handshake);
     try self.writer.interface.flush();
 

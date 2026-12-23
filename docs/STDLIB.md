@@ -367,7 +367,8 @@ internal heater objects. Subscription requests serialize separately from Core
 and use a twenty-second deadline. Handshake ids are read with the JSON parser,
 so whitespace and nested unrelated `id` fields cannot change response matching.
 
-Successful persisted logout and deletion revoke matching WebSocket sessions.
+Successful persisted logout and deletion revoke matching WebSocket sessions and
+disconnect matching `/klippysocket` bridges.
 User strings remain owned by the serve loop; registry comparison and replacement
 hold its mutex, while the authentication gate is atomic. Revoked callers expose
 no authenticated user. Upgrade authentication, registry insertion and identify

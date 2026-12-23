@@ -932,9 +932,13 @@ fn serveUpgrade(
     var out = DeadlineWriter.init(srv.io, stream, out_buf);
     req.server.out = &out.interface;
     if (std.mem.eql(u8, path, "/klippysocket")) {
-        if (conns.count(srv.io) >= srv.max_websocket_connections) return refuse(req, alloc, headers, .service_unavailable, "Maximum Number of Websocket Connections Reached");
-        const outcome = authenticate(srv, .HTTP, creds, alloc, true);
-        if (outcome == .unauthorized) return refuse(req, alloc, headers, .unauthorized, "Unauthorized");
+        var session: connections.Bridge = .{ .client = stream };
+        prepareBridge(srv, conns, creds, &session, alloc) catch |err| return switch (err) {
+            error.TooManyConnections => refuse(req, alloc, headers, .service_unavailable, "Maximum Number of Websocket Connections Reached"),
+            error.Unauthorized => refuse(req, alloc, headers, .unauthorized, "Unauthorized"),
+            error.OutOfMemory => refuse(req, alloc, headers, .internal_server_error, "Internal Server Error"),
+        };
+        defer conns.removeBridge(srv.io, &session);
         const kc = srv.klippy_ctx orelse return refuse(req, alloc, headers, .service_unavailable, "Failed to open connection to Klippy");
         var bridge = req.respondWebSocket(.{ .key = key }) catch |err| {
             std.log.warn("klippysocket upgrade handshake failed: {s}", .{@errorName(err)});
@@ -944,7 +948,7 @@ fn serveUpgrade(
             std.log.warn("klippysocket upgrade flush failed: {s}", .{@errorName(err)});
             return;
         };
-        kc.serveBridge(srv.io, &bridge, stream, &out);
+        kc.serveBridge(srv.io, &bridge, &session, &out);
         return;
     }
 
@@ -970,6 +974,19 @@ fn webSocketVersionSupported(req: *const std.http.Server.Request) bool {
         if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-version")) return std.mem.eql(u8, h.value, "13");
     }
     return false;
+}
+
+/// Keep authentication and registry insertion ordered with logout handlers.
+fn prepareBridge(srv: *Server, conns: *connections.Connections, creds: HttpCreds, bridge: *connections.Bridge, alloc: std.mem.Allocator) !void {
+    resolvePeers(srv, creds);
+    srv.core.lock(srv.io);
+    defer srv.core.unlock(srv.io);
+    if (conns.count(srv.io) >= srv.max_websocket_connections) return error.TooManyConnections;
+    try conns.addBridge(srv.io, bridge, switch (authenticateCached(srv, .HTTP, creds, alloc, true)) {
+        .unauthorized => return error.Unauthorized,
+        .anonymous => null,
+        .user => |name| name,
+    });
 }
 
 /// Keep authentication and registry insertion ordered with logout handlers.
@@ -3128,6 +3145,210 @@ test "WebSocket upgrades check the origin and the bridge requires auth" {
     const same = try std.mem.print(&req_buf, "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\n" ++ upgrade ++ "\r\n", .{ ts.port(), ts.port() });
     try std.testing.expectEqualStrings("HTTP/1.1 101 Switching Protocols", try rawStatusLine(ts.io, ts.port(), same, &buf));
     try std.testing.expectEqualStrings("HTTP/1.1 401 Unauthorized", try rawStatusLine(ts.io, ts.port(), "GET /klippysocket HTTP/1.1\r\nHost: 127.0.0.1\r\n" ++ upgrade ++ "\r\n", &buf));
+}
+
+/// Send a query over a bridge whose Klippy side is `klippy`. True when the answer comes back.
+fn bridgeAnswers(io: Io, client: *@import("../testutil/ws_client.zig").WsTestConn, klippy: net.Stream) !bool {
+    const framing = @import("../components/klippy_frame.zig");
+    const alloc = std.testing.allocator;
+    var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    var rbuf: [256]u8 = undefined;
+    var wbuf: [256]u8 = undefined;
+    var reader = klippy.reader(deadline.io(), &rbuf);
+    var writer = klippy.writer(deadline.io(), &wbuf);
+    client.sendFrame(.text, "{\"id\":1,\"method\":\"info\"}") catch return false;
+    alloc.free(framing.read(alloc, &reader.interface) catch |err| return if (err == error.EndOfStream) false else err);
+    try framing.write(&writer.interface, "{\"id\":1,\"result\":{}}");
+    try writer.interface.flush();
+    client.read_deadline = deadline.timeout.deadline;
+    const frame = try client.readFrame();
+    defer alloc.free(frame.data);
+    return frame.opcode == .text;
+}
+
+test "a Klippy bridge ends when its user logs out or is deleted" {
+    const ws_client = @import("../testutil/ws_client.zig");
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var path_buf: [128]u8 = undefined;
+    const path = try @import("../testutil/tmp_path.zig").path(&path_buf, &ts.tmp, "klippy.sock");
+    var klippy = try (try net.UnixAddress.init(path)).listen(ts.io, .{});
+    defer klippy.deinit(ts.io);
+    ts.app.klippy_ctx.uds_path = path;
+    ts.app.klippy_ctx.connected.store(true, .release);
+    defer ts.app.klippy_ctx.connected.store(false, .release);
+
+    const Event = enum { deletion, logout, password, other_user };
+    const Login = enum { jwt, api_key, trusted };
+    for ([_]struct { Login, Event, bool }{
+        .{ .jwt, .deletion, false },
+        .{ .jwt, .logout, false },
+        // As for a WebSocket: neither revokes the credentials it was opened with.
+        .{ .jwt, .password, true },
+        .{ .jwt, .other_user, true },
+        .{ .api_key, .deletion, true },
+        .{ .trusted, .deletion, true },
+    }) |case| {
+        const login, const event, const stays = case;
+        errdefer std.debug.print("bridge opened by {t}, {t}\n", .{ login, event });
+        for ([_][]const u8{ "alice", "bob" }) |name| _ = try ts.postJson(a, "/access/user", try a.print("{{\"username\":\"{s}\",\"password\":\"pw\"}}", .{name}));
+        const session = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.postJson(a, "/access/login", "{\"username\":\"alice\",\"password\":\"pw\"}"), .{});
+        const token = session.object.get("result").?.object.get("token").?.string;
+        const credentials: std.http.Header = .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{token}) };
+        const client = try ws_client.connectTo(ts, alloc, switch (login) {
+            .jwt => try a.print("/klippysocket?access_token={s}", .{token}),
+            .api_key => blk: {
+                const answer = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.get(a, "/access/api_key"), .{});
+                const minted = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.getWithHeaders(a, "/access/oneshot_token", &.{.{ .name = "X-Api-Key", .value = answer.object.get("result").?.string }}), .{});
+                break :blk try a.print("/klippysocket?token={s}", .{minted.object.get("result").?.string});
+            },
+            .trusted => "/klippysocket",
+        });
+        defer client.close();
+        const klippy_side = try klippy.accept(ts.io);
+        defer klippy_side.close(ts.io);
+        try std.testing.expect(try bridgeAnswers(ts.io, client, klippy_side));
+        const answer = switch (event) {
+            .deletion => try ts.delete(a, "/access/user?username=alice"),
+            .other_user => try ts.delete(a, "/access/user?username=bob"),
+            .logout => try ts.postJsonWithHeaders(a, "/access/logout", "{}", &.{credentials}),
+            .password => try ts.postJsonWithHeaders(a, "/access/user/password", "{\"password\":\"pw\",\"new_password\":\"pw\"}", &.{credentials}),
+        };
+        try std.testing.expect(std.mem.find(u8, answer, "\"action\"") != null);
+        try std.testing.expectEqual(stays, try bridgeAnswers(ts.io, client, klippy_side));
+        _ = try ts.delete(a, "/access/user?username=alice");
+    }
+}
+
+/// Wait until every bridge has ended.
+fn awaitNoBridges(io: Io, conns: *connections.Connections) !void {
+    for (0..500) |_| {
+        conns.mutex.lockUncancelable(io);
+        const none = conns.bridges.first == null;
+        conns.mutex.unlock(io);
+        if (none) return;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.BridgeStillOpen;
+}
+
+test "a deletion while a Klippy bridge is being authenticated ends it" {
+    const alloc = std.testing.allocator;
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var path_buf: [128]u8 = undefined;
+    const path = try @import("../testutil/tmp_path.zig").path(&path_buf, &ts.tmp, "klippy.sock");
+    var klippy = try (try net.UnixAddress.init(path)).listen(ts.io, .{});
+    defer klippy.deinit(ts.io);
+    ts.app.klippy_ctx.uds_path = path;
+    ts.app.klippy_ctx.connected.store(true, .release);
+    defer ts.app.klippy_ctx.connected.store(false, .release);
+    const session = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.postJson(a, "/access/user", "{\"username\":\"alice\",\"password\":\"pw\"}"), .{});
+    const token = session.object.get("result").?.object.get("token").?.string;
+
+    // The registry copies the user name between the authentication and the
+    // registration. The deletion gets 200 ms to finish there.
+    const Deleter = struct {
+        ts: *TestServer,
+        child: std.mem.Allocator,
+        task: ?Io.Future(anyerror![]u8) = null,
+        done: Io.Event = .unset,
+
+        fn run(self: *@This()) anyerror![]u8 {
+            defer self.done.set(self.ts.io);
+            return self.ts.delete(std.testing.allocator, "/access/user?username=alice");
+        }
+        fn allocate(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.task == null) {
+                self.task = self.ts.io.concurrent(run, .{self}) catch return null;
+                self.done.waitTimeout(self.ts.io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
+            }
+            return self.child.rawAlloc(len, alignment, ra);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ra);
+        }
+    };
+    var deleter: Deleter = .{ .ts = ts, .child = ts.conns.alloc };
+    ts.conns.alloc = .{ .ptr = &deleter, .vtable = &.{ .alloc = Deleter.allocate, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = Deleter.free } };
+    // The upgrade fails when the bridge is ended before it is answered.
+    const client = @import("../testutil/ws_client.zig").connectTo(ts, alloc, try a.print("/klippysocket?access_token={s}", .{token})) catch null;
+    defer if (client) |c| c.close();
+    const answer = try deleter.task.?.await(ts.io);
+    defer alloc.free(answer);
+    try std.testing.expect(std.mem.find(u8, answer, "\"user_deleted\"") != null);
+    const ended = awaitNoBridges(ts.io, ts.conns);
+    if (ended) |_| {
+        ts.conns.mutex.lockUncancelable(ts.io);
+        defer ts.conns.mutex.unlock(ts.io);
+        ts.conns.alloc = deleter.child;
+    } else |_| {}
+    try ended;
+}
+
+test "a deletion does not wait for a Klippy bridge whose peers do not read" {
+    const ws_client = @import("../testutil/ws_client.zig");
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var path_buf: [128]u8 = undefined;
+    const path = try @import("../testutil/tmp_path.zig").path(&path_buf, &ts.tmp, "klippy.sock");
+    var klippy = try (try net.UnixAddress.init(path)).listen(ts.io, .{});
+    defer klippy.deinit(ts.io);
+    ts.app.klippy_ctx.uds_path = path;
+    ts.app.klippy_ctx.connected.store(true, .release);
+    defer ts.app.klippy_ctx.connected.store(false, .release);
+    const session = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.postJson(a, "/access/user", "{\"username\":\"alice\",\"password\":\"pw\"}"), .{});
+    const client = try ws_client.connectTo(ts, alloc, try a.print("/klippysocket?access_token={s}", .{session.object.get("result").?.object.get("token").?.string}));
+    defer client.close();
+    const klippy_side = try klippy.accept(ts.io);
+    defer klippy_side.close(ts.io);
+
+    const Flood = struct {
+        fn up(c: *ws_client.WsTestConn, payload: []const u8, blocked: *std.atomic.Value(u32)) void {
+            for (0..16) |_| c.sendFrame(.text, payload) catch break;
+            _ = blocked.fetchAdd(1, .monotonic);
+        }
+        fn down(io: Io, stream: net.Stream, payload: []const u8, ended: *std.atomic.Value(u32)) void {
+            var buf: [256]u8 = undefined;
+            var writer = stream.writer(io, &buf);
+            for (0..64) |_| {
+                @import("../components/klippy_frame.zig").write(&writer.interface, payload) catch break;
+                writer.interface.flush() catch break;
+            }
+            _ = ended.fetchAdd(1, .monotonic);
+        }
+    };
+    const payload = try a.alloc(u8, 1 << 20);
+    @memset(payload, 'x');
+    var ended: std.atomic.Value(u32) = .init(0);
+    var up = try ts.io.concurrent(Flood.up, .{ client, payload, &ended });
+    defer up.cancel(ts.io);
+    var down = try ts.io.concurrent(Flood.down, .{ ts.io, klippy_side, payload, &ended });
+    defer down.cancel(ts.io);
+    try ts.io.sleep(.fromMilliseconds(300), .awake);
+    try std.testing.expectEqual(@as(u32, 0), ended.load(.monotonic));
+
+    const start = Io.Clock.awake.now(ts.io);
+    const answer = try ts.delete(a, "/access/user?username=alice");
+    try awaitNoBridges(ts.io, ts.conns);
+    const elapsed = start.durationTo(Io.Clock.awake.now(ts.io)).toMilliseconds();
+    try std.testing.expect(std.mem.find(u8, answer, "\"user_deleted\"") != null);
+    // Far below the deadline of a client write.
+    try std.testing.expect(elapsed < 2000);
 }
 
 test "cross-origin state-changing HTTP requests are refused (CSRF guard)" {

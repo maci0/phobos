@@ -88,6 +88,18 @@ pub const Connection = struct {
     pending_free: bool = false,
 };
 
+/// An open `/klippysocket` session. Its task owns it and the sockets; the
+/// registry mutex guards the fields while it is registered.
+pub const Bridge = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    client: Io.net.Stream,
+    /// The bridge's own connection to Klippy, once open.
+    klippy: ?Io.net.Stream = null,
+    /// Owned by `Connections.alloc`.
+    user: ?[]const u8 = null,
+    revoked: bool = false,
+};
+
 pub const Connections = struct {
     alloc: std.mem.Allocator,
     core: *Core,
@@ -95,6 +107,7 @@ pub const Connections = struct {
     /// Pointer-stable storage: each Connection is heap-allocated so handlers can
     /// hold a `*Connection` while the list mutates underneath them.
     list: std.ArrayList(*Connection) = .empty,
+    bridges: std.DoublyLinkedList = .{},
     /// Request tasks of all connections, not counting one for each connection.
     extra_tasks: std.atomic.Value(u32) = .init(0),
 
@@ -377,13 +390,53 @@ pub const Connections = struct {
         conn.need_auth.store(false, .release);
     }
 
+    /// Register a bridge that `user` opened. Caller holds Core since before the
+    /// authentication, so a logout or deletion cannot fall in between.
+    pub fn addBridge(self: *Connections, io: Io, bridge: *Bridge, user: ?[]const u8) !void {
+        bridge.user = if (user) |name| try self.alloc.dupe(u8, name) else null;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.bridges.append(&bridge.node);
+    }
+
+    /// Set or clear the Klippy socket of a bridge. False when it was revoked.
+    /// The task clears it before it closes the socket.
+    pub fn setBridgeKlippy(self: *Connections, io: Io, bridge: *Bridge, klippy: ?Io.net.Stream) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        bridge.klippy = klippy;
+        return !bridge.revoked;
+    }
+
+    /// Call before the client socket is closed.
+    pub fn removeBridge(self: *Connections, io: Io, bridge: *Bridge) void {
+        self.mutex.lockUncancelable(io);
+        self.bridges.remove(&bridge.node);
+        self.mutex.unlock(io);
+        if (bridge.user) |name| self.alloc.free(name);
+    }
+
     /// Revoke existing sessions after a durable logout or deletion. The serve
     /// loop retains ownership of its user string until reauthentication or close.
+    /// A bridge cannot authenticate again, so its sockets are shut down, which
+    /// does not block; its task then ends by itself. Klippy's comes first: nothing
+    /// that the client has already sent may still be passed on.
     pub fn invalidateUser(self: *Connections, io: Io, user: []const u8) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.list.items) |conn| {
             if (conn.user) |name| if (std.mem.eql(u8, name, user)) conn.need_auth.store(true, .release);
+        }
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        var node = self.bridges.first;
+        while (node) |n| : (node = n.next) {
+            const bridge: *Bridge = @fieldParentPtr("node", n);
+            if (!std.mem.eql(u8, bridge.user orelse continue, user)) continue;
+            bridge.revoked = true;
+            // An error means that the peer has already disconnected.
+            if (bridge.klippy) |stream| stream.shutdown(io, .both) catch {};
+            bridge.client.shutdown(io, .both) catch {};
         }
     }
 
@@ -592,6 +645,92 @@ test "revocation retains user ownership and blocks only matching sessions" {
     conns.invalidateUser(io, "alice");
     try std.testing.expect(!alice.need_auth.load(.acquire));
     try std.testing.expectEqualStrings("new identity", alice.user.?);
+}
+
+/// A connected loopback pair.
+const Pair = struct {
+    ours: Io.net.Stream,
+    peer: Io.net.Stream,
+
+    fn init(io: Io) !Pair {
+        var server = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+        defer server.deinit(io);
+        const peer = try server.socket.address.connect(io, .{ .mode = .stream });
+        errdefer peer.close(io);
+        return .{ .ours = try server.accept(io), .peer = peer };
+    }
+
+    fn deinit(self: Pair, io: Io) void {
+        self.ours.close(io);
+        self.peer.close(io);
+    }
+
+    /// Ends the stream for the peer, which waits otherwise.
+    fn isShut(self: Pair, io: Io) !bool {
+        try self.peer.shutdown(io, .send);
+        var buf: [1]u8 = undefined;
+        var writer = self.ours.writer(io, &.{});
+        writer.interface.writeAll("x") catch return true;
+        var reader = self.peer.reader(io, &buf);
+        _ = try reader.interface.takeByte();
+        return false;
+    }
+};
+
+test "revocation shuts down the bridges of the user, also before Klippy is connected" {
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var core = Core.init();
+    var conns = Connections.init(std.testing.allocator, &core);
+    defer conns.deinit(io);
+    var pairs: [4]Pair = undefined;
+    for (&pairs) |*pair| pair.* = try .init(io);
+    defer for (pairs) |pair| pair.deinit(io);
+
+    var open: Bridge = .{ .client = pairs[0].ours };
+    var connecting: Bridge = .{ .client = pairs[1].ours };
+    var other: Bridge = .{ .client = pairs[2].ours };
+    var name = "alice".*;
+    try conns.addBridge(io, &open, &name);
+    name = @splat('x');
+    try conns.addBridge(io, &connecting, "alice");
+    try conns.addBridge(io, &other, null);
+    try std.testing.expect(conns.setBridgeKlippy(io, &open, pairs[3].ours));
+    conns.invalidateUser(io, "alice");
+    try std.testing.expect(!conns.setBridgeKlippy(io, &connecting, null));
+    try std.testing.expect(!conns.setBridgeKlippy(io, &open, null));
+    try std.testing.expect(conns.setBridgeKlippy(io, &other, null));
+    for (pairs, [_]bool{ true, true, false, true }) |pair, shut| try std.testing.expectEqual(shut, try pair.isShut(io));
+    for ([_]*Bridge{ &connecting, &other, &open }) |bridge| conns.removeBridge(io, bridge);
+    try std.testing.expect(conns.bridges.first == null);
+}
+
+test "fuzz bridge revocation matches complete owned user names" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var core = Core.init();
+            var conns = Connections.init(std.testing.allocator, &core);
+            defer conns.deinit(io);
+            const pair: Pair = try .init(io);
+            defer pair.deinit(io);
+            var names: [2][2]u8 = undefined;
+            var lens: [2]usize = undefined;
+            for (&names, &lens, 0..) |*name, *len, i| {
+                len.* = smith.valueRangeAtMostWithHash(u8, 0, name.len, @intCast(i));
+                for (name, 0..) |*byte, k| byte.* = smith.valueRangeAtMostWithHash(u8, 'a', 'b', @intCast(10 + 2 * i + k));
+            }
+            var bridge: Bridge = .{ .client = pair.ours };
+            try conns.addBridge(io, &bridge, names[0][0..lens[0]]);
+            defer conns.removeBridge(io, &bridge);
+            conns.invalidateUser(io, names[1][0..lens[1]]);
+            const same = std.mem.eql(u8, names[0][0..lens[0]], names[1][0..lens[1]]);
+            try std.testing.expectEqual(!same, conns.setBridgeKlippy(io, &bridge, null));
+        }
+    }.run, .{});
 }
 
 test "fuzz session revocation matches complete owned user names" {
