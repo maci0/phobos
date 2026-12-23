@@ -152,6 +152,8 @@ pub const Server = struct {
     /// Idle timeout applied to each socket read of a request body
     /// (buffered bodies and streaming uploads alike).
     http_body_timeout: Io.Duration = default_http_body_timeout,
+    /// Set by `onStop`: no connection waits for another request.
+    stopping: std.atomic.Value(bool) = .init(false),
 };
 
 /// Credentials and client headers carried by an HTTP request. All slices
@@ -487,6 +489,12 @@ pub fn reserveHandler(ctx: *anyopaque, _: Io, stream: net.Stream) void {
         std.log.warn("http reserved connection handler failed: {s}", .{@errorName(err)});
 }
 
+/// `Listener.on_stop`: end each connection after its current request.
+pub fn onStop(ctx: *anyopaque) void {
+    const srv: *Server = @ptrCast(@alignCast(ctx));
+    srv.stopping.store(true, .release);
+}
+
 /// How long a peer on a reserved connection may take to send its request.
 const reserve_timeout: Io.Duration = .fromSeconds(2);
 
@@ -532,7 +540,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
 
     var http_server = std.http.Server.init(&s_r.interface, &s_w.interface);
 
-    while (true) {
+    while (!srv.stopping.load(.acquire)) {
         read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = if (reserved) reserve_timeout else srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch |err| {
             // A connection that ends between requests (peer close, or the
@@ -2593,6 +2601,71 @@ test "HTTP header deadlines close initial partial and keepalive idle connections
     const body = try ts.get(std.testing.allocator, "/server/info");
     defer std.testing.allocator.free(body);
     try std.testing.expect(std.mem.find(u8, body, "\"result\"") != null);
+}
+
+/// A request on a connection that stays open, for the shutdown tests.
+const StopTest = struct {
+    ts: *@import("../testutil/server.zig").TestServer,
+    client: net.Stream,
+
+    fn init(request: []const u8) !StopTest {
+        const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
+        errdefer ts.stop();
+        ts.srv.http_header_timeout = .fromSeconds(10);
+        try ts.startKlippyBridge();
+        ts.klippy_sim.?.hold_scripts.store(true, .release);
+        const client = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+        errdefer client.close(ts.io);
+        var writer = client.writer(ts.io, &.{});
+        try writer.interface.writeAll(request);
+        return .{ .ts = ts, .client = client };
+    }
+
+    fn deinit(self: *StopTest) void {
+        self.client.close(self.ts.io);
+        self.ts.stop();
+    }
+
+    /// Shut the server down. Its connection must not wait for another request.
+    fn expectPromptStop(self: *StopTest) !void {
+        const io = self.ts.io;
+        const start: Io.Clock.Timestamp = .now(io, .awake);
+        self.ts.serve_fut.cancel(io);
+        try std.testing.expect(start.untilNow(io).raw.toSeconds() < 5);
+    }
+};
+
+test "shutdown ends an HTTP connection whose script is pending" {
+    var t: StopTest = try .init("POST /printer/gcode/script?script=G1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+    defer t.deinit();
+    try t.ts.klippy_sim.?.waitReceived(1);
+    try t.expectPromptStop();
+}
+
+test "shutdown ends an HTTP connection whose database backup is running" {
+    var t: StopTest = try .init("POST /server/database/backup HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+    defer t.deinit();
+    const io = t.ts.io;
+    const lock = &t.ts.app.db_store.sqlite.rmw_lock;
+    lock.lockUncancelable(io);
+    var release = try io.concurrent(struct {
+        fn run(srv: *Server, held: *Io.Mutex) void {
+            defer held.unlock(srv.io);
+            // The unlock follows the cancellation, or 5 s.
+            for (0..500) |_| {
+                srv.io.sleep(.fromMilliseconds(10), .awake) catch return;
+                if (srv.stopping.load(.acquire)) break;
+            }
+            srv.io.sleep(.fromMilliseconds(50), .awake) catch return;
+        }
+    }.run, .{ t.ts.srv, lock });
+    defer release.await(io);
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (lock.state.load(.monotonic) != .contended) {
+        try std.testing.expect(deadline.compare(.gt, .now(io, .awake)));
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try t.expectPromptStop();
 }
 
 test "HTTP header deadline does not limit a request body" {

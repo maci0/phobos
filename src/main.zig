@@ -934,6 +934,9 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     // client reaping) must not end the daemon on a bare stack dump: log it
     // with the bind address, then fail like the bind error above.
     tcp_listener.reserve_handler = http_transport.reserveHandler;
+    tcp_listener.on_stop = http_transport.onStop;
+    term_app = &server_app;
+    tcp_listener.on_overdue = exitOverdue;
     tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler) catch |err| {
         std.log.err("http listener on {s}:{d} serving failed: {s}", .{ startup.host, startup.port, @errorName(err) });
         fail(cli.output, .{
@@ -944,11 +947,26 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
             .hint = "check the log above for the accept-loop fault; see journalctl/syslog for the daemon's previous lines",
         });
     };
+    exitOnTerm();
+}
+
+/// The App whose running job `exitOnTerm` records.
+var term_app: *app.App = undefined;
+
+/// Record the running job and exit without joining the component workers: they
+/// could wait on a network timeout, and a restart needs the port. Core stays
+/// held, so a second caller cannot record the job again.
+fn exitOnTerm() noreturn {
+    term_app.core.lock(term_app.machine_ctx.clock_io);
     std.log.info("exiting on SIGTERM", .{});
-    server_app.core.run(aio, app.App.recordExitLocked, .{&server_app});
-    // Joining the component workers could wait on a network timeout, and a
-    // restart needs the port.
+    term_app.recordExitLocked();
     std.process.exit(0);
+}
+
+/// `Listener.on_overdue`.
+fn exitOverdue() void {
+    std.log.warn("connections are still open after SIGTERM", .{});
+    exitOnTerm();
 }
 
 /// Listening socket of the accept loop SIGTERM ends.

@@ -130,6 +130,14 @@ pub const Listener = struct {
     /// Serves connections accepted while `max_concurrent_conns` are open, so an
     /// emergency stop does not wait for one of them to close. It must end soon.
     reserve_handler: ?CtxHandler = null,
+    /// Called when the accept loop ends, before the live connections are
+    /// canceled. A handler sees a cancellation once, so one that spent it on a
+    /// request needs another sign not to wait for the next request.
+    on_stop: ?*const fn (ctx: *anyopaque) void = null,
+    /// Called when connections are still open `join_limit` after a shutdown.
+    /// Not canceled when they close meanwhile.
+    on_overdue: ?*const fn () void = null,
+    join_limit: Io.Duration = .fromSeconds(2),
 
     /// Bind a TCP listener to `host:port`. `port == 0` requests an
     /// ephemeral port (read back later via `port()`). A port another process
@@ -184,14 +192,27 @@ pub const Listener = struct {
     /// or the loop is canceled, after canceling and joining live connections.
     pub fn serveWith(self: *Listener, io: Io, ctx: *anyopaque, handler: CtxHandler) !void {
         var group: Io.Group = .init;
-        defer group.cancel(io);
+        var shut_down = false;
+        defer {
+            if (self.on_stop) |onStop| onStop(ctx);
+            var limit: ?Io.Future(void) = null;
+            if (shut_down and self.on_overdue != null) limit = io.concurrent(limitJoin, .{ self, io }) catch |err| none: {
+                std.log.warn("listener join has no time limit ({s})", .{@errorName(err)});
+                break :none null;
+            };
+            group.cancel(io);
+            if (limit) |*timer| timer.cancel(io);
+        }
         var sem: Io.Semaphore = .{ .permits = max_concurrent_conns + if (self.reserve_handler != null) @as(usize, reserved_conns) else 0 };
         // Connections on `handler`.
         var open: std.atomic.Value(u32) = .init(0);
         var reserve: Reserve = .{};
         while (true) {
             const stream = self.server.accept(io) catch |err| switch (err) {
-                error.SocketNotListening, error.Canceled => return,
+                error.SocketNotListening, error.Canceled => {
+                    shut_down = true;
+                    return;
+                },
                 error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall => continue,
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
                     std.log.warn("listener accept saturated ({s}); retrying in {d}s", .{ @errorName(err), accept_retry_delay.toSeconds() });
@@ -224,6 +245,13 @@ pub const Listener = struct {
                 continue;
             };
         }
+    }
+
+    fn limitJoin(self: *Listener, io: Io) void {
+        io.sleep(self.join_limit, .awake) catch return;
+        // `serveWith` cancels this task when the last connection closes.
+        _ = io.swapCancelProtection(.blocked);
+        self.on_overdue.?();
     }
 
     pub fn deinit(self: *Listener, io: Io) void {
@@ -381,6 +409,43 @@ test "canceling serveWith cancels live connections instead of waiting for them" 
     const start = Io.Clock.Timestamp.now(io, .awake);
     srv_fut.cancel(io);
     try std.testing.expect(start.untilNow(io).raw.toMilliseconds() < 1000);
+}
+
+test "a connection that outlives its cancellation is overdue after the limit" {
+    const Ctx = struct {
+        var overdue: Io.Event = .unset;
+        var started: Io.Event = .unset;
+        var released = false;
+        var finished = false;
+        var test_io: Io = undefined;
+        fn handler(_: *anyopaque, io: Io, _: net.Stream) void {
+            started.set(io);
+            io.sleep(.fromSeconds(60), .awake) catch {};
+            released = if (overdue.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) |_| true else |_| false;
+        }
+        fn onOverdue() void {
+            overdue.set(test_io);
+            // The last connection closes during this.
+            finished = if (test_io.sleep(.fromMilliseconds(100), .awake)) |_| true else |_| false;
+        }
+    };
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lst = try Listener.bind(io, "127.0.0.1", 0);
+    defer lst.deinit(io);
+    Ctx.test_io = io;
+    lst.on_overdue = Ctx.onOverdue;
+    lst.join_limit = .fromMilliseconds(10);
+    var ctx = TagCtx{ .tag = 'X' };
+    var serving = try io.concurrent(serveIgnoring, .{ &lst, io, @as(*anyopaque, @ptrCast(&ctx)), @as(CtxHandler, Ctx.handler) });
+    defer serving.cancel(io);
+    const client = try (try net.IpAddress.parse("127.0.0.1", lst.port())).connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    try Ctx.started.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    serving.cancel(io);
+    try std.testing.expect(Ctx.released);
+    try std.testing.expect(Ctx.finished);
 }
 
 test "canceling a saturated listener releases the accepted connection" {
