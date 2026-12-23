@@ -82,9 +82,7 @@ pub const OctoPrintCtx = struct {
         self.print_state = .standby;
     }
 
-    /// Maps Klippy + print_stats state to OctoPrint printer state string.
-    /// Matches octoprint_compat.py printer_state(). No `server_info` means no
-    /// Klippy connection.
+    /// No `server_info` means no Klippy connection.
     fn connectionState(self: *const OctoPrintCtx) enum { offline, failed, ready } {
         const info = self.server_info orelse return .offline;
         if (info.io) |io| info.state_mutex.lockUncancelable(io);
@@ -101,6 +99,7 @@ pub const OctoPrintCtx = struct {
         return store.sensors.contains(name);
     }
 
+    /// octoprint_compat.py `printer_state()`.
     fn printerState(self: *const OctoPrintCtx) []const u8 {
         switch (self.connectionState()) {
             .offline => return "Offline",
