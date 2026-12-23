@@ -678,7 +678,7 @@ test "fuzz downloadToFile response: hostile replies stay within the byte cap" {
             defer file.close(io);
             defer std.Io.Dir.cwd().deleteFile(io, out_rel) catch {};
             const size = downloadToFile(io, testing.allocator, url, file, .{ .max_bytes = cap, .require_nonempty = require_nonempty, .sync = seed[4] % 2 == 0, .keep_tls = seed[5] % 2 == 0 }) catch |err| switch (err) {
-                error.HttpStatus, error.TooLarge, error.Empty, error.ReadFailed, error.ConnectionResetByPeer, error.HttpContentEncodingUnsupported, error.HttpBodyTruncated => {
+                error.HttpStatus, error.TooLarge, error.Empty, error.ReadFailed, error.ConnectionResetByPeer, error.HttpContentEncodingUnsupported, error.HttpBodyTruncated, error.HttpRedirectLocationMissing => {
                     serving.await(io);
                     return;
                 },

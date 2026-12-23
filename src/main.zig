@@ -1995,3 +1995,42 @@ test "SIGTERM ends the accept loop" {
     try std.posix.raise(.TERM);
     try serving.await(io);
 }
+
+test "SIGTERM ends the sessions and records the job while a script waits for Klippy" {
+    const a = std.testing.allocator;
+    const TestServer = testutil_server.TestServer;
+    const ts = try TestServer.init(a);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const sim = ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    const client = try testutil_ws_client.connect(ts, a);
+    defer client.close();
+    for ([_][]const u8{ "standby", "printing" }) |state| {
+        const stats = try std.json.parseFromSlice(std.json.Value, a, "{\"filename\":\"a.gcode\",\"total_duration\":1.0}", .{});
+        defer stats.deinit();
+        var object = stats.value.object;
+        try object.put(stats.arena.allocator(), "state", .{ .string = state });
+        ts.app.core.run(ts.io, @TypeOf(ts.app.job_state_ctx.*).statusUpdate, .{ ts.app.job_state_ctx, std.json.Value{ .object = object } });
+    }
+    try client.sendFrame(.text, "{\"jsonrpc\":\"2.0\",\"method\":\"printer.gcode.script\",\"params\":{\"script\":\"M109 S200\"},\"id\":1}");
+    try sim.waitReceived(1);
+
+    stopAcceptingOnTerm(ts.listener.server.socket.handle);
+    var ended: std.Io.Event = .unset;
+    var serving = try ts.io.concurrent(struct {
+        fn run(server: *TestServer, done: *std.Io.Event) void {
+            server.serve_fut.await(server.io);
+            done.set(server.io);
+        }
+    }.run, .{ ts, &ended });
+    defer serving.await(ts.io);
+    // Ends an accept loop that waits for the script.
+    defer sim.release() catch {};
+    try std.posix.raise(.TERM);
+    try ended.waitTimeout(ts.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    ts.app.core.run(ts.io, app.App.recordExitLocked, .{ts.app});
+    const jobs = try ts.app.dispatcher.handle("{\"jsonrpc\":\"2.0\",\"method\":\"server.history.list\",\"id\":1}", a);
+    defer a.free(jobs);
+    try std.testing.expect(std.mem.find(u8, jobs, "\"status\":\"server_exit\"") != null);
+}

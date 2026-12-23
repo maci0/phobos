@@ -1227,6 +1227,8 @@ test "fuzz_ws_bound: structured identify/websocket.id requests keep response and
             // (ids, credentials, client metadata) instead.
             var fields: [40]u8 = undefined;
             smith.bytesWithHash(&fields, 0);
+            // JSON strings are UTF-8, so every prefix must be too.
+            for (&fields) |*byte| byte.* &= 0x7f;
             const flen = smith.valueRangeAtMostWithHash(u8, 0, fields.len, 1);
             inline for (.{ identify_method, websocket_id_method }) |method| {
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
