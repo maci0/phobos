@@ -4192,7 +4192,7 @@ test "fuzz decode file-serve path: accepted paths stay inside the root" {
             }
             const request_path = path_buf[0..len];
 
-            const decoded = @import("../util/uri_decode.zig").decodeFileServePath(a, request_path) catch return;
+            const decoded = @import("../util/uri_decode.zig").decodeUriPart(a, request_path, false) catch return;
             try testing.expect(std.unicode.utf8ValidateSlice(decoded));
             try testing.expect(std.mem.findScalar(u8, decoded, 0) == null);
             if (resolveRequestPath(&ctx, a, decoded)) |r| {
