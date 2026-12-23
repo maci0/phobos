@@ -82,8 +82,7 @@ pub const SqliteStore = struct {
     pub fn open(io: std.Io, raw_path: [:0]const u8) Error!SqliteStore {
         if (std.mem.findScalar(u8, raw_path, 0) != null) return Error.BackendError;
         // Resolve a relative `[database] path` against the process
-        // working directory to absolute so the chmod below
-        // (openFileAbsolute) cannot assert on it.
+        // working directory, so a later path use cannot name another file.
         var owned_path: ?[:0]const u8 = null;
         defer if (owned_path) |p| std.heap.smp_allocator.free(p);
         const path: [:0]const u8 = if (std.mem.eql(u8, raw_path, ":memory:") or std.mem.startsWith(u8, raw_path, "file:") or std.Io.Dir.path.isAbsolute(raw_path))
@@ -117,16 +116,10 @@ pub const SqliteStore = struct {
         // Best-effort: :memory:/URI paths have no named file; a stat
         // failure on a real path still fails open below via sqlite.
         if (!std.mem.eql(u8, path, ":memory:") and !std.mem.startsWith(u8, path, "file:") and std.Io.Dir.path.isAbsolute(path)) {
-            if (std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only })) |f| {
-                defer f.close(io);
-                f.setPermissions(io, .fromMode(0o600)) catch |err| {
-                    std.log.warn("sqlite database permissions could not be restricted to 0600: {}", .{err});
-                    return Error.BackendError;
-                };
-            } else |err| {
-                std.log.warn("sqlite database file could not be opened to restrict permissions: {}", .{err});
+            std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{}) catch |err| {
+                std.log.warn("sqlite database permissions could not be restricted to 0600: {}", .{err});
                 return Error.BackendError;
-            }
+            };
         }
         var self = SqliteStore{ .io = io, .db = db.? };
         // WAL for crash-safety + concurrency; create the namespace table to match
@@ -293,19 +286,16 @@ pub const SqliteStore = struct {
                     std.log.warn("sqlite WAL sidecar path too long to restrict permissions", .{});
                     return Error.BackendError;
                 };
-                if (std.Io.Dir.cwd().openFile(io, side, .{ .mode = .write_only })) |f| {
-                    defer f.close(io);
-                    f.setPermissions(io, .fromMode(0o600)) catch |err| {
-                        std.log.warn("sqlite WAL sidecar permissions could not be restricted to 0600: {}", .{err});
-                        return Error.BackendError;
-                    };
-                } else |err| switch (err) {
+                // By path: closing any descriptor on these files drops the POSIX
+                // locks SQLite holds on them in this process, and another
+                // process may then reset the live shared-memory file.
+                std.Io.Dir.cwd().setFilePermissions(io, side, .fromMode(0o600), .{}) catch |err| switch (err) {
                     error.FileNotFound => {},
                     else => {
-                        std.log.warn("sqlite WAL sidecar could not be opened to restrict permissions: {}", .{err});
+                        std.log.warn("sqlite WAL sidecar permissions could not be restricted to 0600: {}", .{err});
                         return Error.BackendError;
                     },
-                }
+                };
             }
         }
         return self;
@@ -1828,6 +1818,31 @@ test "SqliteStore.open restricts live database file to owner-only" {
         defer bf.close(io);
         try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try bf.stat(io)).permissions.toMode() & 0o777)));
     }
+}
+
+test "SqliteStore.open keeps the shared-memory lock while restricting permissions" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var db = try SqliteStore.open(io, try std.Io.Dir.path.joinZ(a, &.{ root, "live.db" }));
+    defer db.deinit();
+    const st = try tmp.dir.statFile(io, "live.db-shm", .{});
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    // SQLite holds a read lock on byte 128 of the -shm file for as long as the
+    // database is open (UNIX_SHM_DMS).
+    const held = try a.print(":{d} 128 128", .{st.inode});
+    // procfs reports size 0, which ends a sized read at once.
+    const file = try std.Io.Dir.cwd().openFile(io, "/proc/locks", .{});
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    const locks = try reader.interface.allocRemaining(a, .limited(1 << 20));
+    try testing.expect(std.mem.find(u8, locks, held) != null);
 }
 
 test "SqliteStore backup publishes a verified durable file atomically" {
