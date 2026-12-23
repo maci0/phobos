@@ -1532,7 +1532,6 @@ pub const App = struct {
         // MQTT dispatch and sensor delivery borrow components torn down below.
         self.mqtt_ctx.deinit();
         self.timelapse_ctx.deinit();
-        self.alloc.destroy(self.timelapse_ctx);
         self.paneldue.deinit();
         self.update_ctx.deinit();
         self.analysis_ctx.deinit(self.alloc);
@@ -1547,74 +1546,46 @@ pub const App = struct {
         // Stop the machine proc_stat timer thread before tearing down
         // connections (the timer thread may access conns within emitProcStatUpdate).
         self.machine_ctx.deinit();
-        self.alloc.destroy(self.machine_ctx);
         self.conns.deinit(io);
         self.reg.deinit();
         self.dispatcher.deinit();
         // Auth context must be torn down before the store closes (it persists
         // users to the DataStore).
         self.auth_ctx.deinit();
-        self.alloc.destroy(self.auth_ctx);
         self.extensions_ctx.deinit();
-        self.alloc.destroy(self.extensions_ctx);
         self.roots_arena.deinit();
         self.alloc.free(self.instance_uuid);
         self.file_ctx.deinit(); // frees the metadata cache
-        self.alloc.destroy(self.file_ctx);
         if (self.update_sources_arena) |*arena| arena.deinit();
-        self.alloc.destroy(self.update_ctx);
         self.power_ctx.deinit();
-        self.alloc.destroy(self.power_ctx);
         self.button_ctx.deinit();
-        self.alloc.destroy(self.button_ctx);
         self.wled_ctx.deinit();
-        self.alloc.destroy(self.wled_ctx);
         self.td1_ctx.deinit();
-        self.alloc.destroy(self.td1_ctx);
         self.printer_ctx.deinit(self.alloc);
-        self.alloc.destroy(self.printer_ctx);
         self.klippy_ctx.deinit();
-        self.alloc.destroy(self.klippy_ctx);
-        self.alloc.destroy(self.octoprint_ctx);
-        self.alloc.destroy(self.zeroconf_ctx);
-        self.alloc.destroy(self.analysis_ctx);
-        self.alloc.destroy(self.mqtt_ctx);
-        self.alloc.destroy(self.spoolman_ctx);
         // Best-effort: shutdown continues if the temp tree cannot be removed.
         if (self.temp_datadir) std.Io.Dir.cwd().deleteTree(io, self.datadir) catch |err|
             std.log.warn("temp data directory {s} cleanup failed: {s}", .{ self.datadir, @errorName(err) });
         self.alloc.free(self.datadir);
         self.alloc.free(self.cors_domains);
         self.sensor_ctx.deinit();
-        self.alloc.destroy(self.sensor_ctx);
         self.webcam_ctx.deinit();
-        self.alloc.destroy(self.webcam_ctx);
         self.notifier_ctx.deinit(self.alloc);
-        self.alloc.destroy(self.notifier_ctx);
-        self.server_misc_ctx.* = .{};
-        self.alloc.destroy(self.server_misc_ctx);
         self.data_store_ctx.deinit();
-        self.alloc.destroy(self.data_store_ctx);
-        self.alloc.destroy(self.announcements_ctx);
         self.job_queue_ctx.deinit();
-        self.alloc.destroy(self.job_queue_ctx);
         self.job_state_ctx.deinit();
-        self.alloc.destroy(self.job_state_ctx);
         self.history_ctx.deinit();
-        self.alloc.destroy(self.history_ctx);
         self.db_store.deinit(self.alloc);
-        self.alloc.destroy(self.bus);
-        self.alloc.destroy(self.conns);
-        self.alloc.destroy(self.info);
-        self.alloc.destroy(self.db_ctx);
-        self.alloc.destroy(self.reg);
-        self.alloc.destroy(self.dispatcher);
-        self.alloc.destroy(self.core);
         if (self.cfg) |cfg| {
             cfg.deinit();
             self.alloc.destroy(cfg);
         }
         if (self.config_path_owned) |path| self.alloc.free(path);
+        // Every pointer to a single item is a component `initWithStoreTmp` created.
+        inline for (@typeInfo(App).@"struct".field_names) |name| {
+            const field = @typeInfo(@FieldType(App, name));
+            if (field == .pointer and field.pointer.size == .one) self.alloc.destroy(@field(self, name));
+        }
     }
 
     /// Register ALL currently-implemented endpoints, JSON-RPC methods, and
