@@ -1539,16 +1539,19 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         (webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null)
     else
         null;
-    const result_state = ctx.processDeviceKeyed(dev_name, action, false, alloc, if (idem) |k| (if (k.len == 0) null else k) else null) catch |err| {
-        if (err != error.DeviceRequestFailed) return err;
-        const failed = ctx.findDevice(dev_name) orelse return error.NotFound;
-        const message = try alloc.print("Error Setting Device Status: {s} to {s}: {s}", .{ dev_name, failed.requested_state orelse action, failed.request_error orelse "DeviceRequestFailed" });
-        if (!try jsonrpc.setErrorReply(alloc, params, .bad_request, message)) return err;
-        return error.UpstreamRequestFailed;
-    };
+    const result_state = ctx.processDeviceKeyed(dev_name, action, false, alloc, if (idem) |k| (if (k.len == 0) null else k) else null) catch |err|
+        return requestFailure(ctx, params, dev_name, action, err, alloc);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, dev_name, .{ .string = result_state });
     return .{ .object = obj };
+}
+
+/// Put the device and the cause into the reply of a failed device request.
+fn requestFailure(ctx: *PowerCtx, params: std.json.Value, name: []const u8, action: []const u8, err: anyerror, alloc: std.mem.Allocator) anyerror {
+    if (err != error.DeviceRequestFailed) return err;
+    const failed = ctx.findDevice(name) orelse return error.NotFound;
+    const message = try alloc.print("Error Setting Device Status: {s} to {s}: {s}", .{ name, failed.requested_state orelse action, failed.request_error orelse "DeviceRequestFailed" });
+    return if (try jsonrpc.setErrorReply(alloc, params, .bad_request, message)) error.UpstreamRequestFailed else err;
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,7 +1562,9 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 
 /// Batch handler: each param key is a device name (values are ignored by
 /// Moonraker); keys starting with `_` are transport-injected and skipped.
-/// Returns `{ "<device>": "<state>" | "device_not_found" | "error" }`.
+/// Returns `{ "<device>": "<state>" | "device_not_found" }`. As in Moonraker,
+/// the first device that cannot be switched fails the request and the devices
+/// after it are left alone.
 fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, action: []const u8) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     var out: std.json.ObjectMap = .empty;
@@ -1572,7 +1577,12 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
                 if (std.mem.startsWith(u8, name, "_")) continue;
                 device_count += 1;
                 if (ctx.findDevice(name) != null) {
-                    const state = ctx.processDevice(name, action, false, alloc) catch "error";
+                    const state = ctx.processDevice(name, action, false, alloc) catch |err| {
+                        // The generic reply takes the name from a `device` parameter.
+                        if (err == error.PrinterLocked and try jsonrpc.setErrorReply(alloc, params, .bad_request, try alloc.print("Unable to change power for {s} while printing", .{name})))
+                            return error.UpstreamRequestFailed;
+                        return requestFailure(ctx, params, name, action, err, alloc);
+                    };
                     try out.put(alloc, name, .{ .string = state });
                 } else {
                     try out.put(alloc, name, .{ .string = "device_not_found" });
@@ -2285,14 +2295,60 @@ test "batch handlers: locked_while_printing blocks on/off but not status" {
     ctx.printing_check = alwaysPrinting;
     ctx.printing_ctx = &ctx;
 
-    // Batch handlers catch errors from processRequest and return "error".
-    const v_on = try handleOn(@ptrCast(&ctx), try objParams(a, "{\"psu\":null}"), a);
-    try testing.expectEqualStrings("error", v_on.object.get("psu").?.string);
+    try testing.expectError(error.PrinterLocked, handleOn(@ptrCast(&ctx), try objParams(a, "{\"psu\":null}"), a));
     const v_off = try handleOff(@ptrCast(&ctx), try objParams(a, "{\"psu\":null}"), a);
     try testing.expectEqualStrings("off", v_off.object.get("psu").?.string);
     // Status is still allowed.
     const v = try handleStatus(@ptrCast(&ctx), try objParams(a, "{\"psu\":null}"), a);
     try testing.expectEqualStrings("off", v.object.get("psu").?.string);
+}
+
+test "a device that cannot be switched fails the batch request" {
+    const io = testing.io;
+    var device = try DeviceDouble.bind(io, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer device.server.deinit(io);
+    var serving = try io.concurrent(DeviceDouble.serveAll, .{&device});
+    defer serving.cancel(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testCtx(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.printing_check = alwaysPrinting;
+    ctx.printing_ctx = &ctx;
+    var cfg = Config.init(a);
+    const url = try device.url(try a.alloc(u8, 64), "");
+    try cfg.parseString(try a.print(
+        \\[power broken]
+        \\type: http
+        \\on_url: {s}/on
+        \\off_url: {s}/off
+        \\status_url: {s}/status
+        \\response_template: on
+        \\[power locked]
+        \\type: shelly
+        \\address: {s}
+        \\locked_while_printing: true
+        \\
+    , .{ url, url, url, url["http://".len..] }));
+    try ctx.configure(io, &cfg);
+    var d = jsonrpc.Dispatcher.init(testing.allocator);
+    defer d.deinit();
+    var reg = Registry.init(testing.allocator, &d);
+    defer reg.deinit();
+    try registerPower(&reg, &ctx);
+    for ([_][2][]const u8{
+        .{ "on\",\"params\":{\"none\":null,\"broken\":null}", "Error Setting Device Status: broken to on: HttpStatus" },
+        .{ "off\",\"params\":{\"locked\":null}", "Unable to change power for locked while printing" },
+        .{ "status\",\"params\":{\"none\":null,\"broken\":null}", "{\"none\":\"device_not_found\",\"broken\":\"init\"}" },
+    }) |case| {
+        const reply = try d.handle(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"machine.device_power.{s}}}", .{case[0]}), a);
+        if (std.mem.find(u8, reply, case[1]) == null) {
+            std.debug.print("{s}\n", .{reply});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 // ---- buildDeviceInfo ----
