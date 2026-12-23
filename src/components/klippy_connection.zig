@@ -109,6 +109,8 @@ const max_sub_object_name_len = connections.max_subscription_name_len;
 const startup_poll_delay: std.Io.Duration = .fromMilliseconds(250);
 const reconnect_delay: std.Io.Duration = .fromSeconds(1);
 const write_timeout: std.Io.Duration = .fromSeconds(5);
+/// Requests phobos makes for itself, and subscriptions as in Moonraker.
+const internal_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } };
 /// Frames read while waiting for one handshake response.
 const handshake_max_frames = 40;
 /// Bound on in-flight Klippy request waiters. Each entry lives until its
@@ -371,11 +373,6 @@ pub const KlippyCtx = struct {
     extra_sub_objects: std.StringHashMapUnmanaged(void) = .empty,
     sub_mutex: std.Io.Mutex = std.Io.Mutex.init,
     subscribe_mutex: std.Io.Mutex = .init,
-    /// Owned text of the latest Klippy error result. `rejectClient` frees it.
-    /// Guarded by `pending_error_mutex`: off-Core proxies (`requestOffCore`)
-    /// fail concurrently, so store/take/free must not race each other.
-    pending_error: ?[]u8 = null,
-    pending_error_mutex: std.Io.Mutex = std.Io.Mutex.init,
     /// Filename of the latest accepted print start, and its monotonic time.
     /// A second start of that file, or of the `.gcode.3mf` it was extracted
     /// from, arrives before print_stats leaves its previous state.
@@ -401,12 +398,6 @@ pub const KlippyCtx = struct {
     }
 
     pub fn deinit(self: *KlippyCtx) void {
-        if (self.io) |io| {
-            self.pending_error_mutex.lockUncancelable(io);
-            defer self.pending_error_mutex.unlock(io);
-            if (self.pending_error) |message| self.gpa.free(message);
-            self.pending_error = null;
-        } else if (self.pending_error) |message| self.gpa.free(message);
         if (self.io) |io| self.stop(io);
         var agent_names = self.agent_methods.keyIterator();
         while (agent_names.next()) |name| self.gpa.free(name.*);
@@ -957,19 +948,26 @@ pub const KlippyCtx = struct {
         return self.next_id;
     }
 
-    /// Send one request and wait for its response. `release` is the Core lock
-    /// the caller holds: it is dropped for the write and wait so the reader can dispatch
-    /// pushes, and retaken before returning. The result lives in `alloc`.
+    const CallOptions = struct {
+        /// The Core lock the caller holds. It is dropped for the write and wait so
+        /// the reader can dispatch pushes, and retaken before returning.
+        release: ?*server_core.Core = null,
+        timeout: std.Io.Timeout = .none,
+        /// Params of the client request being served, or null. A Klippy error
+        /// becomes its reply, with `error.UpstreamRequestFailed`.
+        client: std.json.Value = .null,
+    };
+
+    /// Send one request and wait for its response. The result lives in `alloc`.
     fn call(
         self: *KlippyCtx,
         method: []const u8,
         params_json: []const u8,
-        release: ?*server_core.Core,
-        timeout: std.Io.Timeout,
+        options: CallOptions,
         alloc: std.mem.Allocator,
     ) !std.json.Value {
         const io = self.io orelse return error.KlippyDisconnected;
-        const deadline = timeout.toDeadline(io);
+        const deadline = options.timeout.toDeadline(io);
         const id = self.nextId(io);
         const started_ns = clock.monotonicNanos(io);
         var waiter: Waiter = .{};
@@ -994,8 +992,8 @@ pub const KlippyCtx = struct {
         const frame = try formatRequest(alloc, method, id, params_json);
         defer alloc.free(frame);
         {
-            if (release) |core| core.unlock(io);
-            defer if (release) |core| core.lock(io);
+            if (options.release) |core| core.unlock(io);
+            defer if (options.release) |core| core.lock(io);
             try self.writeFrame(io, frame);
             waiter.sem.waitTimeout(io, deadline) catch |err| switch (err) {
                 error.Timeout => {
@@ -1008,14 +1006,8 @@ pub const KlippyCtx = struct {
         if (waiter.response) |response| {
             const result = response.value.object.get("result");
             if (result == null or response.value.object.contains("error")) {
-                // Copy before the defer frees the frame. `rejectClient`
-                // publishes it for the handler.
-                const message = try self.gpa.dupe(u8, klippyErrorMessage(response.value));
-                self.pending_error_mutex.lockUncancelable(io);
-                if (self.pending_error) |previous| self.gpa.free(previous);
-                self.pending_error = message;
-                self.pending_error_mutex.unlock(io);
-                return error.KlippyRequestFailed;
+                const message = klippyErrorMessage(response.value);
+                return if (try jsonrpc.setErrorReply(alloc, options.client, .bad_request, message)) error.UpstreamRequestFailed else error.KlippyRequestFailed;
             }
             return if (isFalsy(result.?)) .{ .string = "ok" } else jv.deepCopy(alloc, result.?);
         }
@@ -1030,32 +1022,6 @@ pub const KlippyCtx = struct {
     fn noteKlippyLatency(io: std.Io, method: []const u8, id: u64, started_ns: u64) void {
         const elapsed_ms = clock.elapsedMs(io, started_ns);
         if (elapsed_ms >= slow_klippy_ms) std.log.warn("klippy request '{s}' (id {d}) took {d} ms", .{ method, id, elapsed_ms });
-    }
-
-    /// Move the message captured by the last `call` onto the client request.
-    /// Call it in the same handler that caught `KlippyRequestFailed`. The
-    /// message stays alive in the request arena.
-    pub fn rejectClient(self: *KlippyCtx, alloc: std.mem.Allocator, client_params: std.json.Value) error{ OutOfMemory, UpstreamRequestFailed } {
-        // Take under the mutex so a concurrent off-Core failure cannot free
-        // the text (or hand it to two clients) while this one is in flight.
-        var message: []const u8 = "Malformed Klippy Response";
-        if (self.io) |io| {
-            self.pending_error_mutex.lockUncancelable(io);
-            defer self.pending_error_mutex.unlock(io);
-            if (self.pending_error) |owned| {
-                message = owned;
-                self.pending_error = null;
-            }
-        } else if (self.pending_error) |owned| {
-            message = owned;
-            self.pending_error = null;
-        }
-        _ = jsonrpc.setErrorReply(alloc, client_params, .bad_request, message) catch |err| {
-            if (message.ptr != "Malformed Klippy Response".ptr) self.gpa.free(message);
-            return err;
-        };
-        if (message.ptr != "Malformed Klippy Response".ptr) self.gpa.free(message);
-        return error.UpstreamRequestFailed;
     }
 
     /// True when `filename` is the print already accepted. That stays true while
@@ -1099,10 +1065,18 @@ pub const KlippyCtx = struct {
     /// Send a request from a handler that holds Core and return the result.
     /// Core is released while waiting (see `call`).
     pub fn request(self: *KlippyCtx, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-        try self.recordGcodeCommand(method, params);
+        return self.requestFor(.null, self.bus.core, method, params, alloc);
+    }
+
+    /// Send a request on behalf of a client. `client` holds its params. `held` is Core
+    /// when the caller holds it; it is released while waiting.
+    pub fn requestFor(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+        if (held != null) {
+            try self.recordGcodeCommand(method, params);
+        } else if (self.io) |io| try self.bus.core.run(io, recordGcodeCommand, .{ self, method, params });
         const params_json = try serializeParams(alloc, params);
         defer if (params_json.len > 0) alloc.free(params_json);
-        return self.call(method, params_json, self.bus.core, .none, alloc);
+        return self.call(method, params_json, .{ .release = held, .client = client }, alloc);
     }
 
     /// Agent registration runs under Core and drops it for the Klippy RPC.
@@ -1123,7 +1097,7 @@ pub const KlippyCtx = struct {
         errdefer self.removeAgentMethod(io, name, owner);
         const params = try std.json.Stringify.valueAlloc(alloc, .{ .response_template = .{ .method = name }, .remote_method = name }, .{});
         defer alloc.free(params);
-        _ = try self.call("register_remote_method", params, self.bus.core, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, alloc);
+        _ = try self.call("register_remote_method", params, .{ .release = self.bus.core, .timeout = internal_timeout }, alloc);
     }
 
     pub fn removeAgentMethod(self: *KlippyCtx, io: std.Io, name: []const u8, owner: u64) void {
@@ -1138,17 +1112,14 @@ pub const KlippyCtx = struct {
     /// `request` for callers that do NOT hold Core (off-Core proxies, the job
     /// queue worker).
     pub fn requestOffCore(self: *KlippyCtx, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-        if (self.io) |io| try self.bus.core.run(io, recordGcodeCommand, .{ self, method, params });
-        const params_json = try serializeParams(alloc, params);
-        defer if (params_json.len > 0) alloc.free(params_json);
-        return self.call(method, params_json, null, .none, alloc);
+        return self.requestFor(.null, null, method, params, alloc);
     }
 
     /// Internal off-Core requests do not add housekeeping scripts to command history.
     pub fn requestQuiet(self: *KlippyCtx, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) !std.json.Value {
         const encoded = try serializeParams(alloc, params);
         defer if (encoded.len != 0) alloc.free(encoded);
-        return self.call(method, encoded, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, alloc);
+        return self.call(method, encoded, .{ .timeout = internal_timeout }, alloc);
     }
 
     /// Store a non-empty `gcode/script` script as a gcode store command
@@ -1176,7 +1147,7 @@ pub const KlippyCtx = struct {
         errdefer self.bus.conns.clearSubscriptions(io, conn);
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
-        var result = try self.call("objects/subscribe", params_json, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, alloc);
+        var result = try self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout }, alloc);
         if (result == .object) if (result.object.getPtr("status")) |status| {
             status.* = try connections.filterStatus(alloc, objects.object, status.*, true);
         };
@@ -1190,7 +1161,7 @@ pub const KlippyCtx = struct {
         defer self.subscribe_mutex.unlock(io);
         const params = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params);
-        const result = try self.call("objects/subscribe", params, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, alloc);
+        const result = try self.call("objects/subscribe", params, .{ .timeout = internal_timeout }, alloc);
         self.bus.core.run(io, seedSubscribedStatusLocked, .{ self, io, result });
     }
 
@@ -1316,45 +1287,53 @@ test "KlippyCtx.init: starts disconnected" {
     try std.testing.expectEqual(State.disconnected, ctx.state);
 }
 
-test "rejectClient: concurrent takers claim the pending error exactly once" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    const alloc = std.testing.allocator;
-    var core = @import("../server/core.zig").Core.init();
-    var conns = @import("../server/connections.zig").Connections.init(alloc, &core);
-    defer conns.deinit(io);
-    var bus = @import("../server/notify.zig").NotifyBus.init(&core, &conns);
-    var ctx = try KlippyCtx.init(alloc, &bus);
+test "concurrent failures each answer their own client" {
+    const io = std.testing.io;
+    const nb = try NullBus.init(std.testing.allocator);
+    defer nb.deinit(std.testing.allocator);
+    var ctx = try KlippyCtx.init(std.heap.smp_allocator, &nb.bus);
     defer ctx.deinit();
-    ctx.io = io;
-    ctx.pending_error = try alloc.dupe(u8, "klippy said no");
-    const Racer = struct {
-        ctx: *KlippyCtx,
-        won: *std.atomic.Value(bool),
-        fn run(self: *@This()) void {
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    ctx.setIo(io);
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    ctx.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    ctx.connected.store(true, .release);
+    const Client = struct {
+        /// Copies the reply text into `buf`, which outlives the request arena.
+        fn run(k: *KlippyCtx, method: []const u8, buf: []u8) ![]const u8 {
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer arena.deinit();
             const a = arena.allocator();
             var params: std.json.ObjectMap = .empty;
-            params.put(a, jsonrpc.method_key, .null) catch return;
-            // UpstreamRequestFailed is the success path here; inspect the slot.
-            _ = self.ctx.rejectClient(a, .{ .object = params }) catch {};
-            const slot = params.get(jsonrpc.method_key) orelse return;
-            if (slot == .object) {
-                if (slot.object.get("message")) |m| {
-                    if (m == .string and std.mem.eql(u8, m.string, "klippy said no")) self.won.store(true, .release);
-                }
-            }
+            try params.put(a, jsonrpc.method_key, .null);
+            const client: std.json.Value = .{ .object = params };
+            _ = k.requestFor(client, null, method, .null, a) catch |err| return std.mem.print(buf, "{s}", .{(try jsonrpc.errorReply(err, client, a)).message});
+            return error.TestUnexpectedResult;
         }
     };
-    var flags: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) };
-    var racers: [2]Racer = .{ .{ .ctx = &ctx, .won = &flags[0] }, .{ .ctx = &ctx, .won = &flags[1] } };
-    var futs: [2]@TypeOf(io.async(Racer.run, .{&racers[0]})) = undefined;
-    for (&futs, 0..) |*f, i| f.* = try io.concurrent(Racer.run, .{&racers[i]});
-    for (&futs) |*f| f.await(io);
-    const total_wins: u32 = @intFromBool(flags[0].load(.acquire)) + @intFromBool(flags[1].load(.acquire));
-    try std.testing.expectEqual(@as(u32, 1), total_wins);
+    var bufs: [2][64]u8 = undefined;
+    var first = try io.concurrent(Client.run, .{ &ctx, "first", &bufs[0] });
+    defer _ = first.cancel(io) catch "";
+    var second = try io.concurrent(Client.run, .{ &ctx, "second", &bufs[1] });
+    defer _ = second.cancel(io) catch "";
+    var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    var buffer: [1024]u8 = undefined;
+    var reader = peer.reader(deadline.io(), &buffer);
+    // Read both requests first, so both clients are waiting when they fail.
+    var replies: [2][128]u8 = undefined;
+    var frames: [2][]const u8 = undefined;
+    for (&replies, &frames) |*reply, *frame| {
+        const payload = try framing.read(std.testing.allocator, &reader.interface);
+        defer std.testing.allocator.free(payload);
+        const request = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+        defer request.deinit();
+        frame.* = try std.mem.print(reply, "{{\"id\":\"{s}\",\"error\":{{\"message\":\"{s} failed\"}}}}", .{ request.value.object.get("id").?.string, request.value.object.get("method").?.string });
+    }
+    for (frames) |frame| try ctx.dispatchFrame(io, frame);
+    try std.testing.expectEqualStrings("first failed", try first.await(io));
+    try std.testing.expectEqualStrings("second failed", try second.await(io));
 }
 
 test "repeatPrint/notePrint: concurrent starts never tear the recent-print entry" {
@@ -2669,7 +2648,7 @@ test "a timed request removes its waiter when Klippy never responds" {
     ctx.connected.store(true, .release);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectError(error.KlippyRequestTimedOut, ctx.call("info", "{}", null, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }, arena.allocator()));
+    try std.testing.expectError(error.KlippyRequestTimedOut, ctx.call("info", "{}", .{ .timeout = .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } } }, arena.allocator()));
     try std.testing.expectEqual(@as(u32, 0), ctx.pending.count());
 }
 
@@ -2685,7 +2664,7 @@ test "call rejects at pending bound without registering" {
     for (&waiters, 0..) |*waiter, i| try ctx.pending.put(std.testing.allocator, @as(u64, i + 1_000_000), waiter);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectError(error.KlippyRequestTimedOut, ctx.call("info", "{}", null, .none, arena.allocator()));
+    try std.testing.expectError(error.KlippyRequestTimedOut, ctx.call("info", "{}", .{}, arena.allocator()));
     try std.testing.expectEqual(@as(u32, max_pending_requests), ctx.pending.count());
     _ = ctx.pending.remove(1_000_000);
     try std.testing.expectEqual(@as(u32, max_pending_requests - 1), ctx.pending.count());

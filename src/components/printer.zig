@@ -193,14 +193,6 @@ pub const ProxyEndpoint = struct {
     /// and concurrent reads run in parallel. Writes keep Core for ordering.
     off_core: bool = false,
 
-    fn proxyReq(self: *const ProxyEndpoint, k: *KlippyCtx, client: std.json.Value, sent: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-        const result = if (self.off_core) k.requestOffCore(self.endpoint, sent, alloc) else k.request(self.endpoint, sent, alloc);
-        return result catch |err| switch (err) {
-            error.KlippyRequestFailed => return k.rejectClient(alloc, client),
-            else => |e| return e,
-        };
-    }
-
     /// Generic proxy handler: forward the request verbatim to Klippy and return
     /// its result. Returns the disconnected error when Klippy is absent, exactly
     /// like the dedicated handlers above.
@@ -214,7 +206,7 @@ pub const ProxyEndpoint = struct {
         if (std.mem.eql(u8, self.endpoint, "objects/subscribe")) return error.NoSubscriptionConnection;
 
         const wraps_objects = std.mem.eql(u8, self.endpoint, "objects/query");
-        const result = try self.proxyReq(k, params, try klippyParams(alloc, params, wraps_objects), alloc);
+        const result = try k.requestFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params, wraps_objects), alloc);
         if (std.mem.eql(u8, self.endpoint, "objects/list")) {
             return filterObjectList(alloc, result, self.parent.hidden_objects);
         }
@@ -259,15 +251,8 @@ pub fn handlePrintStart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // treats any error as a failed upload, so the repeat is a success.
     if (k.repeatPrint(printable)) return .{ .string = "ok" };
     if (self.job_state) |state| if (state.isActive()) return error.PrinterBusy;
-    return print_start.startPrint(k, printable, alloc, self.print_config) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return print_start.startPrint(k, params, printable, alloc, self.print_config);
 }
-
-/// Re-export: the implementation lives in `print_start.zig` so
-/// `file_manager` can start-or-queue without importing this endpoint module.
-pub const startPrint = print_start.startPrint;
 
 fn klippyRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, method: []const u8, script: ?[]const u8) anyerror!std.json.Value {
     const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
@@ -275,10 +260,7 @@ fn klippyRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocat
     if (!k.isConnected()) return error.KlippyDisconnected;
     var sent = try std.json.ObjectMap.init(alloc, &.{}, &.{});
     if (script) |s| try sent.put(alloc, "script", .{ .string = s });
-    return k.request(method, .{ .object = sent }, alloc) catch |err| switch (err) {
-        error.KlippyRequestFailed => return k.rejectClient(alloc, params),
-        else => |e| return e,
-    };
+    return k.requestFor(params, k.bus.core, method, .{ .object = sent }, alloc);
 }
 
 /// POST /printer/print/pause → printer.print.pause (pause_resume/pause).
@@ -530,7 +512,11 @@ test "handlePrintStart requires a filename" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var k = KlippyCtx{ .gpa = testing.allocator, .bus = undefined, .uds_path = "" };
+    var core = @import("../server/core.zig").Core.init();
+    var conns = @import("../server/connections.zig").Connections.init(testing.allocator, &core);
+    defer conns.deinit(testing.io);
+    var bus = @import("../server/notify.zig").NotifyBus.init(&core, &conns);
+    var k = KlippyCtx{ .gpa = testing.allocator, .bus = &bus, .uds_path = "" };
     k.connected.store(true, .release);
     var ctx = PrinterCtx{ .klippy = &k };
     const Case = struct { []const u8, anyerror };

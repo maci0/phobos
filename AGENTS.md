@@ -56,7 +56,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 - Fan-out over concurrently removable connections: don't hold registry lock across blocking writes. Pin (refcount++), release, write, re-lock, drop refs; `remove` defers free while pinned. See `Connections.broadcast` (`src/server/connections.zig`).
 - Never select-then-act across dropped lock without pinning (UAF).
 - Store every spawned thread/future referencing ctx state; join before freeing that state. Stop with atomic flag; `shutdown(.recv)` unblocks a read before join; signal the stop event (`util/sleep.zig` `untilStopped`) before joining.
-- **Never block on a network round-trip while holding Core** (deadlock). Klippy bridge pattern (`src/components/klippy_connection.zig`): `request` (Core held) calls private `call(method, params_json, self.bus.core, timeout, alloc)` (`release` is the third positional argument), which unlocks Core for write+wait, relocks before returning; off-Core callers use `requestOffCore`/`requestQuiet` with `null` release. Reuse it.
+- **Never block on a network round-trip while holding Core** (deadlock). Klippy bridge pattern (`src/components/klippy_connection.zig`): `request` (Core held) calls private `call(method, params_json, .{ .release = self.bus.core }, alloc)`, which unlocks Core for write+wait, relocks before returning; off-Core callers use `requestOffCore`/`requestQuiet`, which leave `release` null. Reuse it.
 - Background threads: default stack is 16 MiB, wasteful on Cortex-A7. Pass `.{ .stack_size = 1 << 20 }` to `std.Thread.spawn`.
 
 ## Process spawning

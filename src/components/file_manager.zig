@@ -501,7 +501,7 @@ pub const FileCtx = struct {
         }
         const active = if (self.job_state) |state| state.isActive() else false;
         if (can_start and ready and !active) if (self.klippy) |klippy| {
-            if (print_start.startPrint(klippy, filename, alloc, self.print_config)) |_| {
+            if (print_start.startPrint(klippy, .null, filename, alloc, self.print_config)) |_| {
                 return .{ .started = true };
             } else |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
