@@ -728,6 +728,14 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
 
+    // Nothing to delete: no write and, as in Moonraker, no notification.
+    const empty = blk: {
+        c.lockJobs();
+        defer c.unlockJobs();
+        break :blk c.jobs.items.len == 0;
+    };
+    if (empty) return buildResponse(c, alloc);
+
     if (all) {
         {
             c.lockJobs();
