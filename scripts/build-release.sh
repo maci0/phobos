@@ -123,14 +123,8 @@ verify() {
     dynamic=$("$READELF" -dW -- "$binary")
     [[ $programs != *INTERP* && $dynamic != *'(NEEDED)'* ]] || fail "$name: binary is dynamically linked"
     [[ $header == *'DYN (Position-Independent Executable file)'* ]] || fail "$name: binary is not PIE (Type must be DYN)"
-    # Hardening Zig/musl defaults provide but nothing pinned until now:
-    # full RELRO (GNU_RELRO) + BIND_NOW, and a non-executable stack.
-    # MIPS (Zig 0.17.1 lld) emits no GNU_RELRO segment even with -z relro
-    # (verified: fixture below), so RELRO is gated only where the linker
-    # supports it; BIND_NOW + NX stack still gate every profile.
-    if [[ $MACHINE != MIPS ]]; then
-        [[ $programs == *GNU_RELRO* ]] || fail "$name: binary lacks GNU_RELRO (full RELRO)"
-    fi
+    # Full RELRO (GNU_RELRO + BIND_NOW) and a non-executable stack.
+    [[ $programs == *GNU_RELRO* ]] || fail "$name: binary lacks GNU_RELRO (full RELRO)"
     [[ $dynamic == *'BIND_NOW'* ]] || fail "$name: binary lacks BIND_NOW (full RELRO requires -z now)"
     [[ $programs == *GNU_STACK* ]] || fail "$name: missing GNU_STACK program header"
     if [[ $programs == *GNU_STACK*' RWE '* ]]; then fail "$name: GNU_STACK is executable (requires -z noexecstack)"; fi

@@ -82,10 +82,7 @@ pub fn build(b: *std.Build) void {
     // Pin full RELRO explicitly: `link_z_relro=true` + `link_z_lazy=false`
     // maps to `-Wl,-z,relro,-z,now` (no lazy binding; BIND_NOW) so a Zig
     // default change cannot silently drop it from a plain `zig build`
-    // (scripts/build-release.sh verifies GNU_RELRO+BIND_NOW post-hoc).
-    // Ceiling: Zig 0.17.1 lld emits no GNU_RELRO segment on at least
-    // x86_64-musl and MIPS even with this set (verified on a probe
-    // build), so those targets rely on BIND_NOW only.
+    // (scripts/build-release.sh verifies GNU_RELRO+BIND_NOW on every profile).
     exe.link_z_relro = true;
     exe.link_z_lazy = false;
     exe.lto = releaseLtoMode(optimize, softfp);
