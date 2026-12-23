@@ -45,6 +45,9 @@ in seconds (minimum 1). Klippy devices subscribe to the configured object's
 command replies. Use retained state or configure a query topic so a fresh
 connection can establish the initial state. Klippy and MQTT initial commands
 wait for their respective connections. Disconnects invalidate cached state.
+`gpio` and `rf` outputs use the sysfs GPIO interface, which numbers lines across
+all chips. They accept `gpioN`, a line number or `gpiochip0/gpioN`; a pin on
+another chip is rejected.
 RF reports the last transmitted state and cannot confirm receipt. Timing and
 electrical behavior require device testing.
 

@@ -45,12 +45,18 @@ pub fn parsePin(source: []const u8) !Pin {
     }
     if (std.mem.findScalar(u8, text, '/')) |slash| {
         if (!std.mem.startsWith(u8, text, "gpiochip")) return error.InvalidPin;
-        pin.chip = std.fmt.parseInt(u32, text["gpiochip".len..slash], 10) catch return error.InvalidPin;
+        pin.chip = try parseNumber(text["gpiochip".len..slash]);
         text = text[slash + 1 ..];
     }
     if (std.mem.startsWith(u8, text, "gpio")) text = text[4..];
-    pin.line = std.fmt.parseInt(u32, text, 10) catch return error.InvalidPin;
+    pin.line = try parseNumber(text);
     return pin;
+}
+
+/// Digits only: parseInt also takes a sign and underscores.
+fn parseNumber(text: []const u8) error{InvalidPin}!u32 {
+    if (std.mem.findNone(u8, text, "0123456789") != null) return error.InvalidPin;
+    return std.fmt.parseInt(u32, text, 10) catch error.InvalidPin;
 }
 
 pub const Input = struct {
@@ -119,6 +125,7 @@ test "GPIO pin parsing preserves chip, inversion and bias" {
     try std.testing.expectEqual(.up, pin.bias);
     try std.testing.expectError(error.InvalidPin, parsePin("bad23"));
     try std.testing.expectError(error.InvalidPin, parsePin("gpiochip/3"));
+    try std.testing.expectError(error.InvalidPin, parsePin("gpiochip0/gpio+3"));
 }
 
 const ControlDouble = struct {

@@ -11,32 +11,20 @@
 //! `Dir.max_path_bytes` stack buffers.
 
 const std = @import("std");
+const gpio_input = @import("gpio_input.zig");
 const Dir = std.Io.Dir;
 const Io = std.Io;
 
 /// A parsed Klipper-style pin: sysfs line number + active-low inversion.
 pub const ParsedPin = struct { line: u32, inverted: bool };
 
-/// Parse a Klipper pin spec into a sysfs line + inversion. Handles a leading
-/// "!" (active-low) and "^"/"~" (pull-up/down, irrelevant to an output), an
-/// optional "gpiochipN/" chip prefix, a "gpio" prefix, and a bare or trailing
-/// number. Returns null when no line number can be extracted.
+/// Parse a Klipper pin spec (`gpio_input.parsePin`) into a sysfs line +
+/// inversion; pull-up/down is irrelevant to an output. Null when it is
+/// malformed or names a chip other than gpiochip0: sysfs numbers lines across
+/// all chips, so the line would drive another chip's pin.
 pub fn parsePin(spec: []const u8) ?ParsedPin {
-    var s = std.mem.trim(u8, spec, " \t");
-    var inverted = false;
-    // Strip modifier prefixes in any order.
-    while (s.len > 0 and (s[0] == '!' or s[0] == '^' or s[0] == '~')) {
-        if (s[0] == '!') inverted = true;
-        s = s[1..];
-    }
-    if (std.mem.findScalar(u8, s, '/')) |slash| s = s[slash + 1 ..];
-    if (std.mem.startsWith(u8, s, "gpio")) s = s["gpio".len..];
-    var i: usize = s.len;
-    while (i > 0 and std.ascii.isDigit(s[i - 1])) i -= 1;
-    const digits = s[i..];
-    if (digits.len == 0) return null;
-    const line = std.fmt.parseInt(u32, digits, 10) catch return null;
-    return .{ .line = line, .inverted = inverted };
+    const pin = gpio_input.parsePin(spec) catch return null;
+    return if (pin.chip == 0) .{ .line = pin.line, .inverted = pin.inverted } else null;
 }
 
 pub const SysfsGpio = struct {
@@ -91,6 +79,8 @@ test "parsePin: gpio prefixes, chip prefix, inversion, bare number" {
     try testing.expect(parsePin("gpio") == null);
     try testing.expect(parsePin("abc") == null);
     try testing.expect(parsePin("gpio99999999999") == null); // overflows u32
+    // A pin of another chip or controller must not fall back to its trailing number.
+    for ([_][]const u8{ "gpiochip1/gpio3", "PA12", "other/gpio3", "gpio+3", "gpio1_0" }) |spec| try testing.expect(parsePin(spec) == null);
 }
 
 test "fuzz parsePin: arbitrary specs never crash" {
