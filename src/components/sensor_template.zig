@@ -1101,7 +1101,9 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
     } else if (std.mem.eql(u8, name, "abs")) {
         // Jinja abs() on a string raises TypeError; only numbers pass.
         return switch (v) {
-            .integer, .float => absValue(v),
+            // -i64.min overflows; promote that one case to float.
+            .integer => |i| if (i == std.math.minInt(i64)) .{ .float = -@as(f64, @floatFromInt(i)) } else .{ .integer = if (i < 0) -i else i },
+            .float => |f| .{ .float = @abs(f) },
             else => error.EvalError,
         };
     } else if (std.mem.eql(u8, name, "round")) {
@@ -1614,15 +1616,6 @@ fn toInt(v: Value) ?i64 {
     };
 }
 
-fn absValue(v: Value) Value {
-    return switch (v) {
-        // -i64.min overflows; promote that one case to float.
-        .integer => |i| if (i == std.math.minInt(i64)) .{ .float = -@as(f64, @floatFromInt(i)) } else .{ .integer = if (i < 0) -i else i },
-        .float => |f| .{ .float = @abs(f) },
-        else => v,
-    };
-}
-
 fn toString(arena: std.mem.Allocator, v: Value) RenderError![]const u8 {
     return switch (v) {
         .string => |s| s,
@@ -1685,73 +1678,49 @@ fn appendRepr(out: *std.ArrayList(u8), arena: std.mem.Allocator, v: Value) Rende
 }
 
 /// Python `str.strip(chars)`: strip leading/trailing code points in chars.
+/// UTF-8 is self-synchronizing, so a byte search finds only whole code points.
 fn trimChars(s: []const u8, chars: []const u8) []const u8 {
-    if (chars.len == 0) return s;
     var start: usize = 0;
     while (start < s.len) {
         const len_bytes = unicode_case.firstCodepointLen(s[start..]);
-        const cp_bytes = s[start .. start + len_bytes];
-        if (std.mem.find(u8, chars, cp_bytes) == null and !codePointIn(cp_bytes, chars)) break;
+        if (std.mem.find(u8, chars, s[start..][0..len_bytes]) == null) break;
         start += len_bytes;
     }
     var end = s.len;
     while (end > start) {
         const len_bytes = unicode_case.lastCodepointLen(s[start..end]);
-        const cp_bytes = s[end - len_bytes .. end];
-        if (std.mem.find(u8, chars, cp_bytes) == null and !codePointIn(cp_bytes, chars)) break;
+        if (std.mem.find(u8, chars, s[end - len_bytes .. end]) == null) break;
         end -= len_bytes;
     }
     return s[start..end];
 }
 
-fn codePointIn(cp_bytes: []const u8, chars: []const u8) bool {
-    var pos: usize = 0;
-    while (pos < chars.len) {
-        const len_bytes = unicode_case.firstCodepointLen(chars[pos..]);
-        if (std.mem.eql(u8, chars[pos .. pos + len_bytes], cp_bytes)) return true;
-        pos += len_bytes;
-    }
-    return false;
-}
-
 fn joinArray(arena: std.mem.Allocator, v: Value, sep: []const u8) RenderError![]const u8 {
-    const a = switch (v) {
-        .array => |arr| arr.items,
+    var buf: std.ArrayList(u8) = .empty;
+    switch (v) {
+        .array => |a| for (a.items, 0..) |item, i| {
+            if (i > 0) try buf.appendSlice(arena, sep);
+            try buf.appendSlice(arena, try toString(arena, item));
+        },
         // Jinja join over a string joins its code points ("ab"|join("-")
         // is "a-b"); over an object it joins keys (insertion order here,
         // matching the ObjectMap iteration Jinja sees for our values).
         .string, .number_string => |s| {
-            var buf: std.ArrayList(u8) = .empty;
             var pos: usize = 0;
-            var first = true;
             while (pos < s.len) {
+                if (pos > 0) try buf.appendSlice(arena, sep);
                 const len_bytes = unicode_case.firstCodepointLen(s[pos..]);
-                if (!first) buf.appendSlice(arena, sep) catch return error.OutOfMemory;
-                first = false;
-                buf.appendSlice(arena, s[pos .. pos + len_bytes]) catch return error.OutOfMemory;
+                try buf.appendSlice(arena, s[pos..][0..len_bytes]);
                 pos += len_bytes;
             }
-            return buf.toOwnedSlice(arena) catch error.OutOfMemory;
         },
-        .object => |o| {
-            var buf: std.ArrayList(u8) = .empty;
-            var it = o.iterator();
-            var first = true;
-            while (it.next()) |kv| {
-                if (!first) buf.appendSlice(arena, sep) catch return error.OutOfMemory;
-                first = false;
-                buf.appendSlice(arena, kv.key_ptr.*) catch return error.OutOfMemory;
-            }
-            return buf.toOwnedSlice(arena) catch error.OutOfMemory;
+        .object => |o| for (o.keys(), 0..) |key, i| {
+            if (i > 0) try buf.appendSlice(arena, sep);
+            try buf.appendSlice(arena, key);
         },
         else => return error.EvalError,
-    };
-    var buf: std.ArrayList(u8) = .empty;
-    for (a, 0..) |it, i| {
-        if (i > 0) buf.appendSlice(arena, sep) catch return error.OutOfMemory;
-        buf.appendSlice(arena, try toString(arena, it)) catch return error.OutOfMemory;
     }
-    return buf.toOwnedSlice(arena) catch error.OutOfMemory;
+    return buf.toOwnedSlice(arena);
 }
 
 // ===========================================================================
