@@ -10,14 +10,14 @@
 //! runs the HTTP auth chain. A failure does not refuse the socket; it marks
 //! the connection `need_auth`, so methods with `auth_required` answer -32602
 //! "Unauthorized" until `server.connection.identify` supplies a valid
-//! `access_token` or `api_key`.
+//! `access_token` or `api_key`, or `access.login` succeeds.
 //!
 //! Convergence: ordinary methods (e.g. `server.info`) go through the SAME
 //! `Dispatcher` the HTTP transport uses, executed under the serialized `Core`,
-//! so a request yields byte-identical results on either transport. Two methods
-//! are WS-only because they need the *live* connection: `server.connection.identify`
-//! and `server.websocket.id`. Those are handled here, bound to the in-scope
-//! `*Connection`, before falling back to the shared dispatcher.
+//! so a request yields byte-identical results on either transport. Methods that
+//! need the *live* connection are handled here first, bound to the in-scope
+//! `*Connection`: `server.connection.identify`, `server.websocket.id`,
+//! `printer.objects.subscribe` and `access.login`.
 //!
 //! Native WebSocket framing uses a lazily grown input buffer capped at 10 MiB.
 //! The original small buffer is restored after a large message is consumed.
@@ -45,6 +45,7 @@ const Connection = connections.Connection;
 pub const identify_method = "server.connection.identify";
 pub const websocket_id_method = "server.websocket.id";
 const subscribe_method = "printer.objects.subscribe";
+const login_method = "access.login";
 
 /// Read a string field from a JSON-RPC params object, defaulting to "".
 fn getStr(params: std.json.Value, key: []const u8) []const u8 {
@@ -127,7 +128,8 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     }
     const method = method_v.string;
     const bound = std.mem.eql(u8, method, websocket_id_method) or std.mem.eql(u8, method, identify_method) or
-        (srv.klippy != null and std.mem.eql(u8, method, subscribe_method));
+        (srv.klippy != null and std.mem.eql(u8, method, subscribe_method)) or
+        (srv.auth != null and std.mem.eql(u8, method, login_method));
     if (!bound) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
 
     const id = obj.get("id") orelse .null;
@@ -142,6 +144,8 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
         idResult(alloc, "websocket_id", conn.id)
     else if (std.mem.eql(u8, method, identify_method))
         handleIdentify(srv, conn, params, alloc)
+    else if (std.mem.eql(u8, method, login_method))
+        handleLogin(srv, conn, caller, params, alloc)
     else
         handleObjectsSubscribe(srv, conn, params, alloc)) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -209,6 +213,18 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
     });
     if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| try extensions.registerAgent(conn, alloc);
     return idResult(alloc, "connection_id", conn.id);
+}
+
+/// `access.login`, which also authenticates the connection it arrives on
+/// (Moonraker sets `conn.user_info`).
+fn handleLogin(srv: *WsServer, conn: *Connection, caller: jsonrpc.Caller, params: std.json.Value, alloc: std.mem.Allocator) !std.json.Value {
+    // As for identify, logout cannot run before the identity is published.
+    srv.conns.core.lock(srv.io);
+    defer srv.conns.core.unlock(srv.io);
+    const request = try jsonrpc.requestParams(alloc, params.object, .POST, caller, true);
+    const result = try authz.handleLogin(@ptrCast(srv.auth.?), request, alloc);
+    try srv.conns.setUser(srv.io, conn, result.object.get("username").?.string);
+    return result;
 }
 
 /// Bundle of shared state a WS connection needs. Mirrors `transport/http.Server`

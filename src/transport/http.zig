@@ -3175,6 +3175,40 @@ test "an untrusted WebSocket client must identify with credentials" {
     try std.testing.expect(std.mem.find(u8, key, &ts.app.auth_ctx.api_key) != null);
 }
 
+test "access.login authenticates the WebSocket connection that sent it" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ts = try untrustedServer(alloc, threaded.io(), &tmp);
+    defer ts.stop();
+    const created = try ts.postJsonWithHeaders(alloc, "/access/user",
+        \\{"username":"alice","password":"pw"}
+    , &.{.{ .name = "X-Api-Key", .value = &ts.app.auth_ctx.api_key }});
+    defer alloc.free(created);
+    try std.testing.expect(std.mem.find(u8, created, "\"user_created\"") != null);
+    const c = try @import("../testutil/ws_client.zig").connect(ts, alloc);
+    defer c.close();
+
+    const wrong = try c.call(alloc, "access.login",
+        \\{"username":"alice","password":"no"}
+    );
+    defer alloc.free(wrong);
+    try std.testing.expect(std.mem.find(u8, wrong, "\"error\"") != null);
+    const denied = try c.call(alloc, "access.get_user", null);
+    defer alloc.free(denied);
+    try std.testing.expect(std.mem.find(u8, denied, "\"Unauthorized\"") != null);
+    const login = try c.call(alloc, "access.login",
+        \\{"username":"alice","password":"pw"}
+    );
+    defer alloc.free(login);
+    try std.testing.expect(std.mem.find(u8, login, "\"user_logged_in\"") != null);
+    const user = try c.call(alloc, "access.get_user", null);
+    defer alloc.free(user);
+    try std.testing.expect(std.mem.find(u8, user, "\"username\":\"alice\"") != null);
+}
+
 test "WebSocket upgrades check the origin and the bridge requires auth" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
