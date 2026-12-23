@@ -725,11 +725,12 @@ pub const AuthCtx = struct {
     /// Account creations by Idempotency-Key; the identity is the username.
     user_create_replays: ReplayLedger(max_user_create_replays) = .{},
     /// Guards `users`, `api_key` and `oneshot` after startup: connection tasks
-    /// authenticate outside Core while access.* handlers mutate under Core.
+    /// authenticate while access.* handlers change them.
     /// Leaf lock: never acquire Core or another lock while holding it.
     mutex: std.Io.Mutex = .init,
-    /// Held for a whole login, so parallel guesses are hashed one at a time and
-    /// each is throttled by the failures before it. Taken before `mutex`.
+    /// Held for a whole login, user creation or password change, so parallel
+    /// guesses are hashed one at a time and each is throttled by the failures
+    /// before it. Taken before `mutex`.
     login_mutex: std.Io.Mutex = .init,
     /// Failed-login timestamps per username (and per remote IP when present),
     /// in memory only. Bounds online password guessing against /access/login
@@ -1191,9 +1192,32 @@ fn clearLoginFailures(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8)
     }
 }
 
+/// Hash without `mutex`, which every request needs to authenticate. The caller
+/// holds it and `login_mutex`, and must look up users again afterwards.
+fn hashUnlocked(c: *AuthCtx, password: []const u8, salt: []const u8) [64]u8 {
+    c.mutex.unlock(c.io);
+    defer c.mutex.lockUncancelable(c.io);
+    return hashPassword(password, salt);
+}
+
+/// The user, if `password` is theirs. An unknown user, or a record without a
+/// usable hash, costs the same as a wrong password. Locks as `hashUnlocked`.
+fn checkPassword(c: *AuthCtx, username: []const u8, password: []const u8) ?*User {
+    var salt: [32]u8 = @splat(0);
+    var salt_len: usize = salt.len;
+    var expected: [64]u8 = @splat('0');
+    if (c.users.getPtr(username)) |user| if (user.password.len == expected.len) if (std.fmt.hexToBytes(&salt, user.salt)) |bytes| {
+        salt_len = bytes.len;
+        @memcpy(&expected, user.password);
+    } else |_| {};
+    const hashed = hashUnlocked(c, password, salt[0..salt_len]);
+    // The account may have changed since its hash was copied.
+    const user = c.users.getPtr(username) orelse return null;
+    return if (constEql(64, &hashed, &expected) and std.mem.eql(u8, user.password, &expected)) user else null;
+}
+
 /// Shared login/create logic. Returns a JSON object
-/// {username, token, source, refresh_token, action}. Caller holds `mutex`; a
-/// login also holds `login_mutex` and releases `mutex` while it hashes.
+/// {username, token, source, refresh_token, action}. Locks as `hashUnlocked`.
 fn loginOrCreate(
     c: *AuthCtx,
     params: std.json.Value,
@@ -1241,15 +1265,9 @@ fn loginOrCreate(
                 if (c.user_create_replays.find(idem, username) != null and !loginThrottled(c, username, remote_ip, now) and
                     std.mem.eql(u8, existing.source, source))
                 {
-                    var salt: [32]u8 = undefined;
-                    const salt_bytes = std.fmt.hexToBytes(&salt, existing.salt) catch {
-                        recordLoginFailure(c, username, remote_ip, now);
-                        return error.UserExists;
-                    };
-                    const probe = hashPassword(password, salt_bytes);
-                    if (constEql(64, &probe, existing.password)) {
+                    if (checkPassword(c, username, password)) |user| {
                         clearLoginFailures(c, username, remote_ip);
-                        return issueTokens(c, alloc, existing.*, true);
+                        return issueTokens(c, alloc, user.*, true);
                     }
                     recordLoginFailure(c, username, remote_ip, now);
                 }
@@ -1261,7 +1279,8 @@ fn loginOrCreate(
         var salt: [32]u8 = undefined;
         try c.io.randomSecure(&salt);
         const salt_hex = std.fmt.bytesToHex(salt, .lower);
-        const hashed = hashPassword(password, &salt);
+        // `login_mutex` keeps others from adding a user meanwhile.
+        const hashed = hashUnlocked(c, password, &salt);
         const u = User{
             .username = username,
             .password = &hashed,
@@ -1275,29 +1294,13 @@ fn loginOrCreate(
     } else {
         const now = nowSecondsInt(c.io);
         if (loginThrottled(c, username, remote_ip, now)) return error.TooManyAttempts;
-        // An unknown user, or a record without a usable hash, costs the same
-        // hash and gets the same error as a wrong password.
-        var salt: [32]u8 = @splat(0);
-        var salt_len: usize = salt.len;
-        var expected: [64]u8 = @splat('0');
-        if (c.users.getPtr(username)) |user| {
-            if (!std.mem.eql(u8, user.source, source)) return error.Unauthorized;
-            if (user.password.len == expected.len) if (std.fmt.hexToBytes(&salt, user.salt)) |bytes| {
-                salt_len = bytes.len;
-                @memcpy(&expected, user.password);
-            } else |_| {};
-        }
-        c.mutex.unlock(c.io);
-        const hashed = hashPassword(password, salt[0..salt_len]);
-        c.mutex.lockUncancelable(c.io);
-        // The account may have changed since its hash was copied.
-        const user = c.users.getPtr(username);
-        if (!constEql(64, &hashed, &expected) or user == null or !std.mem.eql(u8, user.?.password, &expected)) {
+        if (c.users.getPtr(username)) |user| if (!std.mem.eql(u8, user.source, source)) return error.Unauthorized;
+        const user = checkPassword(c, username, password) orelse {
             recordLoginFailure(c, username, remote_ip, now);
             return error.InvalidPassword;
-        }
+        };
         clearLoginFailures(c, username, remote_ip);
-        return issueTokens(c, alloc, user.?.*, false);
+        return issueTokens(c, alloc, user.*, false);
     }
 }
 
@@ -1488,6 +1491,8 @@ pub fn handleUserGet(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 
 pub fn handleUserPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
+    c.login_mutex.lockUncancelable(c.io);
+    defer c.login_mutex.unlock(c.io);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     // A logged-in regular user must not create accounts (horizontal
@@ -1553,21 +1558,21 @@ pub fn handleUsersList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
 /// POST /access/user/password
 pub fn handlePasswordReset(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
+    c.login_mutex.lockUncancelable(c.io);
+    defer c.login_mutex.unlock(c.io);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const new_password = webreq.required([]const u8, params, "new_password") catch return error.InvalidParams;
     const username = currentUser(params) orelse return error.NotFound;
     if (isReservedUser(username)) return error.Forbidden;
-    const u = c.users.getPtr(username) orelse return error.NotFound;
+    if (!c.users.contains(username)) return error.NotFound;
+    const checked = checkPassword(c, username, password) orelse return error.Forbidden;
 
     var salt: [32]u8 = undefined;
-    const salt_bytes = std.fmt.hexToBytes(&salt, u.salt) catch return error.InvalidParams;
-    const cur_hash = hashPassword(password, salt_bytes);
-    if (!constEql(64, &cur_hash, u.password)) return error.Forbidden;
-
-    const new_hash = hashPassword(new_password, salt_bytes);
-    var tmpl = u.*;
+    const new_hash = hashUnlocked(c, new_password, std.fmt.hexToBytes(&salt, checked.salt) catch return error.Forbidden);
+    // Deleted meanwhile, it must not come back.
+    var tmpl = (c.users.getPtr(username) orelse return error.NotFound).*;
     tmpl.password = &new_hash;
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "username", .{ .string = try alloc.dupe(u8, username) });
@@ -1903,10 +1908,10 @@ pub fn registerAuthorization(reg: *Registry, ctx: *AuthCtx) !void {
         .{ registry.ApiDef{ .path = "/access/logout", .methods = &.{.POST} }, handleLogout },
         .{ registry.ApiDef{ .path = "/access/refresh_jwt", .methods = &.{.POST}, .auth_required = false }, handleRefreshJwt },
         .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.GET}, .multi_verb = true }, handleUserGet },
-        .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.POST}, .multi_verb = true }, handleUserPost },
+        .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.POST}, .multi_verb = true, .off_core = true, .brief = true }, handleUserPost },
         .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.DELETE}, .multi_verb = true }, handleUserDelete },
         .{ registry.ApiDef{ .path = "/access/users/list", .methods = &.{.GET} }, handleUsersList },
-        .{ registry.ApiDef{ .path = "/access/user/password", .methods = &.{.POST} }, handlePasswordReset },
+        .{ registry.ApiDef{ .path = "/access/user/password", .methods = &.{.POST}, .off_core = true, .brief = true }, handlePasswordReset },
         .{ registry.ApiDef{ .path = "/access/api_key", .methods = &.{.GET}, .multi_verb = true }, handleGetApiKey },
         .{ registry.ApiDef{ .path = "/access/api_key", .methods = &.{.POST}, .multi_verb = true }, handlePostApiKey },
         .{ registry.ApiDef{ .path = "/access/oneshot_token", .methods = &.{.GET} }, handleOneshot },

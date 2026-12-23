@@ -3161,7 +3161,7 @@ test "access.login authenticates the WebSocket connection that sent it" {
     try std.testing.expect(std.mem.find(u8, user, "\"username\":\"alice\"") != null);
 }
 
-test "a login leaves Core and the auth lock free while it hashes the password" {
+test "Core and the auth lock are free while a password is hashed" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
@@ -3175,27 +3175,40 @@ test "a login leaves Core and the auth lock free while it hashes the password" {
     alloc.free(try ts.postJsonWithHeaders(alloc, "/access/user", account, &.{.{ .name = "X-Api-Key", .value = &auth.api_key }}));
     const c = try @import("../testutil/ws_client.zig").connect(ts, alloc);
     defer c.close();
-    const Login = struct {
-        fn http(server: @TypeOf(ts)) anyerror![]u8 {
-            return server.postJson(std.testing.allocator, "/access/login", account);
-        }
-        fn ws_(client: @TypeOf(c)) anyerror![]u8 {
-            return client.call(std.testing.allocator, "access.login", account);
+    const Request = enum {
+        http_login,
+        ws_login,
+        create,
+        reset,
+
+        fn send(self: @This(), server: @TypeOf(ts), client: @TypeOf(c), key: []const u8) anyerror![]u8 {
+            const a = std.testing.allocator;
+            return switch (self) {
+                .http_login => server.postJson(a, "/access/login", account),
+                .ws_login => client.call(a, "access.login", account),
+                .create => server.postJsonWithHeaders(a, "/access/user", "{\"username\":\"bob\",\"password\":\"pw\"}", &.{.{ .name = "X-Api-Key", .value = key }}),
+                // The connection is logged in as alice by now.
+                .reset => client.call(a, "access.user.password", "{\"password\":\"pw\",\"new_password\":\"new\"}"),
+            };
         }
     };
-    for ([_]bool{ false, true }) |over_ws| {
-        var login = if (over_ws) try io.concurrent(Login.ws_, .{c}) else try io.concurrent(Login.http, .{ts});
+    for (std.enums.values(Request)) |request| {
+        var pending = try io.concurrent(Request.send, .{ request, ts, c, &auth.api_key });
         var waited: usize = 0;
         while (auth.login_mutex.state.load(.acquire) == .unlocked and waited < 10_000) : (waited += 1) try io.sleep(.fromMilliseconds(1), .awake);
-        // Blocks until the login ends if it holds either lock while hashing.
+        // Blocks until the request ends if it holds either lock while hashing.
         ts.app.core.lock(io);
         auth.mutex.lockUncancelable(io);
         const hashing = auth.login_mutex.state.load(.acquire) != .unlocked;
         auth.mutex.unlock(io);
         ts.app.core.unlock(io);
-        const reply = try login.await(io);
+        const reply = try pending.await(io);
         defer alloc.free(reply);
-        try std.testing.expect(std.mem.find(u8, reply, "\"user_logged_in\"") != null);
+        try std.testing.expect(std.mem.find(u8, reply, switch (request) {
+            .http_login, .ws_login => "\"user_logged_in\"",
+            .create => "\"user_created\"",
+            .reset => "\"user_password_reset\"",
+        }) != null);
         try std.testing.expect(hashing);
     }
 }
