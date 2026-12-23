@@ -145,23 +145,6 @@ pub const Sensor = struct {
         map.deinit();
     }
 
-    /// Record one value. Non-finite values are dropped (they have no JSON
-    /// form), as are new names beyond `max_parameters`.
-    pub fn setMeasurement(self: *Sensor, alloc: std.mem.Allocator, param: []const u8, value: f64) !void {
-        if (!std.math.isFinite(value)) return;
-        if (!self.history.contains(param) and self.history.count() >= max_parameters) return;
-        if (!self.last_measurements.contains(param) and self.last_measurements.count() >= max_parameters) return;
-        try self.last_measurements.ensureUnusedCapacity(1);
-        const lm = self.last_measurements.getOrPutAssumeCapacity(param);
-        if (!lm.found_existing) {
-            lm.key_ptr.* = alloc.dupe(u8, param) catch |err| {
-                _ = self.last_measurements.remove(param);
-                return err;
-            };
-        }
-        lm.value_ptr.* = value;
-    }
-
     /// Append one sample of each cached value, independent of message rate.
     pub fn sampleHistory(self: *Sensor, alloc: std.mem.Allocator) !void {
         var values = self.last_measurements.iterator();
@@ -189,67 +172,28 @@ pub const Sensor = struct {
         }
     }
 
+    /// Replace the readings with the finite numbers in `values`. At most
+    /// `max_parameters` names are kept, the first in byte order, and none that
+    /// would need a new ring beyond that bound. A failure changes nothing.
     fn replaceMeasurements(self: *Sensor, alloc: std.mem.Allocator, values: std.json.ObjectMap) !void {
-        // Reuse existing keys when alloc is the map allocator: MQTT messages
-        // repeat parameter names, so duping every key per message churned
-        // allocations even when names were unchanged. A different allocator
-        // must still get fresh keys. The new map is fully built before the
-        // old one is touched, so any failure leaves previous values intact.
-        const same_alloc = alloc.ptr == self.last_measurements.allocator.ptr and
-            alloc.vtable == self.last_measurements.allocator.vtable;
+        const names = try alloc.dupe([]const u8, values.keys());
+        defer alloc.free(names);
+        sort_strings.sort(names);
         var fresh = std.StringHashMap(f64).init(alloc);
-        errdefer {
-            // Adopted keys still belong to `last_measurements`.
-            var it = fresh.keyIterator();
-            while (it.next()) |key| {
-                const owned = self.last_measurements.getKey(key.*);
-                if (owned == null or owned.?.ptr != key.ptr) alloc.free(key.*);
-            }
-            fresh.deinit();
-        }
-        try fresh.ensureTotalCapacity(@intCast(@min(values.count(), max_parameters)));
-        // Sorted keys (DST): walking the source ObjectMap in hash order
-        // makes which names survive the max_parameters cap below depend
-        // on insertion/capacity history, not the seed. Sorting first
-        // keeps the lexicographically-first names deterministically.
-        var sorted_keys: std.ArrayList([]const u8) = .empty;
-        defer sorted_keys.deinit(alloc);
-        {
-            var kit = values.iterator();
-            while (kit.next()) |entry| try sorted_keys.append(alloc, entry.key_ptr.*);
-        }
-        sort_strings.sort(sorted_keys.items);
-        for (sorted_keys.items) |key| {
-            const lookup = values.get(key) orelse continue;
-            const value: f64 = switch (lookup) {
+        errdefer freeKeys(alloc, &fresh);
+        try fresh.ensureTotalCapacity(@intCast(@min(names.len, max_parameters)));
+        for (names) |name| {
+            if (fresh.count() >= max_parameters) break;
+            const value: f64 = switch (values.get(name).?) {
                 .float => |v| v,
                 .integer => |v| @floatFromInt(v),
                 else => continue,
             };
             if (!std.math.isFinite(value)) continue;
-            if (fresh.count() >= max_parameters) break;
-            if (same_alloc) {
-                if (self.last_measurements.getKey(key)) |existing| {
-                    fresh.putAssumeCapacity(existing, value);
-                    continue;
-                }
-            }
-            if (!self.history.contains(key) and self.history.count() >= max_parameters) continue;
-            const dup_key = try alloc.dupe(u8, key);
-            errdefer alloc.free(dup_key);
-            fresh.putAssumeCapacity(dup_key, value);
+            if (!self.history.contains(name) and self.history.count() >= max_parameters) continue;
+            fresh.putAssumeCapacity(try alloc.dupe(u8, name), value);
         }
-        // Success: free old keys not adopted into fresh, then swap.
-        if (same_alloc) {
-            var old = self.last_measurements.iterator();
-            while (old.next()) |old_entry| {
-                if (fresh.contains(old_entry.key_ptr.*)) continue;
-                alloc.free(old_entry.key_ptr.*);
-            }
-            self.last_measurements.deinit();
-        } else {
-            freeKeys(alloc, &self.last_measurements);
-        }
+        freeKeys(alloc, &self.last_measurements);
         self.last_measurements = fresh;
     }
 
@@ -295,30 +239,22 @@ pub const Sensor = struct {
         if (extended) {
             try obj.put(alloc, "parameter_info", .{ .array = if (self.metadata) |m| m.parameters else .init(alloc) });
             var fields: std.json.Array = .init(alloc);
-            if (self.metadata) |metadata| {
-                // Group fields by parameter, each group at its first
-                // occurrence. A seen-set makes the dedup O(n) instead of
-                // rescanning all prior fields per field; the regroup scan
-                // below keeps the original group order and member order.
-                var seen_params: std.StringHashMap(void) = .init(alloc);
-                defer seen_params.deinit();
-                var groups: std.ArrayList([]const u8) = .empty;
-                defer groups.deinit(alloc);
-                for (metadata.fields.items) |field| {
-                    const parameter = field.object.get("parameter").?.string;
-                    if (seen_params.contains(parameter)) continue;
-                    try seen_params.put(parameter, {});
-                    try groups.append(alloc, parameter);
-                }
-                for (groups.items) |parameter| {
-                    for (metadata.fields.items) |member| {
-                        if (std.mem.eql(u8, parameter, member.object.get("parameter").?.string)) try fields.append(member);
-                    }
-                }
+            // Fields of one parameter stand together, at its first field.
+            const all = if (self.metadata) |m| m.fields.items else &.{};
+            for (all, 0..) |field, first| {
+                const seen = for (all[0..first]) |prior| {
+                    if (sameParameter(prior, field)) break true;
+                } else false;
+                if (seen) continue;
+                for (all[first..]) |member| if (sameParameter(field, member)) try fields.append(member);
             }
             try obj.put(alloc, "history_fields", .{ .array = fields });
         }
         return .{ .object = obj };
+    }
+
+    fn sameParameter(a: std.json.Value, b: std.json.Value) bool {
+        return std.mem.eql(u8, a.object.get("parameter").?.string, b.object.get("parameter").?.string);
     }
 
     pub fn getSensorMeasurements(self: *const Sensor, alloc: std.mem.Allocator) !std.json.Value {
@@ -524,13 +460,10 @@ pub const SensorCtx = struct {
             if (self.history_ctx) |history| if (s.metadata) |metadata| if (metadata.fields.items.len > 0) {
                 history.recordSensorValues(metadata.fields.items[0].object.get("provider").?.string, &s.last_measurements);
             };
-            var measurements = s.last_measurements.iterator();
-            while (measurements.next()) |m| {
-                const v = m.value_ptr.*;
-                // Report to history auxiliary fields (provider = sensor id).
-                if (self.history_ctx) |h| {
-                    h.recordAuxValue(s.id, m.key_ptr.*, v);
-                }
+            // `[history_field]` sections name the sensor id as provider.
+            if (self.history_ctx) |history| {
+                var measurements = s.last_measurements.iterator();
+                while (measurements.next()) |m| history.recordAuxValue(s.id, m.key_ptr.*, m.value_ptr.*);
             }
         }
     }
@@ -651,6 +584,15 @@ const testing = std.testing;
 
 const mkParams = jv.parseParams;
 
+/// Set one reading and keep the others, as an MQTT template may.
+fn setMeasurement(s: *Sensor, alloc: std.mem.Allocator, param: []const u8, value: f64) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var values = (try s.lastValues(arena.allocator())).object;
+    try values.put(arena.allocator(), param, .{ .float = value });
+    try s.replaceMeasurements(alloc, values);
+}
+
 fn testCtx(alloc: std.mem.Allocator) SensorCtx {
     return SensorCtx.init(alloc, null);
 }
@@ -671,7 +613,7 @@ test "addSensor: stores sensor with friendly name, topic and store size" {
     try testing.expectEqualStrings("Chamber", s.name);
     try testing.expectEqualStrings("t", s.state_topic.?);
     for (0..5) |i| {
-        try s.setMeasurement(testing.allocator, "v", @floatFromInt(i));
+        try setMeasurement(s, testing.allocator, "v", @floatFromInt(i));
         try s.sampleHistory(testing.allocator);
     }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -706,41 +648,41 @@ test "addSensor: a malformed template fails and adds nothing" {
     try testing.expectEqual(@as(usize, 0), ctx.sensors.count());
 }
 
-test "Sensor.setMeasurement: stores value and history" {
+test "Sensor.replaceMeasurements: stores value and history" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var s = try Sensor.init(a, "s1", .{ .type = "test" });
     defer s.deinit(a);
-    try s.setMeasurement(a, "temperature", 25.5);
+    try setMeasurement(&s, a, "temperature", 25.5);
     try s.sampleHistory(a);
     try testing.expectEqual(@as(f64, 25.5), s.last_measurements.get("temperature").?);
     try testing.expectEqual(@as(usize, 1), s.history.get("temperature").?.len);
 }
 
-test "Sensor.setMeasurement: drops non-finite values and names past the cap" {
+test "Sensor.replaceMeasurements: drops non-finite values and names past the cap" {
     var s = try Sensor.init(testing.allocator, "s1", .{ .type = "test", .store_size = 4 });
     defer s.deinit(testing.allocator);
-    try s.setMeasurement(testing.allocator, "inf", std.math.inf(f64));
+    try setMeasurement(&s, testing.allocator, "inf", std.math.inf(f64));
     try s.sampleHistory(testing.allocator);
-    try s.setMeasurement(testing.allocator, "nan", std.math.nan(f64));
+    try setMeasurement(&s, testing.allocator, "nan", std.math.nan(f64));
     try s.sampleHistory(testing.allocator);
     try testing.expectEqual(@as(usize, 0), s.last_measurements.count());
 
     var name_buf: [16]u8 = undefined;
     for (0..max_parameters + 10) |i| {
-        try s.setMeasurement(testing.allocator, try std.mem.print(&name_buf, "p{d}", .{i}), 1);
+        try setMeasurement(&s, testing.allocator, try std.mem.print(&name_buf, "p{d}", .{i}), 1);
         try s.sampleHistory(testing.allocator);
     }
     try testing.expectEqual(max_parameters, s.history.count());
     try testing.expectEqual(max_parameters, s.last_measurements.count());
     // Known names still update.
-    try s.setMeasurement(testing.allocator, "p0", 2);
+    try setMeasurement(&s, testing.allocator, "p0", 2);
     try s.sampleHistory(testing.allocator);
     try testing.expectEqual(@as(f64, 2), s.last_measurements.get("p0").?);
 }
 
-test "fuzz setMeasurement: arbitrary names, values and store sizes stay bounded" {
+test "fuzz replaceMeasurements: arbitrary names, values and store sizes stay bounded" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             const store_size = smith.valueRangeAtMostWithHash(u8, 1, 8, 0);
@@ -752,7 +694,7 @@ test "fuzz setMeasurement: arbitrary names, values and store sizes stay bounded"
                 smith.bytesWithHash(&name, @intCast(2 + i));
                 var bits: [8]u8 = undefined;
                 smith.bytesWithHash(&bits, 3);
-                try s.setMeasurement(testing.allocator, &name, @bitCast(bits));
+                try setMeasurement(&s, testing.allocator, &name, @bitCast(bits));
                 try s.sampleHistory(testing.allocator);
             }
             try testing.expect(s.history.count() <= max_parameters);
@@ -772,12 +714,12 @@ test "Sensor.hasChanges: detects new measurements" {
     const a = arena.allocator();
     var s = try Sensor.init(a, "s1", .{ .type = "test" });
     defer s.deinit(a);
-    try s.setMeasurement(a, "temp", 20.0);
+    try setMeasurement(&s, a, "temp", 20.0);
     try s.sampleHistory(a);
     try testing.expect(s.hasChanges()); // not yet snapshotted
     try s.snapshotValues(a);
     try testing.expect(!s.hasChanges()); // snapshotted, no new measurements
-    try s.setMeasurement(a, "temp", 21.0);
+    try setMeasurement(&s, a, "temp", 21.0);
     try s.sampleHistory(a);
     try testing.expect(s.hasChanges()); // value changed
 }
@@ -788,9 +730,9 @@ test "Sensor info: correct shape" {
     const a = arena.allocator();
     var s = try Sensor.init(a, "sensor_a", .{ .type = "temperature_sensor" });
     defer s.deinit(a);
-    try s.setMeasurement(a, "temperature", 22.3);
+    try setMeasurement(&s, a, "temperature", 22.3);
     try s.sampleHistory(a);
-    try s.setMeasurement(a, "humidity", 55.0);
+    try setMeasurement(&s, a, "humidity", 55.0);
     try s.sampleHistory(a);
 
     const info = try s.getSensorInfoExtended(a, false);
@@ -809,11 +751,11 @@ test "Sensor.getSensorMeasurements: returns history array" {
     const a = arena.allocator();
     var s = try Sensor.init(a, "s1", .{ .type = "test" });
     defer s.deinit(a);
-    try s.setMeasurement(a, "temp", 10.0);
+    try setMeasurement(&s, a, "temp", 10.0);
     try s.sampleHistory(a);
-    try s.setMeasurement(a, "temp", 11.0);
+    try setMeasurement(&s, a, "temp", 11.0);
     try s.sampleHistory(a);
-    try s.setMeasurement(a, "temp", 12.0);
+    try setMeasurement(&s, a, "temp", 12.0);
     try s.sampleHistory(a);
 
     const m = try s.getSensorMeasurements(a);
@@ -841,7 +783,7 @@ test "handleSensorList: returns sensor info when sensors present" {
     var ctx = testCtx(a);
     defer ctx.deinit();
     const s = try ctx.addSensor("s1", .{ .type = "temp" });
-    try s.setMeasurement(a, "temp", 25.0);
+    try setMeasurement(s, a, "temp", 25.0);
     try s.sampleHistory(a);
     const result = try handleSensorList(@ptrCast(&ctx), .null, a);
     const sensors = result.object.get("sensors").?.object;
@@ -876,7 +818,7 @@ test "handleSensorInfo: returns sensor info for existing sensor" {
     var ctx = testCtx(a);
     defer ctx.deinit();
     const s = try ctx.addSensor("s1", .{ .type = "temp" });
-    try s.setMeasurement(a, "temperature", 30.0);
+    try setMeasurement(s, a, "temperature", 30.0);
     try s.sampleHistory(a);
     const params = try mkParams(a, "{\"sensor\":\"s1\"}");
     const info = try handleSensorInfo(@ptrCast(&ctx), params, a);
@@ -910,9 +852,9 @@ test "handleSensorMeasurements: returns measurement history" {
     var ctx = testCtx(a);
     defer ctx.deinit();
     const s = try ctx.addSensor("s1", .{ .type = "test" });
-    try s.setMeasurement(a, "temp", 10.0);
+    try setMeasurement(s, a, "temp", 10.0);
     try s.sampleHistory(a);
-    try s.setMeasurement(a, "temp", 20.0);
+    try setMeasurement(s, a, "temp", 20.0);
     try s.sampleHistory(a);
     const params = try mkParams(a, "{\"sensor\":\"s1\"}");
     const result = try handleSensorMeasurements(@ptrCast(&ctx), params, a);
@@ -929,7 +871,7 @@ test "emitSensorUpdate: snapshots without notification I/O" {
     var ctx = testCtx(a);
     defer ctx.deinit();
     const s = try ctx.addSensor("s1", .{ .type = "test" });
-    try s.setMeasurement(a, "temp", 25.0);
+    try setMeasurement(s, a, "temp", 25.0);
     try s.sampleHistory(a);
     ctx.emitSensorUpdate(a);
     try testing.expect(!s.hasChanges());
@@ -947,7 +889,7 @@ test "emitSensorUpdate: assembly failure leaves changes pending for retry" {
         var ctx = testCtx(a);
         defer ctx.deinit();
         const s = try ctx.addSensor("s1", .{ .type = "test" });
-        try s.setMeasurement(a, "temp", 25.0);
+        try setMeasurement(s, a, "temp", 25.0);
         try s.sampleHistory(a);
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
         ctx.emitSensorUpdate(failing.allocator());
@@ -1030,7 +972,7 @@ test "fuzz handleSensorList: never panics" {
             var ctx = SensorCtx.init(a, null);
             defer ctx.deinit();
             const s = try ctx.addSensor("s1", .{ .type = "test" });
-            try s.setMeasurement(a, "t", 1.0);
+            try setMeasurement(s, a, "t", 1.0);
             try s.sampleHistory(a);
             var buf: [4]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -1109,45 +1051,7 @@ test "ingestMqttMessage: JSON numeric fields become measurements" {
     try std.testing.expectEqual(@as(usize, 1), s.history.get("temperature").?.len);
 }
 
-test "replaceMeasurements reuses key allocations across repeated MQTT messages" {
-    const alloc = std.testing.allocator;
-    var ctx = testCtx(alloc);
-    defer ctx.deinit();
-    _ = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "env" });
-    const sensor = ctx.findSensor("env").?;
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-    ctx.ingestMqttMessage("env", "{\"temperature\":20,\"humidity\":50}", a);
-    const temp_key = sensor.last_measurements.getKey("temperature").?;
-    const hum_key = sensor.last_measurements.getKey("humidity").?;
-    ctx.ingestMqttMessage("env", "{\"temperature\":21,\"humidity\":51}", a);
-    try testing.expectEqual(temp_key.ptr, sensor.last_measurements.getKey("temperature").?.ptr);
-    try testing.expectEqual(hum_key.ptr, sensor.last_measurements.getKey("humidity").?.ptr);
-    try testing.expectEqual(@as(f64, 21), sensor.last_measurements.get("temperature").?);
-}
-
-test "replaceMeasurements failure preserves previous measurements" {
-    const alloc = std.testing.allocator;
-    var ctx = testCtx(alloc);
-    defer ctx.deinit();
-    _ = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "env" });
-    const sensor = ctx.findSensor("env").?;
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    ctx.ingestMqttMessage("env", "{\"temperature\":20}", arena.allocator());
-    try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
-    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    var values: std.json.ObjectMap = .empty;
-    defer values.deinit(alloc);
-    try values.put(alloc, "humidity", .{ .integer = 50 });
-    // Cross-allocator path: `failing` wraps `alloc` but does not share its
-    // vtable, so this exercises the fresh-keys branch and its rollback.
-    try testing.expectError(error.OutOfMemory, sensor.replaceMeasurements(failing.allocator(), values));
-    try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
-}
-
-test "replaceMeasurements: a failure after adopting a key leaves that key owned once" {
+test "replaceMeasurements: a failure at any allocation keeps the previous measurements" {
     var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
     var ctx = testCtx(failing.allocator());
     defer ctx.deinit();
@@ -1409,10 +1313,10 @@ test "sensors free partial fields and replaced records on allocation failure" {
             var ctx = SensorCtx.init(alloc, &bus);
             defer ctx.deinit();
             const first = try ctx.addSensor("test", .{ .type = "mqtt", .name = "T", .state_topic = "t", .state_response_template = "{ set_result(\"a\", 1) }" });
-            try first.setMeasurement(alloc, "temperature", 20);
+            try setMeasurement(first, alloc, "temperature", 20);
             try first.sampleHistory(alloc);
             try first.snapshotValues(alloc);
-            try first.setMeasurement(alloc, "temperature", 21);
+            try setMeasurement(first, alloc, "temperature", 21);
             try first.sampleHistory(alloc);
             const second = try ctx.addSensor(first.id, .{ .type = first.type_str });
             try std.testing.expectEqualStrings("test", second.id);

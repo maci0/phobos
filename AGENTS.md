@@ -41,7 +41,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 
 - **Allocator lifetime** (main UAF/leak source):
   - never store per-request/per-message arena memory in long-lived structures (maps, caches, `last_value`). Dupe into stable owner (`self.gpa`).
-  - caller owns deep-copy results: `json_value.deepCopy(alloc, v)` → free with `json_value.free(alloc, copy)` (depth-guard untrusted input first; both in `src/json/value.zig`). Sensor allocator trap: `setMeasurement` is tests-only (shipped MQTT path in `sensor.zig` uses `replaceMeasurements(self.gpa, values)`, reusing keys when `alloc` is the map allocator); `snapshotValues` re-dupes with its `alloc` and frees old `last_value` keys with that same `alloc` (`emitSensorUpdate` passes `self.gpa`). Pass the Sensor's stable allocator consistently; `Sensor.deinit` frees that state with it, never twice.
+  - caller owns deep-copy results: `json_value.deepCopy(alloc, v)` → free with `json_value.free(alloc, copy)` (depth-guard untrusted input first; both in `src/json/value.zig`). `Sensor.replaceMeasurements`, `snapshotValues` and `deinit` free the previous keys with the allocator they are given: always pass the owning `SensorCtx.gpa`.
   - free map keys/values with their allocator. Snapshot map aliasing another map's entries → don't `clearRetainingCapacity` (leaks); deep-copy and free, or free entries explicitly.
 
 - **Slices**: `[]const u8`/`[]u8` internally; `[*:0]const u8` only at C boundaries; `std.mem.span()` only there (in shipped code, `sqlite_store.zig` uses it to copy a SQLite column name and bounds another via `[0..key_len]`).

@@ -151,7 +151,7 @@ pub const AuxField = struct {
     }
 
     pub fn record(self: *AuxField, value: f64) void {
-        // Sensor measurements are finite-only (Sensor.setMeasurement drops
+        // Sensor measurements are finite-only (Sensor.replaceMeasurements drops
         // non-finite); enforce the same value invariant here so direct
         // callers cannot poison sums/maxima/totals with NaN/inf, which have
         // no JSON form and would corrupt persisted history.
