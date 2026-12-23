@@ -106,14 +106,11 @@ fn hostPowerArg(arg: []const u8) bool {
 const GitSpawnFn = *const fn (*anyopaque, std.mem.Allocator, []const []const u8) anyerror!void;
 
 /// Production Feather runner. Git argv runs as `git -C <configured repo>`.
-/// `machine.update.client` goes through `handleUpdateClient`. Reboot,
-/// shutdown, and poweroff are refused. A null `git_spawn` runs git only when
+/// `machine.update.client` goes through `handleUpdateClient`. `featherCmd` has
+/// refused reboot, shutdown and poweroff. A null `git_spawn` runs git only when
 /// the update manager has a live io; tests install `git_spawn` and never
 /// spawn git. Apt and pip strings are not executed here.
 fn daemonFeatherRun(app: *App, alloc: std.mem.Allocator, argv: []const []const u8) anyerror!void {
-    for (argv) |arg| {
-        if (hostPowerArg(arg)) return error.Refused;
-    }
     if (argv.len >= 1 and std.mem.eql(u8, argv[0], "machine.update.client")) {
         if (argv.len < 2 or argv[1].len == 0) return error.UpdateFailed;
         var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -128,16 +125,10 @@ fn daemonFeatherRun(app: *App, alloc: std.mem.Allocator, argv: []const []const u
     if (argv.len >= 1 and std.mem.eql(u8, argv[0], "git")) {
         const src = app.update_ctx.findSource(app.feather.update_key) orelse return error.NoCommandRunner;
         if (src.repo_path.len == 0) return error.NoCommandRunner;
-        var full: std.ArrayList([]const u8) = .empty;
-        defer full.deinit(alloc);
-        try full.append(alloc, "git");
-        try full.append(alloc, "-C");
-        try full.append(alloc, src.repo_path);
-        for (argv[1..]) |arg| try full.append(alloc, arg);
         if (app.git_spawn) |spawn| {
-            const sctx = app.git_spawn_ctx orelse return error.NoCommandRunner;
-            try spawn(sctx, alloc, full.items);
-            return;
+            const full = try std.mem.concat(alloc, []const u8, &.{ &.{ "git", "-C", src.repo_path }, argv[1..] });
+            defer alloc.free(full);
+            return spawn(app.git_spawn_ctx orelse return error.NoCommandRunner, alloc, full);
         }
         const io = app.update_ctx.io orelse return error.NoCommandRunner;
         const result = update_manager_component.gitRun(io, alloc, src.repo_path, argv[1..], update_manager_component.git_fetch_timeout_s, app.update_ctx) catch return error.GitFailed;
@@ -346,7 +337,7 @@ fn remoteMethodRequest(alloc: std.mem.Allocator, method: []const u8, params: std
     else for (klippy_remote_methods ++ timelapse_component.internal_methods) |name| {
         if (std.mem.eql(u8, method, name)) break name;
     } else return null;
-    return try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = target, .params = kwargs, .id = 0 }, .{});
+    return try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = target, .params = kwargs }, .{});
 }
 
 fn featherMethod(method: []const u8) bool {
@@ -398,13 +389,13 @@ fn remoteWorker(app: *App, io: std.Io) void {
 
 fn runRemoteCallBounded(app: *App, io: std.Io, req: []u8, permits: *std.Io.Semaphore) void {
     defer permits.post(io);
-    runRemoteCall(app, io, req);
+    runRemoteCall(app, req);
 }
 
 /// Run one queued request and free it. Feather commands run outside Core;
 /// the dispatcher takes Core per handler. Moonraker
 /// logs a failed remote method; Klipper gets no reply.
-fn runRemoteCall(app: *App, _: std.Io, req: []u8) void {
+fn runRemoteCall(app: *App, req: []u8) void {
     defer app.alloc.free(req);
     var arena = std.heap.ArenaAllocator.init(app.alloc);
     defer arena.deinit();
@@ -433,7 +424,8 @@ fn runRemoteCall(app: *App, _: std.Io, req: []u8) void {
         std.log.warn("Klipper remote method failed: {s}: {}", .{ method, err });
         return;
     };
-    if (std.mem.find(u8, out, "\"error\"") != null) std.log.warn("Klipper remote method failed: {s}", .{out});
+    // A request without an id is answered only when it fails.
+    if (out.len != 0) std.log.warn("Klipper remote method failed: {s}", .{out});
 }
 
 const Registry = registry.Registry;
@@ -567,9 +559,8 @@ pub const App = struct {
     datadir: []u8,
     /// `datadir` is the per-instance /tmp fallback; deinit deletes it.
     temp_datadir: bool,
-    /// Moonraker `.moonraker.uuid` (32 hex chars). Owned when `instance_uuid_owned`.
+    /// Moonraker `.moonraker.uuid` (32 hex chars, owned), or empty.
     instance_uuid: []u8 = &.{},
-    instance_uuid_owned: bool = false,
     /// Read off Core by file downloads and uploads. A published array or path
     /// is therefore never freed or rewritten before deinit: `roots_arena` owns
     /// them, the array has room for `max_file_roots`, and a changed path goes
@@ -1769,7 +1760,7 @@ pub const App = struct {
         self.extensions_ctx.deinit();
         self.alloc.destroy(self.extensions_ctx);
         self.roots_arena.deinit();
-        if (self.instance_uuid_owned) self.alloc.free(self.instance_uuid);
+        self.alloc.free(self.instance_uuid);
         self.file_ctx.deinit(); // frees the metadata cache
         self.alloc.destroy(self.file_ctx);
         if (self.update_sources_arena) |*arena| arena.deinit();
@@ -1940,86 +1931,43 @@ pub const App = struct {
     /// Read or create `<datadir>/.moonraker.uuid` and point webcam config uids
     /// at it. Moonraker writes `uuid4().hex` once and keeps that file.
     fn ensureInstanceUuid(self: *App, io: std.Io) void {
-        if (self.instance_uuid.len != 0) {
-            self.webcam_ctx.instance_uuid = self.instance_uuid;
-            return;
+        if (self.instance_uuid.len == 0) self.loadInstanceUuid(io) catch |err|
+            std.log.warn("instance uuid is unavailable: {s}", .{@errorName(err)});
+        self.webcam_ctx.instance_uuid = self.instance_uuid;
+    }
+
+    /// Read `.moonraker.uuid`, or write a new one when it is missing or invalid.
+    fn loadInstanceUuid(self: *App, io: std.Io) !void {
+        const name = ".moonraker.uuid";
+        var dir = try std.Io.Dir.cwd().openDir(io, self.datadir, .{});
+        defer dir.close(io);
+        var hex: [32]u8 = undefined;
+        var raw: [80]u8 = undefined;
+        const text = dir.readFile(io, name, &raw) catch |err| text: {
+            if (err != error.FileNotFound) std.log.warn("instance uuid file read failed: {s}; generating a new one", .{@errorName(err)});
+            break :text "";
+        };
+        if (!webcam_component.canonicalInstanceHex(text, &hex)) {
+            if (text.len != 0) std.log.warn("instance uuid file has invalid content; generating a new one", .{});
+            var bytes: [16]u8 = undefined;
+            try io.randomSecure(&bytes);
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            hex = std.fmt.bytesToHex(bytes, .lower);
+            saveInstanceUuid(io, dir, name, &hex) catch |err|
+                std.log.warn("instance uuid not saved: {s}; it will change on restart", .{@errorName(err)});
         }
-        const path = std.Io.Dir.path.join(self.alloc, &.{ self.datadir, ".moonraker.uuid" }) catch |err| {
-            std.log.warn("instance uuid path allocation failed: {s}", .{@errorName(err)});
-            return;
-        };
-        defer self.alloc.free(path);
-        if (std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .limited(80))) |raw| {
-            defer self.alloc.free(raw);
-            var canon: [32]u8 = undefined;
-            if (webcam_component.canonicalInstanceHex(raw, &canon)) {
-                const owned = self.alloc.dupe(u8, &canon) catch |err| {
-                    std.log.warn("instance uuid allocation failed: {s}", .{@errorName(err)});
-                    return;
-                };
-                self.instance_uuid = owned;
-                self.instance_uuid_owned = true;
-                self.webcam_ctx.instance_uuid = owned;
-                return;
-            }
-            std.log.warn("instance uuid file {s} has invalid content; generating a new one", .{path});
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => std.log.warn("instance uuid file {s} read failed: {s}; generating a new one", .{ path, @errorName(err) }),
-        }
-        var bytes: [16]u8 = undefined;
-        io.randomSecure(&bytes) catch |err| {
-            std.log.warn("instance uuid generation failed: {s}", .{@errorName(err)});
-            return;
-        };
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        const hex = std.fmt.bytesToHex(bytes, .lower);
-        const owned = self.alloc.dupe(u8, &hex) catch |err| {
-            std.log.warn("instance uuid allocation failed: {s}", .{@errorName(err)});
-            return;
-        };
-        self.instance_uuid = owned;
-        self.instance_uuid_owned = true;
-        self.webcam_ctx.instance_uuid = owned;
-        // Publish via createFileAtomic + file sync + dir sync (same
-        // pattern as FileStore.save / usb_ids): a plain createFile on
-        // an existing file and no fsync at all meant a power loss
-        // could leave a missing/empty uuid file and silently mint a
-        // new uuid (and new webcam uids) on the next start.
-        const parent_path = std.Io.Dir.path.dirname(path) orelse ".";
-        var parent_dir = std.Io.Dir.cwd().openDir(io, parent_path, .{}) catch |err| {
-            std.log.warn("instance uuid file {s} open failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
-            return;
-        };
-        defer parent_dir.close(io);
-        var pending = parent_dir.createFileAtomic(io, std.Io.Dir.path.basename(path), .{ .replace = true }) catch |err| {
-            std.log.warn("instance uuid file {s} create failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
-            return;
-        };
+        self.instance_uuid = try self.alloc.dupe(u8, &hex);
+    }
+
+    /// Replace the file durably: a lost uuid would change every webcam uid.
+    fn saveInstanceUuid(io: std.Io, dir: std.Io.Dir, name: []const u8, hex: []const u8) !void {
+        var pending = try dir.createFileAtomic(io, name, .{ .replace = true });
         defer pending.deinit(io);
-        var wbuf: [64]u8 = undefined;
-        var w = pending.file.writer(io, &wbuf);
-        w.interface.writeAll(&hex) catch |err| {
-            std.log.warn("instance uuid file {s} write failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
-            return;
-        };
-        w.interface.flush() catch |err| {
-            std.log.warn("instance uuid file {s} flush failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
-            return;
-        };
-        pending.file.sync(io) catch |err| {
-            std.log.warn("instance uuid file {s} sync failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
-            return;
-        };
-        pending.replace(io) catch |err| {
-            std.log.warn("instance uuid file {s} publish failed: {s}; uuid will change on restart", .{ path, @errorName(err) });
-            return;
-        };
-        dir_sync.syncDir(self.datadir, io) catch |err| {
-            std.log.warn("instance uuid directory sync failed: {s}; uuid may change on restart", .{@errorName(err)});
-            return;
-        };
+        try pending.file.writeStreamingAll(io, hex);
+        try pending.file.sync(io);
+        try pending.replace(io);
+        try dir_sync.syncHandle(dir, io);
     }
 
     /// Bind App pointers only after init returned it to its final address.
@@ -2529,7 +2477,7 @@ test "deinit drains queued remote calls even without a worker" {
     instance.remote_calls = .init(&instance.remote_call_buf);
     const req = (try remoteMethodRequest(alloc, "set_wled", .null)).?;
     try std.testing.expectEqualStrings(
-        \\{"jsonrpc":"2.0","method":"set_wled","params":{},"id":0}
+        \\{"jsonrpc":"2.0","method":"set_wled","params":{}}
     , req);
     try instance.remote_calls.putAll(std.testing.io, &.{req});
     // deinit must free the queued request (a leak here fails the leak check
@@ -2864,7 +2812,7 @@ test "setConfig loads trusted clients, update sources, and feather_updates" {
     app.klippy_ctx.io = io;
     try app.klippy_ctx.dispatchRemoteMethod(io, "feather_request_forge_x_update_status", .{ .object = frame });
     try std.testing.expectEqualStrings("", rec.method);
-    runRemoteCall(&app, io, try app.remote_calls.getOne(io));
+    runRemoteCall(&app, try app.remote_calls.getOne(io));
     try std.testing.expectEqualStrings("feather/update_status", rec.method);
     try std.testing.expectEqualStrings("feather_request_forge_x_update_status", app.klippy_ctx.remote_methods[0]);
     try std.testing.expectEqualStrings("feather_start_forge_x_update", app.klippy_ctx.remote_methods[1]);
@@ -2966,7 +2914,7 @@ test "dispatchFrame: id-less reset uses the daemon runner and does not spawn git
     app.remote_calls = .init(&app.remote_call_buf);
     app.klippy_ctx.io = io;
     try app.klippy_ctx.dispatchFrame(io, payload);
-    runRemoteCall(&app, io, try app.remote_calls.getOne(io));
+    runRemoteCall(&app, try app.remote_calls.getOne(io));
     try std.testing.expectEqual(@as(usize, 2), rec.cmds.items.len);
     try std.testing.expectEqualStrings("git -C /no/such/feather-repo reset --hard HEAD", rec.cmds.items[0]);
     try std.testing.expectEqualStrings("git -C /no/such/feather-repo clean -fd", rec.cmds.items[1]);
@@ -3298,6 +3246,55 @@ test "setConfig refuses invalid file_system_observer and all-invalid trusted_cli
     // A published-but-invalid config retains cfg for teardown (see
     // setParsedConfig contract); the observer kind must stay at its default.
     try std.testing.expectEqual(.inotify, application.file_ctx.observer_kind);
+}
+
+test "the instance uuid is created once and an invalid one is replaced" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    var dir = try std.Io.Dir.cwd().openDir(io, app.datadir, .{});
+    defer dir.close(io);
+    app.ensureInstanceUuid(io);
+    const created = app.instance_uuid;
+    defer alloc.free(created);
+    try std.testing.expectEqual(created.ptr, app.webcam_ctx.instance_uuid.ptr);
+    var buf: [80]u8 = undefined;
+    try std.testing.expectEqualStrings(created, try dir.readFile(io, ".moonraker.uuid", &buf));
+    // The next start reads the file back.
+    app.instance_uuid = &.{};
+    app.ensureInstanceUuid(io);
+    const reread = app.instance_uuid;
+    defer alloc.free(reread);
+    try std.testing.expectEqualStrings(created, reread);
+    app.instance_uuid = &.{};
+    try dir.writeFile(io, .{ .sub_path = ".moonraker.uuid", .data = "not a uuid" });
+    app.ensureInstanceUuid(io);
+    try std.testing.expect(!std.mem.eql(u8, created, app.instance_uuid));
+    try std.testing.expectEqualStrings(app.instance_uuid, try dir.readFile(io, ".moonraker.uuid", &buf));
+}
+
+test "fuzz loadInstanceUuid: any file content yields a uuid" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var app = try testApp(std.testing.allocator, io, &tmp);
+            defer app.deinit(io);
+            var dir = try std.Io.Dir.cwd().openDir(io, app.datadir, .{});
+            defer dir.close(io);
+            var content: [96]u8 = undefined;
+            smith.bytesWithHash(&content, 0);
+            const len = smith.valueRangeAtMostWithHash(u8, 0, content.len, 1);
+            try dir.writeFile(io, .{ .sub_path = ".moonraker.uuid", .data = content[0..len] });
+            try app.loadInstanceUuid(io);
+            for (app.instance_uuid) |c| try std.testing.expect(std.ascii.isHex(c));
+            try std.testing.expectEqual(@as(usize, 32), app.instance_uuid.len);
+        }
+    }.run, .{});
 }
 
 test "setConfig [power] reads pin and protocol URLs without leaking" {
@@ -4473,7 +4470,7 @@ test "Klipper remote methods map to Moonraker's JSON-RPC requests" {
     const power = (try remoteMethodRequest(alloc, "set_device_power", .{ .object = params })).?;
     defer alloc.free(power);
     try std.testing.expectEqualStrings(
-        \\{"jsonrpc":"2.0","method":"set_device_power","params":{"device":"psu","state":"TRUE"},"id":0}
+        \\{"jsonrpc":"2.0","method":"set_device_power","params":{"device":"psu","state":"TRUE"}}
     , power);
     // power.py ignores unknown states; unknown methods are dropped.
     try params.put(alloc, "state", .{ .string = "blink" });
@@ -4482,7 +4479,7 @@ test "Klipper remote methods map to Moonraker's JSON-RPC requests" {
     const mqtt = (try remoteMethodRequest(alloc, "publish_mqtt_topic", .null)).?;
     defer alloc.free(mqtt);
     try std.testing.expectEqualStrings(
-        \\{"jsonrpc":"2.0","method":"server.mqtt.publish_mqtt_topic","params":{},"id":0}
+        \\{"jsonrpc":"2.0","method":"server.mqtt.publish_mqtt_topic","params":{}}
     , mqtt);
     params.clearRetainingCapacity();
     try params.put(alloc, "name", .{ .string = "desk" });
@@ -4953,7 +4950,7 @@ test "queued files reach power and remote power preserves force through the disp
     instance.job_state_ctx.active.store(true, .release);
     const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"device\":\"psu\",\"state\":true,\"force\":true}", .{});
     const request = (try remoteMethodRequest(instance.alloc, "set_device_power", params)).?;
-    runRemoteCall(&instance, aio, request);
+    runRemoteCall(&instance, request);
     try std.testing.expectEqualStrings("on", instance.power_ctx.findDevice("psu").?.state);
     const blocked_root = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"jsonrpc":"2.0","method":"set_device_power","params":{"device":"psu","state":false,"force":true},"id":2}
@@ -5046,7 +5043,7 @@ test "internal PanelDue beep and power restart use registered daemon targets" {
     const a = req_arena.allocator();
     const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"frequency\":440,\"duration\":0.25}", .{});
     const req = (try remoteMethodRequest(server.app.alloc, "paneldue_beep", params)).?;
-    runRemoteCall(server.app, server.io, req);
+    runRemoteCall(server.app, req);
     var queued: [1][]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try server.app.paneldue.output.get(server.io, &queued, 0));
     const beep = queued[0];
