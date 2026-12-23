@@ -20,11 +20,8 @@ pub const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
 pub const SQLITE_OPEN_CREATE: c_int = 0x00000004;
 pub const SQLITE_OPEN_FULLMUTEX: c_int = 0x00010000;
 
-// Special destructor sentinel for bind_* (value must be copied). It is the C
-// `(sqlite3_destructor_type)-1` sentinel — never actually called — typed as an
-// opaque pointer (alignment 1) so the -1 address is valid on every target (a
-// fn-pointer type would require an aligned address and fail to compile on ARM).
-pub const SQLITE_TRANSIENT: ?*const anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
+/// bind_* destructor: the value outlives the binding, so SQLite need not copy it.
+pub const SQLITE_STATIC: ?*const anyopaque = null;
 
 pub extern "c" fn sqlite3_initialize() c_int;
 pub extern "c" fn sqlite3_open_v2(filename: [*:0]const u8, ppDb: *?*sqlite3, flags: c_int, zVfs: ?[*:0]const u8) c_int;
