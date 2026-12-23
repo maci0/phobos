@@ -16,7 +16,7 @@
 //!
 //!     {"jsonrpc":"2.0","method":"notify_klippy_ready"}
 //!
-//! `emit` takes the FULL method name (already including the `notify_` prefix —
+//! `emit` takes the FULL method name (already including the `notify_` prefix,
 //! see `names` below) and a `params` value that must be a JSON array (matching
 //! Moonraker's `data` tuple). A `.null` params is treated as "no payload" and
 //! the `params` key is omitted, exactly like Moonraker's falsy-`data` check.
@@ -94,7 +94,7 @@ pub const all_names = blk: {
 /// Build the JSON-RPC notification wire bytes for `method` + `params`.
 ///
 /// `params` must be a JSON array value (Moonraker's `data` tuple); when it is
-/// `.null` (or an empty array — matching Python's falsy check) the `params` key
+/// `.null` (or an empty array, matching Python's falsy check) the `params` key
 /// is omitted entirely. Returns owned bytes allocated with `alloc`.
 pub fn buildFrame(
     alloc: std.mem.Allocator,

@@ -163,7 +163,7 @@ pub fn handleList(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) 
         const conns = self.bus.?.conns;
         // agents is an ArrayHashMap (insertion order, not hash order);
         // sort ids so the reply list is identical for any connect order
-        // that reaches the same set — a seeded replay must not diverge.
+        // that reaches the same set: a seeded replay must not diverge.
         const ids = try alloc.dupe(u64, self.agents.values());
         defer alloc.free(ids);
         std.mem.sort(u64, ids, {}, std.sort.asc(u64));

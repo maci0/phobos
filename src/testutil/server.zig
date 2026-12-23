@@ -122,7 +122,7 @@ pub const TestServer = struct {
 
     app: *app_mod.App,
     srv: *http_transport.Server,
-    /// Pointer into app.conns — exposed as a field for compatibility with
+    /// Pointer into app.conns, exposed as a field for compatibility with
     /// ws_client tests that inspect connection state directly.
     conns: *connections_mod.Connections,
 
@@ -723,7 +723,7 @@ test "database: GET /server/database/list returns namespaces and backups" {
     try std.testing.expect(result.get("backups").? == .array);
 }
 
-test "database: POST item then GET it back — value round-trips" {
+test "database: POST item then GET it back, value round-trips" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);
     defer ts.stop();
@@ -1089,7 +1089,7 @@ test "sensor: GET /server/sensors/measurements returns empty object (no sensors)
     try std.testing.expect(result == .object);
 }
 
-// --- Authorization (access.*) integration tests — full socket → auth path ---
+// --- Authorization (access.*) integration tests: full socket → auth path ---
 
 test "access: GET /access/info is reachable without auth and has the shape" {
     const alloc = std.testing.allocator;
@@ -1240,7 +1240,7 @@ test "access: POST /access/api_key regenerates the key" {
 }
 
 // ---------------------------------------------------------------------------
-// File manager (server.files.*) integration tests — full socket path on a
+// File manager (server.files.*) integration tests: full socket path on a
 // per-instance temp datadir.
 // ---------------------------------------------------------------------------
 
@@ -1326,7 +1326,7 @@ test "files: zip creates an archive and emits its create_file notification" {
     defer alloc.free(download);
     // Destination size must equal the served archive length (not just >0),
     // and the archive must contain exactly the one requested entry with the
-    // uploaded bytes — a wrong-entry/wrong-content zip passed len checks.
+    // uploaded bytes: a wrong-entry/wrong-content zip passed len checks.
     try std.testing.expectEqual(@as(i64, @intCast(download.len)), dest.get("size").?.integer);
     try std.testing.expectEqualSlices(u8, &std.zip.local_file_header_sig, download[0..4]);
     {
@@ -1768,7 +1768,7 @@ test "files: path escape attempt is rejected (403/400 error envelope)" {
     try std.testing.expect(std.mem.find(u8, body, "root:") == null);
 }
 
-// --- Machine (machine.* + machine.proc_stats) integration tests — full socket path. ---
+// --- Machine (machine.* + machine.proc_stats) integration tests: full socket path. ---
 
 test "machine: GET /machine/system_info returns full system_info shape with real cpu/distro" {
     const alloc = std.testing.allocator;
@@ -2030,7 +2030,7 @@ test "machine: GET /machine/peripherals/* return correct list shapes" {
     try std.testing.expect(cp.value.object.get("result").?.object.get("can_uuids").? == .array);
 }
 
-// --- Update manager (machine.update.*) integration tests — full socket path. ---
+// --- Update manager (machine.update.*) integration tests: full socket path. ---
 
 test "update: GET /machine/update/status returns version_info with configured sources" {
     const alloc = std.testing.allocator;
@@ -2415,7 +2415,7 @@ test "td1: POST /machine/td1/reboot without serial returns error envelope" {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Printer (printer.*) integration tests — full socket path. With no Klippy
+// Printer (printer.*) integration tests: full socket path. With no Klippy
 // connection every printer endpoint returns Moonraker's 503 disconnected error.
 // ---------------------------------------------------------------------------
 
@@ -2603,7 +2603,7 @@ test "printer: with Klippy sim, print.start returns success" {
     defer alloc.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
-    // No error — the request was forwarded to Klippy successfully.
+    // No error: the request was forwarded to Klippy successfully.
     try std.testing.expect(p.value.object.get("error") == null);
     try std.testing.expectEqualStrings("ok", p.value.object.get("result").?.string);
 }

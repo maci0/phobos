@@ -53,7 +53,7 @@ pub const SysfsGpio = struct {
 };
 
 // ===========================================================================
-// Tests — against a temp directory simulating an exported pin.
+// Tests against a temp directory simulating an exported pin.
 // ===========================================================================
 
 const tmp_path = @import("../testutil/tmp_path.zig");

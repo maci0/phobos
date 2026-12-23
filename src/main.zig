@@ -828,7 +828,7 @@ fn isBrokenPipeExit(mode: CliMode, stdout_is_pipe: bool, err: anyerror) bool {
 
 /// Whether stdout is a named pipe. Only used on the error path, where the
 /// threaded backend's `File.stat` would panic in Debug on a closed stdout
-/// (EBADF is a programmer bug to it) — and a closed stdout is exactly the
+/// (EBADF is a programmer bug to it), and a closed stdout is exactly the
 /// WriteFailed case that must stay exit 1. Any failure conservatively
 /// answers false. `std.c` is the same typed-libc surface
 /// `transport/listener.zig` already uses for socket options std.Io cannot
@@ -1013,7 +1013,7 @@ const StartupConfig = struct {
 /// Extract host/port from an already-parsed ConfigParser.
 /// Testable without filesystem access (pair with parseString).
 /// Fail-fast: a present-but-invalid host/port is a startup error, never a
-/// silent fallback to the default bind — the operator believes the typo'd
+/// silent fallback to the default bind: the operator believes the typo'd
 /// port is in effect while clients connect (or fail) elsewhere.
 pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8, default_port: u16) !struct { []const u8, u16 } {
     const host = cfg.get("server", "host") orelse default_host;

@@ -163,12 +163,12 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.ServiceNotInstalled => .{ .bad_request, try alloc.print("Service '{s}' not installed", .{paramStr(params, "service")}) },
         // A service action whose provider command exited nonzero (systemctl /
         // supervisorctl / simple script) is an upstream failure, like
-        // GitFailed/DeviceRequestFailed — the request was well formed.
+        // GitFailed/DeviceRequestFailed: the request was well formed.
         error.CommandFailed => .{ .bad_gateway, "Service command failed" },
         // Update shell / service-restart / zip-deploy failures are upstream
         // failures like GitFailed (502), not malformed requests. A zip
         // source that is a git checkout is refused before any network
-        // work (update_net GitDirectory) — a conflict with current state.
+        // work (update_net GitDirectory): a conflict with current state.
         error.ShellFailed => .{ .bad_gateway, "Shell command failed" },
         error.GitDirectory => .{ .conflict, "Destination is a git checkout" },
         error.UnsafeArchivePath => .{ .bad_gateway, "Unsafe archive path in release" },
@@ -179,7 +179,7 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.UnsafePersistentFile => .{ .bad_gateway, "Unsafe persistent file in release" },
         // Bounded command output (machine runCmd.StreamTooLong) and a spoolman
         // upstream that drops the connection mid-flight are upstream faults,
-        // like the mapped upstream timeouts — never a generic 500.
+        // like the mapped upstream timeouts, never a generic 500.
         error.StreamTooLong => .{ .bad_gateway, "Upstream output too large" },
         error.ConnectionResetByPeer => .{ .bad_gateway, "Upstream connection reset by peer" },
         error.BrokenPipe => .{ .bad_gateway, "Upstream connection broken" },
@@ -200,7 +200,7 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.FileDoesNotExist => .{ .bad_request, "File does not exist" },
         // Forge-X packaged G-code upload (gcode_3mf.zig extract, reached via
         // the multipart upload path): every failure here is caused by the
-        // bytes the client sent — a non-numeric/zero `plateindex`, a plate
+        // bytes the client sent: a non-numeric/zero `plateindex`, a plate
         // that is not in the archive, several plates with no selection, a
         // linked/special entry, a corrupt zip/MD5, or an archive over the
         // size/entry bound. ArchiveTooLarge is 413 like the upload handler's
@@ -261,7 +261,7 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         // reach errorReply directly (timelapse render/settings/backup,
         // database backup paths, sensor/power/wled lookups, cancelled
         // upstream waits): 409 like Conflict/PrinterBusy/PreflightRejected,
-        // 400 like InvalidParams, or 408 for a cancelled wait — never
+        // 400 like InvalidParams, or 408 for a cancelled wait, never
         // a generic 500 for a client mistake. Timelapse internals that are
         // not the client's bytes (camera/ffmpeg) stay 502.
         error.PrinterNotIdle, error.PathAlreadyExists, error.UploadChanged => .{ .conflict, "Conflict" },
@@ -586,7 +586,7 @@ pub const Dispatcher = struct {
             .object => |obj| return (try self.processObject(caller, obj, alloc)) orelse alloc.dupe(u8, &.{}),
             .array => |items| {
                 // An empty batch is an invalid request, like a non-object
-                // batch item below — never a silent empty reply the client
+                // batch item below, never a silent empty reply the client
                 // cannot distinguish from a notification-only batch gap.
                 if (items.items.len == 0) return invalidRequest(alloc, caller, .null, "empty batch");
                 var out: std.Io.Writer.Allocating = .init(alloc);
@@ -1175,7 +1175,7 @@ test "requests follow Moonraker's JsonRPC.process_object order" {
         defer alloc.free(resp);
         try std.testing.expectEqual(@as(usize, 0), resp.len);
     }
-    // An empty batch is invalid, like a non-object batch item — not silent.
+    // An empty batch is invalid, like a non-object batch item, not silent.
     {
         const resp = try d.handle("[]", alloc);
         defer alloc.free(resp);
@@ -1294,7 +1294,7 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.not_found, (try errorReply(error.WsOnlyMethod, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.service_unavailable, (try errorReply(error.NoCommandRunner, .null, a)).status);
     // Duplicate-resource creation conflicts with current state (409), like
-    // PreflightRejected/PrinterBusy — not a malformed-request 400.
+    // PreflightRejected/PrinterBusy, not a malformed-request 400.
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.UserExists, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentDuplicate, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentMethodDuplicate, .null, a)).status);

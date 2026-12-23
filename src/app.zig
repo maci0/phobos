@@ -802,7 +802,7 @@ pub const App = struct {
 
         // Mark any jobs left "in_progress" from a previous run as interrupted.
         history_ctx.markInterruptedJobs() catch |err|
-            std.log.warn("failed to mark interrupted jobs on startup: {} — stale 'in_progress' jobs may remain", .{err});
+            std.log.warn("failed to mark interrupted jobs on startup: {}; stale 'in_progress' jobs may remain", .{err});
 
         // --- Announcements context ---
         const announcements_ctx = try alloc.create(AnnouncementsCtx);
@@ -963,7 +963,7 @@ pub const App = struct {
         errdefer alloc.destroy(td1_ctx);
         td1_ctx.* = Td1Ctx.init(alloc, aio);
 
-        // --- Printer context (printer.* — Klippy-disconnected stubs) ---
+        // --- Printer context (printer.*, proxied to Klippy) ---
         const printer_ctx = try alloc.create(PrinterCtx);
         errdefer alloc.destroy(printer_ctx);
         printer_ctx.* = .{};
@@ -1382,7 +1382,7 @@ pub const App = struct {
             const td: f64 = try optional(cfg.getFloat("job_queue", "job_transition_delay")) orelse 0.01;
             // getFloat already rejects non-finite text, but a negative
             // present value parses fine and setTransitionConfig would
-            // silently clamp it to 0 — the operator's delay never applies.
+            // silently clamp it to 0: the operator's delay never applies.
             // Fail fast like other bounded keys; absent keeps Moonraker's
             // 0.01 s default (the value `server.config` reports).
             if (td < 0 or !std.math.isFinite(td)) return error.InvalidValue;
@@ -3903,7 +3903,7 @@ test "initWithStoreTmp: relative TMPDIR falls back to /tmp scratch datadir" {
 
 test "initWithStore: relative data_path is rejected at startup" {
     const alloc = std.testing.allocator;
-    // A relative -d would resolve against an unpredictable cwd — fail-fast.
+    // A relative -d would resolve against an unpredictable cwd: fail fast.
     try std.testing.expectError(error.InvalidDataPath, App.initWithStore(alloc, .sqlite, std.testing.io, null, "relative/datadir"));
 }
 
@@ -3916,7 +3916,7 @@ test "initWithStore: nested absolute data_path is created (mkdir -p)" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(root);
-    // Parent does not exist yet — ensureDirPathRaw must create the whole chain,
+    // Parent does not exist yet: ensureDirPathRaw must create the whole chain,
     // and each gcodes/config/logs root under it (mkdirChecked). If any step
     // failed, initWithStore would return an error rather than reach here.
     const dp = try std.Io.Dir.path.join(alloc, &.{ root, "a", "b", "c" });
@@ -4111,7 +4111,7 @@ test "App.init: dispatcher has exactly the expected methods" {
         // TD-1 (machine.td1.*)
         "machine.td1.data",
         "machine.td1.reboot",
-        // Printer (printer.* — Klippy-proxied)
+        // Printer (printer.*, proxied to Klippy)
         "printer.print.start",
         "printer.print.pause",
         "printer.print.resume",
@@ -4569,7 +4569,7 @@ test "remote worker teardown drains pending calls under canceled lock contention
     teardown.await(io);
     // The teardown ran App.deinit on its thread; it must have completed and
     // freed the pending call (owned allocator reports no leaks at scope exit)
-    // before this test returns — without awaiting it, deinit could race the
+    // before this test returns: without awaiting it, deinit could race the
     // deferred `owned.deinit` assert and app teardown below.
     try std.testing.expect(!live);
 }

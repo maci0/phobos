@@ -22,8 +22,8 @@
 //! dynamically registering these only when Klippy connects (as Moonraker does
 //! via `_request_endpoints`), phobos registers them STATICALLY so they always
 //! appear in the API surface; each handler proxies the request to Klippy when
-//! connected, and returns Moonraker's exact disconnected error — a 503
-//! `ServerError` "Klippy Host not connected" — only when Klippy is absent or
+//! connected, and returns Moonraker's exact disconnected error (a 503
+//! `ServerError` "Klippy Host not connected") only when Klippy is absent or
 //! disconnected.
 //!
 //! Disconnected-error surfacing:
@@ -31,7 +31,7 @@
 //!     (AuthorizedRequestHandler.write_error: {"code": status, "message": reason}).
 //!   * JSON-RPC → {"error":{"code":503,"message":"Klippy Host not connected"}}
 //!     (JsonRPC.execute_method maps ServerError.status_code verbatim unless it is
-//!     404 → -32601 or 401 → -32602; 503 stays 503 — common.py:846-852).
+//!     404 → -32601 or 401 → -32602; 503 stays 503, common.py:846-852).
 //!
 //! When Klippy is down the handlers return `error.KlippyDisconnected`, which the
 //! transports map to the 503 shape above (see transport/http.zig / jsonrpc.zig).

@@ -38,7 +38,7 @@ pub const ApiDef = struct {
     is_remote: bool = false,
     /// Force verb-prefixed JSON-RPC names even for a single-verb registration.
     /// Use when one HTTP path is split across separate registrations per verb
-    /// (different handlers) but Moonraker treats it as multi-verb — e.g.
+    /// (different handlers) but Moonraker treats it as multi-verb, e.g.
     /// `/server/files/directory` → `server.files.get_directory`/`post_`/`delete_`.
     multi_verb: bool = false,
     /// Read-only handler that touches no Core-protected state: both transports run
@@ -87,8 +87,7 @@ pub fn deriveMethodName(
 }
 
 /// Derive the dotted JSON-RPC method name at COMPTIME into a static string that
-/// lives in `.rodata` — eliminating the ~150 per-endpoint heap dupes (and the
-/// name_pool ArrayList) that previously held the names for the process lifetime.
+/// lives in `.rodata`, so registration allocates no names.
 /// The Dispatcher requires stable-lifetime keys; a comptime literal trivially
 /// satisfies that.
 fn deriveNameConst(comptime path: []const u8, comptime verb: RequestType, comptime multi: bool) []const u8 {
@@ -109,7 +108,7 @@ pub const Registry = struct {
     /// path → route index per verb, so `lookup` is O(1) instead of
     /// a linear scan of every route on each HTTP request. Values are indices into
     /// `routes.items` (stable across ArrayList reallocation, unlike pointers).
-    /// Keys are the comptime-literal `def.path` strings — stable, no dup needed.
+    /// Keys are the comptime-literal `def.path` strings: stable, no dup needed.
     path_index: std.StringHashMapUnmanaged(VerbSlots) = .empty,
 
     const VerbSlots = std.EnumArray(RequestType, ?u32);

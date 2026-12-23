@@ -9,7 +9,7 @@
 //!   noted here. The response shape is faithful.
 //!
 //! server.logs.rollover (loghelper.py _handle_log_rollover):
-//!   Optional param: application (str) — "moonraker" or "klipper"
+//!   Optional param: application (str): "moonraker" or "klipper"
 //!   Response: {"rolled_over": [...], "failed": {...}}
 //!   phobos has no log file and no Klipper service unit, so each requested
 //!   application fails with Moonraker's text for that case.
@@ -20,7 +20,7 @@ const jv = @import("../json/value.zig");
 
 const Registry = registry.Registry;
 
-// --- Context (stateless — both handlers are stubs) ---
+// --- Context (stateless: both handlers are stubs) ---
 
 pub const ServerMiscCtx = struct {};
 
@@ -68,14 +68,14 @@ pub fn handleLogsRollover(_: *anyopaque, params: std.json.Value, alloc: std.mem.
 pub fn registerServerMisc(reg: *Registry, ctx: *ServerMiscCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    // POST /server/restart — single verb → "server.restart"
+    // POST /server/restart: single verb → "server.restart"
     try reg.registerEndpoint(
         .{ .path = "/server/restart", .methods = &.{.POST} },
         c,
         handleRestart,
     );
 
-    // POST /server/logs/rollover — single verb → "server.logs.rollover"
+    // POST /server/logs/rollover: single verb → "server.logs.rollover"
     try reg.registerEndpoint(
         .{ .path = "/server/logs/rollover", .methods = &.{.POST} },
         c,

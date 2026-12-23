@@ -86,7 +86,7 @@ pub const ServerInfo = struct {
     directory_count: u8 = 0,
     /// Guards the runtime-mutated fields (klippy_connected, klippy_state) so the
     /// off-Core `server.info` handler reads a consistent snapshot while the Klippy
-    /// reader updates them. A small leaf lock — not the global Core lock.
+    /// reader updates them. A small leaf lock, not the global Core lock.
     state_mutex: std.Io.Mutex = .init,
 
     pub fn ctx(self: *ServerInfo) *anyopaque {
@@ -307,7 +307,7 @@ fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
     }
     {
         var sec: std.json.ObjectMap = .empty;
-        // Moonraker's data_store.py defaults — UIs read these as the history
+        // Moonraker's data_store.py defaults. UIs read these as the history
         // window length. Reporting 0 makes Mainsail's tempHistory size 0, which
         // empties its chart series and crashes its init (Object.keys on it).
         try sec.put(alloc, "gcode_store_size", .{ .integer = 1000 });
@@ -393,7 +393,7 @@ fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
 fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std.json.Value) !std.json.Value {
     return switch (default_val) {
         .bool => .{ .bool = config_backend.parseBool(s) orelse {
-            std.log.warn("cannot coerce '{s}' to boolean — keeping string", .{s});
+            std.log.warn("cannot coerce '{s}' to boolean; keeping string", .{s});
             return .{ .string = try alloc.dupe(u8, s) };
         } },
         .integer => blk: {
@@ -401,7 +401,7 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             var buf: [256]u8 = undefined;
             const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
             break :blk .{ .integer = std.fmt.parseInt(i64, ascii, 10) catch |e| {
-                std.log.warn("cannot coerce '{s}' to integer: {} — keeping string", .{ s, e });
+                std.log.warn("cannot coerce '{s}' to integer: {}; keeping string", .{ s, e });
                 return .{ .string = try alloc.dupe(u8, s) };
             } };
         },
@@ -410,7 +410,7 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
             var buf: [512]u8 = undefined;
             const ascii = if (s.len <= buf.len) (unicode_case.asciiDigits(s, &buf) orelse s) else s;
             break :blk .{ .float = std.fmt.parseFloat(f64, ascii) catch |e| {
-                std.log.warn("cannot coerce '{s}' to float: {} — keeping string", .{ s, e });
+                std.log.warn("cannot coerce '{s}' to float: {}; keeping string", .{ s, e });
                 return .{ .string = try alloc.dupe(u8, s) };
             } };
         },

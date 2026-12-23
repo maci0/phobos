@@ -59,8 +59,8 @@ pub const Connection = struct {
     need_auth: std.atomic.Value(bool) = .init(false),
     /// Client address, borrowed from the transport for the session.
     remote_ip: ?[]const u8 = null,
-    /// Per-connection write mutex. EVERY write to this connection's WebSocket —
-    /// JSON-RPC responses from the read loop AND notifications from the emitter —
+    /// Per-connection write mutex. EVERY write to this connection's WebSocket,
+    /// JSON-RPC responses from the read loop AND notifications from the emitter,
     /// must be held while writing, so frames never interleave. Reads are
     /// unaffected (std.http WS uses separate input/output buffers).
     write_mutex: Io.Mutex = .init,
