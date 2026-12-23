@@ -43,6 +43,9 @@ divergence and untracked `.py`/`.c`/`.cpp` files add anomalies and clear
 `pristine`. `rollback_version` comes from the stored rollback state; the remaining
 fields stay as cached.
 
+While an update, rollback or refresh runs, a status request returns the last
+payload with the current `busy` flag instead of waiting for the end.
+
 An absolute path that is missing on the host is read from the same path under
 `/data/.mod/.forge-x`. Forge-X names `/root/www` and `/root/guppyscreen` from
 inside that chroot, and a host-started daemon does not see them. A path that

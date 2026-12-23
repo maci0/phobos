@@ -93,6 +93,11 @@ pub const UpdateCtx = struct {
     /// releasing this mutex.
     commands: std.Io.Mutex = .init,
     last_status_refresh: ?std.Io.Clock.Timestamp = null,
+    /// The last status payload as JSON, owned by `gpa`. Answers status requests
+    /// while an update or refresh holds `commands`. Null until the first status
+    /// and after a mutation.
+    status_text: ?[]u8 = null,
+    status_mutex: std.Io.Mutex = .init,
     /// Tracks whether an update or recovery is currently in progress.
     busy: std.atomic.Value(bool) = .init(false),
     /// Startup environment without inherited Git repository/config overrides.
@@ -241,6 +246,7 @@ pub const UpdateCtx = struct {
         self.stopAutoRefresh();
         if (self.git_failure) |bytes| self.gpa.free(bytes);
         self.git_failure = null;
+        self.keepStatus(null);
         if (self.git_environment) |*environment| environment.deinit();
         self.git_environment = null;
     }
@@ -252,6 +258,32 @@ pub const UpdateCtx = struct {
         defer self.failure_mutex.unlock(self.clock_io);
         if (self.git_failure) |bytes| self.gpa.free(bytes);
         self.git_failure = null;
+    }
+
+    /// End what `beginMutation` started. The kept status is out of date now.
+    pub fn endMutation(self: *UpdateCtx) void {
+        self.keepStatus(null);
+        self.busy.store(false, .release);
+    }
+
+    /// Replace the kept status text. Takes ownership of `text`.
+    fn keepStatus(self: *UpdateCtx, text: ?[]u8) void {
+        self.status_mutex.lockUncancelable(self.clock_io);
+        defer self.status_mutex.unlock(self.clock_io);
+        if (self.status_text) |old| self.gpa.free(old);
+        self.status_text = text;
+    }
+
+    /// The kept status with the current `busy`, or null when there is none.
+    fn keptStatus(self: *UpdateCtx, alloc: std.mem.Allocator) !?std.json.Value {
+        const text = blk: {
+            self.status_mutex.lockUncancelable(self.clock_io);
+            defer self.status_mutex.unlock(self.clock_io);
+            break :blk try alloc.dupe(u8, self.status_text orelse return null);
+        };
+        var status = try std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{});
+        try status.object.put(alloc, "busy", .{ .bool = self.busy.load(.monotonic) });
+        return status;
     }
 
     pub fn copyGitFailure(self: *UpdateCtx, alloc: std.mem.Allocator) !?[]u8 {
@@ -973,7 +1005,9 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
     try out.put(alloc, "github_limit_reset_time", rateValue(rate.reset));
     try out.put(alloc, "version_info", .{ .object = version_info });
     try out.put(alloc, "busy", .{ .bool = ctx.busy.load(.monotonic) });
-    return .{ .object = out };
+    const payload: std.json.Value = .{ .object = out };
+    ctx.keepStatus(std.json.Stringify.valueAlloc(ctx.gpa, payload, .{}) catch null);
+    return payload;
 }
 
 // --- Notification emission ---
@@ -1049,12 +1083,17 @@ fn nextProcId(ctx: *UpdateCtx) u32 {
 /// `git fetch origin --prune` for each git_repo source with a live repo_path
 /// before building the payload, so remote tracking refs are up-to-date. Also
 /// emits `notify_update_refreshed` so subscribers see the refresh completion.
+/// A running update or refresh can take minutes, so a request that meets one
+/// gets the last payload.
 pub fn handleStatus(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     const requested_refresh = (try webreq.optional(bool, params, "refresh")) orelse false;
     var refresh = false;
     const payload = blk: {
-        try ctx.commands.lock(ctx.clock_io);
+        if (!ctx.commands.tryLock()) {
+            if (try ctx.keptStatus(alloc)) |kept| return kept;
+            try ctx.commands.lock(ctx.clock_io);
+        }
         defer ctx.commands.unlock(ctx.clock_io);
         const recent = if (ctx.last_status_refresh) |last| last.untilNow(ctx.clock_io).raw.toSeconds() < status_refresh_interval_s else false;
         refresh = requested_refresh and !ctx.busy.load(.acquire) and !ctx.isPrinting() and !recent;
@@ -1145,7 +1184,7 @@ fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerro
     if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
-    defer ctx.busy.store(false, .release);
+    defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Updating {s}...", .{app});
     updateSource(ctx, alloc, src) catch |err| {
@@ -1512,7 +1551,7 @@ fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Va
     }
     const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
-    defer ctx.busy.store(false, .release);
+    defer ctx.endMutation();
 
     notifyLine(ctx, alloc, "full", proc_id, false, "Preparing full software update...", .{});
     for (ctx.sources) |src| {
@@ -1553,7 +1592,7 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 
     const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
-    defer ctx.busy.store(false, .release);
+    defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Recovering {s}...", .{app});
     // Git runs only when io and a repo path are set. Unit tests leave io null.
@@ -1633,7 +1672,7 @@ pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
 
     const proc_id = nextProcId(ctx);
     try ctx.beginMutation();
-    defer ctx.busy.store(false, .release);
+    defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Rolling Back {s}...", .{app});
     const done = rollbackSource(ctx, alloc, src) catch |err| {
@@ -1730,6 +1769,7 @@ test "sourcesFromConfig status shape: version_info mirrors configured sources" {
     defer sources_arena.deinit();
     const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg);
     var ctx = UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = sources, .bus = null, .io = null };
+    defer ctx.deinit();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const status = try handleStatus(@ptrCast(&ctx), .null, arena.allocator());
@@ -1806,6 +1846,7 @@ test "update caches persist dotted and plain source names separately across reop
         .{ .name = "foo", .type = .web },
     };
     var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .store = db.dataStore() };
+    defer ctx.deinit();
     try saveNetCache(&ctx, a, sources[0], .{ .version = "dot.remote", .url = "http://127.0.0.1/dot.zip", .size = 42 }, "dot.current");
     try saveNetCache(&ctx, a, sources[1], .{ .version = "plain.remote", .url = "http://127.0.0.1/plain.zip", .size = 24 }, "plain.current");
     db.deinit();
@@ -1898,6 +1939,7 @@ test "status reads persistent git and web versions without refreshing" {
         .{ .name = "fluidd", .type = .web, .owner = "fluidd-core", .repo_name = "fluidd" },
     };
     var ctx = UpdateCtx{ .clock_io = std.testing.io, .gpa = testing.allocator, .sources = &sources, .store = store, .bus = null };
+    defer ctx.deinit();
     const result = try handleStatus(&ctx, .null, a);
     const info = result.object.get("version_info").?.object;
     const git = info.get("forge-x").?.object;
@@ -1939,6 +1981,7 @@ test "status reports the live repository over a stale cached git record" {
     ));
     const sources = [_]Source{.{ .name = "forge-x", .type = .git_repo, .owner = "DrA1ex", .repo_name = "ff5m", .repo_path = repo.path, .branch = "main" }};
     var ctx = UpdateCtx{ .clock_io = io, .gpa = testing.allocator, .sources = &sources, .store = store, .bus = null, .io = io };
+    defer ctx.deinit();
     const result = try handleStatus(&ctx, .null, a);
     const git = result.object.get("version_info").?.object.get("forge-x").?.object;
     try testing.expectEqualStrings(head, git.get("current_hash").?.string);
@@ -2306,6 +2349,7 @@ test "update refused while printing (U1): 503-mapped error, allowed otherwise" {
     const a = arena.allocator();
     var dummy: u8 = 0;
     var ctx = testCtx();
+    defer ctx.deinit();
     var sink: u8 = 0;
     ctx.shell = okShell;
     ctx.shell_ctx = &sink;
@@ -2330,6 +2374,7 @@ test "update refused while printing (U1): 503-mapped error, allowed otherwise" {
 
 test "isPrinting: false without a wired check" {
     var ctx = testCtx();
+    defer ctx.deinit();
     try testing.expect(!ctx.isPrinting());
 }
 
@@ -2338,6 +2383,7 @@ test "fuzz isPrinting: never crashes regardless of flag" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             var dummy: u8 = 0;
             var ctx = testCtx();
+            defer ctx.deinit();
             const wired = smith.valueWithHash(bool, 0);
             if (wired) {
                 ctx.printing_check = testPrintingCheck;
@@ -2416,6 +2462,44 @@ test "buildWebStatus: a channel web clients do not have falls back to stable" {
     }
 }
 
+test "status answers from the last payload while an update holds the command lock" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = testCtx();
+    defer ctx.deinit();
+    const first = try handleStatus(&ctx, .null, arena.allocator());
+    try testing.expect(!first.object.get("busy").?.bool);
+    {
+        try ctx.beginMutation();
+        defer ctx.endMutation();
+        try testing.expect(ctx.commands.tryLock());
+        defer ctx.commands.unlock(testing.io);
+        const during = try handleStatus(&ctx, .null, arena.allocator());
+        try testing.expect(during.object.get("busy").?.bool);
+        try testing.expectEqual(first.object.get("version_info").?.object.count(), during.object.get("version_info").?.object.count());
+    }
+    try testing.expectEqual(null, try ctx.keptStatus(arena.allocator()));
+}
+
+test "fuzz the kept status returns the payload it was given with the current busy flag" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var ctx = testCtx();
+            defer ctx.deinit();
+            var bytes: [9]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const name = try arena.allocator().print("{x}", .{bytes[1..]});
+            ctx.keepStatus(try testing.allocator.print("{{\"version_info\":{{\"{s}\":{{}}}},\"busy\":false}}", .{name}));
+            ctx.busy.store(bytes[0] & 1 != 0, .release);
+            const kept = (try ctx.keptStatus(arena.allocator())).?;
+            try testing.expectEqual(bytes[0] & 1 != 0, kept.object.get("busy").?.bool);
+            try testing.expect(kept.object.get("version_info").?.object.contains(name));
+        }
+    }.run, .{});
+}
+
 test "startWorkers puts back a web client whose update was interrupted" {
     var temp = testing.tmpDir(.{});
     defer temp.cleanup();
@@ -2465,6 +2549,7 @@ test "buildStatusPayload: stored rate-limit values surface as integers" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     ctx.github_rate_limit = 60;
     ctx.github_requests_remaining = 42;
     ctx.github_limit_reset_time = 1893456000;
@@ -2480,6 +2565,7 @@ test "buildStatusPayload: version_info has all sources + rate-limit keys" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     const v = try buildStatusPayload(&ctx, a);
     const o = v.object;
     try testing.expect(o.get("github_rate_limit").? == .null);
@@ -2520,6 +2606,7 @@ test "storeRateLimit/loadRateLimit: concurrent stores never tear the triple" {
             }
         }
     };
+    defer ctx.deinit();
     var torn = std.atomic.Value(bool).init(false);
     const workers = 4;
     const per_worker = 250;
@@ -2536,6 +2623,7 @@ test "handleStatus: returns payload, refresh=false no error" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     const v = try handleStatus(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("git_repo", v.object.get("version_info").?.object.get("klipper").?.object.get("detected_type").?.string);
     try testing.expectEqual(false, v.object.get("busy").?.bool);
@@ -2550,6 +2638,7 @@ test "handleRefresh: all sources returns payload" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     const v = try handleRefresh(@ptrCast(&ctx), .null, a);
     try testing.expect(v.object.get("version_info").?.object.get("moonraker") != null);
 }
@@ -2559,6 +2648,7 @@ test "handleRefresh: named source ok; unknown source InvalidParams" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     const v = try handleRefresh(@ptrCast(&ctx), try objParams(a, "{\"name\":\"klipper\"}"), a);
     try testing.expect(v.object.get("version_info") != null);
     try testing.expectError(error.InvalidParams, handleRefresh(@ptrCast(&ctx), try objParams(a, "{\"name\":\"nope\"}"), a));
@@ -2584,6 +2674,7 @@ test "handleUpdateMoonraker/Klipper: return ok ack; system needs a package provi
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     try testing.expectEqualStrings("ok", (try handleUpdateMoonraker(@ptrCast(&ctx), .null, a)).string);
     try testing.expectEqualStrings("ok", (try handleUpdateKlipper(@ptrCast(&ctx), .null, a)).string);
     try testing.expectError(error.NoPackageProvider, handleUpdateSystem(@ptrCast(&ctx), .null, a));
@@ -2595,6 +2686,7 @@ test "handleUpdateSystem: runs apt-get update then apt-get upgrade" {
     const a = arena.allocator();
     var log = CmdLog{};
     var ctx = testCtx();
+    defer ctx.deinit();
     ctx.shell = CmdLog.run;
     ctx.shell_ctx = &log;
     try testing.expectEqualStrings("ok", (try handleUpdateSystem(@ptrCast(&ctx), .null, a)).string);
@@ -2616,6 +2708,7 @@ test "git update with requirements runs pip install -r" {
     }};
     var log = CmdLog{};
     var ctx = testCtx();
+    defer ctx.deinit();
     ctx.sources = &sources;
     ctx.shell = CmdLog.run;
     ctx.shell_ctx = &log;
@@ -2641,6 +2734,7 @@ test "handleUpdateClient: name=source ok; no name → full update ok" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     var sink: u8 = 0;
     ctx.shell = okShell;
     ctx.shell_ctx = &sink;
@@ -2654,6 +2748,7 @@ test "handleFull: returns ok ack" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     var sink: u8 = 0;
     ctx.shell = okShell;
     ctx.shell_ctx = &sink;
@@ -2667,6 +2762,7 @@ test "handleRecover: git source ok; system source InvalidParams; missing name" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     try testing.expectEqualStrings("ok", (try handleRecover(@ptrCast(&ctx), try objParams(a, "{\"name\":\"klipper\"}"), a)).string);
     // system is not a git repo
     try testing.expectError(error.InvalidParams, handleRecover(@ptrCast(&ctx), try objParams(a, "{\"name\":\"system\"}"), a));
@@ -2683,6 +2779,7 @@ test "handleRecover: zip sources recover only under Forge-X, from the release AP
     const sources = [_]Source{.{ .name = "guppyscreen", .type = .zip, .owner = "owner", .repo_name = "project", .repo_path = "/no/such/guppy" }};
     // Nothing listens on port 1, so the release lookup fails before touching the path.
     var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io, .github_api_base = "http://127.0.0.1:1" };
+    defer ctx.deinit();
     const params = try objParams(a, "{\"name\":\"guppyscreen\"}");
     try testing.expectError(error.InvalidParams, handleRecover(@ptrCast(&ctx), params, a));
     ctx.compatibility = .forge_x;
@@ -2694,6 +2791,7 @@ test "handleRollback: known source ok; unknown NotFound; non-git InvalidParams" 
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     try testing.expectEqualStrings("ok", (try handleRollback(@ptrCast(&ctx), try objParams(a, "{\"name\":\"moonraker\"}"), a)).string);
     try testing.expectError(error.NotFound, handleRollback(@ptrCast(&ctx), try objParams(a, "{\"name\":\"ghost\"}"), a));
     try testing.expectError(error.InvalidParams, handleRollback(@ptrCast(&ctx), .null, a));
@@ -2722,6 +2820,7 @@ test "request booleans accept bools and strings and reject integers" {
     defer arena.deinit();
     const a = arena.allocator();
     var ctx = testCtx();
+    defer ctx.deinit();
     try testing.expect(((try webreq.optional(bool, try objParams(a, "{\"x\":true}"), "x")) orelse false));
     try testing.expect(((try webreq.optional(bool, try objParams(a, "{\"x\":\"true\"}"), "x")) orelse false));
     try testing.expectError(error.InvalidParams, handleStatus(&ctx, try objParams(a, "{\"refresh\":1}"), a));
@@ -2737,6 +2836,7 @@ test "registerUpdateManager: wires expected routes and JSON-RPC methods" {
     defer reg.deinit();
 
     var ctx = testCtx();
+    defer ctx.deinit();
     try registerUpdateManager(&reg, &ctx);
 
     try testing.expect(reg.lookup(.GET, "/machine/update/status") != null);
@@ -3216,6 +3316,7 @@ test "handleRefresh: fetches sources from a local repository" {
         .{ .name = "moonraker", .type = .git_repo, .owner = "test", .repo_name = "test", .repo_path = repo.path, .branch = "main" },
     };
     var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = std.heap.smp_allocator, .sources = &test_sources, .bus = null, .io = io };
+    defer ctx.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3258,6 +3359,7 @@ test "handleStatus: refresh=true fetches before building payload" {
         .{ .name = "moonraker", .type = .git_repo, .owner = "test", .repo_name = "test", .repo_path = repo.path, .branch = "main" },
     };
     var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = std.heap.smp_allocator, .sources = &test_sources, .bus = null, .io = io };
+    defer ctx.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3285,6 +3387,7 @@ test "refresh refuses busy and printing states and status refresh is throttled" 
             }
         }.check,
     };
+    defer ctx.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -3325,6 +3428,7 @@ test "update dispatcher runs commands outside Core and serializes the operation"
     };
     var core: Core = .init();
     var ctx = testCtx();
+    defer ctx.deinit();
     var runner: Runner = .{ .ctx = &ctx, .core = &core };
     ctx.shell = Runner.run;
     ctx.shell_ctx = &runner;
@@ -3577,6 +3681,7 @@ test "source services parse explicit choices and disabled defaults" {
     defer arena_state.deinit();
     const sources = try sourcesFromConfig(arena_state.allocator(), &cfg);
     var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = sources, .bus = null };
+    defer ctx.deinit();
     try testing.expectEqualStrings("moonraker-2", ctx.findSource("moonraker-2").?.managed_services[0]);
     try testing.expectEqual(@as(usize, 0), ctx.findSource("disabled").?.managed_services.len);
     try testing.expectEqual(@as(usize, 2), ctx.findSource("client").?.managed_services.len);
@@ -3599,6 +3704,7 @@ test "fuzz service restart callbacks propagate failures without a command lock" 
                 }
             };
             var ctx = testCtx();
+            defer ctx.deinit();
             var runner: Runner = .{ .fail = smith.value(bool), .ctx = &ctx };
             ctx.restart_service = Runner.run;
             ctx.service_ctx = &runner;
@@ -3615,6 +3721,7 @@ test "fuzz update operation admission retains the current busy owner" {
         fn check(_: void, smith: *testing.Smith) !void {
             const already_busy = smith.value(bool);
             var ctx = testCtx();
+            defer ctx.deinit();
             ctx.busy.store(already_busy, .release);
             if (already_busy) {
                 try testing.expectError(error.UpdateBusy, ctx.beginMutation());
@@ -3637,6 +3744,7 @@ test "fuzz_status: arbitrary params never crash handleStatus, always payload" {
             defer arena.deinit();
             const a = arena.allocator();
             var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &default_sources, .bus = null, .io = null };
+            defer ctx.deinit();
             const refresh = (buf[0] & 1) == 0;
             const params: std.json.Value = if (refresh) .{ .bool = true } else .null;
             const v = try handleStatus(@ptrCast(&ctx), params, a);
@@ -3655,6 +3763,7 @@ test "fuzz_handlers: arbitrary name params never crash update/recover/rollback" 
             defer arena.deinit();
             const a = arena.allocator();
             var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &default_sources, .bus = null, .io = null };
+            defer ctx.deinit();
 
             // Build a random-ish name from a safe alphabet.
             const alphabet = "abcklmnopr_";
@@ -3685,6 +3794,7 @@ test "fuzz_handlers_update_full_system: never crash on update_moonraker/klipper/
             defer arena.deinit();
             const a = arena.allocator();
             var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &default_sources, .bus = null, .io = null };
+            defer ctx.deinit();
 
             _ = handleUpdateMoonraker(@ptrCast(&ctx), .null, a) catch {};
             _ = handleUpdateKlipper(@ptrCast(&ctx), .null, a) catch {};
@@ -3900,6 +4010,7 @@ test "refresh with a name fetches only that source" {
         .{ .name = "second", .type = .git_repo, .repo_path = second.path, .branch = "main" },
     };
     var ctx: UpdateCtx = .{ .clock_io = io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = io };
+    defer ctx.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4029,6 +4140,7 @@ test "fuzz buildStatusPayload: never panics with any source set" {
             const sources: []const Source = all[start..end];
 
             var ctx = UpdateCtx{ .clock_io = std.testing.io, .gpa = a, .sources = sources, .bus = null, .io = null, .busy = .init(buf[2] % 2 == 0) };
+            defer ctx.deinit();
             const payload = try buildStatusPayload(&ctx, a);
 
             try testing.expect(payload.object.get("version_info") != null);
@@ -4068,6 +4180,7 @@ test "fuzz nextProcId: monotonic, never wraps" {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
             const n = smith.valueRangeLessThanWithHash(i64, 1, 100, 0);
             var ctx = testCtx();
+            defer ctx.deinit();
             var last: i64 = nextProcId(&ctx) -| 1; // ~monotonic baseline
             for (0..@as(usize, @intCast(n))) |_| {
                 const curr = nextProcId(&ctx);
@@ -4084,7 +4197,9 @@ test "nextProcId: fresh contexts replay identical ids (DST)" {
     // runs emitted different notify_update_response bytes. Each fresh
     // context must start its own sequence at 1.
     var a = testCtx();
+    defer a.deinit();
     var b = testCtx();
+    defer b.deinit();
     // Burn ids on an unrelated context first: a global counter would shift b.
     for (0..5) |_| _ = nextProcId(&a);
     try testing.expectEqual(@as(u32, 1), nextProcId(&b));
@@ -4094,6 +4209,7 @@ test "nextProcId: fresh contexts replay identical ids (DST)" {
 
 test "tickAutoRefresh: disabled and out of window do not refresh" {
     var ctx = testCtx();
+    defer ctx.deinit();
     ctx.io = null;
     try testing.expect(!ctx.tickAutoRefresh(2));
 

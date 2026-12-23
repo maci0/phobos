@@ -255,7 +255,7 @@ pub fn resetResponse(self: *FeatherCtx, alloc: std.mem.Allocator, token: i64) !s
     if (!self.printerIdle()) return failState(alloc, token, "Printer is not safely idle");
     const updates = self.updates orelse return failState(alloc, token, "Moonraker update status is unavailable");
     updates.beginMutation() catch return failState(alloc, token, "Moonraker update manager is busy");
-    defer updates.busy.store(false, .release);
+    defer updates.endMutation();
     try updates.commands.lock(updates.clock_io);
     defer updates.commands.unlock(updates.clock_io);
     if (updates.isPrinting()) return failState(alloc, token, "Printer is not safely idle");
@@ -573,6 +573,7 @@ test "dispatchRemoteMethod: reset runs git through the runner before reset_compl
         rec.states.deinit(alloc);
     }
     var updates = update_manager.UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = &update_manager.default_sources, .bus = null, .io = null };
+    defer updates.deinit();
     var feather = FeatherCtx{
         .updates = &updates,
         .idle = idleYes,
@@ -624,6 +625,7 @@ test "dispatchRemoteMethod: idle refusal does not run git" {
         rec.states.deinit(alloc);
     }
     var updates = update_manager.UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = &update_manager.default_sources, .bus = null, .io = null };
+    defer updates.deinit();
     var feather = FeatherCtx{
         .updates = &updates,
         .cmd = Recorder.cmd,
@@ -680,6 +682,7 @@ test "dispatchRemoteMethod: update calls machine.update.client before complete" 
         .pinned_repo_detected = true,
     }};
     var updates = update_manager.UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = &sources, .bus = null, .io = null };
+    defer updates.deinit();
     var feather = FeatherCtx{
         .update_key = "forge-x",
         .updates = &updates,
@@ -726,6 +729,7 @@ test "dispatchFrame: id-less feather reset reaches onKlippyMethod" {
         rec.states.deinit(alloc);
     }
     var updates = update_manager.UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = &update_manager.default_sources, .bus = null, .io = null };
+    defer updates.deinit();
     var feather = FeatherCtx{
         .updates = &updates,
         .idle = idleYes,
@@ -775,6 +779,7 @@ test "dispatchRemoteMethod: no runner does not report reset_complete" {
         rec.cmds.deinit(alloc);
     }
     var updates = update_manager.UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = &update_manager.default_sources, .bus = null, .io = null };
+    defer updates.deinit();
     var feather = FeatherCtx{
         .updates = &updates,
         .idle = idleYes,
@@ -828,6 +833,7 @@ test "Feather reset keeps both commands inside one update operation" {
         }
     };
     var updates: update_manager.UpdateCtx = .{ .clock_io = std.testing.io, .gpa = std.testing.allocator, .sources = &.{}, .bus = null };
+    defer updates.deinit();
     var runner: Runner = .{ .updates = &updates };
     var feather: FeatherCtx = .{ .updates = &updates, .idle = idleYes, .idle_ctx = &runner, .cmd = Runner.run, .cmd_ctx = &runner };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
