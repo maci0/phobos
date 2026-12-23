@@ -968,28 +968,38 @@ pub const SqliteStore = struct {
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return Error.BackendError;
     }
 
-    /// Read Moonraker's `job_totals` table (provider `history`) into the
-    /// `{totals: {job_totals, auxiliary_totals}}` shape phobos expects.
+    /// The `history_totals` records phobos would hold for a migrated
+    /// `job_totals` table: `totals` with the job fields and `aux_totals` with
+    /// one `{provider, field, maximum, total}` per auxiliary field.
     fn totalsFromTable(self: *SqliteStore, arena: std.mem.Allocator) Error!json.Value {
-        if (!try self.hasTable("job_totals")) return .{ .object = .empty };
-        var jt: json.ObjectMap = .empty;
-        const stmt = try self.cachedStmt(&self.job_totals_stmt, "SELECT field, maximum, total FROM job_totals WHERE provider='history'");
+        var records: json.ObjectMap = .empty;
+        if (!try self.hasTable("job_totals")) return .{ .object = records };
+        const stmt = try self.cachedStmt(&self.job_totals_stmt, "SELECT provider, field, maximum, total FROM job_totals");
         defer resetStmt(stmt);
+        var job: json.ObjectMap = .empty;
+        var aux: json.Array = .init(arena);
         var rc = c.sqlite3_step(stmt);
         while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
-            const field = colTextRaw(stmt, 0) orelse continue;
-            // longest_* track a maximum; the rest are running totals.
-            const is_max = std.mem.startsWith(u8, field, "longest");
-            const v = if (is_max) c.sqlite3_column_double(stmt, 1) else c.sqlite3_column_double(stmt, 2);
-            try jt.put(arena, try arena.dupe(u8, field), .{ .float = v });
+            const provider = colTextRaw(stmt, 0) orelse continue;
+            const field = try arena.dupe(u8, colTextRaw(stmt, 1) orelse continue);
+            const maximum = colFloat(stmt, 2);
+            const total = colFloat(stmt, 3);
+            if (std.mem.eql(u8, provider, "history")) {
+                // As Moonraker reads its rows: a field has one or the other.
+                try job.put(arena, field, .{ .float = maximum orelse total orelse 0 });
+                continue;
+            }
+            var item: json.ObjectMap = .empty;
+            try item.put(arena, "provider", .{ .string = try arena.dupe(u8, provider) });
+            try item.put(arena, "field", .{ .string = field });
+            try item.put(arena, "maximum", if (maximum) |v| .{ .float = v } else .null);
+            try item.put(arena, "total", if (total) |v| .{ .float = v } else .null);
+            try aux.append(.{ .object = item });
         }
         if (rc != c.SQLITE_DONE) return Error.BackendError;
-        if (jt.count() == 0) return .{ .object = .empty };
-        // phobos stores the `totals` key as the FLAT job_totals fields;
-        // handleTotals wraps them under "job_totals" itself.
-        var top: json.ObjectMap = .empty;
-        try top.put(arena, "totals", .{ .object = jt });
-        return .{ .object = top };
+        if (job.count() > 0) try records.put(arena, "totals", .{ .object = job });
+        if (aux.items.len > 0) try records.put(arena, "aux_totals", .{ .array = aux });
+        return .{ .object = records };
     }
 
     /// Largest job id across the KV records and the migrated table, without
@@ -1690,6 +1700,9 @@ fn colTextRaw(stmt: *c.sqlite3_stmt, idx: c_int) ?[]const u8 {
     const t = c.sqlite3_column_text(stmt, idx) orelse return null;
     return t[0..n];
 }
+fn colFloat(stmt: *c.sqlite3_stmt, idx: c_int) ?f64 {
+    return if (c.sqlite3_column_type(stmt, idx) == c.SQLITE_NULL) null else c.sqlite3_column_double(stmt, idx);
+}
 /// Parse a JSON-text column into a Value, or `default` if NULL/empty/invalid.
 fn colJson(arena: std.mem.Allocator, stmt: *c.sqlite3_stmt, idx: c_int, default: json.Value) Error!json.Value {
     const t = c.sqlite3_column_text(stmt, idx) orelse return default;
@@ -1717,7 +1730,7 @@ fn mapJobRow(arena: std.mem.Allocator, stmt: *c.sqlite3_stmt) Error!?MappedJob {
     job.putAssumeCapacity("status", .{ .string = try colText(arena, stmt, 3) });
     job.putAssumeCapacity("user", .{ .string = try colText(arena, stmt, 1) });
     job.putAssumeCapacity("start_time", .{ .float = c.sqlite3_column_double(stmt, 4) });
-    job.putAssumeCapacity("end_time", if (c.sqlite3_column_type(stmt, 5) == c.SQLITE_NULL) .null else .{ .float = c.sqlite3_column_double(stmt, 5) });
+    job.putAssumeCapacity("end_time", if (colFloat(stmt, 5)) |end| .{ .float = end } else .null);
     job.putAssumeCapacity("print_duration", .{ .float = c.sqlite3_column_double(stmt, 6) });
     job.putAssumeCapacity("total_duration", .{ .float = c.sqlite3_column_double(stmt, 7) });
     job.putAssumeCapacity("filament_used", .{ .float = c.sqlite3_column_double(stmt, 8) });
@@ -2679,7 +2692,8 @@ test "SqliteStore: migrated totals stay visible and mutations preserve other fie
     );
     try s.insertItem(a, "history_totals", "note", .{ .string = "keep" });
     const all = (try s.getNamespace(a, "history_totals")).object;
-    try testing.expectEqual(@as(usize, 2), all.count());
+    try testing.expectEqual(@as(usize, 3), all.count());
+    try testing.expectEqualStrings("reading", all.get("aux_totals").?.array.items[0].object.get("field").?.string);
     try testing.expectEqual(@as(f64, 10), all.get("totals").?.object.get("total_time").?.float);
     try s.insertItem(a, "history_totals", "totals.total_jobs", .{ .integer = 11 });
     try s.updateItem(a, "history_totals", "totals.total_time", .{ .integer = 20 });
@@ -2693,7 +2707,7 @@ test "SqliteStore: migrated totals stay visible and mutations preserve other fie
     _ = try s.deleteItem(a, "history_totals", "totals.total_time");
     try testing.expect((try s.getItem(a, "history_totals", "totals")) == null);
     const remaining = (try s.getNamespace(a, "history_totals")).object;
-    try testing.expectEqual(@as(usize, 1), remaining.count());
+    try testing.expect(remaining.get("totals") == null);
     try testing.expectEqualStrings("keep", remaining.get("note").?.string);
     const stmt = try s.prepare("SELECT total FROM job_totals WHERE provider='other'");
     defer _ = c.sqlite3_finalize(stmt);

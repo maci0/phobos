@@ -109,12 +109,12 @@ pub const AuxField = struct {
     collected: ?*[max_collected_values]f64 = null,
     collected_count: usize = 0,
     total_maximum: f64 = 0,
-    has_totals_value: bool = false,
-    /// Whether `total` was seeded by a finished job (min/max strategies).
-    /// `0` is a legitimate value, never a sentinel: seeding must not
-    /// depend on it, or a first job at 0 is overwritten by any later job
-    /// and negative-only maxima report 0.
-    total_seeded: bool = false,
+    /// Whether a finished job went into the totals. Zero is a valid extreme,
+    /// so an unseeded total must not take part in a comparison.
+    seeded: bool = false,
+    /// Whether the totals are reported: after the first finished job, a reset,
+    /// or with totals stored earlier.
+    reported: bool = false,
     // Per-job accumulators (reset at job start):
     has_value: bool = false,
     count: u64 = 0,
@@ -209,30 +209,30 @@ pub const AuxField = struct {
     /// Fold this job's value into the cross-job total (sum, or max for the
     /// max strategy).
     pub fn accumulateTotal(self: *AuxField) void {
+        if (self.strategy == .collect) return;
+        const sensor = self.options.sensor_config;
+        if (!self.has_value and (self.strategy == .basic or (!sensor and (self.strategy == .maximum or self.strategy == .minimum)))) return;
         const v = self.jobValue();
-        if (self.options.sensor_config) {
-            if (self.strategy != .collect) {
-                if (self.strategy == .basic and !self.has_value) return;
-                if (self.options.report_total and std.math.isFinite(v)) self.total += v;
-                if (self.options.report_maximum) self.total_maximum = if (self.has_totals_value) @max(self.total_maximum, v) else v;
-                self.has_totals_value = true;
-            }
-            return;
-        }
-        switch (self.strategy) {
-            .maximum, .minimum => {
-                if (!self.has_value) return;
-                const wins = !self.total_seeded or
-                    (if (self.strategy == .maximum) v > self.total else v < self.total);
-                if (wins) {
-                    self.total = v;
-                    self.total_seeded = true;
-                }
-            },
-            else => if (std.math.isFinite(v)) {
-                self.total += v;
-            },
-        }
+        if (!sensor and (self.strategy == .maximum or self.strategy == .minimum)) {
+            if (!self.seeded or (if (self.strategy == .maximum) v > self.total else v < self.total)) self.total = v;
+        } else if (std.math.isFinite(v)) self.total += v;
+        self.total_maximum = if (self.seeded) @max(self.total_maximum, v) else v;
+        self.seeded = true;
+        self.reported = true;
+    }
+
+    /// Moonraker reports totals of numeric fields that ask for one.
+    fn hasTotals(self: *const AuxField) bool {
+        return self.reported and self.strategy != .collect and (self.options.report_total or self.options.report_maximum);
+    }
+
+    fn totals(self: *const AuxField, alloc: std.mem.Allocator) !std.json.Value {
+        var o: std.json.ObjectMap = .empty;
+        try o.put(alloc, "provider", .{ .string = self.provider });
+        try o.put(alloc, "field", .{ .string = self.name });
+        try o.put(alloc, "maximum", if (self.options.report_maximum) .{ .float = auxRounded(self.total_maximum, self.options.precision) } else .null);
+        try o.put(alloc, "total", if (self.options.report_total) .{ .float = auxRounded(self.total, self.options.precision) } else .null);
+        return .{ .object = o };
     }
 };
 
@@ -425,28 +425,57 @@ pub const HistoryCtx = struct {
     /// Build the `auxiliary_totals` array across all registered fields.
     pub fn buildAuxTotals(self: *HistoryCtx, alloc: std.mem.Allocator) !std.json.Array {
         var arr: std.json.Array = .init(alloc);
-        for (self.aux_fields.items) |*f| {
-            if (f.strategy == .collect or (f.options.sensor_config and !f.options.report_total and !f.options.report_maximum)) continue;
-            if (f.options.sensor_config and f.strategy == .basic and !f.has_value and !f.has_totals_value) continue;
-            var o: std.json.ObjectMap = .empty;
-            try o.put(alloc, "provider", .{ .string = f.provider });
-            try o.put(alloc, if (f.options.sensor_config) "field" else "name", .{ .string = f.name });
-            try o.put(alloc, "total", if (f.options.report_total) .{ .float = auxRounded(f.total, f.options.precision) } else .null);
-            if (f.options.sensor_config) try o.put(alloc, "maximum", if (f.options.report_maximum) .{ .float = auxRounded(f.total_maximum, f.options.precision) } else .null);
-            try o.put(alloc, "units", if (f.units) |u| .{ .string = u } else .null);
-            try arr.append(.{ .object = o });
-        }
+        for (self.aux_fields.items) |*f| if (f.hasTotals()) try arr.append(try f.totals(alloc));
         return arr;
+    }
+
+    /// Store the auxiliary totals, keeping those of fields that are not
+    /// configured now.
+    fn saveAuxTotals(self: *HistoryCtx, a: std.mem.Allocator) !void {
+        var arr: std.json.Array = .init(a);
+        for (self.aux_fields.items) |*f| if (f.seeded and f.hasTotals()) try arr.append(try f.totals(a));
+        if (arr.items.len == 0) return;
+        const stored = (try self.store.getItem(a, ns_totals, aux_totals_key)) orelse .null;
+        if (stored == .array) for (stored.array.items) |item| {
+            if (item == .object and self.findAuxField(item.object) == null) try arr.append(item);
+        };
+        try self.store.insertItem(a, ns_totals, aux_totals_key, .{ .array = arr });
+    }
+
+    fn findAuxField(self: *HistoryCtx, total: std.json.ObjectMap) ?*AuxField {
+        const provider = total.get("provider") orelse return null;
+        const name = total.get("field") orelse return null;
+        if (provider != .string or name != .string) return null;
+        for (self.aux_fields.items) |*f| {
+            if (std.mem.eql(u8, f.provider, provider.string) and std.mem.eql(u8, f.name, name.string)) return f;
+        }
+        return null;
+    }
+
+    /// Continue the stored totals. Call once the configuration has registered
+    /// the auxiliary fields.
+    pub fn restoreAuxTotals(self: *HistoryCtx) !void {
+        if (self.aux_fields.items.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const stored = (try self.store.getItem(arena.allocator(), ns_totals, aux_totals_key)) orelse return;
+        if (stored != .array) return;
+        for (stored.array.items) |item| {
+            if (item != .object) continue;
+            const f = self.findAuxField(item.object) orelse continue;
+            f.total = statNumber(item.object, "total") orelse 0;
+            f.total_maximum = statNumber(item.object, "maximum") orelse 0;
+            f.seeded = true;
+            f.reported = true;
+        }
     }
 
     fn resetAuxTotals(self: *HistoryCtx) void {
         for (self.aux_fields.items) |*f| {
             f.total = 0;
             f.total_maximum = 0;
-            // Not seeded: a zeroed sentinel left via has_totals_value=true
-            // would win @max over a first negative maximum after a reset.
-            f.has_totals_value = false;
-            f.total_seeded = false;
+            f.seeded = false;
+            f.reported = f.strategy != .basic or f.has_value;
         }
     }
 
@@ -551,6 +580,8 @@ pub const HistoryCtx = struct {
         self.accumulateAux();
         self.addToTotals(a, job.*) catch |err|
             std.log.warn("history totals update failed: {}", .{err});
+        self.saveAuxTotals(a) catch |err|
+            std.log.warn("history auxiliary totals update failed: {}", .{err});
         self.emitJob(a, "finished", record);
         self.clearCurrentJob();
     }
@@ -678,6 +709,8 @@ pub const HistoryCtx = struct {
 pub const ns_history: [:0]const u8 = "history";
 pub const ns_totals: [:0]const u8 = "history_totals";
 pub const totals_key = "totals";
+/// Array of `{provider, field, maximum, total}`, one per auxiliary field.
+const aux_totals_key = "aux_totals";
 /// Moonraker's metadata namespace. Holds the last job of each printed file.
 const ns_file_metadata: [:0]const u8 = "gcode_metadata";
 
@@ -994,6 +1027,7 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "last_totals", last_totals);
     try obj.put(alloc, "last_auxiliary_totals", .{ .array = last_aux });
+    try c.store.insertItem(alloc, ns_totals, aux_totals_key, .{ .array = .init(alloc) });
     try saveTotals(c, alloc, new_totals);
     c.resetAuxTotals();
     return .{ .object = obj };
@@ -1279,7 +1313,7 @@ test "sensor history maximum starts from the first completed value even when neg
     defer hctx.aux_fields.deinit(testing.allocator);
     hctx.resetAuxTotals();
     field = hctx.aux_fields.items[0];
-    try testing.expect(!field.has_totals_value);
+    try testing.expect(!field.seeded);
     try testing.expectEqual(@as(f64, 0), field.total_maximum);
     field.resetJob();
     field.record(-33);
@@ -1326,7 +1360,7 @@ test "AuxField: minimum/maximum totals do not treat 0 as a sentinel" {
 
     var empty: AuxField = .{ .provider = "s", .name = "n", .field = "p", .units = null, .strategy = .maximum };
     empty.accumulateTotal();
-    try testing.expect(!empty.total_seeded);
+    try testing.expect(!empty.seeded);
     empty.record(-7);
     empty.accumulateTotal();
     try testing.expectEqual(@as(f64, -7), empty.total);
@@ -2576,6 +2610,38 @@ test "fuzz fileJob: arbitrary stored metadata never panics" {
             try testing.expectEqual(expected, (try ctx.fileJob(a, "x.gcode", 7.5)) != null);
         }
     }.run, .{});
+}
+
+test "auxiliary totals continue after a restart and keep fields that are not configured" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    // Totals of a migrated Moonraker database.
+    try db.execSql(
+        \\CREATE TABLE job_totals (provider TEXT, field TEXT, maximum REAL, total REAL, instance_id TEXT);
+        \\INSERT INTO job_totals VALUES ('history','total_jobs',NULL,3,'default'), ('sensor env','peak',50,NULL,'default'), ('sensor gone','use',NULL,4,'default');
+    );
+    var bus: NotifyBus = undefined;
+    for ([_]f64{ 60, 55 }, [_][]const u8{ "50", "60" }) |reading, before| {
+        var ctx = HistoryCtx{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
+        defer ctx.deinit();
+        try ctx.registerAuxFieldOptions("sensor env", "peak", "temp", null, .maximum, .{ .sensor_config = true, .report_total = false, .report_maximum = true });
+        try ctx.restoreAuxTotals();
+        try testing.expectEqualStrings(try a.print("[{{\"provider\":\"sensor env\",\"field\":\"peak\",\"maximum\":{s},\"total\":null}}]", .{before}), try std.json.Stringify.valueAlloc(a, std.json.Value{ .array = try ctx.buildAuxTotals(a) }, .{}));
+        ctx.onJobStateChanged(JobEvent.started, .empty, .empty);
+        ctx.recordAuxValue("sensor env", "temp", reading);
+        ctx.onJobStateChanged(JobEvent.complete, .empty, .empty);
+        try testing.expectEqual(@as(f64, 60), ctx.aux_fields.items[0].total_maximum);
+    }
+    const stored = (try db.getItem(a, ns_totals, aux_totals_key)).?.array.items;
+    try testing.expectEqual(@as(usize, 2), stored.len);
+    try testing.expectEqualStrings("sensor gone", stored[1].object.get("provider").?.string);
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
+    defer ctx.deinit();
+    _ = try handleResetTotals(&ctx, .null, a);
+    try testing.expectEqual(@as(usize, 0), (try db.getItem(a, ns_totals, aux_totals_key)).?.array.items.len);
 }
 
 test "prepJob preserves arbitrary fields and leaves its source unchanged" {
