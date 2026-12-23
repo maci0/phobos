@@ -196,8 +196,7 @@ pub const Timelapse = struct {
                 self.blocked[index] = true;
             }
         }
-        if (std.mem.find(u8, s.snapshoturl, "://") == null)
-            s.snapshoturl = try a.print("http://localhost{s}{s}", .{ if (std.mem.startsWith(u8, s.snapshoturl, "/")) "" else "/", s.snapshoturl });
+        s.snapshoturl = try absoluteUrl(a, s.snapshoturl);
         try validate(s);
         const configured = cfg.get("timelapse", "ffmpeg_binary_path") orelse "ffmpeg";
         const bare = std.mem.eql(u8, configured, "ffmpeg");
@@ -287,21 +286,14 @@ pub const Timelapse = struct {
             }
         }
         const cam = chosen orelse return;
-        inline for (@typeInfo(Settings).@"struct".field_names, 0..) |name, index| {
-            if (!self.blocked[index]) {
-                if (comptime std.mem.eql(u8, name, "snapshoturl")) {
-                    if (cam.snapshot_url.len != 0) s.snapshoturl = if (std.mem.startsWith(u8, cam.snapshot_url, "/"))
-                        try a.print("http://localhost{s}", .{cam.snapshot_url})
-                    else if (std.mem.find(u8, cam.snapshot_url, "://") == null)
-                        try a.print("http://localhost/{s}", .{cam.snapshot_url})
-                    else
-                        try a.dupe(u8, cam.snapshot_url);
-                }
-                if (comptime std.mem.eql(u8, name, "flip_x")) s.flip_x = cam.flip_horizontal;
-                if (comptime std.mem.eql(u8, name, "flip_y")) s.flip_y = cam.flip_vertical;
-                if (comptime std.mem.eql(u8, name, "rotation")) s.rotation = cam.rotation;
-            }
-        }
+        if (cam.snapshot_url.len != 0 and !self.pinned("snapshoturl")) s.snapshoturl = try absoluteUrl(a, cam.snapshot_url);
+        if (!self.pinned("flip_x")) s.flip_x = cam.flip_horizontal;
+        if (!self.pinned("flip_y")) s.flip_y = cam.flip_vertical;
+        if (!self.pinned("rotation")) s.rotation = cam.rotation;
+    }
+    /// Whether the config file sets the setting `name`.
+    fn pinned(self: *const Timelapse, comptime name: []const u8) bool {
+        return self.blocked[std.meta.fieldIndex(Settings, name).?];
     }
     fn enqueue(self: *Timelapse, method: []const u8) void {
         const callback = self.queue orelse return;
@@ -524,20 +516,20 @@ pub const Timelapse = struct {
         }
         const size = (try atomic.file.stat(self.io)).size;
         if (size == 0 or size > max_snapshot_bytes) return error.InvalidSnapshot;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (generation != self.generation) return error.Canceled;
-        try atomic.link(self.io);
-        // Publish must survive power loss, not just the frame bytes.
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (generation != self.generation) return error.Canceled;
+            try atomic.link(self.io);
+            self.framecount = count + 1;
+            self.lastframe = next;
+        }
+        // Publish must survive power loss, not just the frame bytes. Status
+        // callbacks take `mutex` under Core, so the sync stays outside it.
         dir_sync.syncHandle(dir, self.io) catch |err|
             std.log.warn("timelapse frame directory sync failed: {}", .{err});
-        self.framecount += 1;
-        self.lastframe = next;
-        const value = try json(a, .{ .action = "newframe", .status = "success", .frame = try a.print("{d}", .{self.framecount}), .framefile = name });
-        // Emit after releasing state; Core callbacks may inspect it.
-        self.mutex.unlock(self.io);
+        const value = try json(a, .{ .action = "newframe", .status = "success", .frame = try a.print("{d}", .{count + 1}), .framefile = name });
         self.emit(a, value);
-        self.mutex.lockUncancelable(self.io);
         return value;
     }
 
@@ -619,7 +611,7 @@ pub const Timelapse = struct {
             const extra = try extraArguments(a, s.extraoutputparams);
             // API/DB-origin extra params are untrusted ffmpeg argv; only a
             // config-file value (`blocked` = operator-pinned) is trusted as-is.
-            if (!self.blocked[settingsFieldIndex("extraoutputparams")]) try validateExtraArguments(extra);
+            if (!self.pinned("extraoutputparams")) try validateExtraArguments(extra);
             try argv.appendSlice(a, extra);
         }
         try argv.appendSlice(a, &.{ "-f", "mp4", video_path, "-y" });
@@ -653,27 +645,20 @@ pub const Timelapse = struct {
         }
         try self.checkCandidate(out, &preview);
         _ = try self.idleStatus(a);
-        self.mutex.lockUncancelable(self.io);
-        if (generation != self.generation) {
-            self.mutex.unlock(self.io);
-            return error.Canceled;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (generation != self.generation) return error.Canceled;
+            // Both candidates are complete before either name becomes visible.
+            try preview.link(self.io);
+            video.link(self.io) catch |err| {
+                out.deleteFile(self.io, preview_name) catch |cleanup| std.log.warn("timelapse preview cleanup: {}", .{cleanup});
+                return err;
+            };
         }
-        // Both candidates are complete before either name becomes visible.
-        preview.link(self.io) catch |err| {
-            self.mutex.unlock(self.io);
-            return err;
-        };
-        video.link(self.io) catch |err| {
-            out.deleteFile(self.io, preview_name) catch |cleanup| std.log.warn("timelapse preview cleanup: {}", .{cleanup});
-            self.mutex.unlock(self.io);
-            return err;
-        };
         dir_sync.syncHandle(out, self.io) catch |err|
             std.log.warn("timelapse output directory sync failed: {}", .{err});
-        const printfile = blk: {
-            defer self.mutex.unlock(self.io);
-            break :blk try a.dupe(u8, if (self.finalizing and self.final_filename_len != 0) self.final_filename[0..self.final_filename_len] else string(field(field(status, "print_stats"), "filename")));
-        };
+        const printfile = try self.printFile(a, status);
         const value = try json(a, .{ .action = "render", .status = "success", .filename = video_name, .printfile = printfile, .msg = try a.print("Rendering Video successful: {s}", .{video_name}) });
         self.emit(a, value);
         self.console(a, "// Timelapse: video generation finished");
@@ -848,18 +833,18 @@ pub const Timelapse = struct {
         try writer.end();
         try atomic.file.sync(self.io);
         _ = try self.idleStatus(a);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (generation != self.generation) return error.Canceled;
-        try atomic.link(self.io);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (generation != self.generation) return error.Canceled;
+            try atomic.link(self.io);
+        }
         // Fsync the output directory so the published archive name
         // survives power loss, like the render path above.
         dir_sync.syncHandle(out, self.io) catch |err|
             std.log.warn("timelapse output directory sync failed: {}", .{err});
         const value = try json(a, .{ .action = "saveframes", .status = "finished", .zipfile = name });
-        self.mutex.unlock(self.io);
         self.emit(a, value);
-        self.mutex.lockUncancelable(self.io);
         return value;
     }
 
@@ -885,13 +870,14 @@ pub const Timelapse = struct {
         }
         if (try files.availableBytes(out) < bytes) return error.InsufficientSpace;
     }
-    fn outputName(self: *Timelapse, a: Allocator, dir: Io.Dir, status: Value, format: []const u8, suffix: []const u8) ![]const u8 {
+    /// The print the frames belong to: the finished one while finalizing.
+    fn printFile(self: *Timelapse, a: Allocator, status: Value) ![]const u8 {
         self.mutex.lockUncancelable(self.io);
-        const printfile = blk: {
-            defer self.mutex.unlock(self.io);
-            break :blk try a.dupe(u8, if (self.finalizing and self.final_filename_len != 0) self.final_filename[0..self.final_filename_len] else string(field(field(status, "print_stats"), "filename")));
-        };
-        const filename = std.Io.Dir.path.stem(std.Io.Dir.path.basename(printfile));
+        defer self.mutex.unlock(self.io);
+        return a.dupe(u8, if (self.finalizing and self.final_filename_len != 0) self.final_filename[0..self.final_filename_len] else string(field(field(status, "print_stats"), "filename")));
+    }
+    fn outputName(self: *Timelapse, a: Allocator, dir: Io.Dir, status: Value, format: []const u8, suffix: []const u8) ![]const u8 {
+        const filename = std.Io.Dir.path.stem(std.Io.Dir.path.basename(try self.printFile(a, status)));
         var safe: [128]u8 = undefined;
         // Keep the sanitized stem valid UTF-8: cut at a code-point
         // boundary, then map each non-ASCII-alphanumeric code point to one
@@ -900,13 +886,8 @@ pub const Timelapse = struct {
         var count: usize = 0;
         var it = std.unicode.Utf8View.initUnchecked(stem_text).iterator();
         while (it.nextCodepoint()) |cp| {
-            if (cp < 0x80 and (std.ascii.isAlphanumeric(@intCast(cp)) or cp == '-' or cp == '_')) {
-                safe[count] = @intCast(cp);
-                count += 1;
-            } else {
-                safe[count] = '_';
-                count += 1;
-            }
+            safe[count] = if (cp < 0x80 and (std.ascii.isAlphanumeric(@intCast(cp)) or cp == '-')) @intCast(cp) else '_';
+            count += 1;
         }
         var time: [128]u8 = undefined;
         const time_len = phobos_local_strftime(clock.wallSecondsInt(self.io), &time, time.len, try a.dupeSentinel(u8, format, 0));
@@ -952,6 +933,12 @@ fn expandedPath(a: Allocator, path: []const u8, datadir: []const u8, home: []con
     const expanded = try host_mod.expandHome(a, path, home);
     if (!std.mem.eql(u8, expanded, path)) return expanded;
     return std.Io.Dir.path.resolveAlloc(a, &.{ datadir, path });
+}
+/// A camera URL without a scheme is a path on this host.
+fn absoluteUrl(a: Allocator, url: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, url, "/")) return a.print("http://localhost{s}", .{url});
+    if (std.mem.find(u8, url, "://") == null) return a.print("http://localhost/{s}", .{url});
+    return a.dupe(u8, url);
 }
 fn frameNumber(name: []const u8) ?u32 {
     if (name.len != "frame000001.jpg".len or !std.mem.startsWith(u8, name, "frame") or !std.mem.endsWith(u8, name, ".jpg")) return null;
@@ -1044,13 +1031,6 @@ fn extraArguments(a: Allocator, text: []const u8) ![]const []const u8 {
         try result.append(a, try word.toOwnedSlice(a));
     }
     return result.toOwnedSlice(a);
-}
-
-fn settingsFieldIndex(comptime name: []const u8) usize {
-    inline for (@typeInfo(Settings).@"struct".field_names, 0..) |field_name, index| {
-        if (std.mem.eql(u8, field_name, name)) return index;
-    }
-    unreachable;
 }
 
 /// API-origin `extraoutputparams` become ffmpeg argv. Without this check an
@@ -1432,6 +1412,33 @@ test "timelapse settings write the database without holding the state mutex" {
     try std.testing.expectEqual(@as(i64, 24), f.ctx.settings.output_framerate);
 }
 
+test "timelapse syncs published files without holding the state mutex" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const Disk = struct {
+        var ctx: *Timelapse = undefined;
+        var syncs: usize = 0;
+        var held: usize = 0;
+        fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+            syncs += 1;
+            if (ctx.mutex.tryLock()) ctx.mutex.unlock(ctx.io) else held += 1;
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileSync = Disk.sync;
+    Disk.ctx = &f.ctx;
+    f.ctx.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var arena_state = std.heap.ArenaAllocator.init(f.allocator.allocator());
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("success", string(field(try f.ctx.capture(a, .null, false), "status")));
+    try std.testing.expectEqualStrings("finished", string(field(try f.ctx.save(a), "status")));
+    try std.testing.expectEqualStrings("success", string(field(try f.ctx.render(a, .null), "status")));
+    try std.testing.expect(Disk.syncs >= 3);
+    try std.testing.expectEqual(@as(usize, 0), Disk.held);
+}
+
 test "timelapse session selection preserves frames until printing and finalization captures the last frame" {
     const f = try Fixture.init();
     defer f.deinit();
@@ -1580,6 +1587,31 @@ test "snapshot HTTP streams bounded bodies and preserves failed destinations" {
         const saved = try f.tmp.dir.readFileAlloc(aio, "snapshot.jpg", a, .limited(32));
         try std.testing.expectEqual(@as(usize, 16), saved.len);
     }
+}
+
+test "timelapse resolves host-relative camera URLs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "/webcam/?action=snapshot", "http://localhost/webcam/?action=snapshot" },
+        .{ "webcam/snapshot", "http://localhost/webcam/snapshot" },
+        .{ "/proxy?u=http://cam/shot", "http://localhost/proxy?u=http://cam/shot" },
+        .{ "https://cam/shot", "https://cam/shot" },
+    }) |case| try std.testing.expectEqualStrings(case[1], try absoluteUrl(a, case[0]));
+}
+
+test "fuzz timelapse camera URLs keep the input and carry a scheme" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var data: [64]u8 = undefined;
+            const url = data[0..smith.slice(&data)];
+            const resolved = try absoluteUrl(std.testing.allocator, url);
+            defer std.testing.allocator.free(resolved);
+            try std.testing.expect(std.mem.endsWith(u8, resolved, url));
+            try std.testing.expect(std.mem.find(u8, resolved, "://") != null);
+        }
+    }.run, .{});
 }
 
 test "timelapse frame names, encoder arguments and filters reject malformed input" {
