@@ -28,6 +28,9 @@ pub const PublishHandler = *const fn (ctx: *anyopaque, topic: []const u8, payloa
 /// rejected to cap attacker-controlled allocation.
 pub const max_packet_len = proto.max_packet_length;
 pub const max_pending = proto.receive_maximum;
+/// Receive storage above this size is released before the next read, so one
+/// large message does not hold its memory for the life of the connection.
+const max_retained_body = 64 * 1024;
 /// Largest single socket write. `std.Io.Threaded` waits for writability until
 /// the deadline but then issues a blocking send, so a write that exceeds the
 /// free socket buffer would never time out.
@@ -75,9 +78,9 @@ pub const MqttClient = struct {
     /// buffer pointer stays valid for the client's lifetime.
     reader_buf: []u8,
     rdr: net.Stream.Reader,
-    /// Reusable inbound packet-body buffer — grown to the largest packet seen and
-    /// reused, so steady inbound traffic does not alloc/free per packet. The body
-    /// returned by readPacket borrows this; valid only until the next read.
+    /// Reusable inbound packet-body buffer, so steady inbound traffic does not
+    /// alloc/free per packet. The body returned by readPacket borrows this;
+    /// valid only until the next read.
     body_scratch: std.ArrayList(u8) = .empty,
     /// Pending ids and completion events are protected by pending_mutex.
     next_id: u16 = 1,
@@ -465,6 +468,7 @@ pub const MqttClient = struct {
     /// Read exactly one packet off the wire (blocking). The returned body
     /// borrows `body_scratch` and is valid only until the next read.
     fn readPacket(self: *MqttClient) !proto.Packet {
+        if (self.body_scratch.capacity > max_retained_body) self.body_scratch.clearAndFree(self.gpa);
         return proto.readPacket(self.inIface(), self.gpa, &self.body_scratch, max_packet_len);
     }
 

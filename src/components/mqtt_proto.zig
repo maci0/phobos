@@ -316,6 +316,7 @@ pub fn readPacket(reader: *std.Io.Reader, gpa: std.mem.Allocator, body: *std.Arr
     const b0 = try reader.takeByte();
     const len = try readVarInt(reader);
     if (len > max_len) return error.PacketTooLarge;
+    body.clearRetainingCapacity();
     try body.resize(gpa, len);
     try reader.readSliceAll(body.items);
     return .init(b0, body.items);
