@@ -230,6 +230,8 @@ pub const MachineCtx = struct {
     supervisord_config_path: ?[]u8 = null,
     /// `[machine] script_timeout` seconds: kill bound for each simple-provider script.
     script_timeout_s: f64 = 30,
+    /// Serializes sudo requests, whose handlers run outside Core. Guards the sudo fields.
+    sudo_mutex: std.Io.Mutex = .init,
     /// Set when a sudo password has been supplied. Owned by the ctx allocator.
     sudo_password: ?[]const u8 = null,
     /// Cached result of the last sudo validation (via sudo -S -l).
@@ -2093,8 +2095,8 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
         if (authorization.currentUser(params)) |cur| {
             if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
         }
-    }
-    if (check) {
+        ctx.sudo_mutex.lockUncancelable(ctx.clock_io);
+        defer ctx.sudo_mutex.unlock(ctx.clock_io);
         if (ctx.sudo_password) |pwd| {
             if (ctx.hostIo()) |io| {
                 const valid = runPasswordCheck(io, ctx.sudo_check_argv, pwd);
@@ -2160,6 +2162,8 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 
     // Copy first: a failed allocation must leave the stored password valid.
     const copy = try ctx.gpa.dupe(u8, pwd);
+    ctx.sudo_mutex.lockUncancelable(ctx.clock_io);
+    defer ctx.sudo_mutex.unlock(ctx.clock_io);
     if (ctx.sudo_password) |old| ctx.gpa.free(old);
     ctx.sudo_password = copy;
     ctx.sudo_validated = null;
@@ -2195,9 +2199,8 @@ const sudo_list_argv = [_][]const u8{ "sudo", "-S", "-l" };
 /// exits 0 with output, false on a non-zero exit, and null when the command
 /// cannot run or the result is undetermined. Production passes
 /// `sudo_list_argv`; the password never reaches argv. Bounded by
-/// `cmd_timeout_s` (the sibling service-command bound, run under Core):
-/// a hung `sudo` must not wedge every handler behind it, so the stdout
-/// drain is raced against that deadline and the child is killed on expiry.
+/// `cmd_timeout_s`: a hung `sudo` must not hold `sudo_mutex` forever, so the
+/// stdout drain is raced against that deadline and the child is killed on expiry.
 fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) ?bool {
     const group_capable = @import("builtin").os.tag == .linux;
     var child = std.process.spawn(io, .{
@@ -2814,8 +2817,7 @@ pub fn handleCanbus(raw: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
 pub fn registerMachine(reg: *Registry, ctx: *MachineCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    // NOT off_core: buildSystemInfoValue calls refreshServiceStates which mutates
-    // ctx.services, shared with the Core-held /machine/services/* handlers.
+    // Under Core: it guards ctx.services and the system_info cache.
     try reg.registerEndpoint(.{ .path = "/machine/system_info", .methods = &.{.GET} }, c, handleSystemInfo);
     try reg.registerEndpoint(.{ .path = "/machine/proc_stats", .methods = &.{.GET} }, c, handleProcStats);
 
@@ -2826,12 +2828,13 @@ pub fn registerMachine(reg: *Registry, ctx: *MachineCtx) !void {
     try reg.registerEndpoint(.{ .path = "/machine/services/stop", .methods = &.{.POST} }, c, handleServiceStop);
     try reg.registerEndpoint(.{ .path = "/machine/services/start", .methods = &.{.POST} }, c, handleServiceStart);
 
-    try reg.registerEndpoint(.{ .path = "/machine/sudo/info", .methods = &.{.GET} }, c, handleSudoInfo);
-    try reg.registerEndpoint(.{ .path = "/machine/sudo/password", .methods = &.{.POST} }, c, handleSudoPassword);
+    // Outside Core: these touch no Core state and may block on sudo or device files.
+    try reg.registerEndpoint(.{ .path = "/machine/sudo/info", .methods = &.{.GET}, .off_core = true }, c, handleSudoInfo);
+    try reg.registerEndpoint(.{ .path = "/machine/sudo/password", .methods = &.{.POST}, .off_core = true }, c, handleSudoPassword);
 
-    try reg.registerEndpoint(.{ .path = "/machine/peripherals/usb", .methods = &.{.GET} }, c, handleUsb);
-    try reg.registerEndpoint(.{ .path = "/machine/peripherals/serial", .methods = &.{.GET} }, c, handleSerial);
-    try reg.registerEndpoint(.{ .path = "/machine/peripherals/video", .methods = &.{.GET} }, c, handleVideo);
+    try reg.registerEndpoint(.{ .path = "/machine/peripherals/usb", .methods = &.{.GET}, .off_core = true }, c, handleUsb);
+    try reg.registerEndpoint(.{ .path = "/machine/peripherals/serial", .methods = &.{.GET}, .off_core = true }, c, handleSerial);
+    try reg.registerEndpoint(.{ .path = "/machine/peripherals/video", .methods = &.{.GET}, .off_core = true }, c, handleVideo);
     try reg.registerEndpoint(.{ .path = "/machine/peripherals/canbus", .methods = &.{.GET}, .off_core = true }, c, handleCanbus);
 }
 
@@ -4820,6 +4823,12 @@ test "registerMachine: wires routes and JSON-RPC methods" {
         "/machine/services/start",   "/machine/sudo/password",
     };
     for (post_routes) |path| try testing.expect(reg.lookup(.POST, path) != null);
+    // sudo and device enumeration may block for seconds, so they run without Core.
+    for (get_routes) |path| {
+        const locked = std.mem.eql(u8, path, "/machine/system_info") or std.mem.eql(u8, path, "/machine/proc_stats");
+        try testing.expectEqual(!locked, reg.lookup(.GET, path).?.off_core);
+    }
+    try testing.expect(reg.lookup(.POST, "/machine/sudo/password").?.off_core);
     // Wrong-verb registrations must not exist (e.g. reboot as GET).
     try testing.expect(reg.lookup(.GET, "/machine/reboot") == null);
     try testing.expect(reg.lookup(.POST, "/machine/system_info") == null);

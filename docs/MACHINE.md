@@ -39,7 +39,8 @@ so the first one reports no CPU rows and zero bandwidth. The notification carrie
 the newest `moonraker_stats` sample; the endpoint returns up to 30.
 
 `system_info` is cached for at most 10 seconds, Moonraker's network refresh
-interval. The address probe runs outside Core.
+interval. The address probe runs outside Core. USB, serial, video and sudo
+requests also run outside Core; a mutex serializes sudo checks.
 
 USB lookups stream `<data_path>/misc/usb.ids` without retaining the table.
 The daemon starts an owned task that downloads a missing cache; setup and test
