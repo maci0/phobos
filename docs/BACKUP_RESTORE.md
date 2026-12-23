@@ -97,7 +97,8 @@ script with an explicit `scp` placeholder: set `PHOBOS_API_KEY`,
 refused while printing, so a mid-print-only schedule silently never
 backs up; check the response for that refusal). It refuses to run
 without both values set, fails non-zero when the API refuses or the
-copy/verifier fails, uploads via a remote `.incomplete` + rename (a
+copy/verifier fails (and, after copying, when the response carries
+`prune_failed`), uploads via a remote `.incomplete` + rename (a
 partial transfer never appears under the final name), and verifies
 what arrived off-device; it pulls the off-device copy back and runs
 `scripts/verify-backup-restore.sh` on those bytes (set

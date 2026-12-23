@@ -211,7 +211,8 @@ response="$(
 backup_path="$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("backup_path",""))')"
 [[ -n "$backup_path" && -f "$backup_path" ]] || fail "backup API returned no usable backup_path: $response"
 prune_failed="$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("prune_failed",""))')"
-[[ -z "$prune_failed" ]] || fail "local prune failed for $backup_path: $prune_failed"
+# Copy first: a retention delete that fails must not cost the off-device copy.
+[[ -z "$prune_failed" ]] || echo "backup-offdevice: warning: local prune failed: $prune_failed" >&2
 
 chmod 0600 "$backup_path" || fail "cannot restrict $backup_path to 0600"
 
@@ -478,4 +479,5 @@ else
   echo "backup-offdevice: warning: PHOBOS_DATADIR unset and PHOBOS_ALLOW_DB_ONLY=1; database-only backup (config/gcodes/logs/secrets/renders NOT copied)" >&2
 fi
 
+[[ -z "$prune_failed" ]] || fail "off-device copy verified, but local prune failed: $prune_failed"
 echo "backup-offdevice: OK $name -> $PHOBOS_BACKUP_DEST (off-device copy verified)"

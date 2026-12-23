@@ -41,6 +41,7 @@ def _run(
     timelapse_output: Path | None = None,
     timelapse_output_missing: bool = False,
     allow_db_only: bool = True,
+    prune_failed: str = "",
     tmpdir: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     captured: dict[str, str | None] = {}
@@ -50,7 +51,10 @@ def _run(
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             captured["key"] = self.headers.get("X-Api" + "-Key")
-            body = json.dumps({"backup_path": str(backup)}).encode()
+            reply = {"backup_path": str(backup)}
+            if prune_failed:
+                reply["prune_failed"] = prune_failed
+            body = json.dumps(reply).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -369,6 +373,15 @@ def test_successful_run_leaves_no_temporary_copies(tmp_path: Path) -> None:
     result, _ = _run(tmp_path, datadir=tmp_path / "datadir", tmpdir=tmpdir)
     assert result.returncode == 0, result.stderr
     assert list(tmpdir.iterdir()) == []
+
+
+def test_prune_failure_is_reported_after_the_copies(tmp_path: Path) -> None:
+    result, _ = _run(tmp_path, datadir=tmp_path / "datadir", prune_failed="old.db")
+    assert result.returncode != 0
+    assert "local prune failed: old.db" in result.stderr
+    captured = [p.name for p in (tmp_path / "captured").iterdir()]
+    assert "backup.db" in captured, captured
+    assert any(name.startswith("files-") for name in captured), captured
 
 
 def test_secrets_override_outside_datadir_is_bundled(tmp_path: Path) -> None:
