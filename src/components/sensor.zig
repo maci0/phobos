@@ -443,14 +443,14 @@ pub const SensorCtx = struct {
         // replaced sensor's fields (same id) before registering the new
         // set, so re-registration cannot collide (DuplicateField) and
         // stale fields cannot accumulate. On registration failure the
-        // errdefer trims to the pre-call count; the prior sensor in the
-        // map is untouched (publish happens below).
+        // errdefer drops the new fields; the prior sensor in the map stays
+        // (publish happens below).
         const history = self.history_ctx;
-        const old_fields = if (history) |h| h.aux_fields.items.len else 0;
-        errdefer if (history) |h| h.truncateAuxFields(old_fields);
         if (history) |h| if (self.sensors.getPtr(sensor_id)) |prior| if (prior.metadata) |pm| {
             for (pm.fields.items) |value| h.removeAuxFieldsForProvider(value.object.get("provider").?.string);
         };
+        const kept_fields = if (history) |h| h.aux_fields.items.len else 0;
+        errdefer if (history) |h| h.truncateAuxFields(kept_fields);
         if (history) |h| if (s.metadata) |metadata| {
             for (metadata.fields.items) |value| {
                 const field = value.object;
