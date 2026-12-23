@@ -215,7 +215,10 @@ pub const KlippySim = struct {
             else if (script != null or std.mem.eql(u8, request.method, "emergency_stop") or std.mem.startsWith(u8, request.method, "pause_resume/"))
                 "\"result\":\"ok\""
             else if (std.mem.eql(u8, request.method, "objects/subscribe"))
-                "\"result\":{\"eventtime\":1,\"status\":{}}"
+                if (request.params.objects.?.object.contains("sim_reject"))
+                    "\"error\":{\"error\":\"WebRequestError\",\"message\":\"Invalid argument\"}"
+                else
+                    "\"result\":{\"eventtime\":1,\"status\":{}}"
             else if (std.mem.eql(u8, request.method, "objects/query") or std.mem.eql(u8, request.method, "register_remote_method"))
                 "\"result\":null"
             else
@@ -237,7 +240,7 @@ pub const KlippySim = struct {
     const Request = struct {
         method: []const u8,
         id: []const u8 = "0",
-        params: struct { script: ?[]const u8 = null } = .{},
+        params: struct { script: ?[]const u8 = null, objects: ?std.json.Value = null } = .{},
     };
 
     fn readRequest(self: *Self, alloc: std.mem.Allocator) !std.json.Parsed(Request) {

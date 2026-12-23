@@ -133,12 +133,15 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     if (!bound) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
 
     const id = obj.get("id") orelse .null;
-    const params = obj.get("params") orelse std.json.Value{ .object = .empty };
-    if (params != .object) return jv.errorResponse(alloc, id, -32602, "Invalid params:");
+    const sent = obj.get("params") orelse std.json.Value{ .object = .empty };
+    if (sent != .object) return jv.errorResponse(alloc, id, -32602, "Invalid params:");
     if (conn.need_auth.load(.acquire)) {
         const entry = srv.dispatcher.methods.get(method);
         if (entry == null or entry.?.auth_required) return jv.errorResponse(alloc, id, -32602, "Unauthorized");
     }
+    // Carries Klippy's own error message back to `errorReply`.
+    var params = try jsonrpc.requestParams(alloc, sent.object, .POST, caller, false);
+    defer params.object.deinit(alloc);
 
     const result = (if (std.mem.eql(u8, method, websocket_id_method))
         idResult(alloc, "websocket_id", conn.id)
@@ -161,7 +164,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
 /// subscription + resubscribe with the template, and return the live status.
 fn handleObjectsSubscribe(srv: *WsServer, conn: *Connection, params: std.json.Value, alloc: std.mem.Allocator) !std.json.Value {
     const objects = params.object.get("objects") orelse std.json.Value{ .object = .empty };
-    return srv.klippy.?.subscribe(conn, objects, alloc);
+    return srv.klippy.?.subscribe(params, conn, objects, alloc);
 }
 
 /// Moonraker `_handle_identify` with `BaseRemoteConnection.authenticate`: an

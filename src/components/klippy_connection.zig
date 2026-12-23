@@ -1239,8 +1239,9 @@ pub const KlippyCtx = struct {
     /// Replace one client's subscription and resubscribe Klippy to the active
     /// aggregate. Return only its requested fields. Called off Core; serialized
     /// with other subscription requests and bounded to Moonraker's 20 seconds.
-    /// A client whose request fails is left without a subscription.
-    pub fn subscribe(self: *KlippyCtx, conn: *connections.Connection, objects: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    /// A client whose request fails is left without a subscription. `client` holds
+    /// the params of its request (see `CallOptions`).
+    pub fn subscribe(self: *KlippyCtx, client: std.json.Value, conn: *connections.Connection, objects: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
         const io = self.io orelse return error.KlippyDisconnected;
         try self.subscribe_mutex.lock(io);
         defer self.subscribe_mutex.unlock(io);
@@ -1249,7 +1250,7 @@ pub const KlippyCtx = struct {
         errdefer self.bus.conns.clearSubscriptions(io, conn);
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
-        return self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .subscriber = .{ .connection_id = conn.id, .objects = objects.object } }, alloc);
+        return self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .client = client, .subscriber = .{ .connection_id = conn.id, .objects = objects.object } }, alloc);
     }
 
     /// Resubscribe after an internal component adds objects. Caller is off Core.
@@ -2712,13 +2713,13 @@ test "subscribe returns requested fields and replaces the aggregate client set" 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const first = try ctx.subscribe(conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":[\"position\"],\"extruder\":[]}", .{}), a);
+    const first = try ctx.subscribe(.null, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":[\"position\"],\"extruder\":[]}", .{}), a);
     const status = first.object.get("status").?.object;
     try std.testing.expectEqual(@as(usize, 2), status.count());
     try std.testing.expectEqual(@as(usize, 1), status.get("toolhead").?.object.count());
     try std.testing.expect(status.get("toolhead").?.object.contains("position"));
     try std.testing.expectEqual(@as(usize, 0), status.get("extruder").?.object.count());
-    const second = try ctx.subscribe(conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"gcode_move\":null}", .{}), a);
+    const second = try ctx.subscribe(.null, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"gcode_move\":null}", .{}), a);
     try std.testing.expectEqual(@as(usize, 1), second.object.get("status").?.object.count());
     try std.testing.expect(second.object.get("status").?.object.contains("gcode_move"));
     try std.testing.expectEqual(@as(usize, 0), ctx.extra_sub_objects.count());
@@ -2774,7 +2775,7 @@ test "changes in a subscribe response reach the other clients and phobos itself"
     };
     var task = try io.concurrent(Peer.run, .{ &ctx, peer });
     defer task.cancel(io) catch {};
-    const result = try ctx.subscribe(conns[1], try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"webhooks\":null,\"configfile\":null}", .{}), a);
+    const result = try ctx.subscribe(.null, conns[1], try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"webhooks\":null,\"configfile\":null}", .{}), a);
     try task.await(io);
     try std.testing.expect(result.object.get("status").?.object.get("configfile").?.object.contains("config"));
     try std.testing.expectEqual(State.shutdown, ctx.state);
@@ -2909,7 +2910,7 @@ test "client subscriptions end with the Klippy connection and with a failed requ
     try nb.conns_obj.replaceSubscriptions(io, first, objects);
     // No stream: the request fails after the subscription was stored.
     ctx.connected.store(true, .release);
-    try std.testing.expectError(error.KlippyDisconnected, ctx.subscribe(second, objects, arena.allocator()));
+    try std.testing.expectError(error.KlippyDisconnected, ctx.subscribe(.null, second, objects, arena.allocator()));
     try std.testing.expectEqual(@as(usize, 0), second.subs.count());
     try std.testing.expectEqual(@as(usize, 1), first.subs.count());
     ctx.connected.store(false, .release);

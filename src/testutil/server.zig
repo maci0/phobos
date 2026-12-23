@@ -2560,6 +2560,23 @@ test "printer: a Klippy SD busy error keeps Klipper's message" {
     try std.testing.expectEqualStrings("SD busy", rpc_parsed.value.object.get("error").?.object.get("message").?.string);
 }
 
+test "printer: a rejected websocket subscription keeps Klipper's message" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const client = try @import("ws_client.zig").connect(ts, alloc);
+    defer client.close();
+    client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(3), .clock = .awake });
+    const body = try client.call(alloc, "printer.objects.subscribe", "{\"objects\":{\"sim_reject\":null}}");
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("Invalid argument", err.get("message").?.string);
+}
+
 test "printer: a second start of an extracted 3MF is not sent to Klipper" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);
