@@ -20,6 +20,7 @@ const net = std.Io.net;
 const Core = @import("../server/core.zig").Core;
 const registry = @import("../server/registry.zig");
 const jsonrpc = @import("../jsonrpc.zig");
+const turn = @import("../server/turn.zig");
 const jv = @import("../json/value.zig");
 const connections = @import("../server/connections.zig");
 const ws = @import("ws.zig");
@@ -475,6 +476,26 @@ pub fn connHandler(ctx: *anyopaque, _: Io, stream: net.Stream) void {
     serveConn(srv, stream);
 }
 
+/// `Listener.reserve_handler`: serve one emergency stop, refuse anything else.
+pub fn reserveHandler(ctx: *anyopaque, _: Io, stream: net.Stream) void {
+    const srv: *Server = @ptrCast(@alignCast(ctx));
+    // Klippy may take long to answer, and the reserved handler is needed again.
+    var send_only = turn.sendOnly();
+    turn.current = &send_only;
+    defer turn.current = null;
+    serveConnInner(srv, stream, true) catch |err|
+        std.log.warn("http reserved connection handler failed: {s}", .{@errorName(err)});
+}
+
+/// How long a peer on a reserved connection may take to send its request.
+const reserve_timeout: Io.Duration = .fromSeconds(2);
+
+/// True when `body` is one JSON-RPC emergency stop request.
+fn isStopBody(body: []const u8, alloc: std.mem.Allocator) bool {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{}) catch return false;
+    return jsonrpc.isStop(root);
+}
+
 /// The client address of a socket peer, without the port.
 fn peerAddress(buf: []u8, address: net.IpAddress) ![]const u8 {
     return switch (address) {
@@ -489,11 +510,12 @@ fn peerAddress(buf: []u8, address: net.IpAddress) ![]const u8 {
 pub fn serveConn(srv: *Server, stream: net.Stream) void {
     // Disconnect/read/write failures are handled (and swallowed) inside
     // serveConnInner; anything escaping here is a handler fault worth logging.
-    serveConnInner(srv, stream) catch |err|
+    serveConnInner(srv, stream, false) catch |err|
         std.log.warn("http connection handler failed: {s}", .{@errorName(err)});
 }
 
-fn serveConnInner(srv: *Server, stream: net.Stream) !void {
+/// `reserved` serves a single request, which must be an emergency stop.
+fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
     const io = srv.io;
 
     var peer_ip_buf: [64]u8 = undefined;
@@ -511,7 +533,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
     var http_server = std.http.Server.init(&s_r.interface, &s_w.interface);
 
     while (true) {
-        read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = srv.http_header_timeout, .clock = .awake }) };
+        read_deadline.timeout = .{ .deadline = .fromNow(io, .{ .raw = if (reserved) reserve_timeout else srv.http_header_timeout, .clock = .awake }) };
         var req = http_server.receiveHead() catch |err| {
             // A connection that ends between requests (peer close, or the
             // deadline expiring while idle) is a normal keep-alive end.
@@ -536,6 +558,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         // std.http never reads a HEAD request's body, so the connection is not
         // byte-synced for another request.
         if (req.head.method == .HEAD and (req.head.content_length != null or req.head.transfer_encoding != .none)) req.head.keep_alive = false;
+        const reserve_deadline = read_deadline.timeout;
         read_deadline.timeout = .none; // upgraded sessions set their own bounds
         const started_ns = clock.monotonicNanos(io);
 
@@ -556,11 +579,15 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         const path = pathOf(target);
         const headers = try buildResponseHeaders(alloc, srv.cors_domains, creds.origin, srv.auth);
 
-        switch (req.upgradeRequested()) {
+        const is_jsonrpc = req.head.method == .POST and std.mem.eql(u8, path, "/server/jsonrpc");
+        if (reserved and !is_jsonrpc and !(req.head.method == .POST and std.mem.eql(u8, path, "/printer/emergency_stop")))
+            return refuseRequest(io, &req, alloc, headers, .service_unavailable, too_many_connections, target, creds, started_ns);
+
+        switch (if (reserved) .none else req.upgradeRequested()) {
             .websocket => |key| {
                 // /klippysocket is the bridge; any other path is the client
                 // socket. The session consumes the connection.
-                serveUpgrade(srv, &req, key, path, creds, headers, alloc, stream, &wbuf);
+                serveUpgrade(srv, &req, key, path, creds, headers, alloc, &s_r, &wbuf);
                 return;
             },
             .other, .none => {},
@@ -570,7 +597,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         // timeout: the absolute head deadline no longer applies, and
         // without this a peer that sends headers then nothing pins the
         // connection indefinitely.
-        read_deadline.timeout = .{ .duration = .{ .raw = srv.http_body_timeout, .clock = .awake } };
+        read_deadline.timeout = if (reserved) reserve_deadline else .{ .duration = .{ .raw = srv.http_body_timeout, .clock = .awake } };
 
         // CSRF guard for ambient (trusted-IP) auth: a cross-origin browser
         // "simple" request (e.g. text/plain POST, no preflight) carries the
@@ -619,19 +646,21 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         // the Origin guard above. GET/HEAD/OPTIONS and empty bodies pass;
         // curl-style clients that omit the header on an empty body still work.
         const has_body = req.head.transfer_encoding != .none or (req.head.content_length orelse 0) != 0;
-        if (has_body and req.head.method == .POST and std.mem.eql(u8, path, "/server/jsonrpc") and
-            !contentTypeIs(creds.content_type, "application/json"))
-        {
+        if (has_body and is_jsonrpc and !contentTypeIs(creds.content_type, "application/json")) {
             return refuseRequest(io, &req, alloc, headers, .unsupported_media_type, "Unsupported Media Type", target, creds, started_ns);
         }
 
         // After a failure the body is not fully consumed, so its remainder must
         // not be parsed as the next request.
-        const body = readBody(&req, alloc) catch |err| switch (err) {
+        // The path alone names a stop, so its handler waits for no body.
+        const body = if (reserved and !is_jsonrpc) "" else readBody(&req, alloc) catch |err| switch (err) {
             error.ReadFailed, error.WriteFailed => return std.log.warn("http {t} {s} body read from {s} failed ({s})", .{ req.head.method, path, creds.remote_ip orelse "?", @errorName(err) }),
             error.StreamTooLong => return refuseRequest(io, &req, alloc, headers, .payload_too_large, "Request body too large", target, creds, started_ns),
             error.OutOfMemory => return refuseRequest(io, &req, alloc, headers, .internal_server_error, "Internal Server Error", target, creds, started_ns),
         };
+
+        if (reserved and is_jsonrpc and !isStopBody(body, alloc))
+            return refuseRequest(io, &req, alloc, headers, .service_unavailable, too_many_connections, target, creds, started_ns);
 
         // CORS preflight: answer OPTIONS directly with the allow headers, no auth.
         if (req.head.method == .OPTIONS) {
@@ -678,6 +707,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             req.respond(resp.body, .{
                 .status = resp.status,
                 .extra_headers = resp_headers,
+                .keep_alive = !reserved,
             }) catch |err| {
                 // The handler already ran (side effects included); a failed
                 // write means the client never saw the result. Without this
@@ -688,9 +718,11 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             logAccess(resp.status, req.head.method, target, creds, resp.user, started_ns, io);
         }
 
-        if (!req.head.keep_alive) return;
+        if (!req.head.keep_alive or reserved) return;
     }
 }
+
+const too_many_connections = "Too many connections";
 
 /// Answer a request before its body is read, without a 100 Continue. The caller
 /// closes the connection.
@@ -871,7 +903,7 @@ fn serveUpgrade(
     creds: HttpCreds,
     headers: []const std.http.Header,
     alloc: std.mem.Allocator,
-    stream: net.Stream,
+    s_r: *const net.Stream.Reader,
     /// The HTTP writer buffer, empty between responses.
     out_buf: []u8,
 ) void {
@@ -889,6 +921,7 @@ fn serveUpgrade(
             r.respond(b, .{ .status = status, .extra_headers = h, .keep_alive = false }) catch {};
         }
     }.f;
+    const stream = s_r.stream;
     const key = client_key orelse return refuse(req, alloc, headers, .bad_request, "Sec-WebSocket-Key missing");
     if (!webSocketVersionSupported(req)) {
         const with_version = std.mem.concat(alloc, std.http.Header, &.{ headers, &.{.{ .name = "Sec-WebSocket-Version", .value = "13" }} }) catch headers;
@@ -924,6 +957,7 @@ fn serveUpgrade(
         .klippy = srv.klippy_ctx,
         .auth = srv.auth,
         .writer = &out,
+        .reader = s_r,
         .extensions = srv.extensions_ctx,
     };
     ws.serveWebSocket(&ws_srv, req, key, conn);
@@ -3491,4 +3525,58 @@ test "a multipart boundary longer than RFC 2046 allows is refused" {
     var rbuf: [4096]u8 = undefined;
     var r = stream.reader(ts.io, &rbuf);
     try std.testing.expectEqualStrings("HTTP/1.1 400 Bad Request\r\n", try r.interface.takeDelimiterInclusive('\n'));
+}
+
+test "an emergency stop is served while every connection handler is in use" {
+    const alloc = std.testing.allocator;
+    const Listener = @import("listener.zig").Listener;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const address = try net.IpAddress.parse("127.0.0.1", ts.port());
+    // Silent peers hold all handlers, and have used up the reserved ones too.
+    var clients: [Listener.max_concurrent_conns + Listener.reserved_conns]net.Stream = undefined;
+    var count: usize = 0;
+    defer for (clients[0..count]) |client| client.close(ts.io);
+    for (&clients) |*client| {
+        client.* = try address.connect(ts.io, .{ .mode = .stream });
+        count += 1;
+    }
+    const refused = try ts.get(alloc, "/server/info");
+    defer alloc.free(refused);
+    try std.testing.expectEqualStrings("{\"error\":{\"code\":503,\"message\":\"Too many connections\"}}", refused);
+    const script = try ts.postJson(alloc, "/server/jsonrpc", "{\"jsonrpc\":\"2.0\",\"method\":\"printer.gcode.script\",\"params\":{\"script\":\"G1\"},\"id\":1}");
+    defer alloc.free(script);
+    try std.testing.expectEqualStrings(refused, script);
+    // The reserved handlers do not wait for Klippy's answer.
+    ts.klippy_sim.?.hold_stops.store(true, .release);
+    const rest = try ts.postJson(alloc, "/printer/emergency_stop", "{}");
+    defer alloc.free(rest);
+    try std.testing.expectEqualStrings("{\"result\":\"ok\"}", rest);
+    const rpc = try ts.postJson(alloc, "/server/jsonrpc", "{\"jsonrpc\":\"2.0\",\"method\":\"printer.emergency_stop\",\"id\":1}");
+    defer alloc.free(rpc);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"result\":\"ok\",\"id\":1}", rpc);
+    try ts.klippy_sim.?.waitReceived(2);
+    // They check authorization like the others.
+    try ts.app.auth_ctx.setTrustedClients("192.0.2.1");
+    const denied = try ts.postJson(alloc, "/printer/emergency_stop", "{}");
+    defer alloc.free(denied);
+    try std.testing.expect(std.mem.find(u8, denied, "\"code\":401") != null);
+    try std.testing.expectEqual(2, ts.klippy_sim.?.received.items.len);
+}
+
+test "fuzz isStopBody accepts one emergency stop only" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var body = "{\"method\":\"printer.emergency_stop\"}".*;
+            try std.testing.expect(isStopBody(&body, arena.allocator()));
+            const at = smith.valueRangeAtMostWithHash(u8, 0, body.len - 1, 0);
+            const byte = smith.valueRangeAtMostWithHash(u8, 'a', 'z', 1);
+            const same = body[at] == byte;
+            body[at] = byte;
+            try std.testing.expectEqual(same, isStopBody(&body, arena.allocator()));
+        }
+    }.run, .{});
 }

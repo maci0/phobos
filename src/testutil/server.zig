@@ -203,6 +203,7 @@ pub const TestServer = struct {
 
         self.listener = try listener_mod.Listener.bind(self.io, "127.0.0.1", 0);
         errdefer self.listener.deinit(self.io);
+        self.listener.reserve_handler = http_transport.reserveHandler;
         self.bound_port = self.listener.port();
 
         self.serve_fut = try self.io.concurrent(serveLoop, .{ &self.listener, self.io, @as(*anyopaque, @ptrCast(self.srv)) });

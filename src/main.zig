@@ -120,6 +120,7 @@ pub const config_backend = @import("config/backend.zig");
 pub const config = @import("config/confighelper.zig");
 pub const listener = @import("transport/listener.zig");
 pub const core = @import("server/core.zig");
+pub const turn = @import("server/turn.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const json_value = @import("json/value.zig");
 pub const json_params = @import("json/params.zig");
@@ -930,6 +931,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     // error reaching here without that line (spawn/concurrency failure in
     // client reaping) must not end the daemon on a bare stack dump: log it
     // with the bind address, then fail like the bind error above.
+    tcp_listener.reserve_handler = http_transport.reserveHandler;
     tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler) catch |err| {
         std.log.err("http listener on {s}:{d} serving failed: {s}", .{ startup.host, startup.port, @errorName(err) });
         fail(cli.output, .{

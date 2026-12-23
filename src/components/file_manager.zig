@@ -68,6 +68,7 @@ const gcode_3mf = @import("gcode_3mf.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const clock = @import("../util/clock.zig");
 const jsonrpc = @import("../jsonrpc.zig");
+const turn = @import("../server/turn.zig");
 const ReplayLedger = @import("../util/replay_ledger.zig").ReplayLedger;
 
 const Registry = registry.Registry;
@@ -392,6 +393,7 @@ pub const FileCtx = struct {
     fn outsideCore(self: *const FileCtx, io: std.Io, comptime function: anytype, args: anytype) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
         if (self.bus) |bus| bus.core.unlock(io);
         defer if (self.bus) |bus| bus.core.lock(io);
+        turn.pass();
         return @call(.auto, function, args);
     }
 

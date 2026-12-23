@@ -3,8 +3,9 @@
 //! On an HTTP upgrade (`transport/http` serveConn detects it and hands off
 //! here), a per-connection record is allocated in the shared `Connections`
 //! registry with a monotonic `u64` id (Moonraker's `sc.uid`). The connection
-//! then loops reading masked client text frames, each a JSON-RPC request, and
-//! replies with the JSON-RPC response over the same socket.
+//! then loops reading masked client text frames, each a JSON-RPC request.
+//! Requests start in the order received and overlap while they wait, so replies
+//! may arrive in another order (see `Requests`).
 //!
 //! Authentication follows Moonraker's `WebSocket.prepare`: the upgrade request
 //! runs the HTTP auth chain. A failure does not refuse the socket; it marks
@@ -35,7 +36,7 @@ const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
 const MessageBuffer = @import("../util/ws_message.zig").MessageBuffer;
 const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
 const unicode_case = @import("../util/unicode_case.zig");
-const max_agent_request_tasks = 16;
+const turn = @import("../server/turn.zig");
 
 const Connections = connections.Connections;
 const Connection = connections.Connection;
@@ -88,10 +89,19 @@ pub fn dispatchMessage(
         return jv.errorResponse(alloc, .null, -32700, "Parse error");
     };
     defer parsed.deinit();
-    return dispatchParsedRoot(srv, conn, parsed.value, alloc);
+    return dispatchParsedRoot(srv, conn, parsed.value, alloc, .{});
 }
 
-fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, alloc: std.mem.Allocator) error{OutOfMemory}![]u8 {
+/// Reply to the batch item `index`, an emergency stop that ran ahead of it.
+const StopReply = struct { index: usize, reply: []const u8 };
+
+const DispatchOptions = struct {
+    stop: ?StopReply = null,
+    /// Answer every request with an error instead of running it.
+    refuse: bool = false,
+};
+
+fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, alloc: std.mem.Allocator, options: DispatchOptions) error{OutOfMemory}![]u8 {
     const caller = blk: {
         srv.conns.mutex.lockUncancelable(srv.io);
         defer srv.conns.mutex.unlock(srv.io);
@@ -106,9 +116,11 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     if (root == .array) {
         var out: Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        for (root.array.items) |item| {
-            const response = if (item == .object)
-                try dispatchParsedRoot(srv, conn, item, alloc)
+        for (root.array.items, 0..) |item, i| {
+            const response = if (options.stop != null and options.stop.?.index == i)
+                try alloc.dupe(u8, options.stop.?.reply)
+            else if (item == .object)
+                try dispatchParsedRoot(srv, conn, item, alloc, .{ .refuse = options.refuse })
             else
                 try jv.errorResponse(alloc, .null, -32600, "Invalid Request");
             defer alloc.free(response);
@@ -121,6 +133,10 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     }
     if (root != .object) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
     const obj = root.object;
+    if (options.refuse) {
+        const id = obj.get("id") orelse .null;
+        return if (id == .null or !obj.contains("method")) alloc.dupe(u8, &.{}) else jv.errorResponse(alloc, id, 429, "Too many pending requests");
+    }
     const jrpc = obj.get("jsonrpc") orelse .null;
     const method_v = obj.get("method") orelse .null;
     if (jrpc != .string or !std.mem.eql(u8, jrpc.string, "2.0") or method_v != .string) {
@@ -246,27 +262,23 @@ pub const WsServer = struct {
     auth: ?*authz.AuthCtx = null,
     /// Socket frame deadline. Null for in-memory codec tests.
     writer: ?*DeadlineWriter = null,
+    /// Tells a canceled read from a failed one. Null for in-memory codec tests.
+    reader: ?*const Io.net.Stream.Reader = null,
     extensions: ?*ExtensionsCtx = null,
 };
 
 /// Accept the upgrade in `req`, whose server writes to `srv.writer`, and serve
 /// the connection. The caller owns the registry entry and removes it after
-/// this function returns.
+/// this function returns, which is when the connection's last request ended.
 pub fn serveWebSocket(srv: *WsServer, req: *std.http.Server.Request, key: []const u8, conn: *Connection) void {
     var web_socket: std.http.Server.WebSocket = undefined;
     // Bind the live socket as the connection's frame writer so the notification
     // bus can push notifications to it (under the per-connection write mutex)
-    // while this loop is blocked in readSmallMessage. Detach on exit.
+    // while this task is blocked in a read. `serveSession` detaches it.
     var fw = FrameWriter{ .ws = &web_socket, .writer = srv.writer };
     acceptUpgrade(srv, req, key, conn, &fw) catch |err|
         return std.log.warn("websocket upgrade handshake failed: {s}", .{@errorName(err)});
-    defer srv.conns.detachWriter(srv.io, conn);
-    defer if (srv.extensions) |extensions| {
-        srv.conns.core.run(srv.io, ExtensionsCtx.removeAgent, .{ extensions, conn }) catch |err|
-            std.log.warn("agent disconnect notification failed: {s}", .{@errorName(err)});
-    };
-
-    serveLoop(srv, &web_socket, conn);
+    serveSession(srv, &web_socket, conn);
 }
 
 /// Send the 101 and attach `fw` under one hold of the write mutex: a client
@@ -279,6 +291,34 @@ fn acceptUpgrade(srv: *WsServer, req: *std.http.Server.Request, key: []const u8,
     try fw.ws.flush();
     conn.write_ctx = fw;
     conn.write_fn = FrameWriter.write;
+}
+
+/// Serve messages until the session ends and its requests have ended.
+fn serveSession(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) void {
+    var requests: Requests = .{ .srv = srv, .conn = conn };
+    const end = readMessages(&requests, ws);
+    if (end != .failed) requests.waitIdle(.{ .duration = .{ .raw = close_grace, .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => {},
+        error.Canceled => requests.cancel(),
+    };
+    // The peer waits for this answer to report a clean close. It may already
+    // be gone, which ends the session all the same.
+    if (end == .closed) writeControl(srv, ws, conn, .connection_close, &normal_closure) catch {};
+
+    // Removing the agent fails the requests that wait for its answers.
+    removeAgent(srv, conn);
+    srv.conns.detachWriter(srv.io, conn);
+    srv.conns.clearSubscriptions(srv.io, conn);
+    requests.close();
+    requests.finish();
+    // A late identify may have registered it again.
+    removeAgent(srv, conn);
+}
+
+fn removeAgent(srv: *WsServer, conn: *Connection) void {
+    const extensions = srv.extensions orelse return;
+    srv.conns.core.run(srv.io, ExtensionsCtx.removeAgent, .{ extensions, conn }) catch |err|
+        std.log.warn("agent disconnect notification failed: {s}", .{@errorName(err)});
 }
 
 /// Adapter exposing a `std.http.Server.WebSocket` as a `connections.WriteFn`.
@@ -306,63 +346,349 @@ fn writeControl(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connectio
     try ws.writeMessage(data, opcode);
 }
 
-/// Read and answer messages until the client closes or a read or write fails.
-fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) void {
+/// How long a peer that closed its side may still wait for replies.
+const close_grace: Io.Duration = .fromSeconds(2);
+
+/// How a session ended: the peer sent Close, it stopped sending, or the
+/// socket or a frame was bad.
+const End = enum { closed, eof, failed };
+
+/// Read messages until the session ends. This task never waits for a request,
+/// so it sees an emergency stop or a ping whatever the connection is doing.
+fn readMessages(requests: *Requests, ws: *std.http.Server.WebSocket) End {
+    const srv = requests.srv;
+    const conn = requests.conn;
     var input = MessageBuffer.init(std.heap.smp_allocator, ws.input);
     defer input.deinit();
-    var tasks: Io.Group = .init;
-    defer tasks.cancel(srv.io);
-    var active_tasks: std.atomic.Value(u32) = .init(0);
     while (true) {
         const msg = input.read(ws) catch |err| {
+            // The failed read used up a cancellation that must still end the
+            // session's requests.
+            if (srv.reader) |reader| if (reader.err) |cause| if (cause == error.Canceled) requests.cancel();
+            if (err == error.ConnectionClose) return .closed;
+            if (err == error.EndOfStream) return .eof;
             // Clean EOF/close is the normal end of a session; anything else
             // (oversize/unmasked frame, dropped socket) ends it too, but
             // silently -- with no line naming the connection, an operator
             // cannot tell a client bug or a network drop from a server fault.
-            if (err == error.ConnectionClose) {
-                // The peer waits for this answer to report a clean close.
-                // It may already be gone, which ends the session all the same.
-                writeControl(srv, ws, conn, .connection_close, &normal_closure) catch return;
-            } else if (err != error.EndOfStream) {
-                std.log.warn("websocket read from connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-            }
-            return;
+            std.log.warn("websocket read from connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+            return .failed;
         };
         switch (msg.opcode) {
             .ping => writeControl(srv, ws, conn, .pong, msg.data) catch |err| {
+                // Go on reading: an emergency stop may have arrived already.
                 std.log.warn("pong write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-                return;
+                requests.close();
             },
             .text, .binary => {
-                var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-                defer arena.deinit();
-                var parsed = std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, msg.data, .{ .allocate = .alloc_always }) catch {
-                    respond(srv, conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error")) catch return;
+                const message = Message.parse(msg.data) catch {
+                    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                    defer arena.deinit();
+                    respond(srv, conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error")) catch requests.close();
                     continue;
                 };
-                if (srv.extensions) |extensions| consumeResponses(extensions, conn, parsed.value);
-                if (needsAgentTask(parsed.value)) {
-                    if (active_tasks.fetchAdd(1, .acq_rel) >= max_agent_request_tasks) {
-                        _ = active_tasks.fetchSub(1, .acq_rel);
-                        parsed.deinit();
-                        std.log.warn("agent request task limit reached for connection {d}; closing session", .{conn.id});
-                        return;
-                    }
-                    tasks.concurrent(srv.io, runAgentRequest, .{ srv, conn, parsed, &active_tasks }) catch |err| {
-                        _ = active_tasks.fetchSub(1, .acq_rel);
-                        parsed.deinit();
-                        std.log.warn("agent request spawn failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
-                        return;
-                    };
-                    continue;
-                }
-                defer parsed.deinit();
-                respond(srv, conn, dispatchParsedRoot(srv, conn, parsed.value, arena.allocator())) catch return;
+                if (srv.extensions) |extensions| consumeResponses(extensions, conn, message.root);
+                requests.start(message);
             },
             // continuation/connection_close/pong are not surfaced as messages.
-            else => return,
+            else => return .failed,
         }
     }
+}
+
+/// One received message. It owns its memory, itself included.
+const Message = struct {
+    arena: std.heap.ArenaAllocator,
+    node: std.DoublyLinkedList.Node = .{},
+    root: std.json.Value,
+    /// Memory it holds, which can be many times its length on the wire.
+    size: usize,
+    stop: ?StopReply = null,
+
+    fn parse(data: []const u8) !*Message {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        errdefer arena.deinit();
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), data, .{ .allocate = .alloc_always });
+        const self = try arena.allocator().create(Message);
+        self.* = .{ .arena = arena, .root = root, .size = arena.queryCapacity() };
+        return self;
+    }
+
+    /// The message that contains `node`. Its place in the message is aligned
+    /// less than the message on 32-bit targets.
+    fn from(node: *std.DoublyLinkedList.Node) *Message {
+        return @alignCast(@fieldParentPtr("node", node));
+    }
+
+    fn destroy(self: *Message) void {
+        var arena = self.arena;
+        arena.deinit();
+    }
+};
+
+/// The requests of one connection. Tasks take messages in the order received,
+/// one at a time: a task holds the turn (`server/turn.zig`) until its request
+/// only waits, and then another task may take the next message. A request that
+/// changes the connection's identity keeps the turn until it ends, so later
+/// messages are authorized with the result.
+///
+/// An emergency stop goes ahead of all that on a task of its own, authorized
+/// with the identity the connection has when it arrives. Without one, it waits
+/// for the changes of identity that arrived before it.
+const Requests = struct {
+    srv: *WsServer,
+    conn: *Connection,
+    group: Io.Group = .init,
+    /// Guards the fields below. Held only for bookkeeping.
+    mutex: Io.Mutex = .init,
+    queue: std.DoublyLinkedList = .{},
+    queued_bytes: usize = 0,
+    /// Memory of the messages that tasks have taken.
+    running_bytes: usize = 0,
+    turn_held: bool = false,
+    tasks: usize = 0,
+    stops: usize = 0,
+    canceled: bool = false,
+    /// Set when the last task ends.
+    idle: Io.Event = .unset,
+
+    const max_tasks = 16;
+    /// Emergency stops of one connection that wait for Klippy's answer. More
+    /// are sent all the same, and answered once they are sent.
+    const max_stops = 2;
+    /// Memory of the messages that wait for the turn: about 500 small ones.
+    /// Web interfaces send many requests at once when they load.
+    const max_queued_bytes = 1024 * 1024;
+    /// Memory of the messages that may run at once. A larger one runs alone.
+    const max_running_bytes = 1024 * 1024;
+    /// More for emergency stops that wait for a change of identity.
+    const reserved_stop_bytes = 64 * 1024;
+
+    /// Run or queue `message`, which this takes over. Reader task only.
+    fn start(self: *Requests, message: *Message) void {
+        if (!jv.exceedsDepth(message.root, jv.max_value_depth) and !self.conn.need_auth.load(.acquire)) {
+            if (jsonrpc.isStop(message.root)) return self.startStop(message);
+            if (message.root == .array) if (jsonrpc.stopIndex(message.root.array.items)) |index| {
+                // The rest of the batch keeps its place in the queue.
+                if (self.sendStop(message.root.array.items[index], message.arena.allocator())) |reply| {
+                    message.stop = .{ .index = index, .reply = reply };
+                } else |err| std.log.warn("emergency stop in a batch from connection {d} failed: {s}", .{ self.conn.id, @errorName(err) });
+            };
+        }
+        if (self.free() and isImmediate(self.srv, message.root)) return self.answer(message, false);
+        if (!self.enqueue(message)) self.answer(message, true);
+    }
+
+    /// Dispatch `message`, or refuse it, and send the reply.
+    fn answer(self: *Requests, message: *Message, refuse: bool) void {
+        defer message.destroy();
+        respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{ .stop = message.stop, .refuse = refuse })) catch self.close();
+    }
+
+    /// Shut the socket down, which ends the session's reads and writes.
+    fn close(self: *Requests) void {
+        const writer = self.srv.writer orelse return;
+        writer.stream.shutdown(self.srv.io, .both) catch |err| if (err == error.Canceled) self.srv.io.recancel();
+    }
+
+    fn startStop(self: *Requests, message: *Message) void {
+        const io = self.srv.io;
+        const reserved = reserved: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.stops == max_stops) break :reserved false;
+            self.group.concurrent(io, runStop, .{ self, message }) catch |err| {
+                std.log.warn("emergency stop task for connection {d} failed: {s}", .{ self.conn.id, @errorName(err) });
+                break :reserved false;
+            };
+            self.stops += 1;
+            break :reserved true;
+        };
+        if (reserved) return;
+        defer message.destroy();
+        respond(self.srv, self.conn, self.sendStop(message.root, message.arena.allocator())) catch self.close();
+    }
+
+    fn runStop(self: *Requests, message: *Message) void {
+        self.answer(message, false);
+        self.mutex.lockUncancelable(self.srv.io);
+        defer self.mutex.unlock(self.srv.io);
+        self.stops -= 1;
+        self.signalIdle();
+    }
+
+    /// Send a stop to Klippy without waiting for its answer.
+    fn sendStop(self: *Requests, request: std.json.Value, alloc: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        var send_only = turn.sendOnly();
+        turn.current = &send_only;
+        defer turn.current = null;
+        return dispatchParsedRoot(self.srv, self.conn, request, alloc, .{});
+    }
+
+    /// True when no message is queued and no task holds the turn. Only the
+    /// reader task can end that state.
+    fn free(self: *Requests) bool {
+        self.mutex.lockUncancelable(self.srv.io);
+        defer self.mutex.unlock(self.srv.io);
+        return !self.turn_held and self.queue.first == null;
+    }
+
+    /// False when the queue is full or no task can run it. An emergency stop
+    /// that is not authorized yet waits only for the changes of identity.
+    fn enqueue(self: *Requests, message: *Message) bool {
+        const is_stop = message.stop == null and anyItem(message.root, jsonrpc.isStop);
+        const limit: usize = if (is_stop) max_queued_bytes + reserved_stop_bytes else max_queued_bytes;
+        self.mutex.lockUncancelable(self.srv.io);
+        defer self.mutex.unlock(self.srv.io);
+        if (self.queue.first != null and self.queued_bytes + message.size > limit) return false;
+        if (is_stop) {
+            var before = self.queue.last;
+            while (before) |node| : (before = node.prev) {
+                const queued: *const Message = .from(node);
+                if (anyItem(queued.root, changesIdentity) or anyItem(queued.root, jsonrpc.isStop)) break;
+            }
+            if (before) |node| self.queue.insertAfter(node, &message.node) else self.queue.prepend(&message.node);
+        } else self.queue.append(&message.node);
+        self.queued_bytes += message.size;
+        if (!self.turn_held) self.startTask();
+        if (self.tasks != 0) return true;
+        _ = self.pop();
+        return false;
+    }
+
+    /// Caller holds the mutex.
+    fn pop(self: *Requests) ?*Message {
+        const message: *Message = .from(self.queue.popFirst() orelse return null);
+        self.queued_bytes -= message.size;
+        return message;
+    }
+
+    /// Start a task for the first queued message, unless a limit is reached; a
+    /// running task then takes the turn when its request ends. Caller holds the
+    /// mutex, and nobody the turn.
+    fn startTask(self: *Requests) void {
+        if (self.canceled or self.tasks == max_tasks) return;
+        const extra = self.tasks != 0;
+        if (extra) {
+            const message: *const Message = .from(self.queue.first.?);
+            if (!self.fits(message.size) or !self.srv.conns.reserveTask()) return;
+        }
+        self.group.concurrent(self.srv.io, runTask, .{self}) catch |err| {
+            if (extra) self.srv.conns.releaseTask();
+            return std.log.warn("request task for connection {d} failed: {s}", .{ self.conn.id, @errorName(err) });
+        };
+        self.tasks += 1;
+        self.turn_held = true;
+    }
+
+    /// Whether a message of `size` may run now. Caller holds the mutex.
+    fn fits(self: *const Requests, size: usize) bool {
+        return self.running_bytes == 0 or self.running_bytes + size <= max_running_bytes;
+    }
+
+    const Task = struct {
+        turn: turn.Turn = .{ .pass = passTurn },
+        requests: *Requests,
+        holds_turn: bool = true,
+        /// Memory of the message it runs.
+        size: usize = 0,
+
+        fn passTurn(held: *turn.Turn) void {
+            const task: *Task = @fieldParentPtr("turn", held);
+            if (!task.holds_turn) return;
+            task.holds_turn = false;
+            const self = task.requests;
+            self.mutex.lockUncancelable(self.srv.io);
+            defer self.mutex.unlock(self.srv.io);
+            self.turn_held = false;
+            if (self.queue.first != null) self.startTask();
+        }
+    };
+
+    fn runTask(self: *Requests) void {
+        var task: Task = .{ .requests = self };
+        turn.current = &task.turn;
+        defer turn.current = null;
+        while (self.next(&task)) |message| self.answer(message, false);
+    }
+
+    /// The next message, or null when `task` must end: there is none, another
+    /// task has the turn, or the message must wait until one of them ends.
+    fn next(self: *Requests, task: *Task) ?*Message {
+        self.mutex.lockUncancelable(self.srv.io);
+        defer self.mutex.unlock(self.srv.io);
+        self.running_bytes -= task.size;
+        task.size = 0;
+        if (task.holds_turn or !self.turn_held) {
+            const waiting = if (self.queue.first) |node| Message.from(node).size else 0;
+            if (!self.canceled and self.fits(waiting)) if (self.pop()) |message| {
+                task.size = message.size;
+                self.running_bytes += message.size;
+                task.holds_turn = true;
+                self.turn_held = true;
+                return message;
+            };
+            self.turn_held = false;
+        }
+        self.tasks -= 1;
+        if (self.tasks != 0) self.srv.conns.releaseTask();
+        self.signalIdle();
+        return null;
+    }
+
+    /// Caller holds the mutex.
+    fn signalIdle(self: *Requests) void {
+        if (self.tasks == 0 and self.stops == 0) self.idle.set(self.srv.io);
+    }
+
+    /// Wait until every message received so far is answered. Reader task only.
+    fn waitIdle(self: *Requests, timeout: Io.Timeout) Io.Event.WaitTimeoutError!void {
+        {
+            self.mutex.lockUncancelable(self.srv.io);
+            defer self.mutex.unlock(self.srv.io);
+            if (self.tasks == 0 and self.stops == 0) return;
+            self.idle.reset();
+        }
+        return self.idle.waitTimeout(self.srv.io, timeout);
+    }
+
+    /// Start no more messages. Reader task only.
+    fn cancel(self: *Requests) void {
+        self.mutex.lockUncancelable(self.srv.io);
+        defer self.mutex.unlock(self.srv.io);
+        self.canceled = true;
+    }
+
+    /// Let every received message run to its end, as Moonraker does after a
+    /// disconnect. Cancellation of the reader task cancels them instead.
+    fn finish(self: *Requests) void {
+        if (!self.canceled) self.waitIdle(.none) catch self.cancel();
+        self.group.cancel(self.srv.io);
+        while (self.pop()) |message| message.destroy();
+    }
+};
+
+/// Whether `match` holds for a request or an item of a batch.
+fn anyItem(root: std.json.Value, comptime match: fn (std.json.Value) bool) bool {
+    if (root != .array) return match(root);
+    for (root.array.items) |item| if (match(item)) return true;
+    return false;
+}
+
+fn changesIdentity(request: std.json.Value) bool {
+    if (request != .object) return false;
+    const method = request.object.get("method") orelse return false;
+    return method == .string and (std.mem.eql(u8, method.string, identify_method) or std.mem.startsWith(u8, method.string, "access."));
+}
+
+/// True for a request that only reads memory, so the reader task answers it.
+fn isImmediate(srv: *const WsServer, root: std.json.Value) bool {
+    if (root != .object) return root != .array;
+    const method = root.object.get("method") orelse return true;
+    if (method != .string) return true;
+    if (std.mem.eql(u8, method.string, websocket_id_method) or std.mem.eql(u8, method.string, "server.info")) return true;
+    for ([_][]const u8{ identify_method, subscribe_method, login_method }) |bound| if (std.mem.eql(u8, method.string, bound)) return false;
+    return !srv.dispatcher.methods.contains(method.string);
 }
 
 /// Send a dispatch result; an empty one needs no reply. Goes through the
@@ -375,7 +701,8 @@ fn respond(srv: *WsServer, conn: *Connection, result: error{OutOfMemory}![]u8) !
     };
     if (response.len == 0) return;
     srv.conns.writeFrame(srv.io, conn, response) catch |err| {
-        std.log.warn("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+        // The first failed write is logged.
+        if (err != error.ConnectionDead) std.log.warn("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
         return err;
     };
 }
@@ -384,25 +711,6 @@ fn consumeResponses(extensions: *ExtensionsCtx, conn: *Connection, root: std.jso
     if (root == .array) {
         for (root.array.items) |item| if (item == .object) extensions.resolveResponse(conn, item);
     } else extensions.resolveResponse(conn, root);
-}
-
-fn needsAgentTask(root: std.json.Value) bool {
-    if (root == .array) {
-        for (root.array.items) |item| if (item == .object and needsAgentTask(item)) return true;
-        return false;
-    }
-    if (root != .object) return false;
-    const method = root.object.get("method") orelse return false;
-    return method == .string and std.mem.eql(u8, method.string, "server.extensions.request");
-}
-
-fn runAgentRequest(srv: *WsServer, conn: *Connection, request: std.json.Parsed(std.json.Value), active: *std.atomic.Value(u32)) void {
-    var owned = request;
-    defer owned.deinit();
-    defer _ = active.fetchSub(1, .acq_rel);
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    defer arena.deinit();
-    respond(srv, conn, dispatchParsedRoot(srv, conn, owned.value, arena.allocator())) catch return;
 }
 
 // --- tests ---------------------------------------------------------------
@@ -937,6 +1245,515 @@ test "fuzz_ws_bound: structured identify/websocket.id requests keep response and
                     const obj = parsed.value.object;
                     try std.testing.expect(obj.get("result") != null or obj.get("error") != null);
                 }
+            }
+        }
+    }.run, .{});
+}
+
+const TestServer = @import("../testutil/server.zig").TestServer;
+const ws_client = @import("../testutil/ws_client.zig");
+
+/// A client and a Klippy simulator that withholds replies on demand.
+const StopTest = struct {
+    ts: *TestServer,
+    client: *ws_client.WsTestConn,
+
+    fn init() !StopTest {
+        const ts = try TestServer.init(std.testing.allocator);
+        errdefer ts.stop();
+        try ts.startKlippyBridge();
+        return .{ .ts = ts, .client = try ws_client.connect(ts, std.testing.allocator) };
+    }
+
+    fn deinit(self: StopTest) void {
+        self.client.close();
+        self.ts.stop();
+    }
+
+    fn send(self: StopTest, id: usize, method: []const u8, params: []const u8) !void {
+        var buf: [256]u8 = undefined;
+        try self.client.sendFrame(.text, try std.mem.print(&buf, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s},\"id\":{d}}}", .{ method, params, id }));
+    }
+
+    fn sendScript(self: StopTest, id: usize) !void {
+        var buf: [32]u8 = undefined;
+        try self.send(id, "printer.gcode.script", try std.mem.print(&buf, "{{\"script\":\"G{d}\"}}", .{id}));
+    }
+
+    /// Read until the reply to `id` and check that it contains `expected`.
+    fn expectReply(self: StopTest, id: usize, expected: []const u8) !void {
+        return self.expectReplies(id, &.{expected});
+    }
+
+    /// The same for the ids from `first`, whose replies may come in any order.
+    fn expectReplies(self: StopTest, first: usize, expected: []const []const u8) !void {
+        var missing = expected.len;
+        self.client.read_deadline = .fromNow(self.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+        defer self.client.read_deadline = null;
+        while (true) {
+            const frame = try self.client.readFrame();
+            defer std.testing.allocator.free(frame.data);
+            if (frame.opcode != .text) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, frame.data, .{});
+            defer parsed.deinit();
+            const got = parsed.value.object.get("id") orelse continue;
+            if (got != .integer or got.integer < first or got.integer >= first + expected.len) continue;
+            errdefer std.debug.print("reply: {s}\n", .{frame.data});
+            try std.testing.expect(std.mem.find(u8, frame.data, expected[@intCast(got.integer - @as(i64, @intCast(first)))]) != null);
+            missing -= 1;
+            if (missing == 0) return;
+        }
+    }
+
+    fn expectReceived(self: StopTest, index: usize, expected: []const u8) !void {
+        try self.ts.klippy_sim.?.waitReceived(index + 1);
+        try std.testing.expectEqualStrings(expected, self.ts.klippy_sim.?.receivedAt(index));
+    }
+};
+
+test "an emergency stop reaches Klippy while a script of the same connection is pending" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    try t.sendScript(1);
+    try t.expectReceived(0, "gcode/script G1");
+    try t.send(2, jsonrpc.stop_method, "{}");
+    try t.expectReceived(1, "emergency_stop");
+    try t.expectReply(2, "\"result\":\"ok\"");
+    // The script still waits, and replies match by id.
+    try sim.release();
+    try t.expectReply(1, "\"result\":\"ok\"");
+}
+
+test "an emergency stop inside a batch goes ahead of the batch and of pending scripts" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    try t.sendScript(1);
+    try t.expectReceived(0, "gcode/script G1");
+    try t.client.sendFrame(.text,
+        \\[{"jsonrpc":"2.0","method":"printer.gcode.script","params":{"script":"G2"},"id":2},{"jsonrpc":"2.0","method":"printer.emergency_stop","id":3}]
+    );
+    try t.expectReceived(1, "emergency_stop");
+    try t.expectReceived(2, "gcode/script G2");
+    try sim.release();
+    // The two replies may come in either order.
+    var batch: ?[]u8 = null;
+    defer if (batch) |data| std.testing.allocator.free(data);
+    t.client.read_deadline = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (batch == null) {
+        const frame = try t.client.readFrame();
+        if (frame.data[0] == '[') batch = frame.data else std.testing.allocator.free(frame.data);
+    }
+    try std.testing.expectEqualStrings("[{\"jsonrpc\":\"2.0\",\"result\":\"ok\",\"id\":2},{\"jsonrpc\":\"2.0\",\"result\":\"ok\",\"id\":3}]", batch.?);
+    try std.testing.expectEqual(3, sim.received.items.len);
+}
+
+test "an emergency stop reaches Klippy while it starts up" {
+    const ts = try TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    var path_buf: [64]u8 = undefined;
+    const sim = try @import("../testutil/klippy_sim.zig").KlippySim.init(std.testing.allocator, try @import("../testutil/tmp_path.zig").path(&path_buf, &ts.tmp, "klippy.sock"));
+    ts.klippy_sim = sim;
+    sim.startup_polls = std.math.maxInt(u32);
+    try sim.start();
+    ts.app.klippy_ctx.uds_path = sim.socket_path;
+    try ts.app.klippy_ctx.start();
+    try sim.waitPolled();
+    const body = try ts.postJson(std.testing.allocator, "/printer/emergency_stop", "{}");
+    defer std.testing.allocator.free(body);
+    try std.testing.expectEqualStrings("{\"result\":\"ok\"}", body);
+    try sim.waitReceived(1);
+    try std.testing.expectEqualStrings("emergency_stop", sim.receivedAt(0));
+}
+
+test "a full request queue refuses requests but not stops or pings" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    for (0..Requests.max_tasks) |i| {
+        try t.sendScript(i);
+        try sim.waitReceived(i + 1);
+    }
+    const large = try std.testing.allocator.alloc(u8, Requests.max_queued_bytes / 4);
+    defer std.testing.allocator.free(large);
+    @memset(large, ' ');
+    const first_queued = Requests.max_tasks;
+    for (first_queued..first_queued + 5) |id| {
+        const request = try std.testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"method\":\"printer.gcode.script\",\"params\":{{\"script\":\"G{s}\"}},\"id\":{d}}}", .{ large, id });
+        defer std.testing.allocator.free(request);
+        try t.client.sendFrame(.text, request);
+    }
+    try t.expectReply(first_queued + 4, "\"code\":429");
+    try t.client.sendFrame(.ping, "x");
+    while (true) {
+        t.client.read_deadline = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+        const frame = try t.client.readFrame();
+        defer std.testing.allocator.free(frame.data);
+        if (frame.opcode == .pong) break;
+    }
+    // More stops than may wait for an answer.
+    sim.hold_stops.store(true, .release);
+    for (0..Requests.max_stops + 2) |i| {
+        try t.send(1000 + i, jsonrpc.stop_method, "{}");
+        try t.expectReceived(Requests.max_tasks + i, "emergency_stop");
+    }
+    try t.expectReply(1000 + Requests.max_stops, "\"result\":\"ok\"");
+    try sim.release();
+    try t.expectReply(first_queued, "\"result\":\"ok\"");
+    try std.testing.expectEqual(0, t.ts.conns.extra_tasks.load(.monotonic));
+}
+
+test "large requests of one connection run one at a time, and a stop passes them" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    const large = try std.testing.allocator.alloc(u8, Requests.max_running_bytes * 3 / 8);
+    defer std.testing.allocator.free(large);
+    @memset(large, ' ');
+    for (0..2) |id| {
+        const request = try std.testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"method\":\"printer.gcode.script\",\"params\":{{\"script\":\"L{s}\"}},\"id\":{d}}}", .{ large, id });
+        defer std.testing.allocator.free(request);
+        try t.client.sendFrame(.text, request);
+    }
+    try sim.waitReceived(1);
+    try t.send(2, jsonrpc.stop_method, "{}");
+    try t.expectReceived(1, "emergency_stop");
+    try sim.release();
+    try sim.waitReceived(3);
+    try t.expectReply(1, "\"result\":\"ok\"");
+}
+
+test "an emergency stop that has arrived runs after a pong cannot be sent" {
+    const Stops = struct {
+        count: usize = 0,
+
+        fn handle(ctx: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            return .{ .string = "ok" };
+        }
+    };
+    var f: Fixture = undefined;
+    try initFixture(&f, std.testing.allocator);
+    defer deinitFixture(&f);
+    var stops: Stops = .{};
+    try f.dispatcher.registerEntry(jsonrpc.stop_method, .{ .ctx = &stops, .handler = Stops.handle, .off_core = true });
+    const conn = try f.conns.add(f.io(), false);
+    defer f.conns.remove(f.io(), conn);
+    const request = "{\"jsonrpc\":\"2.0\",\"method\":\"printer.emergency_stop\",\"id\":1}";
+    // A ping, a frame that is not JSON and the stop, with a mask of zeros.
+    const wire = "\x89\x81\x00\x00\x00\x00p" ++ "\x81\x81\x00\x00\x00\x00{" ++ "\x81" ++ [_]u8{0x80 | request.len} ++ "\x00\x00\x00\x00" ++ request;
+    var source: Io.Reader = .fixed(wire);
+    var buffer: [256]u8 = undefined;
+    var input = source.limited(.unlimited, &buffer);
+    var output: Io.Writer = .failing;
+    var ws: std.http.Server.WebSocket = .{ .key = "", .input = &input.interface, .output = &output };
+    serveSession(&f.srv, &ws, conn);
+    try std.testing.expectEqual(1, stops.count);
+}
+
+test "an emergency stop is sent while Klippy has the most requests it may have" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const klippy = t.ts.app.klippy_ctx;
+    var waiters: [klippy_connection.max_pending_requests + 16]klippy_connection.Waiter = @splat(.{});
+    const first = 1_000_000;
+    for ([_]usize{ klippy_connection.max_pending_requests, waiters.len }, 0..) |count, round| {
+        {
+            klippy.pending_mutex.lockUncancelable(t.ts.io);
+            defer klippy.pending_mutex.unlock(t.ts.io);
+            for (waiters[0..count], 0..) |*waiter, i| try klippy.pending.put(klippy.gpa, first + i, waiter);
+        }
+        defer {
+            klippy.pending_mutex.lockUncancelable(t.ts.io);
+            defer klippy.pending_mutex.unlock(t.ts.io);
+            for (0..count) |i| _ = klippy.pending.remove(first + i);
+        }
+        try t.send(2 * round, "printer.info", "{}");
+        try t.expectReply(2 * round, "\"error\"");
+        try t.send(2 * round + 1, jsonrpc.stop_method, "{}");
+        try t.expectReceived(round, "emergency_stop");
+        try t.expectReply(2 * round + 1, "\"result\":\"ok\"");
+    }
+}
+
+test "an emergency stop does not wait for a broadcast that a stalled client blocks" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const io = t.ts.io;
+    const id = try t.client.call(std.testing.allocator, websocket_id_method, null);
+    defer std.testing.allocator.free(id);
+    const own_id = t.ts.conns.list.items[0].id;
+    const stalled = try ws_client.connect(t.ts, std.testing.allocator);
+    var open = true;
+    defer if (open) stalled.close();
+    const stalled_id = try stalled.call(std.testing.allocator, websocket_id_method, null);
+    defer std.testing.allocator.free(stalled_id);
+
+    const Broadcast = struct {
+        ts: *TestServer,
+        exclude: u64,
+        frame: []const u8,
+        holds_core: Io.Event = .unset,
+        done: Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            self.ts.app.core.lock(self.ts.io);
+            defer self.ts.app.core.unlock(self.ts.io);
+            self.holds_core.set(self.ts.io);
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            self.ts.conns.broadcast(self.ts.io, arena.allocator(), .{ .frame = self.frame }, self.exclude) catch {};
+            self.done.set(self.ts.io);
+        }
+    };
+    // More than the socket buffers of both ends hold.
+    const frame = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024);
+    defer std.testing.allocator.free(frame);
+    @memset(frame, ' ');
+    var broadcast: Broadcast = .{ .ts = t.ts, .exclude = own_id, .frame = frame };
+    var task = try io.concurrent(Broadcast.run, .{&broadcast});
+    defer task.await(io);
+    defer if (open) {
+        stalled.close();
+        open = false;
+    };
+    try broadcast.holds_core.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    try t.send(1, jsonrpc.stop_method, "{}");
+    try t.expectReceived(0, "emergency_stop");
+    try t.expectReply(1, "\"result\":\"ok\"");
+    const body = try t.ts.postJson(std.testing.allocator, "/printer/emergency_stop", "{}");
+    defer std.testing.allocator.free(body);
+    try std.testing.expectEqualStrings("{\"result\":\"ok\"}", body);
+    try std.testing.expect(!broadcast.done.isSet());
+}
+
+test "scripts sent in quick succession reach Klippy in order" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const count = 150;
+    for (0..count) |i| {
+        try t.sendScript(i);
+        // Requests that overlap must not change the order.
+        if (i % 3 == 0) try t.send(1000 + i, "printer.objects.query", "{\"objects\":{}}");
+        if (i % 5 == 0) try t.send(2000 + i, "machine.update.status", "{}");
+    }
+    var buf: [32]u8 = undefined;
+    for (0..count) |i| try t.expectReceived(i, try std.mem.print(&buf, "gcode/script G{d}", .{i}));
+}
+
+test "a change of identity applies to the messages sent right after it" {
+    const ts = try TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    const user = try ts.postJson(std.testing.allocator, "/access/user", "{\"username\":\"ann\",\"password\":\"a long password\"}");
+    defer std.testing.allocator.free(user);
+    // Without a trusted address, the connection starts unauthenticated.
+    try ts.app.auth_ctx.setTrustedClients("192.0.2.1");
+    const t: StopTest = .{ .ts = ts, .client = try ws_client.connect(ts, std.testing.allocator) };
+    defer t.client.close();
+    try t.send(1, "server.job_queue.status", "{}");
+    try t.send(2, login_method, "{\"username\":\"ann\",\"password\":\"a long password\"}");
+    try t.send(3, websocket_id_method, "{}");
+    try t.send(4, "server.job_queue.status", "{}");
+    try t.send(5, jsonrpc.stop_method, "{}");
+    try t.send(6, "access.logout", "{}");
+    try t.send(7, websocket_id_method, "{}");
+    try t.send(8, "server.job_queue.status", "{}");
+    try t.expectReplies(1, &.{ "Unauthorized", "\"token\"", "websocket_id", "queue_state", "Klippy Host not connected", "\"result\"", "Unauthorized", "Unauthorized" });
+}
+
+test "an emergency stop waits only for the changes of identity sent before it" {
+    var f: Fixture = undefined;
+    try initFixture(&f, std.testing.allocator);
+    defer deinitFixture(&f);
+    const conn = try f.conns.add(f.io(), true);
+    defer f.conns.remove(f.io(), conn);
+    // A task holds the turn, so messages stay queued.
+    var requests: Requests = .{ .srv = &f.srv, .conn = conn, .turn_held = true, .tasks = 1 };
+    for ([_][]const u8{
+        "{\"method\":\"printer.gcode.script\"}",
+        "{\"method\":\"access.login\"}",
+        "[{\"method\":\"printer.gcode.script\"}]",
+        "{\"method\":\"printer.emergency_stop\"}",
+        "[{\"method\":\"printer.emergency_stop\"}]",
+    }) |sent| requests.start(try Message.parse(sent));
+    for ([_]bool{ false, false, true, true, false }) |is_stop| {
+        const message = requests.pop().?;
+        defer message.destroy();
+        try std.testing.expectEqual(is_stop, anyItem(message.root, jsonrpc.isStop));
+    }
+    try std.testing.expectEqual(null, requests.pop());
+    try std.testing.expectEqual(0, requests.queued_bytes);
+}
+
+test "a connection that closes with requests in flight frees them once they end" {
+    const t = try StopTest.init();
+    defer t.ts.stop();
+    const sim = t.ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    sim.hold_stops.store(true, .release);
+    for (0..Requests.max_tasks + 4) |i| try t.sendScript(i);
+    try sim.waitReceived(Requests.max_tasks);
+    try t.send(100, jsonrpc.stop_method, "{}");
+    try sim.waitReceived(Requests.max_tasks + 1);
+    t.client.close();
+    // The queued scripts still run, as after a disconnect from Moonraker.
+    try sim.release();
+    try sim.waitReceived(Requests.max_tasks + 5);
+    const deadline: Io.Clock.Timestamp = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (t.ts.conns.count(t.ts.io) != 0) {
+        try std.testing.expect(deadline.compare(.gt, .now(t.ts.io, .awake)));
+        try t.ts.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(0, t.ts.conns.extra_tasks.load(.monotonic));
+}
+
+test "a task that ends its request leaves a message that is too large for now" {
+    var f: Fixture = undefined;
+    try initFixture(&f, std.testing.allocator);
+    defer deinitFixture(&f);
+    var requests: Requests = .{ .srv = &f.srv, .conn = undefined, .tasks = 2, .running_bytes = Requests.max_running_bytes / 2 };
+    try std.testing.expect(f.conns.reserveTask());
+    const text = try std.testing.allocator.alloc(u8, Requests.max_running_bytes / 2);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'x');
+    text[0] = '"';
+    text[text.len - 1] = '"';
+    const message: *Message = try .parse(text);
+    defer message.destroy();
+    requests.queue.append(&message.node);
+    requests.queued_bytes = message.size;
+
+    var ending: Requests.Task = .{ .requests = &requests };
+    requests.turn_held = true;
+    try std.testing.expectEqual(null, requests.next(&ending));
+    try std.testing.expect(!requests.turn_held);
+    try std.testing.expectEqual(0, f.conns.extra_tasks.load(.monotonic));
+    // The other task takes it once its own message is done.
+    var last: Requests.Task = .{ .requests = &requests, .holds_turn = false, .size = requests.running_bytes };
+    try std.testing.expectEqual(message, requests.next(&last));
+    try std.testing.expectEqual(message.size, requests.running_bytes);
+    try std.testing.expectEqual(0, requests.queued_bytes);
+}
+
+test "server shutdown sends no more requests of a batch and keeps the Klippy socket" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    try t.client.sendFrame(.text,
+        \\[{"jsonrpc":"2.0","method":"printer.gcode.script","params":{"script":"G1"},"id":1},{"jsonrpc":"2.0","method":"printer.gcode.script","params":{"script":"G2"},"id":2}]
+    );
+    try sim.waitReceived(1);
+    // Ends a shutdown that sent the second script and waits for its answer.
+    var watchdog = try t.ts.io.concurrent(struct {
+        fn run(s: *@TypeOf(sim.*)) !void {
+            try s.waitReceived(2);
+            try s.release();
+        }
+    }.run, .{sim});
+    t.ts.serve_fut.cancel(t.ts.io);
+    watchdog.cancel(t.ts.io) catch {};
+    try std.testing.expectEqual(1, sim.received.items.len);
+    // The socket to Klippy stays open, so its loss does not end the job first.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    _ = try t.ts.app.klippy_ctx.requestQuiet(klippy_connection.emergency_stop, .null, arena.allocator());
+}
+
+test "server shutdown closes a keep-alive connection whose request waits" {
+    for ([_][]const u8{
+        \\{"jsonrpc":"2.0","method":"printer.gcode.script","params":{"script":"G1"},"id":1}
+        ,
+        \\{"jsonrpc":"2.0","method":"server.extensions.request","params":{"agent":"a","method":"m"},"id":1}
+        ,
+    }, 0..) |body, case| {
+        const t = try StopTest.init();
+        defer t.deinit();
+        const io = t.ts.io;
+        t.ts.klippy_sim.?.hold_scripts.store(true, .release);
+        try t.send(1, identify_method, "{\"client_name\":\"a\",\"version\":\"1\",\"type\":\"agent\",\"url\":\"u\"}");
+        try t.expectReply(1, "connection_id");
+        const address = try Io.net.IpAddress.parse("127.0.0.1", t.ts.port());
+        const peer = try address.connect(io, .{ .mode = .stream });
+        defer peer.close(io);
+        var writer = peer.writer(io, &.{});
+        try writer.interface.print("POST /server/jsonrpc HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        if (case == 0) try t.ts.klippy_sim.?.waitReceived(1) else while (true) {
+            const frame = try t.client.readFrame();
+            defer std.testing.allocator.free(frame.data);
+            if (std.mem.find(u8, frame.data, "\"method\":\"m\"") != null) break;
+        }
+        var ended: Io.Event = .unset;
+        var shutdown = try io.concurrent(struct {
+            fn run(ts: *TestServer, done: *Io.Event) void {
+                ts.serve_fut.cancel(ts.io);
+                done.set(ts.io);
+            }
+        }.run, .{ t.ts, &ended });
+        defer shutdown.await(io);
+        // Lets a shutdown that waits for the next request end.
+        defer peer.shutdown(io, .both) catch {};
+        try ended.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    }
+}
+
+test "server shutdown cancels requests in flight" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    sim.hold_scripts.store(true, .release);
+    sim.hold_stops.store(true, .release);
+    for (0..Requests.max_tasks + 4) |i| try t.sendScript(i);
+    try sim.waitReceived(Requests.max_tasks);
+    try t.send(100, jsonrpc.stop_method, "{}");
+    try sim.waitReceived(Requests.max_tasks + 1);
+}
+
+test "the limit on request tasks of all connections leaves each connection one" {
+    var core = Core.init();
+    var conns = Connections.init(std.testing.allocator, &core);
+    defer conns.deinit(std.testing.io);
+    for (0..Connections.max_extra_tasks) |_| try std.testing.expect(conns.reserveTask());
+    defer conns.extra_tasks.store(0, .monotonic);
+    try std.testing.expect(!conns.reserveTask());
+    try std.testing.expectEqual(Connections.max_extra_tasks, conns.extra_tasks.load(.monotonic));
+}
+
+test "fuzz websocket requests: every request with an id gets one reply" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const t = try StopTest.init();
+            defer t.deinit();
+            const requests = [_][2][]const u8{
+                .{ "server.info", "{}" },
+                .{ "printer.gcode.script", "{\"script\":\"G1\"}" },
+                .{ jsonrpc.stop_method, "{}" },
+                .{ "printer.objects.query", "{\"objects\":{}}" },
+                .{ "no.such.method", "{}" },
+                .{ "server.job_queue.status", "[]" },
+            };
+            const count = 24;
+            for (0..count) |id| {
+                const request = requests[smith.valueRangeAtMostWithHash(u8, 0, requests.len - 1, 0)];
+                try t.send(id, request[0], request[1]);
+            }
+            var answered: std.StaticBitSet(count) = .empty;
+            t.client.read_deadline = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+            while (answered.count() != count) {
+                const frame = try t.client.readFrame();
+                defer std.testing.allocator.free(frame.data);
+                const parsed = try std.json.parseFromSlice(struct { id: ?usize = null }, std.testing.allocator, frame.data, .{ .ignore_unknown_fields = true });
+                defer parsed.deinit();
+                const id = parsed.value.id orelse continue;
+                try std.testing.expect(!answered.isSet(id));
+                answered.set(id);
             }
         }
     }.run, .{});

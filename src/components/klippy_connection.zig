@@ -26,6 +26,7 @@ const jsonrpc = @import("../jsonrpc.zig");
 const notify = @import("../server/notify.zig");
 const methods = @import("../server/methods.zig");
 const server_core = @import("../server/core.zig");
+const turn = @import("../server/turn.zig");
 const clock = @import("../util/clock.zig");
 const SocketDeadline = @import("../util/socket_deadline.zig").SocketDeadline;
 const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
@@ -47,7 +48,7 @@ const Subscriber = struct {
 
 /// One in-flight request awaiting its response. The persistent reader routes
 /// a matching response frame here and posts the semaphore.
-const Waiter = struct {
+pub const Waiter = struct {
     subscriber: ?Subscriber = null,
     sem: std.Io.Semaphore = .{},
     /// gpa-owned decoded frame, set by the reader before posting.
@@ -158,6 +159,10 @@ const handshake_max_frames = 40;
 /// Bound on in-flight Klippy request waiters. Each entry lives until its
 /// call times out; without a bound a stalled Klippy + hot callers grow it.
 pub const max_pending_requests: usize = 256;
+/// Waiters above `max_pending_requests` that only emergency stops may use.
+const reserved_stop_requests = 16;
+/// Klippy's method for an emergency stop.
+pub const emergency_stop = "emergency_stop";
 /// Bound on registered agent (remote) methods. The extensions layer caps
 /// its own registry at the same value, but the owning map bounds itself so
 /// no caller can grow it without limit; removal is via `removeAgentMethod`
@@ -1058,6 +1063,9 @@ pub const KlippyCtx = struct {
     };
 
     /// Send one request and wait for its response. The result lives in `alloc`.
+    /// The next request of the same connection may start once this one is sent.
+    /// An emergency stop is sent on any open socket, even when no waiter can be
+    /// registered, and then ends without Klippy's answer.
     fn call(
         self: *KlippyCtx,
         method: []const u8,
@@ -1069,17 +1077,25 @@ pub const KlippyCtx = struct {
         const deadline = options.timeout.toDeadline(io);
         const id = self.nextId(io);
         const started_ns = clock.monotonicNanos(io);
+        const is_stop = std.mem.eql(u8, method, emergency_stop);
         var waiter: Waiter = .{ .subscriber = options.subscriber };
-        {
+        const registered = registered: {
             self.pending_mutex.lockUncancelable(io);
             defer self.pending_mutex.unlock(io);
-            if (!self.connected.load(.acquire)) return error.KlippyDisconnected;
-            if (self.pending.count() >= max_pending_requests) {
-                std.log.warn("klippy request '{s}' refused, pending table full ({d})", .{ method, self.pending.count() });
+            if (!self.connected.load(.acquire)) {
+                // The socket may be open already, while Klippy starts.
+                if (is_stop) break :registered false;
+                return error.KlippyDisconnected;
+            }
+            const limit: usize = if (is_stop) max_pending_requests + reserved_stop_requests else max_pending_requests;
+            if (self.pending.count() >= limit) {
+                std.log.warn("klippy pending table full ({d}) for '{s}'", .{ self.pending.count(), method });
+                if (is_stop) break :registered false;
                 return error.KlippyRequestTimedOut;
             }
-            try self.pending.put(self.gpa, id, &waiter);
-        }
+            self.pending.put(self.gpa, id, &waiter) catch |err| if (is_stop) break :registered false else return err;
+            break :registered true;
+        };
         defer {
             self.pending_mutex.lockUncancelable(io);
             _ = self.pending.remove(id);
@@ -1093,13 +1109,29 @@ pub const KlippyCtx = struct {
         {
             if (options.release) |core| core.unlock(io);
             defer if (options.release) |core| core.lock(io);
-            try self.writeFrame(io, frame);
+            // A stop is sent even while the server shuts down.
+            if (!is_stop) io.checkCancel() catch |err| {
+                io.recancel();
+                return err;
+            };
+            {
+                // Canceled half way, it would close the socket all clients share.
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                try self.writeFrame(io, frame);
+            }
+            turn.pass();
+            if (!registered or !turn.awaitsReply()) return .{ .string = "ok" };
             waiter.sem.waitTimeout(io, deadline) catch |err| switch (err) {
                 error.Timeout => {
                     std.log.warn("klippy request '{s}' timed out (id {d})", .{ method, id });
                     return error.KlippyRequestTimedOut;
                 },
-                error.Canceled => return error.Canceled,
+                // The session must end too, not start its next request.
+                error.Canceled => {
+                    io.recancel();
+                    return error.Canceled;
+                },
             };
         }
         if (waiter.response) |response| {
@@ -1173,9 +1205,12 @@ pub const KlippyCtx = struct {
     /// Send a request on behalf of a client. `client` holds its params. `held` is Core
     /// when the caller holds it; it is released while waiting.
     pub fn requestFor(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-        if (held != null) {
-            try self.recordGcodeCommand(method, params);
-        } else if (self.io) |io| try self.bus.core.run(io, recordGcodeCommand, .{ self, method, params });
+        // Only a script needs Core here, so an emergency stop never waits for it.
+        if (std.mem.eql(u8, method, "gcode/script")) {
+            if (held != null) {
+                try self.recordGcodeCommand(params);
+            } else if (self.io) |io| try self.bus.core.run(io, recordGcodeCommand, .{ self, params });
+        }
         const params_json = try serializeParams(alloc, params);
         defer if (params_json.len > 0) alloc.free(params_json);
         return self.call(method, params_json, .{ .release = held, .client = client }, alloc);
@@ -1224,12 +1259,11 @@ pub const KlippyCtx = struct {
         return self.call(method, encoded, .{ .timeout = internal_timeout }, alloc);
     }
 
-    /// Store a non-empty `gcode/script` script as a gcode store command
+    /// Store the non-empty script of a `gcode/script` request as a gcode store command
     /// (klippy_connection.py `gcode_received`), unless Klippy is disconnected.
     /// Core held: the store is read under Core.
-    fn recordGcodeCommand(self: *KlippyCtx, method: []const u8, params: std.json.Value) !void {
-        if (!self.isConnected()) return;
-        if (!std.mem.eql(u8, method, "gcode/script") or params != .object) return;
+    fn recordGcodeCommand(self: *KlippyCtx, params: std.json.Value) !void {
+        if (!self.isConnected() or params != .object) return;
         const ts = self.temp_store orelse return;
         const io = self.io orelse return;
         const script = params.object.get("script") orelse return;
@@ -1914,12 +1948,11 @@ test "gcode scripts and responses enter the gcode store like data_store.py" {
     // A script that Klippy cannot receive is not history.
     try std.testing.expectError(error.KlippyDisconnected, ctx.requestOffCore("gcode/script", .{ .object = params }, a));
     ctx.connected.store(true, .release);
-    try ctx.recordGcodeCommand("gcode/script", .{ .object = params });
+    try ctx.recordGcodeCommand(.{ .object = params });
     // Blank scripts and other methods are not stored.
     var blank: std.json.ObjectMap = .empty;
     try blank.put(a, "script", .{ .string = "  " });
-    try ctx.recordGcodeCommand("gcode/script", .{ .object = blank });
-    try ctx.recordGcodeCommand("info", .{ .object = params });
+    try ctx.recordGcodeCommand(.{ .object = blank });
     var resp: std.json.ObjectMap = .empty;
     try resp.put(a, "response", .{ .string = "ok" });
     try ctx.emitGcodeResponse(io, .{ .object = resp });

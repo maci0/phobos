@@ -16,6 +16,7 @@ const Io = std.Io;
 const socket_deadline = @import("../util/socket_deadline.zig");
 const deadline_writer = @import("../util/deadline_writer.zig");
 const tls_transport = @import("../util/tls.zig");
+const turn = @import("../server/turn.zig");
 pub const TlsOpts = tls_transport.Options;
 const TlsState = tls_transport.State;
 
@@ -272,6 +273,7 @@ pub const MqttClient = struct {
         const entry = try self.reserve(if (qos == 1) .puback else .pubrec, true);
         defer self.release(entry);
         try self.sendPublish(topic, payload, qos, retain, entry.id);
+        turn.pass();
         entry.done.wait(self.io) catch |err| {
             self.shutdownRecv();
             return err;

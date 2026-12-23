@@ -43,7 +43,8 @@ const jsonrpc = @import("../jsonrpc.zig");
 const webreq = @import("../json/params.zig");
 
 const Registry = registry.Registry;
-const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
+const klippy_connection = @import("klippy_connection.zig");
+const KlippyCtx = klippy_connection.KlippyCtx;
 const JobStateCtx = @import("job_state.zig").JobStateCtx;
 const sanitizePrintFilename = @import("print_config.zig").sanitizePrintFilename;
 const print_start = @import("print_start.zig");
@@ -269,9 +270,12 @@ pub fn handleFirmwareRestart(ctx: *anyopaque, params: std.json.Value, alloc: std
     return restart(ctx, params, alloc, "FIRMWARE_RESTART");
 }
 
-/// POST /printer/emergency_stop → printer.emergency_stop.
+/// POST /printer/emergency_stop → printer.emergency_stop. Runs without Core,
+/// which a slow client can hold for the length of a socket write timeout.
 pub fn handleEmergencyStop(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return klippyRequest(ctx, params, alloc, "emergency_stop", null);
+    const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
+    const k = self.klippy orelse return error.KlippyDisconnected;
+    return k.requestFor(params, null, klippy_connection.emergency_stop, .{ .object = .empty }, alloc);
 }
 
 // --- Registration ---
@@ -284,8 +288,8 @@ pub fn registerPrinter(reg: *Registry, ctx: *PrinterCtx) !void {
         .{ "print/cancel", handlePrintCancel },
         .{ "restart", handleRestart },
         .{ "firmware_restart", handleFirmwareRestart },
-        .{ "emergency_stop", handleEmergencyStop },
     }) |route| try reg.registerEndpoint(.{ .path = "/printer/" ++ route[0], .methods = &.{.POST} }, @ptrCast(ctx), route[1]);
+    try reg.registerEndpoint(.{ .path = "/printer/emergency_stop", .methods = &.{.POST}, .off_core = true }, @ptrCast(ctx), handleEmergencyStop);
 
     // Standard Klipper-proxied endpoints (is_remote). info / objects.* /
     // gcode.* / query_endstops.status. Each forwards to Klippy verbatim and

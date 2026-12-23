@@ -86,8 +86,50 @@ fn setTcpOptions(socket: net.Socket, stalled_ms: c_uint) error{SocketOptionFaile
     }
 }
 
+/// The connections on reserved handlers, oldest first. A new one replaces the
+/// oldest, so peers that send no request cannot keep the handlers. An emergency
+/// stop that was read is carried out even when its connection is dropped.
+const Reserve = struct {
+    mutex: Io.Mutex = .init,
+    streams: [Listener.reserved_conns]net.Stream = undefined,
+    len: usize = 0,
+
+    fn add(self: *Reserve, io: Io, stream: net.Stream) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.streams[self.len] = stream;
+        self.len += 1;
+    }
+
+    /// Call before the stream is closed, while its descriptor is unique.
+    fn remove(self: *Reserve, io: Io, stream: net.Stream) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.streams[0..self.len], 0..) |open, i| if (open.socket.handle == stream.socket.handle) {
+            @memmove(self.streams[i .. self.len - 1], self.streams[i + 1 .. self.len]);
+            self.len -= 1;
+            return;
+        };
+    }
+
+    fn dropOldest(self: *Reserve, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.len != 0) self.streams[0].shutdown(io, .both) catch |err| if (err == error.Canceled) io.recancel();
+    }
+
+    fn full(self: *Reserve, io: Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.len == self.streams.len;
+    }
+};
+
 pub const Listener = struct {
     server: net.Server,
+    /// Serves connections accepted while `max_concurrent_conns` are open, so an
+    /// emergency stop does not wait for one of them to close. It must end soon.
+    reserve_handler: ?CtxHandler = null,
 
     /// Bind a TCP listener to `host:port`. `port == 0` requests an
     /// ephemeral port (read back later via `port()`). A port another process
@@ -114,6 +156,9 @@ pub const Listener = struct {
     /// connections wait in the listen backlog instead of spawning a worker.
     pub const max_concurrent_conns = 128;
 
+    /// Handlers that `reserve_handler` may run above `max_concurrent_conns`.
+    pub const reserved_conns = 8;
+
     /// Per-handler stack size used by the daemon's owned Threaded backend. The
     /// deepest handler path (streaming upload: 64 KB read + 32 KB write buffers
     /// nested under the connection's 24 KB) peaks ~120 KB; 1 MB is ~8× headroom.
@@ -121,21 +166,29 @@ pub const Listener = struct {
     /// validate a size production no longer uses.
     pub const handler_stack_size: usize = 1 << 20;
 
-    fn connTaskCtxBounded(ctx: *anyopaque, io: Io, stream: net.Stream, handler: CtxHandler, sem: *Io.Semaphore) void {
+    fn connTaskCtxBounded(ctx: *anyopaque, io: Io, stream: net.Stream, handler: CtxHandler, sem: *Io.Semaphore, open: *std.atomic.Value(u32), reserve: ?*Reserve) void {
         defer sem.post(io);
+        defer if (reserve == null) {
+            _ = open.fetchSub(1, .monotonic);
+        };
         defer stream.close(io);
+        defer if (reserve) |r| r.remove(io, stream);
         handler(ctx, io, stream);
     }
 
     /// Accept loop: run `handler` with `ctx` for each connection on its own
-    /// task, at most `max_concurrent_conns` at once. A failed accept of one
+    /// task, at most `max_concurrent_conns` at once, plus `reserved_conns` with
+    /// a `reserve_handler`. A failed accept of one
     /// connection does not stop the loop; descriptor or memory exhaustion
     /// waits `accept_retry_delay` first. Returns when the listener shuts down
     /// or the loop is canceled, after canceling and joining live connections.
     pub fn serveWith(self: *Listener, io: Io, ctx: *anyopaque, handler: CtxHandler) !void {
         var group: Io.Group = .init;
         defer group.cancel(io);
-        var sem: Io.Semaphore = .{ .permits = max_concurrent_conns };
+        var sem: Io.Semaphore = .{ .permits = max_concurrent_conns + if (self.reserve_handler != null) @as(usize, reserved_conns) else 0 };
+        // Connections on `handler`.
+        var open: std.atomic.Value(u32) = .init(0);
+        var reserve: Reserve = .{};
         while (true) {
             const stream = self.server.accept(io) catch |err| switch (err) {
                 error.SocketNotListening, error.Canceled => return,
@@ -150,14 +203,19 @@ pub const Listener = struct {
                     return err;
                 },
             };
-            // Acquire a slot before spawning; blocks once `max_concurrent_conns`
-            // handlers are in flight, so the worker pool can't grow past the cap.
+            if (open.load(.monotonic) == max_concurrent_conns and reserve.full(io)) reserve.dropOldest(io);
+            // Acquire a slot before spawning; blocks once all handlers are in
+            // flight, so the worker pool can't grow past the cap.
             sem.wait(io) catch |err| {
                 stream.close(io);
                 std.log.warn("listener connection slot wait failed ({s})", .{@errorName(err)});
                 return err;
             };
-            group.concurrent(io, connTaskCtxBounded, .{ ctx, io, stream, handler, &sem }) catch |err| {
+            const reserved = open.load(.monotonic) == max_concurrent_conns;
+            if (reserved) reserve.add(io, stream) else _ = open.fetchAdd(1, .monotonic);
+            const serve = if (reserved) self.reserve_handler.? else handler;
+            group.concurrent(io, connTaskCtxBounded, .{ ctx, io, stream, serve, &sem, &open, if (reserved) &reserve else null }) catch |err| {
+                if (reserved) reserve.remove(io, stream) else _ = open.fetchSub(1, .monotonic);
                 // Spawn failed after acquiring sem: release the slot and close
                 // the accepted stream, else both leak and the listener wedges.
                 sem.post(io);
@@ -435,6 +493,24 @@ test "fuzz runtime I/O child environment retains variable values" {
             var marker_buffer: [32]u8 = undefined;
             const marker = try std.mem.print(&marker_buffer, "{d}", .{smith.value(u32)});
             try expectChildEnvironment(marker);
+        }
+    }.run, .{});
+}
+
+test "fuzz reserved connections keep their order and never exceed the reserve" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const io = std.testing.io;
+            var reserve: Reserve = .{};
+            for (0..64) |i| {
+                const stream: net.Stream = .{ .socket = .{ .handle = @intCast(i), .address = .{ .ip4 = .loopback(0) } } };
+                if (reserve.full(io) or smith.valueRangeAtMostWithHash(u8, 0, 2, 0) == 0) {
+                    if (reserve.len != 0) reserve.remove(io, reserve.streams[smith.valueRangeAtMostWithHash(u8, 0, @intCast(reserve.len - 1), 1)]);
+                } else reserve.add(io, stream);
+                for (reserve.streams[0..reserve.len], 0..) |open, n| {
+                    if (n != 0) try std.testing.expect(reserve.streams[n - 1].socket.handle < open.socket.handle);
+                }
+            }
         }
     }.run, .{});
 }

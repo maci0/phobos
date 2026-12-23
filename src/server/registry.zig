@@ -45,6 +45,10 @@ pub const ApiDef = struct {
     /// it WITHOUT the Core lock so concurrent reads execute in parallel. Only set
     /// for handlers proven not to mutate shared state or emit notifications.
     off_core: bool = false,
+    /// An off-Core handler that only reads memory or the database. The next
+    /// request of its WebSocket connection starts after it. Any other off-Core
+    /// handler may be slow, so the next request does not wait for it.
+    brief: bool = false,
 };
 
 /// A registered HTTP route: matched by (path, method).
@@ -163,6 +167,7 @@ pub const Registry = struct {
                 .ctx = ctx,
                 .handler = handler,
                 .off_core = def.off_core,
+                .keeps_turn = def.brief or def.is_remote,
                 .auth_required = def.auth_required,
                 .verb = def.methods[0],
                 .transports = def.transports,

@@ -1062,9 +1062,9 @@ pub fn registerMqtt(reg: *Registry, ctx: *MqttCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
     // Broker I/O blocks, so every MQTT handler runs off the Core lock. They
     // touch only MqttCtx state guarded by its own locks.
-    try reg.registerEndpoint(.{ .path = "/server/mqtt/publish", .methods = &.{.POST}, .transports = &local_transports, .off_core = true }, c, handlePublish);
+    try reg.registerEndpoint(.{ .path = "/server/mqtt/publish", .methods = &.{.POST}, .transports = &local_transports, .off_core = true, .brief = true }, c, handlePublish);
     try reg.registerEndpoint(.{ .path = "/server/mqtt/subscribe", .methods = &.{.POST}, .transports = &local_transports, .off_core = true }, c, handleSubscribe);
-    try reg.dispatcher.registerEntry("server.mqtt.publish_mqtt_topic", .{ .ctx = c, .handler = handlePublishPrefixed, .transports = &local_transports, .off_core = true });
+    try reg.dispatcher.registerEntry("server.mqtt.publish_mqtt_topic", .{ .ctx = c, .handler = handlePublishPrefixed, .transports = &local_transports, .off_core = true, .keeps_turn = true });
 }
 
 // --- Tests ---
@@ -1625,6 +1625,9 @@ test "registerMqtt wires off-Core routes and the JSON-RPC method" {
     try testing.expect(reg.lookup(.POST, "/server/mqtt/subscribe").?.off_core);
     try testing.expect(d.methods.get("server.mqtt.publish").?.off_core);
     try testing.expect(d.methods.get("server.mqtt.publish_mqtt_topic").?.off_core);
+    // Publishes of one connection reach the broker in the order sent.
+    try testing.expect(d.methods.get("server.mqtt.publish").?.keeps_turn);
+    try testing.expect(d.methods.get("server.mqtt.publish_mqtt_topic").?.keeps_turn);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

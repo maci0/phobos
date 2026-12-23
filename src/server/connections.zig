@@ -95,6 +95,21 @@ pub const Connections = struct {
     /// Pointer-stable storage: each Connection is heap-allocated so handlers can
     /// hold a `*Connection` while the list mutates underneath them.
     list: std.ArrayList(*Connection) = .empty,
+    /// Request tasks of all connections, not counting one for each connection.
+    extra_tasks: std.atomic.Value(u32) = .init(0),
+
+    pub const max_extra_tasks = 64;
+
+    /// Reserve a request task for a connection that already runs one.
+    pub fn reserveTask(self: *Connections) bool {
+        if (self.extra_tasks.fetchAdd(1, .monotonic) < max_extra_tasks) return true;
+        self.releaseTask();
+        return false;
+    }
+
+    pub fn releaseTask(self: *Connections) void {
+        _ = self.extra_tasks.fetchSub(1, .monotonic);
+    }
 
     pub fn init(alloc: std.mem.Allocator, core: *Core) Connections {
         return .{ .alloc = alloc, .core = core };

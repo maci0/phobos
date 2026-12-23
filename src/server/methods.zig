@@ -371,12 +371,12 @@ pub fn serverConfigHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Al
 /// Register the core endpoints into a `Registry`.
 pub fn registerCore(reg: *registry.Registry, info: *ServerInfo) !void {
     try reg.registerEndpoint(
-        .{ .path = "/server/info", .methods = &.{.GET}, .wrap_result = true, .off_core = true },
+        .{ .path = "/server/info", .methods = &.{.GET}, .wrap_result = true, .off_core = true, .brief = true },
         info.ctx(),
         serverInfoHandler,
     );
     try reg.registerEndpoint(
-        .{ .path = "/server/config", .methods = &.{.GET}, .wrap_result = true, .off_core = true },
+        .{ .path = "/server/config", .methods = &.{.GET}, .wrap_result = true, .off_core = true, .brief = true },
         info.ctx(),
         serverConfigHandler,
     );

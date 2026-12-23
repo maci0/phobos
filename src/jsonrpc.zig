@@ -17,6 +17,7 @@
 const std = @import("std");
 const jv = @import("json/value.zig");
 const Core = @import("server/core.zig").Core;
+const turn = @import("server/turn.zig");
 const enums = @import("server/enums.zig");
 const clock = @import("util/clock.zig");
 const unicode_case = @import("util/unicode_case.zig");
@@ -51,6 +52,9 @@ pub const Entry = struct {
     handler: HandlerFn,
     /// Run without the Core lock (read-only handler, see ApiDef.off_core).
     off_core: bool = false,
+    /// Keep the connection's turn while an off-Core handler runs (see
+    /// ApiDef.brief). One that sends to Klippy passes the turn itself.
+    keeps_turn: bool = false,
     auth_required: bool = true,
     /// Request type injected as `_method` (Moonraker passes it to the callback).
     verb: RequestType = .POST,
@@ -422,6 +426,35 @@ test "a 5xx handler fault is logged with method and error; a 4xx is not" {
     logFault(.INTERNAL, &long_method, error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "x" }, .{});
 }
 
+test "a batch runs its emergency stop first and keeps the reply order" {
+    const Log = struct {
+        calls: [3]u8 = undefined,
+        len: usize = 0,
+
+        fn note(ctx: *anyopaque, name: u8) std.json.Value {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls[self.len] = name;
+            self.len += 1;
+            return .{ .string = "ok" };
+        }
+        fn script(ctx: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return note(ctx, 'g');
+        }
+        fn halt(ctx: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            return note(ctx, 's');
+        }
+    };
+    var log: Log = .{};
+    var d = Dispatcher.init(std.testing.allocator);
+    defer d.deinit();
+    try d.register("script", &log, Log.script);
+    try d.register(stop_method, &log, Log.halt);
+    const reply = try d.handle("[{\"jsonrpc\":\"2.0\",\"method\":\"script\",\"id\":1},{\"jsonrpc\":\"2.0\",\"method\":\"printer.emergency_stop\",\"id\":2},{\"jsonrpc\":\"2.0\",\"method\":\"script\",\"id\":3}]", std.testing.allocator);
+    defer std.testing.allocator.free(reply);
+    try std.testing.expectEqualStrings("sgg", &log.calls);
+    try std.testing.expectEqualStrings("[{\"jsonrpc\":\"2.0\",\"result\":\"ok\",\"id\":1},{\"jsonrpc\":\"2.0\",\"result\":\"ok\",\"id\":2},{\"jsonrpc\":\"2.0\",\"result\":\"ok\",\"id\":3}]", reply);
+}
+
 test "LogContext names the connection and the request" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("request -", try std.mem.print(&buf, "{f}", .{LogContext{}}));
@@ -503,6 +536,21 @@ pub fn takesIdentity(method: []const u8) bool {
         "machine.sudo.info",           "machine.sudo.password",
     }) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
+}
+
+/// Overtakes every other request of its connection or batch.
+pub const stop_method = "printer.emergency_stop";
+
+pub fn isStop(request: std.json.Value) bool {
+    if (request != .object) return false;
+    const method = request.object.get("method") orelse return false;
+    return method == .string and std.mem.eql(u8, method.string, stop_method);
+}
+
+/// Index of the first emergency stop in a batch.
+pub fn stopIndex(batch: []const std.json.Value) ?usize {
+    for (batch, 0..) |item, i| if (isStop(item)) return i;
+    return null;
 }
 
 /// Build handler params from the request's object: drop client-supplied
@@ -605,12 +653,16 @@ pub const Dispatcher = struct {
                 if (items.items.len == 0) return invalidRequest(alloc, caller, .null, "empty batch");
                 var out: std.Io.Writer.Allocating = .init(alloc);
                 defer out.deinit();
-                for (items.items) |item| {
-                    const resp = switch (item) {
+                // An emergency stop does not wait for the items before it.
+                const stop = stopIndex(items.items);
+                const stop_reply = if (stop) |i| try self.processObject(caller, items.items[i].object, alloc) else null;
+                defer if (stop_reply) |reply| alloc.free(reply);
+                for (items.items, 0..) |item, i| {
+                    const resp = (if (i == stop) stop_reply else switch (item) {
                         .object => |obj| try self.processObject(caller, obj, alloc),
                         else => try invalidRequest(alloc, caller, .null, "non-object batch item"),
-                    } orelse continue;
-                    defer alloc.free(resp);
+                    }) orelse continue;
+                    defer if (i != stop) alloc.free(resp);
                     out.writer.writeByte(if (out.written().len == 0) '[' else ',') catch return error.OutOfMemory;
                     out.writer.writeAll(resp) catch return error.OutOfMemory;
                 }
@@ -677,6 +729,7 @@ pub const Dispatcher = struct {
         // lock so lock-wait (Core contention) counts toward latency: that
         // is the queueing an operator sees as a stalled request.
         const started_ns: u64 = if (self.io) |io| clock.monotonicNanos(io) else 0;
+        if (entry.off_core and !entry.keeps_turn) turn.pass();
         defer if (self.io) |io| logSlowDispatch(caller.transport, method, started_ns, io, log_ctx);
         if (!entry.off_core) if (self.core) |core| core.lock(self.io.?);
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);

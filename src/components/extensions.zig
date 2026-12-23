@@ -7,6 +7,7 @@ const jsonrpc = @import("../jsonrpc.zig");
 const registry = @import("../server/registry.zig");
 const connections = @import("../server/connections.zig");
 const notify = @import("../server/notify.zig");
+const turn = @import("../server/turn.zig");
 const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 
 pub const max_agent_methods = 256;
@@ -217,9 +218,14 @@ pub fn handleRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         bus.core.unlock(io);
         defer bus.core.lock(io);
         bus.conns.writeFrame(io, conn, frame) catch return error.AgentDisconnected;
+        turn.pass();
         waiter.ready.waitTimeout(io, deadline) catch |err| switch (err) {
             error.Timeout => return error.AgentRequestTimedOut,
-            error.Canceled => return error.Canceled,
+            // The session must end too, not start its next request.
+            error.Canceled => {
+                io.recancel();
+                return error.Canceled;
+            },
         };
     }
     if (waiter.failed) return error.AgentDisconnected;

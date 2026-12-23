@@ -49,6 +49,19 @@ pub const KlippySim = struct {
     /// "ready" (default 2).
     startup_polls: u32 = 2,
 
+    /// Withhold the replies to scripts or emergency stops until `release`.
+    hold_scripts: std.atomic.Value(bool) = .init(false),
+    hold_stops: std.atomic.Value(bool) = .init(false),
+    /// Guards the fields below and writes after the handshake.
+    mutex: Io.Mutex = .init,
+    received_changed: Io.Condition = .init,
+    /// Scripts and emergency stops in arrival order, as "gcode/script G28".
+    received: std.ArrayList([]const u8) = .empty,
+    held_ids: std.ArrayList([]const u8) = .empty,
+    /// Set by the first `info` poll.
+    polled: Io.Event = .unset,
+    stream: ?net.Stream = null,
+
     pub fn init(alloc: std.mem.Allocator, socket_path: []const u8) !*Self {
         const self = try alloc.create(Self);
         errdefer alloc.destroy(self);
@@ -61,6 +74,10 @@ pub const KlippySim = struct {
 
     pub fn deinit(self: *Self) void {
         self.stop();
+        for ([_]*std.ArrayList([]const u8){ &self.received, &self.held_ids }) |list| {
+            for (list.items) |item| self.alloc.free(item);
+            list.deinit(self.alloc);
+        }
         self.alloc.free(self.socket_path);
         self.alloc.destroy(self);
     }
@@ -112,6 +129,56 @@ pub const KlippySim = struct {
         }
     }
 
+    /// Wait up to 5 s until `count` scripts and emergency stops have arrived.
+    pub fn waitReceived(self: *Self, count: usize) !void {
+        const io = self.io.?;
+        const deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) };
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.received.items.len < count) try self.received_changed.waitTimeout(io, &self.mutex, deadline);
+    }
+
+    /// Wait up to 5 s for the bridge's first `info` poll.
+    pub fn waitPolled(self: *Self) !void {
+        try self.polled.waitTimeout(self.io.?, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    }
+
+    /// The `index`th script or emergency stop; valid until `deinit`.
+    pub fn receivedAt(self: *Self, index: usize) []const u8 {
+        self.mutex.lockUncancelable(self.io.?);
+        defer self.mutex.unlock(self.io.?);
+        return self.received.items[index];
+    }
+
+    /// Answer the withheld requests and withhold no more.
+    pub fn release(self: *Self) !void {
+        const io = self.io.?;
+        self.hold_scripts.store(false, .release);
+        self.hold_stops.store(false, .release);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.held_ids.items) |id| {
+            defer self.alloc.free(id);
+            try reply(io, self.stream.?, .{ .method = "", .id = id }, "\"result\":\"ok\"");
+        }
+        self.held_ids.clearRetainingCapacity();
+    }
+
+    /// Record a script or emergency stop. True when its reply is withheld.
+    fn record(self: *Self, io: Io, request: Request) !bool {
+        const is_stop = std.mem.eql(u8, request.method, "emergency_stop");
+        if (!is_stop and !std.mem.eql(u8, request.method, "gcode/script")) return false;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try self.received.ensureUnusedCapacity(self.alloc, 1);
+        self.received.appendAssumeCapacity(if (is_stop) try self.alloc.dupe(u8, request.method) else try self.alloc.print("{s} {s}", .{ request.method, request.params.script orelse "" }));
+        self.received_changed.broadcast(io);
+        if (!(if (is_stop) &self.hold_stops else &self.hold_scripts).load(.acquire)) return false;
+        try self.held_ids.ensureUnusedCapacity(self.alloc, 1);
+        self.held_ids.appendAssumeCapacity(try self.alloc.dupe(u8, request.id));
+        return true;
+    }
+
     /// Cancel and join pending accept, read or write operations. Idempotent.
     pub fn stop(self: *Self) void {
         self.running.store(false, .release);
@@ -156,6 +223,7 @@ pub const KlippySim = struct {
         // ----- Handshake -----
         if (!self.doHandshake(io, stream, alloc)) return;
 
+        self.stream = stream;
         self.ready.store(true, .release);
 
         // ----- Ready: read/respond loop -----
@@ -176,7 +244,9 @@ pub const KlippySim = struct {
             const parsed = self.readRequest(alloc) catch return false;
             defer parsed.deinit();
             const request = parsed.value;
+            if (self.record(io, request) catch return false) continue;
             const result = if (std.mem.eql(u8, request.method, "info")) info: {
+                self.polled.set(io);
                 ready_sent = poll_count >= self.startup_polls;
                 poll_count += 1;
                 break :info if (ready_sent) comptime infoResult("ready") else comptime infoResult("startup");
@@ -190,7 +260,10 @@ pub const KlippySim = struct {
             else if (std.mem.eql(u8, request.method, "gcode/subscribe_output")) gcode: {
                 gcode_done = true;
                 break :gcode "\"result\":{}";
-            } else return false;
+            } else if (std.mem.eql(u8, request.method, "emergency_stop"))
+                "\"result\":{}"
+            else
+                return false;
             reply(io, stream, request, result) catch return false;
         }
         return true;
@@ -206,6 +279,7 @@ pub const KlippySim = struct {
         while (self.readRequest(alloc)) |parsed| {
             defer parsed.deinit();
             const request = parsed.value;
+            if (self.record(io, request) catch return) continue;
             const script = if (std.mem.eql(u8, request.method, "gcode/script")) request.params.script orelse "" else null;
             // Klipper answers an error object; Moonraker forwards its message.
             // The print macro embeds the filename, so match it anywhere.
@@ -223,6 +297,8 @@ pub const KlippySim = struct {
                 "\"result\":null"
             else
                 continue;
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             reply(io, stream, request, result) catch return;
             if (busy or script == null) continue;
             writeFrame(io, stream, "{\"method\":\"process_gcode_response\",\"params\":{\"response\":\"ok\"}}") catch return;
