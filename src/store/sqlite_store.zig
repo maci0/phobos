@@ -160,11 +160,6 @@ pub const SqliteStore = struct {
             // page sorts the whole history namespace.
             try self.execSql("CREATE INDEX IF NOT EXISTS idx_namespace_store_ns_lenkey ON namespace_store (namespace, length(key), key);");
         }
-        // Moonraker's job_totals has PRIMARY KEY(provider,field,instance_id).
-        // Index a variant without it; a plain index cannot fail on duplicates.
-        if (try self.queryInt("SELECT count(*)=2 AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sqlite_autoindex_job_totals_1') " ++
-            "FROM pragma_table_info('job_totals') WHERE name IN ('provider','field')", &.{}) != 0)
-            try self.execSql("CREATE INDEX IF NOT EXISTS idx_job_totals_provider_field ON job_totals (provider, field);");
         // Sidecars left by an earlier process keep the mode they had.
         if (on_disk) for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
             var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -1291,7 +1286,7 @@ test "SqliteStore.open closes the database when a late step fails" {
         // A table under the index's name makes creating that index fail.
         var seed = try SqliteStore.open(io, path);
         defer seed.deinit();
-        try seed.execSql("CREATE TABLE job_totals (provider TEXT, field TEXT); CREATE TABLE idx_job_totals_provider_field (x);");
+        try seed.execSql("DROP INDEX idx_namespace_store_ns_lenkey; CREATE TABLE idx_namespace_store_ns_lenkey (x);");
     }
     try testing.expectError(Error.BackendError, SqliteStore.open(io, path));
     // Closing the last connection removes the write-ahead log.
@@ -1944,43 +1939,6 @@ test "SqliteStore: deleting the last shadow field cannot restore its migrated ro
     _ = try s.deleteItem(a, "history", "000001.only");
     try testing.expect((try s.getItem(a, "history", "000001")) == null);
     try testing.expect((try s.historyJobFromTable(a, "000001")) == null);
-}
-
-test "SqliteStore: PK-less job_totals gains provider index on open" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
-    defer testing.allocator.free(root);
-    var path_buf: [512]u8 = undefined;
-    const path = try std.mem.printSentinel(&path_buf, "{s}/db.sqlite", .{root}, 0);
-    {
-        var legacy = try SqliteStore.open(io, path);
-        try legacy.execSql(
-            \\CREATE TABLE job_totals (provider TEXT, field TEXT, maximum REAL, total REAL);
-            \\INSERT INTO job_totals VALUES ('history','total_jobs',NULL,9), ('history','total_jobs',NULL,9), ('other','reading',NULL,99);
-        );
-        legacy.deinit();
-    }
-    var s = try SqliteStore.open(io, path);
-    defer s.deinit();
-    {
-        const stmt = try s.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_job_totals_provider_field'");
-        defer _ = c.sqlite3_finalize(stmt);
-        try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
-    }
-    {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const totals = try s.totalsFromTable(a);
-        try testing.expectEqual(@as(f64, 9), totals.object.get("totals").?.object.get("total_jobs").?.float);
-    }
-    // The index is already there on the next open.
-    var again = try SqliteStore.open(io, path);
-    defer again.deinit();
 }
 
 test "SqliteStore: open adds the history-order index to a plain namespace_store" {
