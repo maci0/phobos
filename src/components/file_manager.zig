@@ -94,22 +94,17 @@ fn isGcodeExt(name: []const u8) bool {
 
 // --- Context ---
 
-/// Cached parsed gcode metadata, validated by (size, mtime). Each entry owns an
-/// arena holding its deep-copied value, so eviction is a single arena.deinit().
+/// A cached metadata record, valid while the file keeps this size and mtime.
 const MetaEntry = struct {
     size: u64,
     mtime: f64,
-    /// Arena capacity, counted against `metadata_cache_max_bytes`.
-    bytes: usize,
-    arena: std.heap.ArenaAllocator,
-    value: std.json.Value,
+    /// The record as JSON text, a fraction of the size of its parsed form.
+    json: []u8,
 };
 
-/// Metadata cache caps. `server.files.metadata` re-reads up to 256 KiB + re-parses
-/// the gcode header on every call; Mainsail/Fluidd request it for every file in a
-/// listing, so on slow eMMC this is a real, repeated stall. The cache is bounded
-/// by entries and arena bytes and cleared wholesale on overflow. A record
-/// larger than the byte cap is not cached. Thumbnail images are stored on disk.
+/// Metadata cache caps. Mainsail and Fluidd request metadata for every file in a
+/// listing, and each uncached request reads and parses up to 512 KiB. A record
+/// larger than the byte cap is not cached.
 const metadata_cache_cap = 256;
 const metadata_cache_max_bytes = 512 * 1024;
 
@@ -134,7 +129,7 @@ pub const FileCtx = struct {
     io: ?std.Io = null,
     /// Parsed-metadata cache keyed by absolute path (key owned by gpa).
     metadata_cache: std.StringHashMapUnmanaged(MetaEntry) = .empty,
-    /// Sum of `MetaEntry.bytes` in `metadata_cache`.
+    /// Sum of `MetaEntry.json` lengths in `metadata_cache`.
     metadata_cache_bytes: usize = 0,
     /// Guards metadata_cache, which is read and filled outside Core. No-op when
     /// io is unset.
@@ -319,51 +314,41 @@ pub const FileCtx = struct {
         if (self.io) |io| self.metadata_cache_mutex.unlock(io);
     }
 
-    /// Return a request-arena copy of the cached metadata for `abs` if present
-    /// and still valid for (size, mtime); else null.
+    /// The cached metadata for `abs` in `alloc`, an arena, when it is still valid
+    /// for (size, mtime). A whole-number float reads back as an integer; both
+    /// print the same.
     fn cachedMetadata(self: *FileCtx, alloc: std.mem.Allocator, abs: []const u8, size: u64, mtime: f64) ?std.json.Value {
-        self.lockMeta();
-        defer self.unlockMeta();
-        const e = self.metadata_cache.getPtr(abs) orelse return null;
-        if (e.size != size or e.mtime != mtime) return null;
-        return jv.deepCopy(alloc, e.value) catch null;
+        const json = blk: {
+            self.lockMeta();
+            defer self.unlockMeta();
+            const entry = self.metadata_cache.getPtr(abs) orelse return null;
+            if (entry.size != size or entry.mtime != mtime) return null;
+            break :blk alloc.dupe(u8, entry.json) catch return null;
+        };
+        return std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch null;
     }
 
-    /// Store a cache copy of freshly-built metadata (deep-copied into a private
-    /// arena). Replaces any prior entry for the path; under capacity pressure
-    /// evicts only enough entries to fit the new one.
+    /// Cache a freshly built record, replacing the one for this path. Out of
+    /// memory only means the record is parsed again next time.
     fn cacheMetadata(self: *FileCtx, abs: []const u8, size: u64, mtime: f64, value: std.json.Value) void {
         self.lockMeta();
         defer self.unlockMeta();
-        // The old entry stays valid until the new copy exists.
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        const copy = jv.deepCopy(arena.allocator(), value) catch {
-            arena.deinit();
-            return;
-        };
-        const bytes = arena.queryCapacity();
         self.evictEntry(abs);
-        if (bytes > metadata_cache_max_bytes) {
-            arena.deinit();
-            return;
-        }
+        const json = std.json.Stringify.valueAlloc(self.gpa, jv.StringifyValue{ .value = value }, .{}) catch return;
+        if (json.len > metadata_cache_max_bytes) return self.gpa.free(json);
         // Evict only until the new entry fits: clearing everything would make
         // each extended listing of more than `cap` files miss every file.
-        while (self.metadata_cache.count() >= metadata_cache_cap or self.metadata_cache_bytes + bytes > metadata_cache_max_bytes) {
-            var it = self.metadata_cache.iterator();
-            const victim_key = (it.next() orelse break).key_ptr.*;
-            self.evictEntry(victim_key);
+        while (self.metadata_cache.count() >= metadata_cache_cap or self.metadata_cache_bytes + json.len > metadata_cache_max_bytes) {
+            var it = self.metadata_cache.keyIterator();
+            self.evictEntry(it.next().?.*);
         }
-        const key = self.gpa.dupe(u8, abs) catch {
-            arena.deinit();
-            return;
-        };
-        self.metadata_cache.put(self.gpa, key, .{ .size = size, .mtime = mtime, .bytes = bytes, .arena = arena, .value = copy }) catch {
+        const key = self.gpa.dupe(u8, abs) catch return self.gpa.free(json);
+        self.metadata_cache.put(self.gpa, key, .{ .size = size, .mtime = mtime, .json = json }) catch {
             self.gpa.free(key);
-            arena.deinit();
+            self.gpa.free(json);
             return;
         };
-        self.metadata_cache_bytes += bytes;
+        self.metadata_cache_bytes += json.len;
     }
 
     /// Drop the records an observed change can affect. Records are also
@@ -379,16 +364,15 @@ pub const FileCtx = struct {
     /// `abs` may be the entry's own key.
     fn evictEntry(self: *FileCtx, abs: []const u8) void {
         const removed = self.metadata_cache.fetchRemove(abs) orelse return;
-        self.metadata_cache_bytes -= removed.value.bytes;
-        var arena = removed.value.arena;
-        arena.deinit();
+        self.metadata_cache_bytes -= removed.value.json.len;
+        self.gpa.free(removed.value.json);
         self.gpa.free(removed.key);
     }
 
     fn evictMetadata(self: *FileCtx) void {
         var it = self.metadata_cache.iterator();
         while (it.next()) |e| {
-            e.value_ptr.arena.deinit();
+            self.gpa.free(e.value_ptr.json);
             self.gpa.free(e.key_ptr.*);
         }
         self.metadata_cache.clearRetainingCapacity();
@@ -3573,7 +3557,7 @@ test "extended directory metadata releases per-file parsing buffers" {
             for (files) |file| {
                 try testing.expectEqualStrings("PrusaSlicer", file.object.get("slicer").?.string);
                 try testing.expectEqualStrings("2.7.4", file.object.get("slicer_version").?.string);
-                try testing.expectEqual(@as(f64, 5), file.object.get("estimated_time").?.float);
+                try testing.expectEqual(@as(f64, 5), try std.json.innerParseFromValue(f64, a, file.object.get("estimated_time").?, .{}));
                 const thumbnail = file.object.get("thumbnails").?.array.items[0].object;
                 try testing.expect(std.mem.endsWith(u8, thumbnail.get("relative_path").?.string, "-1x1.png"));
                 try testing.expectEqual(@as(i64, 3), thumbnail.get("size").?.integer);
@@ -3651,7 +3635,7 @@ test "handleMetadata: thumbnail-heavy records keep the cache under its byte cap"
         try testing.expect(c.metadata_cache_bytes <= metadata_cache_max_bytes);
         var sum: usize = 0;
         var it = c.metadata_cache.valueIterator();
-        while (it.next()) |e| sum += e.bytes;
+        while (it.next()) |e| sum += e.json.len;
         try testing.expectEqual(sum, c.metadata_cache_bytes);
     }
     try testing.expectEqual(names.len, c.metadata_cache.count());
