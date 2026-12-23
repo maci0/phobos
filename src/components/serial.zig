@@ -104,7 +104,18 @@ pub const Serial = struct {
     /// unplugged terminal is an error: its reads return end of file without
     /// waiting, so a caller that retried would spin.
     pub fn readSome(self: *Serial, buf: []u8) !usize {
-        return self.file.readStreaming(self.io, &.{buf}) catch |err| switch (err) {
+        return self.readResult(self.file.readStreaming(self.io, &.{buf}));
+    }
+
+    /// `readSome` with its own `timeout` for the first byte, which sleeps in one
+    /// poll; `error.Timeout` when none arrives.
+    pub fn readSomeTimeout(self: *Serial, buf: []u8, timeout: Io.Timeout) !usize {
+        const result = try self.io.operateTimeout(.{ .file_read_streaming = .{ .file = self.file, .data = &.{buf} } }, timeout);
+        return self.readResult(result.file_read_streaming);
+    }
+
+    fn readResult(self: *Serial, result: anytype) !usize {
+        return result catch |err| switch (err) {
             error.EndOfStream => if (try self.hungUp()) error.SerialDisconnected else 0,
             else => return err,
         };
@@ -115,23 +126,6 @@ pub const Serial = struct {
         var queued: c_int = 0;
         const result = try self.io.operate(.{ .device_io_control = .{ .file = self.file, .code = std.posix.T.IOCOUTQ, .arg = &queued } });
         return result.device_io_control == -@as(i32, @backingInt(std.posix.E.IO));
-    }
-
-    /// Cancel and join a read at `timeout`; unread bytes remain on the stream.
-    pub fn readSomeTimeout(self: *Serial, buf: []u8, timeout: Io.Timeout) !usize {
-        const Outcome = union(enum) { read: anyerror!usize, expired: Io.Cancelable!void };
-        var outcomes: [2]Outcome = undefined;
-        var select: Io.Select(Outcome) = .init(self.io, &outcomes);
-        defer select.cancelDiscard();
-        try select.concurrent(.read, readSome, .{ self, buf });
-        try select.concurrent(.expired, Io.Timeout.sleep, .{ timeout, self.io });
-        return switch (try select.await()) {
-            .read => |result| try result,
-            .expired => |result| blk: {
-                try result;
-                break :blk error.Timeout;
-            },
-        };
     }
 
     pub fn close(self: *Serial) void {
@@ -274,6 +268,7 @@ test "Serial.readSome reports an unplugged terminal instead of an endless zero" 
     try testing.expect(try serial.hungUp());
     var byte: [1]u8 = undefined;
     for (0..2) |_| try testing.expectError(error.SerialDisconnected, serial.readSome(&byte));
+    try testing.expectError(error.SerialDisconnected, serial.readSomeTimeout(&byte, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
 }
 
 test "fuzz Serial deadlines preserve bounded pseudo-terminal bytes" {

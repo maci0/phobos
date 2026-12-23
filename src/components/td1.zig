@@ -212,6 +212,8 @@ pub fn scanTimestamp(io: std.Io, buf: []u8) []const u8 {
 }
 
 const protocol_timeout: std.Io.Duration = .fromSeconds(5);
+/// A blocked read notices a stop or reboot request within this time.
+const request_check_interval: std.Io.Duration = .fromSeconds(1);
 const reboot_wait: std.Io.Duration = .fromSeconds(10);
 const max_error_bytes = 4096;
 const max_error_blocks = 64;
@@ -227,7 +229,8 @@ const Lines = struct {
         while (true) {
             if (reader.stop.isSet()) return error.Canceled;
             if (abort_for_reboot and reader.reboot_requested.load(.acquire)) return error.RebootRequested;
-            if (deadline.deadline.untilNow(reader.io).raw.nanoseconds >= 0) return error.Timeout;
+            const remaining = -deadline.deadline.untilNow(reader.io).raw.nanoseconds;
+            if (remaining <= 0) return error.Timeout;
             if (std.mem.findScalar(u8, self.bytes[self.start..self.end], '\n')) |at| {
                 const line = self.bytes[self.start..][0 .. at + 1];
                 self.start += at + 1;
@@ -237,9 +240,11 @@ const Lines = struct {
             self.end -= self.start;
             self.start = 0;
             if (self.end == self.bytes.len) return error.LineTooLong;
-            const n = try port.readSomeTimeout(self.bytes[self.end..], deadline);
-            self.end += n;
-            if (n == 0 and deadline.deadline.untilNow(reader.io).raw.nanoseconds >= 0) return error.Timeout;
+            const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(@min(remaining, request_check_interval.nanoseconds)), .clock = .awake } };
+            self.end += port.readSomeTimeout(self.bytes[self.end..], wait) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => return err,
+            };
         }
     }
 };

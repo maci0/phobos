@@ -61,10 +61,9 @@ const http_attempts = 3;
 const http_retry_pause: std.Io.Duration = .fromMilliseconds(100);
 const init_retry_pause: std.Io.Duration = .fromSeconds(2);
 const init_retry_time: std.Io.Duration = .fromSeconds(120);
-const serial_idle_pause: std.Io.Duration = .fromMilliseconds(10);
 /// Cap on registered strips (config sections are trusted, but a fat
 /// config must not grow the registry without bound). Serial strips each
-/// also pin a reader thread once used.
+/// also pin a reader task once used.
 pub const max_strips: usize = 128;
 
 /// A stable, pinned serial port. Core protects strip state; this mutex protects
@@ -74,8 +73,7 @@ const SerialLink = struct {
     refs: std.atomic.Value(u32) = .init(1),
     mutex: std.Io.Mutex = .init,
     port: ?serial_mod.Serial = null,
-    reader: ?std.Thread = null,
-    stop: std.Io.Event = .unset,
+    reader: ?std.Io.Future(void) = null,
     reply_ready: std.Io.Event = .unset,
     waiting: std.atomic.Value(bool) = .init(false),
     failed: std.atomic.Value(bool) = .init(false),
@@ -98,31 +96,30 @@ const SerialLink = struct {
 
     fn closePort(self: *SerialLink) void {
         const port = if (self.port) |*port| port else return;
-        self.stop.set(port.io);
-        // Closing the fd first unblocks a readSome stuck on a silent device:
-        // stop is only polled between reads, and the reader holds no timeout.
-        // The fd may race with a concurrent read, but the reader is joined
-        // before any reopen or reuse, and this is the existing close-under-
-        // read pattern for serial links.
-        port.close();
-        if (self.reader) |reader| reader.join();
+        if (self.reader) |*reader| reader.cancel(port.io);
         self.reader = null;
+        port.close();
         self.port = null;
     }
 
+    /// Runs until canceled: a device whose replies nobody reads stalls on its
+    /// next write.
     fn readReplies(self: *SerialLink) void {
         const port = &self.port.?;
         var reply: [max_reply_bytes]u8 = undefined;
         var len: usize = 0;
         var dropping = false;
-        while (!self.stop.isSet()) {
-            const n = port.readSome(reply[len..]) catch {
-                if (self.stop.isSet()) return;
-                self.failed.store(true, .release);
-                self.reply_ready.set(port.io);
-                return;
+        while (true) {
+            const n = port.readSomeTimeout(reply[len..], .{ .duration = .{ .raw = .fromSeconds(std.time.s_per_day), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return,
+                else => {
+                    self.failed.store(true, .release);
+                    self.reply_ready.set(port.io);
+                    return;
+                },
             };
-            if (n == 0 and sleep.untilStopped(port.io, serial_idle_pause, &self.stop)) return;
+            if (n == 0) return; // The end of a regular file.
             len += n;
             while (std.mem.findScalar(u8, reply[0..len], '\n')) |end| {
                 const line = std.mem.trim(u8, reply[0..end], " \r\t");
@@ -148,9 +145,8 @@ const SerialLink = struct {
         if (self.failed.load(.acquire)) self.closePort();
         if (self.port == null) {
             self.port = try serial_mod.Serial.open(io, path, baud);
-            self.stop.reset();
             self.failed.store(false, .release);
-            self.reader = std.Thread.spawn(.{ .stack_size = 1 << 20 }, readReplies, .{self}) catch |err| {
+            self.reader = io.concurrent(readReplies, .{self}) catch |err| {
                 self.closePort();
                 return err;
             };
@@ -1562,10 +1558,9 @@ test "serial link release joins a reader blocked on a silent device" {
     defer keepalive.close();
     const link = try SerialLink.create(std.heap.smp_allocator);
     // Open the port and its reader via a non-query send; the silent PTY
-    // never replies, so readReplies blocks in readSome.
+    // never replies, so readReplies blocks in its read.
     try link.send(aio, pty.path(), default_baud, .fromSeconds(2), "{\"v\":true}", false);
-    // Release must close the fd, wake the blocked read, and join promptly
-    // instead of hanging forever on join().
+    // Release must wake the blocked read and join promptly.
     const started = std.Io.Clock.Timestamp.now(aio, .awake);
     link.release();
     try std.testing.expect(started.untilNow(aio).raw.toMilliseconds() < 2000);
