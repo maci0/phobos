@@ -358,7 +358,7 @@ pub fn parse(arena: std.mem.Allocator, header: []const u8, footer: []const u8, s
     var thumbnails: std.ArrayList(Thumbnail) = .empty;
     if (id.slicer.thumbnails) {
         try parseThumbnails(arena, header, &thumbnails);
-        const overlap = footer.len -| (size - header.len);
+        const overlap = footer.len -| std.math.lossyCast(usize, size - header.len);
         try parseThumbnails(arena, footer[overlap..], &thumbnails);
     }
     return .{ .metadata = p.metadata, .errors = p.errors.items, .thumbnails = thumbnails.items };
