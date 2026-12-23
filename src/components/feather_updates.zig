@@ -156,17 +156,20 @@ fn sourceInfo(status: std.json.Value, key: []const u8) ?std.json.Value {
     return versions.object.get(key);
 }
 
-/// Cached Forge-X snapshot. Does not `git fetch`. `token` is Feather's
+/// Forge-X snapshot without a `git fetch`. `token` is Feather's
 /// request id. On failure `error` is set and the snapshot keys are absent.
 pub fn statusResponse(self: *FeatherCtx, alloc: std.mem.Allocator, token: i64) !std.json.Value {
+    const status = if (self.updates) |updates| update_manager.handleStatus(updates, .null, alloc) catch null else null;
+    return snapshotResponse(self, alloc, token, status);
+}
+
+/// `statusResponse` from an update manager status payload. Null means there is
+/// none.
+fn snapshotResponse(self: *FeatherCtx, alloc: std.mem.Allocator, token: i64, payload: ?std.json.Value) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "token", .{ .integer = token });
     try obj.put(alloc, "error", .{ .string = "" });
-    const updates = self.updates orelse {
-        try obj.put(alloc, "error", .{ .string = "Moonraker update status is unavailable" });
-        return .{ .object = obj };
-    };
-    const status = update_manager.handleStatus(updates, .null, alloc) catch {
+    const status = payload orelse {
         try obj.put(alloc, "error", .{ .string = "Moonraker update status is unavailable" });
         return .{ .object = obj };
     };
@@ -315,13 +318,13 @@ pub fn freshStatus(self: *FeatherCtx, alloc: std.mem.Allocator, token: i64) !std
     const updates = self.updates orelse return statusResponse(self, alloc, token);
     var params: std.json.ObjectMap = .empty;
     try params.put(alloc, "name", .{ .string = self.update_key });
-    _ = update_manager.handleRefresh(updates, .{ .object = params }, alloc) catch |err| {
+    const status = update_manager.handleRefresh(updates, .{ .object = params }, alloc) catch |err| {
         var response: std.json.ObjectMap = .empty;
         try response.put(alloc, "token", .{ .integer = token });
         try response.put(alloc, "error", .{ .string = @errorName(err) });
         return .{ .object = response };
     };
-    return statusResponse(self, alloc, token);
+    return snapshotResponse(self, alloc, token, status);
 }
 
 fn failureState(alloc: std.mem.Allocator, token: i64, message: []const u8) !std.json.Value {
