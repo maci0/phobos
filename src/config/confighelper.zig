@@ -223,14 +223,7 @@ pub const ConfigParser = struct {
             if (trimmed.len == 0) continue;
             if (trimmed[0] == '#' or trimmed[0] == ';') continue;
 
-            // Strip inline comments and unescape escaped comment chars.
-            var icom_stack: [4096]u8 = undefined;
-            const icom_heap: ?[]u8 = if (line_exp.len + 1 > icom_stack.len)
-                self.alloc.alloc(u8, line_exp.len + 1) catch return ConfigError.OutOfMemory
-            else
-                null;
-            defer if (icom_heap) |h| self.alloc.free(h);
-            const processed = if (self.inline_comments) stripInlineComment(line_exp, icom_heap orelse &icom_stack) else line_exp;
+            const processed = if (self.inline_comments) stripInlineComment(line_exp) else line_exp;
 
             const line_indent = std.mem.findNone(u8, processed, " ") orelse processed.len;
 
@@ -521,94 +514,50 @@ fn freeKeys(alloc: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) vo
     while (it.next()) |k| alloc.free(k.*);
 }
 
-fn expandTabs(src: []const u8, buf: []u8, tab_size: usize) []const u8 {
-    var out_len: usize = 0;
+/// `src` with tabs expanded to `tab_size` stops. Like Python's
+/// `str.expandtabs`, columns count characters, not bytes, and restart at a line
+/// break. `buf` holds at least `tab_size` bytes for each byte of `src`.
+fn expandTabs(src: []const u8, buf: []u8, tab_size: usize) []u8 {
+    var len: usize = 0;
     var col: usize = 0;
-    // Python `str.expandtabs` counts characters (code points) per column,
-    // not bytes: "é\t" expands to "é" + 3 spaces at tab size 4, whereas a
-    // byte counter would emit only 2. Continuation bytes are copied through
-    // without advancing the column; invalid bytes count once each (matching
-    // the code-point helpers elsewhere), and `\r`/`\n` reset the column as
-    // in Python.
     var i: usize = 0;
     while (i < src.len) {
         const c = src[i];
         if (c == '\t') {
-            const spaces = tab_size - (col % tab_size);
-            const to_write = @min(spaces, buf.len - out_len);
-            @memset(buf[out_len .. out_len + to_write], ' ');
-            out_len += to_write;
-            col += to_write;
-            i += 1;
-        } else if (c == '\r' or c == '\n') {
-            if (out_len >= buf.len) break;
-            buf[out_len] = c;
-            out_len += 1;
-            col = 0;
-            i += 1;
-        } else if (c < 0x80) {
-            if (out_len >= buf.len) break;
-            buf[out_len] = c;
-            out_len += 1;
-            col += 1;
+            const spaces = tab_size - col % tab_size;
+            @memset(buf[len..][0..spaces], ' ');
+            len += spaces;
+            col += spaces;
             i += 1;
         } else {
-            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
-            const take = @min(seq_len, src.len - i);
-            if (out_len + take > buf.len) break;
-            @memcpy(buf[out_len .. out_len + take], src[i .. i + take]);
-            out_len += take;
-            col += 1;
-            i += take;
+            // An invalid byte counts as one character.
+            const size = @min(std.unicode.utf8ByteSequenceLength(c) catch 1, src.len - i);
+            @memcpy(buf[len..][0..size], src[i..][0..size]);
+            len += size;
+            col = if (c == '\r' or c == '\n') 0 else col + 1;
+            i += size;
         }
     }
-    return buf[0..out_len];
+    return buf[0..len];
 }
 
-/// Strip inline comments: first ` #` or ` ;` (space + char) truncates.
-/// Then unescape ` \#` → ` #` and ` \;` → ` ;`.
-fn stripInlineComment(src: []const u8, buf: []u8) []const u8 {
-    const raw_copy_len = @min(src.len, buf.len);
-    // Caller uses this buffer as long-lived config text later; a cut
-    // multi-byte sequence must be dropped, not stored (see
-    // `unicode_case.truncateUtf8`).
-    const copy_len = blk: {
-        var len = raw_copy_len;
-        while (len > 0 and !std.unicode.utf8ValidateSlice(src[0..len])) len -= 1;
-        break :blk len;
-    };
-    @memcpy(buf[0..copy_len], src[0..copy_len]);
-    var work_len = copy_len;
-
-    // Truncate at first unescaped ` #` or ` ;`.
-    var i: usize = 0;
-    while (i + 1 < work_len) : (i += 1) {
-        if (buf[i] == ' ' and (buf[i + 1] == '#' or buf[i + 1] == ';')) {
-            work_len = i;
+/// Cut `line` at its first ` #` or ` ;`, then unescape ` \#` and ` \;` in
+/// place.
+fn stripInlineComment(line: []u8) []u8 {
+    var end = line.len;
+    for (line, 0..) |c, i| {
+        if (i > 0 and line[i - 1] == ' ' and (c == '#' or c == ';')) {
+            end = i - 1;
             break;
         }
     }
-
-    // Unescape in-place.
-    var ri: usize = 0;
-    var wi: usize = 0;
-    while (ri < work_len) {
-        if (ri + 2 < work_len and
-            buf[ri] == ' ' and buf[ri + 1] == '\\' and
-            (buf[ri + 2] == '#' or buf[ri + 2] == ';'))
-        {
-            buf[wi] = ' ';
-            wi += 1;
-            buf[wi] = buf[ri + 2];
-            wi += 1;
-            ri += 3;
-        } else {
-            buf[wi] = buf[ri];
-            wi += 1;
-            ri += 1;
-        }
+    var len: usize = 0;
+    for (line[0..end], 0..) |c, i| {
+        if (c == '\\' and i > 0 and line[i - 1] == ' ' and i + 1 < end and (line[i + 1] == '#' or line[i + 1] == ';')) continue;
+        line[len] = c;
+        len += 1;
     }
-    return buf[0..wi];
+    return line[0..len];
 }
 
 /// Paths matching `pattern` below `dir`, in the order Python sorts `Path`s: by
@@ -1323,31 +1272,20 @@ test "parseString: leading UTF-8 BOM is stripped" {
     try std.testing.expectEqualStrings("example.local", cfg.get("server", "host").?);
 }
 
-test "stripInlineComment: strips space-hash" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("hello", stripInlineComment("hello # comment", &buf));
-}
-
-test "stripInlineComment: strips space-semicolon" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("hello", stripInlineComment("hello ; comment", &buf));
-}
-
-test "stripInlineComment: preserves escaped hash" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("hello # not comment", stripInlineComment("hello \\# not comment", &buf));
-}
-
-test "stripInlineComment: no comment unchanged" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("plain text", stripInlineComment("plain text", &buf));
-}
-
-test "stripInlineComment: buffer cut inside a multi-byte sequence drops the partial sequence" {
-    var buf: [5]u8 = undefined;
-    const out = stripInlineComment("abcd\u{20ac}xyz", &buf);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
-    try std.testing.expectEqualStrings("abcd", out);
+test "stripInlineComment: cuts comments and unescapes comment characters" {
+    for ([_][2][]const u8{
+        .{ "hello # comment", "hello" },
+        .{ "hello ; comment", "hello" },
+        .{ "hello \\# not comment", "hello # not comment" },
+        .{ "a \\; b \\# c ; d", "a ; b # c" },
+        .{ "a#b \\", "a#b \\" },
+        .{ " #", "" },
+        .{ "plain text", "plain text" },
+    }) |case| {
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..case[0].len], case[0]);
+        try std.testing.expectEqualStrings(case[1], stripInlineComment(buf[0..case[0].len]));
+    }
 }
 
 test "fuzz parseString: never crashes on arbitrary input" {
@@ -1401,13 +1339,20 @@ test "fuzz globMatch: no panics" {
     }.run, .{});
 }
 
-test "fuzz stripInlineComment: no panics" {
+test "fuzz expandTabs and stripInlineComment stay within the line" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var buf_in: [256]u8 = undefined;
-            var buf_out: [256]u8 = undefined;
-            smith.bytesWithHash(&buf_in, 0);
-            _ = stripInlineComment(&buf_in, &buf_out);
+            var in: [128]u8 = undefined;
+            smith.bytesWithHash(&in, 0);
+            for (&in) |*byte| if (byte.* < 0x60) {
+                byte.* = " \t\\#;a"[byte.* % 6];
+            };
+            var buf: [in.len * 4]u8 = undefined;
+            const expanded = expandTabs(&in, &buf, 4);
+            try std.testing.expect(expanded.len >= in.len);
+            try std.testing.expect(std.mem.findScalar(u8, expanded, '\t') == null);
+            const len = expanded.len;
+            try std.testing.expect(stripInlineComment(expanded).len <= len);
         }
     }.run, .{});
 }
