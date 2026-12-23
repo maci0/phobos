@@ -205,7 +205,8 @@ pub const ConfigParser = struct {
             section_options.deinit(self.alloc);
         }
 
-        var lines = std.mem.splitScalar(u8, text, '\n');
+        // Python's universal newlines: LF, CR LF or CR. Blank lines are skipped.
+        var lines = std.mem.splitAny(u8, text, "\r\n");
         while (lines.next()) |raw_line| {
             // Expand tabs (4-space stops — Moonraker uses expandtabs(4)).
             // Stack buffer for normal lines; heap for over-long lines so a long
@@ -260,6 +261,7 @@ pub const ConfigParser = struct {
                 const close = std.mem.findScalar(u8, stripped, ']') orelse
                     return ConfigError.ParseError;
                 const sec_name = unicode_case.trim(stripped[1..close]);
+                if (sec_name.len == 0) return ConfigError.ParseError;
 
                 // Include directive?
                 if (self.process_includes and std.mem.startsWith(u8, sec_name, "include ")) {
@@ -715,6 +717,22 @@ test "parse: CRLF line endings from Windows-edited configs" {
     try p.parseString("[sec]\r\nkey: value\r\nlist:\r\n    one\r\n    two\r\n");
     try std.testing.expectEqualStrings("value", p.get("sec", "key").?);
     try std.testing.expectEqualStrings("\none\ntwo", p.get("sec", "list").?);
+}
+
+test "parse: CR line endings" {
+    var p = ConfigParser.init(std.testing.allocator);
+    defer p.deinit();
+    try p.parseString("[sec]\rkey: value\rlist:\r    one\r    two\r");
+    try std.testing.expectEqualStrings("value", p.get("sec", "key").?);
+    try std.testing.expectEqualStrings("\none\ntwo", p.get("sec", "list").?);
+}
+
+test "parse: a section needs a name" {
+    for ([_][]const u8{ "[]\n", "[ ]\nkey: value\n" }) |text| {
+        var p = ConfigParser.init(std.testing.allocator);
+        defer p.deinit();
+        try std.testing.expectError(ConfigError.ParseError, p.parseString(text));
+    }
 }
 
 test "parse: section names with spaces" {
