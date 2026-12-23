@@ -355,6 +355,13 @@ fn decodeEntity(name: []const u8, buf: *[4]u8) ?[]const u8 {
 // --- RFC 2822 date parser ---
 
 const epoch = std.time.epoch;
+/// Named zones of Python's `email.utils`, in hours from UTC.
+const zone_hours = std.StaticStringMapWithEql(i64, std.ascii.eqlIgnoreCase).initComptime(.{
+    .{ "GMT", 0 },  .{ "UT", 0 },   .{ "UTC", 0 },  .{ "Z", 0 },
+    .{ "AST", -4 }, .{ "ADT", -3 }, .{ "EST", -5 }, .{ "EDT", -4 },
+    .{ "CST", -6 }, .{ "CDT", -5 }, .{ "MST", -7 }, .{ "MDT", -6 },
+    .{ "PST", -8 }, .{ "PDT", -7 },
+});
 const DAY_NAMES = [_][]const u8{ "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
 
 /// Parse an RFC 2822 date string to Unix timestamp (UTC seconds), or null.
@@ -392,35 +399,11 @@ fn parseRfc2822(s: []const u8) ?f64 {
     const time_str = tokens.next() orelse return null;
     const hms = parseHms(time_str) catch return null;
 
-    // Timezone: GMT, UT, Z, EST, EDT, CST, CDT, MST, MDT, PST, PDT, or +/-HHMM
-    var tz_offset: i64 = 0;
-    const tz_str = tokens.next();
-    if (tz_str) |tz| {
-        if (std.ascii.eqlIgnoreCase(tz, "gmt") or std.ascii.eqlIgnoreCase(tz, "ut") or std.ascii.eqlIgnoreCase(tz, "z")) {
-            tz_offset = 0;
-        } else if (std.ascii.eqlIgnoreCase(tz, "est")) {
-            tz_offset = -5 * 3600;
-        } else if (std.ascii.eqlIgnoreCase(tz, "edt")) {
-            tz_offset = -4 * 3600;
-        } else if (std.ascii.eqlIgnoreCase(tz, "cst")) {
-            tz_offset = -6 * 3600;
-        } else if (std.ascii.eqlIgnoreCase(tz, "cdt")) {
-            tz_offset = -5 * 3600;
-        } else if (std.ascii.eqlIgnoreCase(tz, "mst")) {
-            tz_offset = -7 * 3600;
-        } else if (std.ascii.eqlIgnoreCase(tz, "mdt")) {
-            tz_offset = -6 * 3600;
-        } else if (std.ascii.eqlIgnoreCase(tz, "pst")) {
-            tz_offset = -8 * 3600;
-        } else if (std.ascii.eqlIgnoreCase(tz, "pdt")) {
-            tz_offset = -7 * 3600;
-        } else {
-            // +/-HHMM; absolute offset must stay strictly below 24h
-            // (Python `parsedate_to_datetime` rejects >= 24h offsets).
-            tz_offset = parseTzOffset(tz) catch 0;
-            if (@abs(tz_offset) >= 24 * 3600) return null;
-        }
-    }
+    // A missing or unknown zone reads as UTC. Python's
+    // `parsedate_to_datetime` rejects offsets of 24 hours and more.
+    const zone = tokens.next() orelse "GMT";
+    const tz_offset = if (zone_hours.get(zone)) |hours| hours * 3600 else parseTzOffset(zone) catch 0;
+    if (@abs(tz_offset) >= 24 * 3600) return null;
 
     return unixFromFields(year, month_idx, day_num, hms[0], hms[1], hms[2]) - @as(f64, @floatFromInt(tz_offset));
 }
@@ -700,6 +683,7 @@ test "parseRfc2822: no day-of-week" {
 test "parseRfc2822: with timezone offset" {
     // 15 Jan 2024 07:00:00 EST = 15 Jan 2024 12:00:00 UTC
     try testing.expectEqual(@as(?f64, 1705320000), parseRfc2822("15 Jan 2024 07:00:00 EST"));
+    try testing.expectEqual(@as(?f64, 1705320000), parseRfc2822("15 Jan 2024 08:00:00 ast"));
 }
 
 test "parseRfc2822: optional seconds and two-digit years" {
