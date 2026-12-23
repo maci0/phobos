@@ -1794,15 +1794,33 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
     return .{ .array = thumbs };
 }
 
+/// Not synced: an image lost or cut short by a power failure differs from its
+/// source and is written again on the next metadata request.
 fn storeThumbnail(io: std.Io, alloc: std.mem.Allocator, target: Resolved, image: []const u8) !void {
     var parent = try target.parent(io, alloc, .{ .make_path = true });
     defer parent.close(io);
+    if (try fileHolds(io, parent.dir, parent.name, image)) return;
     var output = try parent.dir.createFileAtomic(io, parent.name, .{ .replace = true });
     defer output.deinit(io);
     try output.file.writePositionalAll(io, image, 0);
-    try output.file.sync(io);
     try output.replace(io);
-    try parent.sync(io);
+}
+
+/// True when `name` is a readable regular file with exactly these bytes.
+fn fileHolds(io: std.Io, dir: Dir, name: []const u8, bytes: []const u8) !bool {
+    const info = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    if (info.kind != .file or info.size != bytes.len) return false;
+    const file = dir.openFile(io, name, .{ .follow_symlinks = false }) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const want = bytes[offset..][0..@min(buf.len, bytes.len - offset)];
+        const got = file.readPositionalAll(io, buf[0..want.len], offset) catch |err| return if (err == error.Canceled) error.Canceled else false;
+        if (!std.mem.eql(u8, buf[0..got], want)) return false;
+        offset += got;
+    }
+    return true;
 }
 
 /// Read the first max_bytes of a file of `size` bytes into `alloc`-owned
@@ -3877,6 +3895,28 @@ test "a thumbnail that cannot be stored fails neither metadata nor the upload" {
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/model.gcode"));
     const metadata = try handleMetadata(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"model.gcode\"}"), a);
     try testing.expectEqual(@as(usize, 0), metadata.object.get("thumbnails").?.array.items.len);
+}
+
+test "storeThumbnail keeps an identical image and repairs a different one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    const target: Resolved = .{ .root = tr.roots[0], .rel = ".thumbs/m-1x1.png", .abs = "" };
+    const image = try a.alloc(u8, 9000);
+    for (image, 0..) |*byte, i| byte.* = @truncate(i);
+    try storeThumbnail(tr.io, a, target, image);
+    const first = try tr.tmp.dir.statFile(tr.io, "gcodes/.thumbs/m-1x1.png", .{});
+    try storeThumbnail(tr.io, a, target, image);
+    const second = try tr.tmp.dir.statFile(tr.io, "gcodes/.thumbs/m-1x1.png", .{});
+    try testing.expectEqual(first.inode, second.inode);
+    try tr.writeFile("gcodes/.thumbs/m-1x1.png", try a.dupe(u8, image[0..100]));
+    try storeThumbnail(tr.io, a, target, image);
+    try testing.expectEqualSlices(u8, image, try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/.thumbs/m-1x1.png", a, .limited(image.len + 1)));
+    image[8999] +%= 1;
+    try storeThumbnail(tr.io, a, target, image);
+    try testing.expectEqualSlices(u8, image, try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/.thumbs/m-1x1.png", a, .limited(image.len + 1)));
 }
 
 test "fuzz thumbnail persistence validates dimensions and base64 before writing" {
