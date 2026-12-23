@@ -18,6 +18,7 @@ const files = @import("file_manager.zig");
 const job_state = @import("job_state.zig");
 const dir_sync = @import("../util/dir_sync.zig");
 const host_mod = @import("../util/host.zig");
+const turn = @import("../server/turn.zig");
 const max_frames = 1000;
 const max_snapshot_bytes = 8 * 1024 * 1024;
 const reserve_bytes = 128 * 1024 * 1024;
@@ -561,8 +562,10 @@ pub const Timelapse = struct {
     }
 
     fn renderOwned(self: *Timelapse, a: Allocator, generation: u32) !Value {
-        const status = try self.idleStatus(a);
         const s = try self.settingsCopy(a);
+        // The next request must not wait for the video.
+        turn.pass();
+        const status = try self.idleStatus(a);
         var dir = try self.frameDir();
         defer dir.close(self.io);
         const frames = try self.frameList(a, dir);
@@ -811,8 +814,10 @@ pub const Timelapse = struct {
         return self.exportFrames(a, generation) catch |err| self.result(a, "saveframes", if (err == error.Canceled) "skipped" else "error", @errorName(err));
     }
     fn exportFrames(self: *Timelapse, a: Allocator, generation: u32) !Value {
-        const status = try self.idleStatus(a);
         const s = try self.settingsCopy(a);
+        // The next request must not wait for the archive.
+        turn.pass();
+        const status = try self.idleStatus(a);
         var dir = try self.frameDir();
         defer dir.close(self.io);
         const frames = try self.frameList(a, dir);
@@ -1213,8 +1218,8 @@ pub fn handleRender(raw: *anyopaque, args: Value, a: Allocator) anyerror!Value {
 pub fn register(reg: *registry.Registry, self: *Timelapse) !void {
     try reg.registerEndpoint(.{ .path = "/machine/timelapse/settings", .methods = &.{ .GET, .POST }, .off_core = true, .brief = true }, self, handleSettings);
     try reg.registerEndpoint(.{ .path = "/machine/timelapse/lastframeinfo", .methods = &.{.GET}, .off_core = true, .brief = true }, self, handleInfo);
-    try reg.registerEndpoint(.{ .path = "/machine/timelapse/saveframes", .methods = &.{.POST}, .off_core = true }, self, handleSave);
-    try reg.registerEndpoint(.{ .path = "/machine/timelapse/render", .methods = &.{.POST}, .off_core = true }, self, handleRender);
+    try reg.registerEndpoint(.{ .path = "/machine/timelapse/saveframes", .methods = &.{.POST}, .off_core = true, .brief = true }, self, handleSave);
+    try reg.registerEndpoint(.{ .path = "/machine/timelapse/render", .methods = &.{.POST}, .off_core = true, .brief = true }, self, handleRender);
 }
 
 const Fixture = struct {
@@ -1423,11 +1428,37 @@ test "timelapse settings of one connection apply in the order sent" {
     var reg = registry.Registry.init(std.testing.allocator, &dispatcher);
     defer reg.deinit();
     try register(&reg, &f.ctx);
-    // The next request starts once these have ended, but beside a render.
-    for ([_][]const u8{ "get_settings", "post_settings", "lastframeinfo", "render" }, [_]bool{ true, true, true, false }) |name, keeps_turn| {
+    for ([_][]const u8{ "get_settings", "post_settings", "lastframeinfo", "saveframes", "render" }) |name| {
         var buf: [64]u8 = undefined;
-        const entry = dispatcher.methods.get(try std.mem.print(&buf, "machine.timelapse.{s}", .{name})).?;
-        try std.testing.expectEqual(keeps_turn, entry.keeps_turn);
+        try std.testing.expect(dispatcher.methods.get(try std.mem.print(&buf, "machine.timelapse.{s}", .{name})).?.keeps_turn);
+    }
+}
+
+test "a render or archive uses the settings from before the next request" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(f.allocator.allocator());
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    _ = try f.ctx.capture(a, .null, false);
+    const Next = struct {
+        turn: turn.Turn = .{ .pass = change },
+        ctx: *Timelapse,
+        operation: Operation = .idle,
+        fn change(held: *turn.Turn) void {
+            const self: *@This() = @fieldParentPtr("turn", held);
+            self.operation = self.ctx.operation;
+            self.ctx.settings.time_format_code = "later";
+        }
+    };
+    for ([_]registry.HandlerFn{ handleSave, handleRender }, [_][]const u8{ "zipfile", "filename" }, [_]Operation{ .save, .render }) |handler, name, operation| {
+        f.ctx.settings.time_format_code = "test";
+        var next: Next = .{ .ctx = &f.ctx };
+        turn.current = &next.turn;
+        defer turn.current = null;
+        const result = try handler(&f.ctx, .null, a);
+        try std.testing.expectEqual(operation, next.operation);
+        try std.testing.expect(std.mem.find(u8, string(field(result, name)), "_test") != null);
     }
 }
 
