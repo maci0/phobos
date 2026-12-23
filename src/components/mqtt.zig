@@ -934,6 +934,7 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
     }
     const io = ctx.io orelse return error.ServiceUnavailable;
     const fingerprint = publishFingerprint(key, topic, qos, retain, payload);
+    const limit: Io.Timeout = if (timeout) |t| .{ .deadline = .fromNow(io, .{ .raw = t, .clock = .awake }) } else .none;
     ctx.publish_mutex.lockUncancelable(io);
     while (publishLookup(ctx, fingerprint)) |entry| {
         if (!entry.inflight) { // completed keyed publish: replay success
@@ -941,7 +942,10 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
             return;
         }
         // Concurrent duplicate: wait for owner's outcome, then re-check.
-        ctx.publish_idle.waitUncancelable(io, &ctx.publish_mutex);
+        ctx.publish_idle.waitTimeout(io, &ctx.publish_mutex, limit) catch |err| {
+            ctx.publish_mutex.unlock(io);
+            return if (err == error.Timeout) error.MqttPublishTimeout else err;
+        };
     }
     ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
     ctx.publish_key_next = (ctx.publish_key_next + 1) % max_publish_replays;
@@ -2278,6 +2282,37 @@ test "fuzz keyed publish fingerprint bounds ledger" {
             try testing.expectEqual(@as(?*PublishKey, null), publishLookup(&ctx, fp));
         }
     }.run, .{});
+}
+
+test "a publish that waits for its duplicate ends on cancellation or timeout" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = MqttCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.io = io;
+    try ctx.setConfig(test_options);
+    const fingerprint = publishFingerprint("k", "t", 0, false, .null);
+    const Wait = struct {
+        fn run(mqtt: *MqttCtx, params: std.json.Value, stop: bool, done: *Io.Event) !void {
+            defer done.set(mqtt.io.?);
+            var publishing = try mqtt.io.?.concurrent(publishParams, .{ mqtt, "t", params });
+            return if (stop) publishing.cancel(mqtt.io.?) else publishing.await(mqtt.io.?);
+        }
+    };
+    for ([_]struct { []const u8, bool, anyerror }{
+        .{ "{\"qos\":0,\"_idempotency_key\":\"k\"}", true, error.Canceled },
+        .{ "{\"qos\":0,\"_idempotency_key\":\"k\",\"timeout\":0.01}", false, error.MqttPublishTimeout },
+    }) |case| {
+        ctx.publish_keys[0] = .{ .fingerprint = fingerprint, .inflight = true };
+        var done: Io.Event = .unset;
+        var waiting = try io.concurrent(Wait.run, .{ &ctx, try mkParams(arena.allocator(), case[0]), case[1], &done });
+        const ended = sleep.untilStopped(io, .fromSeconds(2), &done);
+        settlePublish(&ctx, io, fingerprint, .{ .fingerprint = fingerprint });
+        const result = waiting.await(io);
+        try testing.expect(ended);
+        try testing.expectError(case[2], result);
+    }
 }
 
 test "a failed keyed publish frees its slot without hiding later keys" {
