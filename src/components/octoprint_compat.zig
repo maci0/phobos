@@ -142,48 +142,33 @@ pub fn handleServer(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloc
     return .{ .object = o };
 }
 
+/// Parse a constant part of a reply. Its strings borrow `text`.
+fn constant(alloc: std.mem.Allocator, comptime text: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{});
+}
+
 /// POST /api/login and GET /api/currentuser → the hardcoded `_api` user.
 pub fn handleLoginUser(_: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    var o: std.json.ObjectMap = .empty;
-    try o.put(alloc, "_is_external_client", .{ .bool = false });
-    try o.put(alloc, "_login_mechanism", .{ .string = "apikey" });
-    try o.put(alloc, "name", .{ .string = "_api" });
-    try o.put(alloc, "active", .{ .bool = true });
-    try o.put(alloc, "user", .{ .bool = true });
-    try o.put(alloc, "admin", .{ .bool = true });
-    try o.put(alloc, "apikey", .null);
-    try o.put(alloc, "permissions", .{ .array = .init(alloc) });
-    var groups: std.json.Array = .init(alloc);
-    try groups.append(.{ .string = "admins" });
-    try groups.append(.{ .string = "users" });
-    try o.put(alloc, "groups", .{ .array = groups });
-    return .{ .object = o };
+    return constant(alloc,
+        \\{"_is_external_client": false, "_login_mechanism": "apikey", "name": "_api",
+        \\ "active": true, "user": true, "admin": true, "apikey": null,
+        \\ "permissions": [], "groups": ["admins", "users"]}
+    );
 }
 
 /// GET /api/settings → capabilities from `[octoprint_compat]`.
 pub fn handleSettings(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *const OctoPrintCtx = @ptrCast(@alignCast(ctx_ptr));
-    var o: std.json.ObjectMap = .empty;
-
-    var plugins: std.json.ObjectMap = .empty;
-    if (ctx.enable_ufp) {
-        var ufp: std.json.ObjectMap = .empty;
-        try ufp.put(alloc, "align_inline_thumbnail", .{ .bool = false });
-        try ufp.put(alloc, "inline_thumbnail", .{ .bool = false });
-        try ufp.put(alloc, "inline_thumbnail_align_value", .{ .string = "left" });
-        try ufp.put(alloc, "inline_thumbnail_scale_value", .{ .string = "50" });
-        try ufp.put(alloc, "installed", .{ .bool = true });
-        try ufp.put(alloc, "installed_version", .{ .string = "0.2.2" });
-        try ufp.put(alloc, "scale_inline_thumbnail", .{ .bool = false });
-        try ufp.put(alloc, "state_panel_thumbnail", .{ .bool = true });
-        try plugins.put(alloc, "UltimakerFormatPackage", .{ .object = ufp });
-    }
-    try o.put(alloc, "plugins", .{ .object = plugins });
-
-    var feature: std.json.ObjectMap = .empty;
-    try feature.put(alloc, "sdSupport", .{ .bool = false });
-    try feature.put(alloc, "temperatureGraph", .{ .bool = false });
-    try o.put(alloc, "feature", .{ .object = feature });
+    var o = try constant(alloc,
+        \\{"plugins": {}, "feature": {"sdSupport": false, "temperatureGraph": false}}
+    );
+    if (ctx.enable_ufp) try o.object.put(alloc, "plugins", try constant(alloc,
+        \\{"UltimakerFormatPackage": {
+        \\  "align_inline_thumbnail": false, "inline_thumbnail": false,
+        \\  "inline_thumbnail_align_value": "left", "inline_thumbnail_scale_value": "50",
+        \\  "installed": true, "installed_version": "0.2.2",
+        \\  "scale_inline_thumbnail": false, "state_panel_thumbnail": true}}
+    ));
 
     var webcam: std.json.ObjectMap = .empty;
     try webcam.put(alloc, "flipH", .{ .bool = ctx.flip_h });
@@ -191,37 +176,19 @@ pub fn handleSettings(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.All
     try webcam.put(alloc, "rotate90", .{ .bool = ctx.rotate_90 });
     try webcam.put(alloc, "streamUrl", .{ .string = ctx.stream_url });
     try webcam.put(alloc, "webcamEnabled", .{ .bool = ctx.webcam_enabled });
-    try o.put(alloc, "webcam", .{ .object = webcam });
-
-    return .{ .object = o };
+    try o.object.put(alloc, "webcam", .{ .object = webcam });
+    return o;
 }
 
 /// GET /api/job → empty job with the current printer state.
 pub fn handleJob(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *const OctoPrintCtx = @ptrCast(@alignCast(ctx_ptr));
-    var o: std.json.ObjectMap = .empty;
-
-    var file: std.json.ObjectMap = .empty;
-    try file.put(alloc, "name", .null);
-    var job: std.json.ObjectMap = .empty;
-    try job.put(alloc, "file", .{ .object = file });
-    try job.put(alloc, "estimatedPrintTime", .null);
-    var filament: std.json.ObjectMap = .empty;
-    try filament.put(alloc, "length", .null);
-    try job.put(alloc, "filament", .{ .object = filament });
-    try job.put(alloc, "user", .null);
-    try o.put(alloc, "job", .{ .object = job });
-
-    var progress: std.json.ObjectMap = .empty;
-    try progress.put(alloc, "completion", .null);
-    try progress.put(alloc, "filepos", .null);
-    try progress.put(alloc, "printTime", .null);
-    try progress.put(alloc, "printTimeLeft", .null);
-    try progress.put(alloc, "printTimeOrigin", .null);
-    try o.put(alloc, "progress", .{ .object = progress });
-
-    try o.put(alloc, "state", .{ .string = ctx.printerState() });
-    return .{ .object = o };
+    var o = try constant(alloc,
+        \\{"job": {"file": {"name": null}, "estimatedPrintTime": null, "filament": {"length": null}, "user": null},
+        \\ "progress": {"completion": null, "filepos": null, "printTime": null, "printTimeLeft": null, "printTimeOrigin": null}}
+    );
+    try o.object.put(alloc, "state", .{ .string = ctx.printerState() });
+    return o;
 }
 
 /// GET /api/printer → temperature + state flags for the live printer state.
@@ -325,39 +292,18 @@ pub fn handleCommand(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 /// GET /api/printerprofiles → the single _default profile.
 pub fn handlePrinterProfiles(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *const OctoPrintCtx = @ptrCast(@alignCast(ctx_ptr));
-    const makeAxis = struct {
-        fn f(a: std.mem.Allocator, speed: f64) !std.json.Value {
-            var ax: std.json.ObjectMap = .empty;
-            try ax.put(a, "speed", .{ .float = speed });
-            try ax.put(a, "inverted", .{ .bool = false });
-            return .{ .object = ax };
-        }
-    }.f;
-
-    // Moonraker reports 6000 for x/y/z and 300 for the extruder axis
-    // (octoprint_compat.py _default profile).
-    var axes: std.json.ObjectMap = .empty;
-    try axes.put(alloc, "x", try makeAxis(alloc, 6000.0));
-    try axes.put(alloc, "y", try makeAxis(alloc, 6000.0));
-    try axes.put(alloc, "z", try makeAxis(alloc, 6000.0));
-    try axes.put(alloc, "e", try makeAxis(alloc, 300.0));
-
-    var def: std.json.ObjectMap = .empty;
-    try def.put(alloc, "id", .{ .string = "_default" });
-    try def.put(alloc, "name", .{ .string = "Default" });
-    try def.put(alloc, "color", .{ .string = "default" });
-    try def.put(alloc, "model", .{ .string = "Default" });
-    try def.put(alloc, "default", .{ .bool = true });
-    try def.put(alloc, "current", .{ .bool = true });
-    try def.put(alloc, "heatedBed", .{ .bool = ctx.hasHeater("heater_bed") });
-    try def.put(alloc, "heatedChamber", .{ .bool = ctx.hasHeater("chamber") });
-    try def.put(alloc, "axes", .{ .object = axes });
-
-    var profiles: std.json.ObjectMap = .empty;
-    try profiles.put(alloc, "_default", .{ .object = def });
-    var o: std.json.ObjectMap = .empty;
-    try o.put(alloc, "profiles", .{ .object = profiles });
-    return .{ .object = o };
+    var o = try constant(alloc,
+        \\{"profiles": {"_default": {
+        \\  "id": "_default", "name": "Default", "color": "default", "model": "Default",
+        \\  "default": true, "current": true, "heatedBed": false, "heatedChamber": false,
+        \\  "axes": {
+        \\    "x": {"speed": 6000.0, "inverted": false}, "y": {"speed": 6000.0, "inverted": false},
+        \\    "z": {"speed": 6000.0, "inverted": false}, "e": {"speed": 300.0, "inverted": false}}}}}
+    );
+    const profile = o.object.getPtr("profiles").?.object.getPtr("_default").?;
+    try profile.object.put(alloc, "heatedBed", .{ .bool = ctx.hasHeater("heater_bed") });
+    try profile.object.put(alloc, "heatedChamber", .{ .bool = ctx.hasHeater("chamber") });
+    return o;
 }
 
 /// POST /api/files/moonraker/(relative_path) → `_select_file`. A plain select
