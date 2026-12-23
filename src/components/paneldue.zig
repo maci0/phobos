@@ -26,12 +26,12 @@ const unicode_case = @import("../util/unicode_case.zig");
 
 pub const max_line = 4096;
 const queue_capacity = 32;
+/// Also bounds a directory listing.
 const max_response = 64 * 1024;
 const scratch_size = 512 * 1024;
 const max_macros = 64;
 const default_confirmed_macros = "RESTART\nFIRMWARE_RESTART";
 const max_heaters = 32;
-const max_files = 256;
 const reconnect_delay: Io.Duration = .fromSeconds(2);
 const serial_timeout: Io.Duration = .fromMilliseconds(100);
 const write_timeout: Io.Duration = .fromSeconds(2);
@@ -531,7 +531,6 @@ pub const PanelDue = struct {
             var entries: std.json.Array = .init(a);
             var it = dir.iterate();
             while (try it.next(self.io.?)) |entry| {
-                if (entries.items.len == max_files) return error.ResponseTooLarge;
                 const child_rel = if (resolved.rel.len == 0) entry.name else try a.print("{s}/{s}", .{ resolved.rel, entry.name });
                 if (Files.pathExcluded(self.files.?.excludes, resolved.root.name, child_rel)) continue;
                 const kind = if (entry.kind == .unknown) (try dir.statFile(self.io.?, entry.name, .{ .follow_symlinks = false })).kind else entry.kind;
@@ -1256,6 +1255,26 @@ test "PanelDue file responses use the checked gcodes root and real metadata" {
     try h.due.receiveLine("M20 S2 P/macros");
     try testing.expectEqual(@as(usize, 2), get(try h.response(a), "files").array.items.len);
     try testing.expect(std.mem.startsWith(u8, try ctime(a, 0), "T"));
+}
+
+test "PanelDue lists directories with several hundred files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var name: [64]u8 = undefined;
+    for (0..300) |i| try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "calibration tower part {d:0>4}.gcode", .{i}), .data = "" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    const roots = [_]Files.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &roots);
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try h.due.receiveLine("M20 S2 P0:/");
+    const files = get(try h.response(arena.allocator()), "files").array.items;
+    try testing.expectEqual(@as(usize, 300), files.len);
+    try testing.expectEqualStrings("calibration tower part 0299.gcode", files[299].string);
 }
 
 test "PanelDue allocation failures free queued scripts and responses" {
