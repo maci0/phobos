@@ -38,8 +38,9 @@
 //! (Spoolman may have applied it), so it is dropped at-most-once rather
 //! than re-sent and double-counted. An owned worker validates the active
 //! spool on each WebSocket connection and reports pending use at
-//! `sync_rate` (default five seconds). Failed reports retain their usage
-//! for the next cycle; no network operation holds Core.
+//! `sync_rate` (default five seconds); without pending use it sleeps. Failed
+//! reports retain their usage for the next cycle; no network operation holds
+//! Core.
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -61,8 +62,7 @@ const NotifyBus = notify.NotifyBus;
 
 const db_namespace: [:0]const u8 = "moonraker";
 /// Persisted pending filament use: array of {spool_id, filament_used}.
-/// Written on every pending mutation (see persistPendingReports); an
-/// in-flight claim is excluded (its outcome is ambiguous after a restart).
+/// See `persistPendingReports`; an in-flight claim is excluded (its outcome is ambiguous after a restart).
 const pending_reports_key = "spoolman.pending_reports";
 const active_spool_key = "spoolman.spool_id";
 
@@ -150,6 +150,14 @@ pub const SpoolmanCtx = struct {
     /// Accounting and active selection are guarded by Core.
     pending_reports: std.array_hash_map.Auto(i64, PendingReport) = .empty,
     active_spool: ?i64 = null,
+    /// The stored list may differ from `pending_reports`.
+    reports_dirty: bool = false,
+    /// The stored list is not empty, so a claim must rewrite it before sending.
+    reports_stored: bool = false,
+    /// The worker saves dirty reports; without it every change is written.
+    report_worker_running: bool = false,
+    /// The worker sleeps until `report_wake`.
+    report_idle: bool = false,
     klippy_ready: bool = false,
     extrusion_initialized: bool = false,
     highest_epos: f64 = 0,
@@ -170,6 +178,7 @@ pub const SpoolmanCtx = struct {
             self.pending_reports.deinit(self.gpa);
             return error.InvalidPendingReports;
         }
+        self.reports_stored = self.pending_reports.count() != 0;
         // The active spool always retains accounting (matches reserveReport).
         if (self.active_spool) |id| {
             if (!self.pending_reports.contains(id)) {
@@ -182,10 +191,8 @@ pub const SpoolmanCtx = struct {
         return self;
     }
 
-    /// Persist unclaimed pending use. Caller holds Core (all pending
-    /// mutations run there). Only the unclaimed remainder is durable
-    /// pending state; an in-flight claim is excluded because after a
-    /// restart its outcome is ambiguous and re-sending would
+    /// Persist unclaimed pending use. Caller holds Core. An in-flight claim is
+    /// excluded: after a restart its outcome is ambiguous and re-sending would
     /// double-count (see module header).
     fn persistPendingReports(self: *SpoolmanCtx) !void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -201,7 +208,14 @@ pub const SpoolmanCtx = struct {
             try obj.put(a, "filament_used", .{ .float = report.used });
             try arr.append(.{ .object = obj });
         }
+        const stored = arr.items.len != 0;
         try self.store.insertItem(a, db_namespace, pending_reports_key, .{ .array = arr });
+        self.reports_stored = stored;
+        self.reports_dirty = false;
+    }
+
+    fn saveDirtyReportsLocked(self: *SpoolmanCtx) void {
+        if (self.reports_dirty) self.persistPendingReportsLogged();
     }
 
     fn persistPendingReportsLogged(self: *SpoolmanCtx) void {
@@ -455,6 +469,13 @@ pub const SpoolmanCtx = struct {
 
     fn reportSupervisor(self: *SpoolmanCtx) void {
         const io = self.io orelse return;
+        self.bus.core.run(io, setWorkerRunningLocked, .{ self, true });
+        defer {
+            // The last save must not fail on the request that ends the worker.
+            const previous = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(previous);
+            self.bus.core.run(io, setWorkerRunningLocked, .{ self, false });
+        }
         while (!self.ws_stop.isSet()) {
             self.report_wake.reset();
             if (self.connected()) {
@@ -463,10 +484,26 @@ pub const SpoolmanCtx = struct {
                     self.checkActiveSpool();
                 }
                 self.reportExtrusion();
-            }
+            } else self.bus.core.run(io, saveDirtyReportsLocked, .{self});
             if (self.ws_stop.isSet()) break;
-            _ = sleep.untilStopped(io, .fromSeconds(self.sync_rate_seconds), &self.report_wake);
+            if (sleep.untilStopped(io, .fromSeconds(self.sync_rate_seconds), &self.report_wake)) continue;
+            if (self.bus.core.run(io, enterIdleLocked, .{self})) self.report_wake.wait(io) catch {};
         }
+    }
+
+    fn setWorkerRunningLocked(self: *SpoolmanCtx, running: bool) void {
+        self.report_worker_running = running;
+        self.report_idle = false;
+        if (!running) self.saveDirtyReportsLocked();
+    }
+
+    /// Whether the worker has nothing to send or save until `report_wake`:
+    /// new extrusion, a connection or shutdown.
+    fn enterIdleLocked(self: *SpoolmanCtx) bool {
+        self.report_idle = !self.reports_dirty and (!self.connected() or for (self.pending_reports.values()) |report| {
+            if (report.used > 0) break false;
+        } else true);
+        return self.report_idle;
     }
 
     /// Network work runs on the reporting worker; only state transitions enter Core.
@@ -538,7 +575,7 @@ pub const SpoolmanCtx = struct {
 
     fn forgetMissingSpoolLocked(self: *SpoolmanCtx, id: i64) !void {
         if (self.active_spool == id) try self.setSpoolId(null);
-        _ = self.pending_reports.orderedRemove(id);
+        if (self.pending_reports.orderedRemove(id) and self.reports_stored) self.persistPendingReportsLogged();
     }
 
     fn finishReportLocked(self: *SpoolmanCtx, claim: ReportClaim, result: ReportResult) !void {
@@ -588,11 +625,11 @@ pub const SpoolmanCtx = struct {
             var sent = false;
             const response = proxyRequest(self.gpa, io, .PUT, url, payload.buffered(), alloc, self.report_timeout, &sent) catch |err| {
                 self.logReportError(err);
-                // Ambiguous outcome: Spoolman may already have applied this
-                // delta. Re-queueing would double-count on the next cycle, so
-                // only a proven-unsent request (connect refused) is retried;
-                // anything else settles the claim as uncertain (dropped).
-                if (!reportRetryable(err)) {
+                // Once sent, Spoolman may have applied this delta, and
+                // re-queueing would double-count it. A request that failed
+                // before that (unreachable host, connect timeout) is
+                // restored by the deferred call above.
+                if (sent) {
                     self.bus.core.run(io, finishReportLocked, .{ self, claim, .uncertain }) catch |settle_err| self.logReportError(settle_err);
                 }
                 continue;
@@ -634,11 +671,7 @@ pub const SpoolmanCtx = struct {
     /// Clear the active spool if it matches `deleted_id` (Moonraker behaviour).
     /// Runs under the Core lock (App wires this via core.run).
     pub fn handleSpoolDeletedLocked(self: *SpoolmanCtx, deleted_id: i64) !void {
-        const active = self.getSpoolId() orelse return;
-        if (active == deleted_id) {
-            try self.setSpoolId(null);
-            _ = self.pending_reports.orderedRemove(deleted_id);
-        }
+        if (self.active_spool == deleted_id) try self.forgetMissingSpoolLocked(deleted_id);
     }
 
     fn loadSpoolId(self: *SpoolmanCtx) !?i64 {
@@ -679,7 +712,6 @@ pub const SpoolmanCtx = struct {
         self.active_spool = spool_id;
         self.highest_epos = self.last_epos;
         if (previous) |id| self.removeEmptyReport(id);
-        self.persistPendingReportsLogged();
 
         // Emit notification only when a live event loop is available.
         const io = self.io orelse return;
@@ -750,9 +782,14 @@ pub const SpoolmanCtx = struct {
                 const updated = report.used + delta;
                 if (!std.math.isFinite(updated) or !std.math.isFinite(updated + if (report.in_flight) |claim| claim.used else @as(f64, 0))) return error.InvalidParams;
                 report.used = updated;
+                self.reports_dirty = true;
+                if (self.report_idle) {
+                    self.report_idle = false;
+                    self.report_wake.set(self.io.?);
+                }
                 // OOM propagates (caller logs InvalidParams, accounting
                 // already advanced); other store errors log-and-keep.
-                self.persistPendingReports() catch |err| switch (err) {
+                if (!self.report_worker_running) self.persistPendingReports() catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => std.log.warn("Spoolman pending filament use persist failed: {s} (kept in memory; a restart before the next successful persist/report loses it)", .{@errorName(err)}),
                 };
@@ -1848,8 +1885,8 @@ test "Spoolman startup notifications hold Core and unchanged spools do not notif
     for ([_]?i64{ 7, 7, null, null }) |id| try core.run(io, SpoolmanCtx.setSpoolId, .{ &ctx, id });
     try testing.expectEqual(@as(usize, 1), capture.status);
     try testing.expectEqual(@as(usize, 2), capture.active);
-    // Two spool changes, each persisting active id + pending set.
-    try testing.expectEqual(@as(usize, 4), mem.writes);
+    // Two spool changes; the pending set did not change.
+    try testing.expectEqual(@as(usize, 2), mem.writes);
     try testing.expect(!capture.unlocked);
 }
 
@@ -1869,8 +1906,8 @@ test "fuzz Spoolman spool selection only persists changes" {
             var expected: usize = 0;
             for (buf) |byte| {
                 const id: ?i64 = if (byte % 3 == 0) null else byte % 4;
-                // Each change persists the active id and the pending set.
-                if (id != previous) expected += 2;
+                // Each change persists the active id; pending use is unchanged.
+                if (id != previous) expected += 1;
                 try ctx.setSpoolId(id);
                 try testing.expectEqual(expected, mem.writes);
                 try testing.expectEqual(id, ctx.getSpoolId());
