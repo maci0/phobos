@@ -453,7 +453,8 @@ pub fn filterStatus(alloc: std.mem.Allocator, subscriptions: std.json.ObjectMap,
     while (it.next()) |entry| {
         const fields = subscriptions.get(entry.key_ptr.*) orelse continue;
         if (fields == .null) {
-            try out.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+            const empty = entry.value_ptr.* == .object and entry.value_ptr.object.count() == 0;
+            if (include_empty or !empty) try out.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
         } else if (fields == .array and entry.value_ptr.* == .object) {
             var selected: std.json.ObjectMap = .empty;
             for (fields.array.items) |field| {

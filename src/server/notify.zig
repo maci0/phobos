@@ -141,7 +141,7 @@ pub const NotifyBus = struct {
     ) !void {
         self.core.lock(io);
         defer self.core.unlock(io);
-        return self.fanout(io, method, params, false);
+        return self.fanout(io, method, params, false, null);
     }
 
     /// Like `emit`, but assumes the caller ALREADY holds the `Core` lock (e.g.
@@ -156,7 +156,7 @@ pub const NotifyBus = struct {
         method: []const u8,
         params: std.json.Value,
     ) !void {
-        return self.fanout(io, method, params, false);
+        return self.fanout(io, method, params, false, null);
     }
 
     /// Like `emit`, but send one filtered status update per subscribed client.
@@ -168,17 +168,19 @@ pub const NotifyBus = struct {
     ) !void {
         self.core.lock(io);
         defer self.core.unlock(io);
-        return self.fanout(io, method, params, true);
+        return self.fanout(io, method, params, true, null);
     }
 
     /// Like `emitStatus`, but assumes the caller ALREADY holds the `Core` lock.
+    /// The connection with id `exclude` is skipped.
     pub fn emitStatusLocked(
         self: *NotifyBus,
         io: Io,
         method: []const u8,
         params: std.json.Value,
+        exclude: ?u64,
     ) !void {
-        return self.fanout(io, method, params, true);
+        return self.fanout(io, method, params, true, exclude);
     }
 
     /// Core fan-out. Assumes Core is held. Generic frames are built once;
@@ -191,6 +193,7 @@ pub const NotifyBus = struct {
         method: []const u8,
         params: std.json.Value,
         status: bool,
+        exclude: ?u64,
     ) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
@@ -202,7 +205,7 @@ pub const NotifyBus = struct {
         // stall connection add/remove), then drops the refs. A concurrent WS
         // teardown (`Connections.remove`) defers the free while a ref is held, so
         // there is no use-after-free against background-thread emits.
-        try self.conns.broadcast(io, a, frame, null, if (status) .{ .method = method, .params = params } else null);
+        try self.conns.broadcastExcept(io, a, frame, null, if (status) .{ .method = method, .params = params } else null, exclude);
     }
 };
 

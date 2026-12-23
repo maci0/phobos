@@ -35,9 +35,17 @@ const json_parse = @import("../json/parse.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const read_buffer_size = 64 * 1024;
 
+/// Who sent an `objects/subscribe`. Klippy reports what changed since its last
+/// push only in that response, so the reader also publishes it to everyone else.
+const Subscriber = struct {
+    /// The client that receives the response itself, or null for phobos.
+    connection_id: ?u64 = null,
+};
+
 /// One in-flight request awaiting its response. The persistent reader routes
 /// a matching response frame here and posts the semaphore.
 const Waiter = struct {
+    subscriber: ?Subscriber = null,
     sem: std.Io.Semaphore = .{},
     /// gpa-owned decoded frame, set by the reader before posting.
     response: ?std.json.Parsed(std.json.Value) = null,
@@ -58,6 +66,35 @@ pub fn klippyErrorMessage(response: std.json.Value) []const u8 {
         else => "",
     };
     return if (raw.len == 0) "Malformed Klippy Response" else raw;
+}
+
+/// Feed a status value to `hasher`. Its type and length come first, so
+/// different nested values cannot produce the same input.
+fn hashValue(hasher: *std.hash.Wyhash, value: std.json.Value) void {
+    hasher.update(std.mem.asBytes(&std.meta.activeTag(value)));
+    switch (value) {
+        .null => {},
+        .bool => |v| hasher.update(std.mem.asBytes(&v)),
+        .integer => |v| hasher.update(std.mem.asBytes(&v)),
+        .float => |v| hasher.update(std.mem.asBytes(&v)),
+        .number_string, .string => |v| hashText(hasher, v),
+        .array => |v| {
+            hasher.update(std.mem.asBytes(&v.items.len));
+            for (v.items) |item| hashValue(hasher, item);
+        },
+        .object => |v| {
+            hasher.update(std.mem.asBytes(&v.count()));
+            for (v.keys(), v.values()) |key, item| {
+                hashText(hasher, key);
+                hashValue(hasher, item);
+            }
+        },
+    }
+}
+
+fn hashText(hasher: *std.hash.Wyhash, text: []const u8) void {
+    hasher.update(std.mem.asBytes(&text.len));
+    hasher.update(text);
 }
 
 /// Python truthiness. Moonraker answers a falsy Klippy result with "ok".
@@ -104,6 +141,8 @@ const gcode_subscribe_params = "{\"response_template\":{\"method\":\"process_gco
 const base_sub_objects = [_][]const u8{ "webhooks", "toolhead", "print_stats" };
 /// Bounds on the client-extended subscription set.
 const max_sub_objects = connections.max_subscription_objects;
+/// Status values whose digest is kept: 16 bytes each. A large printer has about 1500.
+const max_status_digests = 4096;
 const max_sub_object_name_len = connections.max_subscription_name_len;
 /// Delay between `info` polls while Klippy reports `startup`.
 const startup_poll_delay: std.Io.Duration = .fromMilliseconds(250);
@@ -363,6 +402,10 @@ pub const KlippyCtx = struct {
 
     startup_poll_delay: std.Io.Duration = startup_poll_delay,
 
+    /// Digest of the last value seen of each status field, keyed by a hash of
+    /// object and field. Guarded by Core; emptied when Klippy disconnects.
+    status_digests: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+
     /// Set by stop() to signal the background klippyTask to exit.
     stopping: std.Io.Event = .unset,
     task: ?std.Io.Future(void) = null,
@@ -399,6 +442,7 @@ pub const KlippyCtx = struct {
 
     pub fn deinit(self: *KlippyCtx) void {
         if (self.io) |io| self.stop(io);
+        self.status_digests.deinit(self.gpa);
         var agent_names = self.agent_methods.keyIterator();
         while (agent_names.next()) |name| self.gpa.free(name.*);
         self.agent_methods.deinit(self.gpa);
@@ -796,6 +840,15 @@ pub const KlippyCtx = struct {
         const id = frame.object.get("id") orelse return;
         if (id != .string) return;
         const id_num = std.fmt.parseInt(u64, id.string, 10) catch return;
+        const subscriber = blk: {
+            self.pending_mutex.lockUncancelable(io);
+            defer self.pending_mutex.unlock(io);
+            break :blk (self.pending.get(id_num) orelse return).subscriber;
+        };
+        // Before the response is handed over and before the next push. Core is
+        // never taken under `pending_mutex`.
+        if (subscriber) |from| self.bus.core.run(io, publishSubscribeResult, .{ self, io, frame.object.get("result") orelse .null, from }) catch |err|
+            std.log.warn("klippy subscription status not published: {s}", .{@errorName(err)});
         self.pending_mutex.lockUncancelable(io);
         defer self.pending_mutex.unlock(io);
         const waiter = self.pending.get(id_num) orelse return;
@@ -803,6 +856,52 @@ pub const KlippyCtx = struct {
         waiter.response = parsed;
         retained = true;
         waiter.sem.post(io);
+    }
+
+    /// Record a status value under Core. False when it equals the last one seen.
+    fn noteStatusValue(self: *KlippyCtx, object: []const u8, field: []const u8, value: std.json.Value) bool {
+        var hasher: std.hash.Wyhash = .init(0);
+        hashText(&hasher, object);
+        hashText(&hasher, field);
+        const key = hasher.final();
+        hasher = .init(0);
+        hashValue(&hasher, value);
+        const digest = hasher.final();
+        if (self.status_digests.getPtr(key)) |known| {
+            defer known.* = digest;
+            return known.* != digest;
+        }
+        // An untracked value always counts as changed.
+        if (self.status_digests.count() < max_status_digests) self.status_digests.put(self.gpa, key, digest) catch return true;
+        return true;
+    }
+
+    /// Handle what changed in an `objects/subscribe` result like a push, except for
+    /// the subscriber (klippy_connection.py `_request_subscripton`). Core held.
+    /// Phobos takes every value of its own subscriptions. The two large
+    /// configfile fields never change while Klippy runs.
+    fn publishSubscribeResult(self: *KlippyCtx, io: std.Io, result: std.json.Value, from: Subscriber) !void {
+        if (result != .object) return;
+        const status = result.object.get("status") orelse return;
+        if (status != .object) return;
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var objects: std.json.ObjectMap = .empty;
+        var it = status.object.iterator();
+        while (it.next()) |object| {
+            if (object.value_ptr.* != .object) continue;
+            const name = object.key_ptr.*;
+            var changed: std.json.ObjectMap = .empty;
+            var fields = object.value_ptr.object.iterator();
+            while (fields.next()) |field| {
+                const key = field.key_ptr.*;
+                if (std.mem.eql(u8, name, "configfile") and (std.mem.eql(u8, key, "config") or std.mem.eql(u8, key, "settings"))) continue;
+                if (self.noteStatusValue(name, key, field.value_ptr.*) or from.connection_id == null) try changed.put(a, key, field.value_ptr.*);
+            }
+            if (changed.count() != 0) try objects.put(a, name, .{ .object = changed });
+        }
+        try self.applyStatus(io, .{ .object = objects }, result.object.get("eventtime") orelse .{ .float = 0 }, from.connection_id);
     }
 
     /// The sole reader once the handshake completes. Returns when the socket
@@ -842,17 +941,23 @@ pub const KlippyCtx = struct {
         }
     }
 
-    /// Process `process_status_update` params (Core held): track
-    /// `webhooks.state`, fan out per object, feed job state and the
-    /// temperature store.
+    /// Process `process_status_update` params (Core held):
+    /// `{"eventtime": t, "status": {obj:{..}}}`.
     fn processStatusUpdate(self: *KlippyCtx, io: std.Io, params: std.json.Value) !void {
-        // Klippy sends params as an OBJECT: {"eventtime": t, "status": {obj:{..}}}.
-        // Clients receive the array shape [status, eventtime] built below.
         if (params != .object) return;
-        const eventtime: std.json.Value = params.object.get("eventtime") orelse .{ .float = 0 };
-        const status_dict = params.object.get("status") orelse return;
-        if (status_dict != .object) return;
+        const status = params.object.get("status") orelse return;
+        if (status != .object) return;
+        var it = status.object.iterator();
+        while (it.next()) |object| if (object.value_ptr.* == .object) {
+            var fields = object.value_ptr.object.iterator();
+            while (fields.next()) |field| _ = self.noteStatusValue(object.key_ptr.*, field.key_ptr.*, field.value_ptr.*);
+        };
+        return self.applyStatus(io, status, params.object.get("eventtime") orelse .{ .float = 0 }, null);
+    }
 
+    /// Track `webhooks.state`, send `[status, eventtime]` to every subscribed
+    /// client but `exclude`, feed job state and the temperature store. Core held.
+    fn applyStatus(self: *KlippyCtx, io: std.Io, status_dict: std.json.Value, eventtime: std.json.Value, exclude: ?u64) !void {
         if (status_dict.object.get("webhooks")) |wh| {
             const st: std.json.Value = if (wh == .object) wh.object.get("state") orelse .null else .null;
             if (st == .string) {
@@ -887,7 +992,7 @@ pub const KlippyCtx = struct {
             defer params_arr.deinit();
             params_arr.appendAssumeCapacity(status_dict);
             params_arr.appendAssumeCapacity(eventtime);
-            self.bus.emitStatusLocked(io, notify.names.status_update, .{ .array = params_arr }) catch |err|
+            self.bus.emitStatusLocked(io, notify.names.status_update, .{ .array = params_arr }, exclude) catch |err|
                 std.log.warn("status_update notification failed: {s}", .{@errorName(err)});
         }
 
@@ -956,6 +1061,7 @@ pub const KlippyCtx = struct {
         /// Params of the client request being served, or null. A Klippy error
         /// becomes its reply, with `error.UpstreamRequestFailed`.
         client: std.json.Value = .null,
+        subscriber: ?Subscriber = null,
     };
 
     /// Send one request and wait for its response. The result lives in `alloc`.
@@ -970,7 +1076,7 @@ pub const KlippyCtx = struct {
         const deadline = options.timeout.toDeadline(io);
         const id = self.nextId(io);
         const started_ns = clock.monotonicNanos(io);
-        var waiter: Waiter = .{};
+        var waiter: Waiter = .{ .subscriber = options.subscriber };
         {
             self.pending_mutex.lockUncancelable(io);
             defer self.pending_mutex.unlock(io);
@@ -1147,7 +1253,7 @@ pub const KlippyCtx = struct {
         errdefer self.bus.conns.clearSubscriptions(io, conn);
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
-        var result = try self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout }, alloc);
+        var result = try self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .subscriber = .{ .connection_id = conn.id } }, alloc);
         if (result == .object) if (result.object.getPtr("status")) |status| {
             status.* = try connections.filterStatus(alloc, objects.object, status.*, true);
         };
@@ -1161,8 +1267,7 @@ pub const KlippyCtx = struct {
         defer self.subscribe_mutex.unlock(io);
         const params = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params);
-        const result = try self.call("objects/subscribe", params, .{ .timeout = internal_timeout }, alloc);
-        self.bus.core.run(io, seedSubscribedStatusLocked, .{ self, io, result });
+        _ = try self.call("objects/subscribe", params, .{ .timeout = internal_timeout, .subscriber = .{} }, alloc);
     }
 
     /// Send a request without waiting for its response. Used for Feather
@@ -1208,6 +1313,7 @@ pub const KlippyCtx = struct {
         _ = self.setState(.disconnected);
         // Clients subscribe again after notify_klippy_ready.
         self.bus.conns.clearSubscriptions(io, null);
+        self.status_digests.clearAndFree(self.gpa);
         if (self.on_state) |callback| if (self.event_ctx) |ctx| callback(ctx, io, .disconnected);
         self.bus.emitLocked(io, notify.names.klippy_disconnected, .null) catch |err|
             std.log.warn("klippy_disconnected notification failed: {s}", .{@errorName(err)});
@@ -2605,6 +2711,170 @@ test "subscribe returns requested fields and replaces the aggregate client set" 
     try ctx.addSubscriptionObject("motion_report");
     try ctx.refreshSubscriptions(a);
     try peer_task.await(io);
+}
+
+test "changes in a subscribe response reach the other clients and phobos itself" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(std.heap.smp_allocator, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var counters = @as([2]NotifyCounter, @splat(.{ .needle = "\"state\":\"shutdown\"" }));
+    var config: NotifyCounter = .{ .needle = "\"config\":" };
+    var conns: [2]*connections.Connection = undefined;
+    for (&conns, &counters) |*conn, *counter| {
+        conn.* = try nb.conns_obj.add(io, false);
+        nb.conns_obj.attachWriter(io, conn.*, counter, NotifyCounter.write);
+    }
+    defer for (conns) |conn| nb.conns_obj.remove(io, conn);
+    const watcher = try nb.conns_obj.add(io, false);
+    defer nb.conns_obj.remove(io, watcher);
+    nb.conns_obj.attachWriter(io, watcher, &config, NotifyCounter.write);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try nb.conns_obj.replaceSubscriptions(io, conns[0], try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"webhooks\":null}", .{}));
+    try nb.conns_obj.replaceSubscriptions(io, watcher, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"configfile\":null}", .{}));
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    ctx.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    ctx.connected.store(true, .release);
+    ctx.state = .ready;
+    const Peer = struct {
+        fn run(k: *KlippyCtx, stream: net.Stream) !void {
+            const aio = k.io.?;
+            var deadline: SocketDeadline = .{ .base_io = aio, .timeout = .{ .deadline = .fromNow(aio, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+            var buffer: [4096]u8 = undefined;
+            var reader = stream.reader(deadline.io(), &buffer);
+            const frame = try framing.read(std.heap.smp_allocator, &reader.interface);
+            defer std.heap.smp_allocator.free(frame);
+            const request = try std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, frame, .{});
+            defer request.deinit();
+            var reply: [512]u8 = undefined;
+            try k.dispatchFrame(aio, try std.mem.print(&reply, "{{\"id\":\"{s}\",\"result\":{{\"eventtime\":1,\"status\":{{\"webhooks\":{{\"state\":\"shutdown\"}},\"configfile\":{{\"config\":{{}},\"settings\":{{}}}}}}}}}}", .{request.value.object.get("id").?.string}));
+        }
+    };
+    var task = try io.concurrent(Peer.run, .{ &ctx, peer });
+    defer task.cancel(io) catch {};
+    const result = try ctx.subscribe(conns[1], try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"webhooks\":null,\"configfile\":null}", .{}), a);
+    try task.await(io);
+    try std.testing.expect(result.object.get("status").?.object.get("configfile").?.object.contains("config"));
+    try std.testing.expectEqual(State.shutdown, ctx.state);
+    try std.testing.expectEqual(@as(u32, 1), counters[0].count.load(.monotonic));
+    // The subscriber has the change in its response.
+    try std.testing.expectEqual(@as(u32, 0), counters[1].count.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), config.count.load(.monotonic));
+}
+
+test "a subscribe response sends other clients only the values that differ" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var all: NotifyCounter = .{ .needle = "notify_status_update" };
+    var steady: NotifyCounter = .{ .needle = "\"target\"" };
+    var conns: [2]*connections.Connection = undefined;
+    for (&conns, [_]*NotifyCounter{ &all, &steady }) |*conn, counter| {
+        conn.* = try nb.conns_obj.add(io, false);
+        nb.conns_obj.attachWriter(io, conn.*, counter, NotifyCounter.write);
+    }
+    defer for (conns) |conn| nb.conns_obj.remove(io, conn);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const everything = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"extruder\":null}", .{});
+    for (conns) |conn| try nb.conns_obj.replaceSubscriptions(io, conn, everything);
+    const push = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"status\":{\"extruder\":{\"temperature\":21.5,\"target\":60}}}", .{});
+    try ctx.processStatusUpdate(io, push);
+    try std.testing.expectEqual(@as(u32, 1), all.count.load(.monotonic));
+    try ctx.publishSubscribeResult(io, push, .{ .connection_id = 99 });
+    try std.testing.expectEqual(@as(u32, 1), all.count.load(.monotonic));
+    const warmer = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"status\":{\"extruder\":{\"temperature\":22.5,\"target\":60}}}", .{});
+    try ctx.publishSubscribeResult(io, warmer, .{ .connection_id = 99 });
+    try std.testing.expectEqual(@as(u32, 2), all.count.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), steady.count.load(.monotonic));
+    // Phobos reads every value of its own subscription.
+    try ctx.publishSubscribeResult(io, warmer, .{});
+    try std.testing.expectEqual(@as(u32, 3), all.count.load(.monotonic));
+    // A new Klippy session starts without known values.
+    nb.core.run(io, KlippyCtx.disconnectedLocked, .{ &ctx, io });
+    try std.testing.expectEqual(@as(u32, 0), ctx.status_digests.count());
+}
+
+test "noteStatusValue: values past the table bound always count as changed" {
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    var name: [16]u8 = undefined;
+    for (0..max_status_digests) |i| {
+        const field = try std.mem.print(&name, "f{d}", .{i});
+        try std.testing.expect(ctx.noteStatusValue("o", field, .{ .integer = 1 }));
+        try std.testing.expect(!ctx.noteStatusValue("o", field, .{ .integer = 1 }));
+    }
+    try std.testing.expect(ctx.noteStatusValue("o", "past", .{ .integer = 1 }));
+    try std.testing.expect(ctx.noteStatusValue("o", "past", .{ .integer = 1 }));
+    try std.testing.expectEqual(@as(u32, max_status_digests), ctx.status_digests.count());
+    // Object and field names are separate parts of the key.
+    try std.testing.expect(ctx.noteStatusValue("o", "f0", .{ .bool = true }));
+    try std.testing.expect(ctx.noteStatusValue("of", "0", .{ .bool = true }));
+}
+
+test "hashValue tells apart values of every JSON type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const texts = [_][]const u8{ "null", "true", "false", "1", "1.5", "\"\"", "\"1\"", "[]", "[1]", "[1,1]", "[[1],1]", "[\"ab\",\"c\"]", "[\"a\",\"bc\"]", "{\"a\":1}", "{\"a\":2}", "{\"b\":1}" };
+    var digests: [texts.len]u64 = undefined;
+    for (texts, &digests, 0..) |text, *digest, i| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
+        var hasher: std.hash.Wyhash = .init(0);
+        hashValue(&hasher, value);
+        digest.* = hasher.final();
+        try std.testing.expect(std.mem.findScalar(u64, digests[0..i], digest.*) == null);
+    }
+}
+
+test "fuzz hashValue: equal text shares a digest and a changed one does not" {
+    try std.testing.fuzz({}, struct {
+        fn digestOf(text: []const u8) u64 {
+            var hasher: std.hash.Wyhash = .init(0);
+            hashValue(&hasher, .{ .string = text });
+            return hasher.final();
+        }
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var text: [32]u8 = undefined;
+            const len = smith.valueRangeAtMostWithHash(u8, 1, text.len, 0);
+            for (text[0..len], 0..) |*c, i| c.* = smith.valueRangeAtMostWithHash(u8, 'a', 'z', @intCast(i + 1));
+            const before = digestOf(text[0..len]);
+            try std.testing.expectEqual(before, digestOf(text[0..len]));
+            text[0] = '0';
+            try std.testing.expect(before != digestOf(text[0..len]));
+        }
+    }.run, .{});
+}
+
+test "fuzz publishSubscribeResult: any result is applied or ignored" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const alloc = std.testing.allocator;
+            const nb = try NullBus.init(alloc);
+            defer nb.deinit(alloc);
+            var ctx = try KlippyCtx.init(alloc, &nb.bus);
+            defer ctx.deinit();
+            const samples = [_][]const u8{ "null", "[]", "{}", "{\"status\":1}", "{\"status\":{}}", "{\"status\":{\"configfile\":3,\"webhooks\":null}}", "{\"eventtime\":\"x\",\"status\":{\"configfile\":{\"config\":1,\"warnings\":[]}}}" };
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, samples[smith.valueRangeAtMostWithHash(u8, 0, samples.len - 1, 0)], .{});
+            defer parsed.deinit();
+            try ctx.publishSubscribeResult(std.testing.io, parsed.value, .{ .connection_id = smith.valueRangeAtMostWithHash(u8, 0, 2, 1) });
+        }
+    }.run, .{});
 }
 
 test "client subscriptions end with the Klippy connection and with a failed request" {
