@@ -525,26 +525,13 @@ pub const HistoryCtx = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-
-        const all = try loadAllJobs(self, a);
-        for (all) |je| {
-            if (je.val != .object) continue;
-            const status_val = je.val.object.get("status") orelse continue;
-            if (status_val != .string) continue;
-            if (!std.mem.eql(u8, status_val.string, "in_progress")) continue;
-
-            var updated: std.json.ObjectMap = .empty;
-            var it = je.val.object.iterator();
-            while (it.next()) |kv| {
-                if (std.mem.eql(u8, kv.key_ptr.*, "status")) {
-                    try updated.put(a, "status", .{ .string = "interrupted" });
-                } else {
-                    try updated.put(a, kv.key_ptr.*, kv.value_ptr.*);
-                }
-            }
-            // insertItem, not updateItem: a migrated job_history row has no KV
-            // record to update; the KV copy shadows the row.
-            try self.store.insertItem(a, ns_history, je.key, .{ .object = updated });
+        for (try loadAllJobs(self, a)) |job| {
+            if (job.val != .object) continue;
+            var record = job.val.object;
+            const status = record.get("status") orelse continue;
+            if (status != .string or !std.mem.eql(u8, status.string, "in_progress")) continue;
+            try record.put(a, "status", .{ .string = "interrupted" });
+            try self.store.insertItem(a, ns_history, job.key, .{ .object = record });
         }
     }
 
@@ -643,21 +630,13 @@ pub const HistoryCtx = struct {
         return if (id == .string) .{ .start_time = start_time, .job_id = id.string } else null;
     }
 
-    /// Find the next available job ID (max existing + 1, or 1 if none).
-    /// Backends that can answer from their index alone (sqlite `MAX`, file
-    /// keys-only) do so without decoding any job record; the namespace scan
-    /// is only the fallback for backends without that fast path.
+    /// The largest stored job id plus one. The store answers from its keys;
+    /// only one that cannot makes this read every record.
     fn nextJobId(self: *HistoryCtx, alloc: std.mem.Allocator) !u64 {
-        var max_id: u64 = 0;
-        if (try self.store.getHistoryMaxJobId(alloc)) |m| {
-            max_id = m;
-        } else {
-            const all = try loadAllJobs(self, alloc);
-            for (all) |je| {
-                const id = std.fmt.parseInt(u64, je.key, 16) catch continue;
-                if (id > max_id) max_id = id;
-            }
-        }
+        const max_id = try self.store.getHistoryMaxJobId(alloc) orelse max: {
+            const jobs = try loadAllJobs(self, alloc);
+            break :max if (jobs.len > 0) try std.fmt.parseInt(u64, jobs[jobs.len - 1].key, 16) else 0;
+        };
         return std.math.add(u64, max_id, 1) catch error.JobIdExhausted;
     }
 
@@ -786,39 +765,30 @@ fn saveTotals(c: *HistoryCtx, alloc: std.mem.Allocator, totals: std.json.Value) 
     try c.store.insertItem(alloc, ns_totals, totals_key, totals);
 }
 
-/// Collect all job records from the history namespace, sorted by job_id.
-/// Returns slice of {hex_key, job_value} pairs, sorted ascending by integer key.
 const JobEntry = ds.HistoryJob;
 
-/// A store error propagates: an empty list would make `nextJobId` reuse an
-/// existing id and overwrite that job.
+/// All job records, sorted by id. A store error propagates: an empty list
+/// would make `nextJobId` reuse an id and overwrite that job.
 fn loadAllJobs(c: *HistoryCtx, alloc: std.mem.Allocator) ![]JobEntry {
-    switch (try c.store.getNamespace(alloc, ns_history)) {
-        .object => |obj| {
-            // Parse each hex key once here; the comparator below is O(n log n)
-            // and must not re-parse both keys on every comparison.
-            const Entry = struct { key: []const u8, id: u64, val: std.json.Value };
-            var entries: std.ArrayList(Entry) = .empty;
-            // Namespace count bounds entries: reserve once instead of
-            // regrowing (alloc+copy) log2(count) times on this path.
-            try entries.ensureTotalCapacityPrecise(alloc, obj.count());
-            var it = obj.iterator();
-            while (it.next()) |kv| {
-                // only include numeric-hex keys (job records, not meta-keys)
-                const id = std.fmt.parseInt(u64, kv.key_ptr.*, 16) catch continue;
-                try entries.append(alloc, .{ .key = kv.key_ptr.*, .id = id, .val = kv.value_ptr.* });
-            }
-            std.sort.pdq(Entry, entries.items, {}, struct {
-                fn lt(_: void, a: Entry, b: Entry) bool {
-                    return a.id < b.id;
-                }
-            }.lt);
-            const out = try alloc.alloc(JobEntry, entries.items.len);
-            for (out, entries.items) |*job, entry| job.* = .{ .key = entry.key, .val = entry.val };
-            return out;
-        },
-        else => return &.{},
+    const records = try c.store.getNamespace(alloc, ns_history);
+    if (records != .object) return &.{};
+    // Parse each key once: the comparator runs O(n log n) times.
+    const Entry = struct { id: u64, job: JobEntry };
+    var entries: std.ArrayList(Entry) = try .initCapacity(alloc, records.object.count());
+    var it = records.object.iterator();
+    while (it.next()) |record| {
+        // Other clients may keep records of their own in the namespace.
+        const id = std.fmt.parseInt(u64, record.key_ptr.*, 16) catch continue;
+        entries.appendAssumeCapacity(.{ .id = id, .job = .{ .key = record.key_ptr.*, .val = record.value_ptr.* } });
     }
+    std.sort.pdq(Entry, entries.items, {}, struct {
+        fn lt(_: void, a: Entry, b: Entry) bool {
+            return a.id < b.id;
+        }
+    }.lt);
+    const jobs = try alloc.alloc(JobEntry, entries.items.len);
+    for (jobs, entries.items) |*job, entry| job.* = entry.job;
+    return jobs;
 }
 
 /// Prep a stored job object for the API response (history.py
