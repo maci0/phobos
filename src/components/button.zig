@@ -69,6 +69,25 @@ pub const Button = struct {
     renders: std.Io.Group = .init,
     owner: *ButtonCtx,
 
+    /// Keep a copy of `value` in `user_data`, unless that would exceed its limit.
+    fn store(self: *Button, alloc: std.mem.Allocator, key: Value, value: Value) templates.RenderError!void {
+        const data = &self.user_data.object;
+        if (json.exceedsDepth(value, json.max_value_depth)) return error.EvalError;
+        var size = textSize(self.user_data) + textSize(key) + textSize(value);
+        if (data.get(key.string)) |old| size -= textSize(old);
+        if (size > max_user_data_bytes) return error.OutOfMemory;
+        try data.ensureUnusedCapacity(alloc, 1);
+        const name = try json.deepCopy(alloc, key);
+        errdefer json.free(alloc, name);
+        const copy = try json.deepCopy(alloc, value);
+        const slot = data.getOrPutAssumeCapacity(name.string);
+        if (slot.found_existing) {
+            json.free(alloc, name);
+            json.free(alloc, slot.value_ptr.*);
+        }
+        slot.value_ptr.* = copy;
+    }
+
     fn deinit(self: *Button, alloc: std.mem.Allocator) void {
         if (self.on_press) |*action| action.template.deinit();
         if (self.on_release) |*action| action.template.deinit();
@@ -308,14 +327,7 @@ const Render = struct {
         }
         if (std.mem.eql(u8, name, "user_data.__setitem__")) {
             if (args.len != 2 or args[0] != .string or std.mem.eql(u8, args[0].string, "__native")) return error.EvalError;
-            var updated = (try json.deepCopy(alloc, self.button.user_data)).object;
-            try updated.put(alloc, args[0].string, args[1]);
-            var storage: [max_user_data_bytes]u8 = undefined;
-            var writer: std.Io.Writer = .fixed(&storage);
-            std.json.Stringify.value(Value{ .object = updated }, .{}, &writer) catch return error.OutOfMemory;
-            const owned = try json.deepCopy(self.ctx.gpa, .{ .object = updated });
-            json.free(self.ctx.gpa, self.button.user_data);
-            self.button.user_data = owned;
+            try self.button.store(self.ctx.gpa, args[0], args[1]);
             return .null;
         }
         if (std.mem.eql(u8, name, "send_notification")) {
@@ -340,6 +352,13 @@ const Render = struct {
         return error.EvalError;
     }
 };
+
+/// Bytes of `value` as JSON.
+fn textSize(value: Value) usize {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    std.json.Stringify.value(value, .{}, &counter.writer) catch unreachable;
+    return @intCast(counter.fullCount());
+}
 
 fn eventValue(alloc: std.mem.Allocator, event: Event) error{OutOfMemory}!Value {
     var value: std.json.ObjectMap = .empty;
@@ -450,6 +469,48 @@ test "button templates dispatch methods, persist user data and debounce GPIO edg
     try ctx.edge("test", true, 1.7);
     try ctx.tick(1.76, a);
     try std.testing.expectEqual(@as(i64, 2), button.user_data.object.get("count").?.integer);
+}
+
+test "user data fills its limit, and a value above it changes nothing" {
+    var ctx = ButtonCtx.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[button test]\npin: gpio2\non_press: {% do user_data.__setitem__('k' ~ user_data|length, 'x' * 20000) %}\non_release: {% do user_data.__setitem__('k1', 'y' * 20000) %}\n");
+    try ctx.configure(&cfg);
+    const button = ctx.buttons.get("test").?;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (0..5) |i| {
+        const now: f64 = @floatFromInt(i);
+        try ctx.edge("test", i != 4, now);
+        button.stable = i == 4;
+        try ctx.tick(now + 0.5, arena.allocator());
+    }
+    const data = button.user_data.object;
+    try std.testing.expectEqual(@as(usize, 3), data.count());
+    for ([_]u8{ 'y', 'x', 'x' }, data.values()) |byte, value| {
+        try std.testing.expectEqual(@as(usize, 20000), value.string.len);
+        try std.testing.expectEqual(byte, value.string[0]);
+    }
+}
+
+test "storing user data releases a value it cannot keep" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var button: Button = undefined;
+            button.user_data = .{ .object = .empty };
+            defer json.free(alloc, button.user_data);
+            for ([_][]const u8{ "a", "b", "a" }, 0..) |key, i| try button.store(alloc, .{ .string = key }, .{ .string = if (i == 2) "last" else "first" });
+            try std.testing.expectEqualStrings("last", button.user_data.object.get("a").?.string);
+        }
+    }.run, .{});
+    // Storing the data in itself again and again would nest it without end.
+    var button: Button = undefined;
+    button.user_data = .{ .object = .empty };
+    defer json.free(std.testing.allocator, button.user_data);
+    for (0..json.max_value_depth) |_| try button.store(std.testing.allocator, .{ .string = "a" }, button.user_data);
+    try std.testing.expectError(error.EvalError, button.store(std.testing.allocator, .{ .string = "a" }, button.user_data));
 }
 
 test "configure caps buttons at max_buttons" {

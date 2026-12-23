@@ -69,7 +69,8 @@ pub const Template = struct {
     }
 
     /// Caller owns the text, stripped of surrounding whitespace as template.py
-    /// does. Variables are borrowed; evaluation and output are bounded.
+    /// does. Evaluation and output are bounded. Variables are borrowed and stay
+    /// as they are, but a native `__setitem__` replaces entries of its object.
     pub fn renderText(self: *const Template, alloc: std.mem.Allocator, vars: std.json.ObjectMap, native: ?Native) RenderError![]const u8 {
         var storage: [max_render_bytes]u8 = undefined;
         var bounded = std.heap.FixedBufferAllocator.init(&storage);
@@ -77,7 +78,7 @@ pub const Template = struct {
         var scope: Scope = .{};
         var ctx = Ctx{ .arena = scratch, .scope = &scope, .out = null, .native = native };
         var it = vars.iterator();
-        while (it.next()) |entry| try scope.vars.put(scratch, entry.key_ptr.*, try jv.deepCopy(scratch, entry.value_ptr.*));
+        while (it.next()) |entry| try scope.vars.put(scratch, entry.key_ptr.*, entry.value_ptr.*);
         var output: [max_render_bytes]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&output);
         try exec(&ctx, self.nodes, &writer);
