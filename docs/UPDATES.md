@@ -45,6 +45,12 @@ clear `pristine`. `report_anomalies: false` leaves the list empty. URLs are show
 without user names, passwords or tokens. `rollback_version` comes from the stored
 rollback state; the remaining fields stay as cached.
 
+`klipper` and `moonraker` have no path, so there is no repository to look at.
+As in Moonraker for an installation it cannot identify, their status is `{}`, an
+update answers `ok` without doing anything, a full update leaves them out, and
+recover and rollback are refused. An `[update_manager <name>]` section without
+`path` is left out with a warning in the log.
+
 While an update, rollback or refresh runs, a status request returns the last
 payload with the current `busy` flag instead of waiting for the end.
 

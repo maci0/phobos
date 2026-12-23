@@ -212,6 +212,10 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
                 try services.append(arena, try arena.dupe(u8, name));
             }
         }
+        if (path.len == 0 and stype != .system) {
+            std.log.warn("[{s}] ignored: option 'path' is missing", .{sect});
+            continue;
+        }
         try list.append(arena, .{
             .name = try arena.dupe(u8, name),
             .type = stype,
@@ -334,7 +338,7 @@ test "sourcesFromConfig: forge-x clients and system updates off" {
 test "source persistent files retain relative names and reject reserved paths" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager client]\ntype: zip\npersistent_files: settings/theme, local.json\n");
+    try cfg.parseString("[update_manager client]\ntype: zip\npath: /srv/client\npersistent_files: settings/theme, local.json\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sources = try sourcesFromConfig(arena.allocator(), &cfg);
@@ -369,7 +373,7 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
 test "sourcesFromConfig accepts Moonraker's client section, repo and persistent file spellings" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager client ui]\ntype: web\nrepo: /owner/ui/\npersistent_files:\n  my themes/\n  /config.json\nreport_anomalies: false\n\n[update_manager ui]\ntype: web\nrepo: other/ui\n\n[update_manager system]\ntype: web\nrepo: other/system\n");
+    try cfg.parseString("[update_manager client ui]\ntype: web\npath: /srv/ui\nrepo: /owner/ui/\npersistent_files:\n  my themes/\n  /config.json\nreport_anomalies: false\n\n[update_manager ui]\ntype: web\nrepo: other/ui\n\n[update_manager system]\ntype: web\nrepo: other/system\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sources = try sourcesFromConfig(arena.allocator(), &cfg);
@@ -471,6 +475,17 @@ test "sourcesFromConfig rejects unknown source types instead of dropping the sec
     try testing.expectError(error.InvalidSourceType, sourcesFromConfig(arena.allocator(), &cfg));
 }
 
+test "sourcesFromConfig leaves out a client without a path and keeps the next one" {
+    var cfg = config_helper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[update_manager a]\ntype: git_repo\n\n[update_manager b]\ntype: web\nrepo: o/b\n\n[update_manager c]\ntype: zip\nrepo: o/c\npath: /srv/c\n");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    try testing.expectEqual(default_sources.len + 1, sources.len);
+    try testing.expectEqualStrings("c", sources[sources.len - 1].name);
+}
+
 test "sourcesFromConfig keeps type: system client sections" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
@@ -489,7 +504,7 @@ test "sourcesFromConfig keeps type: system client sections" {
 test "sourcesFromConfig parses requirements into the Source field pip reads" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager moonraker2]\ntype: git_repo\nrequirements: scripts/moonraker-requirements.txt\n");
+    try cfg.parseString("[update_manager moonraker2]\ntype: git_repo\npath: /srv/moonraker\nrequirements: scripts/moonraker-requirements.txt\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sources = try sourcesFromConfig(arena.allocator(), &cfg);
@@ -551,7 +566,7 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             };
             var storage: [1024]u8 = undefined;
             var writer = std.Io.Writer.fixed(&storage);
-            try writer.print("[update_manager fuzzclient]\ntype: {s}\nrepo: {s}\norigin: {s}\npersistent_files: {s}\nmanaged_services: {s}\nchannel: {s}\nprimary_branch: {s}\npinned_commit: {s}\n", .{
+            try writer.print("[update_manager fuzzclient]\npath: /srv/client\ntype: {s}\nrepo: {s}\norigin: {s}\npersistent_files: {s}\nmanaged_services: {s}\nchannel: {s}\nprimary_branch: {s}\npinned_commit: {s}\n", .{
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 0)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 1)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 2)],
@@ -579,6 +594,12 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
                 error.OutOfMemory => return err,
             };
             try testing.expect(sources.len >= 2);
+            for (sources) |source| {
+                const built_in = for (default_sources) |known| {
+                    if (std.mem.eql(u8, known.name, source.name)) break true;
+                } else false;
+                try testing.expect(built_in or source.type == .system or source.repo_path.len > 0);
+            }
             for (sources) |source| {
                 if (source.isGit()) for (source.pinned_commit) |ch| try testing.expect(std.ascii.isHex(ch));
                 for (source.persistent_files) |file| {

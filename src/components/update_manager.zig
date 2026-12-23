@@ -226,6 +226,8 @@ pub const UpdateCtx = struct {
         }
     }
 
+    /// End and join the auto refresh worker. The caller must not hold Core: the
+    /// worker waits for it before each refresh.
     pub fn stopAutoRefresh(self: *UpdateCtx) void {
         self.refresh_stop.set(self.clock_io);
         if (self.refresh_thread) |th| {
@@ -3860,14 +3862,18 @@ test "source services parse explicit choices and disabled defaults" {
     defer cfg.deinit();
     try cfg.parseString(
         \\[update_manager moonraker-2]
+        \\path: /srv/moonraker-2
         \\type: git_repo
         \\[update_manager disabled]
+        \\path: /srv/disabled
         \\type: zip
         \\is_system_service: false
         \\[update_manager client]
+        \\path: /srv/client
         \\type: zip
         \\managed_services: klipper, moonraker
         \\[update_manager web]
+        \\path: /srv/web
         \\type: web
         \\managed_services: moonraker
     );
