@@ -567,7 +567,9 @@ pub const Timelapse = struct {
         defer dir.close(self.io);
         const frames = try self.frameList(a, dir);
         if (frames.len == 0) return self.result(a, "render", "skipped", "no frames to render, skip");
-        if (frames.len + @as(usize, @intCast(s.duplicatelastframe)) > max_frames) return error.FrameLimit;
+        // A directory over the frame limit is rejected at the next start, so a long
+        // print gets fewer duplicates.
+        const duplicate_count: u32 = @intCast(@min(s.duplicatelastframe, max_frames - frames.len));
         var out = try Io.Dir.cwd().openDir(self.io, self.output_path, .{});
         defer out.close(self.io);
         try self.checkSpace(out, dir, frames);
@@ -578,11 +580,11 @@ pub const Timelapse = struct {
         defer video.deinit(self.io);
         const video_path = try std.Io.Dir.path.join(a, &.{ self.output_path, &std.fmt.hex(video.file_basename_hex) });
         const last = frames[frames.len - 1];
-        if (frameNumber(last).? + @as(u32, @intCast(s.duplicatelastframe)) > max_frame_number) return error.FrameLimit;
+        if (frameNumber(last).? + duplicate_count > max_frame_number) return error.FrameLimit;
         {
             const input = try dir.openFile(self.io, last, .{ .allow_directory = false, .follow_symlinks = false });
             defer input.close(self.io);
-            const duplicates_bytes = (try input.stat(self.io)).size * @as(u64, @intCast(s.duplicatelastframe));
+            const duplicates_bytes = (try input.stat(self.io)).size * duplicate_count;
             if (try files.availableBytes(dir) < reserve_bytes + duplicates_bytes) return error.InsufficientSpace;
         }
         var duplicates: std.ArrayList([]const u8) = .empty;
@@ -595,7 +597,7 @@ pub const Timelapse = struct {
             if (duplicates.items.len != 0) dir_sync.syncHandle(dir, self.io) catch |err|
                 std.log.warn("timelapse duplicate cleanup directory sync failed: {}", .{err});
         }
-        for (0..@intCast(s.duplicatelastframe)) |index| {
+        for (0..duplicate_count) |index| {
             if (!self.validGeneration(generation)) return error.Canceled;
             const name = try frameName(a, frameNumber(last).? + @as(u32, @intCast(index)) + 1);
             // Exclusive creation protects recovered frames and another writer.
@@ -1331,6 +1333,27 @@ test "timelapse captures, restores frame count, exports ZIP and renders collisio
     defer dir.close(f.ctx.io);
     try std.testing.expectEqual(@as(usize, 1), (try f.ctx.frameList(a, dir)).len);
     try std.testing.expectEqualStrings("success", string(field(rendered_again, "status")));
+}
+
+test "a print near the frame limit renders with as many duplicates as fit" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(f.allocator.allocator());
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var dir = try f.ctx.frameDir();
+        defer dir.close(f.ctx.io);
+        for (1..max_frames - 1) |number| try dir.writeFile(f.ctx.io, .{ .sub_path = try frameName(a, @intCast(number)), .data = "\xff\xd8" });
+    }
+    for ([_]i64{ 5, 0, max_frames }) |wanted| {
+        f.ctx.settings.duplicatelastframe = wanted;
+        const rendered = try handleRender(&f.ctx, .null, a);
+        try std.testing.expectEqualStrings("success", string(field(rendered, "status")));
+    }
+    var dir = try f.ctx.frameDir();
+    defer dir.close(f.ctx.io);
+    try std.testing.expectEqual(max_frames - 2, (try f.ctx.frameList(a, dir)).len);
 }
 
 test "timelapse failures release macros and preserve frames and existing outputs" {

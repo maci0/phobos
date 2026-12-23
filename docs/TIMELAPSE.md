@@ -82,7 +82,8 @@ automatic rendering. Manual render failures remain visible.
 
 ## Bounds and verification
 
-There are at most 1,000 frames, each snapshot at most 8 MiB. Capture reserves
+There are at most 1,000 frames, duplicates of the last frame included (a render
+adds only as many as fit), each snapshot at most 8 MiB. Capture reserves
 128 MiB of free space, with additional room for a maximum snapshot. Export
 checks frame sizes and output space; rendering also checks duplicate-frame
 space. ZIP32 limits apply to frame archives. HTTP capture has a three-second
