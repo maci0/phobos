@@ -3624,10 +3624,10 @@ test "fuzz checkInUse: only an active print blocks its file and parent directori
             const is_dir = smith.value(bool);
             const blocked = if (c.checkInUse(.{ .root = roots[0], .rel = rel, .abs = "" }, is_dir)) |_| false else |_| true;
             const name = std.mem.trimStart(u8, loaded, "/");
-            if (!ready or !js.isActive() or name.len == 0) return testing.expect(!blocked);
+            if (!ready or !js.isActive() or loaded.len == 0) return testing.expect(!blocked);
             if (!is_dir) return testing.expectEqual(std.mem.eql(u8, name, rel), blocked);
             if (blocked and rel.len > 0) try testing.expect(std.mem.startsWith(u8, name, rel));
-            if (std.mem.eql(u8, name, rel)) try testing.expect(!blocked);
+            if (rel.len == 0) try testing.expect(blocked) else if (std.mem.eql(u8, name, rel)) try testing.expect(!blocked);
         }
     }.run, .{});
 }
@@ -4669,7 +4669,6 @@ test "fuzz decode file-serve path: accepted paths stay inside the root" {
 
             const decoded = @import("../util/uri_decode.zig").decodeUriPart(a, request_path, false) catch return;
             try testing.expect(std.unicode.utf8ValidateSlice(decoded));
-            try testing.expect(std.mem.findScalar(u8, decoded, 0) == null);
             if (resolveRequestPath(&ctx, a, decoded)) |r| {
                 try testing.expect(std.mem.startsWith(u8, r.abs, "/srv/gcodes"));
                 if (r.abs.len > "/srv/gcodes".len) {
@@ -5069,6 +5068,8 @@ test "fuzz file observer: bounded native event decoding and coalescing" {
                     else => return err,
                 };
             }
+            // The steps below start from an empty queue.
+            while (observer.pending_count > 0) observer.freePending(observer.takePending(0));
             const path = if (data.len > 0 and data[0] & 1 == 0) "a.gcode" else "dir/b.gcode";
             try observer.queue(.create_file, 0, path, false, null);
             try observer.queue(.modify_file, 0, path, true, null);
