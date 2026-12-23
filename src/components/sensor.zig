@@ -378,6 +378,8 @@ pub const SensorCtx = struct {
         if (self.sampler_thread != null) return;
         const io = self.io orelse return error.IoNotSet;
         if (self.bus == null) return error.NotifyBusNotSet;
+        // Sensors come only from the config, read before this call.
+        if (self.sensors.count() == 0) return;
         self.sampler_stop.reset();
         self.sampler_thread = try io.concurrent(samplerThread, .{self});
     }
@@ -1268,6 +1270,8 @@ test "sensor sampler is opt-in and teardown joins the owned worker" {
     defer ctx.deinit();
     try testing.expectError(error.IoNotSet, ctx.startSampler());
     ctx.setIo(io);
+    // Without sensors there is nothing to wake up for.
+    try ctx.startSampler();
     try testing.expect(ctx.sampler_thread == null);
     _ = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "t" });
     try ctx.startSampler();
