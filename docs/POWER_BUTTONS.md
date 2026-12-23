@@ -8,6 +8,9 @@ Explicit HTTP URLs continue to use the URL adapter. A missing output URL
 cannot perform a switch. GPIO, generic HTTP, Tasmota and Shelly keep their
 existing activation behavior.
 
+An invalid `[power]` or `[button]` section logs a warning and stops loading at
+that section. The server and the devices read before it keep working.
+
 **Review the target, initial state, timers, bound services and queue hooks
 before activating a driver.** Initial states can switch real equipment at
 startup. The following example leaves the new adapter disabled.

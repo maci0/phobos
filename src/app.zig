@@ -1416,8 +1416,15 @@ pub const App = struct {
             std.log.warn("invalid [mqtt] config: {}, MQTT disabled", .{err});
 
         self.power_ctx.links = .{ .klippy = self.klippy_ctx, .mqtt = self.mqtt_ctx, .datadir = self.datadir, .home = self.mqtt_ctx.home_directory };
-        try self.power_ctx.configure(cfg);
-        try self.button_ctx.configure(cfg);
+        // Moonraker serves without a component whose configuration is rejected.
+        self.power_ctx.configure(cfg) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => std.log.warn("invalid [power] config: {}, remaining power devices not loaded", .{err}),
+        };
+        self.button_ctx.configure(cfg) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => std.log.warn("invalid [button] config: {}, remaining buttons not loaded", .{err}),
+        };
 
         // Wire WLED strips, webcams, and notifiers from prefixed sections.
         self.notifier_ctx.deinit(self.alloc);
@@ -3332,6 +3339,39 @@ test "setConfig [power] reads pin and protocol URLs without leaking" {
     try std.testing.expectEqualStrings("http://10.0.0.9/relay/2?turn=on", plug.on_url.?);
     try std.testing.expectEqualStrings("http://10.0.0.9/relay/2", plug.status_url.?);
     try std.testing.expect(app.power_ctx.findDevice("bad") == null);
+}
+
+test "setConfig keeps serving with an unsupported power type or an invalid button" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_buf: [64]u8 = undefined;
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data =
+        \\[power psu]
+        \\type: gpio
+        \\pin: gpiochip0/gpio23
+        \\
+        \\[power odd]
+        \\type: toaster
+        \\
+        \\[button silent]
+        \\pin: gpiochip0/gpio24
+        \\
+        \\[notifier later]
+        \\url: json://127.0.0.1
+        \\events: started
+        \\
+    });
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    try app.setConfig(io, cfg_path);
+    try std.testing.expect(app.power_ctx.findDevice("psu") != null);
+    try std.testing.expect(app.power_ctx.findDevice("odd") == null);
+    try std.testing.expectEqual(@as(usize, 0), app.button_ctx.buttons.count());
+    // Sections read after the rejected ones still load.
+    try std.testing.expectEqual(@as(usize, 1), app.notifier_ctx.notifiers.len);
 }
 
 test "setConfig reads GPIO button sections without starting device readers" {

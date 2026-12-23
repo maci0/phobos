@@ -959,7 +959,8 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
         std.log.warn("[power] service bindings are invalid: {s}", .{@errorName(err)});
     server_app.core.run(aio, @import("components/power.zig").PowerCtx.applyInitialStates, .{server_app.power_ctx});
     try server_app.power_ctx.startTimerWorker();
-    try server_app.button_ctx.start(aio);
+    // Moonraker serves without a button whose GPIO line it cannot open.
+    server_app.button_ctx.start(aio) catch |err| std.log.warn("[button] inputs are unavailable: {s}", .{@errorName(err)});
     server_app.machine_ctx.startServicePolling();
     try server_app.machine_ctx.startUsbIdsUpdate(false);
 

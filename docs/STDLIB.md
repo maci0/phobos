@@ -98,7 +98,7 @@ names to 128 KiB and each native read to 16 KiB. Completed writes and directory
 changes coalesce for 250 ms; unmatched moves become deletions after one second.
 Atomic replacement reports the final file, and `.thumbs`, `.git` and configured
 excludes produce no observer events. Inode aliases share their first installed
-watch. Startup limit failures reject startup; runtime exhaustion, kernel queue
+watch. A tree over these limits at startup is served unwatched with a warning; runtime exhaustion, kernel queue
 overflow or an externally replaced root stops observation with a warning and
 restores direct API notifications. Restart to observe subsequent external changes.
 
