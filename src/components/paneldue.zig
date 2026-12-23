@@ -59,6 +59,8 @@ fn Text(comptime capacity: usize) type {
 }
 const Macro = struct { name: []const u8, script: []const u8, confirmed: bool };
 const Heater = struct { name: Text(128) = .{}, temperature: f64 = 0, target: f64 = 0 };
+/// What the time estimates need from the printing file's metadata.
+const JobMetadata = struct { time: f64 = 0, filament: f64 = 0, height: f64 = 0 };
 const Work = union(enum) { initialize, script: []u8 };
 
 pub const PanelDue = struct {
@@ -116,6 +118,9 @@ pub const PanelDue = struct {
     idle_printing: bool = false,
     extruder: Text(128) = .{},
     filename: Text(max_line) = .{},
+    /// Null until read; dropped when the file or the print state changes.
+    job: ?JobMetadata = null,
+    job_missing_logged: bool = false,
     message: Text(1024) = .{},
     last_message: Text(1024) = .{},
     last_response: Text(max_line) = .{},
@@ -392,8 +397,12 @@ pub const PanelDue = struct {
         if (field(status, "print_stats", "state")) |v| if (v == .string) {
             self.printing = std.mem.eql(u8, v.string, "printing");
             self.paused = std.mem.eql(u8, v.string, "paused");
+            if (!self.printing and !self.paused) self.forgetJob();
         };
-        if (field(status, "print_stats", "filename")) |v| if (v == .string) self.filename.set(v.string);
+        if (field(status, "print_stats", "filename")) |v| if (v == .string) {
+            self.filename.set(v.string);
+            self.forgetJob();
+        };
         if (field(status, "print_stats", "print_duration")) |v| self.duration = number(v, self.duration);
         if (field(status, "print_stats", "filament_used")) |v| self.filament_used = number(v, self.filament_used);
         if (field(status, "idle_timeout", "state")) |v| {
@@ -407,6 +416,29 @@ pub const PanelDue = struct {
             if (field(status, heater.name.slice(), "temperature")) |v| heater.temperature = number(v, heater.temperature);
             if (field(status, heater.name.slice(), "target")) |v| heater.target = number(v, heater.target);
         }
+    }
+
+    fn forgetJob(self: *PanelDue) void {
+        self.job = null;
+        self.job_missing_logged = false;
+    }
+
+    /// The panel polls several times a second, so the store is read once per
+    /// job, or until metadata appears.
+    fn jobMetadata(self: *PanelDue, a: Allocator) JobMetadata {
+        if (self.job) |job| return job;
+        if (self.filename.len == 0) return .{};
+        const md = self.metadata(a, self.filename.slice()) catch |err| {
+            if (!self.job_missing_logged) std.log.warn("paneldue metadata lookup failed for '{s}': {s}", .{ self.filename.slice(), @errorName(err) });
+            self.job_missing_logged = true;
+            return .{};
+        };
+        self.job = .{
+            .time = number(get(md, "estimated_time"), 0),
+            .filament = number(get(md, "filament_total"), 0),
+            .height = number(get(md, "object_height"), 0),
+        };
+        return self.job.?;
     }
 
     fn printerStatus(self: *const PanelDue) u8 {
@@ -454,19 +486,12 @@ pub const PanelDue = struct {
         if ((self.printing or self.paused) and self.progress > 0) {
             try response.put(a, "fraction_printed", .{ .float = rounded(self.progress, 3) });
             var times: std.json.Array = .init(a);
-            const md = self.metadata(a, self.filename.slice()) catch |err| blk: {
-                // Empty filename (no print file yet) predictably has no
-                // metadata; only a named file's failure is operator-actionable.
-                if (self.filename.len > 0) std.log.warn("paneldue metadata lookup failed for '{s}': {s}", .{ self.filename.slice(), @errorName(err) });
-                break :blk Value.null;
-            };
-            const estimate = number(get(md, "estimated_time"), 0);
+            const job = self.jobMetadata(a);
+            const estimate = job.time;
             if (estimate > 10) {
                 try times.append(.{ .integer = secondsLeft(estimate - estimate * self.progress) });
-                const filament = number(get(md, "filament_total"), 0);
-                if (filament > 0) try times.append(.{ .integer = secondsLeft(estimate - estimate * @min(1, self.filament_used / filament)) });
-                const height = number(get(md, "object_height"), 0);
-                if (height > 0) try times.append(.{ .integer = secondsLeft(estimate - estimate * @min(1, self.gcode_z / height)) });
+                if (job.filament > 0) try times.append(.{ .integer = secondsLeft(estimate - estimate * @min(1, self.filament_used / job.filament)) });
+                if (job.height > 0) try times.append(.{ .integer = secondsLeft(estimate - estimate * @min(1, self.gcode_z / job.height)) });
             } else try times.append(.{ .integer = secondsLeft(self.duration / self.progress - self.duration) });
             try response.put(a, "timesLeft", .{ .array = times });
         }
@@ -1246,6 +1271,13 @@ test "PanelDue file responses use the checked gcodes root and real metadata" {
     try h.due.receiveLine("M408 S0");
     // int(90 - 90 * 0.9) is 9; 90 * (1 - 0.9) rounds below it.
     try testing.expectEqual(@as(i64, 9), get(try h.response(a), "timesLeft").array.items[0].integer);
+    try testing.expectEqual(JobMetadata{ .time = 90, .filament = 123.4, .height = 12.34 }, h.due.job.?);
+    h.due.statusUpdate(try json(a, "{\"print_stats\":{\"filename\":\"missing.gcode\"}}"));
+    try testing.expectEqual(@as(?JobMetadata, null), h.due.job);
+    try testing.expectEqual(JobMetadata{}, h.due.jobMetadata(a));
+    try testing.expect(h.due.job == null and h.due.job_missing_logged);
+    h.due.statusUpdate(try json(a, "{\"print_stats\":{\"state\":\"complete\"}}"));
+    try testing.expect(!h.due.job_missing_logged);
     try h.due.receiveLine("M36 missing.gcode");
     try testing.expectEqual(@as(i64, 1), get(try h.response(a), "err").integer);
     try testing.expectError(error.InvalidParams, h.due.receiveLine("M30"));
