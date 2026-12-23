@@ -704,6 +704,8 @@ pub const Resolved = struct {
             error.WriteFailed => return writer.err.?,
         };
         try writer.flush();
+        // shutil.copy2 keeps the modification time.
+        try output.file.setTimestamps(io, .{ .modify_timestamp = .init(info.mtime) });
         // File.Atomic.replace renames without syncing; match the upload path.
         try output.file.sync(io);
         return .{ .parent = p, .file = output };
@@ -1459,7 +1461,10 @@ fn resolvedKind(io: std.Io, alloc: std.mem.Allocator, path: Resolved) !StatKind 
     };
 }
 
-fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination: Resolved) !void {
+fn copyTree(io: std.Io, gpa: std.mem.Allocator, source: Resolved, destination: Resolved) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
     var target = try destination.parent(io, alloc, .{ .make_path = true, .follow_leaf = true });
     defer target.close(io);
     var source_dir = try source.openDirectory(io, alloc);
@@ -1469,26 +1474,24 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
     const source_real = source_buf[0..try source_dir.realPath(io, &source_buf)];
     const parent_real = target_buf[0..try target.dir.realPath(io, &target_buf)];
     const target_real = try std.Io.Dir.path.resolveAlloc(alloc, &.{ parent_real, target.name });
-    defer alloc.free(target_real);
     if (std.mem.eql(u8, source_real, target_real) or
         (std.mem.startsWith(u8, target_real, source_real) and target_real.len > source_real.len and target_real[source_real.len] == std.Io.Dir.path.sep)) return error.InvalidParams;
     try target.dir.createDirPath(io, target.name);
     try target.sync(io);
     var walker = try RootWalker.init(io, alloc, source, .{ .copy = target_real });
     defer walker.deinit(io);
+    var directories: std.ArrayList(struct { path: Resolved, mtime: std.Io.Timestamp }) = .empty;
+    try directories.append(alloc, .{ .path = destination, .mtime = (try source_dir.stat(io)).mtime });
     while (try walker.next(io)) |entry| {
         const from = try childResolved(alloc, source, entry.path);
-        defer alloc.free(from.rel);
-        defer alloc.free(from.abs);
         const to = try childResolved(alloc, destination, entry.path);
-        defer alloc.free(to.rel);
-        defer alloc.free(to.abs);
         switch (entry.kind) {
             .directory => {
                 var parent = try to.parent(io, alloc, .{ .make_path = true, .follow_leaf = true });
                 defer parent.close(io);
                 try parent.dir.createDirPath(io, parent.name);
                 try parent.sync(io);
+                try directories.append(alloc, .{ .path = to, .mtime = (try from.stat(io, alloc)).mtime });
             },
             .file => try from.copyTo(io, alloc, to),
             // shutil.copytree copies the target of a linked file.
@@ -1497,6 +1500,12 @@ fn copyTree(io: std.Io, alloc: std.mem.Allocator, source: Resolved, destination:
             },
             else => {},
         }
+    }
+    // shutil.copytree keeps directory times. Filling a directory changes its own.
+    for (directories.items) |directory| {
+        var parent = try directory.path.parent(io, alloc, .{ .follow_leaf = true });
+        defer parent.close(io);
+        try parent.dir.setTimestamps(io, parent.name, .{ .modify_timestamp = .init(directory.mtime) });
     }
 }
 
@@ -3145,6 +3154,26 @@ test "handleCopy: copies file with create_file then modify_file" {
     const r2 = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/src.gcode\",\"dest\":\"gcodes/dst.gcode\"}"), a);
     try testing.expectEqualStrings("modify_file", r2.object.get("action").?.string);
     try testing.expectEqualStrings("G1 X1\n", try Dir.cwd().readFileAlloc(tr.io, destination, a, .limited(32)));
+}
+
+test "handleCopy: files and directories keep their modification time" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.tmp.dir.createDirPath(tr.io, "gcodes/set/inner");
+    try tr.writeFile("gcodes/set/inner/a.gcode", "G28\n");
+    const old: std.Io.Timestamp = .{ .nanoseconds = 1_700_000_000 * std.time.ns_per_s };
+    for ([_][]const u8{ "gcodes/set/inner/a.gcode", "gcodes/set/inner", "gcodes/set" }) |path|
+        try tr.tmp.dir.setTimestamps(tr.io, path, .{ .modify_timestamp = .{ .new = old } });
+    var c = tr.ctx();
+    defer c.deinit();
+    _ = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/set\",\"dest\":\"gcodes/copy\"}"), a);
+    const file = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/set/inner/a.gcode\",\"dest\":\"gcodes/b.gcode\"}"), a);
+    try testing.expectEqual(@as(f64, 1_700_000_000), file.object.get("item").?.object.get("modified").?.float);
+    for ([_][]const u8{ "gcodes/copy/inner/a.gcode", "gcodes/copy/inner", "gcodes/copy", "gcodes/b.gcode" }) |path|
+        try testing.expectEqual(old, (try tr.tmp.dir.statFile(tr.io, path, .{})).mtime);
 }
 
 test "handleCopy: keyed retry replays without re-copying newer source bytes" {
