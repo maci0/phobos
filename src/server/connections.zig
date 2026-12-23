@@ -302,6 +302,16 @@ pub const Connections = struct {
         conn.subs = replacement.object;
     }
 
+    /// Drop the subscription of `conn`, or of every connection when null.
+    pub fn clearSubscriptions(self: *Connections, io: Io, conn: ?*Connection) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.list.items) |c| if (conn == null or conn == c) {
+            jv.free(self.alloc, .{ .object = c.subs });
+            c.subs = .empty;
+        };
+    }
+
     /// Append owned object names from all live connections to an aggregate.
     pub fn appendSubscriptionObjects(self: *Connections, io: Io, alloc: std.mem.Allocator, objects: *std.json.ObjectMap) !void {
         self.mutex.lockUncancelable(io);
@@ -456,6 +466,31 @@ pub fn filterStatus(alloc: std.mem.Allocator, subscriptions: std.json.ObjectMap,
 }
 
 // --- tests ---------------------------------------------------------------
+
+test "fuzz clearSubscriptions: one or every connection is emptied" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const io = std.testing.io;
+            var core = Core.init();
+            var conns = Connections.init(std.testing.allocator, &core);
+            defer conns.deinit(io);
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const objects = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"toolhead\":[\"position\"],\"extruder\":null}", .{});
+            var members: [3]*Connection = undefined;
+            for (&members) |*member| {
+                member.* = try conns.add(io, false);
+                try conns.replaceSubscriptions(io, member.*, objects);
+            }
+            const picked = smith.valueRangeAtMostWithHash(u8, 0, members.len, 0);
+            conns.clearSubscriptions(io, if (picked == members.len) null else members[picked]);
+            for (members, 0..) |member, i| {
+                const want: usize = if (picked == members.len or picked == i) 0 else objects.object.count();
+                try std.testing.expectEqual(want, member.subs.count());
+            }
+        }
+    }.run, .{});
+}
 
 test "connection ids are monotonic and distinct" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});

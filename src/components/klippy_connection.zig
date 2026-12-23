@@ -1166,12 +1166,14 @@ pub const KlippyCtx = struct {
     /// Replace one client's subscription and resubscribe Klippy to the active
     /// aggregate. Return only its requested fields. Called off Core; serialized
     /// with other subscription requests and bounded to Moonraker's 20 seconds.
+    /// A client whose request fails is left without a subscription.
     pub fn subscribe(self: *KlippyCtx, conn: *connections.Connection, objects: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
         const io = self.io orelse return error.KlippyDisconnected;
         try self.subscribe_mutex.lock(io);
         defer self.subscribe_mutex.unlock(io);
         if (!self.isConnected()) return error.KlippyDisconnected;
         try self.bus.conns.replaceSubscriptions(io, conn, objects);
+        errdefer self.bus.conns.clearSubscriptions(io, conn);
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
         var result = try self.call("objects/subscribe", params_json, null, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } }, alloc);
@@ -1233,6 +1235,8 @@ pub const KlippyCtx = struct {
     /// and finish it as `klippy_disconnect`.
     fn disconnectedLocked(self: *KlippyCtx, io: std.Io) void {
         _ = self.setState(.disconnected);
+        // Clients subscribe again after notify_klippy_ready.
+        self.bus.conns.clearSubscriptions(io, null);
         if (self.on_state) |callback| if (self.event_ctx) |ctx| callback(ctx, io, .disconnected);
         self.bus.emitLocked(io, notify.names.klippy_disconnected, .null) catch |err|
             std.log.warn("klippy_disconnected notification failed: {s}", .{@errorName(err)});
@@ -2572,6 +2576,32 @@ test "subscribe returns requested fields and replaces the aggregate client set" 
     try ctx.addSubscriptionObject("motion_report");
     try ctx.refreshSubscriptions(a);
     try peer_task.await(io);
+}
+
+test "client subscriptions end with the Klippy connection and with a failed request" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    const first = try nb.conns_obj.add(io, false);
+    defer nb.conns_obj.remove(io, first);
+    const second = try nb.conns_obj.add(io, false);
+    defer nb.conns_obj.remove(io, second);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const objects = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"toolhead\":[\"position\"]}", .{});
+    try nb.conns_obj.replaceSubscriptions(io, first, objects);
+    // No stream: the request fails after the subscription was stored.
+    ctx.connected.store(true, .release);
+    try std.testing.expectError(error.KlippyDisconnected, ctx.subscribe(second, objects, arena.allocator()));
+    try std.testing.expectEqual(@as(usize, 0), second.subs.count());
+    try std.testing.expectEqual(@as(usize, 1), first.subs.count());
+    ctx.connected.store(false, .release);
+    ctx.bus.core.run(io, KlippyCtx.disconnectedLocked, .{ &ctx, io });
+    try std.testing.expectEqual(@as(usize, 0), first.subs.count());
 }
 
 test "a timed request removes its waiter when Klippy never responds" {
