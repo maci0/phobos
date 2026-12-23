@@ -261,9 +261,7 @@ pub const FileCtx = struct {
                 return;
             },
         };
-        self.lockMeta();
-        self.evictMetadata();
-        self.unlockMeta();
+        self.forgetMetadata(action, abs, if (source) |src| try std.Io.Dir.path.join(alloc, &.{ src.root.path, src.rel }) else null);
         const info = try buildNotifyInfo(io, alloc, action, root, rel, abs, source);
         var params: std.json.Array = .init(alloc);
         try params.append(info);
@@ -532,13 +530,8 @@ pub const FileCtx = struct {
             return;
         };
         const bytes = arena.queryCapacity();
-        if (self.metadata_cache.fetchRemove(abs)) |old| {
-            // Replace: free the old arena only now that the new copy is in hand.
-            self.metadata_cache_bytes -= old.value.bytes;
-            var old_arena = old.value.arena;
-            old_arena.deinit();
-            self.gpa.free(old.key);
-        }
+        // Replace: free the old arena only now that the new copy is in hand.
+        self.evictEntry(abs);
         if (bytes > metadata_cache_max_bytes) {
             arena.deinit();
             return;
@@ -552,11 +545,7 @@ pub const FileCtx = struct {
         while (self.metadata_cache.count() >= metadata_cache_cap or self.metadata_cache_bytes + bytes > metadata_cache_max_bytes) {
             var it = self.metadata_cache.iterator();
             const victim_key = (it.next() orelse break).key_ptr.*;
-            const removed = self.metadata_cache.fetchRemove(victim_key).?;
-            self.metadata_cache_bytes -= removed.value.bytes;
-            var victim_arena = removed.value.arena;
-            victim_arena.deinit();
-            self.gpa.free(removed.key);
+            self.evictEntry(victim_key);
         }
         const key = self.gpa.dupe(u8, abs) catch {
             arena.deinit();
@@ -568,6 +557,25 @@ pub const FileCtx = struct {
             return;
         };
         self.metadata_cache_bytes += bytes;
+    }
+
+    /// Drop the records an observed change can affect. Records are also
+    /// validated by size and mtime, so unrelated files stay cached.
+    fn forgetMetadata(self: *FileCtx, action: []const u8, abs: []const u8, source: ?[]const u8) void {
+        self.lockMeta();
+        defer self.unlockMeta();
+        if (!std.mem.endsWith(u8, action, "_file")) return self.evictMetadata();
+        self.evictEntry(abs);
+        if (source) |path| self.evictEntry(path);
+    }
+
+    /// `abs` may be the entry's own key.
+    fn evictEntry(self: *FileCtx, abs: []const u8) void {
+        const removed = self.metadata_cache.fetchRemove(abs) orelse return;
+        self.metadata_cache_bytes -= removed.value.bytes;
+        var arena = removed.value.arena;
+        arena.deinit();
+        self.gpa.free(removed.key);
     }
 
     fn evictMetadata(self: *FileCtx) void {
@@ -3810,6 +3818,23 @@ test "handleMetascan: validates gcode ext" {
     const ok = try handleMetascan(@ptrCast(&c), try objParams(a, "{\"filename\":\"scan.gcode\"}"), a);
     try testing.expectEqualStrings("scan.gcode", ok.object.get("filename").?.string);
     try testing.expectError(error.InvalidParams, handleMetascan(@ptrCast(&c), try objParams(a, "{\"filename\":\"notgcode.txt\"}"), a));
+}
+
+test "an observed file change forgets only that file's metadata" {
+    const alloc = testing.allocator;
+    var c = FileCtx{ .gpa = alloc, .roots = &.{}, .bus = null };
+    defer c.deinit();
+    const names = [_][]const u8{ "/r/a.gcode", "/r/b.gcode", "/r/c.gcode" };
+    for (names) |name| c.cacheMetadata(name, 1, 1, .{ .object = .empty });
+    c.forgetMetadata("modify_file", "/r/a.gcode", null);
+    try testing.expect(!c.metadata_cache.contains("/r/a.gcode"));
+    try testing.expectEqual(@as(usize, 2), c.metadata_cache.count());
+    c.forgetMetadata("move_file", "/r/new.gcode", "/r/b.gcode");
+    try testing.expect(c.metadata_cache.contains("/r/c.gcode"));
+    try testing.expectEqual(@as(usize, 1), c.metadata_cache.count());
+    c.forgetMetadata("move_dir", "/r/sub", "/r/old");
+    try testing.expectEqual(@as(usize, 0), c.metadata_cache.count());
+    try testing.expectEqual(@as(usize, 0), c.metadata_cache_bytes);
 }
 
 test "handleThumbnails: parses embedded thumbnails from gcode header" {
