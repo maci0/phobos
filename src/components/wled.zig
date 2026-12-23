@@ -311,22 +311,14 @@ fn transmit(gpa: std.mem.Allocator, io: std.Io, transport: Transport, link: *Lin
             var last_error: anyerror = error.DeviceRequestFailed;
             for (0..http_attempts) |attempt| {
                 if (attempt != 0) try std.Io.sleep(io, http_retry_pause, .awake);
-                const result = power.deviceRequest(gpa, io, .POST, url, body, timeout, &reply) catch |err| {
-                    // POST bodies here are absolute-state JSON, so re-sending
-                    // after a proven no-effect outcome (HttpStatusBeforeEffect:
-                    // a 4xx verdict before any effect, or a connect refusal
-                    // that never reached the device) converges. A 5xx
-                    // (HttpStatus) may follow the strip applying the command,
-                    // and a timeout or lost connection is likewise ambiguous,
-                    // so do not re-send those.
-                    if (err == error.Canceled) return err;
-                    last_error = err;
-                    const retryable = switch (err) {
-                        error.HttpStatusBeforeEffect, error.ConnectionRefused => true,
-                        else => false,
-                    };
-                    if (!retryable) return err;
-                    continue;
+                const result = power.deviceRequest(gpa, io, .POST, url, body, timeout, &reply) catch |err| switch (err) {
+                    // The strip did not act. After a 5xx, a timeout or a lost
+                    // connection it may have, so those are not sent again.
+                    error.HttpStatusBeforeEffect, error.ConnectionRefused => {
+                        last_error = err;
+                        continue;
+                    },
+                    else => return err,
                 };
                 if (query and !try std.json.validate(gpa, result)) return error.InvalidJson;
                 return;
