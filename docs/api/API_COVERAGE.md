@@ -128,7 +128,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/spoolman/proxy` | POST | HTTP, WEBSOCKET, INTERNAL | spoolman | ✅ Full | HTTP forwarding has a ten-second deadline. V1 preserves upstream status and reason text; v2 uses the JSON message field. Text and depth are validated. WebSocket state tracks connectivity and spool deletion. |
 | `/server/spoolman/spool_id` | GET, POST | HTTP, WEBSOCKET, INTERNAL | spoolman | ✅ Full | No recorded behavior difference. |
 | `/server/spoolman/status` | GET | HTTP, WEBSOCKET, INTERNAL | spoolman | ✅ Full | Reports connection state, active spool and pending filament use. Extrusion accounting retains failed reports and retries at sync_rate; the active spool is checked on reconnect. |
-| `/server/temperature_store` | GET | HTTP, WEBSOCKET, INTERNAL | data_store | ✅ Full | No recorded behavior difference. |
+| `/server/temperature_store` | GET | HTTP, WEBSOCKET, INTERNAL | data_store | ✅ Full | Adds one sample per second when a reading changes or the store is read. If the process is stopped for N seconds, N samples are added where Moonraker's timer adds one. |
 | `/server/webcams/item` | GET, POST, DELETE | HTTP, WEBSOCKET, INTERNAL | webcam | ✅ Full | No recorded behavior difference. |
 | `/server/webcams/list` | GET | HTTP, WEBSOCKET, INTERNAL | webcam | ✅ Full | No recorded behavior difference. |
 | `/server/webcams/test` | POST | HTTP, WEBSOCKET, INTERNAL | webcam | ✅ Full | Resolves relative URLs against the routed public address, rewrites local wildcard listeners to loopback, and probes only the snapshot URL. DNS and snapshot requests use joined two-second deadlines outside Core. |
@@ -266,7 +266,7 @@ _Endpoints: 80 full, 42 partial, 3 no-op, 0 missing._
 | `server.spoolman.post_spool_id` | spoolman | ✅ Full | No recorded behavior difference. |
 | `server.spoolman.proxy` | spoolman | ✅ Full | HTTP forwarding has a ten-second deadline. V1 preserves upstream status and reason text; v2 uses the JSON message field. Text and depth are validated. WebSocket state tracks connectivity and spool deletion. |
 | `server.spoolman.status` | spoolman | ✅ Full | Reports connection state, active spool and pending filament use. Extrusion accounting retains failed reports and retries at sync_rate; the active spool is checked on reconnect. |
-| `server.temperature_store` | data_store | ✅ Full | No recorded behavior difference. |
+| `server.temperature_store` | data_store | ✅ Full | Adds one sample per second when a reading changes or the store is read. If the process is stopped for N seconds, N samples are added where Moonraker's timer adds one. |
 | `server.webcams.delete_item` | webcam | ✅ Full | No recorded behavior difference. |
 | `server.webcams.get_item` | webcam | ✅ Full | No recorded behavior difference. |
 | `server.webcams.list` | webcam | ✅ Full | No recorded behavior difference. |

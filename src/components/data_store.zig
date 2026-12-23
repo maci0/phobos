@@ -18,7 +18,8 @@
 //!   sample of the cached Klippy readings per second. Status updates replace
 //!   readings without adding samples. Empty until Klippy sends temperatures.
 //!   No timer runs: the samples due since the last update are added when a
-//!   reading changes or the store is read.
+//!   reading changes or the store is read. If the process was stopped for N
+//!   seconds that adds N samples, where Moonraker's timer adds one.
 //!   GET param: include_monitors (bool, false) — include temperature monitors
 //!   Response: {"<sensor_name>": {"temperatures": [...], "targets": [...], ...}}
 //!   (field names are pluralised: "temperature" → "temperatures", etc.)

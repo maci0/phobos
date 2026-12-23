@@ -52,6 +52,10 @@ DELTAS: dict[str, tuple[str, str]] = {
         S_FULL,
         "Agent connection, disconnection and custom events are emitted to other connections.",
     ),
+    "server.temperature_store": (
+        S_FULL,
+        "Adds one sample per second when a reading changes or the store is read. If the process is stopped for N seconds, N samples are added where Moonraker's timer adds one.",
+    ),
     # Files use checked roots and publish completed replacements atomically.
     "server.files.thumbnails": (
         S_FULL,
