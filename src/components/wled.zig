@@ -1221,7 +1221,7 @@ test "a toggle repeated under its key during the send is not applied again" {
         reply: anyerror!std.json.Value = error.NotSent,
 
         fn send(device: *DeviceDouble) void {
-            const self: *@This() = @fieldParentPtr("device", device);
+            const self: *@This() = @alignCast(@fieldParentPtr("device", device));
             self.reply = self.core.run(device.io, handleSingleStrip, .{ @as(*anyopaque, @ptrCast(&self.ctx)), self.params, self.alloc });
         }
     };
