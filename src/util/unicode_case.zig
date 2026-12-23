@@ -373,19 +373,17 @@ pub fn findWhere(text: []const u8, pred: *const fn (u21) bool) usize {
 /// or IDEOGRAPHIC SPACE around a value is not kept as part of it. Invalid
 /// bytes are not whitespace and delimit the trim.
 pub fn trim(text: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < text.len) {
-        const decoded = decodeAt(text, start) orelse break;
-        if (!isWhitespace(decoded.cp)) break;
-        start += decoded.len;
-    }
+    return trimEnd(trimStartWhere(text, isWhitespace));
+}
+
+/// `trim` for the end of the text only.
+pub fn trimEnd(text: []const u8) []const u8 {
     var end = text.len;
-    while (end > start) {
-        const prev = prevCodepoint(text, end) orelse break;
+    while (prevCodepoint(text, end)) |prev| {
         if (!isWhitespace(prev.cp)) break;
         end = prev.start;
     }
-    return text[start..end];
+    return text[0..end];
 }
 
 /// Longest prefix of `text` fitting in `max_bytes` without splitting a

@@ -1,19 +1,24 @@
 //! A small Jinja2-subset template engine matching Moonraker's config Jinja
 //! environment (`template.py`: `jinja2.Environment('{%', '%}', '{', '}')`):
 //!
-//!   * `{% ... %}`  statements   (set, if/elif/else/endif, for/else/endfor)
+//!   * `{% ... %}`  statements   (set, do, if/elif/else/endif, for/else/endfor, raw)
 //!   * `{ ... }`    expressions   (rendered into the output text)
 //!   * `{# ... #}`  comments
 //!
-//! `Template.init` parses the statement structure once (a malformed template
-//! fails there, like Moonraker's `config.gettemplate`); `Template.render` is
-//! the MQTT-sensor path: it provides `payload` + a `set_result(name, value)`
-//! callable that records numeric measurements, and discards the text.
-//! Expressions are parsed and evaluated together on each render.
+//! A `-` inside a delimiter (`{%-`, `-}`) strips the whitespace outside it.
+//!
+//! `Template.init` parses the statement structure and checks the syntax of
+//! every expression (a malformed template fails there, like Moonraker's
+//! `config.gettemplate`); `Template.render` is the MQTT-sensor path: it
+//! provides `payload` + a `set_result(name, value)` callable that records
+//! numeric measurements, and discards the text. Expressions are parsed again
+//! and evaluated on each render.
 //!
 //! This is NOT full Jinja (no inheritance/macros/imports/sandbox); it implements
-//! the language subset Moonraker realistically uses. Render state is
-//! arena-scoped per render; a template keeps only its source and statement tree.
+//! the language subset Moonraker realistically uses. Slices, tuple and attribute
+//! targets, block `set`, tests with arguments and format widths are among what
+//! is missing. Render state is arena-scoped per render; a template keeps only
+//! its source and statement tree.
 
 const std = @import("std");
 const confighelper = @import("../config/confighelper.zig");
@@ -128,46 +133,74 @@ const TokList = struct { items: []Token, pos: usize = 0, depth: u16 = 0 };
 fn tokenize(arena: std.mem.Allocator, src: []const u8) RenderError![]Token {
     var list: std.ArrayList(Token) = .empty;
     var i: usize = 0;
+    // A closing `-` or `raw` moves this past the whitespace that follows.
     var text_start: usize = 0;
-    while (i < src.len) {
-        if (src[i] != '{') {
-            i += 1;
-            continue;
+    while (std.mem.findScalarPos(u8, src, i, '{')) |open| {
+        const kind: u8 = if (open + 1 < src.len) src[open + 1] else 0;
+        const tag = try findTag(src, open, switch (kind) {
+            '%' => "%}",
+            '#' => "#}",
+            else => "}",
+        });
+        try appendText(arena, &list, src[text_start..open], tag.strip_before);
+        text_start = tag.next;
+        if (kind == '%' and std.mem.eql(u8, tag.inner, "raw")) {
+            var at = tag.next;
+            const end, const end_tag = while (std.mem.findPos(u8, src, at, "{%")) |end| : (at = end + 2) {
+                const end_tag = findTag(src, end, "%}") catch continue;
+                if (std.mem.eql(u8, end_tag.inner, "endraw")) break .{ end, end_tag };
+            } else return error.ParseError;
+            try appendText(arena, &list, src[tag.next..end], end_tag.strip_before);
+            text_start = end_tag.next;
+        } else if (kind == '%') {
+            try list.append(arena, .{ .stmt = tag.inner });
+        } else if (kind != '#') {
+            try list.append(arena, .{ .output = tag.inner });
         }
-        // Flush preceding literal text.
-        if (i > text_start) try list.append(arena, .{ .text = src[text_start..i] });
-        const c1: u8 = if (i + 1 < src.len) src[i + 1] else 0;
-        if (c1 == '%') {
-            const end = std.mem.findPos(u8, src, i + 2, "%}") orelse return error.ParseError;
-            try list.append(arena, .{ .stmt = unicode_case.trim(src[i + 2 .. end]) });
-            i = end + 2;
-        } else if (c1 == '#') {
-            const end = std.mem.findPos(u8, src, i + 2, "#}") orelse return error.ParseError;
-            i = end + 2; // comment: dropped
-        } else {
-            // Variable `{ ... }` (Moonraker single-brace).
-            const end = findOutputEnd(src, i + 1) orelse return error.ParseError;
-            try list.append(arena, .{ .output = unicode_case.trim(src[i + 1 .. end]) });
-            i = end + 1;
-        }
-        text_start = i;
+        i = text_start;
     }
-    if (i > text_start) try list.append(arena, .{ .text = src[text_start..i] });
+    try appendText(arena, &list, src[text_start..], false);
     return list.toOwnedSlice(arena);
 }
 
-/// The `}` that closes an output, past any inside strings and dict literals.
-fn findOutputEnd(src: []const u8, start: usize) ?usize {
+fn appendText(arena: std.mem.Allocator, list: *std.ArrayList(Token), text: []const u8, strip: bool) RenderError!void {
+    const kept = if (strip) unicode_case.trimEnd(text) else text;
+    if (kept.len != 0) try list.append(arena, .{ .text = kept });
+}
+
+const Tag = struct { inner: []const u8, strip_before: bool, next: usize };
+
+/// The tag that starts at `open` and ends at `close`. A `-` or `+` next to a
+/// delimiter belongs to it, except the `+` before a plain `}`.
+fn findTag(src: []const u8, open: usize, close: []const u8) RenderError!Tag {
+    var start = open + close.len;
+    const sign: u8 = if (start < src.len) src[start] else 0;
+    if (sign == '-' or sign == '+') start += 1;
+    const end = (if (close[0] == '#') std.mem.findPos(u8, src, start, close) else findTagEnd(src, start, close)) orelse return error.ParseError;
+    const after = end + close.len;
+    const last: u8 = if (end > start) src[end - 1] else 0;
+    const signed = last == '-' or (last == '+' and close.len == 2);
+    return .{
+        .inner = unicode_case.trim(src[start .. end - @intFromBool(signed)]),
+        .strip_before = sign == '-',
+        .next = if (last == '-') src.len - unicode_case.trimStartWhere(src[after..], unicode_case.isWhitespace).len else after,
+    };
+}
+
+/// The `close` that ends an expression, past any inside strings and dict
+/// literals.
+fn findTagEnd(src: []const u8, start: usize, close: []const u8) ?usize {
     var depth: usize = 0;
     var i = start;
-    while (i < src.len) : (i += 1) switch (src[i]) {
-        '"', '\'' => i = findQuote(src, i + 1, src[i]) orelse return null,
-        '{' => depth += 1,
-        '}' => if (depth == 0) return i else {
-            depth -= 1;
-        },
-        else => {},
-    };
+    while (i < src.len) : (i += 1) {
+        if (depth == 0 and std.mem.startsWith(u8, src[i..], close)) return i;
+        switch (src[i]) {
+            '"', '\'' => i = findQuote(src, i + 1, src[i]) orelse return null,
+            '{' => depth += 1,
+            '}' => depth = std.math.sub(usize, depth, 1) catch return null,
+            else => {},
+        }
+    }
     return null;
 }
 
@@ -199,6 +232,7 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
             },
             .output => |s| {
                 tl.pos += 1;
+                try checkSyntax(s, Parser.parseExpr);
                 try nodes.append(arena, .{ .output = s });
             },
             .stmt => |s| {
@@ -213,24 +247,35 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
                     defer tl.depth -= 1;
                     if (tl.depth > Ctx.max_depth) return error.ParseError;
                     try nodes.append(arena, try if (std.mem.eql(u8, kw, "if")) parseIf(arena, tl, s) else parseFor(arena, tl, s));
-                } else {
-                    // These words belong to an open block.
-                    for ([_][]const u8{ "elif", "else", "endif", "endfor" }) |word| if (std.mem.eql(u8, kw, word)) return error.ParseError;
-                    try nodes.append(arena, .{ .expr_stmt = if (std.mem.eql(u8, kw, "do")) unicode_case.trim(s[2..]) else s });
-                }
+                } else if (std.mem.eql(u8, kw, "do")) {
+                    const src = unicode_case.trim(s[2..]);
+                    try checkSyntax(src, Parser.parseExpr);
+                    try nodes.append(arena, .{ .expr_stmt = src });
+                } else return error.ParseError;
             },
         }
     }
     return nodes.toOwnedSlice(arena);
 }
 
+/// Parse an expression without evaluating it, so that a mistake is found when
+/// the template is loaded.
+fn checkSyntax(src: []const u8, comptime rule: fn (*Parser) RenderError!Value) RenderError!void {
+    var storage: [max_render_bytes]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&storage);
+    var scope: Scope = .{};
+    var ctx = Ctx{ .arena = bounded.allocator(), .scope = &scope, .out = null };
+    var p = Parser{ .src = src, .ctx = &ctx, .skip = 1 };
+    _ = try rule(&p);
+    if (p.peek() != null) return error.ParseError;
+}
+
 fn parseSet(s: []const u8) RenderError!Node {
     const rest = unicode_case.trim(s[3..]);
     const eq = std.mem.findScalar(u8, rest, '=') orelse return error.ParseError;
-    return .{ .set = .{
-        .name = try targetName(rest[0..eq]),
-        .expr = unicode_case.trim(rest[eq + 1 ..]),
-    } };
+    const expr = unicode_case.trim(rest[eq + 1 ..]);
+    try checkSyntax(expr, Parser.parseExpr);
+    return .{ .set = .{ .name = try targetName(rest[0..eq]), .expr = expr } };
 }
 
 fn parseIf(arena: std.mem.Allocator, tl: *TokList, first_stmt: []const u8) RenderError!Node {
@@ -238,6 +283,7 @@ fn parseIf(arena: std.mem.Allocator, tl: *TokList, first_stmt: []const u8) Rende
     var cond = unicode_case.trim(first_stmt[2..]);
     const stops = [_][]const u8{ "elif", "else", "endif" };
     while (true) {
+        try checkSyntax(cond, Parser.parseExpr);
         const body = try parseNodes(arena, tl, &stops);
         try branches.append(arena, .{ .cond = cond, .body = body });
         const closer = currentStmt(tl) orelse return error.ParseError;
@@ -264,6 +310,7 @@ fn parseFor(arena: std.mem.Allocator, tl: *TokList, stmt: []const u8) RenderErro
     const sep = findInSeparator(rest) orelse return error.ParseError;
     const vars_src = unicode_case.trim(rest[0..sep.vars_end]);
     const seq = unicode_case.trim(rest[sep.seq_start..]);
+    try checkSyntax(seq, Parser.parseLoopItems);
     var vnames: [2][]const u8 = .{ "", "" };
     var nv: u8 = 0;
     var vit = std.mem.splitScalar(u8, vars_src, ',');
@@ -333,8 +380,7 @@ fn currentStmt(tl: *TokList) ?[]const u8 {
 }
 
 fn firstWord(s: []const u8) []const u8 {
-    const t = unicode_case.trimStartWhere(s, unicode_case.isWhitespace);
-    return t[0..unicode_case.findWhere(t, unicode_case.isWhitespace)];
+    return s[0..identifierLen(s)];
 }
 
 // ===========================================================================
@@ -409,7 +455,7 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
                 if (condition == null and p.peek() != null) return error.ParseError;
                 var items: []const Value = switch (seq) {
                     .array => |a| a.items,
-                    .object, .string => (try applyNamedFilter(ctx.arena, "list", seq, null, null)).array.items,
+                    .object, .string => (try applyFilter(ctx.arena, .list, seq, @splat(null))).array.items,
                     else => if (missing(seq)) &.{} else return error.EvalError,
                 };
                 var scope: Scope = .{ .parent = ctx.scope };
@@ -489,7 +535,7 @@ fn evalExprSrc(ctx: *Ctx, src: []const u8) RenderError!Value {
 //   add     := mul (('+'|'-') mul)*
 //   mul     := pow (('*'|'/'|'//'|'%') pow)*
 //   pow     := unary ('**' unary)*   (left-associative, Jinja)
-//   unary   := '-' unary_nofilter filters | postfix
+//   unary   := ('-' | '+') unary_nofilter filters | postfix
 //   postfix := primary ('.' ident | '[' expr ']' | '|' filter)*
 //   primary := number | string | '[' items ']' | '{' key ':' expr, ... '}' | ident
 //              | ident '(' args ')' | '(' expr ')' | '(' expr ',' items ')'
@@ -550,7 +596,7 @@ const Parser = struct {
 
     /// Arithmetic unless skipping.
     fn binop(self: *Parser, op: u8, l: Value, r: Value) RenderError!Value {
-        return if (self.skip > 0) .null else arith(op, l, r);
+        return if (self.skip > 0) .null else arith(self.ctx.arena, op, l, r);
     }
 
     /// Parse an operand that short-circuiting leaves unevaluated.
@@ -611,6 +657,12 @@ const Parser = struct {
         // cond false: discard true branch (already skip-parsed), take else.
         if (self.match("else")) return self.parseExpr();
         return missing_value;
+    }
+
+    /// The part of a for-header after `in`: items and an optional filter.
+    fn parseLoopItems(self: *Parser) RenderError!Value {
+        const items = try self.parseOr();
+        return if (self.match("if")) self.parseExpr() else items;
     }
 
     fn parseOr(self: *Parser) RenderError!Value {
@@ -710,11 +762,7 @@ const Parser = struct {
         var v = try self.parseMul();
         while (true) {
             if (self.match("+")) {
-                const r = try self.parseMul();
-                v = if (self.skip == 0 and v == .string and r == .string)
-                    .{ .string = try std.mem.concat(self.ctx.arena, u8, &.{ v.string, r.string }) }
-                else
-                    try self.binop('+', v, r);
+                v = try self.binop('+', v, try self.parseMul());
             } else if (self.match("-")) {
                 v = try self.binop('-', v, try self.parseMul());
             } else break;
@@ -748,11 +796,13 @@ const Parser = struct {
         return v;
     }
     fn parseUnary(self: *Parser, with_filter: bool) RenderError!Value {
-        if (!self.match("-")) return self.parsePostfix(with_filter);
+        const op: u8 = if (self.match("-")) '-' else if (self.match("+")) '+' else return self.parsePostfix(with_filter);
         self.rdepth += 1;
         defer self.rdepth -= 1;
         if (self.rdepth > max_expr_depth) return error.ParseError;
-        const v = try self.binop('-', .{ .integer = 0 }, try self.parseUnary(false));
+        const operand = try self.parseUnary(false);
+        // A float is negated directly: `0 - x` would lose the sign of zero.
+        const v: Value = if (op == '-' and operand == .float) .{ .float = -operand.float } else try self.binop(op, .{ .integer = 0 }, operand);
         return if (with_filter) self.postfixOps(v, true) else v;
     }
 
@@ -775,7 +825,7 @@ const Parser = struct {
                             self.pos += 1;
                             if (self.peek() != ')') return error.ParseError;
                             self.pos += 1;
-                            v = try applyNamedFilter(self.ctx.arena, name, v, null, null);
+                            v = try applyFilter(self.ctx.arena, std.meta.stringToEnum(Filter, name).?, v, @splat(null));
                         } else if (prefix == null and v == .object and std.mem.eql(u8, name, "get")) {
                             self.pos += 1;
                             const key = try self.parseExpr();
@@ -800,7 +850,7 @@ const Parser = struct {
                 '|' => {
                     if (!with_filter) break;
                     self.pos += 1;
-                    v = try self.applyFilter(v);
+                    v = try self.parseFilter(v);
                 },
                 else => break,
             }
@@ -892,19 +942,32 @@ const Parser = struct {
     /// Unsigned literal; a leading `-` is unary minus.
     fn parseNumber(self: *Parser) RenderError!Value {
         const start = self.pos;
-        var is_float = false;
-        while (self.pos < self.src.len) {
-            const ch = self.src[self.pos];
-            if (std.ascii.isDigit(ch)) {
-                self.pos += 1;
-            } else if (ch == '.') {
-                is_float = true;
-                self.pos += 1;
-            } else break;
+        self.skipDigits();
+        const int_end = self.pos;
+        if (self.digitAt(self.pos + 1) and self.src[self.pos] == '.') {
+            self.pos += 1;
+            self.skipDigits();
+        }
+        if (self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
+            const signed = self.pos + 1 < self.src.len and (self.src[self.pos + 1] == '-' or self.src[self.pos + 1] == '+');
+            const digits = self.pos + 1 + @intFromBool(signed);
+            if (self.digitAt(digits)) {
+                self.pos = digits;
+                self.skipDigits();
+            }
         }
         const tok = self.src[start..self.pos];
-        if (is_float) return .{ .float = std.fmt.parseFloat(f64, tok) catch return error.ParseError };
+        if (self.pos != int_end) return .{ .float = std.fmt.parseFloat(f64, tok) catch return error.ParseError };
         return .{ .integer = std.fmt.parseInt(i64, tok, 10) catch return error.ParseError };
+    }
+
+    fn digitAt(self: *const Parser, at: usize) bool {
+        return at < self.src.len and std.ascii.isDigit(self.src[at]);
+    }
+
+    /// Digits, with single `_` separators between them.
+    fn skipDigits(self: *Parser) void {
+        while (self.digitAt(self.pos) or (self.digitAt(self.pos + 1) and self.src[self.pos] == '_')) self.pos += 1;
     }
 
     /// Arguments of a call; the cursor is at its '('.
@@ -947,12 +1010,12 @@ const Parser = struct {
         const arena = self.ctx.arena;
         const method = std.meta.stringToEnum(enum { startswith, endswith, split, strip, lower, upper, replace }, name) orelse return error.EvalError;
         if (kwargs.count() != 0) return error.EvalError;
-        for (args[0..n]) |value| if (value != .string) return error.EvalError;
         const max_args: usize = switch (method) {
             .lower, .upper => 0,
             .split, .strip, .startswith, .endswith => 1,
-            .replace => 2,
+            .replace => 3,
         };
+        for (args[0..n], 0..) |value, i| if (value != .string and i < 2) return error.EvalError;
         if (n > max_args) return error.EvalError;
         const arg = if (n > 0) args[0].string else null;
         switch (method) {
@@ -974,7 +1037,11 @@ const Parser = struct {
                 }
                 return .{ .array = parts };
             },
-            .strip, .lower, .upper, .replace => return applyNamedFilter(arena, if (method == .strip) "trim" else name, v, if (n > 0) args[0] else null, if (n > 1) args[1] else null),
+            inline .strip, .lower, .upper, .replace => |same| {
+                var filter_args: FilterArgs = @splat(null);
+                for (args[0..n], filter_args[0..n]) |value, *slot| slot.* = value;
+                return applyFilter(arena, if (same == .strip) .trim else @field(Filter, @tagName(same)), v, filter_args);
+            },
         }
     }
 
@@ -1045,233 +1112,310 @@ const Parser = struct {
         if (std.mem.eql(u8, name, "undefined")) return missing(v);
         if (std.mem.eql(u8, name, "none")) return v == .null;
         if (std.mem.eql(u8, name, "string")) return v == .string;
-        if (std.mem.eql(u8, name, "number")) return v == .integer or v == .float;
+        if (std.mem.eql(u8, name, "number")) return v == .integer or v == .float or v == .bool;
+        if (std.mem.eql(u8, name, "integer")) return v == .integer;
+        if (std.mem.eql(u8, name, "float")) return v == .float;
         if (std.mem.eql(u8, name, "boolean")) return v == .bool;
         if (std.mem.eql(u8, name, "mapping")) return v == .object;
-        if (std.mem.eql(u8, name, "iterable")) return v == .array or v == .string or v == .object;
+        if (std.mem.eql(u8, name, "iterable") or std.mem.eql(u8, name, "sequence")) return v == .array or v == .string or v == .object or missing(v);
         if (std.mem.eql(u8, name, "even")) return @rem(toInt(v) orelse return error.EvalError, 2) == 0;
         if (std.mem.eql(u8, name, "odd")) return @rem(toInt(v) orelse return error.EvalError, 2) != 0;
         return error.EvalError;
     }
 
-    fn applyFilter(self: *Parser, v: Value) RenderError!Value {
+    fn parseFilter(self: *Parser, v: Value) RenderError!Value {
         const name = try self.parseIdent();
-        var arg: ?Value = null;
-        var arg2: ?Value = null;
-        if (self.peek() == '(') {
-            self.pos += 1;
-            if (self.peek() != ')') {
-                arg = try self.parseExpr();
-                if (self.peek() == ',') {
-                    self.pos += 1;
-                    arg2 = try self.parseExpr();
-                }
-            }
-            if (self.peek() != ')') return error.ParseError;
-            self.pos += 1;
-        }
+        var positional: [max_call_args]Value = undefined;
+        var kwargs: std.json.ObjectMap = .empty;
+        const n = if (self.peek() == '(') try self.parseArgs(&positional, &kwargs) else 0;
         if (self.skip > 0) return .null;
-        return applyNamedFilter(self.ctx.arena, name, v, arg, arg2);
+        const filter = std.meta.stringToEnum(Filter, name) orelse return error.EvalError;
+        const names = filter.params();
+        if (n > names.len) return error.EvalError;
+        var args: FilterArgs = @splat(null);
+        for (positional[0..n], args[0..n]) |value, *slot| slot.* = value;
+        for (kwargs.keys(), kwargs.values()) |key, value| {
+            const slot = for (names, 0..) |param, i| {
+                if (std.mem.eql(u8, param, key)) break &args[i];
+            } else return error.EvalError;
+            if (slot.* != null) return error.EvalError;
+            slot.* = value;
+        }
+        return applyFilter(self.ctx.arena, filter, v, args);
     }
 };
 
-fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?Value, arg2: ?Value) RenderError!Value {
-    if (std.mem.eql(u8, name, "tojson")) {
-        if (missing(v)) return error.EvalError;
-        return .{ .string = std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory };
+const FilterArgs = [3]?Value;
+
+const Filter = enum {
+    abs,
+    capitalize,
+    count,
+    d,
+    default,
+    first,
+    float,
+    fromjson,
+    int,
+    items,
+    join,
+    keys,
+    last,
+    length,
+    list,
+    lower,
+    replace,
+    round,
+    string,
+    title,
+    tojson,
+    trim,
+    upper,
+    urlencode,
+    values,
+
+    /// Jinja's parameter names, in positional order.
+    fn params(self: Filter) []const []const u8 {
+        return switch (self) {
+            .default, .d => &.{ "default_value", "boolean" },
+            .float => &.{"default"},
+            .int => &.{ "default", "base" },
+            .join => &.{"d"},
+            .replace => &.{ "old", "new", "count" },
+            .round => &.{ "precision", "method" },
+            .tojson => &.{"indent"},
+            .trim => &.{"chars"},
+            .abs, .capitalize, .count, .first, .fromjson, .items, .keys, .last, .length, .list, .lower, .string, .title, .upper, .urlencode, .values => &.{},
+        };
     }
-    if (v == .object and (std.mem.eql(u8, name, "items") or std.mem.eql(u8, name, "keys") or std.mem.eql(u8, name, "values") or std.mem.eql(u8, name, "list"))) {
-        var arr = try std.json.Array.initCapacity(arena, v.object.count());
-        var it = v.object.iterator();
-        while (it.next()) |entry| {
-            const key: Value = .{ .string = entry.key_ptr.* };
-            if (std.mem.eql(u8, name, "items")) {
-                var pair = try std.json.Array.initCapacity(arena, 2);
-                pair.appendAssumeCapacity(key);
-                pair.appendAssumeCapacity(entry.value_ptr.*);
-                arr.appendAssumeCapacity(.{ .array = pair });
-            } else arr.appendAssumeCapacity(if (std.mem.eql(u8, name, "values")) entry.value_ptr.* else key);
-        }
-        return .{ .array = arr };
-    }
-    if (std.mem.eql(u8, name, "fromjson")) {
-        const s = switch (v) {
-            .string => |str| str,
-            else => return error.EvalError,
-        };
-        return std.json.parseFromSliceLeaky(Value, arena, s, .{}) catch return error.EvalError;
-    } else if (std.mem.eql(u8, name, "float")) {
-        // A failed conversion yields the default (the argument as given, else
-        // 0). Undefined without a default is an error, as
-        // Jinja's Undefined raises on float().
-        if (toFloat(v)) |f| return .{ .float = f };
-        return arg orelse if (missing(v)) error.EvalError else .{ .float = 0 };
-    } else if (std.mem.eql(u8, name, "int")) {
-        if (toInt(v)) |i| return .{ .integer = i };
-        return arg orelse if (missing(v)) error.EvalError else .{ .integer = 0 };
-    } else if (std.mem.eql(u8, name, "abs")) {
-        // Jinja abs() on a string raises TypeError; only numbers pass.
-        return switch (v) {
-            // -i64.min overflows; promote that one case to float.
-            .integer => |i| if (i == std.math.minInt(i64)) .{ .float = -@as(f64, @floatFromInt(i)) } else .{ .integer = if (i < 0) -i else i },
-            .float => |f| .{ .float = @abs(f) },
-            else => error.EvalError,
-        };
-    } else if (std.mem.eql(u8, name, "round")) {
-        // Jinja `round(value, precision=0, method='common')`: only numbers
-        // round (strings raise TypeError in Jinja), 'common' is Python's
-        // half-even, 'ceil'/'floor' scale then ceil/floor, anything else
-        // is a FilterArgumentError. Precision truncates via int().
-        const f = switch (v) {
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            .float => |x| x,
-            else => return error.EvalError,
-        };
-        if (!std.math.isFinite(f)) return error.EvalError;
-        const nd: i64 = if (arg) |a| toInt(a) orelse return error.EvalError else 0;
-        const method: []const u8 = if (arg2) |m| try toString(arena, m) else "common";
-        if (std.mem.eql(u8, method, "common")) {
-            if (v == .integer and nd >= 0) return v;
-            const rounded = rounding.roundHalfEven(f, nd);
-            // Python round(int, nd) stays int; round(float, nd) stays float.
-            if (v == .integer) {
-                const as_int = jv.floatToInt(rounded) orelse return error.EvalError;
-                return .{ .integer = as_int };
-            }
-            return .{ .float = rounded };
-        } else if (std.mem.eql(u8, method, "ceil") or std.mem.eql(u8, method, "floor")) {
-            // nd is an int() already; scale by 10^nd (bounded: roundHalfEven
-            // domain) and saturate non-finite results to an error.
-            if (nd > 308 or nd < -308) return error.EvalError;
-            const scale = std.math.pow(f64, 10, @floatFromInt(nd));
-            const scaled = f * scale;
-            if (!std.math.isFinite(scaled)) return error.EvalError;
-            const r = if (std.mem.eql(u8, method, "ceil")) @ceil(scaled) else @floor(scaled);
-            const result = r / scale;
-            if (!std.math.isFinite(result)) return error.EvalError;
-            return .{ .float = result };
-        }
-        return error.EvalError;
-    } else if (std.mem.eql(u8, name, "default") or std.mem.eql(u8, name, "d")) {
-        // Jinja `default(value, default_value='', boolean=False)`: the
-        // second argument, when true, also substitutes falsy values.
-        const use_boolean = if (arg2) |b| truthy(b) else false;
-        if (missing(v) or (use_boolean and !truthy(v))) return arg orelse .{ .string = "" };
-        return v;
-    } else if (std.mem.eql(u8, name, "urlencode")) {
-        var out: std.Io.Writer.Allocating = .init(arena);
-        if (v == .object) {
-            for (v.object.keys(), v.object.values(), 0..) |key, value, i| {
-                if (i != 0) out.writer.writeByte('&') catch return error.OutOfMemory;
-                writeQueryPart(&out.writer, key) catch return error.OutOfMemory;
-                out.writer.writeByte('=') catch return error.OutOfMemory;
-                writeQueryPart(&out.writer, try toString(arena, value)) catch return error.OutOfMemory;
-            }
-        } else std.Uri.Component.percentEncode(&out.writer, try toString(arena, v), isUnquoted) catch return error.OutOfMemory;
-        return .{ .string = out.written() };
-    } else if (std.mem.eql(u8, name, "string")) {
-        return .{ .string = try toString(arena, v) };
-    } else if (std.mem.eql(u8, name, "upper")) {
-        return .{ .string = try unicode_case.upper(arena, try toString(arena, v)) };
-    } else if (std.mem.eql(u8, name, "lower")) {
-        return .{ .string = try unicode_case.lower(arena, try toString(arena, v)) };
-    } else if (std.mem.eql(u8, name, "trim")) {
-        const s = try toString(arena, v);
-        // Jinja trim(value, chars=None): with chars, strip those code
-        // points (Python str.strip(chars)); without, Unicode whitespace.
-        if (arg) |a| {
-            const chars = try toString(arena, a);
-            return .{ .string = trimChars(s, chars) };
-        }
-        return .{ .string = unicode_case.trim(s) };
-    } else if (std.mem.eql(u8, name, "capitalize")) {
-        return .{ .string = try (unicode_case.capitalize(arena, try toString(arena, v)) catch error.OutOfMemory) };
-    } else if (std.mem.eql(u8, name, "title")) {
-        return .{ .string = try (unicode_case.title(arena, try toString(arena, v)) catch error.OutOfMemory) };
-    } else if (std.mem.eql(u8, name, "replace")) {
-        const s = try toString(arena, v);
-        const from = try toString(arena, arg orelse return error.EvalError);
-        const to = try toString(arena, arg2 orelse return error.EvalError);
-        if (from.len == 0) {
-            // Python `str.replace("", to)` inserts `to` before, between
-            // and after every code point (empty string becomes just `to`).
-            const insertions = unicode_case.codepointCount(s) + 1;
-            const growth = std.math.mul(usize, insertions, to.len) catch return error.OutOfMemory;
-            _ = std.math.add(usize, s.len, growth) catch return error.OutOfMemory;
-            var buf: std.ArrayList(u8) = .empty;
-            errdefer buf.deinit(arena);
-            try buf.appendSlice(arena, to);
-            var pos: usize = 0;
-            while (pos < s.len) {
-                const len_bytes = unicode_case.firstCodepointLen(s[pos..]);
-                try buf.appendSlice(arena, s[pos .. pos + len_bytes]);
-                try buf.appendSlice(arena, to);
-                pos += len_bytes;
-            }
-            return .{ .string = try buf.toOwnedSlice(arena) };
-        }
-        // The standard replacement-size calculator uses unchecked usize sums.
-        if (to.len > from.len) {
-            const growth = std.math.mul(usize, std.mem.count(u8, s, from), to.len - from.len) catch return error.OutOfMemory;
-            _ = std.math.add(usize, s.len, growth) catch return error.OutOfMemory;
-        }
-        const out = std.mem.replaceOwned(u8, arena, s, from, to) catch return error.OutOfMemory;
-        return .{ .string = out };
-    } else if (std.mem.eql(u8, name, "length") or std.mem.eql(u8, name, "count")) {
-        return .{
-            .integer = switch (v) {
-                .array => |a| @intCast(a.items.len),
-                .object => |o| @intCast(o.count()),
-                // Jinja/Python len() counts code points, not UTF-8 bytes.
-                .string => |s| @intCast(unicode_case.codepointCount(s)),
+};
+
+fn applyFilter(arena: std.mem.Allocator, filter: Filter, v: Value, args: FilterArgs) RenderError!Value {
+    const arg, const arg2, const arg3 = args;
+    switch (filter) {
+        .tojson => {
+            if (missing(v)) return error.EvalError;
+            return .{ .string = std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory };
+        },
+        .fromjson => {
+            const s = switch (v) {
+                .string => |str| str,
                 else => return error.EvalError,
-            },
-        };
-    } else if (std.mem.eql(u8, name, "first")) {
-        return switch (v) {
-            .array => |a| if (a.items.len > 0) a.items[0] else missing_value,
-            .string, .number_string => |s| if (s.len > 0) .{ .string = s[0..unicode_case.firstCodepointLen(s)] } else missing_value,
-            .object => |o| blk: {
-                var it = o.iterator();
-                break :blk if (it.next()) |kv| .{ .string = kv.key_ptr.* } else missing_value;
-            },
-            else => error.EvalError,
-        };
-    } else if (std.mem.eql(u8, name, "last")) {
-        return switch (v) {
-            .array => |a| if (a.items.len > 0) a.items[a.items.len - 1] else missing_value,
-            .string, .number_string => |s| if (s.len > 0) .{ .string = s[s.len - unicode_case.lastCodepointLen(s) ..] } else missing_value,
-            .object => |o| blk: {
-                var it = o.iterator();
-                var key: ?[]const u8 = null;
-                while (it.next()) |kv| key = kv.key_ptr.*;
-                break :blk if (key) |k| .{ .string = k } else missing_value;
-            },
-            else => error.EvalError,
-        };
-    } else if (std.mem.eql(u8, name, "join")) {
-        const sep = if (arg) |a| try toString(arena, a) else "";
-        return .{ .string = try joinArray(arena, v, sep) };
-    } else if (std.mem.eql(u8, name, "list")) {
-        // Jinja list(): arrays pass through, objects list their keys,
-        // strings list their code points, undefined lists empty; none and
-        // other scalars error (not iterable).
-        return switch (v) {
-            .array => v,
-            .string, .number_string => |s| blk: {
-                var arr: std.json.Array = .init(arena);
-                var pos: usize = 0;
-                while (pos < s.len) {
-                    const len_bytes = unicode_case.firstCodepointLen(s[pos..]);
-                    try arr.append(.{ .string = s[pos .. pos + len_bytes] });
-                    pos += len_bytes;
+            };
+            return std.json.parseFromSliceLeaky(Value, arena, s, .{}) catch return error.EvalError;
+        },
+        .float => {
+            // A failed conversion yields the default (the argument as given, else
+            // 0). Undefined without a default is an error, as
+            // Jinja's Undefined raises on float().
+            if (toFloat(v)) |f| return .{ .float = f };
+            return arg orelse if (missing(v)) error.EvalError else .{ .float = 0 };
+        },
+        .int => {
+            const base: i64 = if (arg2) |b| toInt(b) orelse return error.EvalError else 10;
+            if (v == .string and base != 10) if (parseBase(v.string, base)) |i| return .{ .integer = i };
+            if (toInt(v)) |i| return .{ .integer = i };
+            return arg orelse if (missing(v)) error.EvalError else .{ .integer = 0 };
+        },
+        .abs => {
+            // Jinja abs() on a string raises TypeError; only numbers pass.
+            return switch (v) {
+                // -i64.min overflows; promote that one case to float.
+                .integer => |i| if (i == std.math.minInt(i64)) .{ .float = -@as(f64, @floatFromInt(i)) } else .{ .integer = if (i < 0) -i else i },
+                .float => |f| .{ .float = @abs(f) },
+                else => error.EvalError,
+            };
+        },
+        .round => {
+            // Jinja `round(value, precision=0, method='common')`: only numbers
+            // round (strings raise TypeError in Jinja), 'common' is Python's
+            // half-even, 'ceil'/'floor' scale then ceil/floor, anything else
+            // is a FilterArgumentError. Precision truncates via int().
+            const f = switch (v) {
+                .integer => |i| @as(f64, @floatFromInt(i)),
+                .float => |x| x,
+                else => return error.EvalError,
+            };
+            if (!std.math.isFinite(f)) return error.EvalError;
+            const nd: i64 = if (arg) |a| toInt(a) orelse return error.EvalError else 0;
+            const method: []const u8 = if (arg2) |m| try toString(arena, m) else "common";
+            if (std.mem.eql(u8, method, "common")) {
+                if (v == .integer and nd >= 0) return v;
+                const rounded = rounding.roundHalfEven(f, nd);
+                // Python round(int, nd) stays int; round(float, nd) stays float.
+                if (v == .integer) {
+                    const as_int = jv.floatToInt(rounded) orelse return error.EvalError;
+                    return .{ .integer = as_int };
                 }
-                break :blk .{ .array = arr };
-            },
-            else => error.EvalError,
-        };
+                return .{ .float = rounded };
+            } else if (std.mem.eql(u8, method, "ceil") or std.mem.eql(u8, method, "floor")) {
+                // nd is an int() already; scale by 10^nd (bounded: roundHalfEven
+                // domain) and saturate non-finite results to an error.
+                if (nd > 308 or nd < -308) return error.EvalError;
+                const scale = std.math.pow(f64, 10, @floatFromInt(nd));
+                const scaled = f * scale;
+                if (!std.math.isFinite(scaled)) return error.EvalError;
+                const r = if (std.mem.eql(u8, method, "ceil")) @ceil(scaled) else @floor(scaled);
+                const result = r / scale;
+                if (!std.math.isFinite(result)) return error.EvalError;
+                return .{ .float = result };
+            }
+            return error.EvalError;
+        },
+        .default, .d => {
+            // Jinja `default(value, default_value='', boolean=False)`: the
+            // second argument, when true, also substitutes falsy values.
+            const use_boolean = if (arg2) |b| truthy(b) else false;
+            if (missing(v) or (use_boolean and !truthy(v))) return arg orelse .{ .string = "" };
+            return v;
+        },
+        .urlencode => {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            if (v == .object) {
+                for (v.object.keys(), v.object.values(), 0..) |key, value, i| {
+                    if (i != 0) out.writer.writeByte('&') catch return error.OutOfMemory;
+                    writeQueryPart(&out.writer, key) catch return error.OutOfMemory;
+                    out.writer.writeByte('=') catch return error.OutOfMemory;
+                    writeQueryPart(&out.writer, try toString(arena, value)) catch return error.OutOfMemory;
+                }
+            } else std.Uri.Component.percentEncode(&out.writer, try toString(arena, v), isUnquoted) catch return error.OutOfMemory;
+            return .{ .string = out.written() };
+        },
+        .string => {
+            return .{ .string = try toString(arena, v) };
+        },
+        .upper => {
+            return .{ .string = try unicode_case.upper(arena, try toString(arena, v)) };
+        },
+        .lower => {
+            return .{ .string = try unicode_case.lower(arena, try toString(arena, v)) };
+        },
+        .trim => {
+            const s = try toString(arena, v);
+            // Jinja trim(value, chars=None): with chars, strip those code
+            // points (Python str.strip(chars)); without, Unicode whitespace.
+            if (arg) |a| {
+                const chars = try toString(arena, a);
+                return .{ .string = trimChars(s, chars) };
+            }
+            return .{ .string = unicode_case.trim(s) };
+        },
+        .capitalize => {
+            return .{ .string = try (unicode_case.capitalize(arena, try toString(arena, v)) catch error.OutOfMemory) };
+        },
+        .title => {
+            return .{ .string = try (unicode_case.title(arena, try toString(arena, v)) catch error.OutOfMemory) };
+        },
+        .replace => {
+            const text = try toString(arena, v);
+            const from = try toString(arena, arg orelse return error.EvalError);
+            const to = try toString(arena, arg2 orelse return error.EvalError);
+            // Python replaces the empty string before every code point and at the end.
+            const found = if (from.len == 0) unicode_case.codepointCount(text) + 1 else std.mem.count(u8, text, from);
+            const limit: i64 = if (arg3) |count| if (count == .null) -1 else toInt(count) orelse return error.EvalError else -1;
+            const times = if (limit < 0) found else @min(found, std.math.cast(usize, limit) orelse found);
+            const growth = std.math.mul(usize, times, to.len) catch return error.OutOfMemory;
+            const len = std.math.add(usize, text.len - times * from.len, growth) catch return error.OutOfMemory;
+            var out = try std.ArrayList(u8).initCapacity(arena, len);
+            var rest = text;
+            for (0..times) |i| {
+                const at = if (from.len != 0) std.mem.find(u8, rest, from).? else if (i == 0) 0 else unicode_case.firstCodepointLen(rest);
+                out.appendSliceAssumeCapacity(rest[0..at]);
+                out.appendSliceAssumeCapacity(to);
+                rest = rest[at + from.len ..];
+            }
+            out.appendSliceAssumeCapacity(rest);
+            return .{ .string = out.items };
+        },
+        .length, .count => {
+            return .{
+                .integer = switch (v) {
+                    .array => |a| @intCast(a.items.len),
+                    .object => |o| @intCast(o.count()),
+                    .number_string => if (missing(v)) 0 else return error.EvalError,
+                    // Jinja/Python len() counts code points, not UTF-8 bytes.
+                    .string => |s| @intCast(unicode_case.codepointCount(s)),
+                    else => return error.EvalError,
+                },
+            };
+        },
+        .first => {
+            return switch (v) {
+                .array => |a| if (a.items.len > 0) a.items[0] else missing_value,
+                .string, .number_string => |s| if (s.len > 0) .{ .string = s[0..unicode_case.firstCodepointLen(s)] } else missing_value,
+                .object => |o| blk: {
+                    var it = o.iterator();
+                    break :blk if (it.next()) |kv| .{ .string = kv.key_ptr.* } else missing_value;
+                },
+                else => error.EvalError,
+            };
+        },
+        .last => {
+            return switch (v) {
+                .array => |a| if (a.items.len > 0) a.items[a.items.len - 1] else missing_value,
+                .string, .number_string => |s| if (s.len > 0) .{ .string = s[s.len - unicode_case.lastCodepointLen(s) ..] } else missing_value,
+                .object => |o| blk: {
+                    var it = o.iterator();
+                    var key: ?[]const u8 = null;
+                    while (it.next()) |kv| key = kv.key_ptr.*;
+                    break :blk if (key) |k| .{ .string = k } else missing_value;
+                },
+                else => error.EvalError,
+            };
+        },
+        .join => {
+            const sep = if (arg) |a| try toString(arena, a) else "";
+            return .{ .string = try joinArray(arena, v, sep) };
+        },
+        .list => {
+            // Jinja list(): arrays pass through, objects list their keys,
+            // strings list their code points, undefined lists empty; none and
+            // other scalars error (not iterable).
+            return switch (v) {
+                .array => v,
+                .object => applyFilter(arena, .keys, v, args),
+                .string, .number_string => |s| blk: {
+                    var arr: std.json.Array = .init(arena);
+                    var pos: usize = 0;
+                    while (pos < s.len) {
+                        const len_bytes = unicode_case.firstCodepointLen(s[pos..]);
+                        try arr.append(.{ .string = s[pos .. pos + len_bytes] });
+                        pos += len_bytes;
+                    }
+                    break :blk .{ .array = arr };
+                },
+                else => error.EvalError,
+            };
+        },
+        .items, .keys, .values => {
+            if (missing(v)) return .{ .array = .init(arena) };
+            if (v != .object) return error.EvalError;
+            const items = try arena.alloc(Value, v.object.count());
+            for (items, v.object.keys(), v.object.values()) |*item, key, value| item.* = switch (filter) {
+                .keys => .{ .string = key },
+                .values => value,
+                else => newArray(arena, try arena.dupe(Value, &.{ .{ .string = key }, value })),
+            };
+            return newArray(arena, items);
+        },
     }
-    return error.EvalError;
+}
+
+/// Python `int(text, base)`, whose prefix (`0x`) is optional.
+fn parseBase(text: []const u8, base: i64) ?i64 {
+    var digits = unicode_case.trim(text);
+    const negative = std.mem.startsWith(u8, digits, "-");
+    if (negative or std.mem.startsWith(u8, digits, "+")) digits = digits[1..];
+    const prefix: []const u8 = switch (base) {
+        2 => "0b",
+        8 => "0o",
+        16 => "0x",
+        else => "",
+    };
+    if (std.ascii.startsWithIgnoreCase(digits, prefix)) digits = digits[prefix.len..];
+    if (digits.len == 0 or !std.ascii.isAlphanumeric(digits[0]) or base < 2 or base > 36) return null;
+    const value = std.fmt.parseInt(i64, digits, @intCast(base)) catch return null;
+    return if (negative) -value else value;
 }
 
 fn isQueryUnquoted(byte: u8) bool {
@@ -1412,10 +1556,17 @@ fn powFloat(l: Value, r: Value) RenderError!Value {
     return .{ .float = result };
 }
 
-fn arith(op: u8, left: Value, right: Value) RenderError!Value {
+/// Text and lists join with `+` and repeat with `*`. Text is never read as a
+/// number here, as Python refuses that.
+fn arith(arena: std.mem.Allocator, op: u8, left: Value, right: Value) RenderError!Value {
     // Python counts a boolean as the integer 0 or 1.
     const l: Value = if (left == .bool) .{ .integer = @intFromBool(left.bool) } else left;
     const r: Value = if (right == .bool) .{ .integer = @intFromBool(right.bool) } else right;
+    if (op == '*' and r == .integer and (l == .string or l == .array)) return repeat(arena, l, r.integer);
+    if (op == '*' and l == .integer and (r == .string or r == .array)) return repeat(arena, r, l.integer);
+    if (op == '+' and l == .string and r == .string) return .{ .string = try std.mem.concat(arena, u8, &.{ l.string, r.string }) };
+    if (op == '+' and l == .array and r == .array) return newArray(arena, try std.mem.concat(arena, Value, &.{ l.array.items, r.array.items }));
+    if (l == .string or r == .string) return error.EvalError;
     if (op == 'P') return powValue(l, r);
     // Integer arithmetic when both are integers (except true division).
     if (l == .integer and r == .integer and op != '/') {
@@ -1444,6 +1595,21 @@ fn arith(op: u8, left: Value, right: Value) RenderError!Value {
         '%' => if (b == 0) error.EvalError else .{ .float = floatDivmod(a, b)[1] },
         else => error.EvalError,
     };
+}
+
+fn newArray(arena: std.mem.Allocator, items: []Value) Value {
+    return .{ .array = .fromOwnedSlice(arena, items) };
+}
+
+fn repeat(arena: std.mem.Allocator, v: Value, times: i64) RenderError!Value {
+    const count = std.math.cast(usize, @max(times, 0)) orelse return error.OutOfMemory;
+    return if (v == .string) .{ .string = try repeatSlice(u8, arena, v.string, count) } else newArray(arena, try repeatSlice(Value, arena, v.array.items, count));
+}
+
+fn repeatSlice(comptime T: type, arena: std.mem.Allocator, unit: []const T, count: usize) RenderError![]T {
+    const out = try arena.alloc(T, std.math.mul(usize, unit.len, count) catch return error.OutOfMemory);
+    if (unit.len != 0) for (0..count) |i| @memcpy(out[i * unit.len ..][0..unit.len], unit);
+    return out;
 }
 
 /// Python `divmod` for a nonzero divisor, whose sign the remainder takes. Float
@@ -1526,7 +1692,7 @@ fn contains(haystack: Value, needle: Value) RenderError!bool {
             .string => |n| std.mem.find(u8, s, n) != null,
             else => false,
         },
-        else => error.EvalError,
+        else => if (missing(haystack)) false else error.EvalError,
     };
 }
 
@@ -1562,44 +1728,32 @@ fn truthy(v: Value) bool {
 
 // --- Value helpers ---
 
+/// What is not there is undefined; only looking into undefined is an error.
 fn member(v: Value, name: []const u8) RenderError!Value {
-    return switch (v) {
-        .object => |o| o.get(name) orelse missing_value,
-        else => error.EvalError,
-    };
+    if (missing(v)) return error.EvalError;
+    return if (v == .object) v.object.get(name) orelse missing_value else missing_value;
 }
 
 fn indexValue(v: Value, idx: Value) RenderError!Value {
-    switch (v) {
-        .object => |o| {
-            const key = switch (idx) {
-                .string => |s| s,
-                else => return error.EvalError,
-            };
-            return o.get(key) orelse missing_value;
-        },
-        .array => |a| {
-            const i = toInt(idx) orelse return error.EvalError;
-            const ix = if (i < 0) i + @as(i64, @intCast(a.items.len)) else i;
-            if (ix < 0 or ix >= a.items.len) return error.EvalError;
-            return a.items[@intCast(ix)];
-        },
-        // Python/Jinja string indexing counts code points, not UTF-8 bytes:
-        // "café"[3] is "é" (2 bytes), never a split sequence. Walk by code
-        // point so a non-ASCII index cannot land mid-sequence.
-        .string => |s| {
-            const i = toInt(idx) orelse return error.EvalError;
-            const count: i64 = @intCast(unicode_case.codepointCount(s));
-            const ix = if (i < 0) i + count else i;
-            if (ix < 0 or ix >= count) return error.EvalError;
-            var pos: usize = 0;
-            var n: i64 = 0;
-            while (n < ix) : (n += 1) pos += unicode_case.firstCodepointLen(s[pos..]);
-            const len = unicode_case.firstCodepointLen(s[pos..]);
-            return .{ .string = s[pos .. pos + len] };
-        },
-        else => return error.EvalError,
-    }
+    if (missing(v)) return error.EvalError;
+    if (v == .object) return if (idx == .string) v.object.get(idx.string) orelse missing_value else missing_value;
+    const i = switch (idx) {
+        .integer => |i| i,
+        .bool => |b| @intFromBool(b),
+        else => return missing_value,
+    };
+    const len: i64 = @intCast(switch (v) {
+        .array => |a| a.items.len,
+        // Python indexes code points, not UTF-8 bytes.
+        .string => |s| unicode_case.codepointCount(s),
+        else => return missing_value,
+    });
+    const at = if (i < 0) i + len else i;
+    if (at < 0 or at >= len) return missing_value;
+    if (v == .array) return v.array.items[@intCast(at)];
+    var rest = v.string;
+    for (0..@intCast(at)) |_| rest = rest[unicode_case.firstCodepointLen(rest)..];
+    return .{ .string = rest[0..unicode_case.firstCodepointLen(rest)] };
 }
 
 /// sensor.py `_set_result`: numbers pass, anything else goes through float().
@@ -2419,8 +2573,7 @@ test "string indexing counts code points, not UTF-8 bytes" {
     try testing.expectEqualStrings("\u{e9}", try renderTextForTest(a, "{ s[-1] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
     try testing.expectEqualStrings("\u{1f600}", try renderTextForTest(a, "{ s[1] }", &.{.{ "s", .{ .string = "a\u{1f600}b" } }}));
     try testing.expectEqualStrings("c", try renderTextForTest(a, "{ s[0] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
-    try testing.expectError(error.EvalError, renderTextForTest(a, "{ s[4] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
-    try testing.expectError(error.EvalError, renderTextForTest(a, "{ s[-5] }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
+    try testing.expectEqualStrings("TrueTrue", try renderTextForTest(a, "{ s[4] is undefined }{ s[-5] is undefined }", &.{.{ "s", .{ .string = "caf\u{e9}" } }}));
 }
 
 test "malformed templates error, never crash" {
@@ -2575,6 +2728,139 @@ test "fuzz nested bindings, null tests and object iteration" {
             const result = try renderTextForTest(a, "{% for x in range(n) %}{% for x in d %}{ x }{% endfor %}{ loop.index }{% endfor %}{ m is undefined }", &.{ .{ "n", .{ .integer = count } }, .{ "d", try std.json.parseFromSliceLeaky(Value, a, "{\"k\":null}", .{}) } });
             try testing.expectEqualSlices(u8, "True", result[count * 2 ..]);
             for (0..count) |i| try testing.expectEqualSlices(u8, &.{ 'k', @as(u8, @intCast(i)) + '1' }, result[i * 2 ..][0..2]);
+        }
+    }.run, .{});
+}
+
+/// Renders each case with the variables the expected text was made with.
+fn expectLikeJinja(cases: []const [2][]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json = try std.json.parseFromSliceLeaky(Value, a, "{\"s\":\"caf\u{e9}\",\"xs\":[10,20],\"d\":{\"a\":1},\"n\":null,\"num\":5}", .{});
+    var vars: [5]struct { []const u8, Value } = undefined;
+    for (&vars, json.object.keys(), json.object.values()) |*v, key, value| v.* = .{ key, value };
+    for (cases) |case| {
+        errdefer std.debug.print("template: {s}\n", .{case[0]});
+        if (std.mem.eql(u8, case[1], "ERROR"))
+            try testing.expectError(error.EvalError, renderTextForTest(a, case[0], &vars))
+        else
+            try testing.expectEqualStrings(case[1], try renderTextForTest(a, case[0], &vars));
+    }
+}
+
+test "looking up what is not there gives undefined, as in Jinja" {
+    for ([_][]const u8{ "xs[5]", "xs[-3]", "xs[\"0\"]", "xs[1.0]", "xs[n]", "xs[zz]", "xs.a", "s[9]", "s[\"1\"]", "s.a", "d[1]", "d[n]", "d[[1]]", "d.a.b", "n.a", "n[\"a\"]", "n[0]", "num.a", "num[0]" }) |lookup| {
+        var buf: [64]u8 = undefined;
+        try expectLikeJinja(&.{.{ try std.mem.print(&buf, "{{ {s}|default(7) }}", .{lookup}), "7" }});
+    }
+    try expectLikeJinja(&.{
+        .{ "{ xs[true] }{ xs[-1] }{ xs[5] }", "2020" },
+        .{ "{ zz|length }{ zz|items|list }{ 1 in zz }{ 1 not in zz }", "0[]FalseTrue" },
+        .{ "{ zz.a|default(7) }", "ERROR" },
+        .{ "{ zz[0]|default(7) }", "ERROR" },
+        .{ "{ d.a.b.c|default(7) }", "ERROR" },
+        .{ "{ d.zz.b|default(7) }", "ERROR" },
+        .{ "{ 1 in n }", "ERROR" },
+    });
+}
+
+test "text and lists join and repeat but do not count as numbers" {
+    try expectLikeJinja(&.{
+        .{ "{ \"5\" * 3 }{ 2 * \"ab\" }{ \"ab\" * -1 }{ \"ab\" * true }", "555ababab" },
+        .{ "{ [1] * 2 }{ 2 * [1] }{ [1] + [2] }{ \"\" * 9000000000000000000 }", "[1, 1][1, 1][1, 2]" },
+        .{ "{ +5 }{ +5|abs }{ - -5 }{ -0.0 }{ +true }", "555-0.01" },
+    });
+    for ([_][]const u8{ "\"5\" + 1", "\"5\" - 1", "\"5\" / 1", "\"5\" // 1", "5 % \"3\"", "\"5\" ** 2", "-\"5\"", "+\"5\"", "-n", "n + 1", "[1] + \"a\"", "[1] - [2]", "\"ab\" * 1.0", "d + d", "-zz", "zz + 1" }) |source| {
+        var buf: [64]u8 = undefined;
+        try expectLikeJinja(&.{.{ try std.mem.print(&buf, "{{ {s} }}", .{source}), "ERROR" }});
+    }
+    var template = try Template.init(testing.allocator, "{ \"abc\" * 100000 }{ [1] * 9000000000000000000 }");
+    defer template.deinit();
+    try testing.expectError(error.OutOfMemory, template.renderText(testing.allocator, .empty, null));
+}
+
+test "filters take keyword arguments" {
+    try expectLikeJinja(&.{
+        .{ "{ 2.675|round(precision=2) }{ 2.675|round(precision=2, method=\"ceil\") }{ 2.675|round(2, method=\"floor\") }{ 2.675|round(method=\"ceil\") }", "2.672.682.673.0" },
+        .{ "{ 0|default(\"x\", boolean=true) }{ zz|default(default_value=\"y\") }{ zz|d(boolean=true) }", "xy" },
+        .{ "{ \"abc\"|int(default=4) }{ \"abc\"|float(default=4) }{ xs|join(d=\"-\") }{ \"xax\"|trim(chars=\"x\") }", "4410-20a" },
+        .{ "{ \"ff\"|int(base=16) } { \"0x1F\"|int(0, 16) } { \"-0b11\"|int(0, 2) } { \"12\"|int(base=8) } { \"zz\"|int(4, 16) }", "255 31 -3 10 4" },
+        .{ "{ \"a-a\"|replace(old=\"a\", new=\"b\") }{ \"a-a\"|replace(\"a\", \"b\", 1) }{ \"a-a\".replace(\"a\", \"b\", 1) }{ \"ab\"|replace(\"\", \"-\", count=2) }", "b-bb-ab-a-a-b" },
+        .{ "{ \"a\"|upper() }{ xs|tojson(indent=2)|length > 0 }", "ATrue" },
+        .{ "{ 2.675|round(nope=1) }", "ERROR" },
+        .{ "{ 2.675|round(2, precision=1) }", "ERROR" },
+        .{ "{ \"a\"|upper(1) }", "ERROR" },
+        .{ "{ xs|length(1) }", "ERROR" },
+        .{ "{ xs|nope }", "ERROR" },
+    });
+}
+
+test "number literals take exponents and separators" {
+    try expectLikeJinja(&.{
+        .{ "{ 1e3 } { 1.5e-3 } { 1E+3 } { 1_000 } { 1_000.5 } { 1.a|default(7) }", "1000.0 0.0015 1000.0 1000 1000.5 7" },
+        .{ "{ 5 is integer }{ 5.0 is float }{ true is number }{ zz is iterable }{ s is sequence }", "TrueTrueTrueTrueTrue" },
+    });
+    for ([_][]const u8{ "{ 1__0 }", "{ 1_ }", "{ 1. }", "{ 1e }", "{ 12abc }", "{ .5 }" }) |source|
+        try testing.expectError(error.ParseError, Template.init(testing.allocator, source));
+}
+
+test "whitespace control and raw blocks match Jinja" {
+    try expectLikeJinja(&.{
+        .{ "a \n{%- if 1 -%} \n b \n{%- endif -%}\n c", "abc" },
+        .{ "a \n{%+ if 1 +%} \n b \n{% endif %}\n c", "a \n \n b \n\n c" },
+        .{ "a {- 5 -} b", "a5b" },
+        .{ "a {-5} b", "a5 b" },
+        .{ "a {- -5 -} b", "a-5b" },
+        .{ "a {5-} b", "a 5b" },
+        .{ "a {+5} b", "a 5 b" },
+        .{ "a {-5-3-} b", "a2b" },
+        .{ "a {--5} b", "a-5 b" },
+        .{ "a {#- c -#} b{#-#} c", "ab c" },
+        .{ "a\u{a0}{#+ c +#} b", "a\u{a0} b" },
+        .{ "{ \"a -} b\" }{ {\"a\":1}-}  b", "a -} b{'a': 1}b" },
+        .{ "{% set x = \"%}\" -%} { x }", "%}" },
+        .{ "{% if(num > 1) %}y{% endif %}", "y" },
+        .{ "{% raw %}{\"a\":1}{% endraw %}", "{\"a\":1}" },
+        .{ "x {%- raw -%} {\"a\":1} {%- endraw -%} y", "x{\"a\":1}y" },
+        .{ "{%raw%}{% if %}{%'{%endraw%}", "{% if %}{%'" },
+    });
+    for ([_][]const u8{ "a {5+} b", "a {+ 5 +} b", "{%-%}", "{% raw %}x", "{% raw %}{% endraw", "{% endraw %}", "{#" }) |source|
+        try testing.expectError(error.ParseError, Template.init(testing.allocator, source));
+}
+
+test "a syntax error anywhere fails when the template is loaded" {
+    for ([_][]const u8{
+        "{ 1 + }",                      "{ (1 }",                           "{ xs[0:1] }",                   "{% set x = 1 + %}", "{% if 1 + %}{% endif %}",      "{% if 0 %}{% elif ( %}{% endif %}",
+        "{% for x in ( %}{% endfor %}", "{% for x in xs if %}{% endfor %}", "{% do %}",                      "{% do 1 1 %}",      "{% if 0 %}{ 1 1 }{% endif %}", "{ 1, 2 }",
+        // Tags Jinja does not know, or this subset does not.
+        "{% xs %}",                     "{% break %}",                      "{% with y = 1 %}{% endwith %}",
+    }) |source| {
+        errdefer std.debug.print("template: {s}\n", .{source});
+        try testing.expectError(error.ParseError, Template.init(testing.allocator, source));
+    }
+}
+
+test "fuzz tags: every byte outside a tag is kept or is stripped whitespace" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const parts = [_][]const u8{ " ", "\n", "a", "{ 5 }", "{- 5 -}", "{-5}", "{# x -#}", "{%- if 1 -%}", "{% endif %}", "{% raw %}", "{%- endraw -%}", "{", "-", "%}" };
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var source: std.ArrayList(u8) = .empty;
+            const n = smith.valueRangeAtMostWithHash(u8, 0, 16, 0);
+            for (0..n) |i| try source.appendSlice(a, parts[smith.valueRangeAtMostWithHash(u8, 0, parts.len - 1, @intCast(i + 1))]);
+            const tokens = tokenize(a, source.items) catch return;
+            var at: usize = 0;
+            for (tokens) |token| {
+                const text = switch (token) {
+                    inline else => |t| t,
+                };
+                at = std.mem.findPos(u8, source.items, at, text) orelse return error.TestUnexpectedResult;
+                at += text.len;
+            }
+            try testing.expect(std.mem.count(u8, source.items[at..], "a") == 0);
         }
     }.run, .{});
 }

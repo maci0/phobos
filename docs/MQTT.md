@@ -123,5 +123,16 @@ attribute targets such as `{% set ns.x = 1 %}` are configuration errors.
 List, tuple and dict literals are supported, as are `"%s" % value` formatting
 (`%s`, `%d`, `%i`, `%f`, `%.Nf`, `%%`), the `urlencode` filter and the string
 methods `startswith`, `endswith`, `split`, `strip`, `lower`, `upper` and
-`replace`. This bounded subset does not execute arbitrary Python or load Jinja
-extensions.
+`replace`. Filters take their arguments by position or by Jinja's names, such
+as `round(precision=1)`. `{%-`, `-%}`, `{-` and `-}` strip the whitespace
+next to them, and `{% raw %}` keeps braces as text.
+
+As in Jinja, text is not a number: `payload + 1` is an error, and
+`payload|float + 1` is not. A key or index that does not exist is undefined, and
+looking further into it (`a.missing.b`) is an error.
+
+Every expression is checked when the configuration is loaded. Slices, block
+`set`, `with`, tests with arguments (`is divisibleby(2)`), format widths and
+filters such as `sort`, `sum`, `min` and `max` are not supported. An unknown
+filter or test is an error when it is evaluated. This bounded subset does not
+execute arbitrary Python or load Jinja extensions.
