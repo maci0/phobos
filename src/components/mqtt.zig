@@ -124,8 +124,6 @@ pub const MqttConfig = struct {
     }
 };
 
-/// A pending `server.mqtt.subscribe`. Lives on the handler's stack while it is
-/// linked into `MqttCtx.waiters`.
 /// One claimed keyed publish; inflight distinguishes concurrent duplicate (wait) from completed replay.
 /// The zero fingerprint marks a free slot.
 const PublishKey = struct { fingerprint: [32]u8 = @splat(0), inflight: bool = false };
@@ -134,6 +132,8 @@ const ResponseFilter = struct {
     ptr: *anyopaque,
     accept: *const fn (*anyopaque, []const u8) bool,
 };
+/// A pending `server.mqtt.subscribe` or power exchange. Lives on the caller's
+/// stack while it is linked into `MqttCtx.waiters`.
 const Waiter = struct {
     filter: ?ResponseFilter = null,
     node: std.DoublyLinkedList.Node = .{},
@@ -621,8 +621,8 @@ pub const MqttCtx = struct {
             self.permanent_topic_bytes += owned.len;
         }
         self.waiters_mutex.unlock(io);
-        // The topic stays registered either way; the supervisor resubscribes
-        // permanent topics after every reconnect (see resubscribeAll).
+        // The topic stays registered either way; connectBroker resubscribes
+        // permanent topics after every reconnect.
         self.changeSubscription(io, topic, true) catch |err|
             std.log.warn("mqtt permanent subscription to '{s}' failed: {s}", .{ topic, @errorName(err) });
     }
@@ -993,7 +993,6 @@ fn finishPublish(self: *MqttCtx, io: Io, fingerprint: [32]u8) void {
 pub fn handlePublish(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MqttCtx = @ptrCast(@alignCast(ctx_ptr));
     const topic = try webreq.required([]const u8, params, "topic");
-    _ = try requestTimeout(params);
     try publishParams(ctx, topic, params);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "topic", .{ .string = topic });

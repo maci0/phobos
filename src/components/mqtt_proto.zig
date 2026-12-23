@@ -111,11 +111,11 @@ fn readStr(data: []const u8, off: usize) !struct { s: []const u8, next: usize } 
 }
 
 // ===========================================================================
-// Encoders — each returns an owned slice the caller frees.
+// Encoders: each returns an owned slice the caller frees.
 // ===========================================================================
 
 /// Prepend the fixed header (type|flags + remaining length) to `body`, returning
-/// a fresh owned packet. Frees nothing.
+/// a fresh owned packet.
 fn frame(alloc: std.mem.Allocator, ptype: PacketType, flags: u4, body: []const u8) ![]u8 {
     if (body.len > max_remaining_length) return error.ValueTooLarge;
     var rl_buf: [4]u8 = undefined;
@@ -293,7 +293,7 @@ pub const Packet = struct {
     ptype: PacketType,
     flags: u4,
     /// The variable-header + payload bytes (everything after the fixed header).
-    /// Borrows from the input buffer — copy if it must outlive it.
+    /// Borrows from the input buffer; copy it if it must outlive that.
     body: []const u8,
 
     /// Split the fixed-header first byte into type and flags.
