@@ -689,13 +689,12 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                 }
                 // The parser consumes the body only up to the closing boundary,
                 // so the connection is not byte-synced for another request.
-                handleUploadStreaming(srv, fctx, &req, alloc, headers, is_octo_upload) catch |err| {
-                    // Upload already answered (bad form / too large / write
-                    // error) on most paths; an escaping error (e.g. OOM while
-                    // building the error body) must not vanish silently.
+                const status = handleUploadStreaming(srv, fctx, &req, alloc, headers, is_octo_upload) catch |err| {
+                    // No response reached the client (it left, or OOM).
                     std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
+                    return;
                 };
-                logAccess(.ok, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
+                logAccess(status, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
                 return;
             }
         }
@@ -849,9 +848,7 @@ fn headUnambiguous(head: []const u8) bool {
 /// `target`.
 /// Streaming-path failures log their own warn line rather than an access
 /// line (a truncated download/open failure names the file from
-/// `sendFileStreaming`; a streaming upload answers inside
-/// `handleUploadStreaming`); successes route here so timing stays
-/// comparable with buffered routes (200 drops per the switch above).
+/// `sendFileStreaming`).
 /// WebSocket upgrades answer outside this path and are not access-logged.
 fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, started_ns: u64, io: Io) void {
     switch (status) {
@@ -1663,15 +1660,16 @@ fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8
 
 /// Answer an upload with an error. Upload responses never keep the connection
 /// alive: the body may be unread past the point of failure.
-fn uploadError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8) !void {
+fn uploadError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8) !std.http.Status {
     const body = try errorBody(alloc, @backingInt(status), message);
     try req.respond(body, .{ .status = status, .extra_headers = headers, .keep_alive = false });
+    return status;
 }
 
 /// Stream a multipart/form-data upload straight from the socket to disk, so a
 /// large gcode upload runs in constant memory instead of buffering the whole body
 /// in the request arena. Form fields may precede or follow the staged file.
-/// Responds to `req` directly. Auth matches the non-streaming path (unchanged).
+/// Responds to `req` directly and returns the status sent. Auth matches the non-streaming path (unchanged).
 fn handleUploadStreaming(
     srv: *Server,
     fctx: *file_manager.FileCtx,
@@ -1682,7 +1680,7 @@ fn handleUploadStreaming(
     /// returns the OctoPrint response shape (raw, wrap_result=false) instead of
     /// Moonraker's `{result: ...}`.
     octoprint: bool,
-) !void {
+) !std.http.Status {
     const io = srv.io;
     var rbuf: [64 * 1024]u8 = undefined;
     const r = req.readerExpectContinue(&rbuf) catch |err| switch (err) {
@@ -1867,10 +1865,11 @@ fn handleUploadStreaming(
         const ov: std.json.Value = .{ .object = out };
         const ob = try std.json.Stringify.valueAlloc(alloc, ov, .{});
         try req.respond(ob, .{ .status = .ok, .extra_headers = headers, .keep_alive = false });
-        return;
+        return .ok;
     }
     const b = try wrapResult(alloc, result);
     try req.respond(b, .{ .status = .ok, .extra_headers = headers, .keep_alive = false });
+    return .ok;
 }
 
 /// Extract a `key="value"` parameter from a Content-Disposition header block.
