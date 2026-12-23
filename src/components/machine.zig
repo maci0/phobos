@@ -275,6 +275,9 @@ pub const MachineCtx = struct {
     services_discovered: bool = false,
     /// Error and monotonic time of the last failed discovery. Guarded by Core.
     discovery_failure: ?struct { err: anyerror, time: f64 } = null,
+    /// Error of the last state refresh when it failed, so a poll logs it once.
+    /// Guarded by Core.
+    refresh_failure: ?anyerror = null,
     allowed_services: ?[][]const u8 = null,
     /// When true, setIo will NOT spawn a proc_stat timer thread. Set by test
     /// harnesses before calling httpServer to avoid background-thread + thread-
@@ -1354,9 +1357,12 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
     const argv = try std.mem.concat(alloc, []const u8, &.{ prefix, names });
     defer alloc.free(argv);
     const result = ctx.runServiceCmd(alloc, argv, cmd_timeout_s) catch |err| {
-        std.log.warn("service state refresh via '{s}' failed; keeping stored state: {s}", .{ argv[0], @errorName(err) });
+        const repeated = if (ctx.refresh_failure) |last| last == err else false;
+        if (!repeated) std.log.warn("service state refresh via '{s}' failed; keeping stored state: {s}", .{ argv[0], @errorName(err) });
+        ctx.refresh_failure = err;
         return;
     };
+    ctx.refresh_failure = null;
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
 
@@ -1676,9 +1682,6 @@ pub fn handleShutdown(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) an
 // services.{restart,stop,start}
 // ===========================================================================
 
-/// Moonraker `is_service_allowed`: a default allowed service, or a name that
-/// `re.match`es `moonraker[_-]?\d*` or `klipper[_-]?\d*`. `re.match` anchors
-/// only the start, so any name beginning with `moonraker` or `klipper` passes.
 const allowed_services_set = std.StaticStringMap(void).initComptime(blk: {
     var kvs: [default_allowed_services.len]struct { []const u8 } = undefined;
     for (default_allowed_services, 0..) |s, i| kvs[i] = .{s};
@@ -1688,6 +1691,9 @@ const max_service_list_bytes = 64 * 1024;
 const max_allowed_services = 256;
 const max_service_name_bytes = 255;
 
+/// Moonraker `is_service_allowed`: a default allowed service, or a name that
+/// `re.match`es `moonraker[_-]?\d*` or `klipper[_-]?\d*`. `re.match` anchors
+/// only the start, so any name beginning with `moonraker` or `klipper` passes.
 pub fn isServiceAllowed(name: []const u8) bool {
     return validServiceName(name) and (allowed_services_set.has(name) or
         std.mem.startsWith(u8, name, "moonraker") or
@@ -3990,6 +3996,14 @@ test "service polling retries discovery after a transient provider failure" {
     try ctx.pollServices(arena.allocator());
     try testing.expect(ctx.services_discovered);
     try testing.expectEqualStrings("running", ctx.services.get("klipper").?.sub_state);
+    // A failed state query keeps the last state until one succeeds.
+    mock.fail = true;
+    for (0..2) |_| try ctx.pollServices(arena.allocator());
+    try testing.expectEqual(error.CommandFailed, ctx.refresh_failure.?);
+    try testing.expectEqualStrings("running", ctx.services.get("klipper").?.sub_state);
+    mock.fail = false;
+    try ctx.pollServices(arena.allocator());
+    try testing.expectEqual(null, ctx.refresh_failure);
 }
 
 test "supervisord config path reaches discovery, actions and polling as one argument" {
