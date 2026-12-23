@@ -20,6 +20,9 @@ and the API request subscription remain active.
 The client bounds its acknowledgement window to 32 packets and inbound packets
 to 8 MiB. MQTT 5 also enforces the broker's receive maximum, maximum QoS,
 retain availability and maximum packet size, and uses its server keepalive.
+A broker that accepts no bytes of a packet for 5 seconds fails the write and
+closes the connection. A subscription the broker refuses is logged and the
+connection stays open. A `qos` of 0 selects `default_qos`, as in Moonraker.
 Shutdown gives retained offline publication and DISCONNECT a one-second budget,
 then cancels pending requests and closes the socket. The offline Last Will
 covers an interrupted close.

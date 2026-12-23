@@ -14,6 +14,7 @@ const net = std.Io.net;
 const Io = std.Io;
 
 const socket_deadline = @import("../util/socket_deadline.zig");
+const deadline_writer = @import("../util/deadline_writer.zig");
 const tls_transport = @import("../util/tls.zig");
 pub const TlsOpts = tls_transport.Options;
 const TlsState = tls_transport.State;
@@ -27,6 +28,10 @@ pub const PublishHandler = *const fn (ctx: *anyopaque, topic: []const u8, payloa
 /// rejected to cap attacker-controlled allocation.
 pub const max_packet_len = proto.max_packet_length;
 pub const max_pending = proto.receive_maximum;
+/// Largest single socket write. `std.Io.Threaded` waits for writability until
+/// the deadline but then issues a blocking send, so a write that exceeds the
+/// free socket buffer would never time out.
+const max_write = 8 * 1024;
 
 /// TCP connect to `host:port` bounded by `deadline`. The connect runs as a
 /// concurrent task raced against the deadline; on expiry it is canceled and
@@ -88,6 +93,8 @@ pub const MqttClient = struct {
     /// Serializes writes so a background reader's acknowledgements cannot
     /// interleave with a foreground publish.
     write_mtx: Io.Mutex = .init,
+    /// Longest wait for the socket to accept more bytes of one packet.
+    write_timeout: Io.Duration = deadline_writer.write_timeout,
     /// Set before PINGREQ and cleared only by the reader receiving PINGRESP.
     ping_pending: std.atomic.Value(bool) = .init(false),
 
@@ -197,7 +204,7 @@ pub const MqttClient = struct {
 
         const connect_pkt = try proto.encodeConnect(gpa, opts);
         defer gpa.free(connect_pkt);
-        try self.writeAll(connect_pkt);
+        try self.writeAll(handshake_io, connect_pkt);
 
         // Await CONNACK (body borrows body_scratch; consumed before next read).
         const pkt = try self.readPacket();
@@ -222,8 +229,11 @@ pub const MqttClient = struct {
         self.* = undefined;
     }
 
-    fn writeAll(self: *MqttClient, bytes: []const u8) !void {
+    fn writeAll(self: *MqttClient, io: Io, bytes: []const u8) !void {
         if (self.tls) |t| {
+            const previous = t.net_writer.io;
+            defer t.net_writer.io = previous;
+            t.net_writer.io = io;
             try t.client.writer.writeAll(bytes);
             // tls flush encrypts pending plaintext into the underlying (net)
             // writer's buffer but does NOT flush that to the socket — do both.
@@ -231,16 +241,24 @@ pub const MqttClient = struct {
             return;
         }
         var wbuf: [256]u8 = undefined;
-        var w = self.stream.writer(self.io, &wbuf);
-        try w.interface.writeAll(bytes);
+        var w = self.stream.writer(io, &wbuf);
+        var chunks = std.mem.window(u8, bytes, max_write, max_write);
+        while (chunks.next()) |chunk| try w.interface.writeAll(chunk);
         try w.interface.flush();
     }
 
+    /// One packet per call. The timeout restarts whenever the socket accepts
+    /// bytes, so a slow link still completes large packets while a broker that
+    /// stops reading cannot hold `write_mtx` against the reader and keepalive.
     fn writeLocked(self: *MqttClient, bytes: []const u8) !void {
         if (bytes.len > self.limits.max_packet) return error.PacketTooLarge;
         try self.write_mtx.lock(self.io);
         defer self.write_mtx.unlock(self.io);
-        self.writeAll(bytes) catch |err| {
+        var deadline: socket_deadline.SocketDeadline = .{
+            .base_io = self.io,
+            .timeout = .{ .duration = .{ .raw = self.write_timeout, .clock = .awake } },
+        };
+        self.writeAll(deadline.io(), bytes) catch |err| {
             self.shutdownRecv();
             return err;
         };
@@ -752,6 +770,36 @@ test "publishAwait timeout includes a blocked write mutex and a stalled socket" 
         try testing.expectError(error.PublishTimeout, client.publishAwait("topic", payload, 1, false, .fromMilliseconds(30)));
         for (client.pending) |entry| try testing.expectEqual(@as(u16, 0), entry.id);
     }
+}
+
+test "a broker that stops reading fails an untimed publish at the write timeout" {
+    const io = testing.io;
+    var broker: AckBroker = .{ .io = io, .server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{}), .protocol = .v311, .mode = .stop_reading };
+    defer broker.server.deinit(io);
+    var peer = try io.concurrent(AckBroker.run, .{&broker});
+    defer peer.cancel(io) catch {};
+    var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "stalled" });
+    defer client.deinit();
+    client.write_timeout = .fromMilliseconds(30);
+    const payload = try std.heap.smp_allocator.alloc(u8, max_packet_len);
+    defer std.heap.smp_allocator.free(payload);
+    @memset(payload, 'x');
+    const Publish = struct {
+        done: Io.Event = .unset,
+        failure: ?anyerror = null,
+        fn run(self: *@This(), c: *MqttClient, bytes: []const u8) void {
+            c.publish("topic", bytes, 0, false) catch |err| {
+                self.failure = err;
+            };
+            self.done.set(c.io);
+        }
+    };
+    var publish: Publish = .{};
+    var future = try io.concurrent(Publish.run, .{ &publish, &client, payload });
+    defer future.cancel(io);
+    try publish.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expectEqual(error.WriteFailed, publish.failure.?);
+    try testing.expectError(error.Disconnected, client.subscribe("topic", 0));
 }
 
 test "cancelPending releases an unlimited publish wait and cancellation retires ids" {
