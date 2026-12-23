@@ -31,6 +31,7 @@ pub const Names = struct {
     }
 };
 
+/// `digest` is set only for scans without a query.
 const Scan = struct { names: Names = .{}, digest: [32]u8 = undefined, records: usize = 0 };
 const Group = union(enum) { none, vendor: u16, class: u8, other };
 
@@ -64,8 +65,10 @@ fn scan(reader: *Io.Reader, alloc: std.mem.Allocator, query: ?Ids) !Scan {
     while (try reader.takeDelimiter('\n')) |raw| {
         total += raw.len + 1;
         if (total > max_file_bytes + 1) return error.UsbIdsTooLarge;
-        hash.update(raw);
-        hash.update("\n");
+        if (query == null) {
+            hash.update(raw);
+            hash.update("\n");
+        }
         const content = std.mem.trim(u8, raw, " \t\r");
         if (content.len == 0) continue;
         for (content) |byte| if (byte < 32 and byte != '\t') return error.InvalidUsbIds;
@@ -131,7 +134,7 @@ fn scan(reader: *Io.Reader, alloc: std.mem.Allocator, query: ?Ids) !Scan {
         const buffer = selected.getPtr(@field(NameField, field));
         if (buffer.items.len != 0) @field(result.names, field) = try buffer.toOwnedSlice(alloc);
     }
-    hash.final(&result.digest);
+    if (query == null) hash.final(&result.digest);
     return result;
 }
 
@@ -351,7 +354,7 @@ pub const Ctx = struct {
         try pending.replace(self.io);
         // fsync the destination directory so the rename survives power loss.
         dir_sync.syncHandle(directory, self.io) catch |err|
-            std.log.warn("usb.ids directory sync failed: {} — download may vanish on power loss", .{err});
+            std.log.warn("usb.ids directory sync failed: {}, download may vanish on power loss", .{err});
         try self.store.insertItem(alloc, "moonraker", "usb_id_req_info", .{ .object = new_metadata });
     }
 };
