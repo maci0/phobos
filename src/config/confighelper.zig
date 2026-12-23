@@ -408,30 +408,12 @@ pub const ConfigParser = struct {
     /// `optionxform` = Unicode `str.lower`, so "CAFÉ" matches "café").
     pub fn get(self: *const ConfigParser, section: []const u8, option: []const u8) ?[]const u8 {
         const sec = self.sections_map.get(section) orelse return null;
-        // Fast ASCII path (no allocation, the common case); any non-ASCII
-        // byte falls through to a Unicode-lowered lookup so É/é, İ/i̇ and
-        // final-sigma spellings compare as Python's configparser does.
-        if (isAllAscii(option)) {
-            var buf: [max_lookup_option]u8 = undefined;
-            if (option.len <= buf.len)
-                return sec.options.get(std.ascii.lowerString(buf[0..option.len], option));
-        }
-        const lowered = unicode_case.lower(self.alloc, option) catch return self.getIgnoreCaseFallback(sec, option);
-        defer self.alloc.free(lowered);
+        // Names of ordinary length need no heap, so a lookup cannot fail.
+        var buf: [256]u8 = undefined;
+        var stack: std.heap.BufferFirstAllocator = .init(&buf, self.alloc);
+        const lowered = unicode_case.lower(stack.allocator(), option) catch return null;
+        defer stack.allocator().free(lowered);
         return sec.options.get(lowered);
-    }
-
-    fn getIgnoreCaseFallback(_: *const ConfigParser, sec: Section, option: []const u8) ?[]const u8 {
-        var it = sec.options.iterator();
-        while (it.next()) |entry| {
-            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, option)) return entry.value_ptr.*;
-        }
-        return null;
-    }
-
-    fn isAllAscii(text: []const u8) bool {
-        for (text) |b| if (b >= 0x80) return false;
-        return true;
     }
 
     pub fn hasSection(self: *const ConfigParser, section: []const u8) bool {
@@ -505,9 +487,6 @@ pub fn freeLines(alloc: std.mem.Allocator, lines: [][]const u8) void {
 }
 
 // --- Private helpers ---
-
-/// Longest option name `get` lowercases on the stack.
-const max_lookup_option = 128;
 
 fn freeKeys(alloc: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) void {
     var it = set.keyIterator();
