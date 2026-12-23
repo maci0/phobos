@@ -2585,9 +2585,9 @@ test "SqliteStore: PK-less job_totals gains provider index on open" {
         const totals = try s.totalsFromTable(a);
         try testing.expectEqual(@as(f64, 9), totals.object.get("totals").?.object.get("total_jobs").?.float);
     }
-    s.deinit();
-    var s2 = try SqliteStore.open(io, path);
-    defer s2.deinit();
+    // The index is already there on the next open.
+    var again = try SqliteStore.open(io, path);
+    defer again.deinit();
 }
 
 test "SqliteStore: open adds the history-order index to a plain namespace_store" {
