@@ -277,25 +277,21 @@ pub const Sensor = struct {
         self.last_value = snapshot;
     }
 
+    /// The last measurements as an object, in name order.
+    fn lastValues(self: *const Sensor, alloc: std.mem.Allocator) !std.json.Value {
+        var obj: std.json.ObjectMap = .empty;
+        const names = try sortedKeys(alloc, self.last_measurements);
+        defer alloc.free(names);
+        for (names) |name| try obj.put(alloc, name, .{ .float = self.last_measurements.get(name).? });
+        return .{ .object = obj };
+    }
+
     fn getSensorInfoExtended(self: *const Sensor, alloc: std.mem.Allocator, extended: bool) !std.json.Value {
         var obj: std.json.ObjectMap = .empty;
         try obj.put(alloc, "id", .{ .string = self.id });
         try obj.put(alloc, "friendly_name", .{ .string = self.name });
         try obj.put(alloc, "type", .{ .string = self.type_str });
-        var vals: std.json.ObjectMap = .empty;
-        // Sorted params: hash iteration would leak insertion/capacity history
-        // into serialized bytes (DST replay leak).
-        {
-            var params: std.ArrayList([]const u8) = .empty;
-            defer params.deinit(alloc);
-            var pit = self.last_measurements.keyIterator();
-            while (pit.next()) |pk| try params.append(alloc, pk.*);
-            sort_strings.sort(params.items);
-            for (params.items) |pname| {
-                try vals.put(alloc, pname, .{ .float = self.last_measurements.get(pname).? });
-            }
-        }
-        try obj.put(alloc, "values", .{ .object = vals });
+        try obj.put(alloc, "values", try self.lastValues(alloc));
         if (extended) {
             try obj.put(alloc, "parameter_info", .{ .array = if (self.metadata) |m| m.parameters else .init(alloc) });
             var fields: std.json.Array = .init(alloc);
@@ -327,15 +323,9 @@ pub const Sensor = struct {
 
     pub fn getSensorMeasurements(self: *const Sensor, alloc: std.mem.Allocator) !std.json.Value {
         var obj: std.json.ObjectMap = .empty;
-        // Sorted params for byte-for-byte replay (DST); see getSensorInfoExtended.
-        var params: std.ArrayList([]const u8) = .empty;
-        defer params.deinit(alloc);
-        {
-            var pit = self.history.keyIterator();
-            while (pit.next()) |pk| try params.append(alloc, pk.*);
-        }
-        sort_strings.sort(params.items);
-        for (params.items) |pname| {
+        const names = try sortedKeys(alloc, self.history);
+        defer alloc.free(names);
+        for (names) |pname| {
             const ring = self.history.getPtr(pname).?;
             var arr: std.json.Array = try .initCapacity(alloc, ring.len);
             var values = ring.iterator();
@@ -557,77 +547,39 @@ pub const SensorCtx = struct {
     }
 
     pub fn emitSensorUpdate(self: *SensorCtx, a: std.mem.Allocator) void {
-        // Build payload: { "<sensor_id>": { "<param>": value, ... }, ... }
-        // Sorted ids/params: StringHashMap iteration is hash order, so an
-        // unsorted walk makes notification bytes depend on insertion and
-        // capacity history rather than the seed (DST replay leak).
-        var payload: std.json.ObjectMap = .empty;
-        var changed = false;
-        var ids: std.ArrayList([]const u8) = .empty;
-        defer ids.deinit(a);
-        {
-            var it = self.sensors.keyIterator();
-            while (it.next()) |k| ids.append(a, k.*) catch |err| {
-                std.log.warn("sensor_update id collection failed: {s}", .{@errorName(err)});
-                return;
-            };
-        }
-        sort_strings.sort(ids.items);
-        for (ids.items) |id| {
-            const s = self.sensors.getPtr(id) orelse continue;
-            if (!s.hasChanges()) continue;
-            var svals: std.json.ObjectMap = .empty;
-            var params: std.ArrayList([]const u8) = .empty;
-            defer params.deinit(a);
-            var collect_failed = false;
-            {
-                var mit = s.last_measurements.keyIterator();
-                while (mit.next()) |pk| params.append(a, pk.*) catch |err| {
-                    std.log.warn("sensor '{s}' param collection failed: {s}", .{ id, @errorName(err) });
-                    collect_failed = true;
-                    break;
-                };
-            }
-            if (collect_failed) continue;
-            sort_strings.sort(params.items);
-            var put_failed = false;
-            for (params.items) |pname| {
-                const v = s.last_measurements.get(pname) orelse continue;
-                svals.put(a, pname, .{ .float = v }) catch |err| {
-                    std.log.warn("sensor '{s}' param '{s}' assembly failed: {s}", .{ id, pname, @errorName(err) });
-                    put_failed = true;
-                    break;
-                };
-            }
-            if (put_failed) continue;
-            payload.put(a, id, .{ .object = svals }) catch |err| {
-                std.log.warn("sensor_update payload assembly failed for '{s}': {s}", .{ id, @errorName(err) });
-                continue;
-            };
-            // Snapshot into the STABLE ctx allocator, not `a`: `last_value`
-            // outlives this call (the timer passes a temporary arena freed on
-            // return). Keys must be gpa-owned to match
-            // last_measurements + Sensor.deinit, else UAF / cross-allocator free.
-            s.snapshotValues(self.gpa) catch |err| {
-                std.log.warn("sensor '{s}' snapshot failed, update not emitted: {s}", .{ id, @errorName(err) });
-                continue;
-            };
-            changed = true;
-        }
-        if (!changed) return;
-        const bus = self.bus orelse return;
-        const io = self.io orelse return;
-        // Moonraker send_event(SENSOR_EVENT_NAME, changed_data) → params is the
-        // single-element data tuple [changed_data]; emit requires a JSON array.
-        var arr: std.json.Array = .init(a);
-        arr.append(.{ .object = payload }) catch |err| {
-            std.log.warn("sensor_update payload assembly failed: {s}", .{@errorName(err)});
-            return;
-        };
-        bus.emitLocked(io, notify.names.sensor_update, .{ .array = arr }) catch |err|
+        self.tryEmitSensorUpdate(a) catch |err|
             std.log.warn("sensor_update notification failed: {s}", .{@errorName(err)});
     }
+
+    /// Send the values of every sensor that changed since it was last sent, as
+    /// `{<id>: {<parameter>: value}}`. After a failure the changes stay
+    /// pending for the next tick.
+    fn tryEmitSensorUpdate(self: *SensorCtx, a: std.mem.Allocator) !void {
+        var ids: std.ArrayList([]const u8) = .empty;
+        var sensors = self.sensors.valueIterator();
+        while (sensors.next()) |s| if (s.hasChanges()) try ids.append(a, s.id);
+        if (ids.items.len == 0) return;
+        sort_strings.sort(ids.items);
+        var changed: std.json.ObjectMap = .empty;
+        for (ids.items) |id| try changed.put(a, id, try self.sensors.getPtr(id).?.lastValues(a));
+        // Moonraker sends the event's one argument as a one-element array.
+        var params: std.json.Array = .init(a);
+        try params.append(.{ .object = changed });
+        if (self.bus) |bus| if (self.io) |io| try bus.emitLocked(io, notify.names.sensor_update, .{ .array = params });
+        // `self.gpa`: the snapshot outlives `a`, which is freed after the tick.
+        for (ids.items) |id| try self.sensors.getPtr(id).?.snapshotValues(self.gpa);
+    }
 };
+
+/// Keys of a string map in byte order, so that a response does not depend on
+/// the map's insertion history. The caller frees the slice, not the keys.
+fn sortedKeys(alloc: std.mem.Allocator, map: anytype) ![][]const u8 {
+    var keys: std.ArrayList([]const u8) = try .initCapacity(alloc, map.count());
+    var it = map.keyIterator();
+    while (it.next()) |key| keys.appendAssumeCapacity(key.*);
+    sort_strings.sort(keys.items);
+    return keys.items;
+}
 
 // --- Handlers ---
 
@@ -636,19 +588,9 @@ pub fn handleSensorList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const ctx: *SensorCtx = @ptrCast(@alignCast(ctx_ptr));
     const extended = (try webreq.optional(bool, params, "extended")) orelse false;
     var sensors_obj: std.json.ObjectMap = .empty;
-    // Sorted ids: identical replay must serialize identically regardless of
-    // registration order history (DST).
-    var ids: std.ArrayList([]const u8) = .empty;
-    defer ids.deinit(alloc);
-    {
-        var kit = ctx.sensors.keyIterator();
-        while (kit.next()) |k| try ids.append(alloc, k.*);
-    }
-    sort_strings.sort(ids.items);
-    for (ids.items) |id| {
-        const info = try ctx.sensors.getPtr(id).?.getSensorInfoExtended(alloc, extended);
-        try sensors_obj.put(alloc, id, info);
-    }
+    const ids = try sortedKeys(alloc, ctx.sensors);
+    defer alloc.free(ids);
+    for (ids) |id| try sensors_obj.put(alloc, id, try ctx.sensors.getPtr(id).?.getSensorInfoExtended(alloc, extended));
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "sensors", .{ .object = sensors_obj });
     return .{ .object = out };
@@ -670,24 +612,14 @@ pub fn handleSensorMeasurements(ctx_ptr: *anyopaque, params: std.json.Value, all
     if (sensor_name.len > 0) {
         const s = ctx.findSensor(sensor_name) orelse return error.InvalidParams;
         // Moonraker wraps the result under the sensor name (sensor.py:331).
-        const m = try s.getSensorMeasurements(alloc);
         var out: std.json.ObjectMap = .empty;
-        try out.put(alloc, sensor_name, m);
+        try out.put(alloc, sensor_name, try s.getSensorMeasurements(alloc));
         return .{ .object = out };
     }
-    // All sensors. Sorted ids for byte-for-byte replay (DST).
     var out: std.json.ObjectMap = .empty;
-    var ids: std.ArrayList([]const u8) = .empty;
-    defer ids.deinit(alloc);
-    {
-        var kit = ctx.sensors.keyIterator();
-        while (kit.next()) |k| try ids.append(alloc, k.*);
-    }
-    sort_strings.sort(ids.items);
-    for (ids.items) |id| {
-        const m = try ctx.sensors.getPtr(id).?.getSensorMeasurements(alloc);
-        try out.put(alloc, id, m);
-    }
+    const ids = try sortedKeys(alloc, ctx.sensors);
+    defer alloc.free(ids);
+    for (ids) |id| try out.put(alloc, id, try ctx.sensors.getPtr(id).?.getSensorMeasurements(alloc));
     return .{ .object = out };
 }
 
