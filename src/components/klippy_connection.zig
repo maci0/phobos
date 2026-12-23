@@ -1507,12 +1507,14 @@ test "repeatPrint/notePrint: concurrent starts never tear the recent-print entry
         ctx: *KlippyCtx,
         names: []const []const u8,
         bad: *std.atomic.Value(bool),
-        fn run(self: *@This()) void {
+        fn run(self: *@This(), task_io: std.Io) void {
             var i: usize = 0;
             while (i < 2000) : (i += 1) {
                 const name = self.names[i % self.names.len];
                 self.ctx.notePrint(name);
                 if (self.ctx.repeatPrint(name)) {
+                    self.ctx.recent_print_mutex.lockUncancelable(task_io);
+                    defer self.ctx.recent_print_mutex.unlock(task_io);
                     const stored = self.ctx.recent_print[0..self.ctx.recent_print_len];
                     if (!std.unicode.utf8ValidateSlice(stored)) self.bad.store(true, .release);
                 }
@@ -1524,8 +1526,8 @@ test "repeatPrint/notePrint: concurrent starts never tear the recent-print entry
     const workers = 4;
     var ws: [workers]Worker = undefined;
     for (&ws) |*w| w.* = .{ .ctx = &ctx, .names = &names, .bad = &bad };
-    var futs: [workers]@TypeOf(io.async(Worker.run, .{&ws[0]})) = undefined;
-    for (&futs, 0..) |*f, i| f.* = try io.concurrent(Worker.run, .{&ws[i]});
+    var futs: [workers]@TypeOf(io.async(Worker.run, .{ &ws[0], io })) = undefined;
+    for (&futs, 0..) |*f, i| f.* = try io.concurrent(Worker.run, .{ &ws[i], io });
     for (&futs) |*f| f.await(io);
     try std.testing.expect(!bad.load(.acquire));
     ctx.notePrint("final.gcode");
@@ -3135,9 +3137,13 @@ test "Klippy shutdown keeps the connection, allows FIRMWARE_RESTART and disconne
     var waited: usize = 0;
     while (!ctx.isConnected() and waited < 500) : (waited += 1) try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     try std.testing.expect(ctx.isConnected());
-    try std.testing.expectEqual(State.shutdown, ctx.state);
-    try std.testing.expect(info.klippy_connected);
-    try std.testing.expectEqualStrings("shutdown", info.klippy_state);
+    {
+        nb.core.lock(io);
+        defer nb.core.unlock(io);
+        try std.testing.expectEqual(State.shutdown, ctx.state);
+        try std.testing.expect(info.klippy_connected);
+        try std.testing.expectEqualStrings("shutdown", info.klippy_state);
+    }
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -3159,7 +3165,11 @@ test "Klippy shutdown keeps the connection, allows FIRMWARE_RESTART and disconne
     while (ctx.isConnected() and waited < 1000) : (waited += 1) try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     try std.Io.sleep(io, .fromMilliseconds(2500), .awake);
     try std.testing.expectEqual(@as(u32, 1), counter.count.load(.monotonic));
-    try std.testing.expect(!info.klippy_connected);
+    {
+        nb.core.lock(io);
+        defer nb.core.unlock(io);
+        try std.testing.expect(!info.klippy_connected);
+    }
     ctx.stop(io);
 }
 
