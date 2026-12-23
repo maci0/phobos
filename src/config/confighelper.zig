@@ -540,7 +540,8 @@ fn stripInlineComment(line: []u8) []u8 {
 
 /// Paths matching `pattern` below `dir`, in the order Python sorts `Path`s: by
 /// name, one component at a time. `*` and `?` match within a component; `**/`
-/// matches any number of directories. Unreadable directories hold no match.
+/// matches any number of directories. A path is listed once. Unreadable
+/// directories hold no match.
 /// Caller frees paths and list.
 fn globExpandIo(
     alloc: std.mem.Allocator,
@@ -555,6 +556,17 @@ fn globExpandIo(
     }
     try globInto(alloc, io, dir, pattern, &result);
     std.mem.sortUnstable([]const u8, result.items, {}, pathLessThan);
+    // `**/**/x` reaches the same path in several ways.
+    var kept: usize = 0;
+    for (result.items) |path| {
+        if (kept > 0 and std.mem.eql(u8, path, result.items[kept - 1])) {
+            alloc.free(path);
+            continue;
+        }
+        result.items[kept] = path;
+        kept += 1;
+    }
+    result.shrinkRetainingCapacity(kept);
     return result;
 }
 
@@ -603,7 +615,11 @@ fn globInto(
         defer handle.close(io);
         var it = handle.iterateAssumeFirstIteration();
         while (try it.next(io)) |entry| {
-            if (if (recursive) entry.kind != .directory else !globMatch(pattern[start..end], entry.name)) continue;
+            if (recursive) {
+                // Some filesystems do not report the kind with the name.
+                const kind = if (entry.kind == .unknown) (handle.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
+                if (kind != .directory) continue;
+            } else if (!globMatch(pattern[start..end], entry.name)) continue;
             try matches.ensureUnusedCapacity(alloc, 1);
             matches.appendAssumeCapacity(try std.Io.Dir.path.join(alloc, &.{ base, entry.name }));
         }
@@ -1226,14 +1242,16 @@ test "globExpandIo: ** matches any number of directories, in path order" {
     try tmp.dir.symLink(io, "..", "m/up", .{ .is_directory = true });
     var buf: [256]u8 = undefined;
     const root = try tmp_path.path(&buf, &tmp, "");
-    var paths = try globExpandIo(std.testing.allocator, io, root, "**/*.cfg");
-    defer {
-        for (paths.items) |p| std.testing.allocator.free(p);
-        paths.deinit(std.testing.allocator);
+    for ([_][]const u8{ "**/*.cfg", "**/**/*.cfg" }) |pattern| {
+        var paths = try globExpandIo(std.testing.allocator, io, root, pattern);
+        defer {
+            for (paths.items) |p| std.testing.allocator.free(p);
+            paths.deinit(std.testing.allocator);
+        }
+        const expected = [_][]const u8{ "a.cfg", "m/b.cfg", "m/deep/c.cfg", "m.cfg", "z.cfg" };
+        try std.testing.expectEqual(expected.len, paths.items.len);
+        for (expected, paths.items) |name, path| try std.testing.expectStringEndsWith(path, name);
     }
-    const expected = [_][]const u8{ "a.cfg", "m/b.cfg", "m/deep/c.cfg", "m.cfg", "z.cfg" };
-    try std.testing.expectEqual(expected.len, paths.items.len);
-    for (expected, paths.items) |name, path| try std.testing.expectStringEndsWith(path, name);
 }
 
 test "fuzz globExpandIo: arbitrary patterns return only existing paths" {
