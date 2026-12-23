@@ -12,8 +12,8 @@ sidecar adds the Forge-X `; MD5:` header. Linked/special entries, duplicate
 selected plates, malformed archives and invalid MD5 are rejected. The archive
 and selected G-code are limited to 2 GiB and the directory to 4,096 entries.
 
-Uploads accept one file. The multipart `checksum` field is not validated;
-the archive CRC/MD5 checks above apply specifically to Forge-X 3MF conversion.
+Uploads accept one file. A multipart `checksum` field must hold the SHA-256 hex
+digest of the uploaded bytes; a mismatch answers 422 and publishes nothing.
 Multipart fields may follow the file. Staging remains private until the full
 form is valid; truncated bodies and failed conversions preserve the existing
 destination. Ordinary uploads keep the single-file staging path when the final

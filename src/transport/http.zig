@@ -1600,6 +1600,26 @@ fn fileErrResponse(alloc: std.mem.Allocator, err: anyerror) !Response {
     return errorResponse(alloc, reply.status, reply.message);
 }
 
+/// Lowercase hex SHA-256 of all of `file`.
+fn fileSha256(io: Io, file: std.Io.File) ![64]u8 {
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    var buf: [16 * 1024]u8 = undefined;
+    var offset: u64 = 0;
+    while (true) {
+        const n = try file.readPositionalAll(io, &buf, offset);
+        if (n == 0) return std.fmt.bytesToHex(hash.finalResult(), .lower);
+        hash.update(buf[0..n]);
+        offset += n;
+    }
+}
+
+/// `fileSha256` of a staged upload, whose own handle is write-only.
+fn stagedSha256(io: Io, staged: *const std.Io.File.Atomic) ![64]u8 {
+    const file = try staged.dir.openFile(io, &std.fmt.hex(staged.file_basename_hex), .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    return fileSha256(io, file);
+}
+
 /// Response for a failed `streamUntilSeparator`. A write failure is ours (a
 /// full disk, or memory for a field), never a malformed form.
 fn uploadStreamFailure(err: UploadStreamError) struct { std.http.Status, []const u8 } {
@@ -1682,6 +1702,7 @@ fn handleUploadStreaming(
     var print_requested = false;
     var file_name: ?[]const u8 = null;
     var plate_index: ?[]const u8 = null;
+    var checksum: []const u8 = "";
     var upload_parent: ?file_manager.Resolved.Parent = null;
     var staged_destination: ?file_manager.Resolved = null;
     defer if (upload_parent) |*parent| parent.close(io);
@@ -1741,6 +1762,8 @@ fn handleUploadStreaming(
                 path_field = vb.written();
             } else if (std.mem.eql(u8, n, "plateindex")) {
                 plate_index = vb.written();
+            } else if (std.mem.eql(u8, n, "checksum")) {
+                checksum = vb.written();
             } else if (std.mem.eql(u8, n, "print")) {
                 var params: std.json.ObjectMap = .empty;
                 try params.put(alloc, "print", .{ .string = vb.written() });
@@ -1763,6 +1786,17 @@ fn handleUploadStreaming(
     }
 
     const filename = file_name orelse return uploadError(req, alloc, headers, .bad_request, "No file name specified in upload form");
+    // The field may follow the file, so hash the staged copy, and only on request.
+    if (checksum.len != 0) {
+        const actual = stagedSha256(io, &staged.?) catch |err| {
+            std.log.warn("upload checksum read failed ({s})", .{@errorName(err)});
+            return uploadError(req, alloc, headers, .internal_server_error, "Read error");
+        };
+        if (!std.ascii.eqlIgnoreCase(&actual, checksum)) {
+            const message = try alloc.print("File checksum mismatch: expected {f}, calculated {s}", .{ std.ascii.hexEscape(checksum[0..@min(checksum.len, 64)], .lower), &actual });
+            return uploadError(req, alloc, headers, .unprocessable_entity, message);
+        }
+    }
     const res = file_manager.finishUpload(fctx, alloc, &staged.?, staged_destination.?, root_field orelse "gcodes", path_field orelse "", filename, plate_index) catch |err| {
         if (err == error.FileInUse or err == error.Forbidden) {
             return uploadError(req, alloc, headers, .forbidden, if (err == error.FileInUse) "File currently in use" else "Path forbidden");
@@ -3239,6 +3273,47 @@ test "upload forms with unbounded parts or part headers are refused" {
         defer alloc.free(reply);
         try std.testing.expectEqual(case.accepted, std.mem.find(u8, reply, "\"error\"") == null);
     }
+}
+
+test "upload checksum: a match publishes, a mismatch is 422 and publishes nothing" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    const good = std.fmt.bytesToHex(blk: {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("G28\n", &digest, .{});
+        break :blk digest;
+    }, .upper);
+    for ([_]struct { name: []const u8, sum: []const u8, accepted: bool }{
+        .{ .name = "good.gcode", .sum = &good, .accepted = true },
+        .{ .name = "bad.gcode", .sum = "00ff", .accepted = false },
+    }) |case| {
+        const form = try alloc.print("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{s}\"\r\n\r\nG28\n\r\n--b\r\nContent-Disposition: form-data; name=\"checksum\"\r\n\r\n{s}\r\n--b--\r\n", .{ case.name, case.sum });
+        defer alloc.free(form);
+        const reply = try ts.postJson(alloc, "/server/files/upload", form);
+        defer alloc.free(reply);
+        try std.testing.expectEqual(!case.accepted, std.mem.find(u8, reply, "\"code\":422") != null);
+        try std.testing.expectEqual(case.accepted, ts.app.file_ctx.fileExists("gcodes", case.name));
+    }
+}
+
+test "fuzz stagedSha256 matches a one-shot hash" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var bytes: [64]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const data = bytes[0..smith.valueRangeAtMostWithHash(u8, 0, bytes.len, 1)];
+            var staged = try tmp.dir.createFileAtomic(io, "f", .{ .replace = true });
+            defer staged.deinit(io);
+            try staged.file.writeStreamingAll(io, data);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+            try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), &try stagedSha256(io, &staged));
+        }
+    }.run, .{});
 }
 
 test "upload responses announce the connection close" {

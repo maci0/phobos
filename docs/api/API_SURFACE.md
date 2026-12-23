@@ -285,7 +285,7 @@ lives in those docs; this section captures the load-bearing parameters per metho
   `root`, `path`, `checksum`, `print` (auto-start). Returns item + print_started.
   - *phobos:* stages one file until the complete form and destination validate.
     `print=true` can start or queue the upload; responses report `print_started`
-    and `print_queued`. The multipart `checksum` field is not validated. See
+    and `print_queued`. A `checksum` (SHA-256) mismatch answers 422. See
     [file management](../FILE_MANAGEMENT.md) for conversion and queue settings.
 - Static download: `GET /server/files/<root>/<path>` via `FileRequestHandler`
   (registered per-root via `register_static_file_handler`). A single
