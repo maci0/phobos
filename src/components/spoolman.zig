@@ -389,7 +389,7 @@ pub const SpoolmanCtx = struct {
         }
     }
 
-    fn freeWsLocked(self: *SpoolmanCtx) void {
+    fn freeWs(self: *SpoolmanCtx) void {
         self.wsLock();
         const w = self.ws;
         self.ws = null;
@@ -404,6 +404,7 @@ pub const SpoolmanCtx = struct {
         const backoff_ms_max: u64 = 30_000;
         const host = self.ws_host orelse return;
         const io = self.io orelse return;
+        var last_error: ?anyerror = null;
         while (!self.ws_stop.isSet()) {
             // Bounded like the HTTP proxy (proxy_timeout): an unbounded
             // connect/handshake would wedge this supervisor thread past
@@ -412,12 +413,14 @@ pub const SpoolmanCtx = struct {
             const w = ws_client_mod.WsClient.connectBounded(self.gpa, io, ws_timeout, host, self.ws_port, self.ws_path.?, if (self.ws_tls) .{ .host = host } else null) catch |err| {
                 if (self.ws_stop.isSet()) break;
                 // An unreachable server logs once, not on every retry.
-                if (last_error != err) std.log.warn("Spoolman websocket connect to {s}:{d} failed, will reconnect: {}", .{ host, self.ws_port, err });
+                if (last_error == null or last_error.? != err) std.log.warn("Spoolman websocket connect to {s}:{d} failed, will reconnect: {}", .{ host, self.ws_port, err });
                 last_error = err;
                 if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
                 backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
                 continue;
             };
+            last_error = null;
+            const connected_at = std.Io.Clock.Timestamp.now(io, .awake);
             self.wsLock();
             self.ws = w;
             self.wsUnlock();
@@ -428,7 +431,6 @@ pub const SpoolmanCtx = struct {
             self.check_spool_pending.store(true, .release);
             self.report_wake.set(io);
             self.emitStatus(false);
-            backoff_ms = 500;
 
             while (!self.ws_stop.isSet()) {
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -442,7 +444,7 @@ pub const SpoolmanCtx = struct {
 
             self.ws_connected.store(false, .release);
             self.emitStatus(false);
-            self.freeWsLocked();
+            self.freeWs();
             if (self.ws_stop.isSet()) break;
             // A server that accepts and drops at once must not be dialed in a tight loop.
             if (connected_at.untilNow(io).raw.toMilliseconds() >= backoff_ms_max) backoff_ms = 500;
@@ -1285,6 +1287,65 @@ test "spoolman WS supervisor: connects, receives a deletion push, shuts down cle
     sf.await(io);
     try testing.expect(!ctx.connected());
     try testing.expect(ctx.ws_thread == null);
+}
+
+test "a server that drops accepted sockets is dialed ever more slowly" {
+    const alloc = std.heap.smp_allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var ip = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try ip.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var mem = MemStore.init(alloc);
+    defer mem.deinit();
+    var core = Core.init();
+    var conns = connections_mod.Connections.init(alloc, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try SpoolmanCtx.init(alloc, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    var url_buf: [64]u8 = undefined;
+    try ctx.setServerUrl(try std.mem.print(&url_buf, "http://127.0.0.1:{d}", .{server.socket.address.getPort()}));
+    ctx.io = io;
+    const Timestamp = std.Io.Clock.Timestamp;
+    const Peer = struct {
+        fn run(aio: std.Io, s: *std.Io.net.Server, c: *SpoolmanCtx, dialed: *[3]Timestamp) !void {
+            var count: usize = 0;
+            while (true) {
+                const stream = try s.accept(aio);
+                defer stream.close(aio);
+                const at: Timestamp = .now(aio, .awake);
+                var rbuf: [2048]u8 = undefined;
+                var wbuf: [512]u8 = undefined;
+                var reader = stream.reader(aio, &rbuf);
+                var writer = stream.writer(aio, &wbuf);
+                var http = std.http.Server.init(&reader.interface, &writer.interface);
+                var request = try http.receiveHead();
+                // The reporting worker also validates the spool over plain HTTP.
+                const key = switch (request.upgradeRequested()) {
+                    .websocket => |key| key orelse return error.InvalidUpgrade,
+                    else => continue,
+                };
+                dialed[count] = at;
+                count += 1;
+                if (count == dialed.len) return;
+                _ = try request.respondWebSocket(.{ .key = key });
+                try writer.interface.flush();
+                for (0..400) |_| {
+                    if (c.connected()) break;
+                    try aio.sleep(.fromMilliseconds(5), .awake);
+                }
+            }
+        }
+    };
+    var dialed: [3]Timestamp = undefined;
+    var peer = try io.concurrent(Peer.run, .{ io, &server, &ctx, &dialed });
+    defer peer.cancel(io) catch {};
+    ctx.startWs();
+    try peer.await(io);
+    // Waits of 500 ms and then 1 s; without growth both are 500 ms.
+    try testing.expect(dialed[1].durationTo(dialed[2]).raw.toMilliseconds() >= 900);
 }
 
 test "handleStatus: returns correct shape with no active spool" {
