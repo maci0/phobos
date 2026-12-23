@@ -174,6 +174,15 @@ fn isCredentialOption(name: []const u8) bool {
     return false;
 }
 
+/// Whether URL `authority` has no userinfo to judge or ends in a port number.
+fn hasValidPort(authority: []const u8) bool {
+    if (std.mem.findScalar(u8, authority, '@') != null) return true;
+    const host_end = if (std.mem.startsWith(u8, authority, "[")) std.mem.findScalar(u8, authority, ']') orelse 0 else 0;
+    const colon = std.mem.findScalarPos(u8, authority, host_end, ':') orelse return true;
+    _ = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return false;
+    return true;
+}
+
 /// Replace credentials in URL userinfo and credential query values (power
 /// `on_url`, device URLs with `?password=`) with `********`. Everything else is
 /// kept as it is. Caller owns the result.
@@ -183,11 +192,15 @@ fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
     var rest = val;
     if (std.mem.find(u8, rest, "://")) |scheme_end| {
         const after = rest[scheme_end + 3 ..];
-        const authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
+        var authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
+        // `user:p/ss@host`: what precedes the '/' has no valid port, so it is a
+        // password with an unescaped delimiter. No client accepts such a URL,
+        // but the config still shows it.
+        if (!hasValidPort(after[0..authority_end])) authority_end = after.len;
         // A password may hold an unescaped '@'; the host follows the last one.
         if (std.mem.findScalarLast(u8, after[0..authority_end], '@')) |at| {
-            try out.print(alloc, "{s}********{s}", .{ rest[0 .. scheme_end + 3], after[at..authority_end] });
-            rest = after[authority_end..];
+            try out.print(alloc, "{s}********", .{rest[0 .. scheme_end + 3]});
+            rest = after[at..];
         }
     }
     const query_start = if (std.mem.findScalar(u8, rest, '?')) |q| q + 1 else rest.len;
@@ -581,6 +594,10 @@ test "isCredentialOption: compound and URL-embedded credentials redact" {
     try std.testing.expectEqualStrings("http://********@host/", try scrubUrlCredential(a, "http://user:p@ss@host/"));
     try std.testing.expectEqualStrings("http://host/?access_token=********&auth=********&username=me", try scrubUrlCredential(a, "http://host/?access_token=abc&auth=def&username=me"));
     try std.testing.expectEqualStrings("http://host/path", try scrubUrlCredential(a, "http://host/path"));
+    for ([_][]const u8{ "http://user:p/ss@host", "http://user:p?ss@host", "http://user:p#ss@host", "http://user:/pass@host", "http://user:99999/pass@host" }) |url|
+        try std.testing.expectEqualStrings("http://********@host", try scrubUrlCredential(a, url));
+    for ([_][]const u8{ "http://host/a@2x.png", "http://host:8080/a@2x.png", "http://[fe80::1]/a@2x.png", "http://[::1]:80/?to=a@b" }) |url|
+        try std.testing.expectEqualStrings(url, try scrubUrlCredential(a, url));
 }
 
 test "fuzz scrubUrlCredential: no part of a password or token survives" {
@@ -595,6 +612,21 @@ test "fuzz scrubUrlCredential: no part of a password or token survives" {
             const secret = try a.print("{s}S3CRET{s}", .{ around[0..4], around[4..] });
             const url = try a.print("http://user:{s}@host/path?x=1&api_token={s}&y=2", .{ secret, secret });
             try std.testing.expectEqualStrings("http://********@host/path?x=1&api_token=********&y=2", try scrubUrlCredential(a, url));
+        }
+    }.run, .{});
+}
+
+test "fuzz scrubUrlCredential: a password with unescaped delimiters is redacted whole" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const alphabet = "/?#x:";
+            var noise: [8]u8 = undefined;
+            for (&noise, 0..) |*c, i| c.* = alphabet[smith.valueRangeAtMostWithHash(u8, 0, alphabet.len - 1, @intCast(i))];
+            const url = try a.print("http://user:{s}S3CRET{s}@host/path?x=1&token=S3CRET", .{ noise[0..4], noise[4..] });
+            try std.testing.expectEqualStrings("http://********@host/path?x=1&token=********", try scrubUrlCredential(a, url));
         }
     }.run, .{});
 }
