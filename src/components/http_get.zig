@@ -790,20 +790,27 @@ test "receiveHeadKeepingTls follows http hops up to the limit" {
 
 test "a body shorter than its Content-Length is an error" {
     const Fetch = struct {
-        fn stream(io: Io, url: []const u8, _: Io.File) !usize {
+        fn request(io: Io, method: http.Method, url: []const u8) !usize {
             var client: http.Client = .{ .allocator = std.heap.smp_allocator, .io = io };
             defer client.deinit();
             var buf: [16]u8 = undefined;
             var writer: Io.Writer = .fixed(&buf);
-            _ = try requestToWriter(&client, .GET, url, null, &.{}, &writer);
+            _ = try requestToWriter(&client, method, url, null, &.{}, &writer);
             return writer.end;
         }
-        fn conditional(io: Io, url: []const u8, _: Io.File) !usize {
+        fn stream(io: Io, url: []const u8, _: Io.File) anyerror!usize {
+            return request(io, .GET, url);
+        }
+        /// The length in an answer to HEAD is that of the body GET would get.
+        fn head(io: Io, url: []const u8, _: Io.File) anyerror!usize {
+            return request(io, .HEAD, url);
+        }
+        fn conditional(io: Io, url: []const u8, _: Io.File) anyerror!usize {
             var result = try getConditional(testing.allocator, io, url, null);
             defer result.deinit(testing.allocator);
             return result.body.len;
         }
-        fn download(io: Io, url: []const u8, file: Io.File) !usize {
+        fn download(io: Io, url: []const u8, file: Io.File) anyerror!usize {
             return downloadToFile(io, std.heap.smp_allocator, url, file, .{ .max_bytes = 16, .sync = false, .keep_tls = false });
         }
     };
@@ -819,7 +826,7 @@ test "a body shorter than its Content-Length is an error" {
         .{ "HTTP/1.1 200 OK\r\n\r\nhello", 5 },
         .{ "HTTP/1.1 204 No Content\r\nContent-Length: 6\r\n\r\n", 0 },
     }) |case| {
-        inline for (.{ Fetch.stream, Fetch.conditional, Fetch.download }) |fetch| {
+        inline for (.{ Fetch.stream, Fetch.conditional, Fetch.download, Fetch.head }) |fetch| {
             var bound = try EtagServer.bind(io);
             defer bound.deinit();
             var server: RedirectServer = .{ .server = &bound, .replies = &.{case[0]} };
@@ -828,7 +835,8 @@ test "a body shorter than its Content-Length is an error" {
             var url_buf: [96]u8 = undefined;
             const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{bound.port()});
             const limit: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
-            try testing.expectEqual(case[1], @as(anyerror!usize, @import("../util/bounded.zig").run(io, limit, fetch, .{ io, url, file })));
+            const expected: anyerror!usize = if (fetch == Fetch.head) 0 else case[1];
+            try testing.expectEqual(expected, @as(anyerror!usize, @import("../util/bounded.zig").run(io, limit, fetch, .{ io, url, file })));
         }
     }
 }
