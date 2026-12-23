@@ -311,11 +311,45 @@ fn copyPersistent(io: Io, alloc: Allocator, source: Dir, target: Dir, path: []co
     }
 }
 
+const stage_prefix = ".phobos-update-";
+const stage_random = 12;
+
+fn isStageName(name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, stage_prefix)) return false;
+    const suffix = name[stage_prefix.len..];
+    if (suffix.len != 2 * stage_random) return false;
+    for (suffix) |ch| if (!std.ascii.isHex(ch)) return false;
+    return true;
+}
+
+/// Remove staging directories that a crash or power loss left in `parent`.
+/// One that holds a displaced install is the only copy of it and stays.
+/// The caller serializes installs, so no live staging directory is present.
+fn sweepStages(io: Io, parent: Dir) !void {
+    const listing = try parent.openDir(io, ".", .{ .iterate = true });
+    defer listing.close(io);
+    var entries = listing.iterate();
+    while (try entries.next(io)) |entry| {
+        if (!isStageName(entry.name)) continue;
+        const displaced = blk: {
+            const stage = listing.openDir(io, entry.name, .{ .follow_symlinks = false }) catch break :blk true;
+            defer stage.close(io);
+            for ([_][]const u8{ "previous", "current" }) |name| {
+                if (stage.statFile(io, name, .{ .follow_symlinks = false })) |_| {
+                    break :blk true;
+                } else |err| if (err != error.FileNotFound) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!displaced) try listing.deleteTree(io, entry.name);
+    }
+}
+
 fn temporary(io: Io, parent: Dir, name_buffer: []u8) ![]const u8 {
     for (0..8) |_| {
-        var random: [12]u8 = undefined;
+        var random: [stage_random]u8 = undefined;
         try io.randomSecure(&random);
-        const name = try std.mem.print(name_buffer, ".phobos-update-{x}", .{random});
+        const name = try std.mem.print(name_buffer, stage_prefix ++ "{x}", .{random});
         parent.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return err,
@@ -334,6 +368,8 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
     if (target.read(alloc, io, src)) |old| {
         if (!recover and std.mem.eql(u8, std.mem.trimStart(u8, old.version, "v"), std.mem.trimStart(u8, release.version, "v"))) return false;
     } else |err| if (!recover or err == error.GitDirectory) return err;
+    sweepStages(io, target.parent) catch |err|
+        std.log.warn("cannot remove old update staging: {s}", .{@errorName(err)});
     var name_buffer: [96]u8 = undefined;
     const stage_name = try temporary(io, target.parent, &name_buffer);
     var cleanup = true;
@@ -600,6 +636,40 @@ test "web ZIP install preserves settings executable modes and both rollback vers
     try testing.expectEqualStrings("1.0", (try target.read(alloc, io, source)).version);
     try rollback(alloc, io, target, source);
     try testing.expectEqualStrings("2.0", (try target.read(alloc, io, source)).version);
+}
+
+test "an abandoned staging directory is removed unless it holds a displaced install" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const io = testing.io;
+    const partial = stage_prefix ++ "00112233445566778899aabb";
+    const previous = stage_prefix ++ "10112233445566778899aabb";
+    const current = stage_prefix ++ "20112233445566778899aabb";
+    const linked = stage_prefix ++ "30112233445566778899aabb";
+    for ([_][]const u8{ partial ++ "/new", previous ++ "/previous", current ++ "/current", stage_prefix ++ "notes", "client/new" }) |path|
+        try temp.dir.createDirPath(io, path);
+    try temp.dir.writeFile(io, .{ .sub_path = partial ++ "/release.zip", .data = "partial" });
+    try temp.dir.symLink(io, "client", linked, .{ .is_directory = true });
+    try sweepStages(io, temp.dir);
+    try testing.expectError(error.FileNotFound, temp.dir.access(io, partial, .{}));
+    for ([_][]const u8{ previous ++ "/previous", current ++ "/current", stage_prefix ++ "notes", linked, "client/new" }) |path|
+        try temp.dir.access(io, path, .{});
+}
+
+test "fuzz staging names accept only generated directories" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var random: [stage_random]u8 = undefined;
+            smith.bytesWithHash(&random, 0);
+            var buffer: [96]u8 = undefined;
+            const name = try std.mem.print(&buffer, stage_prefix ++ "{x}", .{random});
+            try testing.expect(isStageName(name));
+            try testing.expect(!isStageName(name[0 .. name.len - 1]));
+            try testing.expect(!isStageName(name[1..]));
+            buffer[stage_prefix.len + random[0] % (2 * stage_random)] = '/';
+            try testing.expect(!isStageName(name));
+        }
+    }.run, .{});
 }
 
 test "recover reinstalls over an invalid install but refuses a git checkout" {

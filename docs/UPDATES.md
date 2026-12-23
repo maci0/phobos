@@ -100,6 +100,8 @@ failure leaves the installed version and backup available and returns an error.
 This is a directory replacement with a brief rename gap, not a filesystem
 transaction across power loss. An unrecoverable rename failure retains the
 private staging directory for repair rather than deleting an original copy.
+The next install removes `.phobos-update-*` staging directories that a crash left
+behind, except one that holds a displaced install.
 
 Automated download, extraction, install, rollback and service tests use loopback
 HTTP, owned temporary directories, temporary Git repositories, or injected callbacks.
