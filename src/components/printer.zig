@@ -39,6 +39,7 @@
 const std = @import("std");
 const registry = @import("../server/registry.zig");
 const confighelper = @import("../config/confighelper.zig");
+const webreq = @import("../json/params.zig");
 
 const Registry = registry.Registry;
 const RequestType = registry.RequestType;
@@ -261,13 +262,7 @@ const proxy_specs = [_]ProxySpec{
 pub fn handlePrintStart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
     const k = self.klippy orelse return error.KlippyDisconnected;
-    const filename: []const u8 = if (params == .object)
-        if (params.object.get("filename")) |v|
-            if (v == .string) v.string else ""
-        else
-            ""
-    else
-        "";
+    const filename = (try webreq.optional([]const u8, params, "filename")) orelse return error.MissingFilename;
     const printable = try self.print_config.printFilename(alloc, filename);
     defer if (printable.ptr != filename.ptr) alloc.free(printable);
     // The upload already started this file. Orca sends the name again and
@@ -540,6 +535,26 @@ test "handlePrintStart: filename sanitization strips leading slash and escapes q
     // Quote escaping: "test\"file.gcode" → "test\\\"file.gcode"
     const p = try std.json.parseFromSlice(std.json.Value, a, "{\"filename\":\"/test\\\"file.gcode\"}", .{});
     try testing.expectError(error.KlippyDisconnected, handlePrintStart(@ptrCast(&ctx), p.value, a));
+}
+
+test "handlePrintStart requires a filename" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var k = KlippyCtx{ .gpa = testing.allocator, .bus = undefined, .uds_path = "" };
+    k.connected.store(true, .release);
+    var ctx = PrinterCtx{ .klippy = &k };
+    const Case = struct { []const u8, anyerror };
+    for ([_]Case{
+        .{ "null", error.MissingFilename },
+        .{ "{}", error.MissingFilename },
+        .{ "{\"filename\":null}", error.InvalidParams },
+        .{ "{\"filename\":7}", error.InvalidParams },
+        .{ "{\"filename\":\"a.gcode\"}", error.KlippyDisconnected },
+    }) |case| {
+        const params = try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{});
+        try testing.expectError(case[1], handlePrintStart(@ptrCast(&ctx), params, a));
+    }
 }
 
 test "handleEmergencyStop: returns KlippyDisconnected without klippy" {

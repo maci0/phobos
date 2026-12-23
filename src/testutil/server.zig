@@ -2433,7 +2433,7 @@ test "printer: every print/restart endpoint returns Klippy Host not connected" {
         "/printer/firmware_restart",
     };
     for (paths) |path| {
-        const body = try ts.postJson(alloc, path, "{}");
+        const body = try ts.postJson(alloc, path, "{\"filename\":\"part.gcode\"}");
         defer alloc.free(body);
         const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
         defer p.deinit();
