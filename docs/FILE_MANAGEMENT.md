@@ -79,7 +79,9 @@ loaded-file guard under Core after streaming, before the new data is visible.
 The daemon starts native inotify observation by default. Set
 `file_system_observer: none` to use API mutation notifications only. External
 creates, writes, renames and deletes emit file-list changes and invalidate
-metadata. Writes and atomic replacements coalesce before notification; `.thumbs`,
+metadata. In read-only roots a written file is reported when its writer closes
+it, so an open log does not wake the server. Writes and atomic replacements
+coalesce before notification; `.thumbs`,
 `.git` and configured excludes do not produce events. Watch state is bounded to
 512 directories, 128 pending changes and 128 KiB of names. After a queue
 overflow, a full pending table or an externally replaced root, the watches are

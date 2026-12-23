@@ -23,8 +23,9 @@ pub const max_owned_path_bytes = 128 * 1024;
 const read_buffer_bytes = 16 * 1024;
 pub const bundle_ms = 250;
 const move_ms = 1000;
-const watch_flags = linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVED_FROM |
-    linux.IN.MOVED_TO | linux.IN.MODIFY | linux.IN.CLOSE_WRITE | linux.IN.ONLYDIR | linux.IN.DELETE_SELF | linux.IN.MOVE_SELF;
+// MASK_ADD keeps the events a directory shared by two roots already reports.
+const watch_flags = linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVED_FROM | linux.IN.MOVED_TO |
+    linux.IN.CLOSE_WRITE | linux.IN.ONLYDIR | linux.IN.MASK_ADD | linux.IN.DELETE_SELF | linux.IN.MOVE_SELF;
 
 // Zig 0.17 has no Io watch operation; only watch setup uses the Linux adapter.
 const Native = struct {
@@ -34,10 +35,12 @@ const Native = struct {
         return .{ .handle = @intCast(rc), .flags = .{ .nonblocking = false } };
     }
 
-    fn add(file: Io.File, dir: Dir) !i32 {
+    /// Log files stay open and grow while a printer idles, so read-only roots
+    /// report a file when its writer closes it, not on every write.
+    fn add(file: Io.File, dir: Dir, report_writes: bool) !i32 {
         var path_buffer: [64]u8 = undefined;
         const path = try std.mem.printSentinel(&path_buffer, "/proc/self/fd/{d}", .{dir.handle}, 0);
-        const rc = linux.inotify_add_watch(file.handle, path, watch_flags);
+        const rc = linux.inotify_add_watch(file.handle, path, if (report_writes) watch_flags | linux.IN.MODIFY else watch_flags);
         if (linux.errno(rc) != .SUCCESS) return error.WatchFailed;
         return @intCast(rc);
     }
@@ -218,7 +221,7 @@ pub const Observer = struct {
         if (self.watch_count == max_watches) return error.ObserverWatchLimit;
         const owned = try self.ownPath(path);
         errdefer self.freePath(owned);
-        const wd = try Native.add(self.file, dir);
+        const wd = try Native.add(self.file, dir, self.host.root_at(self.host.ctx, root).full_access);
         // Inode aliases share one watch and report its first registered path.
         for (self.watches[0..self.watch_count]) |watch| if (watch.wd == wd) {
             self.freePath(owned);
@@ -407,7 +410,7 @@ pub const Observer = struct {
         } else if (!is_dir and event.mask & linux.IN.MODIFY != 0) {
             try self.queue(.modify_file, watch.root, path, false, null);
         } else if (!is_dir and event.mask & linux.IN.CLOSE_WRITE != 0) {
-            if (self.findPending(watch.root, path) != null)
+            if (self.findPending(watch.root, path) != null or !self.host.root_at(self.host.ctx, watch.root).full_access)
                 try self.queue(.modify_file, watch.root, path, true, null);
         }
     }

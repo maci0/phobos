@@ -4586,6 +4586,37 @@ test "file observer: daemon worker cancels an idle native read" {
     try testing.expect(file_observer.now(ts.io) - start < 1000);
 }
 
+test "file observer: appends to an open read-only file wake nobody until it closes" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "logs");
+    const log = try tmp.dir.createFile(io, "logs/klippy.log", .{});
+    var open = true;
+    defer if (open) log.close(io);
+    const path = try tmp.dir.realPathFileAlloc(io, "logs", testing.allocator);
+    defer testing.allocator.free(path);
+    const roots = [_]file_roots.Root{.{ .name = "logs", .path = path, .full_access = false }};
+    var ctx: FileCtx = .{ .gpa = testing.allocator, .roots = &roots, .bus = null, .io = io };
+    defer ctx.deinit();
+    const observer = try testing.allocator.create(file_observer.Observer);
+    defer testing.allocator.destroy(observer);
+    try observer.init(ctx.observerHost());
+    defer observer.deinit();
+    observer.active.store(true, .release);
+    var buffer: [4096]u8 = undefined;
+    try log.writeStreamingAll(io, "Stats 1.0\n");
+    const soon: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
+    try testing.expectError(error.Timeout, io.operateTimeout(.{ .file_read_streaming = .{ .file = observer.file, .data = &.{&buffer} } }, soon));
+    log.close(io);
+    open = false;
+    const count = try observer.file.readStreaming(io, &.{&buffer});
+    try observer.consume(buffer[0..count]);
+    try testing.expectEqual(@as(usize, 1), observer.pending_count);
+    try testing.expectEqual(file_observer.Action.modify_file, observer.pending[0].action);
+    try testing.expectEqualStrings("klippy.log", observer.pending[0].path);
+}
+
 test "file observer: a renamed open file notifies after its completed write" {
     const TestServer = @import("../testutil/server.zig").TestServer;
     const ws = @import("../testutil/ws_client.zig");
