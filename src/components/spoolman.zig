@@ -1,4 +1,4 @@
-//! server.spoolman.* API component — Moonraker-compatible spoolman integration.
+//! server.spoolman.* API component: Moonraker-compatible spoolman integration.
 //!
 //! Matches the endpoints registered in
 //! `vendor/moonraker/moonraker/components/spoolman.py` (SpoolManager):
@@ -538,7 +538,7 @@ pub const SpoolmanCtx = struct {
     fn claimReportsLocked(self: *SpoolmanCtx, batch: *[max_pending_spools]ReportClaim) usize {
         // Ascending spool-id order, not insertion order: with the batch
         // capped at max_pending_spools, insertion order decides which
-        // reports claim first when the map is full — that must replay
+        // reports claim first when the map is full: that must replay
         // identically from the seed. Keys are copied out because claiming
         // mutates values (tokens) while the iterator is live.
         var ids: [max_pending_spools]i64 = undefined;
@@ -845,7 +845,7 @@ pub fn handleStatus(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator
 pub fn handleSpoolId(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *SpoolmanCtx = @ptrCast(@alignCast(ctx));
     // GET returns the active spool; POST sets it. Dispatch on the transport's
-    // injected `_method`, NOT on whether `spool_id` is present — otherwise a GET
+    // injected `_method`, NOT on whether `spool_id` is present: otherwise a GET
     // with `?spool_id=5` would mutate state (unsafe method).
     const is_post = switch (params) {
         .object => |obj| if (obj.get("_method")) |m| (m == .string and std.mem.eql(u8, m.string, "POST")) else false,
@@ -1100,14 +1100,14 @@ fn extractSpoolmanMessage(alloc: std.mem.Allocator, body: []const u8) ?[]const u
 pub fn registerSpoolman(reg: *Registry, ctx: *SpoolmanCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    // /server/spoolman/spool_id — GET+POST → multi-verb names
+    // /server/spoolman/spool_id: GET and POST, so multi-verb names
     try reg.registerEndpoint(
         .{ .path = "/server/spoolman/spool_id", .methods = &.{ .GET, .POST } },
         c,
         handleSpoolId,
     );
 
-    // /server/spoolman/proxy — POST only → "server.spoolman.proxy". Off Core:
+    // /server/spoolman/proxy: POST only, "server.spoolman.proxy". Off Core:
     // the HTTP round trip blocks, and the handler reads only config set before
     // serving plus the atomic WebSocket state.
     try reg.registerEndpoint(
@@ -1116,7 +1116,7 @@ pub fn registerSpoolman(reg: *Registry, ctx: *SpoolmanCtx) !void {
         handleProxy,
     );
 
-    // /server/spoolman/status — GET only → "server.spoolman.status"
+    // /server/spoolman/status: GET only, "server.spoolman.status"
     try reg.registerEndpoint(
         .{ .path = "/server/spoolman/status", .methods = &.{.GET} },
         c,

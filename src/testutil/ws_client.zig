@@ -971,8 +971,8 @@ test "WS: response and notifications never interleave (each frame is intact vali
     const notif_count = 40;
 
     // Fire a burst of notifications concurrently from a separate task while we
-    // issue a request on the read loop. Every frame the client reads — whether a
-    // notification or the request response — must be a complete, valid JSON-RPC
+    // issue a request on the read loop. Every frame the client reads, whether a
+    // notification or the request response, must be a complete, valid JSON-RPC
     // object; if writes interleaved, JSON parsing would fail.
     var ectx = EmitterCtx{ .ts = ts, .n = notif_count, .alloc = alloc };
     var fut = try ts.io.concurrent(emitterTask, .{&ectx});
@@ -1142,7 +1142,7 @@ test "WS: power device action=on emits notify_power_changed" {
     const ts = try TestServer.init(alloc);
     defer ts.stop();
 
-    // Add a device — no config loading in tests.
+    // Add a device: no config loading in tests.
     try ts.app.power_ctx.addDevice(.{ .name = "test_psu", .type_str = "gpio", .state = "off" });
 
     var c = try connect(ts, alloc);

@@ -1,4 +1,4 @@
-//! machine.wled.* API component — Moonraker-compatible WLED neopixel control.
+//! machine.wled.* API component: Moonraker-compatible WLED neopixel control.
 //!
 //! Mirrors the endpoints registered in
 //! `vendor/moonraker/moonraker/components/wled.py`:
@@ -377,7 +377,7 @@ pub const WledCtx = struct {
     /// a zero-length chain has no pixel 1 for whole-chain sends. `timeout`
     /// must be positive too: a zero deadline would expire before the first
     /// device I/O completes. `initial_preset` is -1 (no preset) or a preset
-    /// id >= 0 — the sentinel space the rest of the strip state uses — and
+    /// id >= 0 (the sentinel space the rest of the strip state uses), and
     /// every initial color channel must be finite, since a NaN/inf channel
     /// has no byte form and would silently become 0 on the first send.
     /// A rejected replacement leaves the existing strip untouched.

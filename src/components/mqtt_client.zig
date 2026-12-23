@@ -20,7 +20,7 @@ pub const TlsOpts = tls_transport.Options;
 const TlsState = tls_transport.State;
 
 /// Callback invoked for each inbound application PUBLISH. `topic`/`payload`
-/// borrow client-owned memory valid only for the duration of the call — copy if
+/// borrow client-owned memory valid only for the duration of the call: copy if
 /// they must outlive it.
 pub const PublishHandler = *const fn (ctx: *anyopaque, topic: []const u8, payload: []const u8) void;
 
@@ -239,7 +239,7 @@ pub const MqttClient = struct {
             t.net_writer.io = io;
             try t.client.writer.writeAll(bytes);
             // tls flush encrypts pending plaintext into the underlying (net)
-            // writer's buffer but does NOT flush that to the socket — do both.
+            // writer's buffer but does NOT flush that to the socket: do both.
             try tls_transport.flush(t);
             return;
         }
@@ -534,7 +534,7 @@ pub const MqttClient = struct {
 };
 
 // ===========================================================================
-// Tests — exercised against an in-file minimal broker double.
+// Tests, exercised against an in-file minimal broker double.
 // ===========================================================================
 
 const testing = std.testing;

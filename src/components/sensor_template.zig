@@ -801,7 +801,7 @@ const Parser = struct {
         if (std.mem.eql(u8, name, "none") or std.mem.eql(u8, name, "None")) return .null;
         if (std.mem.eql(u8, name, "true") or std.mem.eql(u8, name, "True")) return .{ .bool = true };
         if (std.mem.eql(u8, name, "false") or std.mem.eql(u8, name, "False")) return .{ .bool = false };
-        // Jinja: an undefined name is the special "undefined" value — it renders
+        // Jinja: an undefined name is the special "undefined" value: it renders
         // empty, `is defined` is false, and `|default(x)` rescues it. Only
         // *operations* on it (member/index/arithmetic) error.
         return self.ctx.vars.get(name) orelse missing_value;

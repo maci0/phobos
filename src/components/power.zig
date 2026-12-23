@@ -1,4 +1,4 @@
-//! machine.device_power.* API component — Moonraker-compatible power device control.
+//! machine.device_power.* API component: Moonraker-compatible power device control.
 //!
 //! Mirrors the endpoints registered in
 //! `vendor/moonraker/moonraker/components/power.py`:
@@ -28,7 +28,7 @@
 //! `"No valid device named <x>"` message.
 //!
 //! NOTIFICATIONS. State changes emit `notify_power_changed` with the per-device
-//! info payload via `bus.emitLocked` — handlers run under the held Core lock.
+//! info payload via `bus.emitLocked`: handlers run under the held Core lock.
 
 const native = @import("power_driver.zig");
 const std = @import("std");
@@ -154,7 +154,7 @@ fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http
                 // request / auth / not found): re-sending cannot double-apply.
                 // 5xx may be raised after the device applied the request and
                 // then failed, so it stays ambiguous for non-idempotent
-                // methods — `error.HttpStatus` (not `HttpStatusBeforeEffect`).
+                // methods: `error.HttpStatus` (not `HttpStatusBeforeEffect`).
                 if (status.class() == .client_error) return error.HttpStatusBeforeEffect;
                 return error.HttpStatus;
             }
@@ -998,7 +998,7 @@ pub const PowerCtx = struct {
     /// `locked_while_printing` rule for moves between the driven states
     /// ("on"/"off"): a locked device mid-print cannot be recorded as
     /// switched through this entry point. Moves into the reported states
-    /// ("init"/"error") and same-state writes stay unrestricted — they
+    /// ("init"/"error") and same-state writes stay unrestricted: they
     /// record what the device reported and never drive it. Callers that
     /// already enforced the lock inside a driven operation keep using
     /// `setStateForced` so a trusted `force` request is not re-rejected.
@@ -1020,7 +1020,7 @@ pub const PowerCtx = struct {
     /// `applyInitialStates` acts on); a rejected replacement leaves the
     /// existing device untouched. Timer fields obey the same rules
     /// `configure` enforces via `configFloat`: finite, shutdown delay
-    /// >= 0, restart delay and timer > 0 — otherwise scheduled
+    /// >= 0, restart delay and timer > 0. Otherwise scheduled
     /// off/restart deadlines fire at once, never, or never compare.
     pub fn addDevice(self: *PowerCtx, opts: Device) !void {
         if (!validState(opts.state)) return error.InvalidParams;
@@ -1278,7 +1278,7 @@ pub fn buildDeviceInfo(alloc: std.mem.Allocator, dev: *const Device) !std.json.V
 // --- Notification ---
 
 /// Emit `notify_power_changed` with the device info payload.
-/// Uses emitLocked — handlers run under the held Core lock.
+/// Uses emitLocked: handlers run under the held Core lock.
 fn emitPowerChanged(ctx: *PowerCtx, alloc: std.mem.Allocator, dev: *const Device) void {
     const bus = ctx.bus orelse return;
     const io = ctx.io orelse return;
@@ -1432,7 +1432,7 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         return error.NotFound;
     };
     // GET = status query; POST applies `action` (on/off/toggle). Key on the
-    // transport's injected `_method`, NOT on whether `action` is present —
+    // transport's injected `_method`, NOT on whether `action` is present:
     // otherwise `GET ...?action=on` would power the device on (unsafe method).
     const is_post = if ((try webreq.optional([]const u8, params, "_method"))) |m| std.mem.eql(u8, m, "POST") else false;
     const action: []const u8 = if (is_post) blk: {
@@ -1845,7 +1845,7 @@ test "handleSingleDevice: GET returns current status" {
     try testing.expectEqualStrings("off", v.object.get("psu").?.string);
 }
 
-// ---- handleSingleDevice (POST semantics — action param) ----
+// ---- handleSingleDevice (POST semantics, action param) ----
 
 test "handleSingleDevice: POST action=on changes state" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1977,7 +1977,7 @@ test "handleSingleDevice: locked_while_printing allows operations when not print
     var ctx = testCtx(a);
     defer ctx.deinit();
     try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .locked_while_printing = true }); // locked_while_printing=true
-    // printing_active defaults to false — lock not enforced.
+    // printing_active defaults to false: lock not enforced.
     const v = try handleSingleDevice(@ptrCast(&ctx), try objParams(a, "{\"device\":\"psu\",\"action\":\"on\",\"_method\":\"POST\"}"), a);
     try testing.expectEqualStrings("on", v.object.get("psu").?.string);
 }

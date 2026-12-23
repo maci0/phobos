@@ -59,7 +59,7 @@ const max_timestamp_history = 20;
 const max_subscribe_waiters = 16;
 /// Bounded keyed-publish replay ledger (128 logical operations, same
 /// retention ceiling as job_queue/power/file ledgers): a replay after
-/// eviction publishes again. Fingerprints only — no request-owned copy.
+/// eviction publishes again. Fingerprints only, no request-owned copy.
 const max_publish_replays = 128;
 const max_permanent_topics = 128;
 const max_permanent_topic_bytes = 64 * 1024;
