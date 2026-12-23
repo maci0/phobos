@@ -75,54 +75,15 @@ pub fn deriveMethodName(
 ) error{NameTooLong}![]const u8 {
     // Moonraker strips the leading '/' then replaces '/' with '.'.
     // "/" is the root endpoint and maps to ".".
-    if (std.mem.eql(u8, path, "/")) {
-        if (buf.len < 1) return error.NameTooLong;
-        buf[0] = '.';
-        return buf[0..1];
-    }
-
-    const trimmed = std.mem.trimStart(u8, path, "/");
-
-    if (!multi) {
-        return dotJoin(buf, trimmed);
-    }
-
-    // Multi-verb: prefix the final segment with the verb prefix.
-    const last_slash = std.mem.findScalarLast(u8, trimmed, '/');
-    var len: usize = 0;
-    const prefix = verb.prefix();
-
-    if (last_slash) |idx| {
-        // head = trimmed[0..idx] (with '/'→'.'), then '.', prefix, tail
-        const head = trimmed[0..idx];
-        const tail = trimmed[idx + 1 ..];
-        len = (try dotJoin(buf, head)).len;
-        len = try appendByte(buf, len, '.');
-        len = try appendStr(buf, len, prefix);
-        len = try appendStr(buf, len, tail);
-    } else {
-        len = try appendStr(buf, len, prefix);
-        len = try appendStr(buf, len, trimmed);
-    }
-    return buf[0..len];
-}
-
-fn dotJoin(buf: []u8, s: []const u8) error{NameTooLong}![]const u8 {
-    if (s.len > buf.len) return error.NameTooLong;
-    _ = std.mem.replace(u8, s, "/", ".", buf);
-    return buf[0..s.len];
-}
-
-fn appendByte(buf: []u8, len: usize, b: u8) error{NameTooLong}!usize {
-    if (len + 1 > buf.len) return error.NameTooLong;
-    buf[len] = b;
-    return len + 1;
-}
-
-fn appendStr(buf: []u8, len: usize, s: []const u8) error{NameTooLong}!usize {
-    if (len + s.len > buf.len) return error.NameTooLong;
-    @memcpy(buf[len .. len + s.len], s);
-    return len + s.len;
+    const trimmed = if (std.mem.eql(u8, path, "/")) path else std.mem.trimStart(u8, path, "/");
+    // Multi-verb: the final segment gets the verb prefix.
+    const prefix, const tail_start = if (multi)
+        .{ verb.prefix(), if (std.mem.findScalarLast(u8, trimmed, '/')) |slash| slash + 1 else 0 }
+    else
+        .{ "", 0 };
+    const name = std.mem.print(buf, "{s}{s}{s}", .{ trimmed[0..tail_start], prefix, trimmed[tail_start..] }) catch return error.NameTooLong;
+    std.mem.replaceScalar(u8, name, '/', '.');
+    return name;
 }
 
 /// Derive the dotted JSON-RPC method name at COMPTIME into a static string that
@@ -151,7 +112,7 @@ pub const Registry = struct {
     /// Keys are the comptime-literal `def.path` strings — stable, no dup needed.
     path_index: std.StringHashMapUnmanaged(VerbSlots) = .empty,
 
-    const VerbSlots = struct { get: ?u32 = null, post: ?u32 = null, delete: ?u32 = null };
+    const VerbSlots = std.EnumArray(RequestType, ?u32);
 
     pub fn init(alloc: std.mem.Allocator, dispatcher: *jsonrpc.Dispatcher) Registry {
         return .{ .alloc = alloc, .dispatcher = dispatcher };
@@ -160,16 +121,6 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         self.routes.deinit(self.alloc);
         self.path_index.deinit(self.alloc);
-    }
-
-    fn indexRoute(self: *Registry, path: []const u8, verb: RequestType, idx: u32) !void {
-        const gop = try self.path_index.getOrPut(self.alloc, path);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
-        switch (verb) {
-            .GET => gop.value_ptr.get = idx,
-            .POST => gop.value_ptr.post = idx,
-            .DELETE => gop.value_ptr.delete = idx,
-        }
     }
 
     /// Register one endpoint: an HTTP route per declared verb plus the derived
@@ -199,7 +150,8 @@ pub const Registry = struct {
                 .handler = handler,
                 .off_core = def.off_core,
             });
-            try self.indexRoute(def.path, verb, idx);
+            const slots = try self.path_index.getOrPutValue(self.alloc, def.path, .initFill(null));
+            slots.value_ptr.set(verb, idx);
         }
 
         // JSON-RPC methods: derived only when a non-HTTP transport exists, to
@@ -249,12 +201,7 @@ pub const Registry = struct {
     /// path index.
     pub fn lookup(self: *Registry, method: RequestType, path: []const u8) ?*const Route {
         const slots = self.path_index.get(path) orelse return null;
-        const idx = switch (method) {
-            .GET => slots.get,
-            .POST => slots.post,
-            .DELETE => slots.delete,
-        } orelse return null;
-        return &self.routes.items[idx];
+        return &self.routes.items[slots.get(method) orelse return null];
     }
 };
 
