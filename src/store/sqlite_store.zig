@@ -78,7 +78,8 @@ pub const SqliteStore = struct {
                 .namespaces => "SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace",
                 .table_exists => "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
                 .record_get => "SELECT value FROM namespace_store WHERE namespace=?1 AND key=?2",
-                .record_put => "INSERT OR REPLACE INTO namespace_store (namespace,key,value) VALUES (?1,?2,?3)",
+                .record_put => "INSERT INTO namespace_store (namespace,key,value) VALUES (?1,?2,?3) " ++
+                    "ON CONFLICT DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
                 .record_delete => "DELETE FROM namespace_store WHERE namespace=?1 AND key=?2",
                 .namespace_rows => "SELECT key, value FROM namespace_store WHERE namespace=?1",
                 .history_keys => "SELECT key FROM namespace_store WHERE namespace='history'",
@@ -1332,6 +1333,21 @@ test "fuzz SqliteStore.open creates bounded nested paths" {
             file.close(io);
         }
     }.run, .{});
+}
+
+test "SqliteStore.insertItem: an unchanged record is not written again" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    const changes = "SELECT total_changes()";
+    for ([_]i64{ 1, 1, 2 }, [_]i64{ 1, 0, 1 }) |value, written| {
+        const before = try db.queryInt(changes, &.{});
+        try db.insertItem(a, "ns", "key", .{ .integer = value });
+        try testing.expectEqual(before + written, try db.queryInt(changes, &.{}));
+        try testing.expectEqual(value, (try db.getItem(a, "ns", "key")).?.integer);
+    }
 }
 
 test "SqliteStore.getTable: namespace_store decodes, unknown table refused" {
