@@ -184,41 +184,37 @@ fn buildItemResponse(
     return .{ .object = obj };
 }
 
-// --- /server/database/list (GET) ---
-
-pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    return handleListImpl(c, params, alloc, false);
-}
-
 /// Debug routes are registered unconditionally (API reflection parity) but
-/// refuse while `[database] enable_database_debug` is off — the default
-/// `server.config` already reports. Without this gate any authenticated
-/// principal skips the forbidden/protected namespace guards by using the
-/// debug twin of a public route.
-fn requireDebugEnabled(c: *DbCtx) !void {
+/// refuse while `[database] enable_database_debug` is off, the default
+/// `server.config` reports. They bypass the forbidden and protected namespace
+/// guards, so an identified caller must also be privileged. An absent identity
+/// is an internal caller, as in `requirePrivileged`.
+fn requireDebugAccess(c: *DbCtx, params: std.json.Value) !void {
     if (!c.enable_database_debug) return error.Forbidden;
+    return requirePrivileged(params);
 }
 
-/// Debug twins bypass the forbidden/protected namespace guards, so they
-/// are privileged-only: a regular authenticated user must not read
-/// operator-hidden namespaces or write the protected `moonraker`
-/// namespace just because debug was enabled for inspection. Same
-/// absent-identity-is-internal convention as
-/// `requirePrivilegedForDestructive` (transports inject identity for
-/// `debug.database.*`).
-fn requirePrivilegedForDebug(params: std.json.Value) !void {
-    if (authorization.currentUser(params)) |cur| {
-        if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
-    }
+const RouteFn = fn (c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value;
+
+/// The public or debug handler of a route served under both prefixes.
+fn route(comptime impl: RouteFn, comptime is_debug: bool) registry.HandlerFn {
+    return struct {
+        fn handle(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+            const c: *DbCtx = @ptrCast(@alignCast(ctx));
+            if (is_debug) try requireDebugAccess(c, params);
+            return impl(c, params, alloc, is_debug);
+        }
+    }.handle;
 }
 
-pub fn handleListDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    try requireDebugEnabled(c);
-    try requirePrivilegedForDebug(params);
-    return handleListImpl(c, params, alloc, true);
-}
+pub const handleList = route(listNamespaces, false);
+pub const handleListDebug = route(listNamespaces, true);
+pub const handleGetItem = route(getItem, false);
+pub const handleGetItemDebug = route(getItem, true);
+pub const handlePostItem = route(postItem, false);
+pub const handlePostItemDebug = route(postItem, true);
+pub const handleDeleteItem = route(deleteItem, false);
+pub const handleDeleteItemDebug = route(deleteItem, true);
 
 /// Authentication material never crosses the API, even on debug routes:
 /// `authorized_users` holds password hashes and the API key. Debug mode
@@ -228,72 +224,31 @@ fn isCredentialNamespace(namespace: []const u8) bool {
     return std.mem.eql(u8, namespace, "authorized_users");
 }
 
-fn handleListImpl(
-    c: *DbCtx,
-    _: std.json.Value,
-    alloc: std.mem.Allocator,
-    is_debug: bool,
-) anyerror!std.json.Value {
+// --- list (GET) ---
+
+fn listNamespaces(c: *DbCtx, _: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
     const all_ns = try c.store.listNamespaces(alloc);
 
-    // One policy read for the whole list: namespaceListed per candidate
-    // was an N+1 (a store round-trip + decode per namespace).
-    const forbidden_names = if (is_debug) blk: {
-        break :blk .null;
-    } else blk: {
-        break :blk (try c.store.getItem(alloc, "database", "forbidden_namespaces")) orelse .null;
-    };
-
-    var visible: std.ArrayList([]const u8) = .empty;
-    try visible.ensureTotalCapacity(alloc, all_ns.len + c.registered_namespaces.len);
-    for (all_ns) |ns| {
-        if (isCredentialNamespace(ns)) continue;
-        if (!is_debug and (isForbidden(ns) or listedIn(forbidden_names, ns))) continue;
-        try visible.append(alloc, ns);
-    }
-    for (c.registered_namespaces) |ns| {
-        if (isCredentialNamespace(ns)) continue;
-        if (!is_debug and (isForbidden(ns) or listedIn(forbidden_names, ns))) continue;
-        var exists = false;
-        for (visible.items) |name| if (std.mem.eql(u8, name, ns)) {
-            exists = true;
-            break;
-        };
-        if (!exists) try visible.append(alloc, ns);
+    const forbidden: std.json.Value = if (is_debug) .null else (try c.store.getItem(alloc, "database", "forbidden_namespaces")) orelse .null;
+    var visible: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for ([_][]const []const u8{ all_ns, c.registered_namespaces }) |names| {
+        for (names) |ns| {
+            if (isCredentialNamespace(ns)) continue;
+            if (!is_debug and (isForbidden(ns) or listedIn(forbidden, ns))) continue;
+            try visible.put(alloc, ns, {});
+        }
     }
 
     // Sorted namespaces: listNamespaces order is backend-defined (unsorted
     // SQL without ORDER BY, or readdir order for the file backend), so an
     // unsorted response leaks storage layout into replayed bytes.
-    sort_strings.sort(visible.items);
-
-    const backups = try listBackups(c, alloc);
-    return buildListResponse(alloc, visible.items, backups);
+    sort_strings.sort(visible.keys());
+    return buildListResponse(alloc, visible.keys(), try listBackups(c, alloc));
 }
 
-// ---------------------------------------------------------------------------
-// /server/database/item (GET)
-// /debug/database/item  (GET)
-// ---------------------------------------------------------------------------
+// --- item (GET, POST, DELETE) ---
 
-pub fn handleGetItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    return handleItemGet(c, params, alloc, false);
-}
-
-pub fn handleGetItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    try requireDebugEnabled(c);
-    try requirePrivilegedForDebug(params);
-    return handleItemGet(c, params, alloc, true);
-}
-
-fn handleItemGet(
-    c: *DbCtx,
-    params: std.json.Value,
-    alloc: std.mem.Allocator,
-    is_debug: bool,
-) anyerror!std.json.Value {
+fn getItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
     try requireNamespaceAccess(c, alloc, namespace, is_debug, false);
 
@@ -324,29 +279,7 @@ fn namespaceKnown(c: *DbCtx, alloc: std.mem.Allocator, namespace: []const u8) !b
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// /server/database/item (POST)
-// /debug/database/item  (POST)
-// ---------------------------------------------------------------------------
-
-pub fn handlePostItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    return handleItemPost(c, params, alloc, false);
-}
-
-pub fn handlePostItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    try requireDebugEnabled(c);
-    try requirePrivilegedForDebug(params);
-    return handleItemPost(c, params, alloc, true);
-}
-
-fn handleItemPost(
-    c: *DbCtx,
-    params: std.json.Value,
-    alloc: std.mem.Allocator,
-    is_debug: bool,
-) anyerror!std.json.Value {
+fn postItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
     try requireNamespaceAccess(c, alloc, namespace, is_debug, true);
 
@@ -366,29 +299,7 @@ fn handleItemPost(
     return buildItemResponse(alloc, namespace, key, value);
 }
 
-// ---------------------------------------------------------------------------
-// /server/database/item (DELETE)
-// /debug/database/item  (DELETE)
-// ---------------------------------------------------------------------------
-
-pub fn handleDeleteItem(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    return handleItemDelete(c, params, alloc, false);
-}
-
-pub fn handleDeleteItemDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    try requireDebugEnabled(c);
-    try requirePrivilegedForDebug(params);
-    return handleItemDelete(c, params, alloc, true);
-}
-
-fn handleItemDelete(
-    c: *DbCtx,
-    params: std.json.Value,
-    alloc: std.mem.Allocator,
-    is_debug: bool,
-) anyerror!std.json.Value {
+fn deleteItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
     const namespace = try webreq.required([]const u8, params, "namespace");
     try requireNamespaceAccess(c, alloc, namespace, is_debug, true);
 
@@ -433,8 +344,7 @@ fn requestKey(value: std.json.Value, segments: *[ds.max_key_segments][]const u8)
 
 pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    try requireDebugEnabled(c);
-    try requirePrivilegedForDebug(params);
+    try requireDebugAccess(c, params);
     const table = try webreq.required([]const u8, params, "table");
     // Credential material never crosses the API, even on debug routes
     // (see isCredentialNamespace on the list path). `authorized_users` is
@@ -561,7 +471,7 @@ fn printingRefusal(c: *DbCtx, alloc: std.mem.Allocator, params: std.json.Value, 
 /// store (password hashes, API key, JWT seeds), so letting any
 /// authenticated user mint one is a secret-exfiltration path equivalent
 /// to reading `authorized_users` directly (THREAT_MODEL T13/A7).
-fn requirePrivilegedForDestructive(params: std.json.Value) !void {
+fn requirePrivileged(params: std.json.Value) !void {
     if (authorization.currentUser(params)) |cur| {
         if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
     }
@@ -569,7 +479,7 @@ fn requirePrivilegedForDestructive(params: std.json.Value) !void {
 
 pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    try requirePrivilegedForDestructive(params);
+    try requirePrivileged(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot compact database while printing");
@@ -589,17 +499,12 @@ pub fn handleBackup(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     return handlePostBackup(c, params, alloc);
 }
 
-fn defaultBackupFilename(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
+fn defaultBackupFilename(io: std.Io, alloc: std.mem.Allocator) ![]const u8 {
     var timebuf: [64]u8 = undefined;
-    const secs = clock_util.wallSecondsInt((c.io orelse return error.BackendError));
+    const secs = clock_util.wallSecondsInt(io);
     const n = phobos_local_strftime(secs, &timebuf, timebuf.len, "%Y%m%d-%H%M%S");
-    // phobos_local_strftime is also used by timelapse (linked via local_time.c
-    // in the main binary); unit builds link it too (build.zig test module).
-    const stamp = timebuf[0..n];
-    if (n == 0) {
-        return alloc.print("backup-{d}", .{secs});
-    }
-    return alloc.print("backup_{s}", .{stamp});
+    if (n == 0) return alloc.print("backup-{d}", .{secs});
+    return alloc.print("backup_{s}", .{timebuf[0..n]});
 }
 
 /// A backup name must address one file in the backup directory and
@@ -622,13 +527,8 @@ fn backupFilenameValid(filename: []const u8) bool {
     return true;
 }
 
-/// True when `dir_path/filename` names an existing regular file (not
-/// a directory, symlink, FIFO, ...). Backup creation refuses to
-/// overwrite an existing name (see handlePostBackup) and restore
-/// refuses a missing/non-file source before snapshotting (see
-/// handleRestore), so neither operation can destroy or misread a
-/// restore point by accident.
-fn backupFileExists(io: std.Io, dir_path: []const u8, filename: []const u8, alloc: std.mem.Allocator) !bool {
+/// True when `filename` is a regular file in the backup directory.
+fn backupExists(io: std.Io, alloc: std.mem.Allocator, dir_path: []const u8, filename: []const u8) !bool {
     const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     defer alloc.free(path);
     const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -638,42 +538,32 @@ fn backupFileExists(io: std.Io, dir_path: []const u8, filename: []const u8, allo
     return st.kind == .file;
 }
 
-fn backupExists(c: *DbCtx, alloc: std.mem.Allocator, filename: []const u8) !bool {
-    const io = c.io orelse return error.BackendError;
-    const dir_path = try backupDir(c, alloc);
-    return backupFileExists(io, dir_path, filename, alloc);
-}
-
 fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    try requirePrivilegedForDestructive(params);
+    try requirePrivileged(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot backup database while printing");
+    const io = c.io orelse return error.BackendError;
     const dir_path = try backupDir(c, alloc);
-    try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
-    const filename = (try webreq.optional([]const u8, params, "filename")) orelse try defaultBackupFilename(c, alloc);
+    try ensureBackupDir(io, dir_path);
+    const filename = (try webreq.optional([]const u8, params, "filename")) orelse try defaultBackupFilename(io, alloc);
     if (!backupFilenameValid(filename)) return error.InvalidParams;
     // Refuse to overwrite an existing backup by name: both backends
     // publish by atomic replace, so a repeated name (double-clicked
     // scheduled backup, client retry, fat-fingered `filename`) would
     // silently destroy the only copy of that restore point. A
     // deliberate rotation must name a new file or delete the old one.
-    if (try backupFileExists(c.io orelse return error.BackendError, dir_path, filename, alloc)) {
-        return error.InvalidParams;
-    }
+    if (try backupExists(io, alloc, dir_path, filename)) return error.InvalidParams;
     // Moonraker appends source name only in its own listing confusion; we keep
     // filename verbatim so restore/delete address the same path.
     const dest = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    const prune_outcome = pruneBackupsRetain(c, alloc, filename, null);
+    const pruned = pruneBackupsRetain(c, alloc, filename, null);
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
-    try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
-    var pruned_arr: std.json.Array = .init(alloc);
-    for (prune_outcome.pruned) |name| try pruned_arr.append(.{ .string = try alloc.dupe(u8, name) });
-    try obj.put(alloc, "pruned_backups", .{ .array = pruned_arr });
-    if (prune_outcome.failed.len != 0) try obj.put(alloc, "prune_failed", .{ .string = try alloc.dupe(u8, prune_outcome.failed) });
+    try obj.put(alloc, "filename", .{ .string = filename });
+    try obj.put(alloc, "backup_path", .{ .string = dest });
+    try putPruned(alloc, &obj, pruned);
     return .{ .object = obj };
 }
 
@@ -701,8 +591,15 @@ const PruneOutcome = struct {
     failed: []const u8 = &.{},
 };
 
+fn putPruned(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, outcome: PruneOutcome) !void {
+    var names: std.json.Array = .init(alloc);
+    for (outcome.pruned) |name| try names.append(.{ .string = name });
+    try obj.put(alloc, "pruned_backups", .{ .array = names });
+    if (outcome.failed.len != 0) try obj.put(alloc, "prune_failed", .{ .string = outcome.failed });
+}
+
 /// `alloc` is the request arena; the outcome borrows from it.
-fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, protect: ?[]const u8) PruneOutcome {
+fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: []const u8, protect: ?[]const u8) PruneOutcome {
     const io = c.io orelse return .{};
     const dir_path = backupDir(c, alloc) catch |err| {
         std.log.warn("database backup prune skipped, directory path allocation failed: {s}", .{@errorName(err)});
@@ -735,7 +632,7 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             // an hour, is certainly an orphan.
             const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
             if (st.kind != .file) continue;
-            const own_staging = if (retain) |keep| std.mem.eql(u8, entry.name[0 .. entry.name.len - ".tmp".len], keep) else false;
+            const own_staging = std.mem.eql(u8, entry.name[0 .. entry.name.len - ".tmp".len], retain);
             const now = std.Io.Clock.real.now(io).nanoseconds;
             if (!own_staging and now - st.mtime.nanoseconds <= std.time.ns_per_hour) continue;
             dir.deleteFile(io, entry.name) catch |err| {
@@ -761,57 +658,37 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             return .{};
         };
     }
-    if (entries.items.len <= max_backups) {
-        if (reclaimed_staging) {
-            dir_sync.syncDir(dir_path, io) catch |err|
-                std.log.warn("backup directory sync after staging reclaim failed: {}", .{err});
-        }
-        return .{};
-    }
     std.sort.pdq(@TypeOf(entries.items[0]), entries.items, {}, struct {
         fn lt(_: void, a: @TypeOf(entries.items[0]), b: @TypeOf(entries.items[0])) bool {
             return a.mtime < b.mtime or (a.mtime == b.mtime and std.mem.order(u8, a.name, b.name) == .lt);
         }
     }.lt);
-    const excess = entries.items.len - max_backups;
+    const excess = entries.items.len -| max_backups;
     var pruned: std.ArrayList([]const u8) = .empty;
     var failed: ?[]const u8 = null;
     var deleted: usize = 0;
     for (entries.items) |e| {
         if (deleted >= excess) break;
-        // Same-mtime bursts sort by name, which can place the just-written
-        // file first (e.g. "fresh" < "seed-000"); never prune it.
-        if (retain) |keep| {
-            if (std.mem.eql(u8, e.name, keep)) continue;
-        }
-        if (protect) |keep| {
-            if (std.mem.eql(u8, e.name, keep)) continue;
-        }
+        if (std.mem.eql(u8, e.name, retain) or std.mem.eql(u8, e.name, protect orelse "")) continue;
         dir.deleteFile(io, e.name) catch |err| {
             std.log.warn("database backup prune failed to delete {s}: {s}", .{ e.name, @errorName(err) });
             if (failed == null) failed = e.name;
             continue;
         };
+        std.log.warn("database backup {s} deleted, beyond the limit of {d}", .{ e.name, max_backups });
         pruned.append(alloc, e.name) catch |err| {
             std.log.warn("database backup prune outcome allocation failed: {s}", .{@errorName(err)});
         };
         deleted += 1;
     }
-    if (deleted > 0) {
+    if (deleted > 0 or reclaimed_staging) {
         // Make the pruned entries durable; best-effort like the prune.
         dir_sync.syncDir(dir_path, io) catch |err|
             std.log.warn("backup directory sync after prune failed: {}", .{err});
     }
-    const outcome: PruneOutcome = .{ .pruned = pruned.items, .failed = failed orelse "" };
-    const kept_backups = entries.items.len - deleted;
-    if (deleted > 0) {
-        std.log.warn("database backup prune deleted oldest backups beyond limit {d} (kept {d}): {any}", .{ max_backups, kept_backups, pruned.items });
-    } else if (failed != null) {
-        // A delete that failed leaves the backup chain over the retention limit;
-        // that is a fault an operator must see, not an info-level aside.
-        std.log.warn("database backup prune kept all {d} backups (limit {d}); delete failed for {s}", .{ entries.items.len, max_backups, failed.? });
-    }
-    return outcome;
+    if (failed) |name|
+        std.log.warn("database backup prune left {d} backups (limit {d}); delete failed for {s}", .{ entries.items.len - deleted, max_backups, name });
+    return .{ .pruned = pruned.items, .failed = failed orelse "" };
 }
 
 /// Snapshot of the live database taken immediately before a restore, so a
@@ -821,13 +698,14 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
 /// (see handleRestore): pruning here would delete the oldest backups
 /// even when the restore target then proves corrupt and nothing changed.
 fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
+    const io = c.io orelse return error.BackendError;
     const dir_path = try backupDir(c, alloc);
-    try ensureBackupDir((c.io orelse return error.BackendError), dir_path);
+    try ensureBackupDir(io, dir_path);
     // Nanosecond suffix: second-resolution names would collide when a
     // restore is immediately undone, overwriting the snapshot being
     // restored with the state it was meant to undo.
-    const stamp = std.Io.Clock.Timestamp.now(c.io orelse return error.BackendError, .awake).raw.nanoseconds;
-    const filename = try alloc.print("pre-restore-{s}-{d}", .{ try defaultBackupFilename(c, alloc), stamp });
+    const stamp = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+    const filename = try alloc.print("pre-restore-{s}-{d}", .{ try defaultBackupFilename(io, alloc), stamp });
     const dest = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
@@ -835,7 +713,7 @@ fn snapshotBeforeRestore(c: *DbCtx, alloc: std.mem.Allocator) ![]const u8 {
 }
 
 fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    try requirePrivilegedForDestructive(params);
+    try requirePrivileged(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     const filename = try webreq.required([]const u8, params, "filename");
@@ -855,8 +733,8 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
         return error.BackendError;
     };
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
-    try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, path) });
+    try obj.put(alloc, "filename", .{ .string = filename });
+    try obj.put(alloc, "backup_path", .{ .string = path });
     return .{ .object = obj };
 }
 
@@ -864,7 +742,7 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
 
 pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *DbCtx = @ptrCast(@alignCast(ctx));
-    try requirePrivilegedForDestructive(params);
+    try requirePrivileged(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     try printingRefusal(c, alloc, params, "Cannot restore database while printing");
@@ -873,8 +751,8 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // Refuse before snapshotting: restoring a missing name must not
     // mint a pre-restore snapshot and then fail. The snapshot/undo
     // path is for a restore that runs.
-    if (!(try backupExists(c, alloc, filename))) return error.NotFound;
     const dir_path = try backupDir(c, alloc);
+    if (!try backupExists(c.io orelse return error.BackendError, alloc, dir_path, filename)) return error.NotFound;
     const src = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
     // Undoable restore: snapshot current state first and refuse to
@@ -894,10 +772,7 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     try obj.put(alloc, "restored_tables", .{ .array = tables });
     try obj.put(alloc, "restored_namespaces", .{ .array = namespaces });
     try obj.put(alloc, "pre_restore_backup", .{ .string = snapshot });
-    var pruned_arr: std.json.Array = .init(alloc);
-    for (prune.pruned) |name| try pruned_arr.append(.{ .string = try alloc.dupe(u8, name) });
-    try obj.put(alloc, "pruned_backups", .{ .array = pruned_arr });
-    if (prune.failed.len != 0) try obj.put(alloc, "prune_failed", .{ .string = try alloc.dupe(u8, prune.failed) });
+    try putPruned(alloc, &obj, prune);
     return .{ .object = obj };
 }
 
