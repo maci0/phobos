@@ -20,7 +20,8 @@
 //!
 //! STARTUP. GPIO lines are driven before the timer worker starts. The worker
 //! reads the state of network devices, retrying until they answer, and then
-//! applies `initial_state`.
+//! applies `initial_state`. It runs each device's scheduled work as its own
+//! task: a device that does not answer cannot lengthen a GPIO `timer` pulse.
 //!
 //! DEVICES FROM CONFIG. Without `[power <name>]` config sections (the spine
 //! carries none), the devices map is empty and the list endpoint returns [].
@@ -113,6 +114,8 @@ const max_request_template_bytes = 64 * 1024;
 /// unbounded count would let a fat-fingered or hostile config grow the
 /// registry (and template memory) without limit.
 pub const max_devices: usize = 256;
+/// Devices whose scheduled work runs at the same time.
+const max_running = 16;
 
 /// Whether re-sending after `err` cannot deliver the request twice.
 /// A timeout, a closed connection or a truncated body is ambiguous: the
@@ -235,6 +238,8 @@ pub const Device = struct {
     awaiting_status: bool = false,
     /// One request at a time; see `PowerCtx.acquire`.
     busy: bool = false,
+    /// A task of the timer worker is running this device's scheduled work.
+    running: bool = false,
 
     name: []const u8,
     type_str: []const u8,
@@ -343,6 +348,8 @@ pub const PowerCtx = struct {
     /// Set under Core whenever scheduled work may have moved earlier.
     timer_wake: std.Io.Event = .unset,
     timer_worker: ?std.Io.Future(void) = null,
+    /// Devices with `running` set.
+    running: usize = 0,
     klippy_shutdown: bool = false,
     klippy_started: bool = false,
     klippy_ready: bool = false,
@@ -609,9 +616,14 @@ pub const PowerCtx = struct {
         var failure: ?anyerror = null;
         for (names) |name| self.runDevice(name, now_seconds, alloc) catch |err| {
             if (failure == null) failure = err;
-            if (self.findDevice(name)) |dev| dev.retry_at = self.now() + retry_interval;
+            self.retryLater(name);
         };
         if (failure) |err| return err;
+    }
+
+    /// Do not repeat a failed action at once.
+    fn retryLater(self: *PowerCtx, name: []const u8) void {
+        if (self.findDevice(name)) |dev| dev.retry_at = self.now() + retry_interval;
     }
 
     /// Map keys, which live as long as the context; the caller frees the slice.
@@ -651,8 +663,7 @@ pub const PowerCtx = struct {
             // The action stays pending, so a print that holds the lock would
             // repeat this message until it ends.
             if (err != error.PrinterLocked) std.log.warn("power device '{s}' scheduled request failed: {}", .{ name, err });
-            if (self.findDevice(name)) |current| current.retry_at = self.now() + retry_interval;
-            return;
+            return self.retryLater(name);
         };
         dev = self.findDevice(name) orelse return;
         // Clear only after the scheduled request succeeded: clearing
@@ -687,25 +698,65 @@ pub const PowerCtx = struct {
         };
     }
 
-    /// Seconds until `runDue` has work, or null when only an event creates it.
+    /// When `runDevice` has work, infinity when only an event creates it.
+    fn dueAt(self: *const PowerCtx, dev: *const Device, now_seconds: f64) f64 {
+        var due = std.math.inf(f64);
+        if (dev.disabled or dev.running) return due;
+        if (dev.external_change or dev.queued_on or (dev.pending_initial and self.initialReady(dev))) due = now_seconds;
+        if (self.polls(dev)) due = @min(due, dev.next_poll);
+        if (dev.auto_off_at) |at| due = @min(due, at);
+        if (self.klippy_shutdown) if (dev.shutdown_off_at) |at| {
+            due = @min(due, at);
+        };
+        if (self.firmware_restart != null) if (dev.restart_at) |at| {
+            due = @min(due, at);
+        };
+        return @max(due, dev.retry_at);
+    }
+
+    /// Seconds until a device is due, or null when only an event creates work.
     fn nextDelay(self: *PowerCtx, now_seconds: f64) ?f64 {
         var next = std.math.inf(f64);
         var it = self.devices.valueIterator();
-        while (it.next()) |dev| {
-            if (dev.disabled) continue;
-            var due = std.math.inf(f64);
-            if (dev.external_change or dev.queued_on or (dev.pending_initial and self.initialReady(dev))) due = now_seconds;
-            if (self.polls(dev)) due = @min(due, dev.next_poll);
-            if (dev.auto_off_at) |at| due = @min(due, at);
-            if (self.klippy_shutdown) if (dev.shutdown_off_at) |at| {
-                due = @min(due, at);
-            };
-            if (self.firmware_restart != null) if (dev.restart_at) |at| {
-                due = @min(due, at);
-            };
-            next = @min(next, @max(due, dev.retry_at));
-        }
+        while (it.next()) |dev| next = @min(next, self.dueAt(dev, now_seconds));
         return if (std.math.isFinite(next)) @max(0, next - now_seconds) else null;
+    }
+
+    /// Core held: start a task for every due device, then return the seconds
+    /// until the next one. A finished task wakes the worker.
+    fn startDue(self: *PowerCtx, io: std.Io, tasks: *std.Io.Group) ?f64 {
+        const now_seconds = self.now();
+        var it = self.devices.iterator();
+        while (it.next()) |entry| {
+            if (self.running == max_running) return null;
+            const dev = entry.value_ptr;
+            if (self.dueAt(dev, now_seconds) > now_seconds) continue;
+            dev.running = true;
+            tasks.concurrent(io, runScheduled, .{ self, entry.key_ptr.* }) catch |err| {
+                std.log.warn("power device '{s}' task not started: {}", .{ dev.name, err });
+                dev.running = false;
+                dev.retry_at = now_seconds + retry_interval;
+                continue;
+            };
+            self.running += 1;
+        }
+        return self.nextDelay(now_seconds);
+    }
+
+    /// `name` is a map key.
+    fn runScheduled(self: *PowerCtx, name: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const io = self.io.?;
+        if (self.core) |core| core.lock(io);
+        defer if (self.core) |core| core.unlock(io);
+        self.runDevice(name, self.now(), arena.allocator()) catch |err| {
+            std.log.warn("power device '{s}' scheduled work failed: {}", .{ name, err });
+            self.retryLater(name);
+        };
+        self.running -= 1;
+        if (self.findDevice(name)) |dev| dev.running = false;
+        self.wakeTimer();
     }
 
     fn processChanged(self: *PowerCtx, name: []const u8, alloc: std.mem.Allocator, actions: bool) !void {
@@ -829,8 +880,8 @@ pub const PowerCtx = struct {
 
     /// HTTP GET `url` (borrowed from `alloc`, not from a device) with Core
     /// released. Returns the body in `alloc`, or null when io is not wired.
-    /// A `status` query is sent once: the serial timer worker repeats it, and
-    /// retrying here would hold back the deadlines of other devices.
+    /// A `status` query is sent once: the timer worker repeats it, and retrying
+    /// here would keep the device claimed for longer.
     fn deviceGet(self: *PowerCtx, alloc: std.mem.Allocator, url: []const u8, authorization: ?[]const u8, status: bool) !?[]u8 {
         const io = self.io orelse return null;
         const body = try alloc.alloc(u8, max_response_bytes);
@@ -1172,21 +1223,16 @@ const GenericRequest = struct {
 /// Sleeps until the next deadline or `timer_wake`; idle devices cost no wakeups.
 fn timerWorker(ctx: *PowerCtx) void {
     const io = ctx.io orelse return;
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
     while (!ctx.timer_stop.isSet()) {
         const delay = blk: {
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer arena.deinit();
             if (ctx.core) |core| core.lock(io);
             defer if (ctx.core) |core| core.unlock(io);
-            const failed = if (ctx.runDue(clock.monotonicSeconds(io), arena.allocator())) |_| false else |err| failed: {
-                std.log.warn("power timer failed: {}", .{err});
-                break :failed true;
-            };
-            const next = ctx.nextDelay(clock.monotonicSeconds(io));
-            // Under Core, so every wake before this point is reflected in `next`.
-            // `stopTimerWorker` also cancels the wait below.
+            // Under Core, so every wake before this point is reflected in the
+            // result. `stopTimerWorker` also cancels the wait below.
             ctx.timer_wake.reset();
-            break :blk if (failed) @max(next orelse retry_interval, retry_interval) else next;
+            break :blk ctx.startDue(io, &tasks);
         };
         if (ctx.timer_stop.isSet()) return;
         if (delay) |seconds| {
@@ -3081,6 +3127,88 @@ test "an unreachable device does not delay requests to another" {
     Request.run(&ctx, "relay");
     try testing.expect(start.untilNow(io).raw.toMilliseconds() < 1000);
     try testing.expectEqualStrings("on", ctx.findDevice("relay").?.state);
+}
+
+test "a status query without an answer does not lengthen another device's timer" {
+    const io = testing.io;
+    var device = try DeviceDouble.bind(io, null);
+    defer device.server.deinit(io);
+    var core = Core.init();
+    var ctx = PowerCtx.init(std.heap.smp_allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.core = &core;
+    var url: [96]u8 = undefined;
+    try ctx.addDevice(.{ .name = "dead", .type_str = "http", .state = "init", .status_url = try device.url(&url, "/status"), .awaiting_status = true });
+    try ctx.addDevice(.{ .name = "pulse", .type_str = "gpio", .state = "off", .timer = 0.02 });
+    try ctx.startTimerWorker();
+    const query = try device.server.accept(io);
+    defer query.close(io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    _ = try core.run(io, PowerCtx.processDevice, .{ &ctx, "pulse", "on", false, arena.allocator() });
+    for (0..400) |_| {
+        core.lock(io);
+        const off = std.mem.eql(u8, ctx.findDevice("pulse").?.state, "off");
+        const querying = ctx.findDevice("dead").?.running;
+        core.unlock(io);
+        try testing.expect(querying);
+        if (off) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.Timeout;
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    ctx.stopTimerWorker();
+    try testing.expect(start.untilNow(io).raw.toMilliseconds() < 1000);
+}
+
+test "the timer worker runs at most max_running devices at once" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var core = Core.init();
+    var ctx = PowerCtx.init(std.heap.smp_allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.core = &core;
+    var name: [8]u8 = undefined;
+    for (0..max_running + 2) |i| {
+        try ctx.addDevice(.{ .name = try std.mem.print(&name, "d{d}", .{i}), .type_str = "gpio", .state = "off", .on_when_job_queued = true });
+    }
+    ctx.onJobQueued();
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    {
+        core.lock(io);
+        defer core.unlock(io);
+        try testing.expectEqual(@as(?f64, null), ctx.startDue(io, &tasks));
+        try testing.expectEqual(@as(usize, max_running), ctx.running);
+    }
+    try tasks.await(io);
+    try testing.expectEqual(@as(usize, 0), ctx.running);
+    try testing.expect(ctx.timer_wake.isSet());
+    {
+        core.lock(io);
+        defer core.unlock(io);
+        try testing.expectEqual(@as(?f64, null), ctx.startDue(io, &tasks));
+        try testing.expectEqual(@as(usize, 2), ctx.running);
+    }
+    try tasks.await(io);
+    var it = ctx.devices.valueIterator();
+    while (it.next()) |dev| try testing.expectEqualStrings("on", dev.state);
+}
+
+test "fuzz canonicalAction: returns a listed action or null" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var bytes: [12]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const text = bytes[0..smith.valueRangeAtMostWithHash(u8, 0, bytes.len, 1)];
+            const actions = [_][]const u8{ "on", "off", "toggle" };
+            const action = canonicalAction(text, &actions) orelse return;
+            for (actions) |listed| if (listed.ptr == action.ptr) return;
+            return error.TestUnexpectedResult;
+        }
+    }.run, .{});
 }
 
 test "GPIO lines without initial_state are driven off at startup" {
