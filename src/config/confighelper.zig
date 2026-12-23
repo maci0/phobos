@@ -29,7 +29,6 @@
 //! Moonraker's FileSourceWrapper wrapper, not by configparser itself (which
 //! has inline_comment_prefixes unset).  We match the wrapper.
 const std = @import("std");
-const sort_strings = @import("../util/sort_strings.zig");
 const backend = @import("backend.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 
@@ -554,7 +553,16 @@ fn globExpandIo(
         result.deinit(alloc);
     }
     try globInto(alloc, io, dir, pattern, &result);
+    std.mem.sortUnstable([]const u8, result.items, {}, pathLessThan);
     return result;
+}
+
+/// Order paths component by component, as Python sorts `Path` objects.
+fn pathLessThan(_: void, a: []const u8, b: []const u8) bool {
+    const common = std.mem.findDiff(u8, a, b) orelse return false;
+    if (common == a.len or common == b.len) return a.len < b.len;
+    if (a[common] == '/' or b[common] == '/') return a[common] == '/';
+    return a[common] < b[common];
 }
 
 fn globInto(
@@ -579,6 +587,10 @@ fn globInto(
     const rest = std.mem.trimStart(u8, pattern[end..], "/");
     const base = try std.Io.Dir.path.join(alloc, &.{ dir, pattern[0..start] });
     defer alloc.free(base);
+    // `**/` stands for any number of directories, none included. As in Python
+    // it does not follow links, so the walk ends.
+    const recursive = rest.len > 0 and std.mem.eql(u8, pattern[start..end], "**");
+    if (recursive) try globInto(alloc, io, base, rest, out);
 
     var matches: std.ArrayList([]const u8) = .empty;
     defer {
@@ -590,14 +602,13 @@ fn globInto(
         defer handle.close(io);
         var it = handle.iterateAssumeFirstIteration();
         while (try it.next(io)) |entry| {
-            if (!globMatch(pattern[start..end], entry.name)) continue;
+            if (if (recursive) entry.kind != .directory else !globMatch(pattern[start..end], entry.name)) continue;
             try matches.ensureUnusedCapacity(alloc, 1);
             matches.appendAssumeCapacity(try std.Io.Dir.path.join(alloc, &.{ base, entry.name }));
         }
     }
-    sort_strings.sort(matches.items);
     if (rest.len > 0) {
-        for (matches.items) |match| try globInto(alloc, io, match, rest, out);
+        for (matches.items) |match| try globInto(alloc, io, match, if (recursive) pattern[start..] else rest, out);
         return;
     }
     try out.appendSlice(alloc, matches.items);
@@ -629,6 +640,8 @@ fn globMatch(pattern: []const u8, name: []const u8) bool {
 }
 
 // --- Tests ---
+
+const tmp_path = @import("../testutil/tmp_path.zig");
 
 test "parse: basic key:value and key=value" {
     var p = ConfigParser.init(std.testing.allocator);
@@ -1199,6 +1212,49 @@ test "parseFile: oversized config file is a parse error, not an unbounded alloc"
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
     try std.testing.expectError(ConfigError.ParseError, p.parseFile(io, path));
+}
+
+test "globExpandIo: ** matches any number of directories, in path order" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a.cfg", "m.cfg", "m/b.cfg", "m/deep/c.cfg", "m/deep/note.txt", "z.cfg" }) |name| {
+        if (std.Io.Dir.path.dirname(name)) |parent| try tmp.dir.createDirPath(io, parent);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    try tmp.dir.symLink(io, "..", "m/up", .{ .is_directory = true });
+    var buf: [256]u8 = undefined;
+    const root = try tmp_path.path(&buf, &tmp, "");
+    var paths = try globExpandIo(std.testing.allocator, io, root, "**/*.cfg");
+    defer {
+        for (paths.items) |p| std.testing.allocator.free(p);
+        paths.deinit(std.testing.allocator);
+    }
+    const expected = [_][]const u8{ "a.cfg", "m/b.cfg", "m/deep/c.cfg", "m.cfg", "z.cfg" };
+    try std.testing.expectEqual(expected.len, paths.items.len);
+    for (expected, paths.items) |name, path| try std.testing.expectStringEndsWith(path, name);
+}
+
+test "fuzz globExpandIo: arbitrary patterns return only existing paths" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            try tmp.dir.createDirPath(io, "a/b");
+            try tmp.dir.writeFile(io, .{ .sub_path = "a/b/c", .data = "" });
+            var pattern: [8]u8 = undefined;
+            smith.bytesWithHash(&pattern, 0);
+            for (&pattern) |*byte| byte.* = "abc*?/"[byte.* % 6];
+            var buf: [256]u8 = undefined;
+            var paths = try globExpandIo(std.testing.allocator, io, try tmp_path.path(&buf, &tmp, ""), &pattern);
+            defer {
+                for (paths.items) |p| std.testing.allocator.free(p);
+                paths.deinit(std.testing.allocator);
+            }
+            for (paths.items) |path| try std.Io.Dir.cwd().access(io, path, .{});
+        }
+    }.run, .{});
 }
 
 test "globMatch: patterns" {
