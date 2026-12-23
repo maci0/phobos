@@ -859,7 +859,7 @@ pub fn handleJump(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
                 break;
             }
         }
-        const idx = found_idx orelse return error.NotFound;
+        const idx = found_idx orelse return error.InvalidParams;
         if (idx != 0) {
             const job = c.jobs.orderedRemove(idx);
             c.jobs.insert(c.gpa, 0, job) catch return error.OutOfMemory;
@@ -1462,7 +1462,8 @@ test "handleJump: unknown job_id → NotFound" {
     defer ctx.deinit();
 
     const p = try mkParams(a, "{\"job_id\":\"XXXXXXXXXXXXXXXX\"}");
-    try testing.expectError(error.NotFound, handleJump(@ptrCast(&ctx), p, a));
+    // Moonraker answers 400, not 404.
+    try testing.expectError(error.InvalidParams, handleJump(@ptrCast(&ctx), p, a));
 }
 
 test "registerJobQueue: wires expected routes and JSON-RPC methods" {
