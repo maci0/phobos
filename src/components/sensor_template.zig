@@ -2863,7 +2863,8 @@ test "a syntax error anywhere fails when the template is loaded" {
 test "fuzz tags: every byte outside a tag is kept or is stripped whitespace" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
-            const parts = [_][]const u8{ " ", "\n", "a", "{ 5 }", "{- 5 -}", "{-5}", "{# x -#}", "{%- if 1 -%}", "{% endif %}", "{% raw %}", "{%- endraw -%}", "{", "-", "%}" };
+            // No tag contains the letter "b".
+            const parts = [_][]const u8{ " ", "\n", "b", "{ 5 }", "{- 5 -}", "{-5}", "{# x -#}", "{%- if 1 -%}", "{% endif %}", "{% raw %}", "{%- endraw -%}", "{", "-", "%}" };
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
@@ -2879,7 +2880,7 @@ test "fuzz tags: every byte outside a tag is kept or is stripped whitespace" {
                 at = std.mem.findPos(u8, source.items, at, text) orelse return error.TestUnexpectedResult;
                 at += text.len;
             }
-            try testing.expect(std.mem.count(u8, source.items[at..], "a") == 0);
+            try testing.expect(std.mem.findScalar(u8, source.items[at..], 'b') == null);
         }
     }.run, .{});
 }
