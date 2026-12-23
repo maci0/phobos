@@ -198,20 +198,35 @@ pub const SpoolmanCtx = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        var arr: std.json.Array = .init(a);
-        var it = self.pending_reports.iterator();
-        while (it.next()) |entry| {
-            const report = entry.value_ptr.*;
-            if (report.used <= 0) continue;
-            var obj: std.json.ObjectMap = .empty;
-            try obj.put(a, "spool_id", .{ .integer = entry.key_ptr.* });
-            try obj.put(a, "filament_used", .{ .float = report.used });
-            try arr.append(.{ .object = obj });
-        }
+        const arr = try self.pendingReportsJson(a);
         const stored = arr.items.len != 0;
         try self.store.insertItem(a, db_namespace, pending_reports_key, .{ .array = arr });
         self.reports_stored = stored;
         self.reports_dirty = false;
+    }
+
+    /// Unclaimed use as `[{"spool_id": N, "filament_used": F}]`. Caller holds Core.
+    fn pendingReportsJson(self: *SpoolmanCtx, alloc: std.mem.Allocator) !std.json.Array {
+        self.sortReports();
+        var arr: std.json.Array = .init(alloc);
+        for (self.pending_reports.keys(), self.pending_reports.values()) |id, report| {
+            if (report.used <= 0) continue;
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(alloc, "spool_id", .{ .integer = id });
+            try obj.put(alloc, "filament_used", .{ .float = report.used });
+            try arr.append(.{ .object = obj });
+        }
+        return arr;
+    }
+
+    /// Requests and responses follow the spool id, not the insertion order.
+    fn sortReports(self: *SpoolmanCtx) void {
+        self.pending_reports.sort(struct {
+            keys: []const i64,
+            pub fn lessThan(ctx: @This(), left: usize, right: usize) bool {
+                return ctx.keys[left] < ctx.keys[right];
+            }
+        }{ .keys = self.pending_reports.keys() });
     }
 
     fn saveDirtyReportsLocked(self: *SpoolmanCtx) void {
@@ -536,26 +551,11 @@ pub const SpoolmanCtx = struct {
 
     /// Claim a bounded batch so new extrusion can accumulate during HTTP requests.
     fn claimReportsLocked(self: *SpoolmanCtx, batch: *[max_pending_spools]ReportClaim) usize {
-        // Ascending spool-id order, not insertion order: with the batch
-        // capped at max_pending_spools, insertion order decides which
-        // reports claim first when the map is full: that must replay
-        // identically from the seed. Keys are copied out because claiming
-        // mutates values (tokens) while the iterator is live.
-        var ids: [max_pending_spools]i64 = undefined;
-        var id_count: usize = 0;
-        for (self.pending_reports.keys()) |id| {
-            if (id_count >= ids.len) break;
-            ids[id_count] = id;
-            id_count += 1;
-        }
-        std.mem.sort(i64, ids[0..id_count], {}, struct {
-            fn lessThan(_: void, x: i64, y: i64) bool {
-                return x < y;
-            }
-        }.lessThan);
+        self.sortReports();
         var count: usize = 0;
-        for (ids[0..id_count]) |id| {
-            const entry = self.pending_reports.getPtr(id) orelse continue;
+        for (self.pending_reports.keys(), self.pending_reports.values()) |id, *entry| {
+            // The active spool may be one more than the cap after a restart.
+            if (count == batch.len) break;
             if (entry.used <= 0 or entry.in_flight != null) continue;
             self.next_report_token +%= 1;
             if (self.next_report_token == 0) self.next_report_token = 1;
@@ -811,32 +811,8 @@ pub fn handleStatus(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator
     const c: *SpoolmanCtx = @ptrCast(@alignCast(ctx));
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "spoolman_connected", .{ .bool = c.connected() });
-    var pending: std.json.Array = .init(alloc);
-    // Sorted spool ids: array-hash iteration is insertion order, which a
-    // replay must not depend on (DST).
-    var ids: std.ArrayList(i64) = .empty;
-    defer ids.deinit(alloc);
-    for (c.pending_reports.keys()) |id| try ids.append(alloc, id);
-    std.mem.sort(i64, ids.items, {}, struct {
-        fn lessThan(_: void, x: i64, y: i64) bool {
-            return x < y;
-        }
-    }.lessThan);
-    for (ids.items) |id| {
-        const report_ptr = c.pending_reports.getPtr(id).?;
-        if (report_ptr.used <= 0) continue;
-        var report: std.json.ObjectMap = .empty;
-        try report.put(alloc, "spool_id", .{ .integer = id });
-        try report.put(alloc, "filament_used", .{ .float = report_ptr.used });
-        try pending.append(.{ .object = report });
-    }
-    try obj.put(alloc, "pending_reports", .{ .array = pending });
-    const spool_id = c.getSpoolId();
-    if (spool_id) |id| {
-        try obj.put(alloc, "spool_id", .{ .integer = id });
-    } else {
-        try obj.put(alloc, "spool_id", .null);
-    }
+    try obj.put(alloc, "pending_reports", .{ .array = try c.pendingReportsJson(alloc) });
+    try obj.put(alloc, "spool_id", if (c.getSpoolId()) |id| .{ .integer = id } else .null);
     return .{ .object = obj };
 }
 
