@@ -351,6 +351,20 @@ pub fn extract(io: Io, archive: Io.File, dest: Dir) !void {
     }
 }
 
+/// Whether a path separated from others by spaces in `path` exists in `dir`.
+fn namesSeveral(io: Io, dir: Dir, path: []const u8) Io.Cancelable!bool {
+    var parts = std.mem.tokenizeAny(u8, path, " \t");
+    while (parts.next()) |part| {
+        if (!validRelative(part)) continue;
+        _ = dir.statFile(io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        return true;
+    }
+    return false;
+}
+
 fn copyPersistent(io: Io, alloc: Allocator, source: Dir, target: Dir, path: []const u8, budget: *u64, entries: *usize, depth: usize) anyerror!void {
     if (depth > 64 or entries.* >= max_entries) return error.ReleaseTooLarge;
     entries.* += 1;
@@ -484,11 +498,14 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
             close_to = true;
             part = next_part;
         }
-        if (missing) continue;
-        _ = from.statFile(io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => continue,
+        if (!missing) _ = from.statFile(io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => missing = true,
             else => return err,
         };
+        if (missing) {
+            if (try namesSeveral(io, current, path)) std.log.warn("[{s}] persistent file '{s}' not found: write one path per line", .{ src.name, path });
+            continue;
+        }
         try to.deleteTree(io, part);
         try copyPersistent(io, alloc, from, to, part, &budget, &entries, 0);
     }
@@ -1239,6 +1256,31 @@ test "failed publication restores the current install and its previous rollback 
     const restored = try target.parent.openDir(testing.io, target.backup, .{});
     defer restored.close(testing.io);
     try testing.expectEqualStrings("2.0", (try installed(alloc, testing.io, restored, fixture_source)).version);
+}
+
+test "a missing persistent path that names several existing ones is recognized" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = "" });
+    for ([_][]const u8{ "config.json theme", "theme\tconfig.json" }) |path| try testing.expect(try namesSeveral(testing.io, temp.dir, path));
+    for ([_][]const u8{ "my theme", "theme", "/etc .. .", "" }) |path| try testing.expect(!try namesSeveral(testing.io, temp.dir, path));
+}
+
+test "fuzz namesSeveral finds the one file that exists" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var temp = testing.tmpDir(.{});
+            defer temp.cleanup();
+            try temp.dir.writeFile(testing.io, .{ .sub_path = "a", .data = "" });
+            var path: [12]u8 = undefined;
+            smith.bytesWithHash(&path, 0);
+            for (&path) |*byte| byte.* = "a b/.\x00\t\xff"[byte.* % 8];
+            var expected = false;
+            var parts = std.mem.tokenizeAny(u8, &path, " \t");
+            while (parts.next()) |part| expected = expected or std.mem.eql(u8, part, "a");
+            try testing.expectEqual(expected, try namesSeveral(testing.io, temp.dir, &path));
+        }
+    }.run, .{});
 }
 
 test "fuzz persistent copies enforce byte budgets and preserve arbitrary contents" {
