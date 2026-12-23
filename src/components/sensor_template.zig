@@ -227,7 +227,7 @@ fn parseSet(s: []const u8) RenderError!Node {
     const rest = unicode_case.trim(s[3..]);
     const eq = std.mem.findScalar(u8, rest, '=') orelse return error.ParseError;
     return .{ .set = .{
-        .name = unicode_case.trim(rest[0..eq]),
+        .name = try targetName(rest[0..eq]),
         .expr = unicode_case.trim(rest[eq + 1 ..]),
     } };
 }
@@ -268,7 +268,7 @@ fn parseFor(arena: std.mem.Allocator, tl: *TokList, stmt: []const u8) RenderErro
     var vit = std.mem.splitScalar(u8, vars_src, ',');
     while (vit.next()) |v| {
         if (nv >= 2) return error.ParseError;
-        vnames[nv] = unicode_case.trim(v);
+        vnames[nv] = try targetName(v);
         nv += 1;
     }
     const body = try parseNodes(arena, tl, &[_][]const u8{ "else", "endfor" });
@@ -281,6 +281,25 @@ fn parseFor(arena: std.mem.Allocator, tl: *TokList, stmt: []const u8) RenderErro
         tl.pos += 1; // consume endfor
     }
     return .{ .for_ = .{ .vars = vnames, .nvars = nv, .seq = seq, .body = body, .else_body = else_body } };
+}
+
+/// A plain variable name. Jinja's other targets (`set a, b`, `set ns.x`,
+/// `for (k, v) in`) are refused, since binding their text would lose the value.
+fn targetName(src: []const u8) RenderError![]const u8 {
+    const name = unicode_case.trim(src);
+    return if (name.len != 0 and identifierLen(name) == name.len) name else error.ParseError;
+}
+
+/// Bytes of the Jinja/Python identifier (`str.isidentifier`) at the start of
+/// `src`: a Unicode letter, then letters, digits, marks or connectors.
+fn identifierLen(src: []const u8) usize {
+    var len: usize = 0;
+    while (len < src.len) {
+        const d = unicode_case.decodeCodepointAt(src, len) orelse break;
+        if (!(if (len == 0) unicode_case.isIdentifierStart(d.cp) else unicode_case.isIdentifierContinue(d.cp))) break;
+        len += d.len;
+    }
+    return len;
 }
 
 /// Span of the `in` keyword in a for-header: whitespace code point,
@@ -855,17 +874,7 @@ const Parser = struct {
     fn parseIdent(self: *Parser) RenderError![]const u8 {
         self.skipWs();
         const start = self.pos;
-        // Jinja/Python identifiers (`str.isidentifier`): Unicode letters may
-        // start a name, digits/marks/connectors may continue it. An
-        // ASCII-only scan truncated `caf\u{e9}` to `caf` and then choked.
-        var first = true;
-        while (self.pos < self.src.len) {
-            const d = unicode_case.decodeCodepointAt(self.src, self.pos) orelse break;
-            const ok = if (first) unicode_case.isIdentifierStart(d.cp) else unicode_case.isIdentifierContinue(d.cp);
-            if (!ok) break;
-            first = false;
-            self.pos += d.len;
-        }
+        self.pos += identifierLen(self.src[start..]);
         if (self.pos == start) return error.ParseError;
         return self.src[start..self.pos];
     }
@@ -1402,7 +1411,10 @@ fn powFloat(l: Value, r: Value) RenderError!Value {
     return .{ .float = result };
 }
 
-fn arith(op: u8, l: Value, r: Value) RenderError!Value {
+fn arith(op: u8, left: Value, right: Value) RenderError!Value {
+    // Python counts a boolean as the integer 0 or 1.
+    const l: Value = if (left == .bool) .{ .integer = @intFromBool(left.bool) } else left;
+    const r: Value = if (right == .bool) .{ .integer = @intFromBool(right.bool) } else right;
     if (op == 'P') return powValue(l, r);
     // Integer arithmetic when both are integers (except true division).
     if (l == .integer and r == .integer and op != '/') {
@@ -2117,6 +2129,23 @@ test "renderText: variable interpolation + arithmetic + concat" {
     try testing.expectEqualStrings("T=25C, name=BED", s);
 }
 
+test "arithmetic counts booleans as integers and takes the divisor's sign" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "{ (2 > 1) + (3 > 1) }", "2" },
+        .{ "{ -(2 > 1) }", "-1" },
+        .{ "{ true ** 2 }", "1" },
+        .{ "{ true / 2 }", "0.5" },
+        .{ "{ 7 % -3 }", "-2" },
+        .{ "{ -7 % 3 }", "2" },
+        .{ "{ 7.5 % -2 }", "-0.5" },
+        .{ "{ -7.5 % 2 }", "0.5" },
+        .{ "{ 7 // -2 }", "-4" },
+    }) |case| try testing.expectEqualStrings(case[1], try renderTextForTest(a, case[0], &.{}));
+}
+
 test "renderText: if/elif/else" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2369,6 +2398,9 @@ test "malformed templates error, never crash" {
     try testing.expectError(error.ParseError, Template.init(a, "{%   %}"));
     for ([_][]const u8{ "{% endif %}", "{% if x %}{% endfor %}{% endif %}", "{% if x %}{% else %}{% elif y %}{% endif %}", "{% for i in x %}{% endif %}{% endfor %}" }) |unbalanced|
         try testing.expectError(error.ParseError, Template.init(a, unbalanced));
+    // Targets that would lose the value they name.
+    for ([_][]const u8{ "{% set a, b = x %}", "{% set x.y = 1 %}", "{% set = 1 %}", "{% set 1a = 1 %}", "{% for (k, v) in x %}{% endfor %}", "{% for k, in x %}{% endfor %}" }) |target|
+        try testing.expectError(error.ParseError, Template.init(a, target));
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ none|list }", &.{}));
     // Operating on undefined errors (member access on the undefined value)...
     try testing.expectError(error.EvalError, renderToMap(a, "{ undefined_var.attr }", "{}"));

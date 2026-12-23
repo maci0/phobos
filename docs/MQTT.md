@@ -117,6 +117,8 @@ bindings on exit. Iterating an object yields keys in insertion order. Use
 `list` and `tojson` filters convert collections. An explicit JSON null is
 defined and passes `is none`. Missing names or keys pass `is undefined`
 and use the fallback in `default`.
+`set` assigns one plain name and `for` binds one or two. Tuple targets and
+attribute targets such as `{% set ns.x = 1 %}` are configuration errors.
 
 List, tuple and dict literals are supported, as are `"%s" % value` formatting
 (`%s`, `%d`, `%i`, `%f`, `%.Nf`, `%%`), the `urlencode` filter and the string
