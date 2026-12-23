@@ -245,6 +245,8 @@ pub const VTable = struct {
     getItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!?json.Value,
     insertItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key, value: json.Value) Error!void,
     deleteItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!json.Value,
+    /// Optional replacement of several whole records in one atomic write.
+    insertItems: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, records: json.ObjectMap) Error!void = null,
     /// Sorted.
     listNamespaces: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error![][]const u8,
     getNamespace: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value,
@@ -332,6 +334,13 @@ pub const DataStore = struct {
     }
     pub fn insertItem(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
         return self.vtable.insertItem(self.ctx, arena, namespace, Key.init(key), value);
+    }
+    /// Replace whole records of one namespace. Both real backends store all or
+    /// none; one without the operation writes them in turn. Keys are not split
+    /// at dots.
+    pub fn insertItems(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, records: json.ObjectMap) Error!void {
+        if (self.vtable.insertItems) |op| return op(self.ctx, arena, namespace, records);
+        for (records.keys(), records.values()) |key, value| try self.insertItem(arena, namespace, Key{ .segments = &.{key} }, value);
     }
     pub fn deleteItem(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         return self.vtable.deleteItem(self.ctx, arena, namespace, Key.init(key));

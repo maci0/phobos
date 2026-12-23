@@ -221,6 +221,13 @@ pub const AuxField = struct {
         self.reported = true;
     }
 
+    fn resetTotals(self: *AuxField) void {
+        self.total = 0;
+        self.total_maximum = 0;
+        self.seeded = false;
+        self.reported = self.strategy != .basic or self.has_value;
+    }
+
     /// Moonraker reports totals of numeric fields that ask for one.
     fn hasTotals(self: *const AuxField) bool {
         return self.reported and self.strategy != .collect and (self.options.report_total or self.options.report_maximum);
@@ -422,17 +429,17 @@ pub const HistoryCtx = struct {
         return arr;
     }
 
-    /// Store the auxiliary totals, keeping those of fields that are not
-    /// configured now.
-    fn saveAuxTotals(self: *HistoryCtx, a: std.mem.Allocator) !void {
+    /// The auxiliary totals to store, with those of fields that are not
+    /// configured now. Null when no field has any.
+    fn storedAuxTotals(self: *HistoryCtx, a: std.mem.Allocator) !?std.json.Value {
         var arr: std.json.Array = .init(a);
         for (self.aux_fields.items) |*f| if (f.seeded and f.hasTotals()) try arr.append(try f.totals(a));
-        if (arr.items.len == 0) return;
+        if (arr.items.len == 0) return null;
         const stored = (try self.store.getItem(a, ns_totals, aux_totals_key)) orelse .null;
         if (stored == .array) for (stored.array.items) |item| {
             if (item == .object and self.findAuxField(item.object) == null) try arr.append(item);
         };
-        try self.store.insertItem(a, ns_totals, aux_totals_key, .{ .array = arr });
+        return .{ .array = arr };
     }
 
     fn findAuxField(self: *HistoryCtx, total: std.json.ObjectMap) ?*AuxField {
@@ -464,12 +471,7 @@ pub const HistoryCtx = struct {
     }
 
     fn resetAuxTotals(self: *HistoryCtx) void {
-        for (self.aux_fields.items) |*f| {
-            f.total = 0;
-            f.total_maximum = 0;
-            f.seeded = false;
-            f.reported = f.strategy != .basic or f.has_value;
-        }
+        for (self.aux_fields.items) |*f| f.resetTotals();
     }
 
     /// Called by JobStateCtx (under Core) when a job state transition is
@@ -558,10 +560,8 @@ pub const HistoryCtx = struct {
         // The record is written whole: a client may have deleted it meanwhile.
         const record = try self.saveJob(a, job.*, status, self.nowSecs());
         self.accumulateAux();
-        self.addToTotals(a, job.*) catch |err|
+        self.saveTotals(a, job.*) catch |err|
             std.log.warn("history totals update failed: {}", .{err});
-        self.saveAuxTotals(a) catch |err|
-            std.log.warn("history auxiliary totals update failed: {}", .{err});
         self.emitJob(a, "finished", record);
         self.clearCurrentJob();
     }
@@ -637,13 +637,18 @@ pub const HistoryCtx = struct {
         return std.math.add(u64, max_id, 1) catch error.JobIdExhausted;
     }
 
-    /// Count a finished job in the stored totals. A stored record without one
-    /// of the fields keeps that field absent.
-    fn addToTotals(self: *HistoryCtx, alloc: std.mem.Allocator, job: CurrentJob) !void {
-        var totals = switch (try loadTotals(self, alloc)) {
-            .object => |totals| totals,
-            else => return,
-        };
+    /// Store the totals with a finished job added.
+    fn saveTotals(self: *HistoryCtx, alloc: std.mem.Allocator, job: CurrentJob) !void {
+        var records: std.json.ObjectMap = .empty;
+        const totals = try loadTotals(self, alloc);
+        if (totals == .object) try records.put(alloc, totals_key, .{ .object = try addToTotals(alloc, totals.object, job) });
+        if (try self.storedAuxTotals(alloc)) |aux| try records.put(alloc, aux_totals_key, aux);
+        try self.store.insertItems(alloc, ns_totals, records);
+    }
+
+    /// `stored` with a finished job added. A field it does not have stays absent.
+    fn addToTotals(alloc: std.mem.Allocator, stored: std.json.ObjectMap, job: CurrentJob) !std.json.ObjectMap {
+        var totals = stored;
         for ([_]struct { []const u8, f64 }{
             .{ "total_jobs", 1 },
             .{ "total_time", job.total_duration },
@@ -656,7 +661,7 @@ pub const HistoryCtx = struct {
             .{ "longest_print", job.print_duration },
         }) |field| if (totals.contains(field[0]))
             try totals.put(alloc, field[0], .{ .float = @max(statNumber(totals, field[0]) orelse 0, field[1]) });
-        try saveTotals(self, alloc, .{ .object = totals });
+        return totals;
     }
 
     /// Send `notify_history_changed`. Runs under Core.
@@ -755,11 +760,6 @@ fn loadTotals(c: *HistoryCtx, alloc: std.mem.Allocator) !std.json.Value {
     const stored = try c.store.getItem(alloc, ns_totals, totals_key);
     if (stored) |v| return v;
     return buildBaseTotals(alloc);
-}
-
-/// Save totals to store.
-fn saveTotals(c: *HistoryCtx, alloc: std.mem.Allocator, totals: std.json.Value) !void {
-    try c.store.insertItem(alloc, ns_totals, totals_key, totals);
 }
 
 const JobEntry = ds.HistoryJob;
@@ -902,14 +902,21 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     // database/printer busy refusals, not a malformed request (400).
     if (c.current_job != null) return error.PrinterBusy;
     const last_totals = try loadTotals(c, alloc);
-    // Snapshot aux totals before clearing them.
     const last_aux = try c.buildAuxTotals(alloc);
-    const new_totals = try buildBaseTotals(alloc);
+    // Moonraker stores zeros for the fields of its sensors.
+    var aux: std.json.Array = .init(alloc);
+    for (c.aux_fields.items) |field| {
+        var zeroed = field;
+        zeroed.resetTotals();
+        if (zeroed.options.sensor_config and zeroed.hasTotals()) try aux.append(try zeroed.totals(alloc));
+    }
+    var records: std.json.ObjectMap = .empty;
+    try records.put(alloc, totals_key, try buildBaseTotals(alloc));
+    try records.put(alloc, aux_totals_key, .{ .array = aux });
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "last_totals", last_totals);
     try obj.put(alloc, "last_auxiliary_totals", .{ .array = last_aux });
-    try c.store.insertItem(alloc, ns_totals, aux_totals_key, .{ .array = .init(alloc) });
-    try saveTotals(c, alloc, new_totals);
+    try c.store.insertItems(alloc, ns_totals, records);
     c.resetAuxTotals();
     return .{ .object = obj };
 }
@@ -2529,8 +2536,38 @@ test "auxiliary totals continue after a restart and keep fields that are not con
     try testing.expectEqualStrings("sensor gone", stored[1].object.get("provider").?.string);
     var ctx = HistoryCtx{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
+    try ctx.registerAuxFieldOptions("sensor env", "peak", "temp", null, .maximum, .{ .sensor_config = true, .report_total = false, .report_maximum = true });
     _ = try handleResetTotals(&ctx, .null, a);
-    try testing.expectEqual(@as(usize, 0), (try db.getItem(a, ns_totals, aux_totals_key)).?.array.items.len);
+    var restarted = HistoryCtx{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
+    defer restarted.deinit();
+    try restarted.registerAuxFieldOptions("sensor env", "peak", "temp", null, .maximum, .{ .sensor_config = true, .report_total = false, .report_maximum = true });
+    try restarted.restoreAuxTotals();
+    // The totals of the field that is not configured are gone.
+    for ([_]std.json.Value{ (try db.getItem(a, ns_totals, aux_totals_key)).?, .{ .array = try ctx.buildAuxTotals(a) }, .{ .array = try restarted.buildAuxTotals(a) } }) |totals|
+        try testing.expectEqualStrings("[{\"provider\":\"sensor env\",\"field\":\"peak\",\"maximum\":0,\"total\":null}]", try std.json.Stringify.valueAlloc(a, totals, .{}));
+}
+
+test "a totals reset that cannot be stored whole changes neither total" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
+    defer ctx.deinit();
+    try ctx.registerAuxFieldOptions("sensor env", "use", "use", null, .accumulate, .{ .sensor_config = true, .report_total = true });
+    ctx.onJobStateChanged(JobEvent.started, .empty, .empty);
+    ctx.recordAuxValue("sensor env", "use", 4);
+    ctx.onJobStateChanged(JobEvent.complete, .empty, .empty);
+    const before = try std.json.Stringify.valueAlloc(a, try db.getNamespace(a, ns_totals), .{});
+    for ([_][]const u8{ totals_key, aux_totals_key }) |refused| {
+        try db.execSql(try a.printSentinel("CREATE TRIGGER refuse BEFORE UPDATE ON namespace_store WHEN new.key='{s}' BEGIN SELECT RAISE(ABORT, 'refused'); END", .{refused}, 0));
+        try testing.expectError(ds.Error.BackendError, handleResetTotals(&ctx, .null, a));
+        try testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, try db.getNamespace(a, ns_totals), .{}));
+        try testing.expectEqual(@as(f64, 4), ctx.aux_fields.items[0].total);
+        try db.execSql("DROP TRIGGER refuse");
+    }
 }
 
 test "prepJob preserves arbitrary fields and leaves its source unchanged" {

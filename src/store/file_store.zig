@@ -153,6 +153,14 @@ pub const FileStore = struct {
         try self.save(arena, namespace, obj);
     }
 
+    pub fn insertItems(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, records: json.ObjectMap) Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var obj = try self.load(arena, namespace);
+        for (records.keys(), records.values()) |key, value| try obj.put(arena, key, value);
+        try self.save(arena, namespace, obj);
+    }
+
     pub fn deleteItem(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         const pk = try ds.parseKey(key);
         const segs = pk.slice();
@@ -411,6 +419,32 @@ test "FileStore: insert / get / update / delete round-trip + persistence" {
             found = true;
         };
         try testing.expect(found);
+    }
+}
+
+test "insertItems: replaces whole records on both backends and keeps the others" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var files = try FileStore.open(testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", a));
+    defer files.deinit();
+    var sqlite = try @import("sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    for ([_]ds.DataStore{ files.dataStore(), sqlite.dataStore() }) |store| {
+        try store.insertItem(a, "ns", "kept", .{ .integer = 1 });
+        try store.insertItem(a, "ns", "old", .{ .integer = 2 });
+        var records: json.ObjectMap = .empty;
+        try records.put(a, "old", .{ .bool = true });
+        // Not split at the dot.
+        try records.put(a, "new.key", .{ .integer = 3 });
+        try store.insertItems(a, "ns", records);
+        const stored = (try store.getNamespace(a, "ns")).object;
+        try testing.expectEqual(@as(usize, 3), stored.count());
+        try testing.expectEqual(@as(i64, 1), stored.get("kept").?.integer);
+        try testing.expect(stored.get("old").?.bool);
+        try testing.expectEqual(@as(i64, 3), stored.get("new.key").?.integer);
     }
 }
 

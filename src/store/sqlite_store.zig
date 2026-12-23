@@ -431,6 +431,15 @@ pub const SqliteStore = struct {
         try self.execSql("COMMIT");
     }
 
+    pub fn insertItems(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, records: json.ObjectMap) Error!void {
+        self.lockRmw();
+        defer self.unlockRmw();
+        try self.beginWriteTx();
+        errdefer self.rollbackWriteTx();
+        for (records.keys(), records.values()) |key, value| try self.putRecord(arena, namespace, key, value);
+        try self.execSql("COMMIT");
+    }
+
     pub fn deleteItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         const pk = try ds.parseKey(key);
         const segs = pk.slice();
