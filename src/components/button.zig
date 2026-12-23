@@ -391,7 +391,7 @@ fn readEdges(button: *Button) void {
 fn runTemplates(button: *Button) void {
     const ctx = button.owner;
     const io = ctx.io orelse return;
-    // A canceled template method consumes the cancellation, hence the flag.
+    // A canceled template method may consume the cancellation, hence the flag.
     while (!ctx.stopped.isSet()) {
         button.wake.wait(io) catch return;
         const deadline = blk: {
