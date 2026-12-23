@@ -1507,6 +1507,12 @@ pub const App = struct {
         self.machine_ctx.setRunCmdFn(run_cmd_fn, ctx);
     }
 
+    /// Finish the running job as `server_exit`, as Moonraker does when it stops.
+    /// Caller holds Core, or every other thread has ended.
+    pub fn recordExitLocked(self: *App) void {
+        self.history_ctx.handleServerExit(self.job_state_ctx.getLastStats());
+    }
+
     /// Stop and join workers before freeing their dependencies.
     pub fn deinit(self: *App, io: std.Io) void {
         // Stop the callback producer while every consumer is still alive.
@@ -1532,7 +1538,7 @@ pub const App = struct {
         self.analysis_ctx.deinit(self.alloc);
         self.announcements_ctx.deinit();
         self.sensor_ctx.stopSampler();
-        self.history_ctx.handleServerExit(self.job_state_ctx.getLastStats());
+        self.recordExitLocked();
         // Stop Spoolman's socket and reporting workers before io/conns teardown.
         self.spoolman_ctx.deinit();
         // Stop the TD-1 discovery/poll thread (uses io + core) before teardown.

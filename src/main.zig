@@ -925,6 +925,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     defer tcp_listener.deinit(aio);
 
     std.log.info("listening on http://{s}:{d}", .{ startup.host, startup.port });
+    stopAcceptingOnTerm(tcp_listener.server.socket.handle);
     // serveWith already warns on the accept-loop faults it returns, but an
     // error reaching here without that line (spawn/concurrency failure in
     // client reaping) must not end the daemon on a bare stack dump: log it
@@ -939,6 +940,29 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
             .hint = "check the log above for the accept-loop fault; see journalctl/syslog for the daemon's previous lines",
         });
     };
+    std.log.info("exiting on SIGTERM", .{});
+    server_app.core.run(aio, app.App.recordExitLocked, .{&server_app});
+    // Joining the component workers could wait on a network timeout, and a
+    // restart needs the port.
+    std.process.exit(0);
+}
+
+/// Listening socket of the accept loop SIGTERM ends.
+var term_socket: std.posix.fd_t = undefined;
+
+/// Make the next SIGTERM end the accept loop on `socket`; a second one kills
+/// the process. shutdown(2) is async-signal-safe and wakes a blocked accept(2).
+fn stopAcceptingOnTerm(socket: std.posix.fd_t) void {
+    term_socket = socket;
+    std.posix.sigaction(.TERM, &.{
+        .handler = .{ .handler = struct {
+            fn handle(_: std.posix.SIG) callconv(.c) void {
+                _ = std.c.shutdown(term_socket, std.c.SHUT.RDWR);
+            }
+        }.handle },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART | std.posix.SA.RESETHAND,
+    }, null);
 }
 
 /// Fetch every announcement feed once, under Core like the refresh worker.
@@ -1932,4 +1956,19 @@ test "log escape: control bytes become hex escapes, text passes through" {
     var writer: std.Io.Writer = .fixed(&storage);
     try writeEscaped(&writer, "a\nb\x00c\x7fd\te");
     try std.testing.expectEqualStrings("a\\x0ab\\x00c\\x7fd\te", writer.buffered());
+}
+
+test "SIGTERM ends the accept loop" {
+    const io = std.testing.io;
+    var tcp_listener = try listener.Listener.bind(io, "127.0.0.1", 0);
+    defer tcp_listener.deinit(io);
+    stopAcceptingOnTerm(tcp_listener.server.socket.handle);
+    var serving = try io.concurrent(listener.Listener.serveWith, .{ &tcp_listener, io, @as(*anyopaque, &tcp_listener), struct {
+        fn handle(_: *anyopaque, _: std.Io, _: std.Io.net.Stream) void {}
+    }.handle });
+    defer serving.cancel(io) catch {};
+    // Give the task time to block in accept; an earlier signal must end it too.
+    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+    try std.posix.raise(.TERM);
+    try serving.await(io);
 }

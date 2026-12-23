@@ -86,6 +86,7 @@ API becomes available and passes both host and ARM checks.
 | SQLite bindings in `sqlite_c.zig` | No standard SQLite driver. The translated `SQLITE_TRANSIENT` function-pointer sentinel fails ARM alignment checks; the local opaque-pointer declaration preserves the C sentinel. |
 | Network address enumeration | `std.Io.net.Interface` maps names and indices but does not enumerate addresses. The `ip -json` fallback remains. |
 | Deadline socket sends in `util/socket_deadline.zig` | `operateTimeout` applies its deadline to the wait for writability, then `std.Io.Threaded` sends in blocking mode. `net_send` sends without blocking but needs a peer address, which connected Unix sockets reject. `std.c.sendmsg` with `MSG_DONTWAIT` sends what fits; waiting, deadlines and cancellation use `std.Io`. |
+| SIGTERM handler in `main.zig` | `std.Io` has no signal operation. `std.posix.sigaction` installs a handler that only calls `shutdown(2)` on the listening socket, which ends the accept loop; a second SIGTERM kills the process. |
 | WebSocket client frames | The standard server codec requires masked input and writes unmasked output. Client masking and bounded frame validation remain local. |
 
 Zig 0.17.1 has `std.Build.addTranslateC`; it does not have `@cImport`. Translation
