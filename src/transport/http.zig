@@ -1606,12 +1606,24 @@ fn fileErrResponse(alloc: std.mem.Allocator, err: anyerror) !Response {
     return errorResponse(alloc, reply.status, reply.message);
 }
 
+/// Response for a failed `streamUntilSeparator`. A write failure is ours (a
+/// full disk, or memory for a field), never a malformed form.
+fn uploadStreamFailure(err: UploadStreamError) struct { std.http.Status, []const u8 } {
+    return switch (err) {
+        error.UploadTooLarge => .{ .payload_too_large, "Upload too large" },
+        error.MalformedUpload => .{ .bad_request, "Invalid upload form" },
+        error.WriteFailed => .{ .internal_server_error, "Write error" },
+    };
+}
+
+const UploadStreamError = error{ UploadTooLarge, MalformedUpload, WriteFailed };
+
 /// Read from `r` into `out` (or discard, when null) until `sep` is found,
 /// consuming `sep`. Holds back at most `sep.len - 1` bytes between reads, so it
 /// works in bounded memory regardless of the part size (the whole point — a
 /// gcode upload streams to disk instead of buffering). Errors if the stream ends
 /// before `sep` (a malformed body).
-fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8, max: usize) !void {
+fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8, max: usize) UploadStreamError!void {
     var consumed: usize = 0;
     while (true) {
         const win = r.peekGreedy(sep.len) catch return error.MalformedUpload;
@@ -1714,17 +1726,17 @@ fn handleUploadStreaming(
             var wbuf2: [32 * 1024]u8 = undefined;
             var fw = staged.?.file.writer(io, &wbuf2);
             streamUntilSeparator(r, &fw.interface, part_sep, max_upload_bytes) catch |err| {
-                if (err == error.UploadTooLarge) return uploadError(req, alloc, headers, .payload_too_large, "Upload too large");
-                return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+                const status, const message = uploadStreamFailure(err);
+                return uploadError(req, alloc, headers, status, message);
             };
             fw.interface.flush() catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
             staged.?.file.sync(io) catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
         } else if (extractDispositionField(cd, "name")) |n| {
             // Small field value. Print/select fields may follow the file part.
             var vb: std.Io.Writer.Allocating = .init(alloc);
-            streamUntilSeparator(r, &vb.writer, part_sep, max_field_bytes) catch |e| {
-                if (e == error.UploadTooLarge) return uploadError(req, alloc, headers, .payload_too_large, "Upload too large");
-                return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+            streamUntilSeparator(r, &vb.writer, part_sep, max_field_bytes) catch |err| {
+                const status, const message = uploadStreamFailure(err);
+                return uploadError(req, alloc, headers, status, message);
             };
             if (std.mem.eql(u8, n, "root")) {
                 root_field = vb.written();
@@ -1740,9 +1752,9 @@ fn handleUploadStreaming(
             }
         } else {
             // Unknown field: discard, but still bound it so it can't run forever.
-            streamUntilSeparator(r, null, part_sep, max_field_bytes) catch |e| {
-                if (e == error.UploadTooLarge) return uploadError(req, alloc, headers, .payload_too_large, "Upload too large");
-                return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+            streamUntilSeparator(r, null, part_sep, max_field_bytes) catch |err| {
+                const status, const message = uploadStreamFailure(err);
+                return uploadError(req, alloc, headers, status, message);
             };
         }
 
@@ -1945,6 +1957,17 @@ test "streamUntilSeparator: content exceeding the cap returns UploadTooLarge" {
     defer out.deinit();
     // Cap of 5 < 10 bytes of content before the separator.
     try std.testing.expectError(error.UploadTooLarge, streamUntilSeparator(&rdr, &out.writer, sep, 5));
+}
+
+test "streamUntilSeparator: a failed write is a server error, not a malformed form" {
+    const sep = "\r\n--B";
+    var rdr = std.Io.Reader.fixed("0123456789" ++ sep);
+    var full: [4]u8 = undefined;
+    var out = std.Io.Writer.fixed(&full);
+    try std.testing.expectError(error.WriteFailed, streamUntilSeparator(&rdr, &out, sep, 64));
+    try std.testing.expectEqual(std.http.Status.internal_server_error, uploadStreamFailure(error.WriteFailed)[0]);
+    try std.testing.expectEqual(std.http.Status.bad_request, uploadStreamFailure(error.MalformedUpload)[0]);
+    try std.testing.expectEqual(std.http.Status.payload_too_large, uploadStreamFailure(error.UploadTooLarge)[0]);
 }
 
 test "streamUntilSeparator: content exactly at the cap is allowed" {
