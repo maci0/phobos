@@ -2174,16 +2174,15 @@ pub const SensorMqttBridge = struct {
         for (drivers) |d| app.mqtt_ctx.subscribeTopicLive(d.topic, d.qos);
     }
 
-    /// A null `qos` selects `[mqtt] default_qos`, as a configured 0 does
-    /// (mqtt.py `qos or self.qos`).
-    const Topic = struct { topic: []const u8, qos: ?u2 };
+    /// A `qos` of 0 selects `[mqtt] default_qos` (see `MqttCtx.subscribeTopicLive`).
+    const Topic = struct { topic: []const u8, qos: u2 };
     fn copyPowerTopics(self: *SensorMqttBridge, alloc: std.mem.Allocator) ![]Topic {
         var topics: std.ArrayList(Topic) = .empty;
         var it = self.app.power_ctx.devices.valueIterator();
         while (it.next()) |dev| {
             const d = dev.driver orelse continue;
             if (d.kind != .mqtt) continue;
-            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, d.opt("state_topic").?), .qos = subscriptionQos(if (d.opt("qos")) |q| try std.fmt.parseInt(i64, q, 10) else null) });
+            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, d.opt("state_topic").?), .qos = try std.fmt.parseInt(u2, d.opt("qos") orelse "0", 10) });
         }
         return topics.toOwnedSlice(alloc);
     }
@@ -2194,19 +2193,11 @@ pub const SensorMqttBridge = struct {
         while (it.next()) |entry| {
             const topic = entry.value_ptr.*.state_topic orelse continue;
             const section = try alloc.print("sensor {s}", .{entry.key_ptr.*});
-            const qos: ?i64 = if (self.app.cfg) |cfg| cfg.getInt(section, "qos") catch null else null;
-            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, topic), .qos = subscriptionQos(qos) });
+            // Range-checked when the section was read; an absent option is 0.
+            const qos: i64 = if (self.app.cfg) |cfg| cfg.getInt(section, "qos") catch 0 else 0;
+            try topics.append(alloc, .{ .topic = try alloc.dupe(u8, topic), .qos = std.math.cast(u2, qos) orelse 0 });
         }
         return topics.toOwnedSlice(alloc);
-    }
-
-    /// `configured` was range-checked when its section was read.
-    fn subscriptionQos(configured: ?i64) ?u2 {
-        return switch (configured orelse 0) {
-            1 => 1,
-            2 => 2,
-            else => null,
-        };
     }
 };
 
@@ -3559,23 +3550,10 @@ test "MQTT subscriptions use the qos of their sensor and power sections" {
     defer arena.deinit();
     const topics = try bridge.copyTopics(arena.allocator());
     try std.testing.expectEqual(@as(usize, 3), topics.len);
-    for (topics) |t| try std.testing.expectEqual(@as(?u2, if (std.mem.eql(u8, t.topic, "s/2")) 2 else null), t.qos);
+    for (topics) |t| try std.testing.expectEqual(@as(u2, if (std.mem.eql(u8, t.topic, "s/2")) 2 else 0), t.qos);
     const power = try bridge.copyPowerTopics(arena.allocator());
     try std.testing.expectEqual(@as(usize, 1), power.len);
-    try std.testing.expectEqual(@as(?u2, 1), power[0].qos);
-}
-
-test "fuzz subscriptionQos: only 1 and 2 override the default" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var bytes: [8]u8 = undefined;
-            smith.bytesWithHash(&bytes, 0);
-            for ([_]i64{ @bitCast(bytes), bytes[0] % 4 }) |value| {
-                const expected: ?u2 = if (value == 1 or value == 2) @intCast(value) else null;
-                try std.testing.expectEqual(expected, SensorMqttBridge.subscriptionQos(value));
-            }
-        }
-    }.run, .{});
+    try std.testing.expectEqual(1, power[0].qos);
 }
 
 test "file roots held by a request stay valid while Klippy adds and moves roots" {
