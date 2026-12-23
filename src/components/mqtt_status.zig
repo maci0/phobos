@@ -266,7 +266,8 @@ pub const StatusCtx = struct {
             }
             self.wake.reset();
             self.mutex.unlock(self.io);
-            if (self.next_tick) |deadline| {
+            const wake_at = if (self.cache == null) null else self.next_tick;
+            if (wake_at) |deadline| {
                 const nanos: i96 = @intFromFloat(@min(std.time.s_per_day, @max(0, deadline - clock.monotonicSeconds(self.io))) * std.time.ns_per_s);
                 self.wake.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(nanos), .clock = .awake } }) catch |err| switch (err) {
                     error.Timeout => {},
@@ -303,13 +304,17 @@ pub const StatusCtx = struct {
                     if (cfg.interval == 0) {
                         if (!std.mem.eql(u8, update.bytes, "{}")) try self.publish(update.bytes, update.eventtime);
                     } else {
+                        // An empty cache does not tick; rejoin the original schedule.
+                        if (self.cache == null) if (self.next_tick) |deadline| if (now >= deadline) {
+                            self.next_tick = deadline + (@floor((now - deadline) / cfg.interval) + 1) * cfg.interval;
+                        };
                         try self.merge(update.bytes);
                         self.cache_eventtime = update.eventtime;
                     }
                 },
             }
         }
-        if (self.next_tick) |deadline| if (now >= deadline) {
+        if (self.next_tick) |deadline| if (self.cache != null and now >= deadline) {
             self.next_tick = now + cfg.interval;
             try self.flush();
         };
@@ -484,6 +489,34 @@ test "mqtt status interval merges latest fields and disconnect flushes in order"
     try ctx.tick(101);
     try ctx.tick(101.5);
     try std.testing.expectEqual(@as(usize, 3), capture.messages.items.len);
+}
+
+test "mqtt status timer sleeps while its cache is empty and keeps its schedule" {
+    const alloc = std.testing.allocator;
+    const selectors = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extruder\":null}", .{});
+    defer selectors.deinit();
+    const update = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extruder\":{\"temperature\":30}}", .{});
+    defer update.deinit();
+    var ctx = StatusCtx.init(alloc, std.testing.io);
+    defer ctx.deinit();
+    try ctx.setConfig(.{ .instance_name = "forge", .status_interval = 0.5, .status_objects = selectors.value });
+    var capture: Capture = .{ .alloc = alloc };
+    defer capture.deinit();
+    ctx.publisher = Capture.publish;
+    ctx.publisher_ctx = &capture;
+    ctx.setBrokerConnected(true);
+    try ctx.klippyStarted(update.value, 10);
+    try ctx.tick(100);
+    try ctx.tick(100.5);
+    try std.testing.expectEqual(@as(usize, 1), capture.messages.items.len);
+    try std.testing.expect(ctx.cache == null);
+    // Idle for several intervals, then an update between two ticks waits for the next one.
+    try ctx.ingest(update.value, 12);
+    try ctx.tick(103.25);
+    try std.testing.expectEqual(@as(?f64, 103.5), ctx.next_tick);
+    try std.testing.expectEqual(@as(usize, 1), capture.messages.items.len);
+    try ctx.tick(103.5);
+    try std.testing.expectEqual(@as(usize, 2), capture.messages.items.len);
 }
 
 test "mqtt status split topics retain each value using configured qos" {
