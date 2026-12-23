@@ -1635,6 +1635,13 @@ fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8
     }
 }
 
+/// Answer an upload with an error. Upload responses never keep the connection
+/// alive: the body may be unread past the point of failure.
+fn uploadError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8) !void {
+    const body = try errorBody(alloc, @backingInt(status), message);
+    try req.respond(body, .{ .status = status, .extra_headers = headers, .keep_alive = false });
+}
+
 /// Stream a multipart/form-data upload straight from the socket to disk, so a
 /// large gcode upload runs in constant memory instead of buffering the whole body
 /// in the request arena. Form fields may precede or follow the staged file.
@@ -1656,33 +1663,13 @@ fn handleUploadStreaming(
         error.HttpExpectationFailed => unreachable, // serveConnInner refused it
         error.WriteFailed => return err,
     };
-    const bad = struct {
-        fn f(rq: *std.http.Server.Request, a: std.mem.Allocator, h: []const std.http.Header, msg: []const u8) !void {
-            const b = try errorBody(a, 400, msg);
-            try rq.respond(b, .{ .status = .bad_request, .extra_headers = h });
-        }
-    }.f;
-    const tooLarge = struct {
-        fn f(rq: *std.http.Server.Request, a: std.mem.Allocator, h: []const std.http.Header) !void {
-            const b = try errorBody(a, 413, "Upload too large");
-            try rq.respond(b, .{ .status = .payload_too_large, .extra_headers = h });
-        }
-    }.f;
 
     // First line is "--<boundary>\r\n"; the inter-part separator is "\r\n--<boundary>".
-    const first = r.takeDelimiterInclusive('\n') catch return bad(req, alloc, headers, "Invalid upload form");
+    const first = r.takeDelimiterInclusive('\n') catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
     const boundary_line = std.mem.trimEnd(u8, first, "\r\n");
     // An over-long boundary would make the separator outgrow the read buffer.
-    if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len > max_boundary_line) return bad(req, alloc, headers, "Invalid upload form");
+    if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len > max_boundary_line) return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
     const part_sep = try alloc.print("\r\n{s}", .{boundary_line});
-    // Server-side write failures are 500, not the `bad` 400 used for client
-    // form/path errors above — same envelope, correct status class.
-    const writeError = struct {
-        fn f(rq: *std.http.Server.Request, a: std.mem.Allocator, h: []const std.http.Header) !void {
-            const b = try errorBody(a, 500, "Write error");
-            try rq.respond(b, .{ .status = .internal_server_error, .extra_headers = h });
-        }
-    }.f;
 
     var root_field: ?[]const u8 = null;
     var path_field: ?[]const u8 = null;
@@ -1699,17 +1686,17 @@ fn handleUploadStreaming(
         // Part headers: lines until a blank line.
         var disp: ?[]const u8 = null;
         while (true) {
-            const line = r.takeDelimiterInclusive('\n') catch return bad(req, alloc, headers, "Invalid upload form");
+            const line = r.takeDelimiterInclusive('\n') catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
             const l = std.mem.trimEnd(u8, line, "\r\n");
             if (l.len == 0) break;
             if (std.ascii.startsWithIgnoreCase(l, "content-disposition:")) disp = try alloc.dupe(u8, l);
         }
-        const cd = disp orelse return bad(req, alloc, headers, "Invalid upload form");
+        const cd = disp orelse return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
 
         const upload_filename = extractUploadFilename(alloc, cd) catch
-            return bad(req, alloc, headers, "Invalid upload filename encoding");
+            return uploadError(req, alloc, headers, .bad_request, "Invalid upload filename encoding");
         if (upload_filename) |filename| {
-            if (file_name != null) return bad(req, alloc, headers, "Only one upload file is permitted");
+            if (file_name != null) return uploadError(req, alloc, headers, .bad_request, "Only one upload file is permitted");
             file_name = try alloc.dupe(u8, filename);
             // File part: resolve the destination from the fields seen so far and
             // stream its content straight to disk.
@@ -1719,25 +1706,25 @@ fn handleUploadStreaming(
             else
                 try alloc.print("{s}/{s}", .{ root_name, filename });
             const res = file_manager.resolveRequestPath(fctx, alloc, req_path) catch
-                return bad(req, alloc, headers, "Invalid upload path");
+                return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
             staged_destination = res;
-            if (!res.root.full_access or res.rel.len == 0) return bad(req, alloc, headers, "Invalid upload path");
-            upload_parent = res.parent(io, alloc, .{ .make_path = true }) catch return bad(req, alloc, headers, "Invalid upload path");
-            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return writeError(req, alloc, headers);
+            if (!res.root.full_access or res.rel.len == 0) return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
+            upload_parent = res.parent(io, alloc, .{ .make_path = true }) catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
+            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
             var wbuf2: [32 * 1024]u8 = undefined;
             var fw = staged.?.file.writer(io, &wbuf2);
             streamUntilSeparator(r, &fw.interface, part_sep, max_upload_bytes) catch |err| {
-                if (err == error.UploadTooLarge) return tooLarge(req, alloc, headers);
-                return bad(req, alloc, headers, "Invalid upload form");
+                if (err == error.UploadTooLarge) return uploadError(req, alloc, headers, .payload_too_large, "Upload too large");
+                return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
             };
-            fw.interface.flush() catch return writeError(req, alloc, headers);
-            staged.?.file.sync(io) catch return writeError(req, alloc, headers);
+            fw.interface.flush() catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
+            staged.?.file.sync(io) catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
         } else if (extractDispositionField(cd, "name")) |n| {
             // Small field value. Print/select fields may follow the file part.
             var vb: std.Io.Writer.Allocating = .init(alloc);
             streamUntilSeparator(r, &vb.writer, part_sep, max_field_bytes) catch |e| {
-                if (e == error.UploadTooLarge) return tooLarge(req, alloc, headers);
-                return bad(req, alloc, headers, "Invalid upload form");
+                if (e == error.UploadTooLarge) return uploadError(req, alloc, headers, .payload_too_large, "Upload too large");
+                return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
             };
             if (std.mem.eql(u8, n, "root")) {
                 root_field = vb.written();
@@ -1749,37 +1736,35 @@ fn handleUploadStreaming(
                 var params: std.json.ObjectMap = .empty;
                 try params.put(alloc, "print", .{ .string = vb.written() });
                 print_requested = @import("../json/params.zig").required(bool, .{ .object = params }, "print") catch
-                    return bad(req, alloc, headers, "Invalid print argument");
+                    return uploadError(req, alloc, headers, .bad_request, "Invalid print argument");
             }
         } else {
             // Unknown field: discard, but still bound it so it can't run forever.
             streamUntilSeparator(r, null, part_sep, max_field_bytes) catch |e| {
-                if (e == error.UploadTooLarge) return tooLarge(req, alloc, headers);
-                return bad(req, alloc, headers, "Invalid upload form");
+                if (e == error.UploadTooLarge) return uploadError(req, alloc, headers, .payload_too_large, "Upload too large");
+                return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
             };
         }
 
         // After the separator: "--" terminates the body; otherwise "\r\n" then the next part.
-        const lead = r.peek(2) catch return bad(req, alloc, headers, "Invalid upload form");
+        const lead = r.peek(2) catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
         if (lead[0] == '-' and lead[1] == '-') break :parts;
-        if (!std.mem.eql(u8, lead, "\r\n")) return bad(req, alloc, headers, "Invalid upload form");
+        if (!std.mem.eql(u8, lead, "\r\n")) return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
         r.toss(2);
     }
 
-    const filename = file_name orelse return bad(req, alloc, headers, "No file name specified in upload form");
+    const filename = file_name orelse return uploadError(req, alloc, headers, .bad_request, "No file name specified in upload form");
     const res = file_manager.finishUpload(fctx, alloc, &staged.?, staged_destination.?, root_field orelse "gcodes", path_field orelse "", filename, plate_index) catch |err| {
         if (err == error.FileInUse or err == error.Forbidden) {
-            const b = try errorBody(alloc, 403, if (err == error.FileInUse) "File currently in use" else "Path forbidden");
-            return req.respond(b, .{ .status = .forbidden, .extra_headers = headers });
+            return uploadError(req, alloc, headers, .forbidden, if (err == error.FileInUse) "File currently in use" else "Path forbidden");
         }
         // A traversal/escape or unknown root is the client's bad path (400 +
         // the same message the sibling resolve calls above use), not a 400
         // whose body is the raw Zig error name. Everything else is an
         // internal write failure: surface a stable message, never @errorName.
-        if (err == error.InvalidParams) return bad(req, alloc, headers, "Invalid upload path");
+        if (err == error.InvalidParams) return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
         if (err == error.UploadChanged) {
-            const b = try errorBody(alloc, 409, "Upload storage changed during upload");
-            return req.respond(b, .{ .status = .conflict, .extra_headers = headers });
+            return uploadError(req, alloc, headers, .conflict, "Upload storage changed during upload");
         }
         // Packaged (.gcode.3mf) extraction failures are caused by the
         // uploaded bytes or the `plateindex` field, so they take a client
@@ -1799,18 +1784,17 @@ fn handleUploadStreaming(
             err == error.ZipEncryptionUnsupported or err == error.ZipMultiDiskUnsupported or
             err == error.EndOfStream)
         {
-            return bad(req, alloc, headers, "Invalid archive");
+            return uploadError(req, alloc, headers, .bad_request, "Invalid archive");
         }
         {
             const reply = try jsonrpc.errorReply(err, .null, alloc);
             const code: u32 = @backingInt(reply.status);
             if (code >= 400 and code < 500 and err != error.InvalidParams) {
-                const b = try errorBody(alloc, @intCast(code), reply.message);
-                return req.respond(b, .{ .status = reply.status, .extra_headers = headers });
+                return uploadError(req, alloc, headers, reply.status, reply.message);
             }
         }
         std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
-        return writeError(req, alloc, headers);
+        return uploadError(req, alloc, headers, .internal_server_error, "Write error");
     };
     const packaged = fctx.print_config.profile == .forge_x and std.mem.eql(u8, root_field orelse "gcodes", "gcodes") and @import("../components/gcode_3mf.zig").isPackaged(filename);
     if (packaged) {
@@ -1820,7 +1804,7 @@ fn handleUploadStreaming(
     // notify_filelist_changed + result build run under Core (emitLocked assumes it).
     const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch |err| {
         std.log.warn("upload '{s}' post-write failed: {s}", .{ filename, @errorName(err) });
-        return writeError(req, alloc, headers);
+        return uploadError(req, alloc, headers, .internal_server_error, "Write error");
     };
     if (packaged and print_requested and !result.object.get("print_started").?.bool and !result.object.get("print_queued").?.bool)
         fctx.promptUpload(alloc, "failed", filename, "Print did not start. The file was saved.");
@@ -1839,11 +1823,11 @@ fn handleUploadStreaming(
         try out.put(alloc, "done", .{ .bool = true });
         const ov: std.json.Value = .{ .object = out };
         const ob = try std.json.Stringify.valueAlloc(alloc, ov, .{});
-        try req.respond(ob, .{ .status = .ok, .extra_headers = headers });
+        try req.respond(ob, .{ .status = .ok, .extra_headers = headers, .keep_alive = false });
         return;
     }
     const b = try wrapResult(alloc, result);
-    try req.respond(b, .{ .status = .ok, .extra_headers = headers });
+    try req.respond(b, .{ .status = .ok, .extra_headers = headers, .keep_alive = false });
 }
 
 /// Extract a `key="value"` parameter from a Content-Disposition header block.
@@ -3212,6 +3196,30 @@ test "a HEAD request with body headers is answered and closes the connection" {
         }
         try std.testing.expect(closes);
         try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+    }
+}
+
+test "upload responses announce the connection close" {
+    const ts = try @import("../testutil/server.zig").TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    const good = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.gcode\"\r\n\r\nG28\n\r\n--b--\r\n";
+    for ([_][]const u8{ good, "not a form\r\n" }) |body| {
+        const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+        defer stream.close(ts.io);
+        var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+        var wb: [512]u8 = undefined;
+        var writer = stream.writer(deadline.io(), &wb);
+        try writer.interface.print("POST /server/files/upload HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        try writer.interface.flush();
+        var rb: [2048]u8 = undefined;
+        var reader = stream.reader(deadline.io(), &rb);
+        var closes = false;
+        while (true) {
+            const line = try reader.interface.takeDelimiterInclusive('\n');
+            if (std.mem.eql(u8, line, "\r\n")) break;
+            if (std.ascii.eqlIgnoreCase(line, "connection: close\r\n")) closes = true;
+        }
+        try std.testing.expect(closes);
     }
 }
 
