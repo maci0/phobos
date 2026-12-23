@@ -81,21 +81,9 @@ fn writeLogLine(w: *std.Io.Writer, level_text: []const u8, scope_text: ?[]const 
 /// Write `bytes`, replacing control bytes (except tab) and DEL with
 /// `\xNN` escapes so embedded newlines cannot forge log lines.
 fn writeEscaped(w: *std.Io.Writer, bytes: []const u8) !void {
-    var start: usize = 0;
-    for (bytes, 0..) |b, i| {
-        if ((b < 0x20 and b != '\t') or b == 0x7f) {
-            if (i > start) try w.writeAll(bytes[start..i]);
-            var esc: [4]u8 = undefined;
-            const hex = "0123456789abcdef";
-            esc[0] = '\\';
-            esc[1] = 'x';
-            esc[2] = hex[b >> 4];
-            esc[3] = hex[b & 0xf];
-            try w.writeAll(&esc);
-            start = i + 1;
-        }
+    for (bytes) |b| {
+        if (std.ascii.isControl(b) and b != '\t') try w.print("\\x{x:0>2}", .{b}) else try w.writeByte(b);
     }
-    if (bytes.len > start) try w.writeAll(bytes[start..]);
 }
 
 test "log line shape: timestamp, level, scope, escaped message" {

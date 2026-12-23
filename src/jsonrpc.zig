@@ -329,31 +329,22 @@ pub fn isSlowDispatch(elapsed_ms: u64) bool {
     return elapsed_ms >= slow_dispatch_ms;
 }
 
-/// Correlation context for `logSlowDispatch`: the JSON-RPC `id` rendered
-/// caller-side (REST has none, so it stays "-"), plus the WS connection id
-/// when the caller has one.
-pub const SlowContext = struct {
+/// Which request a log line is about. REST requests have neither value.
+pub const LogContext = struct {
+    /// From `formatRequestId`.
     request_id: ?[]const u8 = null,
     connection_id: ?u64 = null,
-};
 
-pub fn logSlowDispatch(transport: TransportType, method: []const u8, started_ns: u64, io: std.Io, ctx: SlowContext) void {
-    const elapsed_ms = clock.elapsedMs(io, started_ns);
-    if (!isSlowDispatch(elapsed_ms)) return;
-    if (ctx.connection_id) |cid| {
-        std.log.warn("{t} {s} (connection {d}, request {s}) took {d} ms", .{ transport, method, cid, ctx.request_id orelse "-", elapsed_ms });
-    } else {
-        std.log.warn("{t} {s} (request {s}) took {d} ms", .{ transport, method, ctx.request_id orelse "-", elapsed_ms });
+    pub fn format(self: LogContext, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.connection_id) |id| try w.print("connection {d}, ", .{id});
+        try w.print("request {s}", .{self.request_id orelse "-"});
     }
-}
-
-/// Request correlation context for `logFault`: the JSON-RPC `id` is
-/// rendered caller-side (never the raw Value, which may be unprintable),
-/// plus the WS connection id when the caller has one. Either may be null.
-pub const FaultContext = struct {
-    request_id: ?[]const u8 = null,
-    connection_id: ?u64 = null,
 };
+
+pub fn logSlowDispatch(transport: TransportType, method: []const u8, started_ns: u64, io: std.Io, ctx: LogContext) void {
+    const elapsed_ms = clock.elapsedMs(io, started_ns);
+    if (isSlowDispatch(elapsed_ms)) std.log.warn("{t} {s} ({f}) took {d} ms", .{ transport, method, ctx, elapsed_ms });
+}
 
 /// Render a JSON-RPC id for a log line without allocating: integers and
 /// strings (the wire types) print directly; null/absent print as "-";
@@ -381,42 +372,10 @@ pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
 /// valid request, and the generic "Internal Server Error" reply carries no
 /// clue which method or why. `reply.status` decides, so a handler error
 /// with an explicit 5xx mapping (klippy timeout, agent gone) logs too.
-pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, reply: ErrorReply, ctx: FaultContext) void {
-    const code: u32 = @backingInt(reply.status);
-    if (code < 500) return;
-    const rid = ctx.request_id orelse "-";
-    // Method and request id are wire-controlled: escape C0/DEL bytes so a
-    // crafted value cannot forge log lines or inject terminal escapes.
-    // One fixed buffer holds the whole line (caller's stack, still live
-    // across the log call).
-    var buf: [1024]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    w.print("{t} ", .{transport}) catch {};
-    writeLogEscaped(&w, method) catch {};
-    if (ctx.connection_id) |cid| {
-        w.print(" (connection {d}, request ", .{cid}) catch {};
-    } else {
-        w.writeAll(" (request ") catch {};
-    }
-    writeLogEscaped(&w, rid) catch {};
-    w.print(") failed ({s}): ", .{@errorName(err)}) catch {};
-    writeLogEscaped(&w, reply.message) catch {};
-    // The fixed buffer can end mid-sequence (a multi-byte code point
-    // straddling byte 1024 leaves a dangling lead byte); cut the
-    // finished line back to a UTF-8 boundary, as formatRequestId does.
-    std.log.warn("{s}", .{unicode_case.truncateUtf8(w.buffered(), w.buffered().len)});
-}
-
-/// Write `s`, replacing C0 controls and DEL with `\xNN` escapes.
-fn writeLogEscaped(w: *std.Io.Writer, s: []const u8) !void {
-    const hex = "0123456789abcdef";
-    for (s) |c| {
-        if (c < 0x20 or c == 0x7f) {
-            try w.writeAll(&.{ '\\', 'x', hex[c >> 4], hex[c & 0xf] });
-        } else {
-            try w.writeAll(&.{c});
-        }
-    }
+/// Method and request id come from the wire; `main.logFn` escapes them.
+pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, reply: ErrorReply, ctx: LogContext) void {
+    if (@backingInt(reply.status) < 500) return;
+    std.log.warn("{t} {s} ({f}) failed ({s}): {s}", .{ transport, method, ctx, @errorName(err), reply.message });
 }
 
 /// Replace the reserved verb slot after an upstream failure. The caller must
@@ -461,6 +420,12 @@ test "a 5xx handler fault is logged with method and error; a 4xx is not" {
     var long_method: [2048]u8 = @splat('m');
     @memcpy(long_method[1500..1502], "\u{e9}");
     logFault(.INTERNAL, &long_method, error.BackendBoom, .{ .status = .internal_server_error, .rpc_code = 500, .message = "x" }, .{});
+}
+
+test "LogContext names the connection and the request" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("request -", try std.mem.print(&buf, "{f}", .{LogContext{}}));
+    try std.testing.expectEqualStrings("connection 3, request 42", try std.mem.print(&buf, "{f}", .{LogContext{ .request_id = "42", .connection_id = 3 }}));
 }
 
 test "formatRequestId renders wire ids and degrades safely" {
@@ -615,8 +580,7 @@ pub const Dispatcher = struct {
         // std.json.Stringify recurses per nesting level; the id is echoed, so
         // an over-deep request is refused before anything is serialized.
         if (jv.exceedsDepth(root, jv.max_value_depth)) {
-            std.log.warn("{t} malformed request (connection {}): nested too deeply", .{ caller.transport, caller.connection_id orelse 0 });
-            return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
+            return invalidRequest(alloc, caller, .null, "nested too deeply");
         }
         switch (root) {
             .object => |obj| return (try self.processObject(caller, obj, alloc)) orelse alloc.dupe(u8, &.{}),
@@ -624,19 +588,13 @@ pub const Dispatcher = struct {
                 // An empty batch is an invalid request, like a non-object
                 // batch item below — never a silent empty reply the client
                 // cannot distinguish from a notification-only batch gap.
-                if (items.items.len == 0) {
-                    std.log.warn("{t} malformed request (connection {}): empty batch", .{ caller.transport, caller.connection_id orelse 0 });
-                    return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
-                }
+                if (items.items.len == 0) return invalidRequest(alloc, caller, .null, "empty batch");
                 var out: std.Io.Writer.Allocating = .init(alloc);
                 defer out.deinit();
                 for (items.items) |item| {
                     const resp = switch (item) {
                         .object => |obj| try self.processObject(caller, obj, alloc),
-                        else => blk: {
-                            std.log.warn("{t} malformed request (connection {}): non-object batch item", .{ caller.transport, caller.connection_id orelse 0 });
-                            break :blk try jv.errorResponse(alloc, .null, -32600, "Invalid Request");
-                        },
+                        else => try invalidRequest(alloc, caller, .null, "non-object batch item"),
                     } orelse continue;
                     defer alloc.free(resp);
                     out.writer.writeByte(if (out.written().len == 0) '[' else ',') catch return error.OutOfMemory;
@@ -646,11 +604,17 @@ pub const Dispatcher = struct {
                 out.writer.writeByte(']') catch return error.OutOfMemory;
                 return out.toOwnedSlice();
             },
-            else => {
-                std.log.warn("{t} malformed request (connection {}): non-object request", .{ caller.transport, caller.connection_id orelse 0 });
-                return jv.errorResponse(alloc, .null, -32600, "Invalid Request");
-            },
+            else => return invalidRequest(alloc, caller, .null, "non-object request"),
         }
+    }
+
+    /// Log and answer a request that is not valid JSON-RPC. The log line never
+    /// includes the frame, which comes from the client.
+    fn invalidRequest(alloc: std.mem.Allocator, caller: Caller, id: std.json.Value, reason: []const u8) error{OutOfMemory}![]u8 {
+        var buf: [64]u8 = undefined;
+        const ctx: LogContext = .{ .request_id = formatRequestId(&buf, id), .connection_id = caller.connection_id };
+        std.log.warn("{t} malformed request ({f}): {s}", .{ caller.transport, ctx, reason });
+        return jv.errorResponse(alloc, id, -32600, "Invalid Request");
     }
 
     /// One request object. Null means no reply (a response object, or a
@@ -663,26 +627,11 @@ pub const Dispatcher = struct {
 
         const id: std.json.Value = obj.get("id") orelse .null;
         var id_buf: [64]u8 = undefined;
-        const fmt_id = formatRequestId(&id_buf, id);
+        const log_ctx: LogContext = .{ .request_id = formatRequestId(&id_buf, id), .connection_id = caller.connection_id };
         const jsonrpc_field = obj.get("jsonrpc") orelse .null;
-        // Malformed envelopes (bad/missing "jsonrpc", non-string "method")
-        // otherwise vanish: `logFault` reports only 5xx handler faults and
-        // the WS transport has no access line, so a broken or probing client
-        // leaves no journal trace. Log the transport, connection and
-        // rendered id -- never the frame itself (client-supplied). A
-        // response-shaped object (id + result/error, no method) is a reply,
-        // not a request, so it stays silent by design.
-        if (jsonrpc_field != .string or !std.mem.eql(u8, jsonrpc_field.string, "2.0")) {
-            if (obj.get("method") != null or (obj.get("result") == null and obj.get("error") == null)) {
-                std.log.warn("{t} malformed request (connection {}, request {s}): bad or missing jsonrpc field", .{ caller.transport, caller.connection_id orelse 0, fmt_id });
-            }
-            return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
-        }
+        if (jsonrpc_field != .string or !std.mem.eql(u8, jsonrpc_field.string, "2.0")) return try invalidRequest(alloc, caller, id, "bad or missing jsonrpc field");
         const method_field = obj.get("method") orelse return null;
-        if (method_field != .string) {
-            std.log.warn("{t} malformed request (connection {}, request {s}): method is not a string", .{ caller.transport, caller.connection_id orelse 0, fmt_id });
-            return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
-        }
+        if (method_field != .string) return try invalidRequest(alloc, caller, id, "method is not a string");
         const method = method_field.string;
 
         const entry = self.methods.get(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
@@ -719,7 +668,7 @@ pub const Dispatcher = struct {
         var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, injects_identity);
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
-            logFault(caller.transport, method, err, reply, .{ .request_id = fmt_id, .connection_id = caller.connection_id });
+            logFault(caller.transport, method, err, reply, log_ctx);
             return try formatError(alloc, id, reply);
         };
 
@@ -727,14 +676,13 @@ pub const Dispatcher = struct {
         // rest hold it. Bare tests wire no Core. Timing starts before the
         // lock so lock-wait (Core contention) counts toward latency: that
         // is the queueing an operator sees as a stalled request.
-        const dispatch_io = self.io;
-        const started_ns: u64 = if (dispatch_io) |dio| clock.monotonicNanos(dio) else 0;
-        defer if (dispatch_io) |dio_| if (started_ns != 0) logSlowDispatch(caller.transport, method, started_ns, dio_, .{ .request_id = fmt_id, .connection_id = caller.connection_id });
+        const started_ns: u64 = if (self.io) |io| clock.monotonicNanos(io) else 0;
+        defer if (self.io) |io| logSlowDispatch(caller.transport, method, started_ns, io, log_ctx);
         if (!entry.off_core) if (self.core) |core| core.lock(self.io.?);
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);
         const result = entry.handler(entry.ctx, params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
-            logFault(caller.transport, method, err, reply, .{ .request_id = fmt_id, .connection_id = caller.connection_id });
+            logFault(caller.transport, method, err, reply, log_ctx);
             return try formatError(alloc, id, reply);
         };
         if (id == .null) return null;
