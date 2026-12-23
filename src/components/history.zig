@@ -2132,6 +2132,8 @@ test "onJobStateChanged started: creates job, sets current_job_id, emits added" 
     // No end yet, so a `before` filter must not match it.
     try testing.expect(stored.?.object.get("end_time").? == .null);
     try testing.expect(!jobMatchesSinceBefore(stored.?, -1, 1e12));
+    // Totals count finished jobs only.
+    try testing.expect(try mem.dataStore().getItem(a, ns_totals, totals_key) == null);
 }
 
 test "onJobStateChanged complete: finishes job, clears current_job_id" {
