@@ -494,7 +494,8 @@ fn freeKeys(alloc: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) vo
 
 /// `src` with tabs expanded to `tab_size` stops. Like Python's
 /// `str.expandtabs`, columns count characters, not bytes, and restart at a line
-/// break. `buf` holds at least `tab_size` bytes for each byte of `src`.
+/// break. `src` is valid UTF-8, and `buf` holds at least `tab_size` bytes for
+/// each of its bytes.
 fn expandTabs(src: []const u8, buf: []u8, tab_size: usize) []u8 {
     var len: usize = 0;
     var col: usize = 0;
@@ -508,8 +509,7 @@ fn expandTabs(src: []const u8, buf: []u8, tab_size: usize) []u8 {
             col += spaces;
             i += 1;
         } else {
-            // An invalid byte counts as one character.
-            const size = @min(std.unicode.utf8ByteSequenceLength(c) catch 1, src.len - i);
+            const size = std.unicode.utf8ByteSequenceLength(c) catch unreachable;
             @memcpy(buf[len..][0..size], src[i..][0..size]);
             len += size;
             col = if (c == '\r' or c == '\n') 0 else col + 1;
@@ -1379,14 +1379,16 @@ test "fuzz globMatch: no panics" {
 test "fuzz expandTabs and stripInlineComment stay within the line" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var in: [128]u8 = undefined;
-            smith.bytesWithHash(&in, 0);
-            for (&in) |*byte| if (byte.* < 0x60) {
-                byte.* = " \t\\#;a"[byte.* % 6];
-            };
-            var buf: [in.len * 4]u8 = undefined;
-            const expanded = expandTabs(&in, &buf, 4);
-            try std.testing.expect(expanded.len >= in.len);
+            // The parser refuses invalid UTF-8 before it expands tabs.
+            const pieces = [_][]const u8{ " ", "\t", "\\", "#", ";", "a", "\u{e9}", "\u{20ac}", "\u{1f600}" };
+            var picks: [64]u8 = undefined;
+            smith.bytesWithHash(&picks, 0);
+            var storage: [picks.len * 4]u8 = undefined;
+            var in: std.ArrayList(u8) = .initBuffer(&storage);
+            for (picks) |pick| in.appendSliceAssumeCapacity(pieces[pick % pieces.len]);
+            var buf: [storage.len * 4]u8 = undefined;
+            const expanded = expandTabs(in.items, &buf, 4);
+            try std.testing.expect(expanded.len >= in.items.len);
             try std.testing.expect(std.mem.findScalar(u8, expanded, '\t') == null);
             const len = expanded.len;
             try std.testing.expect(stripInlineComment(expanded).len <= len);

@@ -835,9 +835,13 @@ test "fuzz print stats copy bounded arbitrary strings" {
             defer ps.deinit(testing.allocator);
             try ps.put(testing.allocator, "filename", .{ .string = &raw });
             js.statusUpdate(.{ .object = ps });
-            const expected = raw;
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            // Invalid sequences are stored as U+FFFD.
+            const expected = try jv.sanitizeString(a, try a.dupe(u8, &raw));
             @memset(&raw, 0);
-            try testing.expectEqualSlices(u8, &expected, js.getLastStats().get("filename").?.string);
+            try testing.expectEqualSlices(u8, expected, js.getLastStats().get("filename").?.string);
         }
     }.run, .{});
 }

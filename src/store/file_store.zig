@@ -699,7 +699,7 @@ test "fuzz FileStore restore: mutated archives never crash or mutate on error" {
             @memset(&bytes, 0);
             @memcpy(bytes[0..valid.len], valid);
             const pos = smith.valueRangeAtMost(u16, 0, @intCast(bytes.len - 1));
-            const span = smith.valueRangeAtMostWithHash(u16, 0, 24, 1);
+            const span = @min(smith.valueRangeAtMostWithHash(u16, 0, 24, 1), bytes.len - pos);
             smith.bytesWithHash(bytes[pos..][0..span], 2);
             const len = if (smith.value(bool)) smith.valueRangeAtMost(u16, 0, @intCast(bytes.len)) else @as(u16, @intCast(valid.len));
             const crafted = bytes[0..len];
