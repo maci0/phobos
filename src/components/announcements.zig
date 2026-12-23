@@ -375,26 +375,13 @@ pub const AnnouncementsCtx = struct {
         if (!self.fetchEnabled() or names.len == 0) return false;
         const io = self.io.?;
         if (self.dev_mode) return self.refreshLocalFeeds(arena, names);
-        const downloads = try arena.alloc(Download, names.len);
-        const urls = try arena.alloc([]const u8, names.len);
-        for (downloads, urls, names) |*d, *url, name| {
-            // Defense in depth: names loaded from the store/config are
-            // re-validated before interpolation into the fetch URL; an
-            // invalid legacy name is skipped, never fetched.
-            if (!validFeedName(name)) {
-                d.* = .{ .name = try arena.dupe(u8, name) };
-                url.* = "";
-                continue;
-            }
-            d.* = .{ .name = try arena.dupe(u8, name), .etag = try self.loadEtag(arena, name) };
-            url.* = try feedUrl(arena, name);
-        }
+        const downloads = try self.prepareDownloads(arena, names);
         {
             self.bus.core.unlock(io);
             defer self.bus.core.lock(io);
-            for (downloads, urls) |*d, url| {
-                if (url.len == 0 or self.refresh_stop.isSet()) break;
-                d.fetch(arena, io, url, FETCH_TIMEOUT);
+            for (downloads) |*d| {
+                if (self.refresh_stop.isSet()) break;
+                d.fetch(arena, io, FETCH_TIMEOUT);
             }
         }
         var changed = false;
@@ -410,6 +397,18 @@ pub const AnnouncementsCtx = struct {
             }) or changed;
         }
         return changed;
+    }
+
+    /// The requests for `names`. A stored name can predate the check in
+    /// `handlePostFeed`; an invalid one is left out, never put into a URL.
+    fn prepareDownloads(self: *AnnouncementsCtx, arena: std.mem.Allocator, names: []const []const u8) ![]Download {
+        var downloads: std.ArrayList(Download) = try .initCapacity(arena, names.len);
+        for (names) |name| if (validFeedName(name)) downloads.appendAssumeCapacity(.{
+            .name = try arena.dupe(u8, name),
+            .url = try feedUrl(arena, name),
+            .etag = try self.loadEtag(arena, name),
+        });
+        return downloads.items;
     }
 
     fn refreshLocalFeeds(self: *AnnouncementsCtx, arena: std.mem.Allocator, names: []const []const u8) !bool {
@@ -718,12 +717,13 @@ const EntryIndex = struct {
 /// One feed download for `refreshFeeds`; all memory is in the refresh arena.
 const Download = struct {
     name: []const u8,
+    url: []const u8,
     etag: ?[]const u8 = null,
     /// Null when the request failed or timed out.
     response: ?http_get.Result = null,
 
-    /// GET `url` with the stored ETag, cancelling the request after `timeout`.
-    fn fetch(self: *Download, arena: std.mem.Allocator, io: std.Io, url: []const u8, timeout: std.Io.Duration) void {
+    /// Request the feed with the stored ETag, giving up after `timeout`.
+    fn fetch(self: *Download, arena: std.mem.Allocator, io: std.Io, timeout: std.Io.Duration) void {
         const Task = struct {
             fn run(a: std.mem.Allocator, tio: std.Io, u: []const u8, etag: ?[]const u8, done: *std.Io.Event) anyerror!http_get.Result {
                 defer done.set(tio);
@@ -731,8 +731,8 @@ const Download = struct {
             }
         };
         var done: std.Io.Event = .unset;
-        var task = io.concurrent(Task.run, .{ arena, io, url, self.etag, &done }) catch |err| {
-            std.log.warn("failed to update subscription '{s}' from {s}: {}", .{ self.name, url, err });
+        var task = io.concurrent(Task.run, .{ arena, io, self.url, self.etag, &done }) catch |err| {
+            std.log.warn("failed to update subscription '{s}' from {s}: {}", .{ self.name, self.url, err });
             return;
         };
         _ = sleep.untilStopped(io, timeout, &done);
@@ -1397,6 +1397,44 @@ test "handleList: include_dismissed=false filters dismissed entries" {
     const p = try mkParams(a, "{\"include_dismissed\":false}");
     const result = try handleList(@ptrCast(&ctx), p, a);
     try testing.expectEqual(@as(usize, 1), result.object.get("entries").?.array.items.len);
+}
+
+test "prepareDownloads: an invalid stored name leaves the other feeds" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    try mem.dataStore().insertItem(a, ns_moonraker, "announcements.klipper.etag", .{ .string = "tag" });
+    var bus: NotifyBus = undefined;
+    var ctx = try AnnouncementsCtx.init(testing.allocator, testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    const downloads = try ctx.prepareDownloads(a, &.{ "moonraker", "../secret", "", "klipper" });
+    try testing.expectEqual(@as(usize, 2), downloads.len);
+    try testing.expect(downloads[0].etag == null);
+    try testing.expectEqualStrings(MOONLIGHT_BASE_URL ++ "/assets/klipper.xml", downloads[1].url);
+    try testing.expectEqualStrings("tag", downloads[1].etag.?);
+}
+
+test "fuzz prepareDownloads: every request stays below the feed directory" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var bus: NotifyBus = undefined;
+            var ctx = try AnnouncementsCtx.init(testing.allocator, testing.io, mem.dataStore(), &bus);
+            defer ctx.deinit();
+            var name: [12]u8 = undefined;
+            smith.bytesWithHash(&name, 0);
+            const len = smith.valueRangeAtMostWithHash(u8, 0, name.len, 1);
+            for (try ctx.prepareDownloads(arena.allocator(), &.{ name[0..len], "klipper" })) |download| {
+                const rest = std.mem.cutPrefix(u8, download.url, MOONLIGHT_BASE_URL ++ "/assets/").?;
+                try testing.expect(std.mem.findAny(u8, rest, "/?#\\") == null);
+            }
+        }
+    }.run, .{});
 }
 
 test "feedUrl percent-encodes non-ASCII feed names" {
@@ -2602,9 +2640,9 @@ test "Download.fetch: a stalled server is cancelled after the timeout" {
     defer server.deinit(io);
     const url = try arena.allocator().print("http://127.0.0.1:{d}/assets/f.xml", .{server.socket.address.getPort()});
 
-    var d: Download = .{ .name = "f" };
+    var d: Download = .{ .name = "f", .url = url };
     const start = std.Io.Clock.Timestamp.now(io, .awake);
-    d.fetch(arena.allocator(), io, url, .fromMilliseconds(200));
+    d.fetch(arena.allocator(), io, .fromMilliseconds(200));
     try testing.expect(d.response == null);
     try testing.expect(start.untilNow(io).raw.toMilliseconds() < 5000);
 }
@@ -2703,4 +2741,11 @@ test "announcement refresh stops before starting another feed download" {
         try testing.expectEqual(@min(stop_after, AnnouncementsCtx.builtin_feeds.len), fake.attempts);
         try testing.expect(!result.object.get("modified").?.bool);
     }
+    // A name stored without the current check is skipped, not a stop.
+    for ([_][]const u8{ "../secret", "extra" }) |name| try appendOwned(env.ctx.gpa, &env.ctx.stored, name);
+    fake.attempts = 0;
+    fake.stop_after = 0;
+    env.ctx.refresh_stop = .unset;
+    _ = try env.core.run(testing.io, handleUpdate, .{ @as(*anyopaque, &env.ctx), std.json.Value.null, arena.allocator() });
+    try testing.expectEqual(AnnouncementsCtx.builtin_feeds.len + 1, fake.attempts);
 }
