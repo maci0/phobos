@@ -2620,7 +2620,10 @@ test "the reporting worker saves while disconnected, then idles until extrusion"
         }
     };
     var worker = try io.concurrent(SpoolmanCtx.reportSupervisor, .{&ctx});
-    errdefer worker.cancel(io);
+    errdefer {
+        ctx.ws_stop.set(io);
+        worker.cancel(io);
+    }
     try Step.wait(&ctx, io, Step.idle);
     for ([_][]const u8{ "{\"toolhead\":{\"position\":[0,0,0,0]}}", "{\"toolhead\":{\"position\":[0,0,0,4]}}" }) |update|
         try core.run(io, SpoolmanCtx.onKlippyStatusLocked, .{ &ctx, try mkParams(a, update), @as(std.json.Value, .null) });

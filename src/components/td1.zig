@@ -886,8 +886,10 @@ test "TD1 reader stops when its device is unplugged" {
         const reader = try DeviceReader.create(&ctx, aio, &core, .{ .path = pty.path(), .serial = "GONE" });
         try testing.expect(try core.run(aio, Td1Ctx.addReader, .{ &ctx, reader }));
         try reader.start();
-        var request: [25]u8 = undefined;
-        _ = try pty.readSomeTimeout(&request, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        // The whole request, so that the reader waits for the reply when the device goes.
+        var request: ["retrieve file\nerrors.txt\n".len]u8 = undefined;
+        var n: usize = 0;
+        while (n < request.len) n += try pty.readSomeTimeout(request[n..], .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
         break :blk reader;
     };
     // The protocol deadline is 5 s, so an earlier finish means the hang-up ended the read.

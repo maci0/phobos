@@ -3011,7 +3011,13 @@ test "timer worker sleeps past its first pass, wakes for new deadlines and stops
     ctx.setIo(io);
     ctx.core = &core;
     try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .timer = 0.02 });
+    // The worker resets the event right before it sleeps.
+    ctx.timer_wake.set(io);
     try ctx.startTimerWorker();
+    for (0..400) |_| {
+        if (!ctx.timer_wake.isSet()) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.Timeout;
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     _ = try core.run(io, PowerCtx.processDevice, .{ &ctx, "psu", "on", false, arena.allocator() });
