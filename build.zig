@@ -168,7 +168,7 @@ pub fn build(b: *std.Build) void {
             "sh", "-c",
             "out=$(mktemp) || exit 1; trap 'rm -f \"$out\"' EXIT; " ++
                 "\"$@\" --cache-dir=.scratch/zig-cache >\"$out\" 2>&1; rc=$?; cat \"$out\"; " ++
-                "nonsentinel=$(grep -E '^[0-9]+/[0-9]+ ' \"$out\" | grep -vc 'main\\.test_0\\.\\.\\.' || true); test $rc -eq 0 && test ${nonsentinel:-0} -ge 1",
+                "nonsentinel=$(grep -aE '^[0-9]+/[0-9]+ ' \"$out\" | grep -avc 'main\\.test_0\\.\\.\\.' || true); test $rc -eq 0 && test ${nonsentinel:-0} -ge 1",
             "sh",
         });
         guard.addArtifactArg2(unit, .{});
