@@ -140,6 +140,7 @@ pub const registry = @import("server/registry.zig");
 pub const methods = @import("server/methods.zig");
 pub const zip_writer = @import("util/zip_writer.zig");
 pub const sleep = @import("util/sleep.zig");
+pub const replay_ledger = @import("util/replay_ledger.zig");
 pub const rounding = @import("util/rounding.zig");
 pub const tls = @import("util/tls.zig");
 pub const process = @import("util/process.zig");

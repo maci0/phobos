@@ -57,6 +57,7 @@ const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const clock = @import("../util/clock.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const ReplayLedger = @import("../util/replay_ledger.zig").ReplayLedger;
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -89,11 +90,6 @@ pub const max_oneshot_tokens: usize = 128;
 /// without limit. At cap, new creation is refused (existing accounts,
 /// including the API user, are unaffected).
 pub const max_users: usize = 256;
-/// Bounded replay ledger for `handlePostApiKey` Idempotency-Key values:
-/// a lost-response retry returns the key minted by the first attempt
-/// instead of rotating again (which would orphan the key the client
-/// never received). FIFO; keys past the window re-rotate on replay.
-const max_api_key_replays: usize = 128;
 /// Bounded replay ledger for `handleUserPost` Idempotency-Key values:
 /// a lost-response retry of account creation returns tokens for the
 /// account the first attempt created (password re-verified) instead of
@@ -729,12 +725,11 @@ pub const AuthCtx = struct {
     trusted_owned: bool = false,
     domains: ?*Domains = null,
     oneshot: std.ArrayList(OneshotToken) = .empty,
-    /// Recent `api_key` rotations keyed by client Idempotency-Key (gpa-owned
-    /// key + minted key). Bounded FIFO; see `max_api_key_replays`.
-    api_key_replays: std.ArrayList(struct { key: []const u8, minted: [32]u8 }) = .empty,
-    /// Recent account creations keyed by client Idempotency-Key (gpa-owned
-    /// key + username). Bounded FIFO; see `max_user_create_replays`.
-    user_create_replays: std.ArrayList(struct { key: []const u8, username: []const u8 }) = .empty,
+    /// Idempotency-Key that minted the current `api_key` (gpa-owned): its
+    /// lost-response retry returns that key instead of rotating again.
+    api_key_replay: ?[]const u8 = null,
+    /// Account creations by Idempotency-Key; the identity is the username.
+    user_create_replays: ReplayLedger(max_user_create_replays) = .{},
     /// Guards `users`, `api_key` and `oneshot` after startup: connection tasks
     /// authenticate outside Core while access.* handlers mutate under Core.
     /// Leaf lock: never acquire Core or another lock while holding it.
@@ -779,15 +774,7 @@ pub const AuthCtx = struct {
             self.gpa.free(t.username);
         }
         self.oneshot.deinit(self.gpa);
-        for (self.api_key_replays.items) |*r| {
-            std.crypto.secureZero(u8, &r.minted);
-            self.gpa.free(r.key);
-        }
-        self.api_key_replays.deinit(self.gpa);
-        for (self.user_create_replays.items) |*r| {
-            self.gpa.free(r.key);
-            self.gpa.free(r.username);
-        }
+        if (self.api_key_replay) |key| self.gpa.free(key);
         self.user_create_replays.deinit(self.gpa);
         var fail_it = self.login_failures.iterator();
         while (fail_it.next()) |entry| {
@@ -1214,26 +1201,6 @@ fn clearLoginFailures(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8)
     }
 }
 
-/// Record one successful account creation under its Idempotency-Key.
-/// Best-effort like the api_key ledger: on allocation failure the
-/// creation still stands and a later replay falls back to UserExists.
-/// Caller holds `mutex`.
-fn recordUserCreateReplay(c: *AuthCtx, key: []const u8, username: []const u8) void {
-    const owned_key = c.gpa.dupe(u8, key) catch return;
-    errdefer c.gpa.free(owned_key);
-    const owned_user = c.gpa.dupe(u8, username) catch return;
-    errdefer c.gpa.free(owned_user);
-    c.user_create_replays.append(c.gpa, .{ .key = owned_key, .username = owned_user }) catch return;
-    if (c.user_create_replays.items.len > max_user_create_replays) {
-        const excess = c.user_create_replays.items.len - max_user_create_replays;
-        for (c.user_create_replays.items[0..excess]) |*old| {
-            c.gpa.free(old.key);
-            c.gpa.free(old.username);
-        }
-        std.mem.copyForwards(@TypeOf(c.user_create_replays.items[0]), c.user_create_replays.items[0..max_user_create_replays], c.user_create_replays.items[excess..]);
-        c.user_create_replays.shrinkRetainingCapacity(max_user_create_replays);
-    }
-}
 /// Shared login/create logic. Returns a JSON object
 /// {username, token, source, refresh_token, action}.
 fn loginOrCreate(
@@ -1279,12 +1246,8 @@ fn loginOrCreate(
         const idem = (webreq.optional([]const u8, params, @import("../jsonrpc.zig").idempotency_key_key) catch null) orelse "";
         if (c.users.getPtr(username)) |existing| {
             if (idem.len != 0) {
-                var mine = false;
-                for (c.user_create_replays.items) |r| {
-                    if (std.mem.eql(u8, r.key, idem) and std.mem.eql(u8, r.username, username)) mine = true;
-                }
                 const now = nowSecondsInt(c.io);
-                if (mine and !loginThrottled(c, username, remote_ip, now) and
+                if (c.user_create_replays.find(idem, username) != null and !loginThrottled(c, username, remote_ip, now) and
                     std.mem.eql(u8, existing.source, source))
                 {
                     var salt: [32]u8 = undefined;
@@ -1302,11 +1265,7 @@ fn loginOrCreate(
             }
             return error.UserExists;
         }
-        if (idem.len != 0) {
-            for (c.user_create_replays.items) |r| {
-                if (std.mem.eql(u8, r.key, idem) and !std.mem.eql(u8, r.username, username)) return error.UserExists;
-            }
-        }
+        if (c.user_create_replays.contains(idem) and c.user_create_replays.find(idem, username) == null) return error.UserExists;
         if (c.users.count() >= max_users) return error.ServiceUnavailable;
         var salt: [32]u8 = undefined;
         try c.io.randomSecure(&salt);
@@ -1320,7 +1279,7 @@ fn loginOrCreate(
             .created_on = nowSeconds(c.io),
         };
         const created = try issueTokens(c, alloc, u, true);
-        if (idem.len != 0) recordUserCreateReplay(c, idem, username);
+        c.user_create_replays.record(c.gpa, idem, username, "");
         return created;
     } else {
         const now = nowSecondsInt(c.io);
@@ -1662,11 +1621,8 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // instead of rotating again, which would invalidate the returned key.
     // A later rotation under a different key supersedes the ledger entry.
     const idem = webreq.optional([]const u8, params, @import("../jsonrpc.zig").idempotency_key_key) catch null;
-    if (idem) |k| if (c.api_key_replays.items.len > 0) {
-        const last = c.api_key_replays.items[c.api_key_replays.items.len - 1];
-        if (std.mem.eql(u8, last.key, k) and std.mem.eql(u8, &last.minted, &c.api_key)) {
-            return .{ .string = try alloc.dupe(u8, &last.minted) };
-        }
+    if (idem) |k| if (c.api_key_replay) |last| {
+        if (std.mem.eql(u8, last, k)) return .{ .string = try alloc.dupe(u8, &c.api_key) };
     };
     var raw: [16]u8 = undefined;
     try c.io.randomSecure(&raw);
@@ -1679,22 +1635,9 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     tmpl.password = &new_key;
     try c.putUser(tmpl);
     c.api_key = new_key;
-    if (idem) |k| {
-        const owned = c.gpa.dupe(u8, k) catch return .{ .string = response };
-        c.api_key_replays.append(c.gpa, .{ .key = owned, .minted = new_key }) catch {
-            c.gpa.free(owned);
-            return .{ .string = response };
-        };
-        if (c.api_key_replays.items.len > max_api_key_replays) {
-            const excess = c.api_key_replays.items.len - max_api_key_replays;
-            for (c.api_key_replays.items[0..excess]) |*old| {
-                std.crypto.secureZero(u8, &old.minted);
-                c.gpa.free(old.key);
-            }
-            std.mem.copyForwards(@TypeOf(c.api_key_replays.items[0]), c.api_key_replays.items[0..max_api_key_replays], c.api_key_replays.items[excess..]);
-            c.api_key_replays.shrinkRetainingCapacity(max_api_key_replays);
-        }
-    }
+    if (c.api_key_replay) |last| c.gpa.free(last);
+    // Best effort: without the record a retry rotates again.
+    c.api_key_replay = if (idem) |k| c.gpa.dupe(u8, k) catch null else null;
     return .{ .string = response };
 }
 
@@ -2850,7 +2793,7 @@ test "fuzz handleUserPost idempotency replay: never panics, bounded ledger" {
             try params.put(a, "_idempotency_key", .{ .string = key });
             _ = handleUserPost(@ptrCast(&ctx), .{ .object = params }, a) catch {};
             _ = handleUserPost(@ptrCast(&ctx), .{ .object = params }, a) catch {};
-            try std.testing.expect(ctx.user_create_replays.items.len <= max_user_create_replays);
+            try std.testing.expect(ctx.user_create_replays.entries.items.len <= max_user_create_replays);
         }
     }.run, .{});
 }
