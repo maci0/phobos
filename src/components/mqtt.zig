@@ -35,6 +35,7 @@ const webreq = @import("../json/params.zig");
 const sleep = @import("../util/sleep.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
+const turn = @import("../server/turn.zig");
 const mqtt_client = @import("mqtt_client.zig");
 const mqtt_proto = @import("mqtt_proto.zig");
 const mqtt_status = @import("mqtt_status.zig");
@@ -993,6 +994,7 @@ pub fn handleSubscribe(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.m
     var waiter: Waiter = .{ .topic = topic, .qos = qos };
     try ctx.addWaiter(io, &waiter);
     defer ctx.removeWaiter(io, &waiter);
+    turn.pass();
     const payload = try decodePayload(alloc, try ctx.awaitMessage(io, &waiter, timeout));
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "topic", .{ .string = topic });
@@ -1035,7 +1037,7 @@ pub fn registerMqtt(reg: *Registry, ctx: *MqttCtx) !void {
     // Broker I/O blocks, so every MQTT handler runs off the Core lock. They
     // touch only MqttCtx state guarded by its own locks.
     try reg.registerEndpoint(.{ .path = "/server/mqtt/publish", .methods = &.{.POST}, .transports = &local_transports, .off_core = true, .brief = true }, c, handlePublish);
-    try reg.registerEndpoint(.{ .path = "/server/mqtt/subscribe", .methods = &.{.POST}, .transports = &local_transports, .off_core = true }, c, handleSubscribe);
+    try reg.registerEndpoint(.{ .path = "/server/mqtt/subscribe", .methods = &.{.POST}, .transports = &local_transports, .off_core = true, .brief = true }, c, handleSubscribe);
     try reg.dispatcher.registerEntry("server.mqtt.publish_mqtt_topic", .{ .ctx = c, .handler = handlePublishPrefixed, .transports = &local_transports, .off_core = true, .keeps_turn = true });
 }
 
@@ -1225,7 +1227,15 @@ test "handleSubscribe times out without a broker and releases its waiter" {
     defer ctx.deinit();
     try ctx.setConfig(test_options);
     ctx.io = testing.io;
+    // The next request may start once the subscription is made.
+    var probe: @import("../testutil/turn_probe.zig").TurnProbe(*MqttCtx, struct {
+        fn subscribed(c: *MqttCtx) bool {
+            return c.waiter_count == 1;
+        }
+    }.subscribed) = .{ .context = &ctx };
+    probe.install();
     try testing.expectError(error.MqttTimeout, handleSubscribe(@ptrCast(&ctx), try mkParams(a, "{\"topic\":\"t\",\"timeout\":0.02}"), a));
+    try probe.expectPassed(1);
     try testing.expectEqual(@as(usize, 0), ctx.waiter_count);
 }
 

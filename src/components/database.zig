@@ -37,6 +37,7 @@
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const registry = @import("../server/registry.zig");
+const turn = @import("../server/turn.zig");
 const ds = @import("../store/datastore.zig");
 const jv = @import("../json/value.zig");
 const webreq = @import("../json/params.zig");
@@ -480,6 +481,7 @@ pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     try requirePrivileged(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
+    turn.pass();
     try printingRefusal(c, alloc, params, "Cannot compact database while printing");
     const res = (try c.store.compactDatabase(alloc)) orelse return error.BackendError;
     var obj: std.json.ObjectMap = .empty;
@@ -540,6 +542,7 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     try requirePrivileged(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
+    turn.pass();
     try printingRefusal(c, alloc, params, "Cannot backup database while printing");
     const io = c.io orelse return error.BackendError;
     const dir_path = try backupDir(c, alloc);
@@ -743,6 +746,7 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     try requirePrivileged(params);
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
+    // Keeps the turn: later requests of the connection read what it restores.
     try printingRefusal(c, alloc, params, "Cannot restore database while printing");
     const filename = try webreq.required([]const u8, params, "filename");
     if (!backupFilenameValid(filename)) return error.InvalidParams;
@@ -821,7 +825,7 @@ pub fn registerDatabase(reg: *Registry, ctx: *DbCtx) !void {
 
     // ---- /server/database/compact ----
     try reg.registerEndpoint(
-        .{ .path = "/server/database/compact", .methods = &.{.POST}, .off_core = true },
+        .{ .path = "/server/database/compact", .methods = &.{.POST}, .off_core = true, .brief = true },
         c,
         handleCompact,
     );
@@ -830,14 +834,14 @@ pub fn registerDatabase(reg: *Registry, ctx: *DbCtx) !void {
     // POST + DELETE in one call → multi-verb → "server.database.post_backup"
     // and "server.database.delete_backup".
     try reg.registerEndpoint(
-        .{ .path = "/server/database/backup", .methods = &.{ .POST, .DELETE }, .off_core = true },
+        .{ .path = "/server/database/backup", .methods = &.{ .POST, .DELETE }, .off_core = true, .brief = true },
         c,
         handleBackup,
     );
 
     // ---- /server/database/restore ----
     try reg.registerEndpoint(
-        .{ .path = "/server/database/restore", .methods = &.{.POST}, .off_core = true },
+        .{ .path = "/server/database/restore", .methods = &.{.POST}, .off_core = true, .brief = true },
         c,
         handleRestore,
     );
@@ -1248,6 +1252,13 @@ test "handleGetItem: no key → whole namespace returned" {
     try testing.expectError(error.InvalidParams, handleGetItem(@ptrCast(&ctx), try mkParams(a, "{\"namespace\":\"wholens\",\"key\":1}"), a));
 }
 
+/// The next request may start once the maintenance slot is taken.
+const MaintenanceProbe = @import("../testutil/turn_probe.zig").TurnProbe(*DbCtx, struct {
+    fn locked(ctx: *DbCtx) bool {
+        return ctx.maintenance_mutex.state.load(.acquire) != .unlocked;
+    }
+}.locked);
+
 test "handleCompact: response shape has previous_size/new_size" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1256,7 +1267,10 @@ test "handleCompact: response shape has previous_size/new_size" {
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io };
+    var probe: MaintenanceProbe = .{ .context = &ctx };
+    probe.install();
     const result = try handleCompact(@ptrCast(&ctx), .null, a);
+    try probe.expectPassed(1);
     // Exact values, not >=0 (which a swapped-field bug would pass):
     // a fresh in-memory DB holds the namespace_store table plus its
     // PK autoindex and the history-order index open() adds
@@ -1282,7 +1296,10 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     defer sqlite.deinit();
     try sqlite.insertItem(a, "moonraker", "k1", .{ .integer = 42 });
     var ctx: DbCtx = .{ .store = sqlite.dataStore(), .io = testing.io, .backup_dir = bdir };
+    var probe: MaintenanceProbe = .{ .context = &ctx };
+    probe.install();
     const bk = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\"}"), a);
+    try probe.expectPassed(1);
     try testing.expectEqualStrings("bak1", bk.object.get("filename").?.string);
     try testing.expect(std.mem.endsWith(u8, bk.object.get("backup_path").?.string, "bak1"));
     // Prune outcome is in the response (normally empty): a caller that

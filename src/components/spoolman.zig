@@ -48,6 +48,7 @@ const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
 const registry = @import("../server/registry.zig");
+const turn = @import("../server/turn.zig");
 const ds = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");
 const ws_client_mod = @import("ws_client.zig");
@@ -959,7 +960,7 @@ fn proxyRequest(
 ) !ProxyResponse {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const response = try bounded.run(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }, proxyRoundTrip, .{ arena.allocator(), io, method, url, payload, sent });
+    const response = try bounded.run(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }, proxyRoundTrip, .{ arena.allocator(), io, method, url, payload, sent, turn.current });
     var headers: std.json.ObjectMap = .empty;
     var it = response.headers.iterator();
     while (it.next()) |h| try headers.put(out, try out.dupe(u8, h.key_ptr.*), .{ .string = try out.dupe(u8, h.value_ptr.string) });
@@ -978,6 +979,7 @@ fn proxyRoundTrip(
     url: []const u8,
     payload: ?[]const u8,
     sent: ?*bool,
+    held: ?*turn.Turn,
 ) !ProxyResponse {
     var client: std.http.Client = .{ .allocator = out, .io = io };
     defer client.deinit();
@@ -1005,6 +1007,7 @@ fn proxyRoundTrip(
     } else {
         try req.sendBodiless();
     }
+    if (held) |current| current.pass(current);
 
     var redirect_buf: [8 * 1024]u8 = undefined;
     var response = try req.receiveHead(if (payload == null) &redirect_buf else &.{});
@@ -1061,7 +1064,7 @@ pub fn registerSpoolman(reg: *Registry, ctx: *SpoolmanCtx) !void {
     // the HTTP round trip blocks, and the handler reads only config set before
     // serving plus the atomic WebSocket state.
     try reg.registerEndpoint(
-        .{ .path = "/server/spoolman/proxy", .methods = &.{.POST}, .off_core = true },
+        .{ .path = "/server/spoolman/proxy", .methods = &.{.POST}, .off_core = true, .brief = true },
         c,
         handleProxy,
     );
@@ -1997,6 +2000,15 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
         content_type_len: usize = 0,
         body: [64]u8 = undefined,
         body_len: usize = 0,
+        /// Set when the client's next request may start.
+        next: std.Io.Event = .unset,
+        /// Answer only after `next`.
+        waits: bool = false,
+
+        fn startNext(self: *@This()) bool {
+            self.next.set(testing.io);
+            return true;
+        }
 
         /// Serve one request, recording the request target, content type and body.
         fn serve(self: *@This(), s: *std.Io.net.Server, aio: std.Io, reply: []const u8) void {
@@ -2023,6 +2035,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
             }
             r.interface.readSliceAll(self.body[0..length]) catch return;
             self.body_len = length;
+            if (self.waits) self.next.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return;
             var wbuf: [512]u8 = undefined;
             var w = stream.writer(aio, &wbuf);
             w.interface.writeAll(reply) catch return;
@@ -2037,9 +2050,13 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
     ctx.io = io;
     ctx.ws_connected.store(true, .release);
 
-    var peer: Peer = .{};
+    var peer: Peer = .{ .waits = true };
     var task = try io.concurrent(Peer.serve, .{ &peer, &server, io, @as([]const u8, "HTTP/1.1 201 Created\r\nX-Test: yes\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"id\":3}") });
+    // The next request may start once this one is sent, before the answer.
+    var probe: @import("../testutil/turn_probe.zig").TurnProbe(*Peer, Peer.startNext) = .{ .context = &peer };
+    probe.install();
     const ok = try handleProxy(@ptrCast(&ctx), try mkParams(a, "{\"request_method\":\"POST\",\"path\":\"/v1/spool\",\"query\":\"a=1\",\"body\":{\"x\":1},\"use_v2_response\":true}"), a);
+    try probe.expectPassed(1);
     task.await(io);
     try testing.expectEqualStrings("/api/v1/spool?a=1", peer.target[0..peer.target_len]);
     try testing.expectEqualStrings("application/json", peer.content_type[0..peer.content_type_len]);

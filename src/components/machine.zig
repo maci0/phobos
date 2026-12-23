@@ -42,6 +42,7 @@ const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
+const turn = @import("../server/turn.zig");
 const notify = @import("../server/notify.zig");
 const jv = @import("../json/value.zig");
 const usb_ids = @import("usb_ids.zig");
@@ -2014,6 +2015,7 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
         }
         ctx.sudo_mutex.lockUncancelable(ctx.clock_io);
         defer ctx.sudo_mutex.unlock(ctx.clock_io);
+        turn.pass();
         if (ctx.sudo_password) |pwd| {
             if (ctx.hostIo()) |io| {
                 const valid = try runPasswordCheck(io, ctx.sudo_check_argv, pwd);
@@ -2079,6 +2081,7 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     const copy = try ctx.gpa.dupe(u8, pwd);
     ctx.sudo_mutex.lockUncancelable(ctx.clock_io);
     defer ctx.sudo_mutex.unlock(ctx.clock_io);
+    turn.pass();
     if (ctx.sudo_password) |old| ctx.gpa.free(old);
     ctx.sudo_password = copy;
     ctx.sudo_validated = null;
@@ -2633,8 +2636,8 @@ pub fn registerMachine(reg: *Registry, ctx: *MachineCtx) !void {
     try reg.registerEndpoint(.{ .path = "/machine/services/start", .methods = &.{.POST} }, c, handleServiceStart);
 
     // Outside Core: these touch no Core state and may block on sudo or device files.
-    try reg.registerEndpoint(.{ .path = "/machine/sudo/info", .methods = &.{.GET}, .off_core = true }, c, handleSudoInfo);
-    try reg.registerEndpoint(.{ .path = "/machine/sudo/password", .methods = &.{.POST}, .off_core = true }, c, handleSudoPassword);
+    try reg.registerEndpoint(.{ .path = "/machine/sudo/info", .methods = &.{.GET}, .off_core = true, .brief = true }, c, handleSudoInfo);
+    try reg.registerEndpoint(.{ .path = "/machine/sudo/password", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleSudoPassword);
 
     try reg.registerEndpoint(.{ .path = "/machine/peripherals/usb", .methods = &.{.GET}, .off_core = true }, c, handleUsb);
     try reg.registerEndpoint(.{ .path = "/machine/peripherals/serial", .methods = &.{.GET}, .off_core = true }, c, handleSerial);
@@ -4585,7 +4588,16 @@ test "handleSudoPassword: stores password and acks" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // The next request may start once this one holds the lock.
+    var probe: @import("../testutil/turn_probe.zig").TurnProbe(*MachineCtx, struct {
+        fn locked(ctx: *MachineCtx) bool {
+            return ctx.sudo_mutex.state.load(.acquire) != .unlocked;
+        }
+    }.locked) = .{ .context = &c };
+    probe.install();
     const r = try handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"hunter2\"}"), a);
+    _ = try handleSudoInfo(@ptrCast(&c), try objParams(a, "{\"check_access\":true}"), a);
+    try probe.expectPassed(2);
     try testing.expectEqual(false, r.object.get("is_restarting").?.bool);
     try testing.expectEqual(@as(usize, 1), r.object.get("sudo_responses").?.array.items.len);
     try testing.expectEqualStrings("hunter2", c.sudo_password.?);

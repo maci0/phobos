@@ -121,6 +121,52 @@ fn replayIdentity(alloc: std.mem.Allocator, source: ?Resolved, target: Resolved)
     return std.mem.join(alloc, "\x00", &.{ target.root.name, target.rel });
 }
 
+/// Changes to files, one at a time in the order requested.
+const Changes = struct {
+    mutex: std.Io.Mutex = .init,
+    left: std.Io.Condition = .init,
+    /// Tickets given out, and tickets done.
+    entered: u64 = 0,
+    done: u64 = 0,
+
+    /// Take a ticket, the number of changes that must be done first. `leave`
+    /// must follow, after `wait`.
+    pub fn enter(self: *Changes, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        defer self.entered += 1;
+        return self.entered;
+    }
+
+    pub fn ready(self: *Changes, io: std.Io, ticket: u64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.done >= ticket;
+    }
+
+    /// Not cancelable: a ticket that is given up would block the later ones.
+    /// The change that runs is canceled as well, so this ends.
+    pub fn wait(self: *Changes, io: std.Io, ticket: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.done < ticket) self.left.waitUncancelable(io, &self.mutex);
+    }
+
+    pub fn leave(self: *Changes, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.done += 1;
+        self.left.broadcast(io);
+    }
+
+    /// Changes behind the one that runs.
+    pub fn waiting(self: *Changes, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.entered - self.done -| 1;
+    }
+};
+
 pub const FileCtx = struct {
     auto_analysis: ?*anyopaque = null,
     gpa: std.mem.Allocator,
@@ -137,10 +183,9 @@ pub const FileCtx = struct {
     /// Guards metadata_cache, which is read and filled outside Core. No-op when
     /// io is unset.
     metadata_cache_mutex: std.Io.Mutex = .init,
-    /// Serializes moves, copies and archives, which release Core while they
-    /// transfer data, and uploads becoming visible. Never wait for it with Core
-    /// held; see `lockTransfers`.
-    transfer_mutex: std.Io.Mutex = .init,
+    /// Moonraker's `sync_lock`. Never wait for it with Core held; see
+    /// `lockChanges`.
+    changes: Changes = .{},
     /// `root/relative` paths omitted from listings. Forge-X `excludes`.
     excludes: [][]const u8 = &.{},
     excludes_owned: bool = false,
@@ -445,18 +490,41 @@ pub const FileCtx = struct {
     }
 
     /// Call `function` with Core released, for work that takes long on a large
-    /// file or directory. Call under Core. A `Root` it uses stays valid: the App
-    /// frees published roots only at shutdown.
+    /// file or directory. The connection's next request may start. Call under
+    /// Core.
     fn outsideCore(self: *const FileCtx, io: std.Io, comptime function: anytype, args: anytype) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
+        turn.pass();
+        return self.releasingCore(io, function, args);
+    }
+
+    /// The same for a listing: the connection's next request, which may delete
+    /// what is listed, waits. A `Root` that `function` uses stays valid: the App
+    /// frees published roots only at shutdown.
+    fn releasingCore(self: *const FileCtx, io: std.Io, comptime function: anytype, args: anytype) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
         if (self.bus) |bus| bus.core.unlock(io);
         defer if (self.bus) |bus| bus.core.lock(io);
-        turn.pass();
         return @call(.auto, function, args);
     }
 
-    /// Take `transfer_mutex`. Call under Core.
-    fn lockTransfers(self: *FileCtx, io: std.Io) !void {
-        return self.outsideCore(io, std.Io.Mutex.lock, .{ &self.transfer_mutex, io });
+    /// Wait for the changes requested before this one. Call under Core, and
+    /// `changes.leave` afterwards. Core and the turn are kept unless it waits.
+    fn lockChanges(self: *FileCtx, io: std.Io) void {
+        const ticket = self.changes.enter(io);
+        if (self.changes.ready(io, ticket)) return;
+        if (turn.current) |current| if (current.waiting_change) |latest| {
+            latest.* = ticket;
+        };
+        self.outsideCore(io, Changes.wait, .{ &self.changes, io, ticket });
+    }
+
+    /// Call under Core before files are read. Behind a change that the same
+    /// connection requested and that still waits, the read has to wait like a
+    /// change: true means that `changes.leave` must follow.
+    fn lockRead(self: *FileCtx, io: std.Io) bool {
+        const latest = (turn.current orelse return false).waiting_change orelse return false;
+        if (latest.* == 0 or self.changes.ready(io, latest.* + 1)) return false;
+        self.lockChanges(io);
+        return true;
     }
 
     fn requireIo(self: *const FileCtx) error{NotReady}!std.Io {
@@ -1173,9 +1241,11 @@ pub fn handleRoots(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Alloca
 pub fn handleList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
+    const locked = ctx.lockRead(io);
+    defer if (locked) ctx.changes.leave(io);
     const root_name = ((try webreq.optional([]const u8, params, "root")) orelse "gcodes");
     const root = ctx.findRoot(root_name) orelse return error.InvalidParams;
-    return ctx.outsideCore(io, listRoot, .{ ctx, io, alloc, root });
+    return ctx.releasingCore(io, listRoot, .{ ctx, io, alloc, root });
 }
 
 fn listRoot(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, root: Root) !std.json.Value {
@@ -1243,10 +1313,12 @@ fn entryStat(io: std.Io, alloc: std.mem.Allocator, dir: Dir, name: []const u8, k
 pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
+    const locked = ctx.lockRead(io);
+    defer if (locked) ctx.changes.leave(io);
     const path = ((try webreq.optional([]const u8, params, "path")) orelse "gcodes");
     const extended = ((try webreq.optional(bool, params, "extended")) orelse false);
     const resolved = try resolveRequestPath(ctx, alloc, path);
-    return ctx.outsideCore(io, readDirectory, .{ ctx, io, alloc, resolved, extended });
+    return ctx.releasingCore(io, readDirectory, .{ ctx, io, alloc, resolved, extended });
 }
 
 fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: Resolved, extended: bool) !std.json.Value {
@@ -1365,6 +1437,8 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     if (!resolved.root.full_access) return error.Forbidden;
     if (resolved.rel.len == 0) return error.Forbidden; // cannot recreate the root
 
+    ctx.lockChanges(io);
+    defer ctx.changes.leave(io);
     // Lost-response retry of the same logical mkdir: the directory already
     // exists because the first attempt applied it. A keyed replay reports
     // success without re-creating or re-notifying; an unkeyed replay keeps
@@ -1401,6 +1475,8 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
 
     if (!resolved.root.full_access) return error.Forbidden;
     if (resolved.rel.len == 0) return error.Forbidden; // cannot delete root
+    ctx.lockChanges(io);
+    defer ctx.changes.leave(io);
     if (try resolvedKind(io, alloc, resolved) != .dir) return error.NotFound;
     // The loaded-file guard applies to both rmdir flavors: an empty
     // directory holding the active print's file is impossible, but the
@@ -1441,8 +1517,8 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const src = try resolveRequestPath(ctx, alloc, source);
     const dst = try resolveRequestPath(ctx, alloc, dest);
     if (!dst.root.full_access) return error.Forbidden;
-    try ctx.lockTransfers(io);
-    defer ctx.transfer_mutex.unlock(io);
+    ctx.lockChanges(io);
+    defer ctx.changes.leave(io);
     const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
     const src_kind = try resolvedKind(io, alloc, src);
     if (src_kind == .missing) {
@@ -1646,6 +1722,8 @@ pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8)
     const io = try ctx.requireIo();
     const resolved = try resolveRequestPath(ctx, alloc, path);
     if (!resolved.root.full_access) return error.Forbidden;
+    ctx.lockChanges(io);
+    defer ctx.changes.leave(io);
     if (try resolvedKind(io, alloc, resolved) != .file) return error.NotFound;
     try ctx.checkInUse(resolved, false);
     var parent = resolved.parent(io, alloc, .{}) catch |err| return accessError(err);
@@ -1666,6 +1744,8 @@ pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8)
 pub fn handleMetadata(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
+    const locked = ctx.lockRead(io);
+    defer if (locked) ctx.changes.leave(io);
     const resolved = try resolveGcode(ctx, alloc, try webreq.required([]const u8, params, "filename"));
     return ctx.outsideCore(io, metadataOf, .{ ctx, alloc, resolved });
 }
@@ -1949,6 +2029,8 @@ pub fn handleMetascan(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const req = try alloc.print("gcodes/{s}", .{filename});
     const resolved = try resolveRequestPath(ctx, alloc, req);
     if (!isGcodeExt(filename)) return error.InvalidParams;
+    ctx.lockChanges(io);
+    defer ctx.changes.leave(io);
     if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, filename);
     return ctx.outsideCore(io, rescan, .{ ctx, io, alloc, resolved });
 }
@@ -2003,6 +2085,8 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const destination = try resolveRequestPath(ctx, alloc, dest);
     if (!destination.root.full_access or archiveReserved(ctx.excludes, destination)) return error.Forbidden;
     if (destination.rel.len == 0) return error.InvalidParams;
+    ctx.lockChanges(io);
+    defer ctx.changes.leave(io);
     try ctx.checkInUse(destination, false);
     return ctx.outsideCore(io, createArchive, .{ ctx, destination, requested, store_only, alloc }) catch |err| switch (err) {
         error.ArchiveTooLarge => error.InvalidParams,
@@ -2040,8 +2124,6 @@ const ArchiveSources = struct {
 
 fn createArchive(ctx: *FileCtx, destination: Resolved, requested: []const []const u8, store_only: bool, alloc: std.mem.Allocator) !std.json.Value {
     const io = try ctx.requireIo();
-    try ctx.transfer_mutex.lock(io);
-    defer ctx.transfer_mutex.unlock(io);
     var scratch_arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
@@ -2212,10 +2294,10 @@ pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.Fil
 fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
     const io = try ctx.requireIo();
     {
-        // A move deletes its source after copying it, and with it an upload that
-        // became visible there in between.
-        try ctx.transfer_mutex.lock(io);
-        defer ctx.transfer_mutex.unlock(io);
+        // A move deletes its source after copying it. An upload that became
+        // visible there in between would be deleted with it.
+        ctx.changes.wait(io, ctx.changes.enter(io));
+        defer ctx.changes.leave(io);
         if (ctx.bus) |bus| try bus.core.run(io, FileCtx.replaceUpload, .{ ctx, alloc, output, resolved }) else try ctx.replaceUpload(alloc, output, resolved);
     }
     if (ctx.bus) |bus| return bus.core.run(io, scanUpload, .{ ctx, alloc, resolved });
@@ -2414,17 +2496,17 @@ test "a copy waits for another transfer without holding Core" {
     defer c.deinit();
     const params = try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/b.gcode\"}");
 
-    try c.transfer_mutex.lock(io);
+    c.changes.wait(io, c.changes.enter(io));
     var copy = try io.concurrent(struct {
         fn run(ctx: *FileCtx, p: std.json.Value, alloc: std.mem.Allocator) anyerror!void {
             _ = try ctx.bus.?.core.run(testing.io, handleCopy, .{ @as(*anyopaque, @ptrCast(ctx)), p, alloc });
         }
     }.run, .{ &c, params, a });
     var ms: usize = 0;
-    while (c.transfer_mutex.state.load(.acquire) != .contended and ms < 10_000) : (ms += 1) try io.sleep(.fromMilliseconds(1), .awake);
+    while (c.changes.waiting(io) == 0 and ms < 10_000) : (ms += 1) try io.sleep(.fromMilliseconds(1), .awake);
     const core_free = core.mutex.tryLock();
     if (core_free) core.unlock(io);
-    c.transfer_mutex.unlock(io);
+    c.changes.leave(io);
     try copy.await(io);
     try testing.expect(core_free);
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/b.gcode"));
@@ -2452,19 +2534,98 @@ test "an upload waits for a running transfer without holding Core" {
         try staged.file.writePositionalAll(io, name, 0);
         const path = try std.Io.Dir.path.join(a, &.{ "config", name });
 
-        try c.transfer_mutex.lock(io);
+        c.changes.wait(io, c.changes.enter(io));
         var upload = try io.concurrent(finishUpload, .{ &c, a, &staged, initial, "config", "", name, null });
         var ms: usize = 0;
-        while (c.transfer_mutex.state.load(.acquire) != .contended and tr.exists(path) == .missing and ms < 10_000) : (ms += 1) try io.sleep(.fromMilliseconds(1), .awake);
+        while (c.changes.waiting(io) == 0 and tr.exists(path) == .missing and ms < 10_000) : (ms += 1) try io.sleep(.fromMilliseconds(1), .awake);
         const early = tr.exists(path);
         const core_free = core.mutex.tryLock();
         if (core_free) core.unlock(io);
-        c.transfer_mutex.unlock(io);
+        c.changes.leave(io);
         _ = try upload.await(io);
         try testing.expectEqual(StatKind.missing, early);
         try testing.expect(core_free);
         try testing.expectEqualStrings(name, try tr.tmp.dir.readFileAlloc(io, path, a, .limited(32)));
     }
+}
+
+test "a change that finds no other keeps Core and the turn" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/a.gcode", "G28\n");
+    var core = @import("../server/core.zig").Core.init();
+    var conns = @import("../server/connections.zig").Connections.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var c = tr.ctx();
+    c.bus = &bus;
+    defer c.deinit();
+    var probe: @import("../testutil/turn_probe.zig").TurnProbe(void, struct {
+        fn never(_: void) bool {
+            return false;
+        }
+    }.never) = .{ .context = {} };
+    probe.install();
+    core.lock(io);
+    defer core.unlock(io);
+    _ = try handlePostDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/new\"}"), a);
+    _ = try handleDeleteDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/new\"}"), a);
+    _ = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/b.gcode\"}"), a);
+    _ = try handleGetDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes\"}"), a);
+    _ = try handleDeleteFile(@ptrCast(&c), try objParams(a, "{\"path\":\"gcodes/b.gcode\"}"), a);
+    try probe.expectPassed(0);
+}
+
+test "Changes run in the order requested" {
+    const io = testing.io;
+    var changes: Changes = .{};
+    var order: std.ArrayList(u64) = .empty;
+    defer order.deinit(testing.allocator);
+    const first = changes.enter(io);
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    // Later tickets start to wait first.
+    for ([_]u64{ 3, 2, 1 }) |_| _ = changes.enter(io);
+    for ([_]u64{ 3, 2, 1 }) |ticket| try group.concurrent(io, struct {
+        fn run(self: *Changes, aio: std.Io, own: u64, list: *std.ArrayList(u64)) void {
+            self.wait(aio, own);
+            defer self.leave(aio);
+            list.append(testing.allocator, own) catch {};
+        }
+    }.run, .{ &changes, io, ticket, &order });
+    changes.wait(io, first);
+    try testing.expectEqual(3, changes.waiting(io));
+    changes.leave(io);
+    try group.await(io);
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, order.items);
+}
+
+test "fuzz Changes: tickets run in order, whichever waits first" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const io = testing.io;
+            var changes: Changes = .{};
+            var done: u64 = 0;
+            var group: std.Io.Group = .init;
+            defer group.cancel(io);
+            const count = smith.valueRangeAtMostWithHash(u8, 1, 6, 0);
+            for (0..count) |_| _ = changes.enter(io);
+            const first = smith.valueRangeAtMostWithHash(u8, 0, count - 1, 1);
+            for (0..count) |i| try group.concurrent(io, struct {
+                fn change(self: *Changes, own: u64, next: *u64) void {
+                    self.wait(testing.io, own);
+                    defer self.leave(testing.io);
+                    if (next.* == own) next.* += 1;
+                }
+            }.change, .{ &changes, (first + i) % count, &done });
+            try group.await(io);
+            try testing.expectEqual(count, done);
+        }
+    }.run, .{});
 }
 
 test "resolveRequestPath: unknown root → InvalidParams" {

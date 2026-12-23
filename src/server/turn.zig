@@ -8,10 +8,14 @@
 /// What the request running on this thread does with its turn. A handler gets
 /// no request context, and it runs on the thread of its transport task.
 pub const Turn = struct {
-    /// Called on the request's own thread, possibly more than once.
+    /// Called on the request's own thread, or on one that it waits for.
+    /// Possibly more than once.
     pass: *const fn (*Turn) void,
     /// False when the request must end once it is sent to Klippy.
     awaits_reply: bool = true,
+    /// The connection's latest change to files that had to wait for other
+    /// changes, as its ticket. Used only while the request holds the turn.
+    waiting_change: ?*u64 = null,
 };
 
 /// Null outside a WebSocket request.

@@ -448,6 +448,8 @@ const Requests = struct {
     turn_held: bool = false,
     tasks: usize = 0,
     stops: usize = 0,
+    /// For `turn.Turn`, guarded by the turn.
+    waiting_change: u64 = 0,
     canceled: bool = false,
     /// Set when the last task ends.
     idle: Io.Event = .unset,
@@ -606,7 +608,7 @@ const Requests = struct {
     };
 
     fn runTask(self: *Requests) void {
-        var task: Task = .{ .requests = self };
+        var task: Task = .{ .turn = .{ .pass = Task.passTurn, .waiting_change = &self.waiting_change }, .requests = self };
         turn.current = &task.turn;
         defer turn.current = null;
         while (self.next(&task)) |message| self.answer(message, false);
@@ -1551,6 +1553,66 @@ test "scripts sent in quick succession reach Klippy in order" {
     }
     var buf: [32]u8 = undefined;
     for (0..count) |i| try t.expectReceived(i, try std.mem.print(&buf, "gcode/script G{d}", .{i}));
+}
+
+test "off-Core handlers that may be overtaken only read" {
+    const ts = try TestServer.init(std.testing.allocator);
+    defer ts.stop();
+    // Every other one keeps the turn until its effect has started.
+    const overtaken = [_][]const u8{ "machine.peripherals.", "machine.update.status" };
+    var methods_it = ts.app.dispatcher.methods.iterator();
+    next: while (methods_it.next()) |method| {
+        if (!method.value_ptr.off_core or method.value_ptr.keeps_turn) continue;
+        for (overtaken) |prefix| if (std.mem.startsWith(u8, method.key_ptr.*, prefix)) continue :next;
+        // The session runs a login itself, and keeps the turn.
+        if (std.mem.eql(u8, method.key_ptr.*, login_method) or std.mem.eql(u8, method.key_ptr.*, jsonrpc.stop_method)) continue;
+        std.debug.print("{s} may be overtaken\n", .{method.key_ptr.*});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a file change waits for the ones its connection sent before it" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const io = t.ts.io;
+    const files = t.ts.app.file_ctx;
+    try t.ts.tmp.dir.createDirPath(io, "gcodes");
+    try t.ts.tmp.dir.writeFile(io, .{ .sub_path = "gcodes/a.gcode", .data = "G28\n" });
+    // Another client's change is running.
+    files.changes.wait(io, files.changes.enter(io));
+    {
+        defer files.changes.leave(io);
+        try t.send(1, "server.files.copy", "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/b.gcode\"}");
+        try t.send(2, "server.files.delete_file", "{\"path\":\"gcodes/b.gcode\"}");
+        // Other requests do not wait for them.
+        try t.send(3, "server.job_queue.status", "{}");
+        try t.expectReply(3, "\"result\"");
+    }
+    try t.expectReplies(1, &.{ "create_file", "delete_file" });
+    try std.testing.expectError(error.FileNotFound, t.ts.tmp.dir.statFile(io, "gcodes/b.gcode", .{}));
+}
+
+test "a request that reads files sees the changes its connection sent before it" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const io = t.ts.io;
+    const files = t.ts.app.file_ctx;
+    try t.ts.tmp.dir.createDirPath(io, "gcodes");
+    for ([_]bool{ false, true }) |busy| {
+        if (busy) files.changes.wait(io, files.changes.enter(io));
+        {
+            defer if (busy) files.changes.leave(io);
+            try t.send(1, "server.files.post_directory", "{\"path\":\"gcodes/new\"}");
+            try t.send(2, "server.files.get_directory", "{\"path\":\"gcodes/new\"}");
+            try t.send(3, "server.files.delete_directory", "{\"path\":\"gcodes/new\"}");
+            try t.send(4, "server.files.get_directory", "{\"path\":\"gcodes/new\"}");
+            try t.send(5, "server.job_queue.status", "{}");
+            if (busy) try t.expectReply(5, "\"result\"");
+        }
+        if (busy) {
+            try t.expectReplies(1, &.{ "create_dir", "\"dirs\"", "delete_dir", "\"error\"" });
+        } else try t.expectReplies(1, &.{ "create_dir", "\"dirs\"", "delete_dir", "\"error\"", "\"result\"" });
+    }
 }
 
 test "a change of identity applies to the messages sent right after it" {

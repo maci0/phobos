@@ -45,9 +45,11 @@ pub const ApiDef = struct {
     /// it WITHOUT the Core lock so concurrent reads execute in parallel. Only set
     /// for handlers proven not to mutate shared state or emit notifications.
     off_core: bool = false,
-    /// An off-Core handler that only reads memory or the database. The next
-    /// request of its WebSocket connection starts after it. Any other off-Core
-    /// handler may be slow, so the next request does not wait for it.
+    /// The next request of the same WebSocket connection starts after this
+    /// off-Core handler: it only reads memory or the database, or later requests
+    /// may depend on its effect. A handler that also has slow work calls
+    /// `turn.pass` once its effect has started. Later requests do not wait for
+    /// other off-Core handlers, and may overtake them.
     brief: bool = false,
 };
 
