@@ -437,7 +437,8 @@ pub const MqttClient = struct {
         }
         self.pending_mutex.unlock(self.io);
         if (send_rel) try self.writeLocked(&proto.ack(.pubrel, id));
-        if (reason >= 0x80 and (pkt.ptype == .suback or pkt.ptype == .unsuback)) return error.BrokerRejected;
+        if (reason >= 0x80 and (pkt.ptype == .suback or pkt.ptype == .unsuback))
+            std.log.warn("mqtt broker refused {s} {d} with reason 0x{x:0>2}", .{ if (pkt.ptype == .suback) "subscription" else "unsubscribe", id, reason });
     }
 
     /// Read exactly one packet off the wire (blocking). The returned body
@@ -698,7 +699,7 @@ test "publish identifiers wrap without collision and bounded slots free only aft
     try testing.expectError(error.MessageQueueFull, client.subscribe("topic", 1));
 }
 
-test "subscription rejection fails the connection instead of pretending to subscribe" {
+test "a refused subscription releases its packet id and keeps the connection usable" {
     const io = testing.io;
     inline for (std.meta.tags(proto.Protocol)) |protocol| {
         var broker: AckBroker = .{ .io = io, .server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{}), .protocol = protocol, .mode = .reject_subscribe };
@@ -708,8 +709,10 @@ test "subscription rejection fails the connection instead of pretending to subsc
         var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "suback", .protocol = protocol });
         defer client.deinit();
         try client.subscribe("topic", 1);
-        try testing.expectError(error.BrokerRejected, client.readOne());
-        try testing.expectError(error.Disconnected, client.subscribe("topic", 0));
+        try testing.expectEqual(proto.PacketType.suback, try client.readOne());
+        for (client.pending) |entry| try testing.expectEqual(@as(u16, 0), entry.id);
+        try client.unsubscribe("topic");
+        try testing.expectEqual(proto.PacketType.unsuback, try client.readOne());
     }
 }
 
