@@ -29,6 +29,7 @@ const queue_capacity = 32;
 const max_response = 64 * 1024;
 const scratch_size = 512 * 1024;
 const max_macros = 64;
+const default_confirmed_macros = "RESTART\nFIRMWARE_RESTART";
 const max_heaters = 32;
 const max_files = 256;
 const reconnect_delay: Io.Duration = .fromSeconds(2);
@@ -136,12 +137,12 @@ pub const PanelDue = struct {
         self.non_trivial_keys = cfg.get("paneldue", "non_trivial_keys") orelse "Klipper state";
         self.macro_count = 0;
         try self.addMacros(cfg.get("paneldue", "macros") orelse "", false);
-        try self.addMacros(cfg.get("paneldue", "confirmed_macros") orelse "RESTART,FIRMWARE_RESTART", true);
+        try self.addMacros(cfg.get("paneldue", "confirmed_macros") orelse default_confirmed_macros, true);
         self.configured = true;
     }
 
     fn addMacros(self: *PanelDue, list: []const u8, confirmed: bool) !void {
-        var it = std.mem.tokenizeAny(u8, list, ",\n");
+        var it = std.mem.tokenizeScalar(u8, list, '\n');
         while (it.next()) |raw| {
             const script = std.mem.trim(u8, raw, " \t\r");
             if (script.len == 0) continue;
@@ -168,7 +169,7 @@ pub const PanelDue = struct {
         self.bound = true;
         self.output = .init(&self.output_buffer);
         self.gcodes = .init(&self.gcode_buffer);
-        if (!self.configured) self.addMacros("RESTART,FIRMWARE_RESTART", true) catch |err| std.log.warn("paneldue built-in macros registration failed: {s}", .{@errorName(err)});
+        if (!self.configured) self.addMacros(default_confirmed_macros, true) catch |err| std.log.warn("paneldue built-in macros registration failed: {s}", .{@errorName(err)});
     }
 
     pub fn start(self: *PanelDue) !void {
@@ -341,7 +342,7 @@ pub const PanelDue = struct {
             self.last_response.set(response);
             return;
         }
-        var keys = std.mem.tokenizeAny(u8, self.non_trivial_keys, ",\n");
+        var keys = std.mem.tokenizeScalar(u8, self.non_trivial_keys, '\n');
         while (keys.next()) |raw| {
             const key = std.mem.trim(u8, raw, " \t\r");
             if (key.len > 0 and std.mem.find(u8, response, key) != null) {
@@ -1116,14 +1117,18 @@ test "PanelDue configuration, command translation, confirmation and bounded queu
     defer h.deinit();
     var cfg: ConfigParser = .init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[paneldue]\nserial: /dev/fixture\nbaud: 115200\nenable_checksum: false\nmacros: HOME G28, HEAT M109 S200\nconfirmed_macros: RESTART, SAFE G28\n");
+    try cfg.parseString("[paneldue]\nserial: /dev/fixture\nbaud: 115200\nenable_checksum: false\nmacros:\n  HOME G28\n  GREET M117 Hello, world\nconfirmed_macros:\n  RESTART\n  SAFE G28\nnon_trivial_keys:\n  Layer, done\n");
     try h.due.configure(&cfg);
     try testing.expectEqual(@as(u32, 115200), h.due.baud);
+    h.due.handleGcodeResponse("Layer 3");
+    try testing.expectEqual(@as(usize, 0), h.due.last_response.len);
+    h.due.handleGcodeResponse("// Layer, done");
+    try testing.expectEqualStrings("// Layer, done", h.due.last_response.slice());
     const translations = .{
         .{ "M0", "CANCEL_PRINT" },                                .{ "M24", "RESUME" },                                                              .{ "M25", "PAUSE" },
         .{ "M120", "SAVE_GCODE_STATE STATE=PANELDUE" },           .{ "M121", "RESTORE_GCODE_STATE STATE=PANELDUE" },                                 .{ "M999", "FIRMWARE_RESTART" },
         .{ "M23 0:/gcodes/my file.gcode", "M23 /my file.gcode" }, .{ "M32 /gcodes/my file.gcode", "SDCARD_PRINT_FILE FILENAME=\"/my file.gcode\"" }, .{ "M290 Z0.02", "SET_GCODE_OFFSET Z_ADJUST=0.02 MOVE=1" },
-        .{ "M98 P\"/macros/HOME\"", "HOME G28" },                 .{ "G28 X Y", "G28 X Y" },
+        .{ "M98 P\"/macros/HOME\"", "HOME G28" },                 .{ "M98 P/macros/GREET", "GREET M117 Hello, world" },                              .{ "G28 X Y", "G28 X Y" },
     };
     inline for (translations) |pair| {
         try h.due.receiveLine(pair[0]);
