@@ -699,7 +699,11 @@ pub const Resolved = struct {
         var reader: std.Io.File.Reader = .initSize(source, io, &.{}, info.size);
         var buf: [4096]u8 = undefined;
         var writer = output.file.writer(io, &buf);
-        _ = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
+        // On 32-bit targets std's kernel copy ends at 4 GiB, and `sendFileAll`
+        // counts in `usize`.
+        if (info.size > std.math.maxInt(usize)) writer.mode = .positional_simple;
+        reader.interface.streamExact64(&writer.interface, info.size) catch |err| switch (err) {
+            error.EndOfStream => {}, // The source shrank; copy what is left.
             error.ReadFailed => return reader.err.?,
             error.WriteFailed => return writer.err.?,
         };
