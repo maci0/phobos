@@ -1099,8 +1099,6 @@ const GenericRequest = struct {
         for (headers) |header| if (!json or !std.ascii.eqlIgnoreCase(header.name, "content-type")) all.appendAssumeCapacity(header);
         if (json) all.appendAssumeCapacity(.{ .name = "content-type", .value = "application/json" });
         if (self.authorization) |value| all.appendAssumeCapacity(.{ .name = "authorization", .value = value });
-        self.alloc.free(self.response_url);
-        self.response_url = "";
         self.response_url = try self.alloc.dupe(u8, url);
         self.response = .{ .status = .internal_server_error, .body = "" };
         self.response_error = null;
@@ -1111,6 +1109,8 @@ const GenericRequest = struct {
             if (err == error.Canceled or err == error.OutOfMemory) return err;
             self.response_error = err;
         };
+        // The template may keep an answer and its URL while it sends another.
+        self.response.body = try self.alloc.dupe(u8, self.response.body);
     }
 
     /// Free a setter-owned url, sparing the borrowed default url (initial
@@ -3588,6 +3588,46 @@ test "a request template inspects failed answers and may try again" {
         try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = url, .off_url = try a.print("{s}b", .{url[0 .. url.len - 1]}), .request_template = case[0], .response_template = "{ http_request.last_response().text }" });
         if (case[1]) |expected| try testing.expectError(expected, ctx.genericRequest(a, "plug", "on")) else try testing.expectEqualStrings("on", try ctx.genericRequest(a, "plug", "on"));
     }
+}
+
+test "an answer stays as it was when another request follows" {
+    const io = testing.io;
+    var device = try DeviceDouble.bind(io, null);
+    defer device.server.deinit(io);
+    device.on_request = struct {
+        fn run(self: *DeviceDouble) void {
+            self.reply = if (std.mem.startsWith(u8, self.request_line[0..self.request_len], "GET /login ")) "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"token\":\"abc\"}" else "HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\nxxxxxxxxxxxxxxx";
+        }
+    }.run;
+    var serving = try io.concurrent(DeviceDouble.serveAll, .{&device});
+    defer serving.cancel(io);
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = Config.init(a);
+    const url = try device.url(try a.alloc(u8, 64), "");
+    try cfg.parseString(try a.print(
+        \\[power plug]
+        \\type: http
+        \\on_url: {s}/login
+        \\off_url: {s}/off
+        \\status_url: {s}/status
+        \\request_template:
+        \\  {{% if command == "on" %}}
+        \\    {{% set login = http_request.send() %}}
+        \\    {{% set token = login.json().token %}}
+        \\    {{% do http_request.send(url=urls.off) %}}
+        \\    {{% do http_request.send(url=urls.off ~ "/" ~ token ~ "/" ~ login.text|length ~ login.text[2]) %}}
+        \\  {{% else %}}{{% do http_request.send() %}}{{% endif %}}
+        \\response_template: {{command if command != "status" else "off"}}
+        \\
+    , .{ url, url, url }));
+    try ctx.configure(io, &cfg);
+    try testing.expectEqualStrings("on", try ctx.processDevice("plug", "on", false, a));
+    try testing.expectEqualStrings("GET /off/abc/15t HTTP/1.1\r\n", device.request_line[0..device.request_len]);
 }
 
 test "a JSON body carries its content type and send overrides last for one request" {

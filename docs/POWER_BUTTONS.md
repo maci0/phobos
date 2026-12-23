@@ -109,11 +109,12 @@ with the bounded template engine. Context variables are `command`, `urls`, and
 `method`, `url`, `body` and `headers` keyword overrides for that one request. A
 list or object as body is sent as JSON with its content type. Responses expose
 `json()`, `text`, `content`, `status_code`, `url`, `has_error()` and
-`raise_for_status()`, but not Moonraker's `headers` and `final_url`. A failed
+`raise_for_status()`, but not Moonraker's `headers` and `final_url`. The three
+methods read the latest answer, the fields keep theirs. A failed
 request does not end the request template: the device fails if the last response
 is an error when the template ends. `async_sleep(seconds)` is available. On and
 off requests and template requests have up to three attempts, a one-second retry pause, a 20-second deadline per
-attempt, a 4096-byte response limit, and 64 KiB for template request settings.
+attempt, a 4096-byte response limit, and 64 KiB for the settings and answers of one request template.
 Retries never re-send a non-idempotent method (such as POST/PATCH) when the
 outcome is ambiguous: after a timeout, a lost connection, or a truncated body the
 device may already have acted, so such a request is delivered at most once. Idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE) retry, and any
