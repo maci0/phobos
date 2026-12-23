@@ -318,7 +318,7 @@ pub const PanelDue = struct {
                 try response.put(a, "msgBox.title", .{ .string = "Confirmation Dialog" });
                 try response.put(a, "msgBox.controls", .{ .integer = 0 });
                 try response.put(a, "msgBox.timeout", .{ .integer = 0 });
-                try self.respond(a, Value{ .object = response });
+                try self.respond(Value{ .object = response });
                 return "";
             }
             return error.InvalidMacro;
@@ -327,11 +327,10 @@ pub const PanelDue = struct {
     }
 
     /// Core held. Workers consume response bytes without borrowing caller data.
-    fn respond(self: *PanelDue, a: Allocator, response: anytype) !void {
-        const encoded = try std.json.Stringify.valueAlloc(a, response, .{});
-        if (encoded.len > max_response) return error.ResponseTooLarge;
-        const bytes = try self.gpa.print("{s}\r\n", .{encoded});
+    fn respond(self: *PanelDue, response: anytype) !void {
+        const bytes = try self.gpa.print("{f}\r\n", .{std.json.fmt(response, .{})});
         errdefer self.gpa.free(bytes);
+        if (bytes.len - "\r\n".len > max_response) return error.ResponseTooLarge;
         if (try self.output.put(self.io.?, &.{bytes}, 0) == 0) return error.QueueFull;
     }
 
@@ -340,9 +339,7 @@ pub const PanelDue = struct {
         const duration = try webreq.required(f64, params, "duration");
         const millis = duration * 1000;
         if (!std.math.isFinite(millis) or millis < -9.22e18 or millis >= 9.22e18) return error.InvalidParams;
-        var storage: [256]u8 = undefined;
-        var fixed = std.heap.FixedBufferAllocator.init(&storage);
-        try self.respond(fixed.allocator(), .{ .beep_freq = frequency, .beep_length = @as(i64, @intFromFloat(millis)) });
+        try self.respond(.{ .beep_freq = frequency, .beep_length = @as(i64, @intFromFloat(millis)) });
     }
 
     pub fn handleGcodeResponse(self: *PanelDue, response: []const u8) void {
@@ -373,9 +370,7 @@ pub const PanelDue = struct {
                 self.initialize_pending = false;
                 self.shutdown = false;
                 self.last_status = 'O';
-                var storage: [128]u8 = undefined;
-                var fixed = std.heap.FixedBufferAllocator.init(&storage);
-                self.respond(fixed.allocator(), .{ .status = "O" }) catch |err| std.log.warn("PanelDue disconnect response: {}", .{err});
+                self.respond(.{ .status = "O" }) catch |err| std.log.warn("PanelDue disconnect response: {}", .{err});
             },
             .startup, .@"error" => self.ready = false,
         }
@@ -465,7 +460,7 @@ pub const PanelDue = struct {
         if (!self.ready) {
             self.last_status = 'O';
             try response.put(a, "status", .{ .string = "O" });
-            return self.respond(a, Value{ .object = response });
+            return self.respond(Value{ .object = response });
         }
         if (params.r) |sequence| if (self.last_response.len > 0) {
             if (sequence == std.math.maxInt(i64)) return error.InvalidParams;
@@ -531,7 +526,7 @@ pub const PanelDue = struct {
             }
         }
         if (self.message.len > 0 and !std.mem.eql(u8, self.message.slice(), self.last_message.slice())) try response.put(a, "message", .{ .string = self.message.slice() });
-        try self.respond(a, Value{ .object = response });
+        try self.respond(Value{ .object = response });
         self.last_message.set(self.message.slice());
         if (params.r != null) self.last_response.len = 0;
     }
@@ -579,7 +574,7 @@ pub const PanelDue = struct {
             }.less);
             try response.put(a, "files", .{ .array = entries });
         }
-        try self.respond(a, Value{ .object = response });
+        try self.respond(Value{ .object = response });
     }
 
     fn deleteFile(self: *PanelDue, a: Allocator, args: []const []const u8) !void {
@@ -604,11 +599,11 @@ pub const PanelDue = struct {
         var response: std.json.ObjectMap = .empty;
         var filename = params.p;
         if (filename == null or filename.?.len == 0) {
-            if (!self.sd_active or self.filename.len == 0) return self.respond(a, .{ .err = 1 });
+            if (!self.sd_active or self.filename.len == 0) return self.respond(.{ .err = 1 });
             filename = self.filename.slice();
             try response.put(a, "fileName", .{ .string = std.Io.Dir.path.basename(filename.?) });
         }
-        const md = self.metadata(a, filename.?) catch return self.respond(a, .{ .err = 1 });
+        const md = self.metadata(a, filename.?) catch return self.respond(.{ .err = 1 });
         try response.put(a, "err", .{ .integer = 0 });
         try response.put(a, "size", get(md, "size"));
         try response.put(a, "lastModified", .{ .string = try ctime(a, number(get(md, "modified"), 0)) });
@@ -618,7 +613,7 @@ pub const PanelDue = struct {
         }
         if (get(md, "filament_total") != .null) try response.put(a, "filament", try floats(a, &.{number(get(md, "filament_total"), 0)}, 1));
         if (get(md, "estimated_time") != .null) try response.put(a, "printTime", .{ .integer = secondsLeft(number(get(md, "estimated_time"), 0) + 0.5) });
-        try self.respond(a, Value{ .object = response });
+        try self.respond(Value{ .object = response });
     }
 
     fn gcodeLoop(self: *PanelDue) void {
@@ -1380,6 +1375,19 @@ test "PanelDue drops stale responses on connect and reopens after an unplug" {
         defer arena.deinit();
         try testing.expectEqualStrings("/macros", get(try json(arena.allocator(), response[0..n]), "dir").string);
     }
+}
+
+test "PanelDue tells the panel that Klippy disconnected" {
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &.{});
+    defer h.deinit();
+    h.due.serial_path = "paneldue-fixture";
+    h.due.ready = true;
+    h.due.onState(.disconnected);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("O", get(try h.response(arena.allocator()), "status").string);
+    try testing.expect(!h.due.ready);
 }
 
 test "PanelDue answers the next line after an emergency stop that failed" {
