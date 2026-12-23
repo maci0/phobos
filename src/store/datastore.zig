@@ -278,6 +278,51 @@ pub const VTable = struct {
     getTable: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value = null,
 };
 
+/// The vtable that calls the public methods of `Backend` named like the operations.
+/// An optional operation the backend does not have stays null.
+pub fn vtableOf(comptime Backend: type) VTable {
+    var table: VTable = undefined;
+    inline for (@typeInfo(VTable).@"struct".field_names) |name|
+        @field(table, name) = if (@hasDecl(Backend, name)) erased(Backend, name) else null;
+    return table;
+}
+
+fn Operation(comptime name: []const u8) type {
+    const Field = @FieldType(VTable, name);
+    return switch (@typeInfo(Field)) {
+        .optional => |optional| optional.child,
+        else => Field,
+    };
+}
+
+fn erased(comptime Backend: type, comptime name: []const u8) Operation(name) {
+    const signature = @typeInfo(@typeInfo(Operation(name)).pointer.child).@"fn";
+    const P = signature.param_types;
+    const Return = signature.return_type.?;
+    const method = @field(Backend, name);
+    const call = struct {
+        fn with1(ctx: *anyopaque, a: P[1].?) Return {
+            return method(@as(*Backend, @ptrCast(@alignCast(ctx))), a);
+        }
+        fn with2(ctx: *anyopaque, a: P[1].?, b: P[2].?) Return {
+            return method(@as(*Backend, @ptrCast(@alignCast(ctx))), a, b);
+        }
+        fn with3(ctx: *anyopaque, a: P[1].?, b: P[2].?, d: P[3].?) Return {
+            return method(@as(*Backend, @ptrCast(@alignCast(ctx))), a, b, d);
+        }
+        fn with4(ctx: *anyopaque, a: P[1].?, b: P[2].?, d: P[3].?, e: P[4].?) Return {
+            return method(@as(*Backend, @ptrCast(@alignCast(ctx))), a, b, d, e);
+        }
+    };
+    return switch (P.len) {
+        2 => call.with1,
+        3 => call.with2,
+        4 => call.with3,
+        5 => call.with4,
+        else => comptime unreachable,
+    };
+}
+
 pub const DataStore = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -375,39 +420,31 @@ const MemStore = struct {
     last_key: []const u8 = "",
     last_value: json.Value = .null,
 
-    fn vt() *const VTable {
-        return &.{
-            .getItem = getItem,
-            .insertItem = insertItem,
-            .deleteItem = deleteItem,
-            .listNamespaces = listNamespaces,
-            .getNamespace = getNamespace,
-        };
-    }
+    const vtable = vtableOf(MemStore);
     fn dataStore(self: *MemStore) DataStore {
-        return .{ .ctx = self, .vtable = vt() };
+        return .{ .ctx = self, .vtable = &vtable };
     }
-    fn getItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: Key) Error!?json.Value {
+    pub fn getItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: Key) Error!?json.Value {
         const key = request_key.dotted;
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         if (std.mem.eql(u8, key, self.last_key)) return self.last_value;
         return null;
     }
-    fn insertItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: Key, value: json.Value) Error!void {
+    pub fn insertItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, request_key: Key, value: json.Value) Error!void {
         const key = request_key.dotted;
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         self.last_key = key;
         self.last_value = value;
     }
-    fn deleteItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: Key) Error!json.Value {
+    pub fn deleteItem(ctx: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: Key) Error!json.Value {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         self.last_key = "";
         return self.last_value;
     }
-    fn listNamespaces(_: *anyopaque, arena: std.mem.Allocator) Error![][]const u8 {
+    pub fn listNamespaces(_: *anyopaque, arena: std.mem.Allocator) Error![][]const u8 {
         return arena.alloc([]const u8, 0);
     }
-    fn getNamespace(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8) Error!json.Value {
+    pub fn getNamespace(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8) Error!json.Value {
         return .{ .object = .empty };
     }
 };
@@ -426,6 +463,14 @@ test "DataStore interface dispatch routes through the vtable" {
     try testing.expect((try store.getItem(a, "ns", "other")) == null);
     const ns = try store.listNamespaces(a);
     try testing.expectEqual(@as(usize, 0), ns.len);
+}
+
+test "vtableOf: optional operations the backend lacks are null" {
+    const table = MemStore.vtable;
+    try testing.expect(table.getHistoryPage == null and table.getTable == null);
+    var mem: MemStore = .{};
+    try table.insertItem(&mem, testing.allocator, "ns", .init("key"), .{ .integer = 7 });
+    try testing.expectEqual(@as(i64, 7), (try table.getItem(&mem, testing.allocator, "ns", .init("key"))).?.integer);
 }
 
 fn parseJson(alloc: std.mem.Allocator, text: []const u8) !json.Parsed(json.Value) {

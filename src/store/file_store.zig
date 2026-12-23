@@ -359,53 +359,7 @@ pub const FileStore = struct {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
-    const vtable: ds.VTable = .{
-        .getItem = vtGetItem,
-        .insertItem = vtInsertItem,
-        .deleteItem = vtDeleteItem,
-        .listNamespaces = vtListNamespaces,
-        .getNamespace = vtGetNamespace,
-        .getHistoryPage = vtGetHistoryPage,
-        .getHistoryMaxJobId = vtGetHistoryMaxJobId,
-        .deleteAllHistoryJobs = vtDeleteAllHistoryJobs,
-        .compactDatabase = vtCompactDatabase,
-        .backupDatabase = vtBackupDatabase,
-        .restoreDatabase = vtRestoreDatabase,
-    };
-
-    fn vtGetItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key) Error!?json.Value {
-        return getItem(@ptrCast(@alignCast(ctx)), arena, namespace, key);
-    }
-    fn vtInsertItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key, value: json.Value) Error!void {
-        return insertItem(@ptrCast(@alignCast(ctx)), arena, namespace, key, value);
-    }
-    fn vtDeleteItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key) Error!json.Value {
-        return deleteItem(@ptrCast(@alignCast(ctx)), arena, namespace, key);
-    }
-    fn vtListNamespaces(ctx: *anyopaque, arena: std.mem.Allocator) Error![][]const u8 {
-        return listNamespaces(@ptrCast(@alignCast(ctx)), arena);
-    }
-    fn vtGetNamespace(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value {
-        return getNamespace(@ptrCast(@alignCast(ctx)), arena, namespace);
-    }
-    fn vtGetHistoryPage(ctx: *anyopaque, arena: std.mem.Allocator, page: ds.HistoryPage) Error!?[]ds.HistoryJob {
-        return getHistoryPage(@ptrCast(@alignCast(ctx)), arena, page);
-    }
-    fn vtGetHistoryMaxJobId(ctx: *anyopaque, arena: std.mem.Allocator) Error!?u64 {
-        return getHistoryMaxJobId(@ptrCast(@alignCast(ctx)), arena);
-    }
-    fn vtDeleteAllHistoryJobs(ctx: *anyopaque, arena: std.mem.Allocator) Error!void {
-        return deleteAllHistoryJobs(@ptrCast(@alignCast(ctx)), arena);
-    }
-    fn vtCompactDatabase(ctx: *anyopaque, arena: std.mem.Allocator) Error!ds.Compaction {
-        return compactDatabase(@ptrCast(@alignCast(ctx)), arena);
-    }
-    fn vtBackupDatabase(ctx: *anyopaque, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
-        return backupDatabase(@ptrCast(@alignCast(ctx)), arena, dest_path);
-    }
-    fn vtRestoreDatabase(ctx: *anyopaque, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
-        return restoreDatabase(@ptrCast(@alignCast(ctx)), arena, src_path);
-    }
+    const vtable: ds.VTable = ds.vtableOf(FileStore);
 };
 
 // ===========================================================================

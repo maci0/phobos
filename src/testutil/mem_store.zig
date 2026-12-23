@@ -3,8 +3,9 @@
 //! One implementation for every component test, so the copies cannot
 //! drift: keys and values are deep-copied into the store's allocator
 //! (callers pass per-request arena memory), and reads return a deep copy,
-//! as the real backends decode a new value for each read. The `writes` counter and `fail_reads`/`fail_writes`
-//! switches let tests assert write counts and inject backend errors.
+//! as the real backends decode a new value for each read. The `writes` counter
+//! and the `fail_reads`/`fail_writes` switches let tests assert write counts
+//! and inject backend errors.
 //! `read_error`/`write_error`/`delete_error` inject a specific `ds.Error`;
 //! `namespace_override` replaces the `getNamespace` result.
 const std = @import("std");
