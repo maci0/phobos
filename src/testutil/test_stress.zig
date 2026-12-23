@@ -1,21 +1,15 @@
-//! Adversarial-input / resource-stress scenarios (test-only; lives in
-//! testutil/, not the shipped src/ root, so the barrel in main.zig keeps
-//! shipped modules and test fixtures visibly separate).
+//! Adversarial-input and resource-stress scenarios (test-only).
 //!
-//! Adversarial-input / resource-stress scenarios.
-//!
-//! These exist specifically to probe the cases that a *bounded* handler stack
-//! (1 MB on 32-bit targets — see main.zig) or a fixed serializer make dangerous:
-//! deeply-nested JSON, very wide/large values, and the depth cap that guards the
-//! serializer. Each parse/serialize runs on a freshly-spawned **1 MB-stack
-//! thread** so the test exercises the real production stack size regardless of
-//! the (16 MB) default the test runner itself uses — if any path overflowed
-//! 1 MB, the test process would crash here.
+//! They probe the cases that a bounded handler stack (1 MB) or a fixed
+//! serializer make dangerous: deeply nested JSON, very wide values, and the
+//! depth cap that guards the serializer. Each parse or serialize runs on a new
+//! thread with the production handler stack size, not the test runner's 16 MB
+//! default, so an overflow crashes the test process here.
 
 const std = @import("std");
 const jv = @import("../json/value.zig");
 
-const handler_stack = @import("../transport/listener.zig").Listener.handler_stack_size; // single source of truth (transport/listener.zig)
+const handler_stack = @import("../transport/listener.zig").Listener.handler_stack_size;
 
 /// Build an `n`-deep nested-array JSON text ("[[[...1...]]]").
 fn nestedArrayText(alloc: std.mem.Allocator, n: usize) ![]u8 {
@@ -30,7 +24,7 @@ fn parseWorker(payload: []const u8, ok: *bool) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     _ = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), payload, .{}) catch {
-        ok.* = false; // graceful parse error is fine — what matters is no overflow
+        ok.* = false; // a parse error is fine; only an overflow fails the test
         return;
     };
     ok.* = true;
@@ -43,8 +37,8 @@ fn runOn1MbStack(comptime f: anytype, args: anytype) !void {
 
 test "1MB stack: deeply nested JSON parses iteratively, no overflow" {
     const a = std.testing.allocator;
-    // 20k levels — would blow any stack if std.json recursed per level. It does
-    // not (the scanner tracks nesting on a heap BitStack), so this returns
+    // 20k levels would overflow any stack if std.json recursed per level. It
+    // does not (the scanner tracks nesting on a heap BitStack), so this returns
     // cleanly. Reaching the assert at all means the 1 MB stack survived.
     const payload = try nestedArrayText(a, 20_000);
     defer a.free(payload);
@@ -94,8 +88,8 @@ test "1MB stack: a very wide value (1M-element array) serializes (heap, not stac
     var arr: std.json.Array = .init(al);
     for (0..1_000_000) |i| try arr.append(.{ .integer = @intCast(i % 10) });
     const v: std.json.Value = .{ .array = arr };
-    // Width is unbounded (no nesting), so this must serialize fine — exercise it
-    // on the small stack to prove width doesn't consume stack.
+    // Width is unbounded (no nesting), so this must serialize. The
+    // small stack proves that width consumes none.
     var ok = false;
     try runOn1MbStack(serializeWorker, .{ v, &ok });
     try std.testing.expect(ok);

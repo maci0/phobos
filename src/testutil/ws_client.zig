@@ -1104,7 +1104,7 @@ test "WS: job_queue POST job emits notify_job_queue_changed" {
     const env = try c.call(alloc, "server.websocket.id", null);
     alloc.free(env);
 
-    // The job queue now rejects nonexistent files, so create it first. The
+    // The job queue rejects nonexistent files, so create it first. The
     // upload emits its own notify_filelist_changed; drain until a read times
     // out so the next read sees the job-queue notification.
     const up = try ts.uploadFile(alloc, "gcodes", null, "test.gcode", "G28\n");

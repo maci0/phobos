@@ -2,8 +2,7 @@
 //!
 //! The peer end is a plain `std.Io.File` (not `components/serial.Serial`):
 //! testutil must not depend on production components, and peer tests only
-//! need bounded read/write with timeouts — implemented here via the same
-//! Io.Select pattern as Serial. Init puts the line discipline in raw mode
+//! need bounded reads and writes. Init puts the line discipline in raw mode
 //! (no echo, no canonical line buffering) so bytes pass through unchanged.
 const std = @import("std");
 
@@ -43,14 +42,23 @@ pub const Pty = struct {
 
     /// Bounded peer write; cancels and joins at `timeout`.
     pub fn writeTimeout(self: *Pty, bytes: []const u8, timeout: std.Io.Timeout) !void {
-        const Outcome = union(enum) { wrote: anyerror!void, expired: std.Io.Cancelable!void };
+        _ = try self.bounded(writeAll, bytes, timeout);
+    }
+
+    /// Bounded peer read; cancels and joins at `timeout`.
+    pub fn readSomeTimeout(self: *Pty, buf: []u8, timeout: std.Io.Timeout) !usize {
+        return self.bounded(readSome, buf, timeout);
+    }
+
+    fn bounded(self: *Pty, comptime operation: anytype, bytes: anytype, timeout: std.Io.Timeout) !usize {
+        const Outcome = union(enum) { done: anyerror!usize, expired: std.Io.Cancelable!void };
         var outcomes: [2]Outcome = undefined;
         var select: std.Io.Select(Outcome) = .init(self.io, &outcomes);
         defer select.cancelDiscard();
-        try select.concurrent(.wrote, writeAll, .{ self, bytes });
+        try select.concurrent(.done, operation, .{ self, bytes });
         try select.concurrent(.expired, std.Io.Timeout.sleep, .{ timeout, self.io });
         switch (try select.await()) {
-            .wrote => |result| try result,
+            .done => |result| return result,
             .expired => |result| {
                 try result;
                 return error.Timeout;
@@ -58,28 +66,12 @@ pub const Pty = struct {
         }
     }
 
-    fn writeAll(self: *Pty, bytes: []const u8) !void {
+    fn writeAll(self: *Pty, bytes: []const u8) anyerror!usize {
         try self.master_file.writeStreamingAll(self.io, bytes);
+        return bytes.len;
     }
 
-    /// Bounded peer read; cancels and joins at `timeout`.
-    pub fn readSomeTimeout(self: *Pty, buf: []u8, timeout: std.Io.Timeout) !usize {
-        const Outcome = union(enum) { read: anyerror!usize, expired: std.Io.Cancelable!void };
-        var outcomes: [2]Outcome = undefined;
-        var select: std.Io.Select(Outcome) = .init(self.io, &outcomes);
-        defer select.cancelDiscard();
-        try select.concurrent(.read, readSome, .{ self, buf });
-        try select.concurrent(.expired, std.Io.Timeout.sleep, .{ timeout, self.io });
-        return switch (try select.await()) {
-            .read => |result| try result,
-            .expired => |result| blk: {
-                try result;
-                break :blk error.Timeout;
-            },
-        };
-    }
-
-    fn readSome(self: *Pty, buf: []u8) !usize {
+    fn readSome(self: *Pty, buf: []u8) anyerror!usize {
         return self.master_file.readStreaming(self.io, &.{buf}) catch |err| switch (err) {
             error.EndOfStream => 0,
             else => return err,
@@ -98,9 +90,11 @@ test "Pty peer round-trips bounded bytes with timeouts" {
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
     try pty.writeTimeout("ping", timeout);
     var buf: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("ping", buf[0..try slave.readStreaming(io, &.{&buf})]);
     try slave.writeStreamingAll(io, "pong");
     const n = try pty.readSomeTimeout(&buf, timeout);
     try std.testing.expectEqualStrings("pong", buf[0..n]);
+    try std.testing.expectError(error.Timeout, pty.readSomeTimeout(&buf, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } }));
 }
 
 test "fuzz Pty peer preserves bounded bytes" {

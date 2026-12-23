@@ -5,10 +5,9 @@
 //! (callers pass per-request arena memory), `updateItem` requires an
 //! existing key (`NamespaceNotFound`/`KeyNotFound`, matching the real
 //! backends), and reads return a deep copy (matching the backends'
-//! per-get decode). The
-//! `writes` counter and `fail_reads`/`fail_writes` switches let tests
-//! assert write counts and inject backend errors. `read_error` /
-//! `write_error` / `delete_error` inject a specific `ds.Error`;
+//! per-get decode). The `writes` counter and `fail_reads`/`fail_writes`
+//! switches let tests assert write counts and inject backend errors.
+//! `read_error`/`write_error`/`delete_error` inject a specific `ds.Error`;
 //! `namespace_override` replaces the `getNamespace` result.
 const std = @import("std");
 const ds = @import("../store/datastore.zig");
@@ -197,11 +196,10 @@ pub const MemStore = struct {
         var obj: std.json.ObjectMap = .empty;
         var it = n.data.iterator();
         while (it.next()) |entry| {
-            var copy = jv.deepCopy(arena, entry.value_ptr.*) catch return ds.Error.OutOfMemory;
+            const copy = jv.deepCopy(arena, entry.value_ptr.*) catch return ds.Error.OutOfMemory;
             // ObjectMap.put does not copy the key; the stored key outlives
             // the arena, so aliasing it is safe for the caller's read.
             obj.put(arena, entry.key_ptr.*, copy) catch return ds.Error.OutOfMemory;
-            copy = undefined;
         }
         return .{ .object = obj };
     }
