@@ -86,7 +86,8 @@ a 128 MiB compressed-size limit. Extraction uses `std.zip`, verifies CRC32, and
 limits output to 512 MiB and 16,384 entries. Absolute paths, traversal, backslashes,
 Git directories, duplicate files, links and special file types are rejected.
 Regular-file permission bits retain executability and discard special bits.
-`persistent_files` accepts relative paths; existing regular files and directories
+`persistent_files` lists paths relative to the install, one per line or separated
+by commas; existing regular files and directories
 are copied without following links. Release metadata cannot be preserved over
 the new bundle. Missing persistent files keep the bundle's defaults.
 

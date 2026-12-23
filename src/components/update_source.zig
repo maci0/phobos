@@ -121,17 +121,21 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
 
     const names = try cfg.sectionNames(arena);
     const prefix = "update_manager ";
-    for (names) |sect| {
+    sections: for (names) |sect| {
         if (!std.mem.startsWith(u8, sect, prefix)) continue;
-        const name = sect[prefix.len..];
+        // Moonraker still accepts `[update_manager client <name>]`.
+        const name = std.mem.cutPrefix(u8, sect[prefix.len..], "client ") orelse sect[prefix.len..];
         if (name.len == 0) continue;
-        if (std.mem.eql(u8, name, "moonraker") or std.mem.eql(u8, name, "klipper")) continue;
+        for (list.items) |known| if (std.mem.eql(u8, known.name, name)) {
+            std.log.warn("[{s}] ignored: update source '{s}' already added", .{ sect, name });
+            continue :sections;
+        };
         const typ_raw = cfg.get(sect, "type") orelse "git_repo";
         // An unknown type must fail loudly like InvalidPersistentFile /
         // InvalidManagedService below, not silently drop the configured
         // source (App.setConfig then keeps defaults with only a warning).
         const stype: SourceType = SourceType.parse(typ_raw) orelse return error.InvalidSourceType;
-        const repo = cfg.get(sect, "repo") orelse "";
+        const repo = std.mem.trim(u8, cfg.get(sect, "repo") orelse "", " \t\r\n/");
         const origin = cfg.get(sect, "origin") orelse "";
         var owner: []const u8 = "?";
         var repo_name: []const u8 = "?";
@@ -155,8 +159,11 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         var services: std.ArrayList([]const u8) = .empty;
         var persistent: std.ArrayList([]const u8) = .empty;
         if (cfg.get(sect, "persistent_files")) |raw| {
-            var paths = std.mem.tokenizeAny(u8, raw, ", \t\r\n");
-            while (paths.next()) |file| {
+            // One path per line. Commas also separate; spaces belong to a path.
+            var paths = std.mem.tokenizeAny(u8, raw, ",\n");
+            while (paths.next()) |line| {
+                const file = std.mem.trim(u8, std.mem.trim(u8, line, " \t\r"), "/");
+                if (file.len == 0) continue;
                 if (!validRelative(file) or std.mem.eql(u8, file, ".version") or std.mem.eql(u8, file, "release_info.json")) return error.InvalidPersistentFile;
                 try persistent.append(arena, try arena.dupe(u8, file));
             }
@@ -283,6 +290,23 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
         try cfg.parseString(body);
         try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg));
     }
+}
+
+test "sourcesFromConfig accepts Moonraker's client section, repo and persistent file spellings" {
+    var cfg = config_helper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[update_manager client ui]\ntype: web\nrepo: /owner/ui/\npersistent_files:\n  my themes/\n  /config.json\n\n[update_manager ui]\ntype: web\nrepo: other/ui\n\n[update_manager system]\ntype: web\nrepo: other/system\n");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    try testing.expectEqual(default_sources.len + 1, sources.len);
+    const ui = sources[sources.len - 1];
+    try testing.expectEqualStrings("ui", ui.name);
+    try testing.expectEqualStrings("owner", ui.owner);
+    try testing.expectEqualStrings("ui", ui.repo_name);
+    try testing.expectEqual(2, ui.persistent_files.len);
+    try testing.expectEqualStrings("my themes", ui.persistent_files[0]);
+    try testing.expectEqualStrings("config.json", ui.persistent_files[1]);
 }
 
 test "sourcesFromConfig reads channel and pinned_commit and rejects a malformed pin" {
