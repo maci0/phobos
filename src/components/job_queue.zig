@@ -310,6 +310,9 @@ pub const JobQueueCtx = struct {
         };
     }
 
+    /// Returns an error only before the print macro is sent. Once `start_pending`
+    /// is cleared a new start may set "loading", which this worker must not
+    /// overwrite.
     fn loadNextJob(self: *JobQueueCtx, a: std.mem.Allocator, need_transition: bool) !void {
         // Snapshot the front job under the lock; the lock is released before
         // the blocking Klippy requests below.
@@ -345,11 +348,23 @@ pub const JobQueueCtx = struct {
         // The queue must be stored without the job even if a caller joins now.
         const protection = self.clock_io.swapCancelProtection(.blocked);
         defer _ = self.clock_io.swapCancelProtection(protection);
+        sent catch |err| {
+            std.log.warn("job queue paused, print not started: {}", .{err});
+            const changed = blk: {
+                self.lockJobs();
+                defer self.unlockJobs();
+                self.start_pending = false;
+                const previous = self.queue_state;
+                self.queue_state = "paused";
+                break :blk !std.mem.eql(u8, previous, "paused");
+            };
+            if (changed) emitQueueChanged(self, a, "state_changed", false);
+            return;
+        };
         {
             self.lockJobs();
             defer self.unlockJobs();
             self.start_pending = false;
-            try sent;
             // Remove the loaded job by id: handlers may have reordered or
             // deleted entries during the request.
             for (self.jobs.items, 0..) |*j, i| {
@@ -2276,6 +2291,45 @@ test "a pause, an abort or a shutdown while the print macro runs does not start 
         const stored = (try mem.dataStore().getItem(a, ns_queue, queue_key)).?;
         try testing.expectEqual(1, stored.object.get("queued_jobs").?.array.items.len);
     }
+}
+
+test "a load whose print macro failed does not pause a later start" {
+    const Fixture = struct {
+        var queue: *JobQueueCtx = undefined;
+        var restarted: bool = undefined;
+        fn send(_: *anyopaque, _: []const u8, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+            _ = try handlePause(queue, .null, alloc);
+            return error.KlippyError;
+        }
+        /// Runs last in the load. Does what handleStart does before it joins the worker.
+        fn swap(_: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+            if (new == .unblocked) {
+                queue.lockJobs();
+                defer queue.unlockJobs();
+                restarted = !queue.start_pending and std.mem.eql(u8, queue.queue_state, "paused");
+                queue.queue_state = "loading";
+            }
+            return .unblocked;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mem = MemStore.init(arena.allocator());
+    defer mem.deinit();
+    var vtable = testing.io.vtable.*;
+    vtable.swapCancelProtection = Fixture.swap;
+    var bus: NotifyBus = undefined;
+    var ctx = try JobQueueCtx.init(testing.allocator, .{ .userdata = testing.io.userdata, .vtable = &vtable }, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    Fixture.queue = &ctx;
+    Fixture.restarted = false;
+    ctx.setKlippyDispatch(&ctx, Fixture.send);
+    _ = try handlePostJob(&ctx, try mkParams(arena.allocator(), "{\"filenames\":[\"one.gcode\"]}"), arena.allocator());
+    ctx.queue_state = "loading";
+    ctx.dispatchNextJob(false);
+    try testing.expect(Fixture.restarted);
+    try testing.expectEqualStrings("loading", ctx.queue_state);
+    try testing.expectEqual(1, ctx.jobs.items.len);
 }
 
 test "a pause under Core returns while the worker waits for Core to send a script" {
