@@ -320,14 +320,7 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
                 defer arena.deinit();
                 var parsed = std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, msg.data, .{ .allocate = .alloc_always }) catch {
-                    const response = jv.errorResponse(arena.allocator(), .null, -32700, "Parse error") catch |err| {
-                        std.log.warn("parse-error reply build failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
-                        return;
-                    };
-                    srv.conns.writeFrame(srv.io, conn, response) catch |err| {
-                        std.log.warn("parse-error reply write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-                        return;
-                    };
+                    respond(srv, conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error")) catch return;
                     continue;
                 };
                 if (srv.extensions) |extensions| consumeResponses(extensions, conn, parsed.value);
@@ -347,22 +340,27 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
                     continue;
                 }
                 defer parsed.deinit();
-                const resp = dispatchParsedRoot(srv, conn, parsed.value, arena.allocator()) catch |err| {
-                    std.log.warn("request dispatch failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
-                    return;
-                };
-                if (resp.len == 0) continue;
-                // Responses go through the per-connection write mutex so a
-                // concurrently emitted notification cannot interleave.
-                srv.conns.writeFrame(srv.io, conn, resp) catch |err| {
-                    std.log.warn("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-                    return;
-                };
+                respond(srv, conn, dispatchParsedRoot(srv, conn, parsed.value, arena.allocator())) catch return;
             },
             // continuation/connection_close/pong are not surfaced as messages.
             else => return,
         }
     }
+}
+
+/// Send a dispatch result; an empty one needs no reply. Goes through the
+/// per-connection write mutex so a notification cannot split the frame.
+/// Failures are logged before they are returned.
+fn respond(srv: *WsServer, conn: *Connection, result: error{OutOfMemory}![]u8) !void {
+    const response = result catch |err| {
+        std.log.warn("request dispatch failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
+        return err;
+    };
+    if (response.len == 0) return;
+    srv.conns.writeFrame(srv.io, conn, response) catch |err| {
+        std.log.warn("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+        return err;
+    };
 }
 
 fn consumeResponses(extensions: *ExtensionsCtx, conn: *Connection, root: std.json.Value) void {
@@ -387,14 +385,7 @@ fn runAgentRequest(srv: *WsServer, conn: *Connection, request: std.json.Parsed(s
     defer _ = active.fetchSub(1, .acq_rel);
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
-    const response = dispatchParsedRoot(srv, conn, owned.value, arena.allocator()) catch |err| {
-        std.log.warn("agent request dispatch failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
-        return;
-    };
-    if (response.len != 0) srv.conns.writeFrame(srv.io, conn, response) catch |err| {
-        std.log.warn("agent response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-        return;
-    };
+    respond(srv, conn, dispatchParsedRoot(srv, conn, owned.value, arena.allocator())) catch return;
 }
 
 // --- tests ---------------------------------------------------------------
