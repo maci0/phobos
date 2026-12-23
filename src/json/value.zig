@@ -538,6 +538,8 @@ fn dupeSanitized(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}!
 /// that accept untrusted JSON must `exceedsDepth`-guard first — this recurses per
 /// nesting level like the serializer). Strings/keys are sanitized to valid
 /// UTF-8 (U+FFFD for invalid sequences) so copies never serialize as byte arrays.
+/// Keys that become equal by sanitizing keep the last value, like duplicate
+/// keys in parsed JSON.
 pub fn deepCopy(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory}!std.json.Value {
     return switch (val) {
         .string => .{ .string = try dupeSanitized(alloc, val.string) },
@@ -551,8 +553,16 @@ pub fn deepCopy(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory
             var it = obj.iterator();
             while (it.next()) |kv| {
                 const key = try dupeSanitized(alloc, kv.key_ptr.*);
-                errdefer alloc.free(key);
-                new_obj.putAssumeCapacity(key, try deepCopy(alloc, kv.value_ptr.*));
+                const value = deepCopy(alloc, kv.value_ptr.*) catch |err| {
+                    alloc.free(key);
+                    return err;
+                };
+                const slot = new_obj.getOrPutAssumeCapacity(key);
+                if (slot.found_existing) {
+                    alloc.free(key);
+                    free(alloc, slot.value_ptr.*);
+                }
+                slot.value_ptr.* = value;
             }
             return .{ .object = new_obj };
         },
@@ -687,6 +697,18 @@ test "JSON copy cleans up every partial allocation" {
             defer free(alloc, owned);
         }
     }.copy, .{parsed.value});
+}
+
+test "deepCopy: keys that sanitize to the same text keep one owned entry" {
+    const a = std.testing.allocator;
+    var source: std.json.ObjectMap = .empty;
+    defer source.deinit(a);
+    try source.put(a, "k\xff", .{ .string = "first" });
+    try source.put(a, "k\xfe", .{ .string = "second" });
+    const copy = try deepCopy(a, .{ .object = source });
+    defer free(a, copy);
+    try std.testing.expectEqual(@as(usize, 1), copy.object.count());
+    try std.testing.expectEqualStrings("second", copy.object.get("k\u{fffd}").?.string);
 }
 
 test "deepCopy sanitizes invalid UTF-8 instead of emitting byte arrays" {
