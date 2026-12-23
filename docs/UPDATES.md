@@ -16,7 +16,11 @@ commits that `origin/<branch>` lacks, and modified tracked files, leaving the
 checkout as it is. Otherwise it fetches and fast-forwards the checked-out branch;
 a remote whose history was rewritten is followed with a hard reset. An untracked
 file that the update would overwrite stops it. Each Git step may take 300 seconds,
-a refresh fetch 60. The completion line carries Git's message.
+a refresh fetch 60. The completion line carries Git's message. The replaced
+commit, its branch and version are stored in `phobos_update_cache`; rollback
+checks out that branch and hard-resets it to that commit. Without a Phobos record
+it uses the rollback state in Moonraker's cached record, and with neither it
+reports "Rollback not performed".
 
 Git status starts from Moonraker's cached `update_manager` database record when
 one exists. Phobos never rewrites that record, so for a readable repository the
@@ -29,7 +33,8 @@ detected at configured path". As in Moonraker, `is_dirty` means tracked changes
 branch and upstream commit that is not dirty, detached or diverged (HEAD not an
 ancestor of the tracked remote branch). Dirty and detached trees add warnings;
 divergence and untracked `.py`/`.c`/`.cpp` files add anomalies and clear
-`pristine`. `rollback_version` and the remaining fields stay as cached.
+`pristine`. `rollback_version` comes from the stored rollback state; the remaining
+fields stay as cached.
 
 An absolute path that is missing on the host is read from the same path under
 `/data/.mod/.forge-x`. Forge-X names `/root/www` and `/root/guppyscreen` from

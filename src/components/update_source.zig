@@ -71,8 +71,6 @@ pub const Source = struct {
     pinned_remote_hash: []const u8 = "",
     pinned_behind: i64 = 0,
     pinned_repo_detected: bool = false,
-    /// Commit `rollback` resets to. Empty means rollback is not performed.
-    rollback_ref: []const u8 = "",
     managed_services: []const []const u8 = &.{},
     persistent_files: []const []const u8 = &.{},
     /// Whether this source is a git repository eligible for recover/rollback.

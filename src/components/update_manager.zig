@@ -930,6 +930,10 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
             if (gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx)) |head|
                 try overlayLiveGit(alloc, &status.object, (try buildGitStatusHead(io, alloc, src, ctx, head)).object);
         };
+        if (src.type == .git_repo and status.object.contains("rollback_version")) {
+            if (try rollbackState(alloc, src.name, own_cached, cached)) |state|
+                try status.object.put(alloc, "rollback_version", .{ .string = shortGitVersion(state.version) });
+        }
         if ((src.type == .web or src.type == .zip) and src.repo_path.len > 0) if (ctx.io) |io| {
             const target = net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment()) catch {
                 try status.object.put(alloc, "is_valid", .{ .bool = false });
@@ -1257,8 +1261,9 @@ const invalid_repo = "Update aborted, repo not valid";
 
 /// GitDeploy.update: refuse a detached, diverged or modified repository, fetch,
 /// then move the checked-out branch to its upstream commit. A remote whose
-/// history was rewritten is followed with a hard reset. Returns whether
-/// HEAD moved. `alloc` is a request arena.
+/// history was rewritten is followed with a hard reset. The replaced
+/// commit is recorded for rollback. Returns whether HEAD moved. `alloc` is a
+/// request arena.
 fn updateRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, io: std.Io, src: Source) !bool {
     const path = src.repo_path;
     const branch = currentBranch(io, alloc, path, ctx) orelse return gitFailed(ctx, invalid_repo);
@@ -1278,7 +1283,43 @@ fn updateRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, io: std.Io, src: Source
         notifyLine(ctx, alloc, src.name, 0, false, "Repo has diverged, attempting git reset", .{});
         try updateGit(ctx, alloc, path, &.{ "reset", "--hard", upstream });
     }
+    saveRollback(ctx, alloc, src.name, .{ .commit = previous, .branch = branch, .version = version });
     return true;
+}
+
+/// The state `machine.update.rollback` returns a git source to.
+const RollbackState = struct { commit: []const u8, branch: []const u8, version: []const u8 };
+
+/// Record `state` for rollback. The repository has already moved, so a store
+/// failure only costs the rollback.
+fn saveRollback(ctx: *UpdateCtx, alloc: std.mem.Allocator, name: []const u8, state: RollbackState) void {
+    const store = ctx.store orelse return;
+    storeRollback(store, alloc, name, state) catch |err|
+        std.log.warn("rollback state for '{s}' not stored: {}", .{ name, err });
+}
+
+fn storeRollback(store: DataStore, alloc: std.mem.Allocator, name: []const u8, state: RollbackState) !void {
+    var record: std.json.ObjectMap = .empty;
+    inline for (@typeInfo(RollbackState).@"struct".field_names) |field|
+        try record.put(alloc, "rollback_" ++ field, .{ .string = @field(state, field) });
+    try store.insertItem(alloc, net_cache_namespace, try netCacheKey(alloc, name), .{ .object = record });
+}
+
+/// The rollback state recorded by phobos, else the one Moonraker left in its
+/// own record. Null when neither is complete.
+fn rollbackState(alloc: std.mem.Allocator, name: []const u8, own: std.json.Value, vendor: std.json.Value) !?RollbackState {
+    for ([_]std.json.Value{ own, vendor }, [_][]const u8{ try netCacheKey(alloc, name), name }) |namespace, key| {
+        if (namespace != .object) continue;
+        const record = namespace.object.get(key) orelse continue;
+        if (record != .object) continue;
+        var state: RollbackState = undefined;
+        inline for (@typeInfo(RollbackState).@"struct".field_names) |field| {
+            const value = record.object.get("rollback_" ++ field) orelse break;
+            if (value != .string or !gitRefSafe(value.string) or std.mem.eql(u8, value.string, "?")) break;
+            @field(state, field) = value.string;
+        } else return state;
+    }
+    return null;
 }
 
 fn saveNetCache(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, release: net_update.Release, version: []const u8) !void {
@@ -1635,10 +1676,10 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
 
 // --- POST /machine/update/rollback → machine.update.rollback ---
 
-/// Roll a git source back (`_handle_rollback`): with io and a repo_path,
-/// `git reset --hard <rollback_ref>`. An empty `rollback_ref` runs nothing and
-/// completes with "Rollback not performed". A failure sends "Error Rolling
-/// Back <app>" and the error as the completion line.
+/// Roll a source back (`_handle_rollback`): the previous install of a web or
+/// zip source, `rollbackRepo` for git. Without anything to return to it
+/// completes with "Rollback not performed". A failure sends "Error Rolling Back
+/// <app>" and the error as the completion line.
 pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
@@ -1651,52 +1692,49 @@ pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     defer ctx.busy.store(false, .release);
 
     notifyLine(ctx, alloc, app, proc_id, false, "Rolling Back {s}...", .{app});
-    if (src.type == .web or src.type == .zip) {
-        rollbackNet(ctx, alloc, src) catch |err| {
-            notifyLine(ctx, alloc, app, proc_id, false, "Error Rolling Back {s}", .{app});
-            notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{@errorName(err)});
-            return err;
-        };
+    const done = rollbackSource(ctx, alloc, src) catch |err| {
+        notifyLine(ctx, alloc, app, proc_id, false, "Error Rolling Back {s}", .{app});
+        notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{failureText(ctx, alloc, err)});
+        return err;
+    };
+    if (done) {
         notifyLine(ctx, alloc, app, proc_id, true, "{s} rollback finished", .{app});
-        return .{ .string = "ok" };
-    }
-    if (src.rollback_ref.len == 0) {
-        notifyLine(ctx, alloc, app, proc_id, true, "Rollback not performed", .{});
-        return .{ .string = "ok" };
-    }
-    if (ctx.io) |io| {
-        const reset = blk: {
-            try ctx.commands.lock(ctx.clock_io);
-            defer ctx.commands.unlock(ctx.clock_io);
-            if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
-            break :blk src.repo_path.len == 0 or gitReset(io, alloc, src.repo_path, src.rollback_ref, ctx);
-        };
-        if (!reset) {
-            notifyLine(ctx, alloc, app, proc_id, false, "Error Rolling Back {s}", .{app});
-            notifyLine(ctx, alloc, app, proc_id, true, "GitFailed", .{});
-            return error.GitFailed;
-        }
-        if (src.repo_path.len > 0) restartServices(ctx, alloc, src) catch |err| {
-            notifyLine(ctx, alloc, app, proc_id, false, "Error Rolling Back {s}", .{app});
-            notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{@errorName(err)});
-            return err;
-        };
-    }
-    notifyLine(ctx, alloc, app, proc_id, true, "{s} rollback finished", .{app});
+    } else notifyLine(ctx, alloc, app, proc_id, true, "Rollback not performed", .{});
     return .{ .string = "ok" };
 }
 
-fn rollbackNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
-    const io = ctx.io orelse return error.IoUnavailable;
+fn rollbackSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool {
     {
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
         if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
-        const target = try net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment());
-        defer target.close(io);
-        try net_update.rollback(alloc, io, target, src);
+        if (src.type == .git_repo) {
+            if (!try rollbackRepo(ctx, alloc, src)) return false;
+        } else {
+            const io = ctx.io orelse return error.IoUnavailable;
+            const target = try net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment());
+            defer target.close(io);
+            try net_update.rollback(alloc, io, target, src);
+        }
     }
     try restartServices(ctx, alloc, src);
+    return true;
+}
+
+/// GitRepo.rollback: check out the recorded branch and hard-reset it to the
+/// recorded commit. False without a record or when already there. The caller
+/// holds `commands`.
+fn rollbackRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool {
+    const io = ctx.io orelse return false;
+    const store = ctx.store orelse return false;
+    if (src.repo_path.len == 0) return false;
+    const state = (try rollbackState(alloc, src.name, try store.getNamespace(alloc, net_cache_namespace), try store.getNamespace(alloc, "update_manager"))) orelse return false;
+    const head = gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx) orelse return error.GitFailed;
+    if (!std.mem.eql(u8, currentBranch(io, alloc, src.repo_path, ctx) orelse "", state.branch)) {
+        try updateGit(ctx, alloc, src.repo_path, &.{ "checkout", state.branch, "--" });
+    } else if (std.mem.eql(u8, head, state.commit)) return false;
+    try updateGit(ctx, alloc, src.repo_path, &.{ "reset", "--hard", state.commit });
+    return true;
 }
 
 // --- Registration ---
@@ -3168,6 +3206,66 @@ test "an update refuses a modified, detached or diverged repository and keeps it
     try testing.expectEqualStrings(local, gitOutput(testing.io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?);
 }
 
+test "rollback returns a git source to the commit its last update replaced" {
+    var origin = try TestRepo.init();
+    defer origin.deinit();
+    var repo = try TestRepo.cloneAt(&origin, "HEAD");
+    defer repo.deinit();
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "tag", "v1.0" }, null));
+    try testCommit(origin.path, "upstream");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    const sources = [_]Source{.{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main" }};
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .store = db.dataStore(), .bus = null, .io = testing.io };
+    defer ctx.deinit();
+    const head = [_][]const u8{ "rev-parse", "HEAD" };
+    const before = gitOutput(testing.io, a, repo.path, &head, null).?;
+    const params = try objParams(a, "{\"name\":\"moonraker\"}");
+
+    // Nothing recorded yet: acknowledged without touching the repository.
+    _ = try handleRollback(&ctx, params, a);
+    try testing.expectEqualStrings(before, gitOutput(testing.io, a, repo.path, &head, null).?);
+
+    _ = try handleUpdateMoonraker(&ctx, .null, a);
+    const updated = gitOutput(testing.io, a, repo.path, &head, null).?;
+    try testing.expect(!std.mem.eql(u8, before, updated));
+    const status = try handleStatus(&ctx, .null, a);
+    try testing.expectEqualStrings("v1.0-0", status.object.get("version_info").?.object.get("moonraker").?.object.get("rollback_version").?.string);
+
+    // From another branch the recorded one is checked out again.
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "checkout", "-q", "-b", "other" }, null));
+    _ = try handleRollback(&ctx, params, a);
+    try testing.expectEqualStrings(before, gitOutput(testing.io, a, repo.path, &head, null).?);
+    try testing.expectEqualStrings("main", currentBranch(testing.io, a, repo.path, null).?);
+    _ = try handleRollback(&ctx, params, a);
+    try testing.expectEqualStrings(before, gitOutput(testing.io, a, repo.path, &head, null).?);
+}
+
+test "fuzz rollbackState: only complete records with safe refs are used" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var record: std.json.ObjectMap = .empty;
+            const values = [_]std.json.Value{ .null, .{ .string = "?" }, .{ .string = "" }, .{ .string = "-x" }, .{ .string = "a b" }, .{ .integer = 1 }, .{ .string = "main" }, .{ .string = "main" } };
+            var good = true;
+            for ([_][]const u8{ "rollback_commit", "rollback_branch", "rollback_version" }) |key| {
+                const pick = smith.value(u8) % values.len;
+                good = good and pick >= 6;
+                try record.put(a, key, values[pick]);
+            }
+            var vendor: std.json.ObjectMap = .empty;
+            try vendor.put(a, "src", .{ .object = record });
+            try testing.expectEqual(good, (try rollbackState(a, "src", .null, .{ .object = vendor })) != null);
+            try testing.expect((try rollbackState(a, "other", .null, .{ .object = vendor })) == null);
+        }
+    }.run, .{});
+}
+
 test "an update follows a rewritten upstream and refuses to overwrite untracked files" {
     var origin = try TestRepo.init();
     defer origin.deinit();
@@ -3481,11 +3579,14 @@ test "update failures send Moonraker's completion lines" {
     defer repo.deinit();
     var sources = [_]Source{
         .{ .name = "system", .type = .system },
-        .{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main", .rollback_ref = "missing" },
+        .{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main" },
         .{ .name = "client", .type = .zip, .repo_path = repo.path },
     };
     var dummy: u8 = 0;
-    var ctx: UpdateCtx = .{ .clock_io = io, .gpa = testing.allocator, .sources = &sources, .bus = &bus, .io = io, .shell = Rec.failShell, .shell_ctx = &dummy };
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(io, ":memory:");
+    defer db.deinit();
+    try storeRollback(db.dataStore(), a, "moonraker", .{ .commit = "missing", .branch = "main", .version = "v1.0-0-gabcdef12" });
+    var ctx: UpdateCtx = .{ .clock_io = io, .gpa = testing.allocator, .sources = &sources, .store = db.dataStore(), .bus = &bus, .io = io, .shell = Rec.failShell, .shell_ctx = &dummy };
     defer ctx.deinit();
 
     try testing.expectError(error.ShellFailed, handleUpdateSystem(&ctx, .null, a));
@@ -3507,7 +3608,7 @@ test "update failures send Moonraker's completion lines" {
     try testing.expectEqualStrings("Error Rolling Back moonraker", l[0]);
     try testing.expect(!l[1]);
     l = try rec.line(a, 0);
-    try testing.expectEqualStrings("GitFailed", l[0]);
+    try testing.expect(std.mem.find(u8, l[0], "missing") != null);
     try testing.expect(l[1]);
 
     try testing.expectError(error.GitDirectory, handleRollback(&ctx, try objParams(a, "{\"name\":\"client\"}"), a));
@@ -3518,7 +3619,9 @@ test "update failures send Moonraker's completion lines" {
     try testing.expectEqualStrings("GitDirectory", l[0]);
     try testing.expect(l[1]);
 
-    sources[1].rollback_ref = "HEAD";
+    const old = gitOutput(io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
+    try testCommit(repo.path, "newer");
+    try storeRollback(db.dataStore(), a, "moonraker", .{ .commit = old, .branch = "main", .version = "v1.0-0-gabcdef12" });
     sources[1].managed_services = &.{"klipper"};
     ctx.restart_service = Rec.failShell;
     ctx.service_ctx = &dummy;
