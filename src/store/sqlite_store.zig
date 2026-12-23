@@ -26,13 +26,6 @@ const dir_sync = @import("../util/dir_sync.zig");
 const jv = @import("../json/value.zig");
 const Error = ds.Error;
 
-// SQLite storage classes (sqlite3_column_type results). sqlite_c.zig
-// declares only SQLITE_NULL; the rest are compared by value here.
-const SQLITE_INTEGER: c_int = 1;
-const SQLITE_FLOAT: c_int = 2;
-const SQLITE_TEXT: c_int = 3;
-const SQLITE_BLOB: c_int = 4;
-
 /// Row cap for the debug `get_table` read (see `ds.max_table_rows`):
 /// a debug dump of a large history table must not materialize unbounded
 /// rows into one response.
@@ -521,59 +514,50 @@ pub const SqliteStore = struct {
         return out.toOwnedSlice(arena);
     }
 
-    /// Full-table read for the debug route (Moonraker `get_table`):
-    /// every row of `table_name` as a column-to-value object, in table
-    /// order. Unknown tables are `TableNotFound`. `namespace_store`
-    /// values decode through the Moonraker record codec; other tables
-    /// map by storage class (BLOB to lossy UTF-8 text). Capped at
-    /// `max_table_rows` so a debug dump cannot materialize an unbounded
-    /// history table into one response.
+    /// Every row of `table_name` as a column-to-value object, for the debug
+    /// route (Moonraker `get_table`). `record` and `pyjson` columns decode like
+    /// Moonraker's converters; any other BLOB is returned as text. More than
+    /// `row_cap` rows is an error, so a debug dump stays bounded.
     pub fn getTable(self: *SqliteStore, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value {
         self.lockRmw();
         defer self.unlockRmw();
         if (!try self.hasTable(table_name)) return Error.TableNotFound;
-        var buf: [256]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        w.writeAll("SELECT * FROM ") catch return Error.BackendError;
-        writeQuotedIdent(&w, table_name) catch return Error.BackendError;
-        const sql = buf[0..w.end];
-        const stmt = try self.prepare(sql);
+        var sql: std.Io.Writer.Allocating = .init(arena);
+        sql.writer.writeAll("SELECT rowid, * FROM ") catch return Error.OutOfMemory;
+        writeQuotedIdent(&sql.writer, table_name) catch return Error.OutOfMemory;
+        const stmt = try self.prepare(sql.written());
         defer _ = c.sqlite3_finalize(stmt);
-        const ncols: usize = @intCast(c.sqlite3_column_count(stmt));
-        var names: std.ArrayList([]const u8) = .empty;
-        for (0..ncols) |i| {
-            const nm = c.sqlite3_column_name(stmt, @intCast(i)) orelse return Error.BackendError;
-            try names.append(arena, try arena.dupe(u8, std.mem.span(nm)));
+        const Column = struct { name: []const u8, kind: enum { plain, record, pyjson } };
+        const columns = try arena.alloc(Column, @intCast(c.sqlite3_column_count(stmt)));
+        for (columns, 0..) |*column, i| {
+            const name = c.sqlite3_column_name(stmt, @intCast(i)) orelse return Error.OutOfMemory;
+            const declared = if (c.sqlite3_column_decltype(stmt, @intCast(i))) |text| std.mem.span(text) else "";
+            column.* = .{
+                .name = try arena.dupe(u8, std.mem.span(name)),
+                .kind = if (std.ascii.eqlIgnoreCase(declared, "record")) .record else if (std.ascii.eqlIgnoreCase(declared, "pyjson")) .pyjson else .plain,
+            };
         }
-        const is_ns = std.mem.eql(u8, table_name, "namespace_store");
+        const is_ns = std.ascii.eqlIgnoreCase(table_name, "namespace_store");
         var rows: std.ArrayList(json.Value) = .empty;
         var rc = c.sqlite3_step(stmt);
         while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
             if (row_cap > 0 and rows.items.len >= row_cap) return Error.BackendError;
             var row: json.ObjectMap = .empty;
-            for (names.items, 0..) |name, i| {
+            try row.ensureTotalCapacity(arena, columns.len);
+            for (columns, 0..) |column, i| {
                 const idx: c_int = @intCast(i);
-                const val: json.Value = switch (c.sqlite3_column_type(stmt, idx)) {
-                    c.SQLITE_NULL => .null,
-                    SQLITE_INTEGER => .{ .integer = c.sqlite3_column_int64(stmt, idx) },
-                    SQLITE_FLOAT => .{ .float = c.sqlite3_column_double(stmt, idx) },
-                    SQLITE_TEXT => .{ .string = try colText(arena, stmt, idx) },
-                    SQLITE_BLOB => blk: {
-                        const n2: usize = @intCast(c.sqlite3_column_bytes(stmt, idx));
-                        const p = c.sqlite3_column_blob(stmt, idx);
-                        const bytes: []const u8 = if (p) |pp| @as([*]const u8, @ptrCast(pp))[0..n2] else &.{};
-                        if (is_ns and std.mem.eql(u8, name, "value")) {
-                            break :blk try decodeRecord(arena, bytes);
-                        }
-                        break :blk .{ .string = try arena.dupe(u8, bytes) };
+                row.putAssumeCapacity(column.name, switch (c.sqlite3_column_type(stmt, idx)) {
+                    c.SQLITE_INTEGER => .{ .integer = c.sqlite3_column_int64(stmt, idx) },
+                    c.SQLITE_FLOAT => .{ .float = c.sqlite3_column_double(stmt, idx) },
+                    c.SQLITE_TEXT, c.SQLITE_BLOB => switch (column.kind) {
+                        .record => try decodeRecord(arena, colBytes(stmt, idx)),
+                        .pyjson => try colJson(arena, stmt, idx, .null),
+                        .plain => .{ .string = try arena.dupe(u8, colBytes(stmt, idx)) },
                     },
                     else => .null,
-                };
-                try row.put(arena, name, val);
+                });
             }
-            // Credential rows never cross this API: a whole-table dump
-            // is the one path that could otherwise leak password hashes
-            // and signing secrets (database.zig refuses them elsewhere).
+            // Password hashes and signing secrets never cross this API.
             if (is_ns) {
                 if (row.get("namespace")) |ns| {
                     if (ns == .string and std.mem.eql(u8, ns.string, "authorized_users")) continue;
@@ -1082,12 +1066,6 @@ fn colBytes(stmt: *c.sqlite3_stmt, idx: c_int) []const u8 {
 fn colText(arena: std.mem.Allocator, stmt: *c.sqlite3_stmt, idx: c_int) Error![]const u8 {
     return arena.dupe(u8, colBytes(stmt, idx));
 }
-/// Column text as a transient slice into SQLite memory (valid until next step).
-fn colTextRaw(stmt: *c.sqlite3_stmt, idx: c_int) ?[]const u8 {
-    const n: usize = @intCast(c.sqlite3_column_bytes(stmt, idx));
-    const t = c.sqlite3_column_text(stmt, idx) orelse return null;
-    return t[0..n];
-}
 fn colFloat(stmt: *c.sqlite3_stmt, idx: c_int) ?f64 {
     return if (c.sqlite3_column_type(stmt, idx) == c.SQLITE_NULL) null else c.sqlite3_column_double(stmt, idx);
 }
@@ -1298,7 +1276,7 @@ test "SqliteStore.open waits for a lock another connection releases" {
     const stmt = try db.prepare("PRAGMA journal_mode");
     defer _ = c.sqlite3_finalize(stmt);
     try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
-    try testing.expectEqualStrings("wal", colTextRaw(stmt, 0).?);
+    try testing.expectEqualStrings("wal", colBytes(stmt, 0));
 }
 
 test "SqliteStore.open closes the database when a late step fails" {
@@ -1450,6 +1428,21 @@ test "SqliteStore.getTable: namespace_store decodes, unknown table refused" {
     try testing.expect(seen_k1);
 }
 
+test "SqliteStore.getTable: rows carry their rowid and decoded JSON columns" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    try createJobHistory(&db);
+    const row = (try db.getTable(a, "job_history", 0))[1].object;
+    try testing.expectEqual(@as(i64, 1), row.get("job_id").?.integer);
+    try testing.expectEqual(@as(i64, 3), row.get("metadata").?.object.get("layers").?.integer);
+    try testing.expectEqual(@as(usize, 0), row.get("auxiliary_data").?.array.items.len);
+    try db.insertItem(a, "test", "k", .{ .bool = true });
+    try testing.expectEqual(@as(i64, 1), (try db.getTable(a, "namespace_store", 0))[0].object.get("rowid").?.integer);
+}
+
 test "SqliteStore.getTable: namespace_store never returns credential rows" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1533,7 +1526,7 @@ test "SqliteStore: binding errors propagate before executing a query" {
     try testing.expectError(Error.BackendError, SqliteStore.bindText(stmt, 2, "outside parameter range"));
     try SqliteStore.bindText(stmt, 1, "value");
     try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
-    try testing.expectEqualStrings("value", colTextRaw(stmt, 0).?);
+    try testing.expectEqualStrings("value", colBytes(stmt, 0));
 }
 
 test "SqliteStore: malformed scalar records are backend errors" {
@@ -1631,9 +1624,9 @@ test "SqliteStore restore copies job_history by column name within the live sche
     defer _ = c.sqlite3_finalize(stmt);
     try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
     try testing.expectEqual(@as(i64, 7), c.sqlite3_column_int64(stmt, 0));
-    try testing.expectEqualStrings("alice", colTextRaw(stmt, 1).?);
-    try testing.expectEqualStrings("old.gcode", colTextRaw(stmt, 2).?);
-    try testing.expectEqualStrings("default", colTextRaw(stmt, 3).?);
+    try testing.expectEqualStrings("alice", colBytes(stmt, 1));
+    try testing.expectEqualStrings("old.gcode", colBytes(stmt, 2));
+    try testing.expectEqualStrings("default", colBytes(stmt, 3));
     try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(stmt));
 
     // A drifted backup missing instance_id (live NOT NULL but with the
@@ -1661,9 +1654,9 @@ test "SqliteStore restore copies job_history by column name within the live sche
     defer _ = c.sqlite3_finalize(kept);
     try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(kept));
     try testing.expectEqual(@as(i64, 8), c.sqlite3_column_int64(kept, 0));
-    try testing.expectEqualStrings("mallory", colTextRaw(kept, 1).?);
-    try testing.expectEqualStrings("evil.gcode", colTextRaw(kept, 2).?);
-    try testing.expectEqualStrings("default", colTextRaw(kept, 3).?);
+    try testing.expectEqualStrings("mallory", colBytes(kept, 1));
+    try testing.expectEqualStrings("evil.gcode", colBytes(kept, 2));
+    try testing.expectEqualStrings("default", colBytes(kept, 3));
     try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(kept));
 }
 
@@ -2011,7 +2004,7 @@ test "SqliteStore: open adds the history-order index to a plain namespace_store"
         const stmt = try s.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name='idx_namespace_store_ns_lenkey'");
         defer _ = c.sqlite3_finalize(stmt);
         try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
-        const sql = colTextRaw(stmt, 0) orelse return error.TestUnexpectedResult;
+        const sql = colBytes(stmt, 0);
         try testing.expect(std.mem.find(u8, sql, "length(key)") != null);
     }
     // Reopen stays idempotent (IF NOT EXISTS): no duplicate-index error.

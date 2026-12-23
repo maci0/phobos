@@ -20,6 +20,11 @@ pub const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
 pub const SQLITE_OPEN_CREATE: c_int = 0x00000004;
 pub const SQLITE_OPEN_FULLMUTEX: c_int = 0x00010000;
 
+// Storage classes (sqlite3_column_type).
+pub const SQLITE_INTEGER: c_int = 1;
+pub const SQLITE_FLOAT: c_int = 2;
+pub const SQLITE_TEXT: c_int = 3;
+pub const SQLITE_BLOB: c_int = 4;
 /// bind_* destructor: the value outlives the binding, so SQLite need not copy it.
 pub const SQLITE_STATIC: ?*const anyopaque = null;
 
@@ -38,6 +43,7 @@ pub extern "c" fn sqlite3_bind_text(stmt: ?*sqlite3_stmt, idx: c_int, text: [*]c
 pub extern "c" fn sqlite3_bind_blob(stmt: ?*sqlite3_stmt, idx: c_int, blob: ?*const anyopaque, n: c_int, destructor: ?*const anyopaque) c_int;
 pub extern "c" fn sqlite3_bind_int64(stmt: ?*sqlite3_stmt, idx: c_int, value: i64) c_int;
 
+pub extern "c" fn sqlite3_column_decltype(stmt: ?*sqlite3_stmt, iCol: c_int) ?[*:0]const u8;
 pub extern "c" fn sqlite3_column_bytes(stmt: ?*sqlite3_stmt, iCol: c_int) c_int;
 pub extern "c" fn sqlite3_column_type(stmt: ?*sqlite3_stmt, iCol: c_int) c_int;
 pub extern "c" fn sqlite3_column_blob(stmt: ?*sqlite3_stmt, iCol: c_int) ?*const anyopaque;
@@ -50,5 +56,3 @@ pub extern "c" fn sqlite3_column_name(stmt: ?*sqlite3_stmt, iCol: c_int) ?[*:0]c
 pub extern "c" fn sqlite3_backup_init(dest: ?*sqlite3, destName: [*:0]const u8, source: ?*sqlite3, sourceName: [*:0]const u8) ?*sqlite3_backup;
 pub extern "c" fn sqlite3_backup_step(backup: ?*sqlite3_backup, nPage: c_int) c_int;
 pub extern "c" fn sqlite3_backup_finish(backup: ?*sqlite3_backup) c_int;
-pub extern "c" fn sqlite3_close_v2(db: ?*sqlite3) c_int;
-pub extern "c" fn sqlite3_errcode(db: ?*sqlite3) c_int;
