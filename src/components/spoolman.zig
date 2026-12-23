@@ -31,7 +31,9 @@
 //! Unclaimed pending use is persisted to the DataStore
 //! (`spoolman.pending_reports`, namespace `moonraker`) and reloaded on
 //! init, so a restart does not silently lose filament accounting; it is
-//! therefore covered by database backup/restore. An in-flight claim is
+//! therefore covered by database backup/restore. The reporting worker writes
+//! it once per `sync_rate` while Spoolman is down, when a report fails and when
+//! it stops; use that is about to be reported is not written. An in-flight claim is
 //! not persisted as pending: after a restart its outcome is ambiguous
 //! (Spoolman may have applied it), so it is dropped at-most-once rather
 //! than re-sent and double-counted. An owned worker validates the active
@@ -87,13 +89,6 @@ const ReportClaim = struct { id: i64, used: f64, token: u64 };
 /// the claim is dropped (at-most-once) instead of re-queued.
 const ReportResult = enum { sent, retry, missing, uncertain };
 
-/// Whether a transport error from the usage report proves Spoolman did not
-/// apply the delta, so the claim may be re-queued. Only a connect refusal
-/// (request never sent) qualifies; every other outcome is ambiguous.
-fn reportRetryable(err: anyerror) bool {
-    return err == error.ConnectionRefused;
-}
-
 /// Settle a usage report from its HTTP status. A 4xx is a final verdict
 /// rendered before any effect (same convention as power.zig
 /// `HttpStatusBeforeEffect`), so the delta may be re-queued. A 5xx may be
@@ -137,6 +132,7 @@ pub const SpoolmanCtx = struct {
     report_thread: ?std.Io.Future(void) = null,
     report_wake: std.Io.Event = .unset,
     check_spool_pending: std.atomic.Value(bool) = .init(false),
+    report_timeout: std.Io.Duration = proxy_timeout,
     /// Used only by the reporting worker, reset after successful delivery.
     report_error_logged: bool = false,
     ws_stop: std.Io.Event = .unset,
@@ -415,7 +411,9 @@ pub const SpoolmanCtx = struct {
             const ws_timeout: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = proxy_timeout, .clock = .awake }) };
             const w = ws_client_mod.WsClient.connectBounded(self.gpa, io, ws_timeout, host, self.ws_port, self.ws_path.?, if (self.ws_tls) .{ .host = host } else null) catch |err| {
                 if (self.ws_stop.isSet()) break;
-                std.log.warn("Spoolman websocket connect to {s}:{d} failed, will reconnect: {}", .{ host, self.ws_port, err });
+                // An unreachable server logs once, not on every retry.
+                if (last_error != err) std.log.warn("Spoolman websocket connect to {s}:{d} failed, will reconnect: {}", .{ host, self.ws_port, err });
+                last_error = err;
                 if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
                 backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
                 continue;
@@ -446,6 +444,8 @@ pub const SpoolmanCtx = struct {
             self.emitStatus(false);
             self.freeWsLocked();
             if (self.ws_stop.isSet()) break;
+            // A server that accepts and drops at once must not be dialed in a tight loop.
+            if (connected_at.untilNow(io).raw.toMilliseconds() >= backoff_ms_max) backoff_ms = 500;
             if (sleep.untilStopped(io, .fromMilliseconds(@intCast(backoff_ms)), &self.ws_stop)) break;
             backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
@@ -479,7 +479,7 @@ pub const SpoolmanCtx = struct {
             std.log.warn("spoolman active-spool check URL assembly failed: {s}", .{@errorName(err)});
             return;
         };
-        const response = proxyRequest(self.gpa, io, .GET, url, null, alloc, .fromSeconds(2)) catch |err| {
+        const response = proxyRequest(self.gpa, io, .GET, url, null, alloc, .fromSeconds(2), null) catch |err| {
             self.logReportError(err);
             return;
         };
@@ -526,10 +526,11 @@ pub const SpoolmanCtx = struct {
             batch[count] = claim;
             count += 1;
         }
-        // Claimed use leaves durable pending state; a retry settle
-        // re-persists it (finishReportLocked). Persist once per claim
-        // batch so an ambiguous in-flight claim is never durable-pending.
-        if (count != 0) self.persistPendingReportsLogged();
+        // An ambiguous in-flight claim must not stay in the store. A retry
+        // settle writes it back (finishReportLocked).
+        if (count != 0) {
+            if (self.reports_stored) self.persistPendingReportsLogged() else self.reports_dirty = false;
+        }
         return count;
     }
 
@@ -582,7 +583,8 @@ pub const SpoolmanCtx = struct {
                 self.logReportError(err);
                 continue;
             };
-            const response = proxyRequest(self.gpa, io, .PUT, url, payload.buffered(), alloc, proxy_timeout) catch |err| {
+            var sent = false;
+            const response = proxyRequest(self.gpa, io, .PUT, url, payload.buffered(), alloc, self.report_timeout, &sent) catch |err| {
                 self.logReportError(err);
                 // Ambiguous outcome: Spoolman may already have applied this
                 // delta. Re-queueing would double-count on the next cycle, so
@@ -886,7 +888,7 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     defer c.gpa.free(api_url);
     const url = try alloc.print("{s}{s}{s}{s}", .{ api_url, path, if (query != null) "?" else "", query orelse "" });
     const payload: ?[]const u8 = if (body) |b| try std.json.Stringify.valueAlloc(alloc, b, .{}) else null;
-    const response = proxyRequest(c.gpa, io, method, url, payload, alloc, proxy_timeout) catch |err| switch (err) {
+    const response = proxyRequest(c.gpa, io, method, url, payload, alloc, proxy_timeout, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return errNotAvailable(alloc, use_v2),
     };
@@ -940,7 +942,8 @@ fn parseProxyBody(alloc: std.mem.Allocator, body: []const u8) error{ OutOfMemory
 
 /// One HTTP round trip to Spoolman. The client lives in a gpa arena freed on
 /// return; status, headers and body are copied into `out`. The body must be
-/// uncompressed and at most `max_proxy_response_len` bytes.
+/// uncompressed and at most `max_proxy_response_len` bytes. `sent` is set once
+/// the connection is up and any byte of the request may have left.
 fn proxyRequest(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -949,6 +952,7 @@ fn proxyRequest(
     payload: ?[]const u8,
     out: std.mem.Allocator,
     timeout: std.Io.Duration,
+    sent: ?*bool,
 ) !ProxyResponse {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -959,7 +963,7 @@ fn proxyRequest(
     var outcomes: [2]Outcome = undefined;
     var select: std.Io.Select(Outcome) = .init(io, &outcomes);
     defer select.cancelDiscard();
-    try select.concurrent(.response, proxyRoundTrip, .{ arena.allocator(), io, method, url, payload });
+    try select.concurrent(.response, proxyRoundTrip, .{ arena.allocator(), io, method, url, payload, sent });
     try select.concurrent(.expired, std.Io.sleep, .{ io, timeout, .awake });
     const response = switch (try select.await()) {
         .expired => |result| {
@@ -985,6 +989,7 @@ fn proxyRoundTrip(
     method: std.http.Method,
     url: []const u8,
     payload: ?[]const u8,
+    sent: ?*bool,
 ) !ProxyResponse {
     var client: std.http.Client = .{ .allocator = out, .io = io };
     defer client.deinit();
@@ -1001,6 +1006,7 @@ fn proxyRoundTrip(
         .redirect_behavior = .unhandled,
     });
     defer req.deinit();
+    if (sent) |flag| flag.* = true;
     req.accept_encoding = http_get.identity_only;
     if (payload) |p| {
         req.transfer_encoding = .{ .content_length = p.len };
@@ -2040,7 +2046,7 @@ test "Spoolman proxy survives a reset during a fixed-length body" {
     defer peer.cancel(io) catch {};
     var url_buf: [80]u8 = undefined;
     const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
-    if (proxyRequest(std.heap.smp_allocator, io, .GET, url, null, arena.allocator(), .fromSeconds(1))) |_| {
+    if (proxyRequest(std.heap.smp_allocator, io, .GET, url, null, arena.allocator(), .fromSeconds(1), null)) |_| {
         return error.ExpectedInterruptedBody;
     } else |err| try testing.expect(err == error.ReadFailed or err == error.HttpConnectionClosing);
     try peer.await(io);
@@ -2068,7 +2074,7 @@ test "Spoolman proxy cancels a stalled response at its deadline" {
     var url_buf: [80]u8 = undefined;
     const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
     const started = std.Io.Clock.Timestamp.now(io, .awake);
-    try testing.expectError(error.Timeout, proxyRequest(std.heap.smp_allocator, io, .GET, url, null, arena.allocator(), .fromMilliseconds(50)));
+    try testing.expectError(error.Timeout, proxyRequest(std.heap.smp_allocator, io, .GET, url, null, arena.allocator(), .fromMilliseconds(50), null));
     try testing.expect(started.untilNow(io).raw.toMilliseconds() < 1000);
     try closed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
     try testing.expectError(error.EndOfStream, peer.await(io));
@@ -2452,21 +2458,110 @@ test "fuzz Spoolman report transitions retain finite bounded usage" {
     }.run, .{});
 }
 
-test "reportRetryable: only a proven-unsent request may be re-queued" {
-    // PUT /v1/spool/{id}/use is a delta increment with no dedup key: an
-    // ambiguous outcome (timeout/cancel/lost reply) may already have been
-    // applied server-side, so re-sending would double-count the delta.
-    try testing.expect(reportRetryable(error.ConnectionRefused));
-    for ([_]anyerror{
-        error.Timeout,
-        error.Canceled,
-        error.ConnectionTimedOut,
-        error.ReadFailed,
-        error.WriteFailed,
-        error.HttpConnectionClosing,
-        error.EndOfStream,
-        error.OutOfMemory,
-    }) |err| try testing.expect(!reportRetryable(err));
+test "usage survives a server that is unreachable or stalls before the request" {
+    const io = testing.io;
+    // Accepts TCP from its backlog but never answers the TLS handshake.
+    var silent = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer silent.deinit(io);
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var nb: NullBus = undefined;
+    nb.init(testing.allocator);
+    var ctx = try makeCtx(testing.allocator, &mem, &nb);
+    defer ctx.deinit();
+    try ctx.setSpoolId(3);
+    ctx.io = io;
+    ctx.report_timeout = .fromMilliseconds(200);
+    ctx.ws_connected.store(true, .release);
+    var url: [64]u8 = undefined;
+    for ([_][]const u8{
+        try std.mem.print(&url, "https://127.0.0.1:{d}", .{silent.socket.address.getPort()}),
+        "http://127.0.0.1:1",
+    }) |target| {
+        try ctx.setServerUrl(target);
+        ctx.pending_reports.getPtr(3).?.used = 7;
+        ctx.reportExtrusion();
+        try testing.expectEqual(@as(f64, 7), ctx.pending_reports.get(3).?.used);
+        try testing.expect(ctx.pending_reports.get(3).?.in_flight == null);
+    }
+}
+
+test "the reporting worker saves while disconnected, then idles until extrusion" {
+    const alloc = std.heap.smp_allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var mem = MemStore.init(alloc);
+    defer mem.deinit();
+    var core = Core.init();
+    var conns = connections_mod.Connections.init(alloc, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try SpoolmanCtx.init(alloc, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    try ctx.setSyncRate(1);
+    try ctx.setSpoolId(5);
+    ctx.onKlippyStateLocked(true);
+    ctx.io = io;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Step = struct {
+        fn idle(c: *SpoolmanCtx) bool {
+            return c.report_worker_running and c.report_idle;
+        }
+        fn stored(c: *SpoolmanCtx) bool {
+            return c.reports_stored and !c.reports_dirty;
+        }
+        fn wait(c: *SpoolmanCtx, aio: std.Io, comptime check: fn (*SpoolmanCtx) bool) !void {
+            const start = std.Io.Clock.Timestamp.now(aio, .awake);
+            while (!c.bus.core.run(aio, check, .{c})) {
+                if (start.untilNow(aio).raw.toMilliseconds() > 5000) return error.Timeout;
+                try aio.sleep(.fromMilliseconds(5), .awake);
+            }
+        }
+    };
+    var worker = try io.concurrent(SpoolmanCtx.reportSupervisor, .{&ctx});
+    errdefer worker.cancel(io);
+    try Step.wait(&ctx, io, Step.idle);
+    for ([_][]const u8{ "{\"toolhead\":{\"position\":[0,0,0,0]}}", "{\"toolhead\":{\"position\":[0,0,0,4]}}" }) |update|
+        try core.run(io, SpoolmanCtx.onKlippyStatusLocked, .{ &ctx, try mkParams(a, update), @as(std.json.Value, .null) });
+    try Step.wait(&ctx, io, Step.stored);
+    try core.run(io, SpoolmanCtx.onKlippyStatusLocked, .{ &ctx, try mkParams(a, "{\"toolhead\":{\"position\":[0,0,0,6]}}"), @as(std.json.Value, .null) });
+    ctx.ws_stop.set(io);
+    ctx.report_wake.set(io);
+    worker.cancel(io);
+    // The exit path wrote the last change.
+    try testing.expect(Step.stored(&ctx) and !ctx.report_worker_running);
+    var reloaded = try SpoolmanCtx.init(alloc, mem.dataStore(), &bus);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(f64, 6), reloaded.pending_reports.get(5).?.used);
+}
+
+test "claims write the store only when it still lists the claimed use" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var nb: NullBus = undefined;
+    nb.init(testing.allocator);
+    var ctx = try makeCtx(testing.allocator, &mem, &nb);
+    defer ctx.deinit();
+    try ctx.setSpoolId(1);
+    ctx.pending_reports.getPtr(1).?.used = 2;
+    ctx.reports_dirty = true;
+    var batch: [max_pending_spools]ReportClaim = undefined;
+    // Nothing stored: claiming needs no write, so a failing store is not touched.
+    mem.fail_writes = true;
+    try testing.expectEqual(@as(usize, 1), ctx.claimReportsLocked(&batch));
+    try testing.expect(!ctx.reports_dirty and !ctx.reports_stored);
+    mem.fail_writes = false;
+    try ctx.finishReportLocked(batch[0], .retry);
+    try testing.expect(ctx.reports_stored);
+    try testing.expectEqual(@as(usize, 1), ctx.claimReportsLocked(&batch));
+    try testing.expect(!ctx.reports_stored);
+    try ctx.finishReportLocked(batch[0], .retry);
+    // Deleting the spool also removes its stored use.
+    try ctx.handleSpoolDeletedLocked(1);
+    try testing.expect(!ctx.reports_stored);
 }
 
 test "finishReportLocked uncertain: settled once, never re-queued or finishable twice" {
