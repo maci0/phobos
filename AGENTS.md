@@ -51,7 +51,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 ## Concurrency
 
 - Teardown mutexes with `lockUncancelable` (not `lock(io) catch {}`).
-- `Core` mutex (`src/server/core.zig`) serializes handlers + notification fan-out; background tasks run outside. **Non-reentrant**: under Core use `emitLocked`/`emitStatusLocked`, never `emit`. Inbound background work mutating shared state/emitting → `core.run(io, fn, args)`.
+- `Core` mutex (`src/server/core.zig`) serializes handlers + notification fan-out; background tasks run outside. **Non-reentrant**: under Core use `emitLocked`/`emitStatusLocked`, never `emit`. Inbound background work mutating shared state/emitting → `core.run(io, fn, args)`. A task that a Core holder cancels and joins takes Core with `lockCancelable`, never `lock`/`run`.
 - Klippy callbacks (`on_state`, `on_status`, `on_gcode`) run under Core on the reader (method frames enter via `core.run(io, dispatchRemoteMethod, ...)`; `on_status` re-enters via `core.run` in `App.onKlippyStatus`; replies bypass Core to per-id waiters). Copy borrowed values or enqueue; no Klippy round-trips from callbacks. `refreshSubscriptions` is off Core (`call(..., null, ...)`; caller must be off Core).
 - Fan-out over concurrently removable connections: don't hold registry lock across blocking writes. Pin (refcount++), release, write, re-lock, drop refs; `remove` defers free while pinned. See `Connections.broadcast` (`src/server/connections.zig`).
 - Never select-then-act across dropped lock without pinning (UAF).

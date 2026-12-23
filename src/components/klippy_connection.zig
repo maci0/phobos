@@ -1209,7 +1209,12 @@ pub const KlippyCtx = struct {
         if (std.mem.eql(u8, method, "gcode/script")) {
             if (held != null) {
                 try self.recordGcodeCommand(params);
-            } else if (self.io) |io| try self.bus.core.run(io, recordGcodeCommand, .{ self, params });
+            } else if (self.io) |io| {
+                // The job queue joins its worker under Core.
+                try self.bus.core.lockCancelable(io);
+                defer self.bus.core.unlock(io);
+                try self.recordGcodeCommand(params);
+            }
         }
         const params_json = try serializeParams(alloc, params);
         defer if (params_json.len > 0) alloc.free(params_json);

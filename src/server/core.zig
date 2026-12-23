@@ -24,6 +24,16 @@ pub const Core = struct {
         self.mutex.lockUncancelable(io);
     }
 
+    /// `lock` for a task that a Core holder may cancel and join: waiting in
+    /// `lock`, neither could go on. The cancellation stays pending, so the
+    /// caller's next cancelable operation ends too.
+    pub fn lockCancelable(self: *Core, io: Io) Io.Cancelable!void {
+        self.mutex.lock(io) catch |err| {
+            io.recancel();
+            return err;
+        };
+    }
+
     /// Leave the serialized critical section.
     pub fn unlock(self: *Core, io: Io) void {
         self.mutex.unlock(io);
@@ -98,6 +108,29 @@ test "core serializes and seq is monotonic" {
     }
 }
 
+test "a Core holder can cancel and join a task that waits for Core" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var core = Core.init();
+    core.lock(io);
+    var waiting = try io.concurrent(struct {
+        fn run(c: *Core, task_io: Io) !void {
+            c.lockCancelable(task_io) catch {
+                // Still pending for the code that follows.
+                try task_io.checkCancel();
+                return;
+            };
+            c.unlock(task_io);
+            return error.NotCanceled;
+        }
+    }.run, .{ &core, io });
+    try std.testing.expectError(error.Canceled, waiting.cancel(io));
+    core.unlock(io);
+    try core.lockCancelable(io);
+    core.unlock(io);
+}
+
 test "fuzz_core: run returns the result of each call and seq counts them" {
     try std.testing.fuzz({}, struct {
         fn bump(c: *Core, by: u8) u64 {
@@ -114,6 +147,8 @@ test "fuzz_core: run returns the result of each call and seq counts them" {
                 const by = smith.valueRangeAtMostWithHash(u8, 1, 32, @intCast(i + 1));
                 total += by;
                 try std.testing.expectEqual(total, core.run(threaded.io(), bump, .{ &core, by }));
+                try core.lockCancelable(threaded.io());
+                core.unlock(threaded.io());
             }
         }
     }.run, .{});

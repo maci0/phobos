@@ -2357,6 +2357,62 @@ test "a pause, an abort or a shutdown while the print macro runs does not start 
     }
 }
 
+test "a pause under Core returns while the worker waits for Core to send a script" {
+    const net = std.Io.net;
+    const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |with_transition| {
+        var core = NullCore.init();
+        var conns = NullConns.init(testing.allocator, &core);
+        defer conns.deinit(io);
+        var bus = NotifyBus.init(&core, &conns);
+        var klippy = try KlippyCtx.init(testing.allocator, &bus);
+        defer klippy.deinit();
+        klippy.setIo(io);
+        var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+        defer listener.deinit(io);
+        klippy.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const peer = try listener.accept(io);
+        defer peer.close(io);
+        klippy.connected.store(true, .release);
+        var mem = MemStore.init(a);
+        defer mem.deinit();
+        var ctx = try JobQueueCtx.init(testing.allocator, io, mem.dataStore(), &bus);
+        defer ctx.deinit();
+        ctx.setKlippyDispatch(&klippy, struct {
+            fn send(k: *anyopaque, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+                return @as(*KlippyCtx, @ptrCast(@alignCast(k))).requestOffCore(method, params, alloc);
+            }
+        }.send);
+        ctx.setTransitionConfig(if (with_transition) "G28" else null, 0);
+        _ = try handlePostJob(&ctx, try mkParams(a, "{\"filenames\":[\"one.gcode\"]}"), a);
+        // The handler that pauses holds Core.
+        core.lock(io);
+        ctx.setQueueState("loading");
+        _ = ctx.scheduleNextJobDispatch(.transition);
+        var never: std.Io.Event = .unset;
+        for (0..5000) |_| {
+            // The worker has come to its wait for Core.
+            if (core.mutex.state.load(.acquire) == .contended) break;
+            _ = sleep.untilStopped(io, .fromMilliseconds(1), &never);
+        } else return error.TestTimeout;
+        var done: std.Io.Event = .unset;
+        var task = try io.concurrent(struct {
+            fn run(c: *JobQueueCtx, clock_io: std.Io, event: *std.Io.Event) void {
+                c.pauseLoad();
+                event.set(clock_io);
+            }
+        }.run, .{ &ctx, io, &done });
+        const finished = sleep.untilStopped(io, .fromSeconds(3), &done);
+        core.unlock(io);
+        task.await(io);
+        try testing.expect(finished);
+    }
+}
+
 test "handleStart: does not dispatch when not wired" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
