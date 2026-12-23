@@ -1777,26 +1777,35 @@ test "an emergency stop waits only for the changes of identity sent before it" {
 }
 
 test "a connection that closes with requests in flight frees them once they end" {
-    const t = try StopTest.init();
-    defer t.ts.stop();
-    const sim = t.ts.klippy_sim.?;
-    sim.hold_scripts.store(true, .release);
-    sim.hold_stops.store(true, .release);
-    for (0..Requests.max_tasks + 4) |i| try t.sendScript(i);
-    try sim.waitReceived(Requests.max_tasks);
-    try t.send(100, jsonrpc.stop_method, "{}");
-    try sim.waitReceived(Requests.max_tasks + 1);
-    t.client.close();
-    // The queued scripts still run, as after a disconnect from Moonraker.
-    try sim.release();
-    try sim.waitReceived(Requests.max_tasks + 5);
-    const deadline: Io.Clock.Timestamp = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
-    while (t.ts.conns.count(t.ts.io) != 0) {
-        try std.testing.expect(deadline.compare(.gt, .now(t.ts.io, .awake)));
-        try t.ts.io.sleep(.fromMilliseconds(1), .awake);
+    for ([_]bool{ false, true }) |bad_frame| {
+        const t = try StopTest.init();
+        defer t.ts.stop();
+        const sim = t.ts.klippy_sim.?;
+        sim.hold_scripts.store(true, .release);
+        sim.hold_stops.store(true, .release);
+        for (0..Requests.max_tasks + 4) |i| try t.sendScript(i);
+        try sim.waitReceived(Requests.max_tasks);
+        try t.send(100, jsonrpc.stop_method, "{}");
+        try sim.waitReceived(Requests.max_tasks + 1);
+        if (bad_frame) {
+            // Not masked, so the session ends without waiting for replies.
+            try t.client.writer.interface.writeAll(&.{ 0x81, 0 });
+            try t.client.writer.interface.flush();
+            t.client.read_deadline = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+            while (t.client.readFrame()) |frame| std.testing.allocator.free(frame.data) else |err| try std.testing.expectEqual(error.EndOfStream, err);
+        }
+        t.client.close();
+        // The queued scripts still run, as after a disconnect from Moonraker.
+        try sim.release();
+        try sim.waitReceived(Requests.max_tasks + 5);
+        const deadline: Io.Clock.Timestamp = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+        while (t.ts.conns.count(t.ts.io) != 0) {
+            try std.testing.expect(deadline.compare(.gt, .now(t.ts.io, .awake)));
+            try t.ts.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(0, t.ts.conns.request_bytes.load(.monotonic));
+        try std.testing.expectEqual(0, t.ts.conns.extra_tasks.load(.monotonic));
     }
-    try std.testing.expectEqual(0, t.ts.conns.request_bytes.load(.monotonic));
-    try std.testing.expectEqual(0, t.ts.conns.extra_tasks.load(.monotonic));
 }
 
 test "a task that ends its request leaves a message that is too large for now" {
