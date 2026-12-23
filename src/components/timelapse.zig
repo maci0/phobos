@@ -367,18 +367,35 @@ pub const Timelapse = struct {
         self.cancel.set(self.io);
     }
 
+    /// Caller holds `mutex`. The name of the print being finished is kept.
+    fn noteFilename(self: *Timelapse, name: []const u8) void {
+        if (name.len == 0 or self.finalizing) return;
+        // Byte cap, but never split a UTF-8 sequence: a dangling lead
+        // byte would make the stored filename invalid UTF-8 downstream.
+        const kept = unicode_case.truncateUtf8(name, self.filename.len);
+        @memcpy(self.filename[0..kept.len], kept);
+        self.filename_len = kept.len;
+    }
+
+    /// Caller owns the frame directory through `operation`.
+    fn clearFrames(self: *Timelapse) !void {
+        var dir = try self.frameDir();
+        defer dir.close(self.io);
+        var iterator = dir.iterate();
+        while (try iterator.next(self.io)) |entry| if (frameNumber(entry.name) != null) try dir.deleteFile(self.io, entry.name);
+        // Fsync so the deletions survive power loss instead of
+        // resurrecting frames from the previous print.
+        dir_sync.syncHandle(dir, self.io) catch |err|
+            std.log.warn("timelapse frame cleanup directory sync failed: {}", .{err});
+    }
+
     pub fn statusUpdate(self: *Timelapse, status: Value) void {
         if (!self.enabled) return;
         const stats = field(status, "print_stats");
         const name = string(field(stats, "filename"));
         const state = string(field(stats, "state"));
         self.mutex.lockUncancelable(self.io);
-        if (name.len != 0 and !self.finalizing) {
-            // Byte cap, but never split a UTF-8 sequence: a dangling lead
-            // byte would make the stored filename invalid UTF-8 downstream.
-            self.filename_len = unicode_case.truncateUtf8(name, self.filename.len).len;
-            @memcpy(self.filename[0..self.filename_len], name[0..self.filename_len]);
-        }
+        self.noteFilename(name);
         const begin = job_state.isActiveState(state) or truth(field(field(status, "gcode_macro _START_PRINT"), "print_active"));
         const stopped = std.mem.eql(u8, state, "cancelled");
         if (stopped) {
@@ -451,14 +468,7 @@ pub const Timelapse = struct {
         self.mutex.unlock(self.io);
         if (clean) {
             defer self.release();
-            var dir = try self.frameDir();
-            defer dir.close(self.io);
-            var iterator = dir.iterate();
-            while (try iterator.next(self.io)) |entry| if (frameNumber(entry.name) != null) try dir.deleteFile(self.io, entry.name);
-            // Fsync so the deletions survive power loss instead of
-            // resurrecting frames from the cleaned print.
-            dir_sync.syncHandle(dir, self.io) catch |err|
-                std.log.warn("timelapse frame cleanup directory sync failed: {}", .{err});
+            try self.clearFrames();
             try self.hyperlapse(a, try self.settingsCopy(a));
         }
     }
@@ -731,14 +741,7 @@ pub const Timelapse = struct {
         }
         if (cleanup) {
             defer self.release();
-            var dir = try self.frameDir();
-            defer dir.close(self.io);
-            var iterator = dir.iterate();
-            while (try iterator.next(self.io)) |entry| if (frameNumber(entry.name) != null) try dir.deleteFile(self.io, entry.name);
-            // Fsync so the deletions survive power loss instead of
-            // resurrecting frames from the finished print.
-            dir_sync.syncHandle(dir, self.io) catch |err|
-                std.log.warn("timelapse frame cleanup directory sync failed: {}", .{err});
+            try self.clearFrames();
         }
         try self.gcode(a, "HYPERLAPSE ACTION=STOP");
         const s = try self.settingsCopy(a);
@@ -804,10 +807,7 @@ pub const Timelapse = struct {
             if (job_state.isActiveState(state) or truth(field(field(status, "gcode_macro _START_PRINT"), "print_active"))) {
                 const filename = string(field(field(status, "print_stats"), "filename"));
                 self.mutex.lockUncancelable(self.io);
-                if (!self.finalizing and filename.len != 0) {
-                    self.filename_len = unicode_case.truncateUtf8(filename, self.filename.len).len;
-                    @memcpy(self.filename[0..self.filename_len], filename[0..self.filename_len]);
-                }
+                self.noteFilename(filename);
                 self.mutex.unlock(self.io);
                 try self.beginPrint(a);
             }
