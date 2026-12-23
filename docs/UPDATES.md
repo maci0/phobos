@@ -39,9 +39,11 @@ detected at configured path". As in Moonraker, `is_dirty` means tracked changes
 (`git describe --dirty`), and `is_valid` requires a detected repo with a known
 branch and upstream commit that is not dirty, detached or diverged (HEAD not an
 ancestor of the tracked remote branch). Dirty and detached trees add warnings;
-divergence and untracked `.py`/`.c`/`.cpp` files add anomalies and clear
-`pristine`. `rollback_version` comes from the stored rollback state; the remaining
-fields stay as cached.
+divergence, a branch other than `primary_branch`, a remote URL other than
+`origin`, and untracked `.py`/`.c`/`.cpp` files add anomalies, and untracked files
+clear `pristine`. `report_anomalies: false` leaves the list empty. URLs are shown
+without user names, passwords or tokens. `rollback_version` comes from the stored
+rollback state; the remaining fields stay as cached.
 
 While an update, rollback or refresh runs, a status request returns the last
 payload with the current `busy` flag instead of waiting for the end.

@@ -547,12 +547,13 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     try obj.put(alloc, "repo_detected", .{ .bool = false });
     try obj.put(alloc, "remote_alias", .{ .string = "origin" });
 
-    const remote_url = if (src.origin.len > 0)
-        src.origin
+    var remote_url = if (src.origin.len > 0)
+        try update_source.withoutCredentials(alloc, src.origin)
     else
         try alloc.print("https://github.com/{s}/{s}.git", .{ src.owner, src.repo_name });
     try obj.put(alloc, "remote_url", .{ .string = remote_url });
     try obj.put(alloc, "recovery_url", .{ .string = remote_url });
+    const official_url = remote_url;
     try obj.put(alloc, "owner", .{ .string = src.owner });
     try obj.put(alloc, "repo_name", .{ .string = src.repo_name });
 
@@ -600,6 +601,14 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
             if (currentBranch(live_io, alloc, src.repo_path, ctx)) |name| {
                 branch = name;
             } else detached = true;
+            if (gitOutput(live_io, alloc, src.repo_path, &.{ "remote", "get-url", "origin" }, ctx)) |url| {
+                remote_url = try update_source.withoutCredentials(alloc, url);
+                try obj.put(alloc, "remote_url", .{ .string = remote_url });
+                try obj.put(alloc, "recovery_url", .{ .string = remote_url });
+                const remote = update_source.remoteOwnerRepo(remote_url);
+                try obj.put(alloc, "owner", .{ .string = remote.owner });
+                try obj.put(alloc, "repo_name", .{ .string = remote.repo });
+            }
 
             if (gitOutput(live_io, alloc, src.repo_path, &describe_head, ctx)) |described| {
                 full_version = described;
@@ -645,6 +654,10 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
         // phobos, so a detached HEAD is a warning, not an anomaly.
         if (pin_missing) try anomalies.append(.{ .string = try alloc.print("Pinned Commit {s} does not exist", .{src.pinned_commit}) });
         if (!repo_detected) try warnings.append(.{ .string = "No git repo detected at configured path" });
+        if (repo_detected and !std.mem.eql(u8, branch, src.branch))
+            try anomalies.append(.{ .string = try alloc.print("Repo not on official remote/branch, expected: origin/{s}, detected: origin/{s}", .{ src.branch, branch }) });
+        if (src.origin.len > 0 and !update_source.sameRemote(remote_url, official_url))
+            try anomalies.append(.{ .string = try alloc.print("Unofficial remote url: {s}", .{remote_url}) });
         if (untracked.items.len > 0)
             try anomalies.append(.{ .string = try alloc.print("Repo has untracked source files: [{s}]", .{untracked.items}) });
         if (diverged) try anomalies.append(.{ .string = "Repo has diverged from remote" });
@@ -668,7 +681,7 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
     try obj.put(alloc, "pristine", .{ .bool = untracked_src_known_empty and !is_dirty });
     try obj.put(alloc, "corrupt", .{ .bool = false });
     try obj.put(alloc, "warnings", .{ .array = warnings });
-    try obj.put(alloc, "anomalies", .{ .array = anomalies });
+    try obj.put(alloc, "anomalies", .{ .array = if (src.report_anomalies) anomalies else .init(alloc) });
     try obj.put(alloc, "repo_detected", .{ .bool = repo_detected });
     // GitRepo.is_valid: a detected repo with a known branch and upstream
     // commit and no recoverable error (dirty, detached or diverged).
@@ -913,9 +926,10 @@ fn buildCachedStatus(alloc: std.mem.Allocator, src: Source, cache: std.json.Valu
 /// Fields of a cached git record that the repository itself answers. Nothing
 /// rewrites the cached record after a fetch or update, so it goes stale.
 const live_git_fields = [_][]const u8{
-    "branch",   "full_version_string", "version",        "remote_version",       "current_hash", "remote_hash",
-    "is_dirty", "detached",            "commits_behind", "commits_behind_count", "pristine",     "repo_detected",
-    "is_valid", "warnings",            "anomalies",
+    "branch",    "full_version_string", "version",        "remote_version",       "current_hash", "remote_hash",
+    "is_dirty",  "detached",            "commits_behind", "commits_behind_count", "pristine",     "repo_detected",
+    "is_valid",  "warnings",            "anomalies",      "remote_url",           "recovery_url", "owner",
+    "repo_name",
 };
 
 /// Replace the fields of a cached status that `live` (a `buildGitStatus`
@@ -3065,6 +3079,37 @@ test "buildGitStatus marks dirty, detached and diverged repos invalid as Moonrak
     try testing.expectEqual(false, detached.get("is_valid").?.bool);
     try expectOnlyString(detached.get("warnings").?, "Detached HEAD detected");
     try testing.expectEqual(@as(usize, 0), detached.get("anomalies").?.array.items.len);
+}
+
+test "a repository moved to another remote or branch is reported as Moonraker does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var repo = try TestRepo.init();
+    defer repo.deinit();
+    var src: Source = .{ .name = "fixture", .type = .git_repo, .owner = "o", .repo_name = "r", .branch = "release", .repo_path = repo.path, .origin = "https://github.com/o/r.git" };
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "remote", "set-url", "origin", "https://token@github.com/fork/r2.git" }, null));
+    const status = (try buildGitStatus(testing.io, a, src, null)).object;
+    for ([_][]const u8{ "remote_url", "recovery_url" }) |key| try testing.expectEqualStrings("https://github.com/fork/r2.git", status.get(key).?.string);
+    try testing.expectEqualStrings("fork", status.get("owner").?.string);
+    try testing.expectEqualStrings("r2", status.get("repo_name").?.string);
+    for ([_][3][]const u8{
+        .{ "https://git.example/mirror/r3.git", "mirror", "r3" },
+        .{ "git@github.com:fork/r2.git", "?", "r2" },
+    }) |case| {
+        try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "remote", "set-url", "origin", case[0] }, null));
+        const moved = (try buildGitStatus(testing.io, a, src, null)).object;
+        try testing.expectEqualStrings(case[1], moved.get("owner").?.string);
+        try testing.expectEqualStrings(case[2], moved.get("repo_name").?.string);
+    }
+    const anomalies = status.get("anomalies").?.array.items;
+    try testing.expectEqual(2, anomalies.len);
+    try testing.expectEqualStrings("Repo not on official remote/branch, expected: origin/release, detected: origin/main", anomalies[0].string);
+    try testing.expectEqualStrings("Unofficial remote url: https://github.com/fork/r2.git", anomalies[1].string);
+
+    src.report_anomalies = false;
+    const quiet = (try buildGitStatus(testing.io, a, src, null)).object;
+    try testing.expectEqual(0, quiet.get("anomalies").?.array.items.len);
 }
 
 test "buildGitStatus reports repo detection, validity and the missing-repo warning" {

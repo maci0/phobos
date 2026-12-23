@@ -76,6 +76,8 @@ pub const Source = struct {
     pinned_commit: []const u8 = "",
     managed_services: []const []const u8 = &.{},
     persistent_files: []const []const u8 = &.{},
+    /// Moonraker `report_anomalies`: false leaves `anomalies` empty.
+    report_anomalies: bool = true,
     /// Whether this source is a git repository eligible for recover/rollback.
     pub fn isGit(self: Source) bool {
         return self.type == .git_repo;
@@ -95,14 +97,38 @@ pub const default_sources = [_]Source{
     .{ .name = "klipper", .type = .git_repo, .owner = "Klipper3d", .repo_name = "klipper", .branch = "master", .managed_services = &.{"klipper"} },
 };
 
-/// `github.com/<owner>/<repo>` from an origin URL. Slices borrow `origin`.
-fn githubOwnerRepo(origin: []const u8) struct { owner: []const u8, repo: []const u8 } {
-    const marker = "github.com/";
-    const at = std.mem.find(u8, origin, marker) orelse return .{ .owner = "?", .repo = "?" };
-    var segments = std.mem.splitScalar(u8, origin[at + marker.len ..], '/');
-    const owner = segments.first();
-    var repo = segments.next() orelse "";
-    if (std.mem.endsWith(u8, repo, ".git")) repo = repo[0 .. repo.len - 4];
+/// `url` without the user info of an http(s) authority, which can hold an
+/// access token. `arena` owns a changed result; an unchanged one is `url`.
+pub fn withoutCredentials(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
+    if (!std.ascii.startsWithIgnoreCase(url, "http")) return url;
+    const start = (std.mem.find(u8, url, "://") orelse return url) + 3;
+    const end = std.mem.findScalarPos(u8, url, start, '/') orelse url.len;
+    const at = std.mem.findScalarLast(u8, url[start..end], '@') orelse return url;
+    return arena.print("{s}{s}", .{ url[0..start], url[start + at + 1 ..] });
+}
+
+/// Whether two remote URLs name one repository to Moonraker: equal without
+/// case and without a trailing `.git`.
+pub fn sameRemote(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.mem.cutSuffix(u8, a, ".git") orelse a, std.mem.cutSuffix(u8, b, ".git") orelse b);
+}
+
+/// Owner and repository of a git remote on any host. As in Moonraker, only an
+/// HTTP URL names an owner; "?" stands for what is not known. Slices borrow
+/// `remote`.
+pub fn remoteOwnerRepo(remote: []const u8) struct { owner: []const u8, repo: []const u8 } {
+    var owner: []const u8 = "?";
+    var repo: []const u8 = "";
+    if (std.mem.cutPrefix(u8, remote, "https://") orelse std.mem.cutPrefix(u8, remote, "http://")) |address| {
+        var segments = std.mem.splitScalar(u8, address, '/');
+        _ = segments.first();
+        owner = segments.next() orelse "";
+        repo = segments.next() orelse "";
+    } else {
+        const path = std.mem.trimEnd(u8, remote, "/");
+        repo = path[if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else path.len..];
+    }
+    repo = std.mem.cutSuffix(u8, repo, ".git") orelse repo;
     if (owner.len == 0 or repo.len == 0) return .{ .owner = "?", .repo = "?" };
     return .{ .owner = owner, .repo = repo };
 }
@@ -142,8 +168,8 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         if (std.mem.findScalar(u8, repo, '/')) |slash| {
             owner = repo[0..slash];
             repo_name = repo[slash + 1 ..];
-        } else if (origin.len > 0) {
-            const parsed = githubOwnerRepo(origin);
+        } else if (stype == .git_repo) {
+            const parsed = remoteOwnerRepo(origin);
             owner = parsed.owner;
             repo_name = parsed.repo;
         }
@@ -156,6 +182,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
             for (pinned_commit) |c| if (!std.ascii.isHex(c)) return error.InvalidPinnedCommit;
         }
         const requirements = cfg.get(sect, "requirements") orelse "";
+        const report_anomalies = cfg.getBoolean(sect, "report_anomalies") catch |err| if (err == config_helper.ConfigError.NoOption) true else return err;
         var services: std.ArrayList([]const u8) = .empty;
         var persistent: std.ArrayList([]const u8) = .empty;
         if (cfg.get(sect, "persistent_files")) |raw| {
@@ -192,9 +219,43 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
             .origin = try arena.dupe(u8, origin),
             .managed_services = try services.toOwnedSlice(arena),
             .persistent_files = try persistent.toOwnedSlice(arena),
+            .report_anomalies = report_anomalies,
         });
     }
     return list.items;
+}
+
+test "withoutCredentials drops http user info and keeps other URLs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("https://github.com/o/r.git", try withoutCredentials(a, "https://user:t@ken@github.com/o/r.git"));
+    for ([_][]const u8{ "https://github.com/o/r@v1", "git@github.com:o/r.git", "ssh://git@host/r", "/srv/a@b", "http", "" }) |url|
+        try testing.expectEqualStrings(url, try withoutCredentials(a, url));
+}
+
+test "sameRemote ignores case and .git" {
+    try testing.expect(sameRemote("https://GitHub.com/O/r.git", "https://github.com/o/R"));
+    try testing.expect(!sameRemote("https://github.com/o/r", "https://github.com/fork/r"));
+}
+
+test "fuzz withoutCredentials removes the user info and nothing else" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var secret: [16]u8 = undefined;
+            smith.bytesWithHash(&secret, 0);
+            std.mem.replaceScalar(u8, &secret, '/', '@');
+            const clean = "https://host/path@x";
+            const url = try a.print("https://{s}@host/path@x", .{secret});
+            try testing.expectEqualStrings(clean, try withoutCredentials(a, url));
+            try testing.expect(sameRemote(clean, clean ++ ".git"));
+            const rest = try withoutCredentials(a, &secret);
+            try testing.expect(std.mem.endsWith(u8, &secret, rest[@min(rest.len, "https://".len)..]));
+        }
+    }.run, .{});
 }
 
 test "sourcesFromConfig: forge-x clients and system updates off" {
@@ -295,7 +356,7 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
 test "sourcesFromConfig accepts Moonraker's client section, repo and persistent file spellings" {
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[update_manager client ui]\ntype: web\nrepo: /owner/ui/\npersistent_files:\n  my themes/\n  /config.json\n\n[update_manager ui]\ntype: web\nrepo: other/ui\n\n[update_manager system]\ntype: web\nrepo: other/system\n");
+    try cfg.parseString("[update_manager client ui]\ntype: web\nrepo: /owner/ui/\npersistent_files:\n  my themes/\n  /config.json\nreport_anomalies: false\n\n[update_manager ui]\ntype: web\nrepo: other/ui\n\n[update_manager system]\ntype: web\nrepo: other/system\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const sources = try sourcesFromConfig(arena.allocator(), &cfg);
@@ -305,6 +366,7 @@ test "sourcesFromConfig accepts Moonraker's client section, repo and persistent 
     try testing.expectEqualStrings("owner", ui.owner);
     try testing.expectEqualStrings("ui", ui.repo_name);
     try testing.expectEqual(2, ui.persistent_files.len);
+    try testing.expect(!ui.report_anomalies);
     try testing.expectEqualStrings("my themes", ui.persistent_files[0]);
     try testing.expectEqualStrings("config.json", ui.persistent_files[1]);
 }
@@ -334,7 +396,7 @@ test "sourcesFromConfig reads channel and pinned_commit and rejects a malformed 
     }
 }
 
-test "githubOwnerRepo takes only the owner and repository segments" {
+test "remoteOwnerRepo takes only the owner and repository segments" {
     const cases = [_][3][]const u8{
         .{ "https://github.com/Arksine/moonraker.git", "Arksine", "moonraker" },
         .{ "https://github.com/Arksine/moonraker/", "Arksine", "moonraker" },
@@ -343,23 +405,32 @@ test "githubOwnerRepo takes only the owner and repository segments" {
         .{ "https://github.com//moonraker", "?", "?" },
         .{ "https://github.com/Arksine/.git", "?", "?" },
         .{ "https://github.com/Arksine", "?", "?" },
-        .{ "https://example.com/Arksine/moonraker", "?", "?" },
+        .{ "https://example.com/Arksine/moonraker", "Arksine", "moonraker" },
+        .{ "http://192.168.1.5:3000/Arksine/moonraker.git", "Arksine", "moonraker" },
+        .{ "https://example.com", "?", "?" },
+        .{ "git@github.com:Arksine/moonraker.git", "?", "moonraker" },
+        .{ "ssh://git@github.com/Arksine/moonraker", "?", "moonraker" },
+        .{ "/srv/git/moonraker/", "?", "moonraker" },
+        .{ "moonraker", "?", "?" },
+        .{ "/", "?", "?" },
+        .{ "", "?", "?" },
     };
     for (cases) |case| {
-        const parsed = githubOwnerRepo(case[0]);
+        const parsed = remoteOwnerRepo(case[0]);
         try testing.expectEqualStrings(case[1], parsed.owner);
         try testing.expectEqualStrings(case[2], parsed.repo);
     }
 }
 
-test "fuzz githubOwnerRepo returns non-empty segments without a separator" {
+test "fuzz remoteOwnerRepo returns non-empty segments without a separator" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) anyerror!void {
             var buffer: [64]u8 = undefined;
-            const marker = "https://github.com/";
+            smith.bytesWithHash(&buffer, 0);
+            const markers = [_][]const u8{ "https://github.com/", "http://host/", "git@host:", "" };
+            const marker = markers[buffer[buffer.len - 1] % markers.len];
             @memcpy(buffer[0..marker.len], marker);
-            smith.bytesWithHash(buffer[marker.len..], 0);
-            const parsed = githubOwnerRepo(&buffer);
+            const parsed = remoteOwnerRepo(&buffer);
             inline for (.{ parsed.owner, parsed.repo }) |segment| {
                 try testing.expect(segment.len != 0);
                 try testing.expect(std.mem.findScalar(u8, segment, '/') == null);
