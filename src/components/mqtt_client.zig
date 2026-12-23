@@ -14,7 +14,7 @@ const net = std.Io.net;
 const Io = std.Io;
 
 const socket_deadline = @import("../util/socket_deadline.zig");
-const connectTcp = @import("../util/bounded.zig").connectTcp;
+const bounded = @import("../util/bounded.zig");
 const deadline_writer = @import("../util/deadline_writer.zig");
 const tls_transport = @import("../util/tls.zig");
 const turn = @import("../server/turn.zig");
@@ -92,7 +92,7 @@ pub const MqttClient = struct {
         tls_opts: ?TlsOpts,
     ) !MqttClient {
         const deadline = timeout.toDeadline(io);
-        const stream = try connectTcp(io, deadline, host, port);
+        const stream = try bounded.connectTcp(io, deadline, host, port);
         errdefer stream.close(io);
 
         const reader_buf = try gpa.alloc(u8, 4096);
@@ -211,45 +211,33 @@ pub const MqttClient = struct {
 
     /// Off-reader callers only. Timeout covers lock acquisition, write and ACK.
     /// Cancellation or timeout closes this session before retiring its packet id.
+    /// The caller's connection may start its next request once the packet is sent.
     pub fn publishAwait(self: *MqttClient, topic: []const u8, payload: []const u8, qos: u2, retain: bool, timeout: ?Io.Duration) !void {
-        if (timeout == null) return self.publishWaitInner(topic, payload, qos, retain) catch |err| {
-            if (err == error.Canceled) self.shutdownRecv();
-            return err;
+        const limit: Io.Timeout = if (timeout) |duration| .{ .deadline = .fromNow(self.io, .{ .raw = duration, .clock = .awake }) } else .none;
+        const entry = if (qos == 0) null else try self.reserve(if (qos == 1) .puback else .pubrec, true);
+        defer if (entry) |pending| self.release(pending);
+        const id = if (entry) |pending| pending.id else 0;
+        (if (timeout == null)
+            self.sendPublish(topic, payload, qos, retain, id)
+        else
+            bounded.run(self.io, limit, sendPublish, .{ self, topic, payload, qos, retain, id })) catch |err| switch (err) {
+            error.Timeout, error.Canceled => |e| return self.abandon(e),
+            else => return err,
         };
-        const Task = struct {
-            done: Io.Event = .unset,
-            failure: ?anyerror = null,
-            fn run(task: *@This(), client: *MqttClient, t: []const u8, p: []const u8, q: u2, r: bool) void {
-                client.publishWaitInner(t, p, q, r) catch |err| {
-                    task.failure = err;
-                };
-                task.done.set(client.io);
-            }
-        };
-        var task: Task = .{};
-        const deadline = Io.Clock.Timestamp.fromNow(self.io, .{ .raw = timeout.?, .clock = .awake });
-        var future = try self.io.concurrent(Task.run, .{ &task, self, topic, payload, qos, retain });
-        defer future.cancel(self.io);
-        task.done.waitTimeout(self.io, .{ .deadline = deadline }) catch |err| {
-            self.shutdownRecv();
-            return if (err == error.Timeout) error.PublishTimeout else err;
-        };
-        if (task.failure) |failure| return failure;
-    }
-
-    fn publishWaitInner(self: *MqttClient, topic: []const u8, payload: []const u8, qos: u2, retain: bool) !void {
-        if (qos == 0) return self.sendPublish(topic, payload, qos, retain, 0);
-        const entry = try self.reserve(if (qos == 1) .puback else .pubrec, true);
-        defer self.release(entry);
-        try self.sendPublish(topic, payload, qos, retain, entry.id);
         turn.pass();
-        entry.done.wait(self.io) catch |err| {
-            self.shutdownRecv();
-            return err;
-        };
+        const pending = entry orelse return;
+        (if (timeout == null) pending.done.wait(self.io) else pending.done.waitTimeout(self.io, limit)) catch |err| return self.abandon(err);
         self.pending_mutex.lockUncancelable(self.io);
         defer self.pending_mutex.unlock(self.io);
-        if (entry.failure) |failure| return failure;
+        if (pending.failure) |failure| return failure;
+    }
+
+    fn abandon(self: *MqttClient, err: error{ Timeout, Canceled }) error{ PublishTimeout, Canceled } {
+        self.shutdownRecv();
+        return switch (err) {
+            error.Timeout => error.PublishTimeout,
+            error.Canceled => error.Canceled,
+        };
     }
 
     pub fn subscribe(self: *MqttClient, topic_filter: []const u8, qos: u2) !void {
@@ -564,7 +552,7 @@ test "connect bounds a TCP connect the listener never completes" {
     const port = server.socket.address.getPort();
     var filler: [2]?net.Stream = @splat(null);
     defer for (filler) |f| if (f) |stream| stream.close(io);
-    for (&filler) |*f| f.* = connectTcp(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }, "127.0.0.1", port) catch null;
+    for (&filler) |*f| f.* = bounded.connectTcp(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }, "127.0.0.1", port) catch null;
     const started = Io.Clock.awake.now(io);
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
     try testing.expectError(error.ConnectTimeout, MqttClient.connect(testing.allocator, io, timeout, "127.0.0.1", port, .{ .client_id = "syn-dropped" }, null));
@@ -678,6 +666,30 @@ test "publishAwait timeout and disconnect wake pending requests" {
     }
 }
 
+test "a publish lets the next request start before the broker acknowledges it" {
+    const io = testing.io;
+    const Counted = struct {
+        turn: turn.Turn = .{ .pass = count },
+        passed: usize = 0,
+
+        fn count(current: *turn.Turn) void {
+            const self: *@This() = @fieldParentPtr("turn", current);
+            self.passed += 1;
+        }
+    };
+    var broker: AckBroker = .{ .io = io, .server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{}), .protocol = .v311, .mode = .stall };
+    defer broker.server.deinit(io);
+    var peer = try io.concurrent(AckBroker.run, .{&broker});
+    defer peer.cancel(io) catch {};
+    var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "turn" }, null);
+    defer client.deinit();
+    var counted: Counted = .{};
+    turn.current = &counted.turn;
+    defer turn.current = null;
+    try testing.expectError(error.PublishTimeout, client.publishAwait("topic", "payload", 1, false, .fromMilliseconds(30)));
+    try testing.expectEqual(1, counted.passed);
+}
+
 test "publishAwait timeout includes a blocked write mutex and a stalled socket" {
     const io = testing.io;
     for ([_]bool{ false, true }) |stall_socket| {
@@ -744,8 +756,8 @@ test "shutdownRecv closes the socket when its task has a pending cancellation" {
     };
     var closer = try io.concurrent(Closer.run, .{&client});
     closer.cancel(io);
-    var bounded: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } } };
-    client.rdr.io = bounded.io();
+    var limited: socket_deadline.SocketDeadline = .{ .base_io = io, .timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } } };
+    client.rdr.io = limited.io();
     try testing.expectError(error.EndOfStream, client.readOne());
 }
 
