@@ -49,7 +49,8 @@ const MqttClient = mqtt_client.MqttClient;
 
 /// CONNECT keepalive (paho's default). PINGREQ goes out every half interval.
 const default_keepalive_s: u16 = 60;
-/// Reconnect backoff: start at 500 ms, double per failure, cap at 30 s.
+/// Reconnect backoff: start at 500 ms, double per attempt, cap at 30 s. A
+/// connection that lasts the cap resets it; one that drops early does not.
 const backoff_ms_initial: i64 = 500;
 const backoff_ms_max: i64 = 30_000;
 /// Moonraker keeps the last 20 API request timestamps (`timestamp_deque`).
@@ -351,13 +352,18 @@ pub const MqttCtx = struct {
         const io = self.io.?;
         const cfg = &self.config.?;
         var backoff_ms = backoff_ms_initial;
+        var last_error: ?anyerror = null;
         while (!self.reader_stop.isSet()) {
             if (self.connectBroker(io, cfg)) |client| {
-                backoff_ms = backoff_ms_initial;
+                last_error = null;
+                const connected = Io.Clock.Timestamp.now(io, .awake);
                 self.keepAlive(io, client);
                 self.freeClient(io, client);
+                if (connected.untilNow(io).raw.toMilliseconds() >= backoff_ms_max) backoff_ms = backoff_ms_initial;
             } else |err| {
-                if (!self.reader_stop.isSet()) std.log.warn("mqtt connect to {s}:{d} failed ({s}); retrying", .{ cfg.address, cfg.port, @errorName(err) });
+                defer last_error = err;
+                // An unreachable broker logs once, not on every retry.
+                if (!self.reader_stop.isSet() and (last_error == null or last_error.? != err)) std.log.warn("mqtt connect to {s}:{d} failed ({s}); retrying", .{ cfg.address, cfg.port, @errorName(err) });
             }
             if (sleep.untilStopped(io, .fromMilliseconds(backoff_ms), &self.reader_stop)) break;
             backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
@@ -1908,6 +1914,43 @@ test "refused connects retry and free each attempt" {
     ctx.start();
     try waitConnected(&ctx, io);
     try testing.expectEqual(@as(u32, 2), attempts.load(.acquire));
+}
+
+test "a broker that drops accepted connections is dialed ever more slowly" {
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    var ctx = MqttCtx.init(std.heap.smp_allocator);
+    defer ctx.deinit();
+    try ctx.setConfig(.{ .address = "127.0.0.1", .port = server.socket.address.getPort(), .instance_name = "phobos" });
+    ctx.io = io;
+    const Peer = struct {
+        fn run(aio: Io, s: *Io.net.Server, c: *MqttCtx, dialed: *[3]Io.Clock.Timestamp) !void {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(std.heap.smp_allocator);
+            for (dialed, 0..) |*at, index| {
+                const stream = try s.accept(aio);
+                defer stream.close(aio);
+                at.* = .now(aio, .awake);
+                if (index == dialed.len - 1) return;
+                var buf: [512]u8 = undefined;
+                var reader = stream.reader(aio, &buf);
+                _ = try mqtt_proto.readPacket(&reader.interface, std.heap.smp_allocator, &body, 512);
+                var writer = stream.writer(aio, &.{});
+                try writer.interface.writeAll(&.{ 0x20, 0x02, 0x00, 0x00 });
+                try waitConnected(c, aio);
+            }
+        }
+    };
+    var dialed: [3]Io.Clock.Timestamp = undefined;
+    var peer = try io.concurrent(Peer.run, .{ io, &server, &ctx, &dialed });
+    defer peer.cancel(io) catch {};
+    ctx.start();
+    try peer.await(io);
+    // Waits of 500 ms and then 1 s; without growth both are 500 ms.
+    try testing.expect(dialed[1].durationTo(dialed[2]).raw.toMilliseconds() >= 900);
 }
 
 test "MQTT home directory owns replacement and preserves it on allocation failure" {
