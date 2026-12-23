@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import string
 import sys
 from pathlib import Path
 
@@ -152,9 +153,13 @@ def _scan(spec, code, base_line, file_rel, out):
         stack.extend(node.children)
 
 
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
 def _script_blocks(text):
-    """<script> blocks of a .vue file, with the byte offset of the code start."""
-    low = text.lower()
+    """<script> blocks of a .vue file, with the character offset of the code."""
+    # str.lower() can lengthen non-ASCII text, which would shift every offset.
+    low = text.translate(_ASCII_LOWER)
     i = 0
     while True:
         s = low.find("<script", i)

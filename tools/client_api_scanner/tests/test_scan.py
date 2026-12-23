@@ -58,6 +58,12 @@ def test_vue_script_block():
     assert out[0]["line"] >= 2
 
 
+def test_vue_script_block_offsets_survive_length_changing_case():
+    assert len("\u0130".lower()) == 2
+    vue = "<p>\u0130</p><SCRIPT>emit('server.config')</SCRIPT>"
+    assert [code for _, code in scan._script_blocks(vue)] == ["emit('server.config')"]
+
+
 def test_missing_grammar_fails_loudly_not_silently(monkeypatch: pytest.MonkeyPatch) -> None:
     # A broken/missing tree-sitter grammar (e.g. after a Dependabot pin bump
     # with an ABI mismatch) must abort the scan, not silently drop that
