@@ -573,43 +573,15 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
             if (is_dirty)
                 try warnings.append(.{ .string = try alloc.print("Repo is dirty.  Detected the following modified files: [{s}]", .{modified.items}) });
 
-            // commits_behind: git log HEAD..origin/<branch> with Moonraker's
-            // format (unit separator \x1D between fields, record separator
-            // \x1E between commits). Max 100 entries to match Moonraker.
             const behind_range = try alloc.print("HEAD..{s}", .{remote_ref});
-            const log_fmt_arg = try alloc.print("--format=sha:%H\x1Dauthor:%an\x1Ddate:%ct\x1Dsubject:%s\x1Dmessage:%b\x1E", .{});
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "log", behind_range, log_fmt_arg, "--max-count=100" }, ctx)) |behind| {
-                if (behind.len > 0) {
-                    var records = std.mem.splitSequence(u8, behind, "\x1E");
-                    while (records.next()) |record| {
-                        if (record.len == 0) continue;
-                        var commit_obj: std.json.ObjectMap = .empty;
-                        var fields = std.mem.splitSequence(u8, record, "\x1D");
-                        while (fields.next()) |field| {
-                            if (field.len == 0) continue;
-                            if (std.mem.findScalar(u8, field, ':')) |colon| {
-                                const key = field[0..colon];
-                                const val = field[colon + 1 ..];
-                                if (std.mem.eql(u8, key, "date")) {
-                                    // Moonraker returns date as a string (unix timestamp).
-                                    try commit_obj.put(alloc, key, .{ .string = try alloc.dupe(u8, val) });
-                                } else if (std.mem.eql(u8, key, "subject") or
-                                    std.mem.eql(u8, key, "message") or
-                                    std.mem.eql(u8, key, "sha") or
-                                    std.mem.eql(u8, key, "author"))
-                                {
-                                    try commit_obj.put(alloc, key, .{ .string = try alloc.dupe(u8, val) });
-                                }
-                            }
-                        }
-                        // Add tag field (always null — tag detection requires
-                        // additional git commands that Moonraker gates on
-                        // channel != dev).
-                        try commit_obj.put(alloc, "tag", .null);
-                        try commits_behind.append(.{ .object = commit_obj });
-                        commits_behind_count += 1;
-                    }
-                }
+            if (gitOutput(live_io, alloc, src.repo_path, &.{ "log", behind_range, "--decorate-refs=refs/tags/*", commit_log_format, max_commits_arg }, ctx)) |log| {
+                const listed = try parseCommits(alloc, log, &commits_behind);
+                commits_behind_count = @intCast(listed);
+                // A full list does not say how many commits there are.
+                if (listed == max_listed_commits)
+                    if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-list", "--count", behind_range }, ctx)) |count| {
+                        commits_behind_count = std.fmt.parseInt(i64, count, 10) catch commits_behind_count;
+                    };
             }
         } else {
             try obj.put(alloc, "full_version_string", .{ .string = "?" });
@@ -643,6 +615,43 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
     // GitDeploy appends `name` last.
     try obj.put(alloc, "name", .{ .string = src.name });
     return .{ .object = obj };
+}
+
+/// Moonraker GIT_MAX_LOG_CNT.
+const max_listed_commits = 100;
+const max_commits_arg = std.fmt.comptimePrint("--max-count={d}", .{max_listed_commits});
+/// GIT_LOG_FMT plus the commit's tags: \x1D between fields, \x1E after a commit.
+const commit_log_format = "--format=sha:%H%x1Dauthor:%an%x1Ddate:%ct%x1Dtag:%D%x1Dsubject:%s%x1Dmessage:%b%x1E";
+
+/// Append the commits of one `commit_log_format` listing in Moonraker's
+/// `commits_behind` form and return how many were listed. Only the first 30
+/// commits and tagged ones are kept.
+fn parseCommits(alloc: std.mem.Allocator, log: []const u8, commits: *std.json.Array) !usize {
+    var count: usize = 0;
+    var records = std.mem.splitScalar(u8, log, 0x1E);
+    while (records.next()) |raw| {
+        // git separates commits with a newline the format does not ask for.
+        const record = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (record.len == 0) continue;
+        count += 1;
+        var commit: std.json.ObjectMap = .empty;
+        var tag: std.json.Value = .null;
+        var fields = std.mem.splitScalar(u8, record, 0x1D);
+        while (fields.next()) |raw_field| {
+            const field = std.mem.trim(u8, raw_field, &std.ascii.whitespace);
+            const colon = std.mem.findScalar(u8, field, ':') orelse continue;
+            const value = field[colon + 1 ..];
+            if (std.mem.eql(u8, field[0..colon], "tag")) {
+                // `tag: v1.1, tag: v1.0`, empty for an untagged commit.
+                if (std.mem.findLast(u8, value, "tag: ")) |at|
+                    tag = .{ .string = std.Io.Dir.path.basename(value[at + "tag: ".len ..]) };
+            } else try commit.put(alloc, field[0..colon], .{ .string = value });
+        }
+        if (count > 30 and tag == .null) continue;
+        try commit.put(alloc, "tag", tag);
+        try commits.append(.{ .object = commit });
+    }
+    return count;
 }
 
 /// One `git status --porcelain -z` field split like
@@ -1833,6 +1842,71 @@ test "status reports the live repository over a stale cached git record" {
     try testing.expectEqualStrings("main-0", git.get("version").?.string);
     try testing.expect(std.mem.startsWith(u8, git.get("remote_version").?.string, "main-1"));
     try testing.expectEqualStrings("1.0-0", git.get("rollback_version").?.string);
+}
+
+test "commits behind keep every field, their tags and the full count" {
+    var repo = try TestRepo.init();
+    defer repo.deinit();
+    const base = gitOutput(testing.io, testing.allocator, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
+    defer testing.allocator.free(base);
+    try testCommit(repo.path, "first\n\nbody: with a colon");
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "tag", "v1.1" }, null));
+    for (0..100) |_| try testCommit(repo.path, "later");
+    try testing.expect(gitFetch(testing.io, testing.allocator, repo.path, null));
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "reset", "-q", "--hard", base }, null));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const src: Source = .{ .name = "fixture", .type = .git_repo, .repo_path = repo.path, .branch = "main" };
+    const status = (try buildGitStatus(testing.io, arena.allocator(), src, null)).object;
+    // 101 commits behind, 100 listed, the first 30 kept. The tagged commit is
+    // the oldest one and falls outside the listing.
+    try testing.expectEqual(@as(i64, 101), status.get("commits_behind_count").?.integer);
+    const commits = status.get("commits_behind").?.array.items;
+    try testing.expectEqual(@as(usize, 30), commits.len);
+    for (commits) |commit| {
+        try testing.expectEqual(@as(usize, 40), commit.object.get("sha").?.string.len);
+        try testing.expectEqualStrings("later", commit.object.get("subject").?.string);
+        try testing.expect(commit.object.get("tag").? == .null);
+    }
+    var tagged: std.json.Array = .init(arena.allocator());
+    const log = gitOutput(testing.io, arena.allocator(), repo.path, &.{ "log", "v1.1", "--decorate-refs=refs/tags/*", commit_log_format, max_commits_arg }, null).?;
+    try testing.expectEqual(@as(usize, 2), try parseCommits(arena.allocator(), log, &tagged));
+    const first = tagged.items[0].object;
+    try testing.expectEqualStrings("v1.1", first.get("tag").?.string);
+    try testing.expectEqualStrings("first", first.get("subject").?.string);
+    try testing.expectEqualStrings("body: with a colon", first.get("message").?.string);
+    try testing.expectEqualStrings("", tagged.items[1].object.get("message").?.string);
+}
+
+test "parseCommits keeps tagged commits past the thirtieth" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var log: std.ArrayList(u8) = .empty;
+    for (0..40) |i| try log.print(a, "sha:{d}\x1Dtag:{s}\x1Dmessage:\x1E\n", .{ i, if (i == 35) "tag: v2.0, tag: rel/v1.9" else "" });
+    var commits: std.json.Array = .init(a);
+    try testing.expectEqual(@as(usize, 40), try parseCommits(a, log.items, &commits));
+    try testing.expectEqual(@as(usize, 31), commits.items.len);
+    try testing.expectEqualStrings("35", commits.items[30].object.get("sha").?.string);
+    try testing.expectEqualStrings("v1.9", commits.items[30].object.get("tag").?.string);
+}
+
+test "fuzz parseCommits: every listed commit has a tag key and none is invented" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const alphabet = [_]u8{ 0x1D, 0x1E, '\n', ':', ' ', 't', 'a', 'g', ',', '/', 's' };
+            var log: [96]u8 = undefined;
+            smith.bytesWithHash(&log, 0);
+            for (&log) |*c| c.* = alphabet[c.* % alphabet.len];
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var commits: std.json.Array = .init(arena.allocator());
+            const listed = try parseCommits(arena.allocator(), &log, &commits);
+            try testing.expect(listed <= std.mem.countScalar(u8, &log, 0x1E) + 1);
+            try testing.expect(commits.items.len <= listed);
+            for (commits.items) |commit| try testing.expect(commit.object.contains("tag"));
+        }
+    }.run, .{});
 }
 
 test "cached git versions keep the tag count and full hash separately" {
