@@ -92,8 +92,7 @@ const base_sub_objects = [_][]const u8{ "webhooks", "toolhead", "print_stats" };
 /// Bounds on the client-extended subscription set.
 const max_sub_objects = connections.max_subscription_objects;
 const max_sub_object_name_len = connections.max_subscription_name_len;
-/// `info` polls while Klippy reports `startup`, and the delay between them.
-const startup_polls = 100;
+/// Delay between `info` polls while Klippy reports `startup`.
 const startup_poll_delay: std.Io.Duration = .fromMilliseconds(250);
 const reconnect_delay: std.Io.Duration = .fromSeconds(1);
 const write_timeout: std.Io.Duration = .fromSeconds(5);
@@ -346,6 +345,8 @@ pub const KlippyCtx = struct {
     remote_methods: []const []const u8 = &.{},
     agent_methods: std.StringHashMapUnmanaged(u64) = .empty,
     agent_methods_mutex: std.Io.Mutex = .init,
+
+    startup_poll_delay: std.Io.Duration = startup_poll_delay,
 
     /// Set by stop() to signal the background klippyTask to exit.
     stopping: std.Io.Event = .unset,
@@ -639,29 +640,29 @@ pub const KlippyCtx = struct {
             std.log.warn("klippy_ready notification failed: {s}", .{@errorName(err)});
     }
 
-    /// Send `info` until Klippy leaves `startup`. The first successful
-    /// response identifies phobos; later polls omit `client_info`.
+    /// Send `info` until Klippy leaves `startup`, however long that takes. The
+    /// first response with a state identifies phobos; later polls omit `client_info`.
     fn pollInfo(self: *KlippyCtx, io: std.Io) !void {
         var params: []const u8 = identify_params;
-        for (0..startup_polls) |_| {
+        while (true) {
             const payload = try self.handshakeRequest(io, "info", params);
             defer self.gpa.free(payload);
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
             if (parseKlippyResult(arena.allocator(), payload)) |result| {
-                params = "{}";
-                self.reportKlipperPath(result);
-                const state = parseKlippyState(result) orelse return error.IdentifyFailed;
-                _ = self.setState(state);
-                if (state != .startup) return;
+                if (parseKlippyState(result)) |state| {
+                    params = "{}";
+                    self.reportKlipperPath(result);
+                    _ = self.setState(state);
+                    if (state != .startup) return;
+                }
             } else |err| switch (err) {
                 // Moonraker logs an info error and polls again.
                 error.KlippyRequestFailed => {},
                 else => |e| return e,
             }
-            try std.Io.sleep(io, startup_poll_delay, .awake);
+            try std.Io.sleep(io, self.startup_poll_delay, .awake);
         }
-        return error.KlippyStartupTimeout;
     }
 
     fn reportKlipperPath(self: *KlippyCtx, result: std.json.Value) void {
@@ -2297,6 +2298,49 @@ test "request releases Core before a socket write needs the reader to drain" {
     if (result) |_| {} else |_| ctx.stream.?.shutdown(io, .both) catch {};
     peer_task.cancel(io);
     try std.testing.expectEqualStrings("ok", (try result).string);
+}
+
+test "pollInfo waits out a long startup and a reply without a state" {
+    const io = std.testing.io;
+    const nb = try NullBus.init(std.testing.allocator);
+    defer nb.deinit(std.testing.allocator);
+    var ctx = try KlippyCtx.init(std.heap.smp_allocator, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.startup_poll_delay = .zero;
+    var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    ctx.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+    var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    ctx.reader = ctx.stream.?.reader(deadline.io(), &ctx.read_buffer);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    const polls = 120;
+    var task = try io.concurrent(struct {
+        fn run(aio: std.Io, stream: net.Stream) !void {
+            var limit: SocketDeadline = .{ .base_io = aio, .timeout = .{ .deadline = .fromNow(aio, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+            var buffer: [1024]u8 = undefined;
+            var reader = stream.reader(limit.io(), &buffer);
+            var out: [128]u8 = undefined;
+            var writer = stream.writer(limit.io(), &out);
+            for (0..polls) |i| {
+                const payload = try framing.read(std.heap.smp_allocator, &reader.interface);
+                defer std.heap.smp_allocator.free(payload);
+                const request = try std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, payload, .{});
+                defer request.deinit();
+                // The stateless first reply does not identify phobos.
+                try std.testing.expectEqual(i < 2, request.value.object.get("params").?.object.contains("client_info"));
+                const result = if (i == 0) "{}" else if (i + 1 < polls) "{\"state\":\"startup\"}" else "{\"state\":\"ready\"}";
+                var frame: [128]u8 = undefined;
+                try framing.write(&writer.interface, try std.mem.print(&frame, "{{\"id\":\"{s}\",\"result\":{s}}}", .{ request.value.object.get("id").?.string, result }));
+                try writer.interface.flush();
+            }
+        }
+    }.run, .{ io, peer });
+    defer task.cancel(io) catch {};
+    try ctx.pollInfo(io);
+    try std.testing.expectEqual(State.ready, ctx.state);
+    try task.await(io);
 }
 
 test "agent methods register during handshake and on the active Klippy connection" {
