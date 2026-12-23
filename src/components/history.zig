@@ -236,30 +236,38 @@ pub const AuxField = struct {
     }
 };
 
+/// The job being printed.
+const CurrentJob = struct {
+    id: u64,
+    start_time: f64 = 0,
+    /// Owned by `HistoryCtx.gpa` once the job is current.
+    filename: []const u8 = "",
+    print_duration: f64 = 0,
+    total_duration: f64 = 0,
+    filament_used: f64 = 0,
+
+    /// Take the stats Klipper reported; the others keep their value.
+    fn update(self: *CurrentJob, stats: std.json.ObjectMap) void {
+        inline for (.{ "print_duration", "total_duration", "filament_used" }) |name| {
+            if (statNumber(stats, name)) |value| @field(self, name) = value;
+        }
+    }
+};
+
 pub const HistoryCtx = struct {
     clock_io: std.Io,
     store: DataStore,
     bus: *NotifyBus,
     io: ?std.Io,
-    /// Current in-progress job_id (numeric), if any. Written by addJob/finishJob
-    /// (job-state events under Core; Klippy disconnect/shutdown off Core) and
-    /// read by Core-locked handlers (e.g. reset_totals); guard with
-    /// cur_job_mutex to avoid a torn read.
-    current_job_id: ?u64,
-    /// Guards `current_job_id`. No-op when io is unset — see getCurrentJobId.
-    cur_job_mutex: std.Io.Mutex = .init,
-    /// Guards the *values* of `aux_fields` (the list itself is registered once at
-    /// config time and stable thereafter). The per-field accumulators are mutated
-    /// both by the Core-locked MQTT sensor bridge (recordAuxValue) and by the
-    /// off-Core Klippy reader (resetAuxJob/accumulateAux via job start/finish), so
-    /// without this they race. A leaf lock — these helpers never take Core or emit.
-    aux_mutex: std.Io.Mutex = .init,
+    /// The job being printed. Job events, handlers and sensor readings all
+    /// arrive under Core, which guards it and `aux_fields`.
+    current_job: ?CurrentJob = null,
     /// Username attributed to the current job.
     job_user: []const u8,
-    /// Registered auxiliary fields (sensor-provided), owned by gpa.
+    /// Auxiliary fields registered by sensors, owned by gpa.
     aux_fields: std.ArrayList(AuxField) = .empty,
     aux_paused: bool = false,
-    /// Allocator for aux-field registrations.
+    /// Allocator for aux-field registrations and the current job's filename.
     gpa: std.mem.Allocator = std.heap.smp_allocator,
     /// Does "gcodes/<filename>" exist (file_manager.gcodeExistsErased)? Sets a
     /// job's `exists` (history.py `_prep_requested_job`); unset reports false.
@@ -275,29 +283,8 @@ pub const HistoryCtx = struct {
         self.io = io;
     }
 
-    /// Thread-safe access to `current_job_id`. Locks no-op when io is unset
-    /// (single-threaded init / unit tests have no concurrent mutator).
-    fn getCurrentJobId(self: *HistoryCtx) ?u64 {
-        if (self.io) |io| self.cur_job_mutex.lockUncancelable(io);
-        defer if (self.io) |io| self.cur_job_mutex.unlock(io);
-        return self.current_job_id;
-    }
-
-    fn setCurrentJobId(self: *HistoryCtx, v: ?u64) void {
-        if (self.io) |io| self.cur_job_mutex.lockUncancelable(io);
-        defer if (self.io) |io| self.cur_job_mutex.unlock(io);
-        self.current_job_id = v;
-    }
-
-    /// Serialize access to the aux-field value accumulators (no-op when io unset).
-    fn lockAux(self: *HistoryCtx) void {
-        if (self.io) |io| self.aux_mutex.lockUncancelable(io);
-    }
-    fn unlockAux(self: *HistoryCtx) void {
-        if (self.io) |io| self.aux_mutex.unlock(io);
-    }
-
     pub fn deinit(self: *HistoryCtx) void {
+        self.clearCurrentJob();
         self.truncateAuxFields(0);
         self.aux_fields.deinit(self.gpa);
     }
@@ -316,8 +303,6 @@ pub const HistoryCtx = struct {
     /// removed prior fields before registering; clamp instead of slicing
     /// past the end.
     pub fn truncateAuxFields(self: *HistoryCtx, count: usize) void {
-        self.lockAux();
-        defer self.unlockAux();
         const keep = @min(count, self.aux_fields.items.len);
         for (self.aux_fields.items[keep..]) |f| self.freeAuxField(f);
         self.aux_fields.shrinkRetainingCapacity(keep);
@@ -327,8 +312,6 @@ pub const HistoryCtx = struct {
     /// re-registers under the same provider; leaving the prior fields
     /// behind would grow the list without bound and collide on re-add.
     pub fn removeAuxFieldsForProvider(self: *HistoryCtx, provider: []const u8) void {
-        self.lockAux();
-        defer self.unlockAux();
         var i: usize = 0;
         while (i < self.aux_fields.items.len) {
             if (std.mem.eql(u8, self.aux_fields.items[i].provider, provider)) {
@@ -339,12 +322,6 @@ pub const HistoryCtx = struct {
     }
 
     pub fn registerAuxFieldOptions(self: *HistoryCtx, provider: []const u8, name: []const u8, field: []const u8, units: ?[]const u8, strategy: AuxStrategy, options: AuxOptions) !void {
-        // Hold aux_mutex across the duplicate/cap check and the append:
-        // `recordAuxValue`/`resetAuxFields` iterate `aux_fields` under it on
-        // the sampler thread, and an unsynchronized append reallocating the
-        // list (or a concurrent register racing this one) corrupts the read.
-        self.lockAux();
-        defer self.unlockAux();
         for (self.aux_fields.items) |registered| if (std.mem.eql(u8, registered.provider, provider) and std.mem.eql(u8, registered.name, name)) return error.DuplicateField;
         if (self.aux_fields.items.len >= max_aux_fields) return error.TooManyAuxFields;
         const owned_provider = try self.gpa.dupe(u8, provider);
@@ -374,9 +351,7 @@ pub const HistoryCtx = struct {
     /// Record a value for any aux field matching (provider, field).
     pub fn recordAuxValue(self: *HistoryCtx, provider: []const u8, field: []const u8, value: f64) void {
         if (!std.math.isFinite(value)) return;
-        const active = self.getCurrentJobId() != null;
-        self.lockAux();
-        defer self.unlockAux();
+        const active = self.current_job != null;
         for (self.aux_fields.items) |*f| {
             if (!std.mem.eql(u8, f.provider, provider) or !std.mem.eql(u8, f.field, field)) continue;
             f.latest = value;
@@ -390,9 +365,7 @@ pub const HistoryCtx = struct {
 
     /// Keep reset callbacks in step with the complete latest MQTT message.
     pub fn recordSensorValues(self: *HistoryCtx, provider: []const u8, values: ?*const std.StringHashMap(f64)) void {
-        const active = self.getCurrentJobId() != null;
-        self.lockAux();
-        defer self.unlockAux();
+        const active = self.current_job != null;
         for (self.aux_fields.items) |*f| {
             if (!f.options.sensor_config or !std.mem.eql(u8, f.provider, provider)) continue;
             const value = if (values) |map| map.get(f.field) else null;
@@ -416,16 +389,12 @@ pub const HistoryCtx = struct {
     }
 
     fn resetAuxJob(self: *HistoryCtx) void {
-        self.lockAux();
-        defer self.unlockAux();
         self.aux_paused = false;
         for (self.aux_fields.items) |*f| f.resetJob();
     }
 
     /// Build the per-job `auxiliary_data` array (only fields that saw a value).
     fn buildAuxData(self: *HistoryCtx, alloc: std.mem.Allocator) !std.json.Array {
-        self.lockAux();
-        defer self.unlockAux();
         var arr: std.json.Array = .init(alloc);
         for (self.aux_fields.items) |*f| {
             if (!f.has_value and !f.options.sensor_config) continue;
@@ -448,15 +417,11 @@ pub const HistoryCtx = struct {
     }
 
     fn accumulateAux(self: *HistoryCtx) void {
-        self.lockAux();
-        defer self.unlockAux();
         for (self.aux_fields.items) |*f| f.accumulateTotal();
     }
 
     /// Build the `auxiliary_totals` array across all registered fields.
     pub fn buildAuxTotals(self: *HistoryCtx, alloc: std.mem.Allocator) !std.json.Array {
-        self.lockAux();
-        defer self.unlockAux();
         var arr: std.json.Array = .init(alloc);
         for (self.aux_fields.items) |*f| {
             if (f.strategy == .collect or (f.options.sensor_config and !f.options.report_total and !f.options.report_maximum)) continue;
@@ -473,8 +438,6 @@ pub const HistoryCtx = struct {
     }
 
     fn resetAuxTotals(self: *HistoryCtx) void {
-        self.lockAux();
-        defer self.unlockAux();
         for (self.aux_fields.items) |*f| {
             f.total = 0;
             f.total_maximum = 0;
@@ -490,13 +453,11 @@ pub const HistoryCtx = struct {
     pub fn onJobStateChanged(self: *HistoryCtx, event: @import("job_state.zig").JobEvent, prev_ps: std.json.ObjectMap, new_ps: std.json.ObjectMap) void {
         switch (event) {
             .paused, .resumed => {
-                self.lockAux();
-                defer self.unlockAux();
                 self.aux_paused = event == .paused;
             },
             .started => {
                 // Finish any previous in-progress job.
-                if (self.getCurrentJobId() != null) self.finishOrWarn("cancelled", prev_ps);
+                if (self.current_job != null) self.finishOrWarn("cancelled", prev_ps);
                 self.addJob(new_ps) catch |err|
                     std.log.warn("history could not add the started job: {}", .{err});
             },
@@ -556,132 +517,63 @@ pub const HistoryCtx = struct {
         }
     }
 
-    /// Create a new job record from print_stats and persist it.
+    /// Store a new job started with `pstats`, then track and announce it.
     fn addJob(self: *HistoryCtx, pstats: std.json.ObjectMap) !void {
-        // Reset per-job auxiliary-field accumulators at the start of the job.
         self.resetAuxJob();
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-
-        const filename = if (pstats.get("filename")) |v| switch (v) {
-            .string => |s| s,
-            else => "unknown",
-        } else "unknown";
-        const start_time = self.nowSecs();
-
-        // Build job record.
-        var job_obj: std.json.ObjectMap = .empty;
-        try job_obj.put(a, "filename", .{ .string = filename });
-        try job_obj.put(a, "status", .{ .string = "in_progress" });
-        try job_obj.put(a, "start_time", .{ .float = start_time });
-        try job_obj.put(a, "end_time", .null);
-        for ([_][]const u8{ "print_duration", "total_duration", "filament_used" }) |name|
-            try job_obj.put(a, name, .{ .float = statNumber(pstats, name) orelse 0 });
-        try job_obj.put(a, "metadata", .{ .object = .empty });
-        try job_obj.put(a, "auxiliary_data", .{ .array = .init(a) });
-        try job_obj.put(a, "user", .{ .string = self.job_user });
-
-        const job_id_u64 = try self.nextJobId(a);
-
-        var id_buf: [16]u8 = undefined;
-        const job_id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id_u64});
-
-        try self.store.insertItem(a, ns_history, job_id_str, .{ .object = job_obj });
-        // Only track the job once it is durably stored — otherwise a failed
-        // insert would leave current_job_id pointing at a record finishJob can
-        // never load, silently dropping the subsequent finish.
-        self.setCurrentJobId(job_id_u64);
-
-        // Emit.
-        const prepped = try prepJob(self, a, .{ .object = job_obj }, job_id_str);
-        emitHistoryChanged(self, a, "added", prepped);
+        var job: CurrentJob = .{ .id = try self.nextJobId(a), .start_time = self.nowSecs(), .filename = statFilename(pstats) };
+        job.update(pstats);
+        const record = try self.saveJob(a, job, "in_progress", null);
+        // An unstored job is not tracked: there is no record to finish.
+        job.filename = try self.gpa.dupe(u8, job.filename);
+        self.clearCurrentJob();
+        self.current_job = job;
+        self.emitJob(a, "added", record);
     }
 
-    /// Finish the current in-progress job with the given status.
+    /// Finish the current job with `status`. It stays current when it cannot
+    /// be stored, so a later event can finish it.
     fn finishJob(self: *HistoryCtx, status: []const u8, pstats: std.json.ObjectMap) !void {
-        const job_id_u64 = self.getCurrentJobId() orelse return;
-        // NB: do NOT clear current_job_id until the record is durably updated
-        // below. Clearing it up-front meant a transient store error left the job
-        // marked "in_progress" forever (its id already discarded) — silent loss.
-
+        const job = if (self.current_job) |*job| job else return;
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-
-        var id_buf: [16]u8 = undefined;
-        const job_id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id_u64});
-
-        // A record that vanished or was overwritten with a non-object (the
-        // history namespace is writable through /server/database/item) leaves
-        // nothing to finish; a retry could never succeed, so drop the id.
-        const stored = switch ((try self.store.getItem(a, ns_history, job_id_str)) orelse .null) {
-            .object => |o| o,
-            else => {
-                self.setCurrentJobId(null);
-                return;
-            },
-        };
-
-        // Stats guard (matches Moonraker finish_job guard):
-        // discard print_stats if they belong to a different job or were reset.
-        var p = pstats;
-        const stored_fn = if (stored.get("filename")) |v| switch (v) {
-            .string => |s| s,
-            else => "",
-        } else "";
-        const stored_td = statNumber(stored, "total_duration") orelse 0;
-        const pstat_fn = if (pstats.get("filename")) |v| switch (v) {
-            .string => |s| s,
-            else => "",
-        } else "";
-        const pstat_td = statNumber(pstats, "total_duration") orelse 0;
-        if (!std.mem.eql(u8, stored_fn, pstat_fn) or pstat_td < stored_td) {
-            p = .empty;
-        }
-
-        var job_obj: std.json.ObjectMap = .empty;
-        if (stored.get("start_time")) |st| {
-            try job_obj.put(a, "start_time", st);
-        } else {
-            try job_obj.put(a, "start_time", .{ .float = 0.0 });
-        }
-
-        const end_time = self.nowSecs();
-        // A stat Klipper did not report keeps the value recorded at the start.
-        const total_duration = statNumber(p, "total_duration") orelse stored_td;
-        const print_duration = statNumber(p, "print_duration") orelse statNumber(stored, "print_duration") orelse 0;
-        const filament_used = statNumber(p, "filament_used") orelse statNumber(stored, "filament_used") orelse 0;
-        const filename = if (p.get("filename")) |v| switch (v) {
-            .string => |s| s,
-            else => "unknown",
-        } else stored_fn;
-
-        // Update job record.
-        try job_obj.put(a, "filename", .{ .string = filename });
-        try job_obj.put(a, "status", .{ .string = status });
-        try job_obj.put(a, "end_time", .{ .float = end_time });
-        try job_obj.put(a, "print_duration", .{ .float = print_duration });
-        try job_obj.put(a, "total_duration", .{ .float = total_duration });
-        try job_obj.put(a, "filament_used", .{ .float = filament_used });
-        try job_obj.put(a, "metadata", .{ .object = .empty });
-        try job_obj.put(a, "auxiliary_data", .{ .array = try self.buildAuxData(a) });
-        try job_obj.put(a, "user", .{ .string = self.job_user });
-
-        try self.store.updateItem(a, ns_history, job_id_str, .{ .object = job_obj });
-        // The finished record is now durable — safe to drop the in-progress id.
-        self.setCurrentJobId(null);
-        // Fold this job's aux values into the cross-job totals.
+        // Stats of another file, or of the same one after a reset, are not
+        // this job's: keep what it already recorded.
+        if (std.mem.eql(u8, job.filename, statFilename(pstats)) and
+            (statNumber(pstats, "total_duration") orelse 0) >= job.total_duration) job.update(pstats);
+        // The record is written whole: a client may have deleted it meanwhile.
+        const record = try self.saveJob(a, job.*, status, self.nowSecs());
         self.accumulateAux();
-
-        // Update totals: total_jobs += 1, total_time += total_duration, total_print_time += print_duration,
-        // total_filament_used += filament_used, longest_job/longest_print = max.
-        self.updateTotalsOnFinish(a, total_duration, print_duration, filament_used) catch |err|
+        self.addToTotals(a, job.*) catch |err|
             std.log.warn("history totals update failed: {}", .{err});
+        self.emitJob(a, "finished", record);
+        self.clearCurrentJob();
+    }
 
-        // Emit.
-        const prepped = try prepJob(self, a, .{ .object = job_obj }, job_id_str);
-        emitHistoryChanged(self, a, "finished", prepped);
+    fn clearCurrentJob(self: *HistoryCtx) void {
+        if (self.current_job) |job| self.gpa.free(job.filename);
+        self.current_job = null;
+    }
+
+    /// Write the job's record and return it with its id, as clients see it.
+    fn saveJob(self: *HistoryCtx, a: std.mem.Allocator, job: CurrentJob, status: []const u8, end_time: ?f64) !std.json.Value {
+        const id = try jobKey(a, job.id);
+        var obj: std.json.ObjectMap = .empty;
+        try obj.put(a, "filename", .{ .string = job.filename });
+        try obj.put(a, "status", .{ .string = status });
+        try obj.put(a, "start_time", .{ .float = job.start_time });
+        try obj.put(a, "end_time", if (end_time) |end| .{ .float = end } else .null);
+        try obj.put(a, "print_duration", .{ .float = job.print_duration });
+        try obj.put(a, "total_duration", .{ .float = job.total_duration });
+        try obj.put(a, "filament_used", .{ .float = job.filament_used });
+        try obj.put(a, "metadata", .{ .object = .empty });
+        try obj.put(a, "auxiliary_data", .{ .array = try self.buildAuxData(a) });
+        try obj.put(a, "user", .{ .string = self.job_user });
+        try self.store.insertItem(a, ns_history, id, .{ .object = obj });
+        return prepJob(self, a, .{ .object = obj }, id);
     }
 
     /// Find the next available job ID (max existing + 1, or 1 if none).
@@ -702,42 +594,42 @@ pub const HistoryCtx = struct {
         return std.math.add(u64, max_id, 1) catch error.JobIdExhausted;
     }
 
-    /// Update totals after a job finishes.
-    fn updateTotalsOnFinish(self: *HistoryCtx, alloc: std.mem.Allocator, total_dur: f64, print_dur: f64, filament: f64) !void {
-        const totals = try loadTotals(self, alloc);
-        if (totals != .object) return;
-
-        var new_obj: std.json.ObjectMap = .empty;
-        var it = totals.object.iterator();
-        while (it.next()) |kv| {
-            try new_obj.put(alloc, kv.key_ptr.*, kv.value_ptr.*);
-        }
-
-        const addTotal = struct {
-            fn numeric(v: std.json.Value) f64 {
-                const n = switch (v) {
-                    .float => |f| f,
-                    .integer => |i| @as(f64, @floatFromInt(i)),
-                    else => 0.0,
-                };
-                return finiteOrZero(n);
-            }
-            fn add(obj: *std.json.ObjectMap, a: std.mem.Allocator, key: []const u8, delta: f64) !void {
-                if (obj.get(key)) |v| try obj.put(a, key, .{ .float = numeric(v) + delta });
-            }
-            fn maxField(obj: *std.json.ObjectMap, a: std.mem.Allocator, key: []const u8, candidate: f64) !void {
-                if (obj.get(key)) |v| {
-                    if (candidate > numeric(v)) try obj.put(a, key, .{ .float = candidate });
-                }
-            }
+    /// Count a finished job in the stored totals. A stored record without one
+    /// of the fields keeps that field absent.
+    fn addToTotals(self: *HistoryCtx, alloc: std.mem.Allocator, job: CurrentJob) !void {
+        var totals = switch (try loadTotals(self, alloc)) {
+            .object => |totals| totals,
+            else => return,
         };
-        try addTotal.add(&new_obj, alloc, "total_jobs", 1);
-        try addTotal.add(&new_obj, alloc, "total_time", total_dur);
-        try addTotal.add(&new_obj, alloc, "total_print_time", print_dur);
-        try addTotal.add(&new_obj, alloc, "total_filament_used", filament);
-        try addTotal.maxField(&new_obj, alloc, "longest_job", total_dur);
-        try addTotal.maxField(&new_obj, alloc, "longest_print", print_dur);
-        try saveTotals(self, alloc, .{ .object = new_obj });
+        for ([_]struct { []const u8, f64 }{
+            .{ "total_jobs", 1 },
+            .{ "total_time", job.total_duration },
+            .{ "total_print_time", job.print_duration },
+            .{ "total_filament_used", job.filament_used },
+        }) |field| if (totals.contains(field[0]))
+            try totals.put(alloc, field[0], .{ .float = (statNumber(totals, field[0]) orelse 0) + field[1] });
+        for ([_]struct { []const u8, f64 }{
+            .{ "longest_job", job.total_duration },
+            .{ "longest_print", job.print_duration },
+        }) |field| if (totals.contains(field[0]))
+            try totals.put(alloc, field[0], .{ .float = @max(statNumber(totals, field[0]) orelse 0, field[1]) });
+        try saveTotals(self, alloc, .{ .object = totals });
+    }
+
+    /// Send `notify_history_changed`. Runs under Core.
+    fn emitJob(self: *HistoryCtx, alloc: std.mem.Allocator, action: []const u8, job: std.json.Value) void {
+        const io = self.io orelse return;
+        self.tryEmitJob(io, alloc, action, job) catch |err|
+            std.log.warn("history_changed ({s}) notification failed: {}", .{ action, err });
+    }
+
+    fn tryEmitJob(self: *HistoryCtx, io: std.Io, alloc: std.mem.Allocator, action: []const u8, job: std.json.Value) !void {
+        var item: std.json.ObjectMap = .empty;
+        try item.put(alloc, "action", .{ .string = action });
+        try item.put(alloc, "job", job);
+        var params: std.json.Array = .init(alloc);
+        try params.append(.{ .object = item });
+        try self.bus.emitLocked(io, notify.names.history_changed, .{ .array = params });
     }
 
     fn nowSecs(self: *HistoryCtx) f64 {
@@ -762,10 +654,15 @@ fn buildBaseTotals(alloc: std.mem.Allocator) !std.json.Value {
     return .{ .object = obj };
 }
 
-/// Non-finite peer/store numbers (JSON `1e400` parses as +inf) have no JSON
-/// form and would poison persisted durations/totals if copied through.
-fn finiteOrZero(v: f64) f64 {
-    return if (std.math.isFinite(v)) v else 0.0;
+/// The record key and client id of a job.
+fn jobKey(alloc: std.mem.Allocator, id: u64) ![]const u8 {
+    return alloc.print("{X:0>6}", .{id});
+}
+
+/// `print_stats.filename`; Moonraker's default is an empty name.
+fn statFilename(stats: std.json.ObjectMap) []const u8 {
+    const value = stats.get("filename") orelse return "";
+    return if (value == .string) value.string else "";
 }
 
 /// A finite number in a stats object, else null.
@@ -1069,7 +966,7 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     // accounting is folded into a half-cleared total (Moonraker raises
     // "Job in progress, cannot reset totals"). A state conflict (409), like
     // database/printer busy refusals, not a malformed request (400).
-    if (c.getCurrentJobId() != null) return error.PrinterBusy;
+    if (c.current_job != null) return error.PrinterBusy;
     const last_totals = try loadTotals(c, alloc);
     // Snapshot aux totals before clearing them.
     const last_aux = try c.buildAuxTotals(alloc);
@@ -1082,15 +979,16 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     return .{ .object = obj };
 }
 
-/// GET /server/history/job — get by uid
+/// The record key named by the request's `uid`.
+fn uidKey(params: std.json.Value, alloc: std.mem.Allocator) ![]const u8 {
+    const uid = (try webreq.optional([]const u8, params, "uid")) orelse return error.InvalidParams;
+    return jobKey(alloc, std.fmt.parseInt(u64, uid, 16) catch return error.InvalidParams);
+}
+
+/// GET /server/history/job: get by uid
 pub fn handleGetJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
-    const uid_raw = ((try webreq.optional([]const u8, params, "uid"))) orelse return error.InvalidParams;
-    // Normalize uid to 6-char uppercase hex
-    const job_id_int = std.fmt.parseInt(u64, uid_raw, 16) catch return error.InvalidParams;
-    var id_buf: [16]u8 = undefined;
-    const job_id_tmp = std.mem.print(&id_buf, "{X:0>6}", .{job_id_int}) catch return error.InvalidParams;
-    const job_id = try alloc.dupe(u8, job_id_tmp);
+    const job_id = try uidKey(params, alloc);
 
     const val = (try c.store.getItem(alloc, ns_history, job_id)) orelse return error.NotFound;
     const prepped = try prepJob(c, alloc, val, job_id);
@@ -1121,13 +1019,6 @@ pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
 /// notification for this.
 pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
-    // An in-progress job is live aggregate state, not deletable history:
-    // removing its record would leave `current_job_id` pointing at a gone
-    // record, so the eventual finish is silently dropped and the job is
-    // never counted in totals. Refuse while any job is in progress,
-    // mirroring reset_totals' guard in the same aggregate. State conflict
-    // (409), like the sibling busy refusals.
-    if (c.getCurrentJobId() != null) return error.PrinterBusy;
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
 
     var deleted: std.json.Array = .init(alloc);
@@ -1139,12 +1030,7 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
         // One bulk delete. A failure is reported, never listed as deleted.
         try c.store.deleteAllHistoryJobs(alloc);
     } else {
-        const uid_raw = ((try webreq.optional([]const u8, params, "uid"))) orelse return error.InvalidParams;
-        const job_id_int = std.fmt.parseInt(u64, uid_raw, 16) catch return error.InvalidParams;
-        var id_buf: [16]u8 = undefined;
-        const job_id_tmp = std.mem.print(&id_buf, "{X:0>6}", .{job_id_int}) catch return error.InvalidParams;
-        const job_id = try alloc.dupe(u8, job_id_tmp);
-
+        const job_id = try uidKey(params, alloc);
         _ = c.store.deleteItem(alloc, ns_history, job_id) catch |err| switch (err) {
             ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return error.NotFound,
             else => return err,
@@ -1155,31 +1041,6 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "deleted_jobs", .{ .array = deleted });
     return .{ .object = obj };
-}
-
-// --- Notification emission ---
-
-/// Emit `notify_history_changed` with the given action and job payload.
-/// Uses emitLocked — handlers run under the held Core lock.
-fn emitHistoryChanged(ctx: *HistoryCtx, alloc: std.mem.Allocator, action: []const u8, job: std.json.Value) void {
-    const bus = ctx.bus;
-    const io = ctx.io orelse return;
-    var arr: std.json.Array = .init(alloc);
-    var item: std.json.ObjectMap = .empty;
-    item.put(alloc, "action", .{ .string = action }) catch |err| {
-        std.log.warn("history_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-        return;
-    };
-    item.put(alloc, "job", job) catch |err| {
-        std.log.warn("history_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-        return;
-    };
-    arr.append(.{ .object = item }) catch |err| {
-        std.log.warn("history_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-        return;
-    };
-    bus.emitLocked(io, notify.names.history_changed, .{ .array = arr }) catch |err|
-        std.log.warn("history_changed notification failed ({s}): {s}", .{ action, @errorName(err) });
 }
 
 // --- Registration ---
@@ -1322,7 +1183,7 @@ test "history aux fields: non-finite values via recordAuxValue never reach total
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 1, .job_user = "", .gpa = testing.allocator };
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job = .{ .id = 1 }, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
     try ctx.registerAuxFieldOptions("chamber", "max_temp", "temperature", "C", .maximum, .{});
     ctx.recordAuxValue("chamber", "temperature", std.math.nan(f64));
@@ -1344,13 +1205,13 @@ test "sensor history trackers honor initial readings, pauses, collection and rep
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
     try ctx.registerAuxFieldOptions("sensor env", "usage", "value", "g", .delta, .{ .sensor_config = true, .init_tracker = true, .exclude_paused = true, .description = "Material", .report_total = true, .report_maximum = true, .precision = 1 });
     try ctx.registerAuxFieldOptions("sensor env", "values", "value", null, .collect, .{ .sensor_config = true, .exclude_paused = true, .report_total = false });
     ctx.recordAuxValue("sensor env", "value", 10);
     ctx.resetAuxJob();
-    ctx.setCurrentJobId(1);
+    ctx.current_job = .{ .id = 1 };
     ctx.recordAuxValue("sensor env", "value", 14);
     ctx.onJobStateChanged(@import("job_state.zig").JobEvent.paused, .empty, .empty);
     ctx.recordAuxValue("sensor env", "value", 30);
@@ -1393,7 +1254,7 @@ test "sensor history maximum starts from the first completed value even when neg
     // After reset_totals the flag is cleared like a fresh field, so a
     // negative first value seeds total_maximum instead of reporting 0.
     // Exercised through a real HistoryCtx so the flag reset itself is pinned.
-    var hctx = HistoryCtx{ .clock_io = testing.io, .store = undefined, .bus = undefined, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    var hctx = HistoryCtx{ .clock_io = testing.io, .store = undefined, .bus = undefined, .io = null, .job_user = "", .gpa = testing.allocator };
     try hctx.aux_fields.append(testing.allocator, field);
     defer hctx.aux_fields.deinit(testing.allocator);
     hctx.resetAuxTotals();
@@ -1484,7 +1345,7 @@ test "fuzz configured sensor trackers produce bounded history values and totals"
             var mem = MemStore.init(a);
             defer mem.deinit();
             var bus: NotifyBus = undefined;
-            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 1, .job_user = "", .gpa = testing.allocator };
+            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job = .{ .id = 1 }, .job_user = "", .gpa = testing.allocator };
             defer ctx.deinit();
             var bytes: [24]u8 = undefined;
             smith.bytesWithHash(&bytes, 0);
@@ -1524,7 +1385,7 @@ test "history aux fields: record → job auxiliary_data → totals" {
     var conns = NullConns.init(a, &core);
     defer conns.deinit(tio);
     var bus = NotifyBus.init(&core, &conns);
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
 
     try ctx.registerAuxFieldOptions("chamber", "max_temp", "temperature", "C", .maximum, .{});
@@ -1578,7 +1439,7 @@ test "history auxiliary allocation failures preserve complete totals" {
             const initial = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"total_jobs\":9}", .{});
             try mem.dataStore().insertItem(a, ns_totals, totals_key, initial);
             var bus: NotifyBus = undefined;
-            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
             defer ctx.deinit();
             try ctx.registerAuxFieldOptions("one", "reading", "temperature", "C", .accumulate, .{});
             try ctx.registerAuxFieldOptions("two", "reading", "temperature", null, .maximum, .{});
@@ -1646,7 +1507,7 @@ test "history pages retain only requested job metadata" {
         try db.insertItem(a, ns_history, try std.mem.print(&key, "{X:0>6}", .{id}), .{ .object = job });
     }
     var bus: NotifyBus = undefined;
-    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     var tracked = testing.FailingAllocator.init(testing.allocator, .{});
     var response = std.heap.ArenaAllocator.init(tracked.allocator());
     defer response.deinit();
@@ -1676,7 +1537,7 @@ test "handleList: empty store returns count=0 jobs=[]" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const result = try handleList(@ptrCast(&ctx), .null, a);
     try testing.expectEqual(@as(i64, 0), result.object.get("count").?.integer);
     try testing.expectEqual(@as(usize, 0), result.object.get("jobs").?.array.items.len);
@@ -1700,7 +1561,7 @@ test "handleList: returns jobs in desc order by default" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const result = try handleList(@ptrCast(&ctx), .null, a);
     try testing.expectEqual(@as(i64, 2), result.object.get("count").?.integer);
     const jobs = result.object.get("jobs").?.array;
@@ -1728,7 +1589,7 @@ test "handleList: limit and start params" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const p = try mkParams(a, "{\"limit\":1,\"start\":1,\"order\":\"asc\"}");
     const result = try handleList(@ptrCast(&ctx), p, a);
     try testing.expectEqual(@as(i64, 1), result.object.get("count").?.integer);
@@ -1750,7 +1611,7 @@ test "handleList: order uses Unicode upper without byte truncation" {
     var conns = NullConns.init(a, &core);
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     // U+017F LATIN SMALL LETTER LONG S uppercases to S in Python str.upper().
     const asc = try mkParams(a, "{\"order\":\"a\\u017fc\"}");
     _ = try handleList(@ptrCast(&ctx), asc, a);
@@ -1773,7 +1634,7 @@ test "handleList: non-finite since/before are InvalidParams" {
     var conns = NullConns.init(a, &core);
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     for ([_][]const u8{
         "{\"since\":\"nan\"}",
         "{\"since\":\"inf\"}",
@@ -1810,7 +1671,7 @@ test "handleGetJob: retrieves stored job" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const p = try mkParams(a, "{\"uid\":\"000001\"}");
     const result = try handleGetJob(@ptrCast(&ctx), p, a);
     const job = result.object.get("job").?.object;
@@ -1835,7 +1696,7 @@ test "handleGetJob: missing uid → NotFound" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const p = try mkParams(a, "{\"uid\":\"FFFFFF\"}");
     try testing.expectError(error.NotFound, handleGetJob(@ptrCast(&ctx), p, a));
 }
@@ -1857,7 +1718,7 @@ test "handleDeleteJob: single uid removes job" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const p = try mkParams(a, "{\"uid\":\"000001\"}");
     const result = try handleDeleteJob(@ptrCast(&ctx), p, a);
     const dj = result.object.get("deleted_jobs").?.array;
@@ -1883,7 +1744,7 @@ test "handleDeleteJob: all=true clears all jobs" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const p = try mkParams(a, "{\"all\":true}");
     const result = try handleDeleteJob(@ptrCast(&ctx), p, a);
     const dj = result.object.get("deleted_jobs").?.array;
@@ -1911,8 +1772,8 @@ test "handleDeleteJob: deleting jobs sends no notification" {
     };
     var counter: Counter = .{};
     conns.attachWriter(testing.io, try conns.add(testing.io, false), &counter, Counter.write);
-    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = testing.io, .current_job_id = null, .job_user = "" };
-    emitHistoryChanged(&ctx, a, "added", .null);
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = testing.io, .job_user = "" };
+    ctx.emitJob(a, "added", .null);
     try testing.expectEqual(@as(usize, 1), counter.frames);
     for ([_][]const u8{ "{\"uid\":\"000001\"}", "{\"all\":true}" }) |text| {
         const result = try handleDeleteJob(&ctx, try mkParams(a, text), a);
@@ -1937,7 +1798,7 @@ test "handleTotals: returns base totals when none stored" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const result = try handleTotals(@ptrCast(&ctx), .null, a);
     const jt = result.object.get("job_totals").?.object;
     // Empty store → every base total is present and zero; a presence-only
@@ -1965,7 +1826,7 @@ test "handleResetTotals: resets and returns last_totals" {
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
 
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     // Seed non-zero totals: reset must snapshot them as last_totals and
     // leave base (zero) totals behind, not merely return the keys.
     var seeded: std.json.ObjectMap = .empty;
@@ -1982,29 +1843,6 @@ test "handleResetTotals: resets and returns last_totals" {
     for (base_totals_keys) |k| try testing.expectEqual(@as(f64, 0), jt.get(k).?.float);
 }
 
-test "handleDeleteJob: refuses to delete while a job is in progress" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var mem = MemStore.init(a);
-    defer mem.deinit();
-    try insertJob(&mem, a, "000001", "{\"filename\":\"x.gcode\",\"status\":\"in_progress\"}");
-    var core = NullCore.init();
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    var conns = NullConns.init(a, &core);
-    defer conns.deinit(io);
-    var bus = NotifyBus.init(&core, &conns);
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 1, .job_user = "" };
-    try testing.expectError(error.PrinterBusy, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"uid\":\"000001\"}"), a));
-    try testing.expectError(error.PrinterBusy, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"all\":true}"), a));
-    try testing.expectEqual(@as(?u64, 1), ctx.getCurrentJobId());
-    var id_buf: [16]u8 = undefined;
-    const key = try std.mem.print(&id_buf, "{X:0>6}", .{@as(u64, 1)});
-    try testing.expect((try mem.dataStore().getItem(a, ns_history, key)) != null);
-}
-
 test "handleResetTotals: a second reset reports the zeroed totals" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2012,7 +1850,7 @@ test "handleResetTotals: a second reset reports the zeroed totals" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     defer ctx.deinit();
     var seeded: std.json.ObjectMap = .empty;
     try seeded.put(a, "total_jobs", .{ .float = 7 });
@@ -2059,7 +1897,7 @@ test "handleResetTotals: refuses to reset while a job is in progress" {
 
     // A job is active → reset must be rejected (Moonraker parity), leaving totals
     // untouched so the running job's accounting isn't corrupted.
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = 7, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job = .{ .id = 7 }, .job_user = "" };
     try testing.expectError(error.PrinterBusy, handleResetTotals(@ptrCast(&ctx), .null, a));
 }
 
@@ -2081,7 +1919,7 @@ test "registerHistory: wires expected routes and JSON-RPC methods" {
     var conns = NullConns.init(alloc, &core);
     defer conns.deinit(io);
     var bus = NotifyBus.init(&core, &conns);
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     try registerHistory(&reg, &ctx);
 
@@ -2103,7 +1941,7 @@ test "registerHistory: wires expected routes and JSON-RPC methods" {
 
 const JobEvent = @import("job_state.zig").JobEvent;
 
-test "onJobStateChanged started: creates job, sets current_job_id, emits added" {
+test "onJobStateChanged started: creates job, sets the current job, emits added" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2111,18 +1949,18 @@ test "onJobStateChanged started: creates job, sets current_job_id, emits added" 
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "live_test.gcode" });
 
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
 
-    // current_job_id should be set.
-    try testing.expect(ctx.current_job_id != null);
+    // The current job should be set.
+    try testing.expect(ctx.current_job != null);
     // The job should be stored in the history namespace.
     var id_buf: [16]u8 = undefined;
-    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{ctx.current_job_id.?});
+    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{ctx.current_job.?.id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
     // The stored record must be the started job, not merely present in the
     // namespace: wrong filename/status here is what markInterruptedJobs and
@@ -2136,7 +1974,7 @@ test "onJobStateChanged started: creates job, sets current_job_id, emits added" 
     try testing.expect(try mem.dataStore().getItem(a, ns_totals, totals_key) == null);
 }
 
-test "onJobStateChanged complete: finishes job, clears current_job_id" {
+test "onJobStateChanged complete: finishes job, clears the current job" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2144,14 +1982,14 @@ test "onJobStateChanged complete: finishes job, clears current_job_id" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     // First start a job.
     var ps_start: std.json.ObjectMap = .empty;
     try ps_start.put(a, "filename", .{ .string = "live_test.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps_start);
 
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
     // Now complete it.
     var ps_done: std.json.ObjectMap = .empty;
@@ -2162,8 +2000,8 @@ test "onJobStateChanged complete: finishes job, clears current_job_id" {
 
     ctx.onJobStateChanged(JobEvent.complete, ps_start, ps_done);
 
-    // current_job_id should be cleared.
-    try testing.expect(ctx.current_job_id == null);
+    // The current job should be cleared.
+    try testing.expect(ctx.current_job == null);
 
     // The stored job should have status "completed".
     var id_buf: [16]u8 = undefined;
@@ -2182,13 +2020,13 @@ test "onJobStateChanged started when previous in-progress: cancels previous, sta
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     // Start first job.
     var ps1: std.json.ObjectMap = .empty;
     try ps1.put(a, "filename", .{ .string = "first.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps1);
-    const first_id = ctx.current_job_id.?;
+    const first_id = ctx.current_job.?.id;
 
     // Start second job — should cancel first.
     var ps2: std.json.ObjectMap = .empty;
@@ -2203,8 +2041,8 @@ test "onJobStateChanged started when previous in-progress: cancels previous, sta
     try testing.expectEqualStrings("cancelled", stored1.?.object.get("status").?.string);
 
     // Second job should be "in_progress" with a different job id.
-    try testing.expect(ctx.current_job_id != null);
-    try testing.expect(ctx.current_job_id.? != first_id);
+    try testing.expect(ctx.current_job != null);
+    try testing.expect(ctx.current_job.?.id != first_id);
 }
 
 test "onJobStateChanged error: finishes job with error status" {
@@ -2215,16 +2053,16 @@ test "onJobStateChanged error: finishes job with error status" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "fail.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
     ctx.onJobStateChanged(JobEvent.@"error", ps, ps);
 
-    try testing.expect(ctx.current_job_id == null);
+    try testing.expect(ctx.current_job == null);
     var id_buf: [16]u8 = undefined;
     const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
@@ -2239,19 +2077,19 @@ test "onJobStateChanged paused/resumed: preserves the current job and toggles au
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "pauseme.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
     ctx.onJobStateChanged(JobEvent.paused, ps, ps);
-    try testing.expect(ctx.current_job_id != null);
+    try testing.expect(ctx.current_job != null);
     try testing.expect(ctx.aux_paused);
 
     ctx.onJobStateChanged(JobEvent.resumed, ps, ps);
-    try testing.expect(ctx.current_job_id != null);
+    try testing.expect(ctx.current_job != null);
     try testing.expect(!ctx.aux_paused);
 
     // Job is still in_progress.
@@ -2269,12 +2107,12 @@ test "handleKlippyShutdown: finishes in-progress job as klippy_shutdown" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "print.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
     var last_ps: std.json.ObjectMap = .empty;
     try last_ps.put(a, "filename", .{ .string = "print.gcode" });
@@ -2283,7 +2121,7 @@ test "handleKlippyShutdown: finishes in-progress job as klippy_shutdown" {
     try last_ps.put(a, "filament_used", .{ .float = 12.5 });
     ctx.handleKlippyShutdown(last_ps);
 
-    try testing.expectEqual(@as(?u64, null), ctx.current_job_id);
+    try testing.expect(ctx.current_job == null);
     var id_buf: [16]u8 = undefined;
     const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
@@ -2300,19 +2138,19 @@ test "handleKlippyDisconnect: finishes in-progress job as klippy_disconnect" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "print.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
     var last_ps: std.json.ObjectMap = .empty;
     try last_ps.put(a, "filename", .{ .string = "print.gcode" });
     try last_ps.put(a, "total_duration", .{ .float = 150.0 });
     ctx.handleKlippyDisconnect(last_ps);
 
-    try testing.expectEqual(@as(?u64, null), ctx.current_job_id);
+    try testing.expect(ctx.current_job == null);
     var id_buf: [16]u8 = undefined;
     const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
@@ -2328,19 +2166,19 @@ test "handleServerExit: finishes in-progress job as server_exit" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "print.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
     var last_ps: std.json.ObjectMap = .empty;
     try last_ps.put(a, "filename", .{ .string = "print.gcode" });
     try last_ps.put(a, "total_duration", .{ .float = 500.0 });
     ctx.handleServerExit(last_ps);
 
-    try testing.expectEqual(@as(?u64, null), ctx.current_job_id);
+    try testing.expect(ctx.current_job == null);
     var id_buf: [16]u8 = undefined;
     const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
     const stored = try mem.dataStore().getItem(a, "history", id_str);
@@ -2355,7 +2193,7 @@ test "finishJob is idempotent: a second finish does not double-count totals" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
     try ctx.registerAuxFieldOptions("chamber", "energy", "power", "W", .accumulate, .{});
     var ps_start: std.json.ObjectMap = .empty;
@@ -2385,7 +2223,7 @@ test "restarting the paused file cancels the job and adds a new one" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .gpa = testing.allocator };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
     defer ctx.deinit();
     var paused: std.json.ObjectMap = .empty;
     try paused.put(a, "filename", .{ .string = "twice.gcode" });
@@ -2397,7 +2235,7 @@ test "restarting the paused file cancels the job and adds a new one" {
     try restarted.put(a, "total_duration", .{ .float = 0.0 });
     // JobStateCtx reports `started` only for a real restart.
     ctx.onJobStateChanged(JobEvent.started, paused, restarted);
-    try testing.expectEqual(@as(?u64, 2), ctx.current_job_id);
+    try testing.expectEqual(@as(u64, 2), ctx.current_job.?.id);
     const first = (try ctx.store.getItem(a, "history", "000001")).?.object;
     try testing.expectEqualStrings("cancelled", first.get("status").?.string);
     try testing.expectEqual(@as(f64, 50), first.get("total_duration").?.float);
@@ -2413,11 +2251,11 @@ test "handleKlippyShutdown with no in-progress job is no-op" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     const last_ps: std.json.ObjectMap = .empty;
     ctx.handleKlippyShutdown(last_ps);
-    try testing.expectEqual(@as(?u64, null), ctx.current_job_id);
+    try testing.expect(ctx.current_job == null);
 }
 
 test "markInterruptedJobs: marks in_progress as interrupted" {
@@ -2428,7 +2266,7 @@ test "markInterruptedJobs: marks in_progress as interrupted" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var job_obj: std.json.ObjectMap = .empty;
     try job_obj.put(a, "filename", .{ .string = "stale.gcode" });
@@ -2475,7 +2313,7 @@ test "markInterruptedJobs: no in_progress jobs is no-op" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     // A completed job must survive untouched, and no phantom job may appear.
     var done_obj: std.json.ObjectMap = .empty;
@@ -2491,25 +2329,31 @@ test "markInterruptedJobs: no in_progress jobs is no-op" {
     try testing.expectEqual(@as(usize, 1), (try loadAllJobs(&ctx, a)).len);
 }
 
-test "finishJob: a non-object history record clears the job instead of panicking" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var mem = MemStore.init(a);
-    defer mem.deinit();
-    var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
-    var ps: std.json.ObjectMap = .empty;
-    try ps.put(a, "filename", .{ .string = "a.gcode" });
-    ctx.onJobStateChanged(JobEvent.started, .empty, ps);
-    var id_buf: [16]u8 = undefined;
-    const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{ctx.current_job_id.?});
-    // POST /server/database/item may overwrite the running job's record.
-    try mem.dataStore().insertItem(a, ns_history, id_str, .{ .integer = 1 });
-    ctx.onJobStateChanged(JobEvent.complete, ps, ps);
-    try testing.expect(ctx.current_job_id == null);
-    try testing.expectEqual(@as(i64, 1), (try mem.dataStore().getItem(a, ns_history, id_str)).?.integer);
+test "a running job deleted or overwritten by a client is stored whole when it finishes" {
+    for ([_][]const u8{ "{\"uid\":\"1\"}", "{\"all\":true}", "1", "{}" }, 0..) |text, i| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var mem = MemStore.init(a);
+        defer mem.deinit();
+        var bus: NotifyBus = undefined;
+        var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator };
+        defer ctx.deinit();
+        ctx.onJobStateChanged(JobEvent.started, .empty, (try mkParams(a, "{\"filename\":\"a.gcode\",\"filament_used\":2}")).object);
+        if (i > 1) {
+            try mem.dataStore().insertItem(a, ns_history, "000001", try mkParams(a, text));
+        } else {
+            const result = try handleDeleteJob(&ctx, try mkParams(a, text), a);
+            try testing.expectEqualStrings("000001", result.object.get("deleted_jobs").?.array.items[0].string);
+        }
+        ctx.onJobStateChanged(JobEvent.complete, .empty, (try mkParams(a, "{\"filename\":\"a.gcode\",\"total_duration\":5}")).object);
+        try testing.expect(ctx.current_job == null);
+        const job = (try mem.dataStore().getItem(a, ns_history, "000001")).?.object;
+        try testing.expectEqualStrings("completed", job.get("status").?.string);
+        try testing.expectEqual(@as(f64, 5), job.get("total_duration").?.float);
+        try testing.expectEqual(@as(f64, 2), job.get("filament_used").?.float);
+        try testing.expectEqual(@as(f64, 1), (try loadTotals(&ctx, a)).object.get("total_jobs").?.float);
+    }
 }
 
 test "history refuses an exhausted job id without overwriting history" {
@@ -2519,10 +2363,10 @@ test "history refuses an exhausted job id without overwriting history" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     try insertJob(&mem, a, "FFFFFFFFFFFFFFFF", "{\"filename\":\"last.gcode\"}");
     try testing.expectError(error.JobIdExhausted, ctx.addJob(.empty));
-    try testing.expect(ctx.getCurrentJobId() == null);
+    try testing.expect(ctx.current_job == null);
     const jobs = try loadAllJobs(&ctx, a);
     try testing.expectEqual(@as(usize, 1), jobs.len);
     try testing.expectEqualStrings("last.gcode", jobs[0].val.object.get("filename").?.string);
@@ -2537,7 +2381,7 @@ test "fuzz history job id increment checks overflow" {
             var mem = MemStore.init(a);
             defer mem.deinit();
             var bus: NotifyBus = undefined;
-            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
             const id = smith.valueRangeAtMostWithHash(u64, 0, std.math.maxInt(u64), 0);
             const key = try a.print("{X:0>6}", .{id});
             try insertJob(&mem, a, key, "{}");
@@ -2561,7 +2405,7 @@ test "handleList: start applies only with a positive limit and is clamped" {
     try insertJob(&mem, a, "000002", "{\"filename\":\"b.gcode\",\"start_time\":3.0,\"end_time\":4.0}");
     try insertJob(&mem, a, "000003", "{\"filename\":\"c.gcode\",\"start_time\":5.0,\"end_time\":6.0}");
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     const cases = [_]struct { params: []const u8, count: i64 }{
         .{ .params = "{\"limit\":0,\"start\":2}", .count = 3 },
@@ -2598,7 +2442,7 @@ test "history handlers report store failures instead of empty results" {
 
     var no_delete = MemStore.vtable;
     no_delete.deleteItem = failing.deleteItem;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = .{ .ctx = &mem, .vtable = &no_delete }, .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = .{ .ctx = &mem, .vtable = &no_delete }, .bus = &bus, .io = null, .job_user = "" };
     try testing.expectError(ds.Error.BackendError, handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"all\":true}"), a));
 
     var no_read = MemStore.vtable;
@@ -2614,7 +2458,7 @@ test "history handlers report store failures instead of empty results" {
     var ps: std.json.ObjectMap = .empty;
     try ps.put(a, "filename", .{ .string = "b.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps);
-    try testing.expect(ctx.current_job_id == null);
+    try testing.expect(ctx.current_job == null);
     try testing.expectEqualStrings("a.gcode", (try mem.dataStore().getItem(a, ns_history, "000001")).?.object.get("filename").?.string);
 
     var no_write = MemStore.vtable;
@@ -2638,7 +2482,7 @@ test "prepJob: exists reports whether the gcode file is present" {
         }
     };
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "", .file_check = files.exists, .file_check_ctx = &mem };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .file_check = files.exists, .file_check_ctx = &mem };
     const result = try handleList(@ptrCast(&ctx), try mkParams(a, "{\"order\":\"asc\"}"), a);
     const jobs = result.object.get("jobs").?.array.items;
     try testing.expect(jobs[0].object.get("exists").?.bool);
@@ -2652,7 +2496,7 @@ test "prepJob preserves arbitrary fields and leaves its source unchanged" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const source = try mkParams(a, "{\"instance_id\":\"default\",\"job_id\":\"old\",\"exists\":true,\"filename\":\"missing.gcode\",\"metadata\":{\"custom\":42},\"end_time\":null}");
     const result = try prepJob(&ctx, a, source, "000123");
     try testing.expect(!result.object.contains("instance_id"));
@@ -2681,7 +2525,7 @@ test "fuzz prepJob retains every extra field across map capacities" {
             var mem = MemStore.init(a);
             defer mem.deinit();
             var bus: NotifyBus = undefined;
-            var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
             var source: std.json.ObjectMap = .empty;
             const count = smith.valueRangeAtMostWithHash(u8, 0, 40, 0);
             for (0..count) |index| try source.put(a, try a.print("extra{d}", .{index}), .{ .integer = @intCast(index) });
@@ -2705,12 +2549,12 @@ test "finishJob stats guard: discards stats with wrong filename" {
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps_start: std.json.ObjectMap = .empty;
     try ps_start.put(a, "filename", .{ .string = "original.gcode" });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps_start);
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
     var wrong_ps: std.json.ObjectMap = .empty;
     try wrong_ps.put(a, "filename", .{ .string = "different.gcode" });
@@ -2737,19 +2581,16 @@ test "finishJob stats guard: discards stats when total_duration went backwards" 
     var mem = MemStore.init(a);
     defer mem.deinit();
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
     var ps_start: std.json.ObjectMap = .empty;
     try ps_start.put(a, "filename", .{ .string = "print.gcode" });
+    try ps_start.put(a, "total_duration", .{ .float = 500.0 });
     ctx.onJobStateChanged(JobEvent.started, .empty, ps_start);
-    const job_id = ctx.current_job_id.?;
+    const job_id = ctx.current_job.?.id;
 
-    // Manually update the stored job to have a higher total_duration.
     var id_buf: [16]u8 = undefined;
     const id_str = try std.mem.print(&id_buf, "{X:0>6}", .{job_id});
-    var stored = try mem.dataStore().getItem(a, "history", id_str);
-    try stored.?.object.put(a, "total_duration", .{ .float = 500.0 });
-    try mem.dataStore().updateItem(a, "history", id_str, stored.?);
 
     // Finish with stats that have lower total_duration (reset).
     var reset_ps: std.json.ObjectMap = .empty;
@@ -2775,7 +2616,7 @@ test "fuzz handleKlippyShutdown/Disconnect/ServerExit: never panics" {
             var mem = MemStore.init(a);
             defer mem.deinit();
             var bus: NotifyBus = undefined;
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var ps: std.json.ObjectMap = .empty;
             ps.put(a, "filename", .{ .string = "fuzz.gcode" }) catch {};
@@ -2785,17 +2626,17 @@ test "fuzz handleKlippyShutdown/Disconnect/ServerExit: never panics" {
             stats.put(a, "filename", .{ .string = "fuzz.gcode" }) catch {};
 
             ctx.handleKlippyShutdown(stats);
-            ctx.current_job_id = null;
+            ctx.clearCurrentJob();
 
             // Restart and try disconnect.
             ctx.onJobStateChanged(JobEvent.started, .empty, ps);
             ctx.handleKlippyDisconnect(stats);
-            ctx.current_job_id = null;
+            ctx.clearCurrentJob();
 
             // Restart and try server exit.
             ctx.onJobStateChanged(JobEvent.started, .empty, ps);
             ctx.handleServerExit(stats);
-            ctx.current_job_id = null;
+            ctx.clearCurrentJob();
 
             // markInterruptedJobs on empty store should not panic.
             ctx.markInterruptedJobs() catch {};
@@ -2816,7 +2657,7 @@ test "fuzz onJobStateChanged: never panics on arbitrary state transitions" {
             var mem = MemStore.init(a);
             defer mem.deinit();
             var bus: NotifyBus = undefined;
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             const events = [_]JobEvent{ .standby, .started, .paused, .resumed, .complete, .@"error", .cancelled, .other };
             var buf: [8]u8 = undefined;
@@ -2857,7 +2698,7 @@ test "fuzz handleList: never panics on arbitrary params" {
             var conns = NullConns.init(a, &core);
             defer conns.deinit(io);
             var bus = NotifyBus.init(&core, &conns);
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -2890,7 +2731,7 @@ test "fuzz handleGetJob: never panics on arbitrary params" {
             var conns = NullConns.init(a, &core);
             defer conns.deinit(io);
             var bus = NotifyBus.init(&core, &conns);
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -2917,7 +2758,7 @@ test "fuzz handleDeleteJob: never panics on arbitrary params" {
             var conns = NullConns.init(a, &core);
             defer conns.deinit(io);
             var bus = NotifyBus.init(&core, &conns);
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -2943,7 +2784,7 @@ test "fuzz handleTotals: never panics" {
             var conns = NullConns.init(a, &core);
             defer conns.deinit(io);
             var bus = NotifyBus.init(&core, &conns);
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -2967,7 +2808,7 @@ test "fuzz handleResetTotals: never panics" {
             var conns = NullConns.init(a, &core);
             defer conns.deinit(io);
             var bus = NotifyBus.init(&core, &conns);
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -2992,7 +2833,7 @@ test "fuzz handleJobDispatch: never panics on arbitrary method" {
             var conns = NullConns.init(a, &core);
             defer conns.deinit(io);
             var bus = NotifyBus.init(&core, &conns);
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -3026,7 +2867,7 @@ test "fuzz markInterruptedJobs: never panics" {
             var conns = NullConns.init(a, &core);
             defer conns.deinit(io);
             var bus = NotifyBus.init(&core, &conns);
-            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
@@ -3051,7 +2892,7 @@ test "auxiliary field registration cleans up every allocation failure" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn register(alloc: std.mem.Allocator, store: DataStore) !void {
             var bus: NotifyBus = undefined;
-            var ctx: HistoryCtx = .{ .clock_io = testing.io, .gpa = alloc, .store = store, .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx: HistoryCtx = .{ .clock_io = testing.io, .gpa = alloc, .store = store, .bus = &bus, .io = null, .job_user = "" };
             defer ctx.deinit();
             try ctx.registerAuxFieldOptions("sensor", "weight", "value", "g", .average, .{});
         }
@@ -3086,7 +2927,7 @@ test "SqliteStore history pages preserve namespace ordering overrides and filter
     const a = arena.allocator();
     const value = try json.parseFromSliceLeaky(json.Value, a, "{\"filename\":\"override.gcode\",\"metadata\":{},\"start_time\":250,\"end_time\":300}", .{});
     var bus: @import("../server/notify.zig").NotifyBus = undefined;
-    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     var fallback_vtable = sqlite_store.SqliteStore.vtable;
     fallback_vtable.getHistoryPage = null;
     var fallback = ctx;
@@ -3136,7 +2977,7 @@ test "handleList: filtered paged window matches fallback and bounds decode" {
     defer arena.deinit();
     const a = arena.allocator();
     var bus: @import("../server/notify.zig").NotifyBus = undefined;
-    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     var fallback_vtable = sqlite_store.SqliteStore.vtable;
     fallback_vtable.getHistoryPage = null;
     var fallback = ctx;
@@ -3184,7 +3025,7 @@ test "SqliteStore migrated history pages allocate only selected jobs" {
     var request = std.heap.ArenaAllocator.init(tracked.allocator());
     defer request.deinit();
     var bus: @import("../server/notify.zig").NotifyBus = undefined;
-    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const result = try handleList(&ctx, params, request.allocator());
     try testing.expectEqual(@as(i64, 1), result.object.get("count").?.integer);
     const job = result.object.get("jobs").?.array.items[0];
@@ -3202,7 +3043,7 @@ test "SqliteStore history preserves nullable end times" {
     defer arena.deinit();
     const a = arena.allocator();
     var bus: @import("../server/notify.zig").NotifyBus = undefined;
-    var ctx: @import("history.zig").HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+    var ctx: @import("history.zig").HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .job_user = "" };
     const before = try json.parseFromSliceLeaky(json.Value, a, "{\"before\":350,\"limit\":0}", .{});
     for ([_]struct { sql: []const u8, expected: json.Value }{
         .{ .sql = "NULL", .expected = .null },
@@ -3252,7 +3093,7 @@ test "fuzz SqliteStore history pages match namespace pagination" {
             if (bits[4] & 1 != 0) try params.put(a, "since", .{ .integer = bits[5] });
             if (bits[6] & 1 != 0) try params.put(a, "before", .{ .integer = 400 });
             var bus: @import("../server/notify.zig").NotifyBus = undefined;
-            var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .current_job_id = null, .job_user = "" };
+            var ctx: HistoryCtx = .{ .clock_io = testing.io, .store = s.dataStore(), .bus = &bus, .io = null, .job_user = "" };
             var fallback_vtable = sqlite_store.SqliteStore.vtable;
             fallback_vtable.getHistoryPage = null;
             var fallback = ctx;

@@ -751,7 +751,6 @@ pub const App = struct {
             .store = db_ctx.store,
             .bus = bus,
             .io = null,
-            .current_job_id = null,
             .job_user = "No User",
             .gpa = alloc,
         };

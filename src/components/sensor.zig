@@ -1499,7 +1499,6 @@ test "sensor metadata registration rolls back all history fields on allocation f
                 .store = undefined,
                 .bus = undefined,
                 .io = null,
-                .current_job_id = null,
                 .job_user = "",
                 .gpa = alloc,
             };
@@ -1530,7 +1529,6 @@ test "sensor replacement removes the prior sensor's history fields" {
         .store = undefined,
         .bus = undefined,
         .io = null,
-        .current_job_id = null,
         .job_user = "",
         .gpa = testing.allocator,
     };
@@ -1559,7 +1557,6 @@ test "a failed sensor replacement leaves none of its new history fields" {
                 .store = undefined,
                 .bus = undefined,
                 .io = null,
-                .current_job_id = null,
                 .job_user = "",
                 .gpa = alloc,
             };
