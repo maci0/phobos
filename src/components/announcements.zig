@@ -170,8 +170,10 @@ pub const AnnouncementsCtx = struct {
     /// none. Written under Core, read by the refresh worker without it. u32
     /// because 32-bit ARM has no 64-bit atomics; it saturates in 2106.
     wake_at: std.atomic.Value(u32) = .init(no_wake),
-    /// Background refresh timer stop flag. Set by deinit, polled by the timer thread.
+    /// Background worker stop flag. Set by deinit.
     refresh_stop: std.Io.Event = .unset,
+    /// Set after `wake_at` moves, so the refresh worker recomputes its wait.
+    refresh_wake: std.Io.Event = .unset,
     /// Handle for the background refresh timer thread, joined in deinit.
     refresh_thread: ?std.Io.Future(void) = null,
     /// `[announcements] enable_moonlight`. Moonraker default is true. When
@@ -860,26 +862,46 @@ fn refreshAll(self: *AnnouncementsCtx, arena: std.mem.Allocator) void {
     if (changed) self.notifyUpdate(arena, false);
 }
 
+/// Awake-clock deadline of the refresh worker's next wait: `next_refresh`, or
+/// the wake time of a dismissed entry when that comes first. At least one
+/// second away, so an entry that cannot be woken is retried once a second.
+/// A wall clock step while waiting is noticed at `next_refresh` at the latest.
+fn refreshDeadline(now: i96, next_refresh: i96, wall_now: i64, wake_at: u32) i96 {
+    if (wake_at == no_wake) return next_refresh;
+    const wake_in: i96 = @max(1, @as(i96, wake_at) - wall_now);
+    return @min(next_refresh, now + wake_in * std.time.ns_per_s);
+}
+
+/// Runs under Core, which `handleDismiss` holds while it moves `wake_at`: a
+/// dismissal is either seen here or sets `refresh_wake` after the reset.
+fn prepareRefreshWait(self: *AnnouncementsCtx, next_refresh: i96) i96 {
+    self.refresh_wake.reset();
+    const now = std.Io.Clock.awake.now(self.clock_io).nanoseconds;
+    return refreshDeadline(now, next_refresh, clock.wallSecondsInt(self.clock_io), self.wake_at.load(.monotonic));
+}
+
 fn announcementsRefreshTimerThread(self: *AnnouncementsCtx) void {
     const io = self.io orelse return;
-    var elapsed: u64 = 0;
+    const interval = UPDATE_CHECK_TIME * std.time.ns_per_s;
+    var next_refresh = std.Io.Clock.awake.now(self.clock_io).nanoseconds + interval;
     while (!self.refresh_stop.isSet()) {
-        if (sleep.untilStopped(io, .fromSeconds(1), &self.refresh_stop)) break;
+        const deadline = self.bus.core.run(io, prepareRefreshWait, .{ self, next_refresh });
+        self.refresh_wake.waitTimeout(io, .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline } } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return,
+        };
+        if (self.refresh_stop.isSet()) return;
 
-        if (clock.wallSecondsInt(self.clock_io) >= self.wake_at.load(.monotonic)) {
-            var wa = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer wa.deinit();
-            self.bus.core.run(io, checkWakes, .{ self, wa.allocator() }) catch |err|
-                std.log.warn("announcement wake check failed: {}", .{err});
-        }
-
-        elapsed += 1;
-        if (elapsed < UPDATE_CHECK_TIME) continue;
-        elapsed = 0;
-
-        // Arena for one refresh cycle. smp_allocator is thread-safe.
+        // Arena for one cycle. smp_allocator is thread-safe.
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
+        if (clock.wallSecondsInt(self.clock_io) >= self.wake_at.load(.monotonic)) {
+            self.bus.core.run(io, checkWakes, .{ self, arena.allocator() }) catch |err|
+                std.log.warn("announcement wake check failed: {}", .{err});
+        }
+        const now = std.Io.Clock.awake.now(self.clock_io).nanoseconds;
+        if (now < next_refresh) continue;
+        next_refresh = now + interval;
         self.bus.core.run(io, refreshAll, .{ self, arena.allocator() });
     }
 }
@@ -949,6 +971,7 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         const wake = cur_time + @as(f64, @floatFromInt(wt));
         try entry.object.put(alloc, "dismiss_wake", .{ .float = wake });
         _ = c.wake_at.fetchMin(std.math.lossyCast(u32, @ceil(wake)), .monotonic);
+        c.refresh_wake.set(c.clock_io);
     } else {
         try entry.object.put(alloc, "dismiss_wake", .null);
     }
@@ -1142,6 +1165,51 @@ test "entryShouldWake: only dismissed entries past their wake time" {
     }
     // Non-object value.
     try testing.expectEqual(false, entryShouldWake(.{ .integer = 5 }, 1e12));
+}
+
+test "refreshDeadline: the earlier of the refresh and the wake, one second away at least" {
+    const s = std.time.ns_per_s;
+    try testing.expectEqual(@as(i96, 1800 * s), refreshDeadline(0, 1800 * s, 1000, no_wake));
+    try testing.expectEqual(@as(i96, 65 * s), refreshDeadline(5 * s, 1800 * s, 1000, 1060));
+    try testing.expectEqual(@as(i96, 1800 * s), refreshDeadline(0, 1800 * s, 1000, 9000));
+    try testing.expectEqual(@as(i96, 6 * s), refreshDeadline(5 * s, 1800 * s, 1000, 1000));
+    try testing.expectEqual(@as(i96, 6 * s), refreshDeadline(5 * s, 1800 * s, 1000, 1));
+}
+
+test "fuzz refreshDeadline: never past the refresh, never in a busy loop" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const now: i96 = smith.valueWithHash(u64, 0);
+            const next = now + std.time.ns_per_s + smith.valueWithHash(u64, 1);
+            const deadline = refreshDeadline(now, next, smith.valueWithHash(i64, 2), smith.valueWithHash(u32, 3));
+            try testing.expect(deadline <= next);
+            try testing.expect(deadline >= now + std.time.ns_per_s);
+        }
+    }.run, .{});
+}
+
+test "refresh worker wakes an entry dismissed while it waits for the next refresh" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = 1 << 20 });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: TestEnv = undefined;
+    try env.init(a, io);
+    defer env.deinit(io);
+    try insertEntry(&env.mem, a, "000001", "{\"entry_id\":\"e1\",\"dismissed\":false,\"date\":100,\"feed\":\"moonraker\"}");
+    env.ctx.refresh_thread = try io.concurrent(announcementsRefreshTimerThread, .{&env.ctx});
+    // Let the worker reach its half-hour wait first.
+    try io.sleep(.fromMilliseconds(50), .awake);
+    _ = try env.core.run(io, handleDismiss, .{ @as(*anyopaque, &env.ctx), try mkParams(a, "{\"entry_id\":\"e1\",\"wake_time\":0}"), a });
+    try testing.expect(env.ctx.wake_at.load(.monotonic) != no_wake);
+    for (0..500) |_| {
+        if (env.ctx.wake_at.load(.monotonic) == no_wake) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    const stored = (try env.mem.dataStore().getItem(a, ns_entries, "000001")).?.object;
+    try testing.expect(!stored.get("dismissed").?.bool);
 }
 
 test "fuzz entryShouldWake: arbitrary JSON never crashes" {
