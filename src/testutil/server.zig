@@ -2107,7 +2107,7 @@ test "update: POST /machine/update/upgrade emits notify_update_response and acks
     defer conns.remove(ts.io, cid);
     defer conns.detachWriter(ts.io, cid);
 
-    const body = try ts.postJson(alloc, "/machine/update/moonraker", "{}");
+    const body = try ts.postJson(alloc, "/machine/update/system", "{}");
     defer alloc.free(body);
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
@@ -2117,7 +2117,7 @@ test "update: POST /machine/update/upgrade emits notify_update_response and acks
     var saw = false;
     for (rec.frames.items) |f| {
         if (std.mem.find(u8, f, "notify_update_response") != null and
-            std.mem.find(u8, f, "\"application\":\"moonraker\"") != null and
+            std.mem.find(u8, f, "\"application\":\"system\"") != null and
             std.mem.find(u8, f, "\"proc_id\"") != null and
             std.mem.find(u8, f, "\"complete\"") != null) saw = true;
     }
@@ -2143,33 +2143,18 @@ test "update: per-target endpoints and full update ack ok" {
     }
 }
 
-test "update: recover (git source) and rollback ack ok; recover non-git errors" {
+test "update: recover and rollback refuse sources without a repository" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);
     defer ts.stop();
 
-    const rec = try ts.postJson(alloc, "/machine/update/recover",
-        \\{"name":"klipper","hard":true}
-    );
-    defer alloc.free(rec);
-    const rp = try std.json.parseFromSlice(std.json.Value, alloc, rec, .{});
-    defer rp.deinit();
-    try std.testing.expectEqualStrings("ok", rp.value.object.get("result").?.string);
-
-    const rb = try ts.postJson(alloc, "/machine/update/rollback",
-        \\{"name":"moonraker"}
-    );
-    defer alloc.free(rb);
-    const rbp = try std.json.parseFromSlice(std.json.Value, alloc, rb, .{});
-    defer rbp.deinit();
-    try std.testing.expectEqualStrings("ok", rbp.value.object.get("result").?.string);
-
-    // Recover on the system (non-git) source → error envelope.
-    const bad = try ts.postJson(alloc, "/machine/update/recover",
-        \\{"name":"system"}
-    );
-    defer alloc.free(bad);
-    try std.testing.expect(std.mem.find(u8, bad, "\"error\"") != null);
+    for ([_][]const u8{ "/machine/update/recover", "/machine/update/rollback" }) |path| {
+        for ([_][]const u8{ "{\"name\":\"klipper\"}", "{\"name\":\"system\"}" }) |params| {
+            const body = try ts.postJson(alloc, path, params);
+            defer alloc.free(body);
+            try std.testing.expect(std.mem.find(u8, body, "\"error\"") != null);
+        }
+    }
 }
 
 // --- Power device (machine.device_power.*) integration tests ---

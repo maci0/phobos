@@ -83,6 +83,12 @@ pub const Source = struct {
         return self.type == .git_repo;
     }
 
+    /// A git source without a path, Moonraker's `BaseDeploy`: its status is
+    /// empty, an update does nothing, recover and rollback are refused.
+    pub fn undetected(self: Source) bool {
+        return self.isGit() and self.repo_path.len == 0;
+    }
+
     /// Whether a git source follows release tags instead of its branch.
     pub fn tracksTags(self: Source) bool {
         return std.mem.eql(u8, self.channel, "stable") or std.mem.eql(u8, self.channel, "beta");
@@ -232,6 +238,13 @@ test "withoutCredentials drops http user info and keeps other URLs" {
     try testing.expectEqualStrings("https://github.com/o/r.git", try withoutCredentials(a, "https://user:t@ken@github.com/o/r.git"));
     for ([_][]const u8{ "https://github.com/o/r@v1", "git@github.com:o/r.git", "ssh://git@host/r", "/srv/a@b", "http", "" }) |url|
         try testing.expectEqualStrings(url, try withoutCredentials(a, url));
+}
+
+test "only a git source without a path is undetected" {
+    for (std.enums.values(SourceType)) |kind| for ([_][]const u8{ "", "/srv/klipper" }) |path| {
+        const src: Source = .{ .name = "klipper", .type = kind, .owner = "", .repo_name = "", .repo_path = path };
+        try testing.expectEqual(kind == .git_repo and path.len == 0, src.undetected());
+    };
 }
 
 test "sameRemote ignores case and .git" {

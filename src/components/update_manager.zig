@@ -1059,6 +1059,10 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
     const own_cached = if (ctx.store) |store| try store.getNamespace(alloc, net_cache_namespace) else .null;
     var version_info: std.json.ObjectMap = .empty;
     for (ctx.sources) |src| {
+        if (src.undetected()) {
+            try version_info.put(alloc, src.name, .{ .object = .empty });
+            continue;
+        }
         const entry = if (src.type == .web or src.type == .zip)
             try netCacheEntry(alloc, src.name, own_cached, cached)
         else if (cached == .object)
@@ -1067,11 +1071,9 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
             null;
         var status = if (entry) |value|
             try buildCachedStatus(alloc, src, value)
-        else if (ctx.store != null and src.type == .git_repo and src.repo_path.len == 0)
-            std.json.Value{ .object = .empty }
         else
             try buildSourceStatus(ctx.io, alloc, src, ctx);
-        if (entry != null and src.type == .git_repo and ctx.io != null and src.repo_path.len > 0)
+        if (entry != null and src.type == .git_repo and ctx.io != null)
             try overlayLiveGit(alloc, &status.object, (try buildGitStatus(ctx.io, alloc, src, ctx)).object);
         if (src.type == .git_repo and status.object.contains("rollback_version")) {
             if (try rollbackState(alloc, src.name, own_cached, cached)) |state|
@@ -1279,11 +1281,12 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
 /// and a repo_path, a release install for web and zip. The system source runs
 /// apt-get through `shell`, and a source with `requirements` runs pip. A
 /// failure after the start line sends Moonraker's "Error updating <app>: <err>"
-/// completion line.
+/// completion line. An undetected source is "ok" without any line.
 fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerror!std.json.Value {
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
     const src = ctx.findSource(app) orelse return error.NotFound;
     if (ctx.isUpdating(app)) return error.UpdateBusy;
+    if (src.undetected()) return .{ .string = "ok" };
     if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     const proc_id = nextProcId(ctx);
     try ctx.queueMutation(src.name);
@@ -1301,7 +1304,7 @@ fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerro
 /// The commands of one single-target update (see `runUpdate`).
 fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
-    if (ctx.compatibility == .forge_x and src.type == .git_repo and src.repo_path.len > 0 and src.managed_services.len > 0) {
+    if (ctx.compatibility == .forge_x and src.type == .git_repo and src.managed_services.len > 0) {
         const verify = ctx.verify_service orelse return error.ServiceUnavailable;
         notifyLine(ctx, alloc, src.name, 0, false, "Verifying service {s}...", .{src.managed_services[0]});
         try verify(ctx.service_ctx orelse return error.ServiceUnavailable, alloc, src.managed_services[0]);
@@ -1312,7 +1315,7 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
         if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
-        if (src.type == .git_repo and src.repo_path.len > 0) {
+        if (src.type == .git_repo) {
             if (ctx.io) |io| changed = try updateRepo(ctx, alloc, io, src);
         }
         if (src.type == .web or src.type == .zip) {
@@ -1646,10 +1649,12 @@ pub fn handleUpdateClient(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 }
 
 /// Full update across every source, with the same Git and package commands as
-/// a single-source update. A failure sends "Error updating <source>: <err>".
+/// a single-source update. Undetected sources are left out. A failure sends
+/// "Error updating <source>: <err>".
 fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Value {
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
     for (ctx.sources) |src| {
+        if (src.undetected()) continue;
         if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     }
     const proc_id = nextProcId(ctx);
@@ -1658,6 +1663,7 @@ fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Va
 
     notifyLine(ctx, alloc, "full", proc_id, false, "Preparing full software update...", .{});
     for (ctx.sources) |src| {
+        if (src.undetected()) continue;
         notifyLine(ctx, alloc, "full", proc_id, false, "Updating {s}...", .{src.name});
         updateSource(ctx, alloc, src) catch |err| {
             notifyLine(ctx, alloc, "full", proc_id, true, "Error updating {s}: {s}", .{ src.name, failureText(ctx, alloc, err) });
@@ -1691,7 +1697,7 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     _ = ((try webreq.optional(bool, params, "update_deps")) orelse false);
     const src = ctx.findSource(app) orelse return error.NotFound;
     const net = (src.type == .web or src.type == .zip) and ctx.compatibility == .forge_x;
-    if (!src.isGit() and !net) return error.InvalidParams;
+    if ((!src.isGit() or src.undetected()) and !net) return error.InvalidParams;
 
     const proc_id = nextProcId(ctx);
     try ctx.queueMutation("");
@@ -1771,7 +1777,7 @@ pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
     const app = try webreq.required([]const u8, params, "name");
     const src = ctx.findSource(app) orelse return error.NotFound;
-    if (src.type == .system) return error.InvalidParams;
+    if (src.type == .system or src.undetected()) return error.InvalidParams;
 
     const proc_id = nextProcId(ctx);
     try ctx.queueMutation("");
@@ -1813,7 +1819,6 @@ fn rollbackSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool 
 fn rollbackRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !bool {
     const io = ctx.io orelse return false;
     const store = ctx.store orelse return false;
-    if (src.repo_path.len == 0) return false;
     const state = (try rollbackState(alloc, src.name, try store.getNamespace(alloc, net_cache_namespace), try store.getNamespace(alloc, "update_manager"))) orelse return false;
     const head = gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx) orelse return error.GitFailed;
     if (!std.mem.eql(u8, currentBranch(io, alloc, src.repo_path, ctx) orelse "", state.branch)) {
@@ -1858,8 +1863,16 @@ fn objParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
     return p.value;
 }
 
+/// `default_sources` with repository paths. The tests leave `io` null, so no
+/// Git command runs on them.
+const detected_sources = blk: {
+    var sources = default_sources;
+    for (sources[1..]) |*src| src.repo_path = "/no/such/repo";
+    break :blk sources;
+};
+
 fn testCtx() UpdateCtx {
-    return .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &default_sources, .bus = null, .io = null };
+    return .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &detected_sources, .bus = null, .io = null };
 }
 
 test "sourcesFromConfig status shape: version_info mirrors configured sources" {
@@ -2807,6 +2820,7 @@ test "git update with requirements runs pip install -r" {
         .type = .git_repo,
         .owner = "Arksine",
         .repo_name = "moonraker",
+        .repo_path = "/no/such/repo",
         .requirements = "scripts/moonraker-requirements.txt",
     }};
     var log = CmdLog{};
@@ -2844,6 +2858,52 @@ test "handleUpdateClient: name=source ok; no name → full update ok" {
     try testing.expectEqualStrings("ok", (try handleUpdateClient(@ptrCast(&ctx), try objParams(a, "{\"name\":\"moonraker\"}"), a)).string);
     try testing.expectEqualStrings("ok", (try handleUpdateClient(@ptrCast(&ctx), .null, a)).string);
     try testing.expectError(error.NotFound, handleUpdateClient(@ptrCast(&ctx), try objParams(a, "{\"name\":\"ghost\"}"), a));
+}
+
+test "a klipper or moonraker without a path has no status and no actions" {
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A record from the time a path was known must not offer an update.
+    try db.dataStore().insertItem(a, "update_manager", "klipper", try objParams(a,
+        \\{"is_valid":true,"current_commit":"1","upstream_commit":"2","cbh_count":1,"commits_behind":[{"sha":"2"}]}
+    ));
+    const Lines = struct {
+        text: std.ArrayList(u8) = .empty,
+        fn add(raw: *anyopaque, _: std.mem.Allocator, line: std.json.Value) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.text.print(testing.allocator, "{s}\n", .{line.object.get("message").?.string});
+        }
+    };
+    var lines: Lines = .{};
+    defer lines.text.deinit(testing.allocator);
+    var log: CmdLog = .{};
+    // Undetected sources stand before one that can be updated.
+    const sources = [_]Source{ default_sources[1], default_sources[2], default_sources[0] };
+    var ctx = testCtx();
+    defer ctx.deinit();
+    ctx.sources = &sources;
+    ctx.store = db.dataStore();
+    ctx.shell = CmdLog.run;
+    ctx.shell_ctx = &log;
+    ctx.response_handler = Lines.add;
+    ctx.response_ctx = &lines;
+
+    const info = (try handleStatus(&ctx, .null, a)).object.get("version_info").?.object;
+    for ([_][]const u8{ "moonraker", "klipper" }) |name| {
+        const params = try objParams(a, try a.print("{{\"name\":\"{s}\"}}", .{name}));
+        try testing.expectEqual(@as(usize, 0), info.get(name).?.object.count());
+        try testing.expectEqualStrings("ok", (try handleUpdateClient(&ctx, params, a)).string);
+        try testing.expectError(error.InvalidParams, handleRecover(&ctx, params, a));
+        try testing.expectError(error.InvalidParams, handleRollback(&ctx, params, a));
+    }
+    try testing.expectEqualStrings("", lines.text.items);
+
+    try testing.expectEqualStrings("ok", (try handleFull(&ctx, .null, a)).string);
+    try testing.expectEqual(@as(usize, 2), log.n);
+    try testing.expectEqualStrings("Preparing full software update...\nUpdating system...\nFull Update Complete\n", lines.text.items);
 }
 
 test "handleFull: returns ok ack" {
@@ -4035,7 +4095,7 @@ test "fuzz_status: arbitrary params never crash handleStatus, always payload" {
             var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &default_sources, .bus = null, .io = null };
+            var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &detected_sources, .bus = null, .io = null };
             defer ctx.deinit();
             const refresh = (buf[0] & 1) == 0;
             const params: std.json.Value = if (refresh) .{ .bool = true } else .null;
@@ -4054,7 +4114,7 @@ test "fuzz_handlers: arbitrary name params never crash update/recover/rollback" 
             var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &default_sources, .bus = null, .io = null };
+            var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &detected_sources, .bus = null, .io = null };
             defer ctx.deinit();
 
             // Build a random-ish name from a safe alphabet.
@@ -4085,7 +4145,7 @@ test "fuzz_handlers_update_full_system: never crash on update_moonraker/klipper/
             var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &default_sources, .bus = null, .io = null };
+            var ctx: UpdateCtx = .{ .clock_io = std.testing.io, .gpa = a, .sources = &detected_sources, .bus = null, .io = null };
             defer ctx.deinit();
 
             _ = handleUpdateMoonraker(@ptrCast(&ctx), .null, a) catch {};
@@ -4426,7 +4486,7 @@ test "fuzz buildStatusPayload: never panics with any source set" {
             const a = arena.allocator();
 
             // Use a varying subset of default sources
-            const all = default_sources;
+            const all = default_sources ++ detected_sources;
             const start: usize = buf[0] % all.len;
             const end: usize = @min(all.len, start + @as(usize, buf[1]) % 3 + 1);
             const sources: []const Source = all[start..end];

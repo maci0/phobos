@@ -673,6 +673,7 @@ test "dispatchRemoteMethod: update calls machine.update.client before complete" 
         .type = .git_repo,
         .owner = "DrA1ex",
         .repo_name = "ff5m",
+        .repo_path = "/no/such/repo",
         .branch = "1.4.2",
         .pinned_version = "1.4.2",
         .pinned_remote_version = "1.4.3",
