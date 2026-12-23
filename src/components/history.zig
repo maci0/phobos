@@ -617,9 +617,8 @@ pub const HistoryCtx = struct {
         try job_obj.put(a, "status", .{ .string = "in_progress" });
         try job_obj.put(a, "start_time", .{ .float = start_time });
         try job_obj.put(a, "end_time", .null);
-        try job_obj.put(a, "print_duration", .{ .float = 0.0 });
-        try job_obj.put(a, "total_duration", .{ .float = 0.0 });
-        try job_obj.put(a, "filament_used", .{ .float = 0.0 });
+        for ([_][]const u8{ "print_duration", "total_duration", "filament_used" }) |name|
+            try job_obj.put(a, name, .{ .float = statNumber(pstats, name) orelse 0 });
         try job_obj.put(a, "metadata", .{ .object = .empty });
         try job_obj.put(a, "auxiliary_data", .{ .array = .init(a) });
         try job_obj.put(a, "user", .{ .string = self.job_user });
@@ -673,20 +672,12 @@ pub const HistoryCtx = struct {
             .string => |s| s,
             else => "",
         } else "";
-        const stored_td: f64 = finiteOrZero(switch (stored.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => 0.0,
-        });
+        const stored_td = statNumber(stored, "total_duration") orelse 0;
         const pstat_fn = if (pstats.get("filename")) |v| switch (v) {
             .string => |s| s,
             else => "",
         } else "";
-        const pstat_td: f64 = finiteOrZero(switch (pstats.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => 0.0,
-        });
+        const pstat_td = statNumber(pstats, "total_duration") orelse 0;
         if (!std.mem.eql(u8, stored_fn, pstat_fn) or pstat_td < stored_td) {
             p = .empty;
         }
@@ -699,21 +690,10 @@ pub const HistoryCtx = struct {
         }
 
         const end_time = self.nowSecs();
-        const total_duration: f64 = finiteOrZero(switch (p.get("total_duration") orelse std.json.Value{ .float = 0.0 }) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => 0.0,
-        });
-        const print_duration: f64 = finiteOrZero(switch (p.get("print_duration") orelse std.json.Value{ .float = 0.0 }) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => 0.0,
-        });
-        const filament_used: f64 = finiteOrZero(switch (p.get("filament_used") orelse std.json.Value{ .float = 0.0 }) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => 0.0,
-        });
+        // A stat Klipper did not report keeps the value recorded at the start.
+        const total_duration = statNumber(p, "total_duration") orelse stored_td;
+        const print_duration = statNumber(p, "print_duration") orelse statNumber(stored, "print_duration") orelse 0;
+        const filament_used = statNumber(p, "filament_used") orelse statNumber(stored, "filament_used") orelse 0;
         const filename = if (p.get("filename")) |v| switch (v) {
             .string => |s| s,
             else => "unknown",
@@ -838,6 +818,44 @@ fn buildBaseTotals(alloc: std.mem.Allocator) !std.json.Value {
 /// form and would poison persisted durations/totals if copied through.
 fn finiteOrZero(v: f64) f64 {
     return if (std.math.isFinite(v)) v else 0.0;
+}
+
+/// A finite number in a stats object, else null.
+fn statNumber(stats: std.json.ObjectMap, name: []const u8) ?f64 {
+    const value: f64 = switch (stats.get(name) orelse return null) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => return null,
+    };
+    return if (std.math.isFinite(value)) value else null;
+}
+
+test "statNumber accepts finite numbers only" {
+    var stats: std.json.ObjectMap = .empty;
+    defer stats.deinit(testing.allocator);
+    try stats.put(testing.allocator, "i", .{ .integer = 3 });
+    try stats.put(testing.allocator, "f", .{ .float = 1.5 });
+    try stats.put(testing.allocator, "inf", .{ .float = std.math.inf(f64) });
+    try stats.put(testing.allocator, "null", .null);
+    try testing.expectEqual(@as(?f64, 3), statNumber(stats, "i"));
+    try testing.expectEqual(@as(?f64, 1.5), statNumber(stats, "f"));
+    for ([_][]const u8{ "inf", "null", "missing" }) |name| try testing.expectEqual(@as(?f64, null), statNumber(stats, name));
+}
+
+test "fuzz statNumber never returns a non-finite number" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var bytes: [8]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const value: f64 = @bitCast(bytes);
+            var stats: std.json.ObjectMap = .empty;
+            defer stats.deinit(testing.allocator);
+            try stats.put(testing.allocator, "v", .{ .float = value });
+            const got = statNumber(stats, "v");
+            try testing.expectEqual(std.math.isFinite(value), got != null);
+            if (got) |number| try testing.expectEqual(value, number);
+        }
+    }.run, .{});
 }
 
 /// Load totals from store, falling back to base totals on miss.
@@ -2825,7 +2843,8 @@ test "finishJob stats guard: discards stats when total_duration went backwards" 
 
     const final_stored = try mem.dataStore().getItem(a, "history", id_str);
     try testing.expect(final_stored != null);
-    try testing.expectEqual(@as(f64, 0.0), final_stored.?.object.get("total_duration").?.float);
+    // Moonraker then keeps what the job already recorded.
+    try testing.expectEqual(@as(f64, 500.0), final_stored.?.object.get("total_duration").?.float);
     try testing.expectEqual(@as(f64, 0.0), final_stored.?.object.get("print_duration").?.float);
 }
 
