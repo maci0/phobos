@@ -187,11 +187,7 @@ pub fn statusResponse(self: *FeatherCtx, alloc: std.mem.Allocator, token: i64) !
 }
 
 fn failState(alloc: std.mem.Allocator, token: i64, message: []const u8) !std.json.Value {
-    var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "token", .{ .integer = token });
-    try obj.put(alloc, "state", .{ .string = "failed" });
-    try obj.put(alloc, "message", .{ .string = message });
-    return .{ .object = obj };
+    return progressState(alloc, token, "failed", message);
 }
 
 fn sendProgress(self: *FeatherCtx, alloc: std.mem.Allocator, payload: std.json.Value) void {
@@ -277,13 +273,6 @@ fn progressState(alloc: std.mem.Allocator, token: i64, state: []const u8, messag
     return .{ .object = obj };
 }
 
-fn jsonInt(value: std.json.Value) ?i64 {
-    return switch (value) {
-        .integer => |n| n,
-        else => null,
-    };
-}
-
 fn jsonStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
     const v = obj.get(key) orelse return "";
     return if (v == .string) v.string else "";
@@ -299,7 +288,8 @@ pub fn onKlippyMethod(ctx: *anyopaque, alloc: std.mem.Allocator, method: []const
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const obj = if (params == .object) params.object else null;
-    const token = if (obj) |o| (if (o.get("token")) |t| jsonInt(t) orelse 0 else 0) else 0;
+    const requested: std.json.Value = if (obj) |o| o.get("token") orelse .null else .null;
+    const token = if (requested == .integer) requested.integer else 0;
     if (std.mem.eql(u8, method, "feather_request_forge_x_update_status")) {
         const payload = try freshStatus(self, a, token);
         const send = self.klippy_send orelse return;

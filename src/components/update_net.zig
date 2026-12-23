@@ -179,12 +179,7 @@ fn repoPartValid(part: []const u8) bool {
     return true;
 }
 
-pub fn refresh(alloc: Allocator, io: Io, src: Source, current: Installed, api_base: []const u8) !Release {
-    var rate: http_get.RateLimit = .{};
-    return refreshRate(alloc, io, src, current, api_base, &rate);
-}
-
-pub fn refreshRate(alloc: Allocator, io: Io, src: Source, current: Installed, api_base: []const u8, rate_out: *http_get.RateLimit) !Release {
+pub fn refresh(alloc: Allocator, io: Io, src: Source, current: Installed, api_base: []const u8, rate_out: *http_get.RateLimit) !Release {
     if (!repoPartValid(src.owner) or !repoPartValid(src.repo_name)) return error.InvalidRelease;
     const url = try alloc.print("{s}/repos/{s}/{s}/releases{s}", .{ api_base, src.owner, src.repo_name, if (std.mem.eql(u8, src.channel, "dev")) "?per_page=1" else "/latest" });
     const buffer = try alloc.alloc(u8, 256 * 1024);
@@ -762,7 +757,7 @@ test "ZIP extraction rejects traversal symlinks bad checksums and excessive outp
     }
 }
 
-test "refreshRate retains GitHub rate-limit headers" {
+test "refresh retains GitHub rate-limit headers" {
     var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -778,7 +773,7 @@ test "refreshRate retains GitHub rate-limit headers" {
     var serving = try io.concurrent(FixtureHttp.serve, .{&server});
     defer serving.cancel(io);
     var rate: http_get.RateLimit = .{};
-    const release = try refreshRate(alloc, io, fixture_source, .{ .version = "1.0", .asset_name = "client.zip" }, url, &rate);
+    const release = try refresh(alloc, io, fixture_source, .{ .version = "1.0", .asset_name = "client.zip" }, url, &rate);
     serving.await(io);
     try testing.expectEqualStrings("2.0", release.version);
     try testing.expectEqual(@as(?i64, 60), rate.limit);
@@ -808,7 +803,8 @@ test "release API refresh uses loopback metadata and truncated downloads retain 
     server.body = try alloc.print("{{\"name\":\"2.0\",\"assets\":[{{\"name\":\"client.zip\",\"browser_download_url\":\"{s}/client.zip\",\"size\":10}}]}}", .{url});
     var serving = try io.concurrent(FixtureHttp.serve, .{&server});
     defer serving.cancel(io);
-    const release = try refresh(alloc, io, fixture_source, .{ .version = "1.0", .asset_name = "client.zip" }, url);
+    var rate: http_get.RateLimit = .{};
+    const release = try refresh(alloc, io, fixture_source, .{ .version = "1.0", .asset_name = "client.zip" }, url, &rate);
     serving.await(io);
     try testing.expectEqualStrings("2.0", release.version);
     server.body = "truncated";
@@ -1095,7 +1091,8 @@ test "fuzz release HTTP URLs reject unsupported schemes before making a connecti
             defer arena.deinit();
             var bad = fixture_source;
             bad.owner = "../invalid";
-            try testing.expectError(error.InvalidRelease, refresh(arena.allocator(), testing.io, bad, .{ .version = "1.0" }, "file:///invalid"));
+            var rate: http_get.RateLimit = .{};
+            try testing.expectError(error.InvalidRelease, refresh(arena.allocator(), testing.io, bad, .{ .version = "1.0" }, "file:///invalid", &rate));
         }
     }.run, .{});
 }

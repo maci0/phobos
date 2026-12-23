@@ -320,79 +320,45 @@ pub fn gitRun(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv:
     };
 }
 
-/// Run `git -C <repo_path> <args...>` and return stdout (trimmed, caller owns).
-/// Returns null on any error (spawn failure, timeout, oversized output,
-/// non-zero exit, empty stdout).
-fn gitOutput(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv: []const []const u8, ctx: ?*const UpdateCtx) ?[]const u8 {
+/// Run `git -C <repo_path> <args...>` and return its stdout (caller owns). Null,
+/// with the reason logged, on spawn failure, timeout, oversized output or a
+/// non-zero exit.
+fn gitStdout(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv: []const []const u8, timeout_s: i64, ctx: ?*const UpdateCtx) ?[]u8 {
     if (repo_path.len == 0) return null;
-
-    const result = gitRun(io, alloc, repo_path, argv, git_local_timeout_s, ctx) catch |err| {
+    const result = gitRun(io, alloc, repo_path, argv, timeout_s, ctx) catch |err| {
         std.log.warn("git {s} in {s} failed: {}", .{ argv[0], repo_path, err });
         return null;
     };
     defer alloc.free(result.stderr);
-
-    if (result.term != .exited or result.term.exited != 0) {
-        std.log.warn("git {s} in {s} exited {t}: {s}", .{ argv[0], repo_path, result.term, std.mem.trim(u8, result.stderr, " \t\r\n") });
-        alloc.free(result.stdout);
-        return null;
-    }
-    if (result.stdout.len == 0 or !std.unicode.utf8ValidateSlice(result.stdout)) {
-        alloc.free(result.stdout);
-        return null;
-    }
-    // Trim trailing newline that some git commands emit.
-    const trimmed = if (result.stdout.len > 0 and result.stdout[result.stdout.len - 1] == '\n')
-        result.stdout[0 .. result.stdout.len - 1]
-    else
-        result.stdout;
-    // Realloc to trimmed size (may shrink or return same pointer).
-    if (alloc.resize(result.stdout, trimmed.len)) {
-        return result.stdout.ptr[0..trimmed.len];
-    }
-    const duped = alloc.dupe(u8, trimmed) catch {
-        alloc.free(result.stdout);
-        return null;
-    };
+    if (result.term == .exited and result.term.exited == 0) return result.stdout;
+    std.log.warn("git {s} in {s} exited {t}: {s}", .{ argv[0], repo_path, result.term, std.mem.trim(u8, result.stderr, " \t\r\n") });
     alloc.free(result.stdout);
-    return duped;
+    return null;
 }
 
-/// Run `git -C <repo_path> <args...>` and return true on exit 0, false otherwise.
+/// Stdout of a local git command without its final newline (caller owns). Null
+/// also for empty or non-UTF-8 output.
+fn gitOutput(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv: []const []const u8, ctx: ?*const UpdateCtx) ?[]const u8 {
+    const stdout = gitStdout(io, alloc, repo_path, argv, git_local_timeout_s, ctx) orelse return null;
+    const valid = stdout.len > 0 and std.unicode.utf8ValidateSlice(stdout);
+    const text = std.mem.cutSuffix(u8, stdout, "\n") orelse stdout;
+    if (valid) if (alloc.realloc(stdout, text.len)) |owned| return owned else |_| {};
+    alloc.free(stdout);
+    return null;
+}
+
+/// Whether a local git command exits 0.
 fn gitCheck(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, argv: []const []const u8, ctx: ?*const UpdateCtx) bool {
-    if (repo_path.len == 0) return false;
-    const result = gitRun(io, alloc, repo_path, argv, git_local_timeout_s, ctx) catch |err| {
-        std.log.warn("git {s} in {s} failed: {}", .{ argv[0], repo_path, err });
-        return false;
-    };
-    if (result.term != .exited or result.term.exited != 0) {
-        std.log.warn("git {s} in {s} exited {t}: {s}", .{ argv[0], repo_path, result.term, std.mem.trim(u8, result.stderr, " \t\r\n") });
-    }
-    return exitedZero(alloc, result);
-}
-
-/// True when `result` exited 0. Frees its output.
-fn exitedZero(alloc: std.mem.Allocator, result: std.process.RunResult) bool {
-    alloc.free(result.stdout);
-    alloc.free(result.stderr);
-    return result.term == .exited and result.term.exited == 0;
+    alloc.free(gitStdout(io, alloc, repo_path, argv, git_local_timeout_s, ctx) orelse return false);
+    return true;
 }
 
 /// Run `git fetch origin --prune` in a repo to update remote tracking refs,
 /// killed after `git_fetch_timeout_s`. Fetch never modifies the working tree or
-/// local branches. Returns true on success, false when a repo_path is empty,
-/// io is unavailable, or fetch fails (non-zero exit, spawn failure, timeout).
+/// local branches. False without io or a repo_path, or when it fails.
 fn gitFetch(io: ?std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ctx: ?*const UpdateCtx) bool {
-    const live_io = io orelse return false;
-    if (repo_path.len == 0) return false;
-    const result = gitRun(live_io, alloc, repo_path, &.{ "fetch", "origin", "--prune" }, git_fetch_timeout_s, ctx) catch |err| {
-        std.log.warn("git fetch in {s} failed: {}", .{ repo_path, err });
-        return false;
-    };
-    if (result.term != .exited or result.term.exited != 0) {
-        std.log.warn("git fetch in {s} exited {t}: {s}", .{ repo_path, result.term, std.mem.trim(u8, result.stderr, " \t\r\n") });
-    }
-    return exitedZero(alloc, result);
+    alloc.free(gitStdout(io orelse return false, alloc, repo_path, &.{ "fetch", "origin", "--prune" }, git_fetch_timeout_s, ctx) orelse return false);
+    return true;
 }
 
 /// A git revision/branch/ref value is safe to pass as a bare argv word only
@@ -484,8 +450,13 @@ fn upstreamCommit(io: std.Io, alloc: std.mem.Allocator, src: Source, head: []con
     const contains = try alloc.print("--contains={s}", .{head});
     const merged = try alloc.print("--merged={s}", .{remote_ref});
     const tags = gitOutput(io, alloc, src.repo_path, &.{
-        "for-each-ref",                                                                                                        "--count=100", "--sort=-creatordate", contains, merged,
-        "--format=%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)", "refs/tags",
+        "for-each-ref",
+        "--count=100",
+        "--sort=-creatordate",
+        contains,
+        merged,
+        "--format=%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)",
+        "refs/tags",
     }, ctx) orelse return .{ .commit = head };
     var lines = std.mem.splitScalar(u8, tags, '\n');
     while (lines.next()) |line| {
@@ -769,7 +740,7 @@ fn appendPyListItem(alloc: std.mem.Allocator, list: *std.ArrayList(u8), name: []
                 try list.append(alloc, '\\');
                 try list.append(alloc, b);
             } else if (b < 0x20 or b == 0x7f) {
-                try appendPyHexEscape(alloc, list, 'x', b, 2);
+                try list.print(alloc, "\\x{x:0>2}", .{b});
             } else if (b < 0x80) {
                 try list.append(alloc, b);
             } else {
@@ -779,31 +750,18 @@ fn appendPyListItem(alloc: std.mem.Allocator, list: *std.ArrayList(u8), name: []
                     var it = view.iterator();
                     const cp = it.nextCodepoint().?;
                     if (cp >= 0x80 and cp <= 0x9f) {
-                        try appendPyHexEscape(alloc, list, 'x', cp, 2);
+                        try list.print(alloc, "\\x{x:0>2}", .{cp});
                     } else {
                         try list.appendSlice(alloc, name[i - 1 ..][0..seq_len]);
                     }
                     i += seq_len - 1;
                 } else {
-                    try appendPyHexEscape(alloc, list, 'x', b, 2);
+                    try list.print(alloc, "\\x{x:0>2}", .{b});
                 }
             },
         }
     }
     try list.append(alloc, quote);
-}
-
-fn appendPyHexEscape(alloc: std.mem.Allocator, list: *std.ArrayList(u8), kind: u8, value: u21, width: usize) !void {
-    std.debug.assert(width >= 1);
-    std.debug.assert(width <= 5); // u21 needs at most 5 hex digits
-    const hex = "0123456789abcdef";
-    try list.append(alloc, '\\');
-    try list.append(alloc, kind);
-    var digits_left = width;
-    while (digits_left != 0) : (digits_left -= 1) {
-        const shift: u5 = @intCast((digits_left - 1) * 4);
-        try list.append(alloc, hex[(value >> shift) & 0xf]);
-    }
 }
 
 /// Build the system/package status shape (PackageDeploy.get_update_status).
@@ -1272,7 +1230,7 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
             var rate: http_get.RateLimit = .{};
             defer storeRateLimit(ctx, rate);
             const release = net_update.cachedRelease(cache) orelse
-                try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
+                try net_update.refresh(alloc, io, src, current, ctx.github_api_base, &rate);
             changed = try net_update.install(alloc, io, target, src, release, false);
             saveInstalled(ctx, alloc, src, release);
         }
@@ -1456,7 +1414,7 @@ fn refreshNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     };
     var rate: http_get.RateLimit = .{};
     defer storeRateLimit(ctx, rate);
-    const release = net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate) catch |err| {
+    const release = net_update.refresh(alloc, io, src, current, ctx.github_api_base, &rate) catch |err| {
         if (err != error.Canceled) try saveNetError(ctx, alloc, src.name, current.version, err);
         return err;
     };
@@ -1585,18 +1543,9 @@ pub fn handleUpdateSystem(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem
     return runUpdate(ctx, alloc, "system");
 }
 
-/// POST /machine/update/client?name=<name> → "ok". Without a `name` param
-/// Moonraker treats it as a full update; phobos does likewise.
+/// POST /machine/update/client?name=<name> and /machine/update/upgrade → "ok".
+/// Without a `name` param both are a full update (`_handle_update_request`).
 pub fn handleUpdateClient(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
-    const name = (try webreq.optional([]const u8, params, "name")) orelse return runFullUpdate(ctx, alloc);
-    return runUpdate(ctx, alloc, name);
-}
-
-/// POST /machine/update/upgrade?name=<name> → "ok". Like `client`, a
-/// missing `name` falls back to a full update (matches `_handle_update_request`
-/// where app in ("upgrade","client") routes to full when name is None).
-pub fn handleUpgrade(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     const name = (try webreq.optional([]const u8, params, "name")) orelse return runFullUpdate(ctx, alloc);
     return runUpdate(ctx, alloc, name);
@@ -1674,7 +1623,7 @@ fn recoverNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
     const io = ctx.io orelse return error.IoUnavailable;
     var rate: http_get.RateLimit = .{};
     defer storeRateLimit(ctx, rate);
-    const release = try net_update.refreshRate(alloc, io, src, .{ .version = "?" }, ctx.github_api_base, &rate);
+    const release = try net_update.refresh(alloc, io, src, .{ .version = "?" }, ctx.github_api_base, &rate);
     {
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
@@ -1794,7 +1743,7 @@ pub fn registerUpdateManager(reg: *Registry, ctx: *UpdateCtx) !void {
     // Command state has its own mutex; subprocess waits never hold Core.
     try reg.registerEndpoint(.{ .path = "/machine/update/status", .methods = &.{.GET}, .off_core = true }, c, handleStatus);
     try reg.registerEndpoint(.{ .path = "/machine/update/refresh", .methods = &.{.POST}, .off_core = true }, c, handleRefresh);
-    try reg.registerEndpoint(.{ .path = "/machine/update/upgrade", .methods = &.{.POST}, .off_core = true }, c, handleUpgrade);
+    try reg.registerEndpoint(.{ .path = "/machine/update/upgrade", .methods = &.{.POST}, .off_core = true }, c, handleUpdateClient);
     try reg.registerEndpoint(.{ .path = "/machine/update/full", .methods = &.{.POST}, .off_core = true }, c, handleFull);
     try reg.registerEndpoint(.{ .path = "/machine/update/moonraker", .methods = &.{.POST}, .off_core = true }, c, handleUpdateMoonraker);
     try reg.registerEndpoint(.{ .path = "/machine/update/klipper", .methods = &.{.POST}, .off_core = true }, c, handleUpdateKlipper);
@@ -2607,7 +2556,7 @@ test "shellQuote/shellJoin neutralize shell metacharacters" {
     try testing.expectEqualStrings("'pip' 'install' '-r' 'x;id>f'", try shellJoin(a, &.{ "pip", "install", "-r", "x;id>f" }));
 }
 
-test "handleUpgrade/Client: name=source ok; no name → full update ok" {
+test "handleUpdateClient: name=source ok; no name → full update ok" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2615,10 +2564,9 @@ test "handleUpgrade/Client: name=source ok; no name → full update ok" {
     var sink: u8 = 0;
     ctx.shell = okShell;
     ctx.shell_ctx = &sink;
-    try testing.expectEqualStrings("ok", (try handleUpgrade(@ptrCast(&ctx), try objParams(a, "{\"name\":\"moonraker\"}"), a)).string);
-    try testing.expectEqualStrings("ok", (try handleUpgrade(@ptrCast(&ctx), .null, a)).string);
+    try testing.expectEqualStrings("ok", (try handleUpdateClient(@ptrCast(&ctx), try objParams(a, "{\"name\":\"moonraker\"}"), a)).string);
     try testing.expectEqualStrings("ok", (try handleUpdateClient(@ptrCast(&ctx), .null, a)).string);
-    try testing.expectError(error.NotFound, handleUpgrade(@ptrCast(&ctx), try objParams(a, "{\"name\":\"ghost\"}"), a));
+    try testing.expectError(error.NotFound, handleUpdateClient(@ptrCast(&ctx), try objParams(a, "{\"name\":\"ghost\"}"), a));
 }
 
 test "handleFull: returns ok ack" {
@@ -3640,7 +3588,6 @@ test "fuzz_handlers: arbitrary name params never crash update/recover/rollback" 
             const pv = try objParams(a, params);
 
             // None of these may panic; they return either ok or a mapped error.
-            _ = handleUpgrade(@ptrCast(&ctx), pv, a) catch {};
             _ = handleUpdateClient(@ptrCast(&ctx), pv, a) catch {};
             _ = handleRecover(@ptrCast(&ctx), pv, a) catch {};
             _ = handleRollback(@ptrCast(&ctx), pv, a) catch {};
