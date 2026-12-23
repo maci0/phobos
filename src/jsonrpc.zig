@@ -38,6 +38,14 @@ pub const connection_key = "_connection_id";
 /// after a lost response. Client-supplied values are stripped.
 pub const idempotency_key_key = "_idempotency_key";
 
+/// True for a params key that only a transport may set.
+pub fn isTransportKey(key: []const u8) bool {
+    for ([_][]const u8{ method_key, current_user_key, current_ip_key, connection_key, idempotency_key_key }) |owned| {
+        if (std.mem.eql(u8, key, owned)) return true;
+    }
+    return false;
+}
+
 pub const Entry = struct {
     ctx: *anyopaque,
     handler: HandlerFn,
@@ -533,9 +541,7 @@ pub fn requestParams(
         try obj.ensureTotalCapacity(alloc, s.count() + 4);
         var it = s.iterator();
         while (it.next()) |e| {
-            const k = e.key_ptr.*;
-            if (std.mem.eql(u8, k, method_key) or std.mem.eql(u8, k, current_user_key) or std.mem.eql(u8, k, current_ip_key) or std.mem.eql(u8, k, connection_key) or std.mem.eql(u8, k, idempotency_key_key)) continue;
-            obj.putAssumeCapacity(k, e.value_ptr.*);
+            if (!isTransportKey(e.key_ptr.*)) obj.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
         }
     }
     try obj.put(alloc, method_key, .{ .string = @tagName(verb) });

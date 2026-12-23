@@ -39,6 +39,7 @@
 const std = @import("std");
 const registry = @import("../server/registry.zig");
 const confighelper = @import("../config/confighelper.zig");
+const jsonrpc = @import("../jsonrpc.zig");
 const webreq = @import("../json/params.zig");
 
 const Registry = registry.Registry;
@@ -151,6 +152,35 @@ pub fn filterHiddenQuery(alloc: std.mem.Allocator, value: std.json.Value, hidden
     return .{ .object = out };
 }
 
+/// The params object sent to Klippy for a proxied request: the client's
+/// arguments without the keys a transport injects. Klippy expects an object, so
+/// other shapes become an empty one.
+///
+/// objects/query (`wrap_objects`) takes `{"objects":{name: null | [fields]}}`.
+/// An HTTP GET arrives as flat query keys (?heater_bed&toolhead=pos), parsed
+/// into {"heater_bed":"","toolhead":"pos"}, and is translated here.
+fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value, wrap_objects: bool) !std.json.Value {
+    var sent: std.json.ObjectMap = .empty;
+    if (params != .object) return .{ .object = sent };
+    const flat = wrap_objects and !params.object.contains("objects");
+    var it = params.object.iterator();
+    while (it.next()) |e| {
+        if (jsonrpc.isTransportKey(e.key_ptr.*)) continue;
+        var value = e.value_ptr.*;
+        if (flat) value = if (value == .string and value.string.len > 0) fields: {
+            var fields: std.json.Array = .init(alloc);
+            var parts = std.mem.splitScalar(u8, value.string, ',');
+            while (parts.next()) |part| try fields.append(.{ .string = part });
+            break :fields .{ .array = fields };
+        } else .null;
+        try sent.put(alloc, e.key_ptr.*, value);
+    }
+    if (!flat) return .{ .object = sent };
+    var wrapped: std.json.ObjectMap = .empty;
+    try wrapped.put(alloc, "objects", .{ .object = sent });
+    return .{ .object = wrapped };
+}
+
 /// One Klipper-proxied endpoint (Moonraker `is_remote=True`). `endpoint` is the
 /// Klippy-side path with slashes (e.g. "objects/query"); `parent` supplies the
 /// live Klippy handle at call time.
@@ -183,48 +213,8 @@ pub const ProxyEndpoint = struct {
         // Klippy subscription (klippy_connection.py:622-626).
         if (std.mem.eql(u8, self.endpoint, "objects/subscribe")) return error.NoSubscriptionConnection;
 
-        // objects/query takes a Klippy `{"objects":{...}}` map. An HTTP GET
-        // arrives as flat query keys (?heater_bed&toolhead=pos), which
-        // queryParams turns into {"heater_bed":"","toolhead":"pos"}. Translate
-        // to {"objects":{name: null | [subfields]}} (Moonraker PrinterObjects
-        // behaviour), unless already wrapped.
         const wraps_objects = std.mem.eql(u8, self.endpoint, "objects/query");
-        if (wraps_objects and params == .object and params.object.get("objects") == null) {
-            var objects = try std.json.ObjectMap.init(alloc, &.{}, &.{});
-            var it = params.object.iterator();
-            while (it.next()) |e| {
-                const key = e.key_ptr.*;
-                if (std.mem.eql(u8, key, "_method")) continue;
-                const v = e.value_ptr.*;
-                if (v == .string and v.string.len > 0) {
-                    var arr: std.json.Array = .init(alloc);
-                    var parts = std.mem.splitScalar(u8, v.string, ',');
-                    while (parts.next()) |p| try arr.append(.{ .string = p });
-                    try objects.put(alloc, key, .{ .array = arr });
-                } else {
-                    try objects.put(alloc, key, .null);
-                }
-            }
-            var wrapped = try std.json.ObjectMap.init(alloc, &.{}, &.{});
-            try wrapped.put(alloc, "objects", .{ .object = objects });
-            const wrapped_result = try self.proxyReq(k, params, .{ .object = wrapped }, alloc);
-            return self.parent.queryResult(alloc, wrapped_result);
-        }
-
-        // Forward params as-is. Strip the transport-injected `_method` marker so
-        // it never reaches Klippy. Non-object params become an empty object
-        // (Klippy endpoints expect a params object).
-        const forwarded: std.json.Value = if (params == .object) blk: {
-            if (params.object.get("_method") == null) break :blk params;
-            var clone = try std.json.ObjectMap.init(alloc, &.{}, &.{});
-            var it = params.object.iterator();
-            while (it.next()) |e| {
-                if (std.mem.eql(u8, e.key_ptr.*, "_method")) continue;
-                try clone.put(alloc, e.key_ptr.*, e.value_ptr.*);
-            }
-            break :blk .{ .object = clone };
-        } else .{ .object = try std.json.ObjectMap.init(alloc, &.{}, &.{}) };
-        const result = try self.proxyReq(k, params, forwarded, alloc);
+        const result = try self.proxyReq(k, params, try klippyParams(alloc, params, wraps_objects), alloc);
         if (std.mem.eql(u8, self.endpoint, "objects/list")) {
             return filterObjectList(alloc, result, self.parent.hidden_objects);
         }
@@ -468,7 +458,6 @@ test "printer handlers ignore params and still error" {
 
 test "registerPrinter wires all seven routes and JSON-RPC methods" {
     const alloc = testing.allocator;
-    const jsonrpc = @import("../jsonrpc.zig");
 
     var d = jsonrpc.Dispatcher.init(alloc);
     defer d.deinit();
@@ -593,6 +582,45 @@ test "ProxyEndpoint.handle: connectionless objects/subscribe is refused, never p
     // Other endpoints still proxy.
     pe = .{ .parent = &ctx, .endpoint = "objects/query", .off_core = true };
     try testing.expectError(error.KlippyDisconnected, ProxyEndpoint.handle(@ptrCast(&pe), .null, a));
+}
+
+test "klippyParams drops transport keys and wraps a flat objects query" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { []const u8, bool, []const u8 };
+    for ([_]Case{
+        .{ "null", false, "{}" },
+        .{ "[1]", true, "{}" },
+        .{ "{\"_method\":\"POST\",\"_idempotency_key\":\"k\",\"_connection_id\":3,\"script\":\"M105\"}", false, "{\"script\":\"M105\"}" },
+        .{ "{\"_method\":\"GET\",\"_idempotency_key\":\"k\",\"heater_bed\":\"\",\"toolhead\":\"position,status\"}", true, "{\"objects\":{\"heater_bed\":null,\"toolhead\":[\"position\",\"status\"]}}" },
+        .{ "{\"_method\":\"POST\",\"_connection_id\":3,\"objects\":{\"toolhead\":null}}", true, "{\"objects\":{\"toolhead\":null}}" },
+        .{ "{\"_method\":\"GET\"}", true, "{\"objects\":{}}" },
+    }) |case| {
+        const params = try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{});
+        const sent = try std.json.Stringify.valueAlloc(a, try klippyParams(a, params, case[1]), .{});
+        try testing.expectEqualStrings(case[2], sent);
+    }
+}
+
+test "fuzz klippyParams: no transport key reaches Klippy" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var buf: [16]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const keys = [_][]const u8{ "_method", "_idempotency_key", "_connection_id", "_current_user", "_remote_ip", "objects", "toolhead" };
+            var params: std.json.ObjectMap = .empty;
+            for (buf[0..8]) |b| try params.put(a, keys[b % keys.len], if (b & 0x80 != 0) .{ .string = buf[8..] } else .null);
+            const wrap = buf[8] & 1 != 0;
+            const sent = (try klippyParams(a, .{ .object = params }, wrap)).object;
+            const names = if (wrap and !params.contains("objects")) sent.get("objects").?.object else sent;
+            for (names.keys()) |key| try testing.expect(!jsonrpc.isTransportKey(key));
+            try testing.expectEqual(params.contains("toolhead"), names.contains("toolhead"));
+        }
+    }.run, .{});
 }
 
 test "fuzz ProxyEndpoint.handle: arbitrary params never crash, always KlippyDisconnected" {
