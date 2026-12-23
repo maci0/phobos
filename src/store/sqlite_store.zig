@@ -1193,6 +1193,36 @@ pub const SqliteStore = struct {
         if (c.sqlite3_step(fk_st) == c.SQLITE_ROW) return Error.BackendError;
     }
 
+    /// Moonraker tables that hold data outside `namespace_store`.
+    const legacy_tables = [_]struct { name: []const u8, create: [:0]const u8 }{
+        .{ .name = "job_history", .create =
+        \\CREATE TABLE job_history (
+        \\    job_id INTEGER PRIMARY KEY ASC,
+        \\    user TEXT NOT NULL,
+        \\    filename TEXT,
+        \\    status TEXT NOT NULL,
+        \\    start_time REAL NOT NULL,
+        \\    end_time REAL,
+        \\    print_duration REAL NOT NULL,
+        \\    total_duration REAL NOT NULL,
+        \\    filament_used REAL NOT NULL,
+        \\    metadata pyjson,
+        \\    auxiliary_data pyjson NOT NULL,
+        \\    instance_id TEXT NOT NULL
+        \\)
+        },
+        .{ .name = "job_totals", .create =
+        \\CREATE TABLE job_totals (
+        \\    provider TEXT NOT NULL,
+        \\    field TEXT NOT NULL,
+        \\    maximum REAL,
+        \\    total REAL,
+        \\    instance_id TEXT NOT NULL,
+        \\    PRIMARY KEY (provider, field, instance_id)
+        \\)
+        },
+    };
+
     /// Restore `src_path` over this database (Moonraker `restore_database`):
     /// attach the backup, swap namespace_store rows in one transaction.
     /// Caller removes the attached file after DETACH (deferred here).
@@ -1215,6 +1245,14 @@ pub const SqliteStore = struct {
         try self.verifyIntegrityIn("backup");
         if (!try self.hasTableIn("backup", "namespace_store")) return Error.BackendError;
         if (!try self.tableHasColumns("backup", "namespace_store", &.{ "namespace", "key", "value" })) return Error.BackendError;
+        try self.execSql("BEGIN IMMEDIATE;");
+        errdefer self.execSql("ROLLBACK;") catch |err|
+            std.log.warn("database restore: ROLLBACK failed after error: {s}", .{@errorName(err)});
+        // A database phobos created has neither table, but a backup taken from
+        // a migrated Moonraker database does.
+        for (legacy_tables) |table| {
+            if (!try self.hasTable(table.name) and try self.hasTableIn("backup", table.name)) try self.execSql(table.create);
+        }
         // job_history/job_totals restore by column name (copyTableByName),
         // so a schema-version drift (gained/dropped/reordered columns) is
         // safe — newer live columns take their defaults. Refuse a backup
@@ -1224,8 +1262,6 @@ pub const SqliteStore = struct {
         // absent from the backup (including generated columns, which no
         // INSERT column list may name) — the copy would otherwise fail
         // mid-transaction, after namespace rows were already swapped.
-        // Tables absent from the live DB are not restored, so their backup
-        // shape is irrelevant.
         if (try self.hasTable("job_history") and try self.hasTableIn("backup", "job_history") and
             !try self.tableHasColumns("backup", "job_history", &.{ "job_id", "user", "filename", "status", "start_time", "end_time", "print_duration", "total_duration", "filament_used", "metadata", "auxiliary_data" }))
             return Error.BackendError;
@@ -1250,9 +1286,6 @@ pub const SqliteStore = struct {
             }
             if (rc != c.SQLITE_DONE) return Error.BackendError;
         }
-        try self.execSql("BEGIN IMMEDIATE;");
-        errdefer self.execSql("ROLLBACK;") catch |err|
-            std.log.warn("database restore: ROLLBACK failed after error: {s}", .{@errorName(err)});
         // Live schema (foreign_keys=ON) may declare CHECK/NOT NULL the
         // backup predates (cf. open()'s guarded rebuild). Copy only rows
         // satisfying every live CHECK, never abort the whole restore on
@@ -3187,6 +3220,32 @@ test "SqliteStore: reads Moonraker job_history/job_totals tables (drop-in compat
     try testing.expectEqual(@as(f64, 2.0), totals.get("total_jobs").?.float);
     try testing.expectEqual(@as(f64, 52.5), totals.get("total_filament_used").?.float);
     try testing.expectEqual(@as(f64, 150.0), totals.get("longest_job").?.float); // uses maximum col
+}
+
+test "SqliteStore restore brings migrated history into a database without the tables" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const src_path = try std.Io.Dir.path.joinZ(a, &.{ root, "src.db" });
+    {
+        var src = try SqliteStore.open(io, src_path);
+        defer src.deinit();
+        try createJobHistory(&src);
+        try src.execSql(
+            \\CREATE TABLE job_totals (provider TEXT NOT NULL, field TEXT NOT NULL, maximum REAL,
+            \\ total REAL, instance_id TEXT NOT NULL, PRIMARY KEY (provider, field, instance_id));
+            \\INSERT INTO job_totals VALUES ('history','total_jobs',NULL,9,'default');
+        );
+    }
+    var live = try SqliteStore.open(io, try std.Io.Dir.path.joinZ(a, &.{ root, "live.db" }));
+    defer live.deinit();
+    _ = try live.restoreDatabase(a, src_path);
+    try testing.expectEqualStrings("a.gcode", (try live.getItem(a, "history", "000001")).?.object.get("filename").?.string);
+    try testing.expectEqual(@as(f64, 9), (try live.getItem(a, "history_totals", "totals")).?.object.get("total_jobs").?.float);
 }
 
 test "SqliteStore restore copies reordered job_history columns by name" {
