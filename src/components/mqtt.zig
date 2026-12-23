@@ -579,6 +579,7 @@ pub const MqttCtx = struct {
         const client = self.client orelse return error.ServiceUnavailable;
         client.publishAwait(topic, bytes, qos, retain, timeout) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
             error.PublishTimeout => error.MqttPublishTimeout,
             error.InvalidTopic, error.InvalidUtf8, error.StringTooLong, error.ValueTooLarge => error.InvalidParams,
             else => error.ServiceUnavailable,
@@ -703,10 +704,11 @@ pub const MqttCtx = struct {
         };
         self.waiters_mutex.lockUncancelable(io);
         defer self.waiters_mutex.unlock(io);
+        const reason = if (!woken) error.MqttTimeout else if (waiter.done.isSet()) error.ServiceUnavailable else error.Canceled;
         // A message that arrives from here on is not wanted.
         waiter.done.set(io);
         if (waiter.payload_failed) return error.OutOfMemory;
-        return waiter.payload orelse if (woken) error.ServiceUnavailable else error.MqttTimeout;
+        return waiter.payload orelse reason;
     }
 
     fn addWaiter(self: *MqttCtx, io: Io, waiter: *Waiter) !void {
@@ -1225,6 +1227,26 @@ test "handleSubscribe times out without a broker and releases its waiter" {
     ctx.io = testing.io;
     try testing.expectError(error.MqttTimeout, handleSubscribe(@ptrCast(&ctx), try mkParams(a, "{\"topic\":\"t\",\"timeout\":0.02}"), a));
     try testing.expectEqual(@as(usize, 0), ctx.waiter_count);
+}
+
+test "a canceled power exchange is not a missing broker" {
+    var ctx = MqttCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.setConfig(test_options);
+    const io = testing.io;
+    ctx.io = io;
+    var exchange = try io.concurrent(MqttCtx.powerExchange, .{ &ctx, testing.allocator, PowerExchange{
+        .topic = "t",
+        .qos = null,
+        .timeout = .fromSeconds(5),
+        .command = null,
+        .payload = "",
+        .retain = false,
+        .query = null,
+        .query_payload = "",
+    } });
+    try testing.expectError(error.Canceled, exchange.cancel(io));
+    try testing.expectEqual(0, ctx.waiter_count);
 }
 
 test "handleSubscribe serializes numeric payloads and rejects binary text" {
@@ -2228,7 +2250,7 @@ test "live MQTT cancelled subscribe removes its filter or closes the clean sessi
     var subscriber = try io.concurrent(Subscriber.run, .{&ctx});
     defer subscriber.cancel(io) catch {};
     try testing.expect(waitFor(io, &broker.subscribes, 1));
-    try testing.expectError(error.ServiceUnavailable, subscriber.cancel(io));
+    try testing.expectError(error.Canceled, subscriber.cancel(io));
     var cleaned = false;
     for (0..400) |_| {
         cleaned = broker.unsubscribes.load(.acquire) != 0 or ctx.reader_done.isSet();

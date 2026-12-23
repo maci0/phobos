@@ -2016,7 +2016,7 @@ pub fn handleSudoInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
         defer ctx.sudo_mutex.unlock(ctx.clock_io);
         if (ctx.sudo_password) |pwd| {
             if (ctx.hostIo()) |io| {
-                const valid = runPasswordCheck(io, ctx.sudo_check_argv, pwd);
+                const valid = try runPasswordCheck(io, ctx.sudo_check_argv, pwd);
                 ctx.sudo_validated = valid;
                 if (valid) |v| sudo_access = .{ .bool = v };
             }
@@ -2088,7 +2088,7 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     // as success: the stored credential is unvalidated, so surface the
     // failure instead of claiming "successfully set".
     if (ctx.hostIo()) |io| {
-        const valid = runPasswordCheck(io, ctx.sudo_check_argv, pwd);
+        const valid = try runPasswordCheck(io, ctx.sudo_check_argv, pwd);
         ctx.sudo_validated = valid;
         if (valid == false) {
             // Clear the stored password on invalid, matching Moonraker's behaviour.
@@ -2116,7 +2116,7 @@ const sudo_list_argv = [_][]const u8{ "sudo", "-S", "-l" };
 /// `sudo_list_argv`; the password never reaches argv. Bounded by
 /// `cmd_timeout_s`: a hung `sudo` must not hold `sudo_mutex` forever, so the
 /// stdout drain is raced against that deadline and the child is killed on expiry.
-fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) ?bool {
+fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) std.Io.Cancelable!?bool {
     const group_capable = @import("builtin").os.tag == .linux;
     var child = std.process.spawn(io, .{
         .argv = argv,
@@ -2127,7 +2127,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
         // (e.g. the command sudo runs), not just the leader: a
         // survivor would hold stdout open and outlive the check.
         .pgid = if (group_capable) 0 else null,
-    }) catch return null;
+    }) catch |err| return if (err == error.Canceled) error.Canceled else null;
     const pid = child.id.?;
     defer process.killGroup(io, &child, pid);
 
@@ -2143,8 +2143,11 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
         }
         var wbuf: [128]u8 = undefined;
         var writer = sin.writer(io, &wbuf);
-        writer.interface.print("{s}\n", .{password}) catch break :delivered false;
-        writer.interface.flush() catch break :delivered false;
+        const written = if (writer.interface.print("{s}\n", .{password})) |_| writer.interface.flush() else |err| err;
+        written catch {
+            if (writer.err.? == error.Canceled) return error.Canceled;
+            break :delivered false;
+        };
         break :delivered true;
     };
 
@@ -2158,6 +2161,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     var outcomes: [2]Outcome = undefined;
     var select: std.Io.Select(Outcome) = .init(io, &outcomes);
     defer select.cancelDiscard();
+    errdefer process.killGroup(io, &child, pid); // a canceled drain waits for EOF
     select.concurrent(.expired, std.Io.sleep, .{ io, .fromSeconds(@intFromFloat(cmd_timeout_s)), .awake }) catch return null;
     const sout = child.stdout.?;
     child.stdout = null;
@@ -2165,7 +2169,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
         sout.close(io);
         return null;
     };
-    const output_len = switch (select.await() catch return null) {
+    const output_len = switch (try select.await()) {
         .drained => |len| len,
         .expired => {
             // Deadline elapsed (or the sleep itself was cancelled): either
@@ -2175,7 +2179,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
             return null;
         },
     };
-    const term = child.wait(io) catch return null;
+    const term = child.wait(io) catch |err| return if (err == error.Canceled) error.Canceled else null;
     if (term != .exited) return null;
 
     // A non-zero exit is the child's own verdict (wrong password) and stands
@@ -4933,9 +4937,9 @@ test "runPasswordCheck: exit status and output decide the result" {
     defer threaded.deinit();
     const io = threaded.io();
     // `cat` echoes the password and exits 0; `false` exits 1 without output.
-    try testing.expectEqual(@as(?bool, true), runPasswordCheck(io, &.{"cat"}, "pwd; rm -rf /"));
-    try testing.expectEqual(@as(?bool, false), runPasswordCheck(io, &.{"false"}, "x"));
-    try testing.expectEqual(@as(?bool, null), runPasswordCheck(io, &.{"/nonexistent/phobos-check"}, "x"));
+    try testing.expectEqual(@as(?bool, true), try runPasswordCheck(io, &.{"cat"}, "pwd; rm -rf /"));
+    try testing.expectEqual(@as(?bool, false), try runPasswordCheck(io, &.{"false"}, "x"));
+    try testing.expectEqual(@as(?bool, null), try runPasswordCheck(io, &.{"/nonexistent/phobos-check"}, "x"));
 }
 
 test "runPasswordCheck: a child that never exits is bounded, not a verdict" {
@@ -4945,8 +4949,33 @@ test "runPasswordCheck: a child that never exits is bounded, not a verdict" {
     const start = std.Io.Clock.Timestamp.now(io, .awake);
     // `sleep` ignores stdin and never closes stdout early; without the
     // deadline this would block until it exits on its own.
-    try testing.expectEqual(@as(?bool, null), runPasswordCheck(io, &.{ "sleep", "30" }, "x"));
+    try testing.expectEqual(@as(?bool, null), try runPasswordCheck(io, &.{ "sleep", "30" }, "x"));
     try testing.expect(start.untilNow(io).raw.toMilliseconds() < 20_000);
+}
+
+test "runPasswordCheck: a cancellation is not a failed check" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const script = try testing.allocator.print("echo > {s}/started; sleep 30", .{dir});
+    defer testing.allocator.free(script);
+    // The long password does not fit the stdin pipe.
+    for ([_][]const u8{ "x", &@as([1 << 17]u8, @splat('x')) }) |password| {
+        var check = try io.concurrent(runPasswordCheck, .{ io, &.{ "sh", "-c", script }, password });
+        defer _ = check.cancel(io) catch {};
+        const start = std.Io.Clock.Timestamp.now(io, .awake);
+        while (std.meta.isError(tmp.dir.access(io, "started", .{}))) {
+            try testing.expect(start.untilNow(io).raw.toSeconds() < 5);
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try testing.expectError(error.Canceled, check.cancel(io));
+        try testing.expect(start.untilNow(io).raw.toSeconds() < 5);
+        try tmp.dir.deleteFile(io, "started");
+    }
 }
 
 test "runPasswordCheck: timeout kills the whole process group, not just the child" {
@@ -4963,7 +4992,7 @@ test "runPasswordCheck: timeout kills the whole process group, not just the chil
     defer std.testing.allocator.free(marker);
     const script = try std.testing.allocator.print("sleep 30 & echo $! > {s}/gc_pid; wait", .{marker});
     defer std.testing.allocator.free(script);
-    try testing.expectEqual(@as(?bool, null), runPasswordCheck(io, &.{ "sh", "-c", script }, "x"));
+    try testing.expectEqual(@as(?bool, null), try runPasswordCheck(io, &.{ "sh", "-c", script }, "x"));
     const pid_path = try std.testing.allocator.print("{s}/gc_pid", .{marker});
     defer std.testing.allocator.free(pid_path);
     var buf: [64]u8 = undefined;
