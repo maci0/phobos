@@ -1761,7 +1761,8 @@ fn metadataError(alloc: std.mem.Allocator, field: []const u8, message: []const u
     return .{ .object = entry };
 }
 
-/// Persist embedded PNGs atomically; the returned paths and JSON belong to alloc.
+/// Persist embedded PNGs; the returned paths and JSON belong to alloc. An image
+/// that cannot be stored (full or read-only filesystem) is left out.
 fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbnails: []const gcode_metadata.Thumbnail) !std.json.Value {
     var thumbs: std.json.Array = try .initCapacity(alloc, thumbnails.len);
     if (!gcode.root.full_access) return .{ .array = thumbs };
@@ -1775,15 +1776,13 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
             std.base64.standard.Decoder.decode(image, t.data) catch continue;
             const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.png", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height });
             const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
-            const target: Resolved = .{ .root = gcode.root, .rel = image_rel, .abs = "" };
-            var parent = try target.parent(io, alloc, .{ .make_path = true });
-            defer parent.close(io);
-            var output = try parent.dir.createFileAtomic(io, parent.name, .{ .replace = true });
-            defer output.deinit(io);
-            try output.file.writePositionalAll(io, image, 0);
-            try output.file.sync(io);
-            try output.replace(io);
-            try parent.sync(io);
+            storeThumbnail(io, alloc, .{ .root = gcode.root, .rel = image_rel, .abs = "" }, image) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.Forbidden => return err,
+                else => {
+                    std.log.warn("thumbnail {s} not stored: {s}", .{ image_rel, @errorName(err) });
+                    continue;
+                },
+            };
             var tobj: std.json.ObjectMap = .empty;
             try tobj.put(alloc, "width", .{ .integer = t.width });
             try tobj.put(alloc, "height", .{ .integer = t.height });
@@ -1793,6 +1792,17 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
         }
     }
     return .{ .array = thumbs };
+}
+
+fn storeThumbnail(io: std.Io, alloc: std.mem.Allocator, target: Resolved, image: []const u8) !void {
+    var parent = try target.parent(io, alloc, .{ .make_path = true });
+    defer parent.close(io);
+    var output = try parent.dir.createFileAtomic(io, parent.name, .{ .replace = true });
+    defer output.deinit(io);
+    try output.file.writePositionalAll(io, image, 0);
+    try output.file.sync(io);
+    try output.replace(io);
+    try parent.sync(io);
 }
 
 /// Read the first max_bytes of a file of `size` bytes into `alloc`-owned
@@ -2121,7 +2131,12 @@ fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.A
         var params: std.json.ObjectMap = .empty;
         try params.put(alloc, "filename", .{ .string = resolved.rel });
         if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, resolved.rel);
-        _ = try handleMetadata(ctx, .{ .object = params }, alloc);
+        // The file is already published: a metadata failure must not report
+        // the upload as failed.
+        _ = handleMetadata(ctx, .{ .object = params }, alloc) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => std.log.warn("no metadata for upload {s}: {s}", .{ resolved.rel, @errorName(err) }),
+        };
     }
 }
 
@@ -3840,6 +3855,28 @@ test "thumbnail writes cannot follow a .thumbs link outside the gcode root" {
     try testing.expectError(error.Forbidden, handleMetadata(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"model.gcode\"}"), a));
     const contents = try tr.tmp.dir.readFileAlloc(tr.io, "config/model-1x1.png", a, .limited(16));
     try testing.expectEqualStrings("keep", contents);
+}
+
+test "a thumbnail that cannot be stored fails neither metadata nor the upload" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var ctx = tr.ctx();
+    defer ctx.deinit();
+    // A regular file named .thumbs makes the image directory unusable.
+    try tr.writeFile("gcodes/.thumbs", "");
+    const destination = try resolveRequestPath(&ctx, a, "gcodes/model.gcode");
+    var parent = try destination.parent(tr.io, a, .{});
+    defer parent.close(tr.io);
+    var staged = try parent.dir.createFileAtomic(tr.io, parent.name, .{ .replace = true });
+    defer staged.deinit(tr.io);
+    try staged.file.writePositionalAll(tr.io, "; thumbnail begin 1x1 4\n; QUJD\n; thumbnail end\n", 0);
+    try publishUpload(&ctx, a, &staged, destination);
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/model.gcode"));
+    const metadata = try handleMetadata(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"model.gcode\"}"), a);
+    try testing.expectEqual(@as(usize, 0), metadata.object.get("thumbnails").?.array.items.len);
 }
 
 test "fuzz thumbnail persistence validates dimensions and base64 before writing" {
