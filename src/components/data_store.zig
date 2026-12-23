@@ -14,9 +14,11 @@
 //!   Default capacity: 1000 (matches data_store.py gcode_store_size default)
 //!
 //! Temperature Store:
-//!   Per-sensor ring-buffer of temperature/target/power/speed readings, fed a
-//!   once-per-second sample of cached Klippy readings. Status updates replace
+//!   Per-sensor ring-buffer of temperature/target/power/speed readings, one
+//!   sample of the cached Klippy readings per second. Status updates replace
 //!   readings without adding samples. Empty until Klippy sends temperatures.
+//!   No timer runs: the samples due since the last update are added when a
+//!   reading changes or the store is read.
 //!   GET param: include_monitors (bool, false) — include temperature monitors
 //!   Response: {"<sensor_name>": {"temperatures": [...], "targets": [...], ...}}
 //!   (field names are pluralised: "temperature" → "temperatures", etc.)
@@ -26,7 +28,6 @@ const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
-const sleep = @import("../util/sleep.zig");
 const rounding = @import("../util/rounding.zig");
 const registry = @import("../server/registry.zig");
 
@@ -116,9 +117,11 @@ pub const Series = struct {
     last: f64,
     samples: std.Deque(f64),
 
-    fn sample(self: *Series) void {
-        if (self.samples.len == self.samples.buffer.len) _ = self.samples.popFront();
-        self.samples.pushBackAssumeCapacity(self.last);
+    fn sample(self: *Series, count: usize) void {
+        for (0..@min(count, self.samples.buffer.len)) |_| {
+            if (self.samples.len == self.samples.buffer.len) _ = self.samples.popFront();
+            self.samples.pushBackAssumeCapacity(self.last);
+        }
     }
 };
 
@@ -135,6 +138,13 @@ pub const SensorStore = struct {
         for (&self.series.values) |*slot| if (slot.*) |*series| series.samples.deinit(alloc);
     }
 };
+
+/// Moonraker's TEMP_UPDATE_TIME.
+const sample_interval = std.time.ns_per_s;
+
+fn awakeNow(io: std.Io) i96 {
+    return std.Io.Clock.awake.now(io).nanoseconds;
+}
 
 fn reading(obj: std.json.ObjectMap, field: TempField) ?f64 {
     const number: f64 = switch (obj.get(@tagName(field)) orelse return null) {
@@ -181,8 +191,9 @@ pub const DataStoreCtx = struct {
     gpa: std.mem.Allocator,
     /// `[data_store] temperature_store_size`. Default 1200.
     temp_capacity: usize = temp_store_size,
-    sampler_stop: std.Io.Event = .unset,
-    sampler_thread: ?std.Thread = null,
+    /// When the next sample is due, on the awake clock. Null outside the
+    /// daemon, where time adds no samples.
+    next_sample: ?i96 = null,
 
     pub fn setIo(self: *DataStoreCtx, io: std.Io) void {
         self.io = io;
@@ -223,7 +234,6 @@ pub const DataStoreCtx = struct {
     }
 
     pub fn deinit(self: *DataStoreCtx) void {
-        self.stopSampler();
         self.gcode_ring.deinit();
         freeSensors(self.gpa, &self.sensors);
         freeNames(self.gpa, &self.monitors);
@@ -256,13 +266,16 @@ pub const DataStoreCtx = struct {
             }
         }
         // Nothing can fail from here on, so retained samples can move.
+        self.addDueSamples(awakeNow(io));
+        // As in Moonraker, the first sample comes one second after the sensors.
+        if (self.next_sample != null and self.sensors.count() == 0) self.next_sample = awakeNow(io) + sample_interval;
         var it = next.iterator();
         while (it.next()) |entry| {
             for (&entry.value_ptr.series.values, 0..) |*slot, i| {
                 const series = if (slot.*) |*series| series else continue;
                 if (series.samples.buffer.len == 0)
                     std.mem.swap(std.Deque(f64), &series.samples, &self.sensors.getPtr(entry.key_ptr.*).?.series.values[i].?.samples);
-                series.sample();
+                series.sample(1);
             }
         }
         std.mem.swap(@TypeOf(next), &next, &self.sensors);
@@ -292,41 +305,33 @@ pub const DataStoreCtx = struct {
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);
         const sensor = self.sensors.getPtr(name) orelse return;
+        self.addDueSamples(awakeNow(io));
         for (&sensor.series.values, std.enums.values(TempField)) |*slot, field| {
             if (slot.*) |*series| series.last = reading(obj, field) orelse series.last;
         }
     }
 
-    pub fn sampleTemperatures(self: *DataStoreCtx, io: std.Io) void {
+    /// Let time add samples. Only the daemon calls this, before Klippy connects.
+    pub fn startSampling(self: *DataStoreCtx, io: std.Io) void {
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);
+        self.next_sample = awakeNow(io) + sample_interval;
+    }
+
+    /// Add the samples due by `now`. Readings change only under `temp_mutex`,
+    /// which the caller holds, so all of them have the current readings.
+    fn addDueSamples(self: *DataStoreCtx, now: i96) void {
+        const next = self.next_sample orelse return;
+        if (now < next) return;
+        const due = @divFloor(now - next, sample_interval) + 1;
+        self.next_sample = next + due * sample_interval;
+        self.addSamples(std.math.lossyCast(usize, due));
+    }
+
+    fn addSamples(self: *DataStoreCtx, count: usize) void {
         var it = self.sensors.valueIterator();
         while (it.next()) |sensor| {
-            for (&sensor.series.values) |*slot| if (slot.*) |*series| series.sample();
-        }
-    }
-
-    /// Only the daemon starts this worker; tests sample synchronously.
-    pub fn startSampler(self: *DataStoreCtx) !void {
-        if (self.sampler_thread != null) return;
-        if (self.io == null) return error.IoNotSet;
-        self.sampler_stop.reset();
-        self.sampler_thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, samplerThread, .{self});
-    }
-
-    pub fn stopSampler(self: *DataStoreCtx) void {
-        if (self.io) |stop_io| self.sampler_stop.set(stop_io) else self.sampler_stop = .is_set;
-        if (self.sampler_thread) |thread| {
-            thread.join();
-            self.sampler_thread = null;
-        }
-    }
-
-    fn samplerThread(self: *DataStoreCtx) void {
-        const io = self.io.?;
-        while (!self.sampler_stop.isSet()) {
-            if (sleep.untilStopped(io, .fromSeconds(1), &self.sampler_stop)) break;
-            self.sampleTemperatures(io);
+            for (&sensor.series.values) |*slot| if (slot.*) |*series| series.sample(count);
         }
     }
 
@@ -398,6 +403,7 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
 
     c.temp_mutex.lockUncancelable(io);
     defer c.temp_mutex.unlock(io);
+    c.addDueSamples(awakeNow(io));
     // Sorted names: StringHashMap iteration is hash order, so an unsorted
     // walk makes response bytes depend on insertion/capacity history (DST).
     var names: std.ArrayList([]const u8) = .empty;
@@ -814,7 +820,7 @@ test "temperature updates replace the reading, the sampler stores it" {
     try cache(&ctx, "extruder", "{\"temperature\":31.234}");
     try cache(&ctx, "extruder", "{\"target\":20,\"power\":0.1234,\"speed\":1}");
     try cache(&ctx, "unknown", "{\"temperature\":1}");
-    for (0..3) |_| ctx.sampleTemperatures(testing.io);
+    for (0..3) |_| ctx.addSamples(1);
     const store = (try handleTempStore(&ctx, .null, arena.allocator())).object;
     try testing.expectEqualStrings(
         \\{"extruder":{"temperatures":[31.23,31.23,31.23],"targets":[20,20,20],"powers":[0.12,0.12,0.12]},"plain":{"temperatures":[25,25,25]}}
@@ -848,7 +854,7 @@ test "temperature response retains less than two full JSON windows" {
     for (1..temp_store_size + 50) |value| {
         try update.put(testing.allocator, "temperature", .{ .integer = @intCast(value) });
         ctx.cacheReadings(testing.io, "plain", update);
-        ctx.sampleTemperatures(testing.io);
+        ctx.addSamples(1);
     }
     var tracked = testing.FailingAllocator.init(testing.allocator, .{});
     var req_arena = std.heap.ArenaAllocator.init(tracked.allocator());
@@ -879,16 +885,56 @@ test "temperature store bounds tracked sensor and monitor names" {
     try testing.expectEqual(@as(f64, 26), ctx.sensors.get("sensor 0").?.last(.temperature));
 }
 
-test "sampler starts once an io is set and stops on request" {
+test "samples due since the last update have the readings of that time" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
-    try testing.expectError(error.IoNotSet, ctx.startSampler());
     ctx.setIo(testing.io);
-    try ctx.startSampler();
-    try ctx.startSampler();
-    try testing.expect(ctx.sampler_thread != null);
-    ctx.stopSampler();
-    try testing.expect(ctx.sampler_thread == null);
+    try ctx.setTemperatureStoreSize(6);
+    try track(&ctx, &.{}, "{\"extruder\":{\"temperature\":1}}");
+    const second = sample_interval;
+    // `now` in half seconds, the reading after it, the samples stored by then.
+    ctx.next_sample = second;
+    for ([_]i96{ 1, 2, 3, 7, 7 }, [_]f64{ 2, 3, 4, 5, 6 }, [_]usize{ 1, 2, 2, 4, 4 }) |now, value, stored| {
+        ctx.addDueSamples(@divExact(now * second, 2));
+        const series = &ctx.sensors.getPtr("extruder").?.series.values[0].?;
+        try testing.expectEqual(stored, series.samples.len);
+        series.last = value;
+    }
+    try testing.expectEqual(4 * second, ctx.next_sample.?);
+    // Far more seconds than samples fit: the store ends up full of the last reading.
+    ctx.next_sample = null;
+    const before = try handleTempStore(&ctx, .null, arena.allocator());
+    ctx.next_sample = 4 * second;
+    ctx.addDueSamples(std.math.maxInt(i64));
+    ctx.next_sample = null;
+    const after = try handleTempStore(&ctx, .null, arena.allocator());
+    for ([_]std.json.Value{ before, after }, [_][]const u8{ "[1,2,4,4]", "[6,6,6,6,6,6]" }) |store, expected| {
+        const samples = store.object.get("extruder").?.object.get("temperatures").?;
+        try testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(arena.allocator(), samples, .{}));
+    }
+}
+
+test "startSampling: reading the store adds the samples due" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = try DataStoreCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(testing.io);
+    try ctx.setTemperatureStoreSize(3);
+    ctx.startSampling(testing.io);
+    const started = ctx.next_sample.?;
+    try track(&ctx, &.{}, "{\"extruder\":{\"temperature\":1}}");
+    // The first sensors restart the second.
+    try testing.expect(ctx.next_sample.? >= started);
+    ctx.next_sample.? -= 60 * sample_interval;
+    const store = try handleTempStore(&ctx, .null, arena.allocator());
+    try testing.expectEqual(@as(usize, 3), store.object.get("extruder").?.object.get("temperatures").?.array.items.len);
+    // Without the daemon's call, time adds nothing.
+    ctx.next_sample = null;
+    try cache(&ctx, "extruder", "{\"temperature\":2}");
+    try testing.expectEqual(@as(?i96, null), ctx.next_sample);
 }
 
 test "fuzz handleTempStore: arbitrary params never crash" {
@@ -947,7 +993,7 @@ test "temperature reconciliation retains shared fields and records null" {
     const a = arena.allocator();
     const status = try mkParams(a, "{\"bed\":{\"temperature\":null,\"power\":0.5},\"extra\":{\"temperature\":42}}");
     try ctx.reconcileTemperatures(io, &.{"bed"}, &.{}, status.object);
-    ctx.sampleTemperatures(io);
+    ctx.addSamples(1);
     const res = try handleTempStore(&ctx, .null, a);
     try testing.expectEqual(@as(usize, 1), res.object.count());
     const bed = res.object.get("bed").?.object;
@@ -981,7 +1027,7 @@ test "fuzz reconcile temperature snapshots and cache partial updates" {
             for (0..count) |i| {
                 try ctx.reconcileTemperatures(io, &.{"s"}, if (i % 2 == 0) &.{"s"} else &.{}, init.object);
                 ctx.cacheReadings(io, "s", change.object);
-                ctx.sampleTemperatures(io);
+                ctx.addSamples(1);
                 const result = try handleTempStore(&ctx, try mkParams(a, "{\"include_monitors\":true}"), a);
                 const s = result.object.get("s").?.object;
                 try testing.expectEqual(@as(f64, 1), s.get("temperatures").?.array.items[1].float);

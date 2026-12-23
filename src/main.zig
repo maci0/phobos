@@ -907,8 +907,8 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     // Start the background Klippy Unix-socket bridge. Only the real daemon
     // path calls start(); tests go through App.init/httpServer which only
     // calls setIo() so no background task is spawned during testing.
+    server_app.data_store_ctx.startSampling(aio);
     try server_app.klippy_ctx.start();
-    try server_app.data_store_ctx.startSampler();
     try server_app.sensor_ctx.startSampler();
     try startObserver(server_app.file_ctx);
     try server_app.announcements_ctx.startWorkers();

@@ -1528,7 +1528,6 @@ pub const App = struct {
             w.cancel(io);
         }
         while (self.remote_calls.getOneUncancelable(io)) |req| self.alloc.free(req) else |_| {}
-        self.data_store_ctx.stopSampler();
         self.job_queue_ctx.cancelDelayTimer();
         // MQTT dispatch and sensor delivery borrow components torn down below.
         self.mqtt_ctx.deinit();

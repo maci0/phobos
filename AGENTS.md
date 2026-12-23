@@ -69,7 +69,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 ## Tests
 
 - Python tests: pass `--basetemp=.scratch/<name>` (pytest's default temp tree can escape the repo / exceed socket-path limits); captures/data/build prefixes under `.scratch/`; terminate only created child PIDs.
-- Temperature sampling + auto-refresh start only in daemon entry (`src/main.zig` calls `data_store_ctx.startSampler()`/`sensor_ctx.startSampler()`/`update_ctx.startWorkers()`); tests tick synchronously (`sampleTemperatures` on DataStoreCtx, `tickAutoRefresh` on UpdateCtx); no sampler uses testing allocator.
+- Temperature sampling + auto-refresh start only in daemon entry (`src/main.zig` calls `data_store_ctx.startSampling(io)`/`sensor_ctx.startSampler()`/`update_ctx.startWorkers()`); tests tick synchronously (`addSamples` in `data_store.zig`, `tickAutoRefresh` on UpdateCtx); no sampler uses testing allocator. The temperature store has no thread: updates and reads add the samples due since the last one.
 - Never weaken a quality gate to pass it: do not lower coverage baselines, re-pin hashes, or skip failing tests instead of fixing the code. Regenerate a baseline only after implementing the upstream delta (`DEVELOPMENT.md` §6).
 - Tests at module bottom (`test { ... }` blocks). **Every function: unit + fuzz test** (project rule; `DEVELOPMENT.md` §0/§7). Pure tests for parsers/helpers; fuzz harnesses deterministic + bounded.
 - Tests under `std.testing.allocator` (catches leaks/double-frees); exercise allocation paths with it (arenas hide bugs).
