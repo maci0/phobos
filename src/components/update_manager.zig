@@ -1604,10 +1604,11 @@ pub fn handleFull(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocat
 
 /// Recover a git source (`_handle_repo_recovery`). With io and a repo_path,
 /// a hard recover runs `git reset --hard HEAD` and `git clean -fd`; a soft one
-/// runs `git checkout <branch>` and `git reset --hard origin/<branch>`. There
-/// is no reclone. Under `--compat forge-x` a web or zip source is recovered by
-/// `recoverNet` (Forge-X d8c38d6, after 1.4.2). A failure sends "Error
-/// Recovering <app>" and the error as the completion line.
+/// restores modified files, checks out the primary branch and resets it to the
+/// current commit when that is part of `origin/<branch>`, else to that branch.
+/// There is no reclone. Under `--compat forge-x` a web or zip source is
+/// recovered by `recoverNet` (Forge-X d8c38d6, after 1.4.2). A failure sends
+/// "Error Recovering <app>" and the error as the completion line.
 pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *UpdateCtx = @ptrCast(@alignCast(ctx_ptr));
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
@@ -1627,7 +1628,7 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     if (ctx.io != null) {
         if (src.repo_path.len > 0) (if (net) recoverNet(ctx, alloc, src) else recoverRepo(ctx, alloc, src, hard)) catch |err| {
             notifyLine(ctx, alloc, app, proc_id, false, "Error Recovering {s}", .{app});
-            notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{@errorName(err)});
+            notifyLine(ctx, alloc, app, proc_id, true, "{s}", .{failureText(ctx, alloc, err)});
             return err;
         };
     }
@@ -1661,15 +1662,26 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
         try ctx.commands.lock(ctx.clock_io);
         defer ctx.commands.unlock(ctx.clock_io);
         if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
+        const path = src.repo_path;
+        const head = gitOutput(io, alloc, path, &.{ "rev-parse", "HEAD" }, ctx);
         if (hard) {
-            if (!gitCheck(io, alloc, src.repo_path, &.{ "reset", "--hard", "HEAD" }, ctx)) return error.GitFailed;
-            if (!gitCheck(io, alloc, src.repo_path, &.{ "clean", "-fd" }, ctx)) return error.GitFailed;
+            try updateGit(ctx, alloc, path, &.{ "reset", "--hard", "HEAD" });
+            try updateGit(ctx, alloc, path, &.{ "clean", "-fd" });
         } else {
-            const ref = try alloc.print("origin/{s}", .{src.branch});
-            defer alloc.free(ref);
-            if (!gitRefSafe(src.branch) or !gitCheck(io, alloc, src.repo_path, &.{ "checkout", src.branch }, ctx)) return error.GitFailed;
-            if (!gitReset(io, alloc, src.repo_path, ref, ctx)) return error.GitFailed;
+            if (!gitRefSafe(src.branch)) return gitFailed(ctx, "Invalid primary_branch");
+            const remote_ref = try alloc.print("refs/remotes/origin/{s}", .{src.branch});
+            // Restoring fails without tracked files; the reset still applies.
+            _ = gitCheck(io, alloc, path, &.{ "checkout", "--", "." }, ctx);
+            try updateGit(ctx, alloc, path, &.{ "checkout", src.branch, "--" });
+            const keep = head != null and gitIsAncestor(io, alloc, path, head.?, remote_ref, ctx) == true;
+            try updateGit(ctx, alloc, path, &.{ "reset", "--hard", if (keep) head.? else remote_ref });
         }
+        // Moonraker drops the older rollback state: only the recovered commit
+        // is known to be good.
+        if (currentBranch(io, alloc, path, ctx)) |branch|
+            if (gitOutput(io, alloc, path, &.{ "rev-parse", "HEAD" }, ctx)) |commit|
+                if (gitOutput(io, alloc, path, &describe_head, ctx)) |version|
+                    saveRollback(ctx, alloc, src.name, .{ .commit = commit, .branch = branch, .version = version });
     }
     try restartServices(ctx, alloc, src);
 }
@@ -3204,6 +3216,41 @@ test "an update refuses a modified, detached or diverged repository and keeps it
     try testing.expectError(error.GitFailed, handleUpdateMoonraker(&ctx, .null, a));
     try testing.expectEqualStrings(invalid_repo, (try ctx.copyGitFailure(a)).?);
     try testing.expectEqualStrings(local, gitOutput(testing.io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?);
+}
+
+test "soft recovery keeps a published commit and drops a local one" {
+    var origin = try TestRepo.init();
+    defer origin.deinit();
+    try origin.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked", .data = "original" });
+    try testing.expect(gitCheck(testing.io, testing.allocator, origin.path, &.{ "add", "tracked" }, null));
+    try testCommit(origin.path, "tracked");
+    const published = gitOutput(testing.io, testing.allocator, origin.path, &.{ "rev-parse", "HEAD" }, null).?;
+    defer testing.allocator.free(published);
+    try testCommit(origin.path, "newer");
+    var repo = try TestRepo.cloneAt(&origin, published);
+    defer repo.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sources = [_]Source{.{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main" }};
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io };
+    defer ctx.deinit();
+    const head = [_][]const u8{ "rev-parse", "HEAD" };
+    const params = try objParams(a, "{\"name\":\"moonraker\"}");
+
+    // A modified, detached checkout of an older published commit stays there.
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "checkout", "-q", "--detach" }, null));
+    try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "tracked", .data = "local edit" });
+    _ = try handleRecover(&ctx, params, a);
+    try testing.expectEqualStrings(published, gitOutput(testing.io, a, repo.path, &head, null).?);
+    try testing.expectEqualStrings("main", currentBranch(testing.io, a, repo.path, null).?);
+    var bytes: [32]u8 = undefined;
+    try testing.expectEqualStrings("original", try repo.tmp.dir.readFile(testing.io, "tracked", &bytes));
+
+    // A commit origin does not have cannot be kept.
+    try testCommit(repo.path, "local only");
+    _ = try handleRecover(&ctx, params, a);
+    try testing.expectEqualStrings(gitOutput(testing.io, a, origin.path, &head, null).?, gitOutput(testing.io, a, repo.path, &head, null).?);
 }
 
 test "rollback returns a git source to the commit its last update replaced" {

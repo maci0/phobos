@@ -83,7 +83,10 @@ Regular-file permission bits retain executability and discard special bits.
 are copied without following links. Release metadata cannot be preserved over
 the new bundle. Missing persistent files keep the bundle's defaults.
 
-Recovery is git-only, as in Moonraker. Under `--compat forge-x` a web or zip
+Recovery is git-only, as in Moonraker. A soft recovery restores modified files,
+checks out `primary_branch` and keeps the current commit when `origin/<branch>`
+contains it, else resets to that branch. A hard one runs `git reset --hard HEAD`
+and `git clean -fd`; Phobos does not clone again. Under `--compat forge-x` a web or zip
 source also recovers: the configured repository's latest release is fetched
 from the release API (the cached release and the installed metadata are not
 used) and installed through the same staging, even over an invalid install or
