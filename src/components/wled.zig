@@ -509,6 +509,8 @@ pub const WledCtx = struct {
         if (fresh.error_state) |e| self.gpa.free(e);
         fresh.error_state = null;
         result catch |err| {
+            // The device may lack colors that this command was to bring.
+            fresh.send_full_chain_data = true;
             fresh.error_state = try self.gpa.print("WLED: Error {s}", .{@errorName(err)});
             return error.DeviceRequestFailed;
         };
@@ -1194,6 +1196,25 @@ test "a failed send sets error and fails the request" {
     const reply = try jsonrpc.errorReply(error.UpstreamRequestFailed, params, a);
     try testing.expectEqual(std.http.Status.bad_request, reply.status);
     try testing.expectEqualStrings("WLED: Error FileNotFound", reply.message);
+}
+
+test "a pixel set after a failed send brings the colors the strip missed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    const path = try tmp_path.path(&path_buf, &tmp, "port");
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(testing.io);
+    try ctx.addStrip(.{ .name = "s", .chain_count = 2, .transport = .{ .serial = .{ .path = path, .baud = default_baud } } });
+    try testing.expectError(error.DeviceRequestFailed, handleSetWled(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"red\":1,\"index\":2}"), a));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "port", .data = "" });
+    _ = try handleSetWled(@ptrCast(&ctx), try objParams(a, "{\"strip\":\"s\",\"blue\":1,\"index\":1}"), a);
+    const sent = try tmp.dir.readFileAlloc(testing.io, "port", a, .limited(1024));
+    try testing.expect(std.mem.find(u8, sent, "\"i\":[[0,0,255,0],[255,0,0,0]]") != null);
 }
 
 test "http strip: POSTs JSON with Core released" {
