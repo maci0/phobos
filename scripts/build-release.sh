@@ -53,7 +53,7 @@ SELECTED=()
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 # SHA-256 tool: GNU sha256sum on Linux; BSD/macOS ship shasum(1) instead
-# (feature-probed once, not by OS name — BusyBox sha256sum also works).
+# (feature-probed once, not by OS name; BusyBox sha256sum also works).
 if command -v sha256sum >/dev/null 2>&1; then
     sha256() { sha256sum "$@"; }
     sha256_check() { sha256sum --check "$@"; }
@@ -258,7 +258,7 @@ if ! $VERIFY_ONLY; then
     rm -f -- "$OUTPUT/SHA256SUMS"
 fi
 # Per-profile build times print on exit (success or failure) so the
-# slowest profile — and any growth in it — is named in the log, like
+# slowest profile, and any growth in it, is named in the log, like
 # check.sh's step times. SECONDS is a bash builtin (no fork per step);
 # the trap fires only after the manifest mv below or on fail().
 declare -a STEP_NAMES=() STEP_SECS=()

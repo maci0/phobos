@@ -194,7 +194,7 @@ pub fn build(b: *std.Build) void {
 
 /// Compile the vendored SQLite amalgamation into `module`. Built with
 /// size/feature-reducing defines (no extension loading, no deprecated APIs, no
-/// shared cache) to keep the static binary small — SQLite is the heaviest part
+/// shared cache) to keep the static binary small; SQLite is the heaviest part
 /// of the binary, so trim what phobos doesn't use. No -O flag: the module's
 /// optimize mode applies, so ReleaseSmall builds SQLite for size (an -O2
 /// override made the ReleaseSmall cortex_a7 binary 284,112 bytes larger).

@@ -7,13 +7,13 @@
 # to expand `~/...` paths and MQTT credential templates.
 # A present-but-invalid value for a validated key fails startup; an absent
 # key keeps its default. Unknown keys are
-# ignored silently (Moonraker configparser parity) — check spelling.
+# ignored silently (Moonraker configparser parity); check spelling.
 # Secrets: never commit real values. MQTT credentials belong in the
 # separate data-path secrets file referenced by templates such as
 # {{secrets.mqtt.password}} (see docs/MQTT.md), not in this file.
 
 [server]
-# Host/port to bind. Default 127.0.0.1:7125 (loopback only — safe default).
+# Host/port to bind. Default 127.0.0.1:7125 (loopback only; safe default).
 # Use 0.0.0.0 or :: only with [authorization] below configured; phobos has
 # no TLS, so expose it beyond trusted LANs only behind a TLS proxy.
 host: 127.0.0.1
@@ -36,11 +36,12 @@ http_header_timeout: 60
 http_body_timeout: 60
 
 [authorization]
-# Authenticate trusted IPs without login. Keep narrow (loopback/LAN CIDR
-# or single IPs, space/comma separated). Default when absent: 127.0.0.1
-# only. Present-but-empty = no trusted clients (everyone must log in).
-# A present value with no usable IP/CIDR entry (e.g. only a hostname,
-# which is never resolved) is a startup error.
+# Authenticate trusted clients without login. Keep narrow: single IPs,
+# LAN CIDRs or exact hostnames, separated by spaces, commas or newlines.
+# Hostnames need `getent` and a trusted resolver (see README, "Trusted
+# hostnames"). Default when absent: 127.0.0.1 only. Present-but-empty = no
+# trusted clients (everyone must log in). A present value with no usable
+# entry is a startup error.
 trusted_clients: 127.0.0.1
 # Require login even from trusted IPs once a real user exists (default false).
 force_logins: false
@@ -49,7 +50,7 @@ enable_api_key: true
 # Refresh-token lifetime in days (default 90). Must be positive.
 login_timeout: 90
 # Browser origins allowed cross-origin (default: none). `*` allows any
-# origin — avoid unless the UI is intentionally cross-origin.
+# origin; avoid unless the UI is intentionally cross-origin.
 # cors_domains: https://ui.example
 
 [database]
@@ -66,7 +67,7 @@ backend: sqlite
 
 [file_manager]
 # Filesystem observer: inotify (default) or none. Unknown values are a
-# startup error. Forge-X kernels may lack inotify — keep `none` there.
+# startup error. Forge-X kernels may lack inotify; keep `none` there.
 file_system_observer: inotify
 # Recognised boolean (default false): queue a print that starts on upload
 # when another print is running, instead of starting immediately.

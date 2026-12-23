@@ -80,9 +80,9 @@ command -v "${ZIG}" >/dev/null 2>&1 || fail "zig not found ('${ZIG}'). Install Z
 zig_bin_dir="$(dirname "$(command -v "${ZIG}")")"
 export PATH="${zig_bin_dir}:$PATH"
 command -v uv >/dev/null 2>&1 || fail "uv not found. Fetch the pinned uv into this checkout: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)"
-command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck=0.9.0-1) — CI installs it too."
-command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep=14.1.0-1) — CI installs it too."
-command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq=1.7.1-3ubuntu0.24.04.3) — the perf-harness smoke step needs it."
+command -v shellcheck >/dev/null 2>&1 || fail "shellcheck not found. Install it (e.g. apt install shellcheck=0.9.0-1); CI installs it too."
+command -v rg >/dev/null 2>&1 || fail "rg (ripgrep) not found. Install it (e.g. apt install ripgrep=14.1.0-1); CI installs it too."
+command -v jq >/dev/null 2>&1 || fail "jq not found. Install it (e.g. apt install jq=1.7.1-3ubuntu0.24.04.3); the perf-harness smoke step needs it."
 # Keep in step with the exact apt pins in .github/workflows/ci.yml: a
 # floating ripgrep/shellcheck/jq would lint and discover scripts
 # differently locally and in CI (same rationale as the uv gate below).
@@ -98,12 +98,12 @@ if command -v sha256sum >/dev/null 2>&1; then
 elif command -v shasum >/dev/null 2>&1; then
     sha256_check() { shasum -a 256 --check "$@"; }
 else
-    fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum — the SQLite hash step needs it."
+    fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum; the SQLite hash step needs it."
 fi
 # The backup-verify fabrication step below invokes bare `python3` (not
 # `uv run python`); preflight it so a missing interpreter fails here
 # named, not mid-run as "command not found" after the long test steps.
-command -v python3 >/dev/null 2>&1 || fail "python3 not found. Install Python 3.12 (see DEVELOPMENT.md section 1; CI provides it via uv) — the backup-fixture fabrication step needs a bare python3."
+command -v python3 >/dev/null 2>&1 || fail "python3 not found. Install Python 3.12 (see DEVELOPMENT.md section 1; CI provides it via uv); the backup-fixture fabrication step needs a bare python3."
 
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || fail "zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon minimum_zig_version). Set ZIG to the pinned toolchain (scripts/setup-ci-zig.sh fetches it into .scratch/toolchains/)."
@@ -128,14 +128,14 @@ uv sync --locked
 
 # CI installs the pinned Vegeta (sudo scripts/install-vegeta.sh) so the
 # loadtest test runs instead of skipping. Locally, fetch the same pinned
-# binary into .scratch/ when missing — no sudo, no global state.
+# binary into .scratch/ when missing; no sudo, no global state.
 if ! command -v vegeta >/dev/null 2>&1; then
     step_start "vegeta (pinned, local install)"
     VEGETA_INSTALL_DIR="$REPO_ROOT/.scratch/toolchains/vegeta" scripts/install-vegeta.sh
     export PATH="$REPO_ROOT/.scratch/toolchains/vegeta:$PATH"
 fi
 # Never skip silently: if vegeta is still missing/wrong after the install
-# attempt, fail here naming it — otherwise test_metrics.py's skipif turns a
+# attempt, fail here naming it; otherwise test_metrics.py's skipif turns a
 # missing tool into a green gate that never ran the loadtest body-drain check.
 command -v vegeta >/dev/null 2>&1 || fail "vegeta not found after install attempt; loadtest test would skip. Install pinned Vegeta (scripts/install-vegeta.sh) and rerun."
 vegeta_version="$(vegeta --version 2>&1)"
@@ -149,7 +149,7 @@ step_start "shellcheck"
 # with new scripts instead of a glob that silently misses subdirectories.
 # Discover tree-wide (--hidden, minus vendor/output dirs): a fixed root
 # list (scripts/ tools/ .github/) would silently miss a script added at
-# the repo root, in examples/ or conformance/ — the same failure the
+# the repo root, in examples/ or conformance/; the same failure the
 # hand-kept glob subset had, one level up.
 mapfile -t SHELL_SCRIPTS < <(rg --files --hidden -g '!.git/**' -g '!.scratch/**' -g '!.venv/**' -g '!.testenv/**' -g '!.zig-cache/**' -g '!zig-out/**' -g '!vendor/**' -g '!__pycache__/**' | rg '\.sh$' | LC_ALL=C sort)
 # Fail closed on an empty list: `shellcheck -x` with no files exits 3
@@ -176,7 +176,7 @@ step_start "timing scripts build the shipped mode"
 # script must be classified below; a new one fails naming itself until
 # a maintainer pins its mode (or names it non-building here).
 # The mode is pinned by variable (BUILD_MODE) so this gate fails on the
-# concrete line that builds the measured binary — a grep of the file for
+# concrete line that builds the measured binary; a grep of the file for
 # the flag anywhere (e.g. in this comment or an echo) would pass on a
 # bare build added beside it. Direct flag form stays acceptable too.
 # Build lines match case-insensitively: every shipped timing script
@@ -219,11 +219,11 @@ done
 # XDG_CACHE_HOME checkout-locally (via common.sh, like LC_ALL/TZ).
 # Fail closed on zero matched lines: a script whose build line the
 # pattern misses (renamed variable, split line) must not pass over
-# zero lines — the same silent-pass shape as an empty glob above.
+# zero lines; the same silent-pass shape as an empty glob above.
 # shellcheck disable=SC2016 # BUILD_MODE branch matches literal script text; must not expand here
 for script in "${TIMING_SCRIPTS[@]}"; do
     build_lines=$(rg -ni -- '(zig|ZIG).*build' "$script" | grep -v '^[0-9]*:#' || true)
-    [[ -n $build_lines ]] || fail "$script: no build lines matched (pattern (zig|ZIG).*build); cannot prove ReleaseFast pin — refusing to pass over zero lines"
+    [[ -n $build_lines ]] || fail "$script: no build lines matched (pattern (zig|ZIG).*build); cannot prove ReleaseFast pin; refusing to pass over zero lines"
     while IFS= read -r line; do
         case "$line" in
             *'-Doptimize=ReleaseFast'*|*'-Doptimize=${BUILD_MODE}'*) ;;
@@ -312,7 +312,7 @@ print(" ".join(str(n) for n in range(1, total + 1) if n not in set(nums)) if num
 POLICOPY
 )
 echo "check.sh: build-policy tests reported: $policy_ran of ${policy_total:-?} (log: $policy_log)"
-# A zero-test zig test exits 0 printing "All 0 tests passed." — prove
+# A zero-test zig test exits 0 printing "All 0 tests passed."; prove
 # the declared build-policy tests actually ran instead of trusting the
 # exit code alone. Require every number 1..total exactly once (a
 # truncated log loses trailing tests silently) and zero skips: a
@@ -459,7 +459,7 @@ names = []
 suites = list(tree.getroot().iter("testsuite"))
 # Fail closed on an empty junit: no testsuite means pytest wrote no
 # counts at all, and `(suite.get("skipped") or 0)` would sum to a
-# passing 0 over zero suites — the same silent-pass shape as a missing
+# passing 0 over zero suites; the same silent-pass shape as a missing
 # skipped attribute, which pytest always emits. Require at least one
 # suite with a parseable skipped count.
 if not suites:
@@ -545,7 +545,7 @@ step_start "every Python file is linted, typed or named uncovered"
 # a new scripts/ helper) escaped ruff, black and ty silently, the same
 # drift the shellcheck glob subset had. Inventory every .py in the tree
 # (vendor/output excluded, like the shellcheck/zig-fmt discovery) and
-# fail, naming each orphan as uncovered, until it joins a list above —
+# fail, naming each orphan as uncovered, until it joins a list above;
 # or, deliberately, PYTHON_UNCOVERED below with a reason. A listed
 # entry that matches nothing on disk also fails, so a renamed tree
 # cannot shrink the gate unnoticed.
@@ -858,7 +858,7 @@ step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM
 # x86_64-baseline binaries run anywhere; each no-vector profile
 # below is compiled at its shipped CPU (and run only on a matching
 # host or under qemu), so on x86 hosts it is a compile check plus,
-# where qemu is present, a run — never a silent skip. The lanes are integer-only
+# where qemu is present, a run, never a silent skip. The lanes are integer-only
 # (no float reassociation/FMA surface), so exact vs std.json is the
 # contract on every level. Mirror of the CI step in
 # .github/workflows/ci.yml (keep the two in step).

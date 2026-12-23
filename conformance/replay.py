@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conformance replay harness — replays golden requests against phobos.
+"""Conformance replay harness: replays golden requests against phobos.
 
 Reads a golden capture file produced by ``capture.py``, starts phobos with
 equivalent configuration, replays the identical request sequence, captures
@@ -172,7 +172,7 @@ def _norm_mask(value: Any) -> Any:
         return -1.0
     if isinstance(value, str):
         return "MASKED"
-    return value  # null, array, object — leave as-is
+    return value  # null, array, object; leave as-is
 
 
 def _norm_version_pin(value: Any) -> Any:

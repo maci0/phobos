@@ -54,7 +54,7 @@ done
 # Keep in step with the exact apt pins in .github/workflows/ci.yml
 # (tests job): a floating openssl/socat/ffmpeg must not change which
 # TLS/timelapse fixtures run between local and CI. Version only when
-# present — a missing tool is already named above; strict mode then
+# present; a missing tool is already named above; strict mode then
 # fails, local mode warns. socat -V prints a banner line, then
 # "socat version X on <date>".
 if command -v openssl >/dev/null 2>&1; then
@@ -81,7 +81,7 @@ prefix=".scratch/tests-$mode"
 # No -j cap (see scripts/check.sh): zig defaults to all cores; -j2 was
 # measured slower cold with no recorded rationale.
 # GNU timeout (Linux/coreutils); BSD/macOS may lack it, and Homebrew
-# coreutils installs it as gtimeout — probe both spellings, else run
+# coreutils installs it as gtimeout; probe both spellings, else run
 # unbounded (the build itself is the bound that matters here).
 # Hermetic cache: --cache-dir under .scratch, never the ambient ~/.cache/zig
 # (global cache is host state; a stale/corrupted entry changes the artifact).
@@ -118,7 +118,7 @@ else
 fi
 # Tee to a log so skipped tests are counted, not just printed: the summary
 # line ("N passed; M skipped; 0 failed") is the runner's own count. In strict
-# mode (CI) any skip beyond the documented real-Klippy gate fails the run —
+# mode (CI) any skip beyond the documented real-Klippy gate fails the run;
 # real-Klippy tests may skip in CI (no /tmp/klippy_uds there); every other
 # skip fails.
 log=".scratch/tests-$mode.log"

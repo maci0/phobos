@@ -45,7 +45,7 @@ they do not measure subsequent releases. Published-release captures remain archi
 The latest release is
 [v0.11.0](docs/releases/v0.11.0.md).
 
-**Upgrading to v0.11.0** — Previously simulated power devices report
+**Upgrading to v0.11.0:** previously simulated power devices report
 `error` until explicitly activated. Review [power configuration](docs/POWER_BUTTONS.md)
 before enabling real device actions. Estimator execution and downloads are
 disabled by default. See [analysis configuration](docs/ANALYSIS.md).
@@ -176,7 +176,7 @@ grep '  phobos-v0.11.0-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
 `SHA256SUMS` comes from the same release as the binary, so the check above
 only proves the download was not corrupted in transit. When `gh` is
 available, also verify the build attestation for both files against the
-repository — that is the signature that ties them to the tagged CI build:
+repository; that is the signature that ties them to the tagged CI build:
 
 ```sh
 gh attestation verify phobos-v0.11.0-arm-linux-musleabihf --repo maci0/phobos

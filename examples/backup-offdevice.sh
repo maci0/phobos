@@ -2,7 +2,7 @@
 # Scheduled off-device backup for phobos (operator example).
 #
 # Calls the privileged backup API, checks the RESPONSE (a refused
-# backup — e.g. mid-print — must fail the schedule loudly, not exit 0),
+# backup (e.g. mid-print) must fail the schedule loudly, not exit 0),
 # copies the artifact off-device, and verifies the OFF-DEVICE COPY with
 # the restore verifier before reporting success. Verifying only the
 # local artifact would pass even if scp truncated the transfer, so the
@@ -48,7 +48,7 @@
 #                      PHOBOS_DATADIR and keep output_path under it,
 #                      or copy that directory separately.
 #                      The live database directory is excluded from the
-#                      bundle — the API backup above is its consistent
+#                      bundle; the API backup above is its consistent
 #                      copy; never tar a live SQLite db/WAL by hand.
 #                      Symlinked roots (Forge-X points config/logs/gcodes
 #                      outside the datadir): tar -h dereferences them, so
@@ -94,13 +94,13 @@
 # Schedule outside prints: backup is refused while printing. cron:
 #   0 3 * * *  PHOBOS_API_KEY_FILE=/path/to/key PHOBOS_BACKUP_DEST=user@host:/backups/phobos/ examples/backup-offdevice.sh
 # systemd timer: OnCalendar=daily + Persistent=true, then alert on a
-# non-zero exit — Persistent only proves the timer ran.
+# non-zero exit; Persistent only proves the timer ran.
 #
 # The backup file (and the files bundle, which includes the MQTT
 # secrets file when present) is a plaintext copy of every store
 # secret; the destination must be private (0600 on the copy is
 # enforced locally before upload; remote permissions depend on the
-# transport/umask — set a private remote dir or encrypt in transit).
+# transport/umask; set a private remote dir or encrypt in transit).
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
@@ -187,7 +187,7 @@ cleanup() {
 }
 trap cleanup EXIT
 chmod 0600 "$curl_cfg" || fail "cannot restrict $curl_cfg to 0600"
-# curl config syntax: header = "Name: value" — quote the value, escape
+# curl config syntax: header = "Name: value"; quote the value, escape
 # embedded quotes/backslashes (keys are hex-like, but do not trust it).
 escaped_key="${api_key//\\/\\\\}"
 escaped_key="${escaped_key//\"/\\\"}"
@@ -277,7 +277,7 @@ fi
 # Optional files bundle: config/logs/content/dev-feeds/small datadir
 # files database backup does not cover. Skips the live database dir, backup dir
 # (already copied above), caches and timelapse *frames* (regenerable /
-# ephemeral — see docs/BACKUP_RESTORE.md state inventory). Rendered
+# ephemeral; see docs/BACKUP_RESTORE.md state inventory). Rendered
 # timelapse videos kept under the datadir (e.g. output_path:
 # timelapse/) ARE bundled: they are finished user data, not frames.
 if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
@@ -465,7 +465,7 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
     *$'\n'"config/"*|config/*) ;;
     *) fail "off-device files bundle does not hold config/: $bundle_name" ;;
   esac
-  echo "backup-offdevice: files bundle files-$stamp.tar copied and verified (config/logs/content/dev-feeds/timelapse/small datadir files; database excluded — use the API backup)"
+  echo "backup-offdevice: files bundle files-$stamp.tar copied and verified (config/logs/content/dev-feeds/timelapse/small datadir files; database excluded; use the API backup)"
 else
   # Database-only run: config/, gcodes/, logs/, MQTT secrets/password and
   # timelapse renders on this host are NOT in the off-device copy. An

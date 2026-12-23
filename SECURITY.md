@@ -15,7 +15,7 @@ release note says so. Upgrade to the current release to get a fix.
 ## Deployment note (verified against code)
 
 The daemon listener (`[server] host`/`port`, default `127.0.0.1:7125`) is
-plaintext HTTP — there is no in-process TLS listener. Keep it on loopback or
+plaintext HTTP; there is no in-process TLS listener. Keep it on loopback or
 a trusted network, or front it with a TLS-terminating proxy. The datastore
 (`<data_path>/database/`, SQLite by default) holds password hashes, the API
 key, and JWT signing secrets without at-rest encryption (the live SQLite

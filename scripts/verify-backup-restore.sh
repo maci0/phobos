@@ -8,7 +8,7 @@
 # backup missing live read-path columns in job_history/job_totals;
 # the verifier additionally refuses a zero-row store and a table
 # whose shape the daemon's by-name copy could not populate, because
-# neither is a usable restore point — unless
+# neither is a usable restore point unless
 # PHOBOS_VERIFY_ALLOW_EMPTY=1, which verifies an empty store and warns
 # instead of failing: the daemon still restores an empty backup (that
 # is how an accidental restore is undone via the pre-restore snapshot),
@@ -24,7 +24,7 @@
 # This script never writes to the live datadir or the backup itself;
 # the SQLite scratch copy lives in a mktemp dir removed on exit (the
 # file-backend path streams records and needs no scratch). It needs
-# only python3 (std-lib sqlite3 + json) — no daemon, port, or Klippy.
+# only python3 (std-lib sqlite3 + json); no daemon, port, or Klippy.
 # Record caps mirror the daemon's FileStore limits (64 MiB per
 # namespace file, 64 records' worth per archive) so a hostile or
 # truncated archive is rejected, not loaded whole into memory.
@@ -86,7 +86,7 @@ if [[ -n "$perms" ]]; then
   # Group/other access bits (last two octal digits) must be zero.
   case "${perms: -2}" in
     00) ;;
-    *) echo "verify-backup-restore: warning: backup permissions are $perms (phobos publishes 600); it holds API keys/JWT seeds — restrict it" >&2 ;;
+    *) echo "verify-backup-restore: warning: backup permissions are $perms (phobos publishes 600); it holds API keys/JWT seeds; restrict it" >&2 ;;
   esac
 fi
 
@@ -118,7 +118,7 @@ def fail(msg):
 
 size = os.path.getsize(path)
 if size == 0:
-    fail("backup file is empty (zero-byte artifact — treat as no backup)")
+    fail("backup file is empty (zero-byte artifact; treat as no backup)")
 
 with open(path, "rb") as fh:
     head = fh.read(len(MAGIC))
@@ -174,7 +174,7 @@ if head == MAGIC:
     if not namespaces and not allow_empty:
         fail("file-backend archive: no namespaces in backup")
     if not namespaces:
-        print("verify-backup-restore: warning: file-backend archive holds no namespaces (empty store — restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
+        print("verify-backup-restore: warning: file-backend archive holds no namespaces (empty store; restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
 else:
     kind = "sqlite"
     # Open read-only + immutable so the backup file is never written
@@ -210,15 +210,15 @@ else:
         fail(f"namespace_store shape mismatch (columns {cols!r}); current phobos would refuse this restore")
     # Mirror SqliteStore.restoreDatabase's column guards: if the backup
     # carries the migrated history tables, it must carry every column
-    # the live read path names, or the daemon refuses the restore —
+    # the live read path names, or the daemon refuses the restore;
     # a verifier that passes such a backup gives false confidence.
     # The daemon then copies by column NAME into the LIVE table and
     # refuses when a live required column cannot be supplied by the
     # copy: absent from the backup and NOT NULL with no default
-    # (tableCanCopyByName — integer-PK columns count as supplied),
+    # (tableCanCopyByName; integer-PK columns count as supplied),
     # or a required generated column the backup does not carry.
-    # The verifier has no live schema to probe — the live schema is a
-    # Moonraker database this verifier does not open — so it names
+    # The verifier has no live schema to probe (the live schema is a
+    # Moonraker database this verifier does not open), so it names
     # the known-required columns directly with their migrated
     # NOT NULL / no-default shape (job_history.instance_id,
     # job_totals.instance_id; see sqlite_store.zig fixtures): a
@@ -255,9 +255,9 @@ else:
     namespaces = [r[0] for r in
                   src.execute("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace")]
     if not namespaces and not allow_empty:
-        fail("backup contains no namespaces (empty store — not a usable restore point)")
+        fail("backup contains no namespaces (empty store; not a usable restore point)")
     if not namespaces:
-        print("verify-backup-restore: warning: backup contains no namespaces (empty store — restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
+        print("verify-backup-restore: warning: backup contains no namespaces (empty store; restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
     expected_count = src.execute("SELECT COUNT(*) FROM namespace_store").fetchone()[0]
     # Sample restore into a scratch database file, exactly the swap
     # the daemon performs (ATTACH the backup read-only, copy
@@ -287,7 +287,7 @@ else:
                 # not during the incident. The scratch live tables carry
                 # the migrated NOT NULL / no-default shape for
                 # instance_id, so the copy names every column the live
-                # daemon would — including NOT NULL primary-key parts of
+                # daemon would, including NOT NULL primary-key parts of
                 # job_totals, whose absence SQLite rejects at INSERT
                 # time even when every column is nullable.
                 for table, required, pk_cols in (
@@ -356,7 +356,7 @@ if missing:
          f" (present: {', '.join(namespaces)})")
 
 print(f"verify-backup-restore: OK ({kind}): {path}")
-print(f"  namespaces ({len(namespaces)}): {', '.join(namespaces) if namespaces else '(none — empty store)'}")
+print(f"  namespaces ({len(namespaces)}): {', '.join(namespaces) if namespaces else '(none; empty store)'}")
 if expected:
     print(f"  expected present: {', '.join(expected)}")
 PY

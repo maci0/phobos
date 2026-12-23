@@ -1,4 +1,4 @@
-//! server.webcams.* API component — Moonraker-compatible webcam management.
+//! server.webcams.* API component: Moonraker-compatible webcam management.
 //!
 //! Matches the endpoints registered in
 //! `vendor/moonraker/moonraker/components/webcam.py` (WebcamManager):
@@ -262,8 +262,8 @@ pub const WebcamCtx = struct {
     }
 
     /// Emit notify_webcams_changed with current webcam list.
-    /// Uses emitLocked — handlers run under the held Core lock.
-    /// Payload: [{"webcams": [...]}] — matches Moonraker's _notify_webcams.
+    /// Uses emitLocked; handlers run under the held Core lock.
+    /// Payload: [{"webcams": [...]}]; matches Moonraker's _notify_webcams.
     fn emitWebcamsChanged(self: *WebcamCtx, arena: std.mem.Allocator) void {
         const io = self.io orelse return;
         const list = self.listJson(arena) catch |err| {
@@ -403,7 +403,7 @@ pub const WebcamCtx = struct {
         defer arena.deinit();
         const a = arena.allocator();
         _ = self.store.deleteItem(a, ns, uid) catch |err| switch (err) {
-            error.KeyNotFound => {}, // idempotent delete — nothing persisted
+            error.KeyNotFound => {}, // idempotent delete; nothing persisted
             else => std.log.warn("failed to delete webcam '{s}' from store: {}, may reappear on restart", .{ uid, err }),
         };
     }
@@ -985,14 +985,14 @@ fn updateCamFromParams(c: *WebcamCtx, cam: *Webcam, params: std.json.Value) !voi
 pub fn registerWebcam(reg: *Registry, ctx: *WebcamCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    // GET /server/webcams/list — single verb → "server.webcams.list"
+    // GET /server/webcams/list: single verb → "server.webcams.list"
     try reg.registerEndpoint(
         .{ .path = "/server/webcams/list", .methods = &.{.GET} },
         c,
         handleWebcamList,
     );
 
-    // /server/webcams/item — Moonraker verb-prefixes the trio:
+    // /server/webcams/item: Moonraker verb-prefixes the trio:
     // server.webcams.get_item / post_item / delete_item (Mainsail/Fluidd call
     // post_item + delete_item over WS to save/remove webcams). multi_verb on each.
     try reg.registerEndpoint(
@@ -1011,7 +1011,7 @@ pub fn registerWebcam(reg: *Registry, ctx: *WebcamCtx) !void {
         handleWebcamDelete,
     );
 
-    // POST /server/webcams/test — single verb → "server.webcams.test"
+    // POST /server/webcams/test: single verb → "server.webcams.test"
     try reg.registerEndpoint(
         .{ .path = "/server/webcams/test", .methods = &.{.POST} },
         c,

@@ -214,7 +214,7 @@ def test_current_notes_commit_count_matches_history() -> None:
     claimed = int(match.group(1))
     assert count - claimed in (0, 1), (
         f"notes claim {claimed} commits since {previous}, "
-        f"history has {count} — refresh the count (and notes) before tagging"
+        f"history has {count}; refresh the count (and notes) before tagging"
     )
 
 

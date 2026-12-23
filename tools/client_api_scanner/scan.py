@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Client API scanner — extract every Moonraker JSON-RPC method a UI calls,
+"""Client API scanner: extract every Moonraker JSON-RPC method a UI calls,
 straight from its source, for any of the reference clients:
 
     Mainsail, Fluidd            TypeScript / Vue   Vue.$socket.emit('m', ...)
@@ -12,9 +12,9 @@ phobos is a drop-in Moonraker backend, so these clients are extra sources of
 truth for the API surface (alongside vendored Moonraker): a method a client calls
 that phobos does not register breaks that client. This tool produces a
 deterministic, diffable JSON artifact of those calls so a client version bump is a
-reviewable diff — the same idea as tools/api_scanner for Moonraker.
+reviewable diff, the same idea as tools/api_scanner for Moonraker.
 
-Parsing is tree-sitter — tree-sitter-typescript / -python / -cpp, no regex over
+Parsing is tree-sitter (tree-sitter-typescript / -python / -cpp), no regex over
 source. For each language we look for calls whose callee is a known "send" method
 and take the method-name string literal at that callee's known argument index.
 
@@ -62,7 +62,7 @@ def _build_specs():
     # Every grammar in pyproject.toml [dependency-groups] is load-bearing:
     # a missing or ABI-incompatible grammar must fail loudly, not silently
     # drop a client's language and emit a partial method list with exit 0.
-    # (Was: bare `except Exception: pass` per spec — a broken tree-sitter
+    # (Was: bare `except Exception: pass` per spec; a broken tree-sitter
     # pin/update made scan.py produce empty .cpp/.py/.ts results that the
     # coverage matrix would happily record as "client calls nothing".)
     specs = []
@@ -146,7 +146,7 @@ def _scan(spec, code, base_line, file_rel, out):
                     method = _string_value(args[idx], spec.str_types, spec.str_child)
                     # Require a well-formed dotted method in a known namespace.
                     # Skip concatenation bases like "machine.update." (trailing or
-                    # empty segment) — those are <prefix> + dynamic, not a method.
+                    # empty segment); those are <prefix> + dynamic, not a method.
                     parts = method.split(".") if method else []
                     if (len(parts) >= 2 and parts[0] in RPC_PREFIXES and all(parts)):
                         out.append({"method": method, "file": file_rel, "line": base_line + node.start_point[0]})

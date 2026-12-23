@@ -1,4 +1,4 @@
-//! server.analysis.* API component — Moonraker-compatible GCode analysis.
+//! server.analysis.* API component: Moonraker-compatible GCode analysis.
 //!
 //! Matches the endpoints registered in
 //! `vendor/moonraker/moonraker/components/analysis.py` (GcodeAnalysis):

@@ -11,7 +11,7 @@ Usage:
   uv run --locked python conformance/capture.py
 
 The script starts Moonraker as a subprocess, waits for it to become ready, then
-runs the request sequence.  It does NOT import any Moonraker code — it is a
+runs the request sequence.  It does NOT import any Moonraker code; it is a
 pure black-box client, so the capture is independent of Moonraker internals.
 """
 

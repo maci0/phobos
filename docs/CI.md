@@ -40,7 +40,7 @@ printer credentials and does not deploy to a printer.
 Daemon tests start at checkout (they read no `checks` output); profile builds
 wait only for a seconds-long `profiles` job that lists `scripts/build-release.sh`'s
 static profile array. Packaging needs `[checks, tests, build, native-smoke]`,
-so a failed check still blocks the bundle and publication — it only stops
+so a failed check still blocks the bundle and publication; it only stops
 delaying the test/build matrices behind the full `check.sh` run.
 
 The workflow actions are pinned to full commits. Ordinary jobs have read-only

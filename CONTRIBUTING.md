@@ -16,13 +16,13 @@ System packages needed only by tests (CI installs the same set, pinned to
 exact Ubuntu versions in `.github/workflows/ci.yml`; `scripts/check.sh` and
 `scripts/test.sh` gate on them the same way they gate on Zig/uv):
 
-- `openssl` (3.0.13) and `socat` (1.8.0.0) — TLS test peers for the
+- `openssl` (3.0.13) and `socat` (1.8.0.0): TLS test peers for the
   MQTT/WebSocket client tests. Without them those tests skip; CI does not.
-- `ffmpeg` (6.1.1) — exercised by the timelapse encode/decode fixture.
+- `ffmpeg` (6.1.1): exercised by the timelapse encode/decode fixture.
   Without it that fixture skips; CI does not.
-- `shellcheck` (0.9.0), `ripgrep` (14.1.0) and `jq` (1.7) — only for
+- `shellcheck` (0.9.0), `ripgrep` (14.1.0) and `jq` (1.7): only for
   `scripts/check.sh`.
-- `vegeta` (pinned) — for the perf-harness loadtest test; `scripts/check.sh`
+- `vegeta` (pinned): for the perf-harness loadtest test; `scripts/check.sh`
   fetches it into `.scratch/toolchains/vegeta` when missing, as CI does.
 
 Do not run a plain glibc `zig build`: the build defaults to musl (see
@@ -103,7 +103,7 @@ uv run --locked python -m pytest tools/api_scanner/tests/test_cli.py -k <text> -
 Files under `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig`, `src/store/sqlite_store.zig`, and files that transitively import them (e.g. `src/config/backend.zig` via `../util/unicode_case.zig`), use `../`
 imports and only build via `zig build test` (module root `src/main.zig`); use
 `-Dtest-filter` for those instead of a single-file run. Single-file `zig test` works only when transitive imports contain no `../`. The standalone test
-binary does not accept `--test-filter` — filter at build time with
+binary does not accept `--test-filter`; filter at build time with
 `-Dtest-filter`.
 
 ## 4. Before pushing: everything CI will check

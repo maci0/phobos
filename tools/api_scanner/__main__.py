@@ -108,7 +108,7 @@ def cmd_table(args: argparse.Namespace) -> int:
             current = fh.read()
         if current != rendered:
             sys.stderr.write(
-                f"{args.output} is stale — regenerate with "
+                f"{args.output} is stale; regenerate with "
                 f"`python3 -m api_scanner table --phobos <dump> --output {args.output}`\n"
             )
             return 1

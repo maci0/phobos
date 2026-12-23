@@ -2,8 +2,8 @@
 """Render the API coverage heatmap (docs/api/COVERAGE_HEATMAP.md) as a PNG.
 
 Parses the per-component table out of the Markdown (the maintained source of
-truth) and draws a Surface / Depth / Combined heatmap — green = complete, red =
-missing — with the coverage fractions annotated. Pure matplotlib; no seaborn.
+truth) and draws a Surface / Depth / Combined heatmap (green = complete, red =
+missing) with the coverage fractions annotated. Pure matplotlib; no seaborn.
 
 Usage:
     uv run --locked python tools/heatmap_png.py [docs/api/COVERAGE_HEATMAP.md] [docs/api/coverage_heatmap.png]

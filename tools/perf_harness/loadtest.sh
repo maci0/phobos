@@ -19,7 +19,7 @@ esac
 # Visible sign beside the figures: persist the label in the run dir so a
 # later reader sees which mode was claimed without scrolling the log.
 # (TARGET is host:port or host only; the label is the operator's claim,
-# the warning above is the check — this script builds nothing to verify.)
+# the warning above is the check; this script builds nothing to verify.)
 new_run load
 printf 'target: %s\nlabel: %s\nrate: %s\nduration: %s\n' "$TARGET" "$LABEL" "$RATE" "$DURATION" > "$PERF_RUN/label.txt"
 sed "s#TARGET#$TARGET#g" tools/perf_harness/targets.txt |

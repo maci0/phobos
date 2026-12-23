@@ -31,7 +31,7 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
 # Preflight uv (used by bench_local/profile/measure-memory for the stub
 # and report): name a missing uv here instead of a bare "uv: command
-# not found" after the timed build. Wrong version only warns — these
+# not found" after the timed build. Wrong version only warns; these
 # scripts measure, they do not gate (scripts/check.sh pins uv hard).
 # shellcheck disable=SC2016 # literal $(...) instruction for the user, not an expansion here
 command -v uv >/dev/null 2>&1 || { echo 'common.sh: uv not found. Fetch the pinned uv into this checkout: export PATH="$(scripts/setup-ci-uv.sh):$PATH" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)' >&2; exit 1; }

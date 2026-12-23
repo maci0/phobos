@@ -1,4 +1,4 @@
-//! machine.update.* (update_manager) API component — Moonraker-compatible
+//! machine.update.* (update_manager) API component: Moonraker-compatible
 //! software update endpoints.
 //!
 //! Mirrors the endpoints registered in
@@ -982,7 +982,7 @@ fn emitRefreshed(ctx: *UpdateCtx, alloc: std.mem.Allocator, payload: std.json.Va
 
 /// Build the `notify_update_response` notification object (CommandHelper
 /// notification shape): `{ message, application, proc_id, complete }`. proc_id
-/// mirrors Moonraker's `id(web_request)` — a stable per-request integer; phobos
+/// mirrors Moonraker's `id(web_request)`; a stable per-request integer; phobos
 /// uses a monotonic counter.
 fn buildResponseNotification(
     alloc: std.mem.Allocator,
@@ -2491,7 +2491,7 @@ test "handleRollback: known source ok; unknown NotFound; non-git InvalidParams" 
     try testing.expectEqualStrings("ok", (try handleRollback(@ptrCast(&ctx), try objParams(a, "{\"name\":\"moonraker\"}"), a)).string);
     try testing.expectError(error.NotFound, handleRollback(@ptrCast(&ctx), try objParams(a, "{\"name\":\"ghost\"}"), a));
     try testing.expectError(error.InvalidParams, handleRollback(@ptrCast(&ctx), .null, a));
-    // system is not a git repo — rollback must reject.
+    // system is not a git repo; rollback must reject.
     try testing.expectError(error.InvalidParams, handleRollback(@ptrCast(&ctx), try objParams(a, "{\"name\":\"system\"}"), a));
 }
 

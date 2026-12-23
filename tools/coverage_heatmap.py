@@ -16,7 +16,7 @@ from typing import Any
 # These reflect how much of the component's internals are actually implemented,
 # not just the API surface shapes.
 DEPTH_SCORES: dict[str, float] = {
-    # Fully implemented — real internals, production-ready
+    # Fully implemented: real internals, production-ready
     "authorization": 0.95,
     "database": 0.95,
     "data_store": 0.95,
@@ -30,16 +30,16 @@ DEPTH_SCORES: dict[str, float] = {
     "application": 0.95,
     "loghelper": 0.95,
     "zeroconf": 0.95,
-    # Mostly complete — minor depth remaining
+    # Mostly complete: minor depth remaining
     "file_manager": 0.85,   # correct shapes + path safety; deep gcode parsing partial
     "history": 0.85,        # correct shapes + notify; live Klippy job tracking remaining
     "announcements": 0.80,  # correct shapes + notify; RSS fetch stubbed
     "webcam": 0.80,         # correct shapes + notify; real webcam control stubbed
-    # Klippy bridge — connection/handshake/printer proxy done; status processing remaining
+    # Klippy bridge: connection/handshake/printer proxy done; status processing remaining
     "job_queue": 0.70,      # correct shapes + notify; print dispatch remaining
     "klippy_connection": 0.65,
     "klippy_apis": 0.65,
-    # Surface only — correct shapes, stubbed internals
+    # Surface only: correct shapes, stubbed internals
     "machine": 0.30,        # real /proc /sys parsers; reboot/shutdown stubbed
     "update_manager": 0.25, # correct shapes + notify; git/pip/apt stubbed
     "power": 0.25,          # state tracked; GPIO stubbed

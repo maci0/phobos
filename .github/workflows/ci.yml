@@ -20,7 +20,7 @@ env:
 
 # One group per ref: a PR run (refs/pull/N/merge) and the main push
 # run for the same tree use different refs, so neither cancels the
-# other — the same commit can be gated twice (PR, then main). That
+# other; the same commit can be gated twice (PR, then main). That
 # duplication is the cost of branch protection on both; superseded
 # runs of the same ref are cancelled instead.
 concurrency:
@@ -157,7 +157,7 @@ jobs:
             # line. Any skip fails here: this leg is the only leg that
             # runs the lanes at shipped width, so a skip here (e.g. a
             # test gating on SIMD width) would mean that width ran
-            # nowhere — the same fail-closed rule test.sh applies to
+            # nowhere; the same fail-closed rule test.sh applies to
             # the full suite. Skipped-test names print before failing.
             lane_ran=$(grep -Ec '^[0-9]+/[0-9]+ ' "$lane_log" || true)
             lane_skips=$(grep -c 'SKIP ' "$lane_log" || true)
@@ -207,8 +207,8 @@ jobs:
       # line or stands alone after that test's log lines; every number
       # 1..total must be accounted for exactly once, or the step fails
       # closed. The row count is then checked against the summary's
-      # passed+skipped+failed, so a test missing from every row — or a
-      # summary the rows cannot reproduce — cannot upload a clean
+      # passed+skipped+failed, so a test missing from every row, or a
+      # summary the rows cannot reproduce, cannot upload a clean
       # looking verdict. Runs always() so a failed suite still uploads
       # its evidence; the step fails the job only on an unparseable
       # log, which a failed suite's log is not (its tests are still
@@ -301,7 +301,7 @@ jobs:
           retention-days: 14
 
   # `build` needs only the static profile list, which is the PROFILES array
-  # in scripts/build-release.sh — not check.sh's verdict. Hardcoding the
+  # in scripts/build-release.sh, not check.sh's verdict. Hardcoding the
   # matrix here would drift from that array, so a tiny `profiles` job
   # (seconds: checkout + --list) supplies it instead of the slowest job.
   profiles:
@@ -325,7 +325,7 @@ jobs:
           # a valid matrix.
           list_output=$(scripts/build-release.sh --list)
           # Pure-bash JSON: profile names are fixed identifiers ([a-z0-9-])
-          # from build-release.sh, so no jq — undeclared on this runner —
+          # from build-release.sh, so no jq, undeclared on this runner,
           # and no escaping needed. Output matches jq's compact form.
           profiles_json='['
           first=1
@@ -391,7 +391,7 @@ jobs:
       # before it cats the log and exits non-zero). Without it the
       # default success-only upload is skipped and the only copy of
       # the compiler error is the ephemeral job log.
-      # if-no-files-found: error, not ignore — build-release.sh always
+      # if-no-files-found: error, not ignore; build-release.sh always
       # creates profiles/<profile>/build.log on a build (mkdir -p before
       # the zig build), so a missing log means the step never ran or the
       # output dir moved; `ignore` would upload nothing and look like a
@@ -509,7 +509,7 @@ jobs:
       # GitHub-native SLSA provenance for the bundle assets, generated
       # BEFORE the draft is published: an attest failure then leaves
       # an unpublished draft, never a live release with no provenance
-      # and no rerun path — create fails on an existing release, so a
+      # and no rerun path; create fails on an existing release, so a
       # post-publish attest failure could not be retried without
       # manually deleting a published release. The failure-only cleanup
       # step below deletes only a still-draft release for this tag, so
@@ -546,7 +546,7 @@ jobs:
       # step runs only on job failure or cancellation (a timeout or a
       # manual cancel also strands the draft, and failure() is false
       # for a cancelled job), and it deletes only when gh reports this
-      # tag's release is still a draft — a published release (publish
+      # tag's release is still a draft; a published release (publish
       # step succeeded, later failure) is left alone. A missing release
       # (create never ran) is a no-op. --cleanup-tag is never passed:
       # the annotated tag itself must survive.

@@ -79,7 +79,7 @@ stop_child "$SERVER_PID"
 # without --locked/--with-file, bare `uv run` resolves/syncs whatever
 # pyproject/uv.lock it finds (or a default env) with no hash guarantee and
 # may write into the project .venv. MOONRAKER_PYTHON is documented as
-# "an existing Moonraker environment" — use it as-is (like capture.py
+# "an existing Moonraker environment"; use it as-is (like capture.py
 # does for its pinned --with, but here the env is the operator's pinned
 # checkout, so no resolver runs at all). --offline only guarded one
 # resolution path while the cwd project file still drove the other.
