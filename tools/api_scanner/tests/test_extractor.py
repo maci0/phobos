@@ -292,6 +292,18 @@ def test_add_handler_dynamic_path_recorded():
     assert v.router_routes[0].path == DYNAMIC
 
 
+def test_unpacked_router_loop_adds_no_dynamic_route():
+    src = """\
+for (ptrn, hdlr) in (('/a', First), ('/b', Second)):
+    router.add_handler(ptrn, hdlr, None)
+router.add_handler('/c', Third)
+"""
+    v = extract_from_source(src, "components/application.py", source_root=".")
+    assert [(r.path, r.handler) for r in v.router_routes] == [
+        ("/a", "First"), ("/b", "Second"), ("/c", "Third"),
+    ]
+
+
 # --- router_routes (FIX 2: register_websocket_handler) ---------------------
 
 def test_register_websocket_handler_captured():

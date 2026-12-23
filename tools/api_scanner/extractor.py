@@ -393,9 +393,10 @@ class _Visitor:
         self.static_handlers: list[StaticHandler] = []
         self.notifications: list[Notification] = []
         self.router_routes: list[RouterRoute] = []
-        # add_handler Call nodes already unpacked via a for-loop, so the plain
-        # call visit doesn't produce a duplicate <dynamic> entry for them.
-        self._handled_call_ids: set = set()
+        # Node.id of add_handler calls already unpacked via a for-loop, so the
+        # plain call visit doesn't produce a duplicate <dynamic> entry for them.
+        # Python's id() is no substitute: each child access builds a new wrapper.
+        self._handled_call_ids: set[int] = set()
 
     # -- traversal ----------------------------------------------------------
     def visit(self, node: ts.Node) -> None:
@@ -440,7 +441,7 @@ class _Visitor:
         elif attr == "send_notification":
             self._handle_send_notification(node)
         elif attr == "add_handler":
-            if id(node) not in self._handled_call_ids:
+            if node.id not in self._handled_call_ids:
                 self._handle_add_handler(node)
         elif attr == "register_websocket_handler":
             self._handle_websocket_handler(node)
@@ -487,7 +488,7 @@ class _Visitor:
             return
 
         # Mark the inner call as already-handled so the call visit skips it.
-        self._handled_call_ids.add(id(call))
+        self._handled_call_ids.add(call.id)
 
         # Unpack each (path, handler) pair from the tuple literal.
         for pair in pairs:
