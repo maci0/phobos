@@ -570,8 +570,8 @@ pub const App = struct {
     /// Parsed configuration. Null when no file was loaded; owned until deinit.
     cfg: ?*config_helper.ConfigParser = null,
     config_path_owned: ?[]u8 = null,
-    /// Allowed CORS origins from `[authorization] cors_domains`. Each slice + the
-    /// outer array are gpa-owned; freed in deinit. Passed to the HTTP server.
+    /// Allowed CORS origins from `[authorization] cors_domains`, borrowed from `cfg`.
+    /// The array is owned. Passed to the HTTP server.
     cors_domains: [][]const u8 = &.{},
     /// `[server] use_xheaders`, Moonraker default true. Copied onto the HTTP
     /// server in `httpServer`.
@@ -601,8 +601,6 @@ pub const App = struct {
     git_spawn_ctx: ?*anyopaque = null,
     /// Owns `update_ctx.sources` once `sourcesFromConfig` has replaced the defaults.
     update_sources_arena: ?std.heap.ArenaAllocator = null,
-    /// True when `klippy_ctx.uds_path` was duped from config and must be freed.
-    klippy_uds_owned: bool = false,
 
     /// App with an in-memory SQLite database (tests, --dump-api). `data_path`
     /// is as for `initWithStore`.
@@ -1125,13 +1123,7 @@ pub const App = struct {
         } else |err| if (err != error.NoOption) return err;
 
         if (cfg.get("server", "klippy_uds_address")) |uds| {
-            if (uds.len > 0) {
-                if (self.alloc.dupe(u8, uds)) |duped| {
-                    if (self.klippy_uds_owned) self.alloc.free(self.klippy_ctx.uds_path);
-                    self.klippy_ctx.uds_path = duped;
-                    self.klippy_uds_owned = true;
-                } else |_| {}
-            }
+            if (uds.len > 0) self.klippy_ctx.uds_path = uds;
         }
 
         if (cfg.hasSection("td1")) {
@@ -1188,11 +1180,9 @@ pub const App = struct {
         if (cfg.get("authorization", "cors_domains")) |raw| {
             var list: std.ArrayList([]const u8) = .empty;
             var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
-            while (it.next()) |dom| {
-                const d = self.alloc.dupe(u8, dom) catch continue;
-                list.append(self.alloc, d) catch self.alloc.free(d);
-            }
-            self.cors_domains = list.toOwnedSlice(self.alloc) catch &.{};
+            errdefer list.deinit(self.alloc);
+            while (it.next()) |dom| try list.append(self.alloc, dom);
+            self.cors_domains = try list.toOwnedSlice(self.alloc);
         }
 
         // Wire [authorization] security options into the auth context. Without
@@ -1369,11 +1359,8 @@ pub const App = struct {
                 self.octoprint_ctx.webcam_enabled = v;
             } else |err| if (err != error.NoOption) return err;
             if (cfg.get("octoprint_compat", "stream_url")) |url| {
-                if (self.alloc.dupe(u8, url)) |duped| {
-                    if (self.octoprint_ctx.stream_url_owned) self.alloc.free(self.octoprint_ctx.stream_url);
-                    self.octoprint_ctx.stream_url = duped;
-                    self.octoprint_ctx.stream_url_owned = true;
-                } else |_| {}
+                self.octoprint_ctx.stream_url = try self.alloc.dupe(u8, url);
+                self.octoprint_ctx.stream_url_owned = true;
             }
         }
 
@@ -1777,7 +1764,6 @@ pub const App = struct {
         self.printer_ctx.deinit(self.alloc);
         self.alloc.destroy(self.printer_ctx);
         self.klippy_ctx.deinit();
-        if (self.klippy_uds_owned) self.alloc.free(self.klippy_ctx.uds_path);
         self.alloc.destroy(self.klippy_ctx);
         self.octoprint_ctx.deinit(self.alloc);
         self.alloc.destroy(self.octoprint_ctx);
@@ -1789,8 +1775,7 @@ pub const App = struct {
         if (self.temp_datadir) std.Io.Dir.cwd().deleteTree(io, self.datadir) catch |err|
             std.log.warn("temp data directory {s} cleanup failed: {s}", .{ self.datadir, @errorName(err) });
         self.alloc.free(self.datadir);
-        for (self.cors_domains) |d| self.alloc.free(d);
-        if (self.cors_domains.len > 0) self.alloc.free(self.cors_domains);
+        self.alloc.free(self.cors_domains);
         self.sensor_ctx.deinit();
         self.alloc.destroy(self.sensor_ctx);
         self.webcam_ctx.deinit();
@@ -4302,7 +4287,7 @@ test "setConfig rejects a partial parse without applying any options" {
     try std.testing.expectError(error.ParseError, app.setConfig(aio, path));
     try std.testing.expect(app.cfg == null);
     try std.testing.expect(app.info.cfg == null);
-    try std.testing.expect(!app.klippy_uds_owned);
+    try std.testing.expectEqualStrings("/tmp/klippy_uds", app.klippy_ctx.uds_path);
     try tmp.dir.writeFile(aio, .{ .sub_path = "bad.conf", .data = "[server]\n" });
     try app.setConfig(aio, path);
     try std.testing.expectError(error.ConfigAlreadyLoaded, app.setConfig(aio, path));
