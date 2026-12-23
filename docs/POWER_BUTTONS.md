@@ -113,6 +113,7 @@ template are sent once per poll.
 The response template must render exactly `on` or `off`, ignoring case.
 
 `[button <name>]` requires `pin` and at least one of `on_press` or `on_release`.
+A button with an invalid option or an unavailable GPIO line is logged and skipped.
 `minimum_event_time` defaults to zero; `debounce_period` defaults to 0.05 seconds
 and must be at least 0.01 seconds. Pins accept `gpiochipN/gpioN`, `gpioN`, or a
 line number, plus `!` inversion and `^`/`~` pull bias. Input uses the Linux GPIO
@@ -125,7 +126,8 @@ Button templates receive `event.elapsed_time`, `event.received_time`,
 `send_notification(aux)` sends `notify_button_event` with the button name, type,
 event fields, and auxiliary value, at most once per rendered template. Events
 that bounce back to the previous state or arrive below `minimum_event_time`
-do not render an action.
+do not render an action. Templates of one button run one at a time; up to 8
+events wait meanwhile. Other buttons are not held back.
 
 ```mermaid
 flowchart TD

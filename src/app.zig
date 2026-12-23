@@ -3388,8 +3388,7 @@ test "setConfig reads GPIO button sections without starting device readers" {
     const button = application.button_ctx.buttons.get("estop").?;
     try std.testing.expectEqual(@as(u32, 1), button.pin.chip);
     try std.testing.expect(button.pin.inverted);
-    try std.testing.expect(button.input == null and button.reader == null);
-    try std.testing.expect(application.button_ctx.worker == null);
+    try std.testing.expect(button.input == null and button.reader == null and button.worker == null);
 }
 
 test "setConfig [wled] builds http and serial transports and rejects bad strips" {
@@ -4875,7 +4874,8 @@ test "daemon component callbacks bind after App reaches its final address" {
     try std.testing.expect(instance.button_ctx.call_method != null);
     try std.testing.expectEqualStrings("off", instance.power_ctx.findDevice("psu").?.state);
     try std.testing.expect(instance.power_ctx.timer_worker == null);
-    try std.testing.expect(instance.button_ctx.worker == null);
+    var buttons = instance.button_ctx.buttons.valueIterator();
+    while (buttons.next()) |button| try std.testing.expect(button.*.worker == null);
     try std.testing.expect(instance.sensor_ctx.sampler_thread == null);
     try std.testing.expect(instance.announcements_ctx.refresh_thread == null);
     try std.testing.expect(instance.announcements_ctx.notification_thread == null);

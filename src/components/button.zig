@@ -11,10 +11,11 @@ const sleep = @import("../util/sleep.zig");
 const json = @import("../json/value.zig");
 const Value = std.json.Value;
 const max_user_data_bytes = 64 * 1024;
-/// Cap on configured buttons. Each live button pins a GPIO input handle
-/// plus a reader future in `start`, so the map must not grow unbounded
-/// from a fat config.
+/// Cap on configured buttons. Each live button pins a GPIO input handle and
+/// two tasks in `start`, so the map must not grow unbounded from a fat config.
 pub const max_buttons: usize = 64;
+/// Debounced events held while a template of the same button still runs.
+const max_pending_events = 8;
 
 pub const Event = struct {
     elapsed_time: f64 = 0,
@@ -36,8 +37,13 @@ pub const Button = struct {
     stable: bool = false,
     debounce_at: ?f64 = null,
     last_event_time: f64 = 0,
+    pending: [max_pending_events]Event = undefined,
+    pending_count: usize = 0,
     input: ?gpio.Input = null,
     reader: ?std.Io.Future(void) = null,
+    /// Set under Core when a debounce period starts.
+    wake: std.Io.Event = .unset,
+    worker: ?std.Io.Future(void) = null,
     owner: *ButtonCtx,
 
     fn deinit(self: *Button, alloc: std.mem.Allocator) void {
@@ -45,6 +51,25 @@ pub const Button = struct {
         if (self.on_release) |*template| template.deinit();
         json.free(alloc, self.user_data);
         alloc.free(self.name);
+    }
+
+    /// Core held: turn an expired debounce period into a pending event.
+    fn settle(self: *Button, now: f64) void {
+        const at = self.debounce_at orelse return;
+        if (now < at) return;
+        self.debounce_at = null;
+        if (self.stable == self.candidate) return;
+        self.stable = self.candidate;
+        const elapsed = @max(0, at - self.last_event_time);
+        self.last_event_time = at;
+        if (elapsed < self.minimum_event_time) return;
+        if ((if (self.stable) self.on_press else self.on_release) == null) return;
+        if (self.pending_count == self.pending.len) {
+            std.log.warn("button '{s}' event dropped, its templates are still running", .{self.name});
+            return;
+        }
+        self.pending[self.pending_count] = .{ .pressed = self.stable, .elapsed_time = elapsed, .received_time = at };
+        self.pending_count += 1;
     }
 };
 
@@ -56,7 +81,6 @@ pub const ButtonCtx = struct {
     gpio_root: []const u8 = "/dev",
     buttons: std.StringHashMap(*Button),
     stopped: std.Io.Event = .unset,
-    worker: ?std.Io.Future(void) = null,
     method_ctx: ?*anyopaque = null,
     /// Called under Core. Blocking methods must release Core themselves.
     call_method: ?*const fn (*anyopaque, []const u8, Value, std.mem.Allocator) anyerror!Value = null,
@@ -76,68 +100,76 @@ pub const ButtonCtx = struct {
         self.buttons.deinit();
     }
 
+    /// A button with an invalid option is logged and skipped, as in button.py.
     pub fn configure(self: *ButtonCtx, cfg: *const Config) !void {
         const sections = try cfg.sectionNames(self.gpa);
         defer self.gpa.free(sections);
         for (sections) |section| {
             if (!std.mem.startsWith(u8, section, "button ")) continue;
-            const name = section["button ".len..];
-            if (name.len == 0 or self.buttons.contains(name)) return error.InvalidButton;
-            if (self.buttons.count() >= max_buttons) return error.InvalidButton;
-            const press = cfg.get(section, "on_press");
-            const release = cfg.get(section, "on_release");
-            if (press == null and release == null) return error.MissingButtonTemplate;
-            const minimum = cfg.getFloat(section, "minimum_event_time") catch |err| if (err == error.NoOption) @as(f64, 0) else return err;
-            const debounce = cfg.getFloat(section, "debounce_period") catch |err| if (err == error.NoOption) @as(f64, 0.05) else return err;
-            if (minimum < 0 or debounce < 0.01) return error.InvalidButton;
-            const pin = try gpio.parsePin(cfg.get(section, "pin") orelse return error.InvalidPin);
-            const button = try self.gpa.create(Button);
-            errdefer self.gpa.destroy(button);
-            button.* = .{ .name = try self.gpa.dupe(u8, name), .pin = pin, .minimum_event_time = minimum, .debounce_period = debounce, .owner = self };
-            errdefer button.deinit(self.gpa);
-            if (press) |source| button.on_press = try templates.Template.init(self.gpa, source);
-            if (release) |source| button.on_release = try templates.Template.init(self.gpa, source);
-            const key = try self.gpa.dupe(u8, name);
-            errdefer self.gpa.free(key);
-            try self.buttons.put(key, button);
+            self.configureButton(cfg, section) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                std.log.warn("failed to load button [{s}]: {}", .{ section, err });
+            };
         }
     }
 
+    fn configureButton(self: *ButtonCtx, cfg: *const Config, section: []const u8) !void {
+        const name = section["button ".len..];
+        if (name.len == 0 or self.buttons.contains(name)) return error.InvalidButton;
+        if (self.buttons.count() >= max_buttons) return error.InvalidButton;
+        const press = cfg.get(section, "on_press");
+        const release = cfg.get(section, "on_release");
+        if (press == null and release == null) return error.MissingButtonTemplate;
+        const minimum = cfg.getFloat(section, "minimum_event_time") catch |err| if (err == error.NoOption) @as(f64, 0) else return err;
+        const debounce = cfg.getFloat(section, "debounce_period") catch |err| if (err == error.NoOption) @as(f64, 0.05) else return err;
+        if (minimum < 0 or debounce < 0.01) return error.InvalidButton;
+        const pin = try gpio.parsePin(cfg.get(section, "pin") orelse return error.InvalidPin);
+        const button = try self.gpa.create(Button);
+        errdefer self.gpa.destroy(button);
+        button.* = .{ .name = try self.gpa.dupe(u8, name), .pin = pin, .minimum_event_time = minimum, .debounce_period = debounce, .owner = self };
+        errdefer button.deinit(self.gpa);
+        if (press) |source| button.on_press = try templates.Template.init(self.gpa, source);
+        if (release) |source| button.on_release = try templates.Template.init(self.gpa, source);
+        const key = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(key);
+        try self.buttons.put(key, button);
+    }
+
     /// Explicit daemon startup; tests ingest fake edges and tick synchronously.
-    pub fn start(self: *ButtonCtx, io: std.Io) !void {
-        if (self.worker != null) return;
+    /// A button whose GPIO line is unavailable stays idle.
+    pub fn start(self: *ButtonCtx, io: std.Io) void {
         self.io = io;
         self.stopped.reset();
-        errdefer self.stop();
         var it = self.buttons.valueIterator();
-        while (it.next()) |item| {
-            const button = item.*;
-            button.input = try gpio.Input.open(io, self.gpio_root, button.pin);
-            self.initialize(button, try button.input.?.value(io), clock.monotonicSeconds(io));
-            button.reader = try io.concurrent(readEdges, .{button});
-        }
-        if (self.buttons.count() != 0) self.worker = try io.concurrent(timerWorker, .{self});
+        while (it.next()) |item| self.startButton(item.*, io) catch |err| {
+            std.log.warn("button '{s}' not started: {}", .{ item.*.name, err });
+            stopButton(item.*, io);
+        };
+    }
+
+    fn startButton(self: *ButtonCtx, button: *Button, io: std.Io) !void {
+        if (button.input != null) return;
+        button.input = try gpio.Input.open(io, self.gpio_root, button.pin);
+        self.initialize(button, try button.input.?.value(io), clock.monotonicSeconds(io));
+        button.worker = try io.concurrent(runTemplates, .{button});
+        button.reader = try io.concurrent(readEdges, .{button});
     }
 
     pub fn stop(self: *ButtonCtx) void {
         const io = self.io orelse return;
         self.stopped.set(io);
-        if (self.worker) |*worker| {
-            _ = worker.cancel(io);
-            self.worker = null;
-        }
         var it = self.buttons.valueIterator();
-        while (it.next()) |item| {
-            const button = item.*;
-            if (button.reader) |*reader| {
-                _ = reader.cancel(io);
-                button.reader = null;
-            }
-            if (button.input) |input| {
-                input.close(io);
-                button.input = null;
-            }
-        }
+        while (it.next()) |item| stopButton(item.*, io);
+    }
+
+    /// Core must be free: a running template may need it to finish.
+    fn stopButton(button: *Button, io: std.Io) void {
+        if (button.reader) |*reader| reader.cancel(io);
+        button.reader = null;
+        if (button.worker) |*worker| worker.cancel(io);
+        button.worker = null;
+        if (button.input) |input| input.close(io);
+        button.input = null;
     }
 
     pub fn initialize(_: *ButtonCtx, button: *Button, pressed: bool, now: f64) void {
@@ -148,11 +180,14 @@ pub const ButtonCtx = struct {
         button.debounce_at = null;
     }
 
-    /// Edge readers call under Core; template execution happens on the timer worker.
+    /// Edge readers call under Core; templates run on the button's own worker.
     pub fn edge(self: *ButtonCtx, name: []const u8, pressed: bool, now: f64) !void {
         const button = self.buttons.get(name) orelse return error.NotFound;
+        // The worker may still be rendering when the last period ends.
+        button.settle(now);
         button.candidate = pressed;
         if (button.debounce_at == null) button.debounce_at = now + button.debounce_period;
+        if (self.io) |io| button.wake.set(io);
     }
 
     pub fn tick(self: *ButtonCtx, now: f64, alloc: std.mem.Allocator) !void {
@@ -169,29 +204,27 @@ pub const ButtonCtx = struct {
         sort_strings.sort(names);
         for (names) |name| {
             const button = self.buttons.get(name).?;
-            if (button.debounce_at) |deadline| {
-                if (now < deadline) continue;
-                button.debounce_at = null;
-                if (button.stable == button.candidate) continue;
-                button.stable = button.candidate;
-                const elapsed = @max(0, now - button.last_event_time);
-                button.last_event_time = now;
-                if (elapsed < button.minimum_event_time) continue;
-                const template = if (button.stable) &(button.on_press orelse continue) else &(button.on_release orelse continue);
-                // render_time is the tick's injected time: substituting the
-                // real clock here makes a seeded tick replay diverge from
-                // its timeline whenever io is wired.
-                button.event = .{ .pressed = button.stable, .elapsed_time = elapsed, .received_time = now, .render_time = now };
-                var vars: std.json.ObjectMap = .empty;
-                try vars.put(alloc, "event", try eventValue(alloc, button.event));
-                var user_data = (try json.deepCopy(alloc, button.user_data)).object;
-                try user_data.put(alloc, "__native", .{ .string = "user_data" });
-                try vars.put(alloc, "user_data", .{ .object = user_data });
-                var rendering = Render{ .ctx = self, .button = button };
-                _ = template.renderText(alloc, vars, .{ .ctx = &rendering, .call = Render.call }) catch |err|
-                    std.log.warn("button '{s}' template failed: {}", .{ button.name, err });
-            }
+            button.settle(now);
+            while (button.pending_count != 0) try self.renderNext(button, now, alloc);
         }
+    }
+
+    /// Core held; a template method may release it. `now` is passed in so a
+    /// seeded tick replay keeps its timeline.
+    fn renderNext(self: *ButtonCtx, button: *Button, now: f64, alloc: std.mem.Allocator) !void {
+        button.event = button.pending[0];
+        button.event.render_time = now;
+        button.pending_count -= 1;
+        @memmove(button.pending[0..button.pending_count], button.pending[1..][0..button.pending_count]);
+        const template = if (button.event.pressed) &button.on_press.? else &button.on_release.?;
+        var vars: std.json.ObjectMap = .empty;
+        try vars.put(alloc, "event", try eventValue(alloc, button.event));
+        var user_data = (try json.deepCopy(alloc, button.user_data)).object;
+        try user_data.put(alloc, "__native", .{ .string = "user_data" });
+        try vars.put(alloc, "user_data", .{ .object = user_data });
+        var rendering = Render{ .ctx = self, .button = button };
+        _ = template.renderText(alloc, vars, .{ .ctx = &rendering, .call = Render.call }) catch |err|
+            std.log.warn("button '{s}' template failed: {}", .{ button.name, err });
     }
 };
 
@@ -272,15 +305,33 @@ fn readEdges(button: *Button) void {
     }
 }
 
-fn timerWorker(ctx: *ButtonCtx) void {
+/// One worker per button, as button.py locks per button: a template waiting on
+/// a long gcode script must not hold back another button's emergency stop.
+fn runTemplates(button: *Button) void {
+    const ctx = button.owner;
     const io = ctx.io orelse return;
-    while (!sleep.untilStopped(io, .fromMilliseconds(10), &ctx.stopped)) {
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-        defer arena.deinit();
+    // A canceled template method consumes the cancellation, hence the flag.
+    while (!ctx.stopped.isSet()) {
+        button.wake.wait(io) catch return;
+        const deadline = blk: {
+            if (ctx.core) |core| core.lock(io);
+            defer if (ctx.core) |core| core.unlock(io);
+            button.wake.reset();
+            break :blk button.debounce_at;
+        };
+        if (deadline) |at| {
+            const seconds = @max(0, at - clock.monotonicSeconds(io));
+            if (sleep.untilStopped(io, .fromNanoseconds(std.math.lossyCast(i96, @ceil(seconds * std.time.ns_per_s))), &ctx.stopped)) return;
+        }
         if (ctx.core) |core| core.lock(io);
         defer if (ctx.core) |core| core.unlock(io);
-        ctx.tick(clock.monotonicSeconds(io), arena.allocator()) catch |err|
-            std.log.warn("button timer failed: {}", .{err});
+        button.settle(@max(clock.monotonicSeconds(io), deadline orelse 0));
+        while (button.pending_count != 0 and !ctx.stopped.isSet()) {
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            ctx.renderNext(button, clock.monotonicSeconds(io), arena.allocator()) catch |err|
+                std.log.warn("button '{s}' event failed: {}", .{ button.name, err });
+        }
     }
 }
 
@@ -337,27 +388,29 @@ test "configure caps buttons at max_buttons" {
         var cfg = Config.init(std.testing.allocator);
         defer cfg.deinit();
         try cfg.parseString(text);
-        if (i < max_buttons) {
-            try ctx.configure(&cfg);
-        } else {
-            try std.testing.expectError(error.InvalidButton, ctx.configure(&cfg));
+        if (i == max_buttons) {
+            var name: [16]u8 = undefined;
+            try std.testing.expectError(error.InvalidButton, ctx.configureButton(&cfg, try std.mem.print(&name, "button b{d}", .{i})));
         }
+        try ctx.configure(&cfg);
     }
     try std.testing.expectEqual(max_buttons, ctx.buttons.count());
 }
 
-test "button config fails on missing templates, invalid pins and invalid timings" {
+test "button config skips only buttons with missing templates, invalid pins and invalid timings" {
     for ([_][]const u8{
-        "[button test]\npin: gpio2\n",
-        "[button test]\npin: invalid\non_press: test\n",
-        "[button test]\npin: gpio2\non_press: test\ndebounce_period: 0.001\n",
+        "[button test]\npin: gpio2\n[button good]\npin: gpio3\non_press: test\n",
+        "[button test]\npin: invalid\non_press: test\n[button good]\npin: gpio3\non_press: test\n",
+        "[button test]\npin: gpio2\non_press: test\ndebounce_period: 0.001\n[button good]\npin: gpio3\non_press: test\n",
     }) |source| {
         var cfg = Config.init(std.testing.allocator);
         defer cfg.deinit();
         try cfg.parseString(source);
         var ctx = ButtonCtx.init(std.testing.allocator, null);
         defer ctx.deinit();
-        if (ctx.configure(&cfg)) |_| return error.TestUnexpectedResult else |_| {}
+        if (ctx.configureButton(&cfg, "button test")) |_| return error.TestUnexpectedResult else |_| {}
+        try ctx.configure(&cfg);
+        try std.testing.expect(ctx.buttons.get("test") == null and ctx.buttons.get("good") != null);
     }
 }
 
@@ -405,7 +458,65 @@ test "button reader consumes a fake GPIO edge and joins before closing its input
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     ctx.gpio_root = root;
-    try std.testing.expectError(error.FileNotFound, ctx.start(io));
+    try std.testing.expectError(error.FileNotFound, ctx.startButton(button, io));
+    ctx.start(io);
+    try std.testing.expect(button.input == null and button.reader == null and button.worker == null);
+}
+
+test "a button waiting on its method does not delay another button" {
+    const io = std.testing.io;
+    const Calls = struct {
+        core: Core = .init(),
+        slow_started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        stopped: std.Io.Event = .unset,
+        repeats: usize = 0,
+        fn call(raw: *anyopaque, method: []const u8, _: Value, _: std.mem.Allocator) !Value {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, method, "estop")) {
+                self.stopped.set(std.testing.io);
+                return .null;
+            }
+            self.repeats += 1;
+            self.core.unlock(std.testing.io);
+            defer self.core.lock(std.testing.io);
+            self.slow_started.set(std.testing.io);
+            try self.release.wait(std.testing.io);
+            return .null;
+        }
+    };
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[button heat]\npin: gpio2\ndebounce_period: 0.01\non_press: {% do call_method('slow') %}\non_release: {% do call_method('slow') %}\n[button estop]\npin: gpio3\ndebounce_period: 0.01\non_press: {% do call_method('estop') %}\n");
+    var ctx = ButtonCtx.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.configure(&cfg);
+    var calls: Calls = .{};
+    ctx.io = io;
+    ctx.core = &calls.core;
+    ctx.method_ctx = &calls;
+    ctx.call_method = Calls.call;
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+    var it = ctx.buttons.valueIterator();
+    while (it.next()) |item| item.*.worker = try io.concurrent(runTemplates, .{item.*});
+    const press = struct {
+        fn at(context: *ButtonCtx, name: []const u8, pressed: bool) !void {
+            try context.edge(name, pressed, clock.monotonicSeconds(std.testing.io));
+        }
+    }.at;
+    try calls.core.run(io, press, .{ &ctx, "heat", true });
+    try calls.slow_started.waitTimeout(io, timeout);
+    try calls.core.run(io, press, .{ &ctx, "estop", true });
+    try calls.stopped.waitTimeout(io, timeout);
+    // A release and a new press during the first template are both kept.
+    const button = ctx.buttons.get("heat").?;
+    const now = clock.monotonicSeconds(io);
+    try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "heat", false, now });
+    try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "heat", true, now + 1 });
+    try std.testing.expectEqual(@as(usize, 1), button.pending_count);
+    try std.testing.expectApproxEqAbs(now + 0.01, button.pending[0].received_time, 1e-6);
+    ctx.stop();
+    try std.testing.expectEqual(@as(usize, 1), calls.repeats);
 }
 
 test "button notification reaches a socket once with event fields and auxiliary data" {
@@ -476,6 +587,7 @@ test "fuzz button edge timing and templates stay bounded" {
             for (0..16) |index| {
                 now += @as(f64, @floatFromInt(smith.valueRangeAtMostWithHash(u8, 0, 100, @intCast(index)))) / 100;
                 try ctx.edge("test", index % 2 == 0, now);
+                try std.testing.expect(ctx.buttons.get("test").?.pending_count <= max_pending_events);
                 try ctx.tick(now + 0.1, arena.allocator());
             }
         }
