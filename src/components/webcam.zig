@@ -352,6 +352,15 @@ pub const WebcamCtx = struct {
             const uid = entry.uid;
             const cam_data = entry.data;
             if (cam_data != .object) continue;
+            const name = cam_data.object.get("name") orelse .null;
+            if (name != .string) {
+                std.log.warn("skipping persisted webcam '{s}' without a name", .{uid});
+                continue;
+            }
+            if (self.findByName(name.string) != null) {
+                std.log.warn("skipping persisted webcam '{s}': the name '{s}' is already used", .{ uid, name.string });
+                continue;
+            }
 
             var cam = fromDbValue(self.gpa, uid, cam_data.object) catch |err| {
                 std.log.warn("skipping persisted webcam '{s}' with unreadable record: {s}", .{ uid, @errorName(err) });
@@ -548,9 +557,11 @@ fn toDbValue(alloc: std.mem.Allocator, cam: *const Webcam) !std.json.Value {
 }
 
 /// Parse a Webcam from its DB representation (from_database equivalent).
+/// The caller has checked that "name" is a string. Older frontends stored the
+/// rotation as "rotate".
 fn fromDbValue(alloc: std.mem.Allocator, uid: []const u8, obj: std.json.ObjectMap) !Webcam {
     return (Webcam{
-        .name = strField(obj, "name", ""),
+        .name = obj.get("name").?.string,
         .enabled = boolField(obj, "enabled", true),
         .icon = strField(obj, "icon", "mdiWebcam"),
         .aspect_ratio = strField(obj, "aspectRatio", "4:3"),
@@ -562,7 +573,7 @@ fn fromDbValue(alloc: std.mem.Allocator, uid: []const u8, obj: std.json.ObjectMa
         .snapshot_url = strField(obj, "urlSnapshot", ""),
         .flip_horizontal = boolField(obj, "flipX", false),
         .flip_vertical = boolField(obj, "flipY", false),
-        .rotation = intField(obj, "rotation", 0),
+        .rotation = intField(obj, "rotation", intField(obj, "rotate", 0)),
         .source = "database",
         .extra_data = if (obj.get("extra_data")) |v| if (v == .object) v.object else .empty else .empty,
         .uid = uid,
@@ -1732,15 +1743,23 @@ test "loadFromStore: skips persisted webcams creation would reject" {
     const good = try mkParams(a, "{\"name\":\"good\",\"urlStream\":\"/a\",\"rotation\":90}");
     const bad_rot = try mkParams(a, "{\"name\":\"badrot\",\"urlStream\":\"/b\",\"rotation\":45}");
     const bad_ratio = try mkParams(a, "{\"name\":\"badratio\",\"urlStream\":\"/c\",\"aspectRatio\":\"bogus\"}");
+    const unnamed = try mkParams(a, "{\"urlStream\":\"/d\"}");
+    const duplicate = try mkParams(a, "{\"name\":\"good\",\"urlStream\":\"/e\"}");
+    const legacy = try mkParams(a, "{\"name\":\"legacy\",\"urlStream\":\"/f\",\"rotate\":180}");
     try db.dataStore().insertItem(a, "webcams", "uid-good", good);
     try db.dataStore().insertItem(a, "webcams", "uid-badrot", bad_rot);
     try db.dataStore().insertItem(a, "webcams", "uid-badratio", bad_ratio);
+    try db.dataStore().insertItem(a, "webcams", "uid-unnamed", unnamed);
+    try db.dataStore().insertItem(a, "webcams", "uid-good2", duplicate);
+    try db.dataStore().insertItem(a, "webcams", "uid-legacy", legacy);
     var nb: NullBus = undefined;
     nb.init(a);
     var ctx = try WebcamCtx.init(testing.allocator, std.testing.io, db.dataStore(), &nb.bus);
     defer ctx.deinit();
-    try testing.expectEqual(@as(usize, 1), ctx.order.items.len);
+    try testing.expectEqual(@as(usize, 2), ctx.order.items.len);
+    try testing.expectEqual(@as(i64, 180), ctx.findByName("legacy").?.rotation);
     const cam = ctx.findByName("good").?;
+    try testing.expectEqualStrings("/a", cam.stream_url);
     try testing.expectEqual(@as(i64, 90), cam.rotation);
     try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badrot"));
     try testing.expectEqual(@as(?*Webcam, null), ctx.findByName("badratio"));
