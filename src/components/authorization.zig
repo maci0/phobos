@@ -102,21 +102,9 @@ pub fn isReservedUser(name: []const u8) bool {
     return std.mem.eql(u8, name, api_user) or std.mem.eql(u8, name, trusted_user);
 }
 
-/// DataStore keys use dots for paths, so each username must be one record key.
-/// Also rejects what cannot round-trip as identity: NUL/control characters
-/// (truncated at C boundaries in the store/JWT layers), '/' and '\\' (path
-/// separators), invalid UTF-8 (JSON/DataStore text is UTF-8; a raw 0xFF byte
-/// would be stored but never match a JSON-decoded login), and non-ASCII
-/// controls/format characters (C1 controls incl. NEL U+0085, bidi overrides
-/// and isolates, zero-width joiner/space, BOM, word joiner): a byte check
-/// (`< 0x20`) misses every multi-byte control, and such characters in an
-/// identity string change how the name renders without changing its bytes,
-/// so two visually identical/different-looking names can collide or spoof.
-/// Load-time form (existing Moonraker-created rows): only the structural
-/// checks whose violation means the stored key can never round-trip.
-/// Format/control characters already present in a stored name are loaded
-/// as-is — rejecting them here would brick that account at startup; the
-/// strict form below governs newly created/updated names instead.
+/// Names that can round-trip as one record key and identity: DataStore keys
+/// use dots for paths, the store and JWT layers cut at NUL, and JSON text is
+/// UTF-8. Applies to accounts that already exist, Moonraker's included.
 fn validateStoredUsername(name: []const u8) error{InvalidParams}!void {
     if (name.len == 0 or std.mem.findScalar(u8, name, '.') != null) return error.InvalidParams;
     if (!std.unicode.utf8ValidateSlice(name)) return error.InvalidParams;
@@ -124,6 +112,8 @@ fn validateStoredUsername(name: []const u8) error{InvalidParams}!void {
     for (name) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidParams;
 }
 
+/// Names a new account may take: also no C1 control or format character (bidi
+/// overrides, zero-width characters), which would let two accounts look alike.
 fn validateUsername(name: []const u8) error{InvalidParams}!void {
     try validateStoredUsername(name);
     var it = std.unicode.Utf8View.initUnchecked(name).iterator();
@@ -957,7 +947,7 @@ pub const AuthCtx = struct {
 
     /// Allocate and persist the complete replacement before changing live credentials.
     fn putUser(self: *AuthCtx, template: User) !void {
-        try validateUsername(template.username);
+        try validateStoredUsername(template.username);
         const key = try self.gpa.dupe(u8, template.username);
         errdefer self.gpa.free(key);
         var owned = try template.dupeValues(self.gpa, key);
@@ -1211,7 +1201,7 @@ fn loginOrCreate(
     new_user: bool,
 ) anyerror!std.json.Value {
     const username = webreq.required([]const u8, params, "username") catch return error.InvalidParams;
-    try validateUsername(username);
+    try if (new_user) validateUsername(username) else validateStoredUsername(username);
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const source_in = (try webreq.optional([]const u8, params, "source")) orelse c.default_source;
     // Moonraker compares source.lower() (full Unicode, no truncation):
@@ -2198,6 +2188,23 @@ test "fuzz auth creation rejects unrepresentable usernames before persistence" {
             try testing.expectEqual(@as(usize, 1), mem.writes);
         }
     }.run, .{});
+}
+
+test "an account stored by Moonraker with a format character in its name can log in" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const salt: [32]u8 = @splat(7);
+    const stored: User = .{ .username = "a\u{200d}b", .password = &hashPassword("pw", &salt), .salt = &std.fmt.bytesToHex(salt, .lower) };
+    try mem.dataStore().insertItem(a, user_namespace, stored.username, try stored.toDbValue(a));
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    const params = try mkParams(a, "{\"username\":\"a\\u200db\",\"password\":\"pw\"}");
+    const result = try handleLogin(@ptrCast(&ctx), params, a);
+    try testing.expectEqualStrings("a\u{200d}b", result.object.get("username").?.string);
+    try testing.expectError(error.InvalidParams, loginOrCreate(&ctx, params, a, true));
 }
 
 test "validateUsername rejects separators, controls and invalid UTF-8, accepts non-ASCII" {
