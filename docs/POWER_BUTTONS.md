@@ -106,8 +106,12 @@ Generic HTTP power devices can use `request_template` and `response_template`
 with the bounded template engine. Context variables are `command`, `urls`, and
 `http_request`. Request methods are `send`, `last_response`, `set_method`,
 `set_url`, `set_body`, `add_header`, `set_headers`, and `reset`. `send` accepts
-`method`, `url`, and `body` keyword overrides. Responses expose `json()`, `text`,
-`content`, `status_code`, and `url`. `async_sleep(seconds)` is available. On and
+`method`, `url`, `body` and `headers` keyword overrides for that one request. A
+list or object as body is sent as JSON with its content type. Responses expose
+`json()`, `text`, `content`, `status_code`, `url`, `has_error()` and
+`raise_for_status()`, but not Moonraker's `headers` and `final_url`. A failed
+request does not end the request template: the device fails if the last response
+is an error when the template ends. `async_sleep(seconds)` is available. On and
 off requests and template requests have up to three attempts, a one-second retry pause, a 20-second deadline per
 attempt, a 4096-byte response limit, and 64 KiB for template request settings.
 Retries never re-send a non-idempotent method (such as POST/PATCH) when the

@@ -166,11 +166,14 @@ pub fn deviceRequestRateLimit(gpa: std.mem.Allocator, io: std.Io, url: []const u
     return deviceRequestHeadersRate(gpa, io, .GET, url, null, &.{}, timeout, body, null, rate_out);
 }
 
-pub fn deviceRequestHeaders(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, status_out: ?*std.http.Status) ![]u8 {
-    return deviceRequestHeadersRate(gpa, io, method, url, payload, headers, timeout, body, status_out, null);
+/// The device's answer, kept also when its status makes the request an error.
+pub const Reply = struct { status: std.http.Status, body: []const u8 };
+
+pub fn deviceRequestHeaders(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, reply_out: ?*Reply) ![]u8 {
+    return deviceRequestHeadersRate(gpa, io, method, url, payload, headers, timeout, body, reply_out, null);
 }
 
-fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, status_out: ?*std.http.Status, rate_out: ?*http_get.RateLimit) ![]u8 {
+fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, reply_out: ?*Reply, rate_out: ?*http_get.RateLimit) ![]u8 {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     var writer: std.Io.Writer = .fixed(body);
@@ -190,7 +193,7 @@ fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http
         },
         .fetched => |result| {
             const status = try result;
-            if (status_out) |out| out.* = status;
+            if (reply_out) |out| out.* = .{ .status = status, .body = writer.buffered() };
             if (status.class() != .success) {
                 // 4xx is a final verdict rendered before the effect (bad
                 // request / auth / not found): re-sending cannot double-apply.
@@ -207,15 +210,15 @@ fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http
 
 /// Up to three attempts of `http_timeout` each, one second apart. A request
 /// that a retry could deliver twice is sent once (`genericRequestRetryable`).
-pub fn requestWithRetry(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, body: []u8, status: ?*std.http.Status) ![]u8 {
+pub fn requestWithRetry(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, body: []u8, reply: ?*Reply) ![]u8 {
     for (1..generic_request_attempts) |_| {
-        return deviceRequestHeaders(gpa, io, method, url, payload, headers, http_timeout, body, status) catch |err| {
+        return deviceRequestHeaders(gpa, io, method, url, payload, headers, http_timeout, body, reply) catch |err| {
             if (!genericRequestRetryable(method, err)) return err;
             try io.sleep(generic_retry_pause, .awake);
             continue;
         };
     }
-    return deviceRequestHeaders(gpa, io, method, url, payload, headers, http_timeout, body, status);
+    return deviceRequestHeaders(gpa, io, method, url, payload, headers, http_timeout, body, reply);
 }
 
 /// The keys of a string map in name order; the caller frees the slice only.
@@ -1005,7 +1008,8 @@ pub const PowerCtx = struct {
         if (dev.parsed_request_template) |*template| {
             _ = template.renderText(alloc, vars, .{ .ctx = &request, .call = GenericRequest.call }) catch |err| return request.failure orelse err;
             if (!request.sent) return error.NoHttpResponse;
-        } else try request.send();
+        } else try request.send(.GET, url, null, &.{});
+        if (request.response_error) |err| return err;
         const response_template = &(dev.parsed_response_template orelse return error.InvalidParams);
         const response = try response_template.renderText(alloc, vars, .{ .ctx = &request, .call = GenericRequest.call });
         if (unicode_case.eqlFoldToken(response, "on")) return "on";
@@ -1093,24 +1097,41 @@ const GenericRequest = struct {
     /// Sent with every request; `reset` and `set_headers` do not clear it.
     authorization: ?[]const u8 = null,
     method: std.http.Method = .GET,
-    payload: ?[]const u8 = null,
+    payload: ?Payload = null,
     headers: std.ArrayList(std.http.Header) = .empty,
     body: [max_response_bytes]u8 = undefined,
-    response: []const u8 = "",
+    /// The last answer. Without one, `response_error` is set and the status is
+    /// 500, as in Moonraker.
+    response: Reply = .{ .status = .ok, .body = "" },
+    response_url: []const u8 = "",
+    response_error: ?anyerror = null,
     sent: bool = false,
-    status: std.http.Status = .ok,
     failure: ?anyerror = null,
 
-    fn send(self: *GenericRequest) !void {
+    const Payload = struct { text: []const u8, json: bool };
+
+    /// An error status or an unreachable device is a response, which the
+    /// template may inspect. `response_error` tells.
+    fn send(self: *GenericRequest, method: std.http.Method, url: []const u8, payload: ?Payload, headers: []const std.http.Header) !void {
         const io = self.ctx.io orelse return error.NotReady;
-        const headers = if (self.authorization) |value|
-            try std.mem.concat(self.alloc, std.http.Header, &.{ self.headers.items, &.{.{ .name = "authorization", .value = value }} })
-        else
-            self.headers.items;
+        const json = if (payload) |body| body.json else false;
+        var all: std.ArrayList(std.http.Header) = try .initCapacity(self.alloc, headers.len + 2);
+        defer all.deinit(self.alloc);
+        for (headers) |header| if (!json or !std.ascii.eqlIgnoreCase(header.name, "content-type")) all.appendAssumeCapacity(header);
+        if (json) all.appendAssumeCapacity(.{ .name = "content-type", .value = "application/json" });
+        if (self.authorization) |value| all.appendAssumeCapacity(.{ .name = "authorization", .value = value });
+        self.alloc.free(self.response_url);
+        self.response_url = "";
+        self.response_url = try self.alloc.dupe(u8, url);
+        self.response = .{ .status = .internal_server_error, .body = "" };
+        self.response_error = null;
+        self.sent = true;
         if (self.ctx.core) |core| core.unlock(io);
         defer if (self.ctx.core) |core| core.lock(io);
-        self.response = try requestWithRetry(self.ctx.gpa, io, self.method, self.url, self.payload, headers, &self.body, &self.status);
-        self.sent = true;
+        _ = requestWithRetry(self.ctx.gpa, io, method, url, if (payload) |body| body.text else null, all.items, &self.body, &self.response) catch |err| {
+            if (err == error.Canceled or err == error.OutOfMemory) return err;
+            self.response_error = err;
+        };
     }
 
     /// Free a setter-owned url, sparing the borrowed default url (initial
@@ -1127,24 +1148,34 @@ const GenericRequest = struct {
         self.url = owned;
     }
 
-    /// A string is sent as is, null clears the body, the rest becomes JSON.
     fn setBody(self: *GenericRequest, body: std.json.Value) error{OutOfMemory}!void {
-        const owned = switch (body) {
-            .null => null,
-            .string => |text| try self.alloc.dupe(u8, text),
-            else => try std.json.Stringify.valueAlloc(self.alloc, body, .{}),
-        };
-        if (self.payload) |old| self.alloc.free(old);
+        const owned = try encodeBody(self.alloc, body);
+        if (self.payload) |old| self.alloc.free(old.text);
         self.payload = owned;
+    }
+
+    /// A string is sent as is, null is no body, the rest becomes JSON.
+    fn encodeBody(alloc: std.mem.Allocator, body: std.json.Value) error{OutOfMemory}!?Payload {
+        return switch (body) {
+            .null => null,
+            .string => |text| .{ .text = try alloc.dupe(u8, text), .json = false },
+            else => .{ .text = try std.json.Stringify.valueAlloc(alloc, body, .{}), .json = true },
+        };
+    }
+
+    fn parseMethod(value: std.json.Value) error{EvalError}!std.http.Method {
+        var buf: [16]u8 = undefined;
+        if (value != .string or value.string.len > buf.len) return error.EvalError;
+        return std.meta.stringToEnum(std.http.Method, std.ascii.upperString(&buf, value.string)) orelse error.EvalError;
     }
 
     fn marker(self: *const GenericRequest, alloc: std.mem.Allocator) !std.json.Value {
         var object: std.json.ObjectMap = .empty;
         try object.put(alloc, "__native", .{ .string = "response" });
-        try object.put(alloc, "text", .{ .string = self.response });
-        try object.put(alloc, "content", .{ .string = self.response });
-        try object.put(alloc, "status_code", .{ .integer = @backingInt(self.status) });
-        try object.put(alloc, "url", .{ .string = self.url });
+        try object.put(alloc, "text", .{ .string = self.response.body });
+        try object.put(alloc, "content", .{ .string = self.response.body });
+        try object.put(alloc, "status_code", .{ .integer = @backingInt(self.response.status) });
+        try object.put(alloc, "url", .{ .string = self.response_url });
         return .{ .object = object };
     }
 
@@ -1166,22 +1197,35 @@ const GenericRequest = struct {
         }
         if (std.mem.eql(u8, name, "http_request.send")) {
             if (args.len != 0) return error.EvalError;
-            if (kwargs.get("method")) |value| self.method = std.meta.stringToEnum(std.http.Method, if (value == .string) value.string else return error.EvalError) orelse return error.EvalError;
-            if (kwargs.get("url")) |value| try self.setUrl(if (value == .string) value.string else return error.EvalError);
-            if (kwargs.get("body")) |value| try self.setBody(value);
-            self.send() catch |err| {
+            const method = if (kwargs.get("method")) |value| try parseMethod(value) else self.method;
+            const url = if (kwargs.get("url")) |value| (if (value == .string) value.string else return error.EvalError) else self.url;
+            const payload = if (kwargs.get("body")) |value| try encodeBody(alloc, value) else self.payload;
+            var headers = self.headers.items;
+            if (kwargs.get("headers")) |value| {
+                if (value != .object) return error.EvalError;
+                headers = try alloc.alloc(std.http.Header, value.object.count());
+                for (headers, value.object.keys(), value.object.values()) |*header, key, text| {
+                    if (text != .string or !validHeader(key, text.string)) return error.EvalError;
+                    header.* = .{ .name = key, .value = text.string };
+                }
+            }
+            self.send(method, url, payload, headers) catch |err| {
                 self.failure = err;
                 return error.EvalError;
             };
             return self.marker(alloc);
         }
         if (std.mem.eql(u8, name, "http_request.last_response")) return if (self.sent) self.marker(alloc) else .null;
-        if (std.mem.eql(u8, name, "response.json")) return std.json.parseFromSliceLeaky(std.json.Value, alloc, self.response, .{}) catch error.EvalError;
-        if (std.mem.eql(u8, name, "response.text")) return .{ .string = self.response };
-        if (std.mem.eql(u8, name, "response.raise_for_status")) return .null;
+        if (std.mem.eql(u8, name, "response.json")) return std.json.parseFromSliceLeaky(std.json.Value, alloc, self.response.body, .{}) catch error.EvalError;
+        if (std.mem.eql(u8, name, "response.text")) return .{ .string = self.response.body };
+        if (std.mem.eql(u8, name, "response.has_error")) return .{ .bool = self.response_error != null };
+        if (std.mem.eql(u8, name, "response.raise_for_status")) {
+            self.failure = self.response_error orelse return .null;
+            return error.EvalError;
+        }
         if (std.mem.eql(u8, name, "http_request.set_method")) {
-            if (args.len != 1 or args[0] != .string) return error.EvalError;
-            self.method = std.meta.stringToEnum(std.http.Method, args[0].string) orelse return error.EvalError;
+            if (args.len != 1) return error.EvalError;
+            self.method = try parseMethod(args[0]);
         } else if (std.mem.eql(u8, name, "http_request.set_url")) {
             if (args.len != 1 or args[0] != .string) return error.EvalError;
             try self.setUrl(args[0].string);
@@ -1217,11 +1261,24 @@ const GenericRequest = struct {
         self.headers.clearRetainingCapacity();
     }
 
+    /// Set a header, replacing one of the same name.
     fn addHeader(self: *GenericRequest, name: []const u8, value: []const u8) templates.RenderError!void {
-        if (name.len == 0) return error.EvalError;
-        for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return error.EvalError;
-        for (value) |byte| if ((byte < 32 and byte != '\t') or byte == 127) return error.EvalError;
-        try self.headers.append(self.alloc, .{ .name = try self.alloc.dupe(u8, name), .value = try self.alloc.dupe(u8, value) });
+        if (!validHeader(name, value)) return error.EvalError;
+        const owned = try self.alloc.dupe(u8, value);
+        errdefer self.alloc.free(owned);
+        for (self.headers.items) |*header| if (std.ascii.eqlIgnoreCase(header.name, name)) {
+            self.alloc.free(header.value);
+            header.value = owned;
+            return;
+        };
+        try self.headers.ensureUnusedCapacity(self.alloc, 1);
+        self.headers.appendAssumeCapacity(.{ .name = try self.alloc.dupe(u8, name), .value = owned });
+    }
+
+    fn validHeader(name: []const u8, value: []const u8) bool {
+        for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return false;
+        for (value) |byte| if ((byte < 32 and byte != '\t') or byte == 127) return false;
+        return name.len != 0;
     }
 };
 
@@ -3449,7 +3506,7 @@ test "generic request wrapper validates headers, resets defaults and exposes res
     try testing.expectEqualStrings("http://device/on", request.url);
     try testing.expectEqual(.GET, request.method);
     try testing.expectEqual(@as(usize, 0), request.headers.items.len);
-    request.response = "on";
+    request.response.body = "on";
     request.sent = true;
     var marker: std.json.ObjectMap = .empty;
     try marker.put(a, "__native", .{ .string = "http_request" });
@@ -3458,6 +3515,92 @@ test "generic request wrapper validates headers, resets defaults and exposes res
     var template = try templates.Template.init(testing.allocator, "{ http_request.last_response().text }");
     defer template.deinit();
     try testing.expectEqualStrings("on", try template.renderText(a, vars, .{ .ctx = &request, .call = GenericRequest.call }));
+}
+
+test "a request template inspects failed answers and may try again" {
+    const io = testing.io;
+    const refused = "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope";
+    var device = try DeviceDouble.bind(io, refused);
+    defer device.server.deinit(io);
+    device.on_request = struct {
+        fn run(self: *DeviceDouble) void {
+            // The second URL works.
+            self.reply = if (std.mem.startsWith(u8, self.request_line[0..self.request_len], "GET /b ")) "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\non" else refused;
+        }
+    }.run;
+    var serving = try io.concurrent(DeviceDouble.serveAll, .{&device});
+    defer serving.cancel(io);
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var url_buf: [64]u8 = undefined;
+    const url = try device.url(&url_buf, "/a");
+    const again = "{% set r = http_request.send(method='post') %}{% if r.has_error() and r.status_code == 404 and r.text == 'nope' %}{% do http_request.send(url=urls.off) %}{% endif %}";
+    for ([_]struct { []const u8, ?anyerror }{
+        .{ again, null },
+        .{ "{% do http_request.send(method='post') %}", error.HttpStatusBeforeEffect },
+        .{ "{% do http_request.send(method='post').raise_for_status() %}{% do http_request.send(url=urls.off) %}", error.HttpStatusBeforeEffect },
+        .{ "{% do http_request.send(url='http://127.0.0.1:1/', method='post') %}{% if http_request.last_response().status_code != 500 %}{% do http_request.send(url=urls.off) %}{% endif %}", error.ConnectionRefused },
+    }) |case| {
+        if (ctx.devices.fetchRemove("plug")) |removed| {
+            var old = removed.value;
+            ctx.gpa.free(removed.key);
+            old.deinit(ctx.gpa);
+        }
+        try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = url, .off_url = try a.print("{s}b", .{url[0 .. url.len - 1]}), .request_template = case[0], .response_template = "{ http_request.last_response().text }" });
+        if (case[1]) |expected| try testing.expectError(expected, ctx.genericRequest(a, "plug", "on")) else try testing.expectEqualStrings("on", try ctx.genericRequest(a, "plug", "on"));
+    }
+}
+
+test "a JSON body carries its content type and send overrides last for one request" {
+    const io = testing.io;
+    var ip = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try ip.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const Recorder = struct {
+        fn run(aio: std.Io, listener: *std.Io.net.Server, heads: *[2][1024]u8) void {
+            for (heads) |*head| {
+                const stream = listener.accept(aio) catch return;
+                defer stream.close(aio);
+                var rbuf: [1024]u8 = undefined;
+                var r = stream.reader(aio, &rbuf);
+                var w: std.Io.Writer = .fixed(head);
+                while (r.interface.takeDelimiterInclusive('\n')) |line| {
+                    w.writeAll(line) catch return;
+                    if (line.len <= 2) break;
+                } else |_| return;
+                @memset(head[w.end..], 0);
+                var wbuf: [128]u8 = undefined;
+                var out = stream.writer(aio, &wbuf);
+                out.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\non") catch return;
+                out.interface.flush() catch return;
+            }
+        }
+    };
+    var heads: [2][1024]u8 = undefined;
+    var recording = try io.concurrent(Recorder.run, .{ io, &server, &heads });
+    defer recording.cancel(io);
+    var ctx = PowerCtx.init(testing.allocator, null);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try a.print("http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
+    try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = url, .request_template = "{% do http_request.add_header('X-A', 'old') %}{% do http_request.add_header('x-a', 'new') %}" ++
+        "{% do http_request.send(method='post', body={'on': true}) %}{% do http_request.send(headers={'x-b': 'c'}) %}", .response_template = "on" });
+    try testing.expectEqualStrings("on", try ctx.genericRequest(a, "plug", "on"));
+    recording.await(io);
+    for ([_]struct { usize, []const u8, bool }{
+        .{ 0, "POST / ", true }, .{ 0, "content-type: application/json\r\n", true }, .{ 0, ": new\r\n", true },  .{ 0, ": old\r\n", false },
+        .{ 1, "GET / ", true },  .{ 1, "content-type", false },                      .{ 1, "x-b: c\r\n", true }, .{ 1, ": new\r\n", false },
+    }) |case| {
+        errdefer std.debug.print("{s} in:\n{s}\n", .{ case[1], std.mem.sliceTo(&heads[case[0]], 0) });
+        try testing.expectEqual(case[2], std.mem.find(u8, &heads[case[0]], case[1]) != null);
+    }
 }
 
 test "request template method calls cannot retain more than the request memory budget" {
@@ -3482,7 +3625,7 @@ test "generic request setters free replaced url, payload and headers" {
     var request: GenericRequest = .{ .ctx = &ctx, .alloc = a, .url = "http://device/on", .default_url = "http://device/on" };
     defer {
         if (request.url.ptr != request.default_url.ptr) a.free(request.url);
-        if (request.payload) |p| a.free(p);
+        if (request.payload) |p| a.free(p.text);
         for (request.headers.items) |h| {
             a.free(h.name);
             a.free(h.value);
