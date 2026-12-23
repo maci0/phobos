@@ -3043,6 +3043,45 @@ test "access.login authenticates the WebSocket connection that sent it" {
     try std.testing.expect(std.mem.find(u8, user, "\"username\":\"alice\"") != null);
 }
 
+test "a login leaves Core and the auth lock free while it hashes the password" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ts = try untrustedServer(alloc, io, &tmp);
+    defer ts.stop();
+    const auth = ts.app.auth_ctx;
+    const account = "{\"username\":\"alice\",\"password\":\"pw\"}";
+    alloc.free(try ts.postJsonWithHeaders(alloc, "/access/user", account, &.{.{ .name = "X-Api-Key", .value = &auth.api_key }}));
+    const c = try @import("../testutil/ws_client.zig").connect(ts, alloc);
+    defer c.close();
+    const Login = struct {
+        fn http(server: @TypeOf(ts)) anyerror![]u8 {
+            return server.postJson(std.testing.allocator, "/access/login", account);
+        }
+        fn ws_(client: @TypeOf(c)) anyerror![]u8 {
+            return client.call(std.testing.allocator, "access.login", account);
+        }
+    };
+    for ([_]bool{ false, true }) |over_ws| {
+        var login = if (over_ws) try io.concurrent(Login.ws_, .{c}) else try io.concurrent(Login.http, .{ts});
+        var waited: usize = 0;
+        while (auth.login_mutex.state.load(.acquire) == .unlocked and waited < 10_000) : (waited += 1) try io.sleep(.fromMilliseconds(1), .awake);
+        // Blocks until the login ends if it holds either lock while hashing.
+        ts.app.core.lock(io);
+        auth.mutex.lockUncancelable(io);
+        const hashing = auth.login_mutex.state.load(.acquire) != .unlocked;
+        auth.mutex.unlock(io);
+        ts.app.core.unlock(io);
+        const reply = try login.await(io);
+        defer alloc.free(reply);
+        try std.testing.expect(std.mem.find(u8, reply, "\"user_logged_in\"") != null);
+        try std.testing.expect(hashing);
+    }
+}
+
 test "WebSocket upgrades check the origin and the bridge requires auth" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});

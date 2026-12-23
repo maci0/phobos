@@ -221,12 +221,15 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
 /// `access.login`, which also authenticates the connection it arrives on
 /// (Moonraker sets `conn.user_info`).
 fn handleLogin(srv: *WsServer, conn: *Connection, caller: jsonrpc.Caller, params: std.json.Value, alloc: std.mem.Allocator) !std.json.Value {
-    // As for identify, logout cannot run before the identity is published.
+    const auth = srv.auth.?;
+    const request = try jsonrpc.requestParams(alloc, params.object, .POST, caller, true);
+    const result = try authz.handleLogin(@ptrCast(auth), request, alloc);
+    // As for identify, logout cannot run before the identity is published. One
+    // that ran since the login revoked its token.
     srv.conns.core.lock(srv.io);
     defer srv.conns.core.unlock(srv.io);
-    const request = try jsonrpc.requestParams(alloc, params.object, .POST, caller, true);
-    const result = try authz.handleLogin(@ptrCast(srv.auth.?), request, alloc);
-    try srv.conns.setUser(srv.io, conn, result.object.get("username").?.string);
+    const user = authz.validateJwt(auth, alloc, result.object.get("token").?.string) orelse return error.Unauthorized;
+    try srv.conns.setUser(srv.io, conn, user);
     return result;
 }
 

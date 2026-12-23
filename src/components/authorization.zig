@@ -738,6 +738,9 @@ pub const AuthCtx = struct {
     /// authenticate outside Core while access.* handlers mutate under Core.
     /// Leaf lock: never acquire Core or another lock while holding it.
     mutex: std.Io.Mutex = .init,
+    /// Held for a whole login, so parallel guesses are hashed one at a time and
+    /// each is throttled by the failures before it. Taken before `mutex`.
+    login_mutex: std.Io.Mutex = .init,
     /// Failed-login timestamps per username (and per remote IP when present),
     /// in memory only. Bounds online password guessing against /access/login
     /// without a persistent lockout an attacker could use to deny service
@@ -1199,7 +1202,8 @@ fn clearLoginFailures(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8)
 }
 
 /// Shared login/create logic. Returns a JSON object
-/// {username, token, source, refresh_token, action}.
+/// {username, token, source, refresh_token, action}. Caller holds `mutex`; a
+/// login also holds `login_mutex` and releases `mutex` while it hashes.
 fn loginOrCreate(
     c: *AuthCtx,
     params: std.json.Value,
@@ -1281,35 +1285,29 @@ fn loginOrCreate(
     } else {
         const now = nowSecondsInt(c.io);
         if (loginThrottled(c, username, remote_ip, now)) return error.TooManyAttempts;
-        const u = c.users.getPtr(username);
-        if (u == null) {
-            // Unknown user: run one PBKDF2 against a fixed salt so the
-            // response time matches the wrong-password path, then refuse
-            // with the same error. Both enumeration signals (distinct
-            // error, fast reject) are removed.
-            var zero_salt: [32]u8 = undefined;
-            @memset(&zero_salt, 0);
-            const probe = hashPassword(password, &zero_salt);
-            var zeros: [64]u8 = undefined;
-            @memset(&zeros, '0');
-            _ = constEql(64, &probe, &zeros);
-            recordLoginFailure(c, username, remote_ip, now);
-            return error.InvalidPassword;
+        // An unknown user, or a record without a usable hash, costs the same
+        // hash and gets the same error as a wrong password.
+        var salt: [32]u8 = @splat(0);
+        var salt_len: usize = salt.len;
+        var expected: [64]u8 = @splat('0');
+        if (c.users.getPtr(username)) |user| {
+            if (!std.mem.eql(u8, user.source, source)) return error.Unauthorized;
+            if (user.password.len == expected.len) if (std.fmt.hexToBytes(&salt, user.salt)) |bytes| {
+                salt_len = bytes.len;
+                @memcpy(&expected, user.password);
+            } else |_| {};
         }
-        if (!std.mem.eql(u8, u.?.source, source)) return error.Unauthorized;
-        // Verify password.
-        var salt: [32]u8 = undefined;
-        const salt_bytes = std.fmt.hexToBytes(&salt, u.?.salt) catch {
-            recordLoginFailure(c, username, remote_ip, now);
-            return error.InvalidPassword;
-        };
-        const hashed = hashPassword(password, salt_bytes);
-        if (!constEql(64, &hashed, u.?.password)) {
+        c.mutex.unlock(c.io);
+        const hashed = hashPassword(password, salt[0..salt_len]);
+        c.mutex.lockUncancelable(c.io);
+        // The account may have changed since its hash was copied.
+        const user = c.users.getPtr(username);
+        if (!constEql(64, &hashed, &expected) or user == null or !std.mem.eql(u8, user.?.password, &expected)) {
             recordLoginFailure(c, username, remote_ip, now);
             return error.InvalidPassword;
         }
         clearLoginFailures(c, username, remote_ip);
-        return issueTokens(c, alloc, u.?.*, false);
+        return issueTokens(c, alloc, user.?.*, false);
     }
 }
 
@@ -1376,9 +1374,12 @@ fn ctxOf(ptr: *anyopaque) *AuthCtx {
     return @ptrCast(@alignCast(ptr));
 }
 
-/// POST /access/login
+/// POST /access/login. Runs outside Core: the password hash takes longer than
+/// any other request, and nothing here needs Core state.
 pub fn handleLogin(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
+    c.login_mutex.lockUncancelable(c.io);
+    defer c.login_mutex.unlock(c.io);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     return loginOrCreate(c, params, alloc, false);
@@ -1908,7 +1909,7 @@ pub fn registerAuthorization(reg: *Registry, ctx: *AuthCtx) !void {
 
     // Moonraker verb-prefixes multi-verb paths: access.get_user, access.post_user.
     inline for (.{
-        .{ registry.ApiDef{ .path = "/access/login", .methods = &.{.POST}, .auth_required = false }, handleLogin },
+        .{ registry.ApiDef{ .path = "/access/login", .methods = &.{.POST}, .auth_required = false, .off_core = true }, handleLogin },
         .{ registry.ApiDef{ .path = "/access/logout", .methods = &.{.POST} }, handleLogout },
         .{ registry.ApiDef{ .path = "/access/refresh_jwt", .methods = &.{.POST}, .auth_required = false }, handleRefreshJwt },
         .{ registry.ApiDef{ .path = "/access/user", .methods = &.{.GET}, .multi_verb = true }, handleUserGet },
