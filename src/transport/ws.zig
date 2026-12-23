@@ -1404,7 +1404,12 @@ test "a full request queue refuses requests but not stops or pings" {
     try t.expectReply(1000 + Requests.max_stops, "\"result\":\"ok\"");
     try sim.release();
     try t.expectReply(first_queued, "\"result\":\"ok\"");
-    try std.testing.expectEqual(0, t.ts.conns.extra_tasks.load(.monotonic));
+    // A task ends after its reply is sent.
+    const deadline: Io.Clock.Timestamp = .fromNow(t.ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (t.ts.conns.extra_tasks.load(.monotonic) != 0) {
+        try std.testing.expect(deadline.compare(.gt, .now(t.ts.io, .awake)));
+        try t.ts.io.sleep(.fromMilliseconds(1), .awake);
+    }
 }
 
 test "large requests of one connection run one at a time, and a stop passes them" {
