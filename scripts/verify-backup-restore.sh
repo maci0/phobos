@@ -303,11 +303,6 @@ else:
                         (table,)).fetchone()
                     if not in_backup:
                         continue
-                    have = {r[1] for r in src.execute(f"PRAGMA table_xinfo({table})")}
-                    missing_cols = sorted(set(required) - have)
-                    if missing_cols:
-                        fail(f"{table} in backup is missing column(s) {missing_cols}; "
-                             "current phobos would refuse this restore")
                     cols = ", ".join(f'"{c}"' for c in required)
                     col_defs = ", ".join(
                         f'"{c}" TEXT NOT NULL' if c in pk_cols or c == "instance_id"

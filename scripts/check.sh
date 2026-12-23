@@ -795,54 +795,34 @@ PY
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" moonraker authorized_users
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/file-backup" moonraker history
 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-history-backup" moonraker
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-backup" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a zero-byte backup" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/truncated-backup" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a truncated backup" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" nosuchns >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a missing expected namespace" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-archive" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a magic-only (zero-record) archive" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/bad-history-backup" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a backup missing live job_history columns" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/no-instance-backup" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a backup missing the live job_history instance_id column" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/fk-orphan-backup" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a backup with foreign-key orphans" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/backslash-backup" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a file-backend archive with a backslash namespace" >&2
-    exit 1
-fi
-if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/generated-instance-backup" >/dev/null 2>&1; then
-    echo "check.sh: verify-backup-restore accepted a backup with a generated instance_id column" >&2
-    exit 1
-fi
-for refused in nan-backup duplicate-key-backup; do
-    if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/$refused" >/dev/null 2>&1; then
-        echo "check.sh: verify-backup-restore accepted $refused, which the daemon refuses" >&2
-        exit 1
+# Each damaged artifact must exist (a misspelled name would be refused too)
+# and be refused.
+while IFS='|' read -r refused reason; do
+    [[ -f .scratch/ci-backup-verify/$refused ]] || fail "backup fixture $refused was not fabricated"
+    if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/$refused" >/dev/null 2>&1 </dev/null; then
+        fail "verify-backup-restore accepted $reason"
     fi
-done
+done <<'REFUSED'
+empty-backup|a zero-byte backup
+truncated-backup|a truncated backup
+empty-archive|a magic-only (zero-record) archive
+bad-history-backup|a backup missing live job_history columns
+no-instance-backup|a backup missing the live job_history instance_id column
+fk-orphan-backup|a backup with foreign-key orphans
+backslash-backup|a file-backend archive with a backslash namespace
+generated-instance-backup|a backup with a generated instance_id column
+nan-backup|a NaN value, which the daemon refuses
+duplicate-key-backup|a duplicate key, which the daemon refuses
+REFUSED
+if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" nosuchns >/dev/null 2>&1; then
+    fail "verify-backup-restore accepted a missing expected namespace"
+fi
 # Empty-store opt-in: the daemon still restores an empty backup (undoing
 # an accidental restore via the pre-restore snapshot), so the verifier
 # must verify one with PHOBOS_VERIFY_ALLOW_EMPTY=1 (warning, exit 0)
 # while still refusing it by default (asserted above via empty-archive).
 PHOBOS_VERIFY_ALLOW_EMPTY=1 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-archive" >/dev/null \
-    || { echo "check.sh: verify-backup-restore refused an empty archive under PHOBOS_VERIFY_ALLOW_EMPTY=1" >&2; exit 1; }
+    || fail "verify-backup-restore refused an empty archive under PHOBOS_VERIFY_ALLOW_EMPTY=1"
 
 step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM, scalar tail)"
 # Shipped-level exactness: the Debug builds below and scripts/test.sh
