@@ -198,7 +198,15 @@ pub const Sensor = struct {
         const same_alloc = alloc.ptr == self.last_measurements.allocator.ptr and
             alloc.vtable == self.last_measurements.allocator.vtable;
         var fresh = std.StringHashMap(f64).init(alloc);
-        errdefer freeKeys(alloc, &fresh);
+        errdefer {
+            // Adopted keys still belong to `last_measurements`.
+            var it = fresh.keyIterator();
+            while (it.next()) |key| {
+                const owned = self.last_measurements.getKey(key.*);
+                if (owned == null or owned.?.ptr != key.ptr) alloc.free(key.*);
+            }
+            fresh.deinit();
+        }
         try fresh.ensureTotalCapacity(@intCast(@min(values.count(), max_parameters)));
         // Sorted keys (DST): walking the source ObjectMap in hash order
         // makes which names survive the max_parameters cap below depend
@@ -1204,6 +1212,31 @@ test "replaceMeasurements failure preserves previous measurements" {
     // Cross-allocator path: `failing` wraps `alloc` but does not share its
     // vtable, so this exercises the fresh-keys branch and its rollback.
     try testing.expectError(error.OutOfMemory, sensor.replaceMeasurements(failing.allocator(), values));
+    try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
+}
+
+test "replaceMeasurements: a failure after adopting a key leaves that key owned once" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var ctx = testCtx(failing.allocator());
+    defer ctx.deinit();
+    const sensor = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "env" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    ctx.ingestMqttMessage("env", "{\"humidity\":50}", arena.allocator());
+    const values = (try mkParams(arena.allocator(), "{\"humidity\":51,\"temperature\":20}")).object;
+    for (0..16) |allowed| {
+        failing.fail_index = failing.alloc_index + allowed;
+        defer failing.fail_index = std.math.maxInt(usize);
+        sensor.replaceMeasurements(failing.allocator(), values) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 1), sensor.last_measurements.count());
+            try testing.expectEqual(@as(f64, 50), sensor.last_measurements.get("humidity").?);
+            continue;
+        };
+        try testing.expect(allowed > 0);
+        break;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(f64, 51), sensor.last_measurements.get("humidity").?);
     try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
 }
 
