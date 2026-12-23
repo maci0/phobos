@@ -40,6 +40,7 @@ const mqtt_proto = @import("mqtt_proto.zig");
 const mqtt_status = @import("mqtt_status.zig");
 const connections = @import("../server/connections.zig");
 const deadline_writer = @import("../util/deadline_writer.zig");
+const python_float = @import("../util/python_float.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 
 const Registry = registry.Registry;
@@ -72,8 +73,6 @@ const subscription_timeout: Io.Duration = .fromSeconds(5);
 /// connect_timeout and the Klippy write deadline.
 const connect_timeout: Io.Duration = deadline_writer.write_timeout;
 const local_transports = [_]registry.TransportType{ .HTTP, .WEBSOCKET, .INTERNAL };
-const scientific_min: f64 = 1e-4;
-const scientific_max: f64 = 1e16;
 
 const online_payload = "{\"server\":\"online\"}";
 const offline_payload = "{\"server\":\"offline\"}";
@@ -869,32 +868,13 @@ fn encodePayload(w: *std.Io.Writer, payload: std.json.Value) !void {
         .null => {},
         .bool => |b| try w.writeAll(if (b) "true" else "false"),
         .integer => |i| try w.print("{d}", .{i}),
-        .float => |f| try encodeFloat(w, f),
+        .float => |f| try python_float.write(w, f),
         .string, .number_string => |s| try w.writeAll(s),
         .object, .array => {
             if (jv.exceedsDepth(payload, jv.max_value_depth)) return error.InvalidParams;
             var jw: std.json.Stringify = .{ .writer = w };
             try jw.write(payload);
         },
-    }
-}
-
-/// paho uses Python's shortest float spelling, including `.0` and signed exponents.
-fn encodeFloat(w: *std.Io.Writer, value: f64) std.Io.Writer.Error!void {
-    var buf: [std.fmt.float.min_buffer_size]u8 = undefined;
-    if (!std.math.isFinite(value)) return w.writeAll(std.fmt.float.render(&buf, value, .{}) catch unreachable);
-    const absolute = @abs(value);
-    if (absolute >= scientific_max or (absolute != 0 and absolute < scientific_min)) {
-        const text = std.fmt.float.render(&buf, value, .{}) catch unreachable;
-        const e = std.mem.findScalar(u8, text, 'e').?;
-        const exponent = std.fmt.parseInt(i16, text[e + 1 ..], 10) catch unreachable;
-        try w.writeAll(text[0 .. e + 1]);
-        try w.writeByte(if (exponent < 0) '-' else '+');
-        try w.print("{d:0>2}", .{@abs(exponent)});
-    } else {
-        const text = std.fmt.float.render(&buf, value, .{ .mode = .decimal }) catch unreachable;
-        try w.writeAll(text);
-        if (std.mem.findScalar(u8, text, '.') == null) try w.writeAll(".0");
     }
 }
 
@@ -1183,25 +1163,6 @@ test "fuzz encodePayload: any JSON value encodes without error" {
             var aw: std.Io.Writer.Allocating = .init(testing.allocator);
             defer aw.deinit();
             try encodePayload(&aw.writer, value);
-        }
-    }.run, .{});
-}
-
-test "fuzz encodeFloat preserves every finite f64 value and signed zero" {
-    try testing.fuzz({}, struct {
-        fn run(_: void, smith: *testing.Smith) !void {
-            var bytes: [8]u8 = undefined;
-            smith.bytesWithHash(&bytes, 0);
-            const value: f64 = @bitCast(std.mem.readInt(u64, &bytes, .little));
-            var writer: std.Io.Writer.Allocating = .init(testing.allocator);
-            defer writer.deinit();
-            try encodeFloat(&writer.writer, value);
-            const parsed = try std.fmt.parseFloat(f64, writer.written());
-            if (std.math.isNan(value)) {
-                try testing.expect(std.math.isNan(parsed));
-            } else {
-                try testing.expectEqual(@as(u64, @bitCast(value)), @as(u64, @bitCast(parsed)));
-            }
         }
     }.run, .{});
 }

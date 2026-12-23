@@ -19,6 +19,7 @@ const std = @import("std");
 const confighelper = @import("../config/confighelper.zig");
 const jv = @import("../json/value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const python_float = @import("../util/python_float.zig");
 const rounding = @import("../util/rounding.zig");
 const Value = std.json.Value;
 // JSON numbers cannot be empty. Use this render-only sentinel for missing
@@ -1656,10 +1657,9 @@ fn toString(arena: std.mem.Allocator, v: Value) RenderError![]const u8 {
         .number_string => |s| s,
         .integer => |i| arena.print("{d}", .{i}) catch error.OutOfMemory,
         .float => |f| blk: {
-            const s = arena.print("{d}", .{f}) catch return error.OutOfMemory;
-            // Python's str() marks an integral float with ".0" (21.0, not 21).
-            if (std.mem.findAny(u8, s, ".ein") != null) break :blk s;
-            break :blk arena.print("{s}.0", .{s}) catch error.OutOfMemory;
+            var text: std.Io.Writer.Allocating = .init(arena);
+            python_float.write(&text.writer, f) catch return error.OutOfMemory;
+            break :blk text.written();
         },
         .bool => |b| if (b) "True" else "False",
         .null => "None",
@@ -2254,6 +2254,7 @@ test "float/int filters default on failed conversion; floats print like Python" 
     try testing.expectEqualStrings("21.0", try renderTextForTest(a, "{ 21.0 }", &.{}));
     try testing.expectEqualStrings("21.5", try renderTextForTest(a, "{ 21.5 }", &.{}));
     try testing.expectEqualStrings("-3.0", try renderTextForTest(a, "{ -3.0 }", &.{}));
+    try testing.expectEqualStrings("1e+16 [1e-05]", try renderTextForTest(a, "{ x } { [y] }", &.{ .{ "x", .{ .float = 1e16 } }, .{ "y", .{ .float = 1e-5 } } }));
 }
 
 test "filters: replace, length, join, round, default, capitalize, comment" {
@@ -2453,7 +2454,7 @@ test "i64.min edge cases don't overflow (abs, range, // -1, % -1)" {
     // (still non-empty) and pass `s.len > 0`; the float promotion must
     // print exactly 2^63.
     const s = try renderTextForTest(a, "{ x|abs }", &.{.{ "x", .{ .integer = min } }});
-    try testing.expectEqualStrings("9223372036854776000.0", s);
+    try testing.expectEqualStrings("9.223372036854776e+18", s);
     // range with i64.min lower bound is rejected by the bound check, not a crash.
     try testing.expectError(error.EvalError, renderToMap(a, "{ set_result(\"r\", range(-9223372036854775807 - 1, 1)|length) }", "{}"));
     // Integer overflow must error, not wrap to the opposite sign.
