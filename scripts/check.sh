@@ -695,6 +695,11 @@ with open(os.path.join(out, "backslash-backup"), "wb") as fh:
     fh.write(f"{len(_ns)} {len(_payload)}\n".encode())
     fh.write(_ns.encode())
     fh.write(_payload)
+# JSON the daemon's parser refuses but Python accepts by default.
+for _name, _payload in (("nan-backup", b'{"k": NaN}'),
+                        ("duplicate-key-backup", b'{"k": 1, "k": 2}')):
+    with open(os.path.join(out, _name), "wb") as fh:
+        fh.write(b"phobos-db-backup-v1\n9 %d\nmoonraker%s" % (len(_payload), _payload))
 # SQLite backup whose job_history lacks columns the live read path
 # names: the daemon refuses this restore, so the verifier must too.
 con = sqlite3.connect(os.path.join(out, "bad-history-backup"))
@@ -830,6 +835,12 @@ if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/generated-in
     echo "check.sh: verify-backup-restore accepted a backup with a generated instance_id column" >&2
     exit 1
 fi
+for refused in nan-backup duplicate-key-backup; do
+    if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/$refused" >/dev/null 2>&1; then
+        echo "check.sh: verify-backup-restore accepted $refused, which the daemon refuses" >&2
+        exit 1
+    fi
+done
 # Empty-store opt-in: the daemon still restores an empty backup (undoing
 # an accidental restore via the pre-restore snapshot), so the verifier
 # must verify one with PHOBOS_VERIFY_ALLOW_EMPTY=1 (warning, exit 0)

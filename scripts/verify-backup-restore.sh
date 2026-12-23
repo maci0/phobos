@@ -103,6 +103,15 @@ MAX_FILE = 64 * 1024 * 1024
 MAX_BACKUP = MAX_FILE * 64
 MAGIC = b"phobos-db-backup-v1\n"
 
+def refuse_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+def unique_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate object key")
+    return value
+
 def fail(msg):
     print(f"verify-backup-restore: FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -153,7 +162,10 @@ if head == MAGIC:
                 fail(f"file-backend archive: repeated namespace {ns!r}")
             seen.add(ns)
             try:
-                value = json.loads(payload.decode("utf-8"))
+                # The daemon's parser refuses NaN/Infinity and repeated keys.
+                value = json.loads(payload.decode("utf-8"),
+                                   parse_constant=refuse_constant,
+                                   object_pairs_hook=unique_object)
             except Exception:
                 fail(f"file-backend archive: namespace {ns!r} is not valid JSON")
             if not isinstance(value, dict):
@@ -162,7 +174,7 @@ if head == MAGIC:
     if not namespaces and not allow_empty:
         fail("file-backend archive: no namespaces in backup")
     if not namespaces:
-        print("verify-backup-restore: warning: file-backend archive holds no namespaces (empty store — restorable by the daemon, but not a usable restore point; set PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
+        print("verify-backup-restore: warning: file-backend archive holds no namespaces (empty store — restorable by the daemon, but not a usable restore point; PHOBOS_VERIFY_ALLOW_EMPTY=1 was given)", file=sys.stderr)
 else:
     kind = "sqlite"
     # Open read-only + immutable so the backup file is never written
