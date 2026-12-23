@@ -1681,7 +1681,7 @@ fn handleUploadStreaming(
             staged_destination = res;
             if (!res.root.full_access or res.rel.len == 0) return errorResponse(alloc, .bad_request, "Invalid upload path");
             upload_parent = res.parent(io, alloc, .{ .make_path = true }) catch return errorResponse(alloc, .bad_request, "Invalid upload path");
-            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return errorResponse(alloc, .internal_server_error, "Write error");
+            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true }) catch return errorResponse(alloc, .internal_server_error, "Write error");
             var wbuf2: [32 * 1024]u8 = undefined;
             var fw = staged.?.file.writer(io, &wbuf2);
             streamUntilSeparator(r, &fw.interface, part_sep, max_upload_bytes) catch |err| {
@@ -3347,6 +3347,18 @@ test "upload checksum: a match publishes, a mismatch is 422 and publishes nothin
         try std.testing.expectEqual(!case.accepted, std.mem.find(u8, reply, "\"code\":422") != null);
         try std.testing.expectEqual(case.accepted, ts.app.file_ctx.fileExists("gcodes", case.name));
     }
+}
+
+test "an uploaded file has the default mode, so Klippy can read it as another user" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    const reply = try ts.postJson(alloc, "/server/files/upload", "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.gcode\"\r\n\r\nG28\n\r\n--b--\r\n");
+    defer alloc.free(reply);
+    var dir = try Io.Dir.openDirAbsolute(ts.io, ts.app.file_ctx.findRoot("gcodes").?.path, .{});
+    defer dir.close(ts.io);
+    (try dir.createFile(ts.io, "plain", .{})).close(ts.io);
+    try std.testing.expectEqual((try dir.statFile(ts.io, "plain", .{})).permissions, (try dir.statFile(ts.io, "a.gcode", .{})).permissions);
 }
 
 test "fuzz stagedSha256 matches a one-shot hash" {
