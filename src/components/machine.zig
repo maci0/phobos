@@ -917,8 +917,6 @@ pub const DistroParse = struct {
     like: []const u8 = "",
 };
 
-/// Pure parser for os-release syntax (KEY=VALUE, value optionally quoted).
-/// Returned slices borrow `text`.
 /// `distro.version_parts()`: the first three numeric dot fields of VERSION_ID.
 /// `1.4.2-6966333` is major 1, minor 4, build_number 2. A version with no
 /// digits yields empty strings. The slices borrow `version`.
@@ -936,6 +934,7 @@ pub fn parseVersionParts(version: []const u8) struct { major: []const u8 = "", m
     return .{ .major = out[0], .minor = out[1], .build_number = out[2] };
 }
 
+/// One os-release line (KEY=VALUE, value optionally quoted). The slices borrow `line`.
 fn osReleaseValue(line: []const u8) ?struct { key: []const u8, value: []const u8 } {
     const eq = std.mem.findScalar(u8, line, '=') orelse return null;
     var val = line[eq + 1 ..];
@@ -1399,13 +1398,7 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
     for (names) |name| {
         const entry = ctx.services.getPtr(name).?;
         const block = svc_blocks.next() orelse break;
-        const active, const sub = if (provider == .supervisord) supervisorState(block) else state: {
-            var lines = std.mem.splitScalar(u8, block, '\n');
-            const active_line = lines.next() orelse continue;
-            const sub_line = lines.next() orelse continue;
-            if (active_line.len == 0) continue;
-            break :state .{ MachineCtx.internState(trimCr(active_line)), MachineCtx.internState(trimCr(sub_line)) };
-        };
+        const active, const sub = if (provider == .supervisord) supervisorState(block) else systemdState(block) orelse continue;
         if (std.mem.eql(u8, entry.active_state, active) and std.mem.eql(u8, entry.sub_state, sub)) continue;
         entry.* = .active(active, sub);
         invalidateSystemInfo(ctx);
@@ -1855,9 +1848,20 @@ fn svcSeparator(provider: Provider, stdout: []const u8) []const u8 {
     return "\n\n";
 }
 
+/// active_state and sub_state.
+const StatePair = struct { []const u8, []const u8 };
+
+/// Parse the two lines `systemctl show -p ActiveState,SubState --value` prints
+/// for one service → (active_state, sub_state).
+fn systemdState(block: []const u8) ?StatePair {
+    const active, const sub = std.mem.cutScalar(u8, block, '\n') orelse return null;
+    if (active.len == 0) return null;
+    return .{ MachineCtx.internState(trimCr(active)), MachineCtx.internState(trimCr(std.mem.sliceTo(sub, '\n'))) };
+}
+
 /// Parse `supervisorctl status <name>` output → (active_state, sub_state). The
 /// state is the second whitespace-separated token (RUNNING/STOPPED/STARTING/…).
-fn supervisorState(out: []const u8) struct { []const u8, []const u8 } {
+fn supervisorState(out: []const u8) StatePair {
     var it = std.mem.tokenizeAny(u8, out, " \t\r\n");
     _ = it.next(); // program name
     const st = it.next() orelse return .{ "unknown", "unknown" };
@@ -1926,11 +1930,7 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
             if (ctx.runServiceCmd(alloc, &.{ "systemctl", "show", "-p", "ActiveState,SubState", "--value", name }, cmd_timeout_s)) |show| {
                 defer alloc.free(show.stdout);
                 defer alloc.free(show.stderr);
-                var lines = std.mem.splitScalar(u8, show.stdout, '\n');
-                const active_line = lines.next() orelse "";
-                const sub_line = lines.next() orelse "";
-                new_active = if (active_line.len > 0) MachineCtx.internState(trimCr(active_line)) else "unknown";
-                new_sub = if (sub_line.len > 0) MachineCtx.internState(trimCr(sub_line)) else "unknown";
+                new_active, new_sub = systemdState(show.stdout) orelse .{ "unknown", "unknown" };
             } else |_| {}
         },
         .supervisord => {
@@ -3879,6 +3879,27 @@ test "providerKind + supervisorState parsing" {
     try testing.expectEqualStrings("stopping", stopping[1]);
     const unk = supervisorState("");
     try testing.expectEqualStrings("unknown", unk[0]);
+}
+
+test "systemdState reads one ActiveState and SubState block" {
+    const active, const sub = systemdState("active\r\nrunning\r\n").?;
+    try testing.expectEqualStrings("active", active);
+    try testing.expectEqualStrings("running", sub);
+    const odd = systemdState("bogus\n").?;
+    try testing.expectEqualStrings("unknown", odd[0]);
+    try testing.expectEqualStrings("unknown", odd[1]);
+    for ([_][]const u8{ "", "active", "\nrunning\n" }) |text| try testing.expect(systemdState(text) == null);
+}
+
+test "fuzz systemdState returns only known states" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var buf: [32]u8 = undefined;
+            smith.bytesWithHash(&buf, 0);
+            const state = systemdState(&buf) orelse return;
+            inline for (state) |text| try testing.expect(text.len != 0 and text.len <= 32);
+        }
+    }.run, .{});
 }
 
 test "ServiceAction parse/name round-trip covers every variant" {
