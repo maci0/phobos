@@ -198,6 +198,7 @@ pub const Strip = struct {
     transport: Transport,
     timeout: std.Io.Duration,
     serial_link: ?*SerialLink = null,
+    /// The device accepted a command, so the initial state no longer applies.
     initialized: bool = false,
 
     fn deinit(self: *Strip, alloc: std.mem.Allocator) void {
@@ -427,10 +428,12 @@ pub const WledCtx = struct {
             if (self.init_stop.isSet()) return;
             const strip = self.findStrip(name) orelse continue;
             if (strip.initialized) continue;
-            _ = self.commandQuery(a, name, "{\"v\":true}", true) catch |err| {
+            const queried = self.commandQuery(a, name, "{\"v\":true}", true) catch |err| {
                 std.log.warn("WLED strip '{s}' initial query failed: {}", .{ name, err });
                 continue;
             };
+            // A request may have set the strip while Core was released.
+            if (queried.initialized) continue;
             self.setInitialState(a, name) catch |err| {
                 std.log.warn("WLED strip '{s}' initial state failed: {}", .{ name, err });
                 continue;
@@ -501,6 +504,7 @@ pub const WledCtx = struct {
             fresh.error_state = try self.gpa.print("WLED: Error {s}", .{@errorName(err)});
             return error.DeviceRequestFailed;
         };
+        if (!query) fresh.initialized = true;
         return fresh;
     }
 
@@ -1419,6 +1423,25 @@ test "failed startup strips remain pending and successful strips are not reset" 
     try testing.expect(!ctx.findStrip("good").?.on);
     ctx.stopInitialization();
     ctx.applyInitialStates();
+}
+
+test "a request that reaches a strip replaces its pending initial state" {
+    const io = testing.io;
+    var device = try power.DeviceDouble.bind(io, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    defer device.server.deinit(io);
+    var serving = try io.concurrent(power.DeviceDouble.serveAll, .{&device});
+    defer serving.cancel(io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.io = io;
+    var url: [64]u8 = undefined;
+    try ctx.addStrip(.{ .name = "late", .transport = .{ .http = try device.url(&url, "/json") } });
+    try processRequest(&ctx, arena.allocator(), "late", "off", -1, -1, -1, -1);
+    ctx.applyInitialStates();
+    try testing.expect(!ctx.findStrip("late").?.on);
+    try testing.expect(ctx.initializationComplete());
 }
 
 test "applyInitialStates: every strip initializes exactly once in sorted walk (DST)" {

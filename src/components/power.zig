@@ -1616,7 +1616,7 @@ pub const DeviceDouble = struct {
     }
 
     /// Answer every request until canceled.
-    fn serveAll(self: *DeviceDouble) void {
+    pub fn serveAll(self: *DeviceDouble) void {
         while (self.serveNext()) {}
     }
 
