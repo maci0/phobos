@@ -566,45 +566,28 @@ pub const AnnouncementsCtx = struct {
     /// Returns true when anything was removed.
     fn pruneExcessEntries(self: *AnnouncementsCtx, arena: std.mem.Allocator, index: *std.array_hash_map.String([]const u8)) !bool {
         if (index.count() <= max_entries) return false;
-        const ns_obj = try self.store.getNamespace(arena, ns_entries);
-        if (ns_obj != .object) return false;
-        const excess = index.count() - max_entries;
-        var evict: std.ArrayList([]const u8) = .empty;
-        defer evict.deinit(arena);
-        const Cand = struct { key: []const u8, date: f64, dismissed: bool };
-        var pool: std.ArrayList(Cand) = .empty;
-        defer pool.deinit(arena);
-        var it = ns_obj.object.iterator();
-        while (it.next()) |kv| {
-            try pool.append(arena, .{
-                .key = kv.key_ptr.*,
-                .date = floatMember(kv.value_ptr.*, "date") orelse 0,
-                .dismissed = boolMember(kv.value_ptr.*, "dismissed"),
-            });
+        const stored = try self.store.getNamespace(arena, ns_entries);
+        if (stored != .object) return false;
+        const Candidate = struct { id: []const u8, key: []const u8, date: f64, dismissed: bool };
+        const pool = try arena.alloc(Candidate, index.count());
+        for (pool, index.keys(), index.values()) |*candidate, id, key| {
+            const entry = stored.object.get(key) orelse .null;
+            candidate.* = .{ .id = id, .key = key, .date = floatMember(entry, "date") orelse 0, .dismissed = boolMember(entry, "dismissed") };
         }
-        std.mem.sort(Cand, pool.items, {}, struct {
-            fn lessThan(_: void, a: Cand, b: Cand) bool {
+        std.mem.sort(Candidate, pool, {}, struct {
+            fn lessThan(_: void, a: Candidate, b: Candidate) bool {
                 if (a.dismissed != b.dismissed) return a.dismissed;
                 if (a.date != b.date) return a.date < b.date;
                 return std.mem.lessThan(u8, a.key, b.key);
             }
         }.lessThan);
-        for (pool.items[0..@min(excess, pool.items.len)]) |cand| {
-            try evict.append(arena, cand.key);
-        }
         var removed = false;
-        for (evict.items) |key| {
-            _ = self.store.deleteItem(arena, ns_entries, key) catch |err| {
-                std.log.warn("failed to prune excess announcement '{s}': {}", .{ key, err });
+        for (pool[0 .. pool.len - max_entries]) |old| {
+            _ = self.store.deleteItem(arena, ns_entries, old.key) catch |err| {
+                std.log.warn("failed to prune excess announcement '{s}': {}", .{ old.key, err });
                 continue;
             };
-            var kit = index.iterator();
-            while (kit.next()) |e| {
-                if (std.mem.eql(u8, e.value_ptr.*, key)) {
-                    _ = index.swapRemove(e.key_ptr.*);
-                    break;
-                }
-            }
+            _ = index.swapRemove(old.id);
             removed = true;
         }
         return removed;
@@ -612,24 +595,18 @@ pub const AnnouncementsCtx = struct {
 
     /// Emit notify_announcement_update. Core must be held.
     fn notifyUpdate(self: *AnnouncementsCtx, arena: std.mem.Allocator, delayed: bool) void {
-        const io = self.io orelse return;
-        const entries = self.listEntries(arena, true) catch |err| {
-            std.log.warn("announcement update not emitted, entries unreadable: {}", .{err});
-            return;
-        };
-        var map: std.json.ObjectMap = .empty;
-        map.put(arena, "entries", .{ .array = entries }) catch |err| {
-            std.log.warn("announcement update not emitted, payload assembly failed: {}", .{err});
-            return;
-        };
-        var params: std.json.Array = .init(arena);
-        params.append(.{ .object = map }) catch |err| {
-            std.log.warn("announcement update not emitted, payload assembly failed: {}", .{err});
-            return;
-        };
-        if (delayed) self.queueNotification(notify.names.announcement_update, .{ .array = params }) else self.bus.emitLocked(io, notify.names.announcement_update, .{ .array = params }) catch |err| {
+        self.tryNotifyUpdate(arena, delayed) catch |err|
             std.log.warn("announcement update notification failed: {}", .{err});
-        };
+    }
+
+    fn tryNotifyUpdate(self: *AnnouncementsCtx, arena: std.mem.Allocator, delayed: bool) !void {
+        const io = self.io orelse return;
+        var update: std.json.ObjectMap = .empty;
+        try update.put(arena, "entries", .{ .array = try self.listEntries(arena, true) });
+        var params: std.json.Array = .init(arena);
+        try params.append(.{ .object = update });
+        if (delayed) return self.queueNotification(notify.names.announcement_update, .{ .array = params });
+        try self.bus.emitLocked(io, notify.names.announcement_update, .{ .array = params });
     }
 
     fn queueNotification(self: *AnnouncementsCtx, method: []const u8, params: std.json.Value) void {
@@ -817,31 +794,26 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
     // not depend on ObjectMap insertion history or a seeded replay of the
     // same entries diverges byte-for-byte.
     var due: std.ArrayList([]const u8) = .empty;
-    defer due.deinit(arena);
-    {
-        var it = ns.object.iterator();
-        while (it.next()) |kv| {
-            if (!entryShouldWake(kv.value_ptr.*, now)) continue;
-            due.append(arena, kv.key_ptr.*) catch continue;
-        }
+    for (ns.object.keys(), ns.object.values()) |key, entry| {
+        if (entryShouldWake(entry, now)) try due.append(arena, key);
     }
     sort_strings.sort(due.items);
     for (due.items) |due_key| {
-        const entry = ns.object.getPtr(due_key) orelse continue;
+        const entry = ns.object.getPtr(due_key).?;
         const eid = stringMember(entry.*, "entry_id") orelse continue;
 
         // Un-dismiss and persist.
-        entry.object.put(arena, "dismissed", .{ .bool = false }) catch continue;
-        entry.object.put(arena, "date_dismissed", .null) catch continue;
-        entry.object.put(arena, "dismiss_wake", .null) catch continue;
+        try entry.object.put(arena, "dismissed", .{ .bool = false });
+        try entry.object.put(arena, "date_dismissed", .null);
+        try entry.object.put(arena, "dismiss_wake", .null);
         self.store.insertItem(arena, ns_entries, due_key, entry.*) catch |err| {
             std.log.warn("failed to persist announcement '{s}': {}, dismiss state lost on restart", .{ due_key, err });
         };
 
         var inner: std.json.ObjectMap = .empty;
-        inner.put(arena, "entry_id", .{ .string = eid }) catch continue;
+        try inner.put(arena, "entry_id", .{ .string = eid });
         var params: std.json.Array = .init(arena);
-        params.append(.{ .object = inner }) catch continue;
+        try params.append(.{ .object = inner });
         self.bus.emitLocked(io, notify.names.announcement_wake, .{ .array = params }) catch |err| {
             std.log.warn("announcement wake notification failed: {}", .{err});
         };
