@@ -182,13 +182,33 @@ pub const UpdateCtx = struct {
         return true;
     }
 
-    pub fn startAutoRefresh(self: *UpdateCtx) !void {
+    /// Repair web and zip installs that a crash or power loss interrupted, then
+    /// start the refresh worker when `auto_refresh` is set. Daemon only.
+    pub fn startWorkers(self: *UpdateCtx) !void {
+        self.repairInstalls();
         if (!self.auto_refresh or self.refresh_thread != null) return;
         self.refresh_stop.reset();
         self.refresh_thread = std.Thread.spawn(.{ .stack_size = 1 << 20 }, autoRefreshThread, .{self}) catch |err| {
             std.log.warn("update auto-refresh worker spawn failed: {s}", .{@errorName(err)});
             return err;
         };
+    }
+
+    /// `Target.open` does the repair. A source without an install is not an error.
+    fn repairInstalls(self: *UpdateCtx) void {
+        const io = self.io orelse return;
+        self.commands.lockUncancelable(io);
+        defer self.commands.unlock(io);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        for (self.sources) |src| {
+            if (src.type != .web and src.type != .zip or src.repo_path.len == 0) continue;
+            const target = net_update.Target.open(arena.allocator(), io, src.repo_path, self.gitEnvironment()) catch |err| {
+                if (err != error.FileNotFound) std.log.warn("install of update source '{s}' cannot be opened: {s}", .{ src.name, @errorName(err) });
+                continue;
+            };
+            target.close(io);
+        }
     }
 
     pub fn stopAutoRefresh(self: *UpdateCtx) void {
@@ -2378,6 +2398,50 @@ test "buildWebStatus: web key set" {
     try testing.expectEqualStrings("mainsail", o.get("name").?.string);
     try testing.expect(o.get("last_error") != null);
     try testing.expect(o.get("warnings").? == .array);
+}
+
+test "startWorkers puts back a web client whose update was interrupted" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const root = try temp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
+    try temp.dir.createDirPath(testing.io, ".ui.phobos-rollback");
+    try temp.dir.writeFile(testing.io, .{ .sub_path = ".ui.phobos-rollback/index.html", .data = "ui" });
+    const path = try std.Io.Dir.path.join(arena.allocator(), &.{ root, "ui" });
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .io = testing.io, .bus = null, .sources = &.{
+        .{ .name = "absent", .type = .web, .repo_path = try std.Io.Dir.path.join(arena.allocator(), &.{ root, "absent" }) },
+        .{ .name = "ui", .type = .web, .repo_path = path },
+        .{ .name = "system", .type = .system },
+    } };
+    defer ctx.deinit();
+    try ctx.startWorkers();
+    try temp.dir.access(testing.io, "ui/index.html", .{});
+    try testing.expectEqual(null, ctx.refresh_thread);
+}
+
+test "fuzz startWorkers repairs only web and zip installs" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var temp = testing.tmpDir(.{});
+            defer temp.cleanup();
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const root = try temp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
+            try temp.dir.createDirPath(testing.io, ".ui.phobos-rollback");
+            var bytes: [1]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const types = std.enums.values(SourceType);
+            const kind = types[bytes[0] % types.len];
+            var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .io = testing.io, .bus = null, .sources = &.{
+                .{ .name = "ui", .type = kind, .repo_path = try std.Io.Dir.path.join(arena.allocator(), &.{ root, "ui" }) },
+            } };
+            defer ctx.deinit();
+            try ctx.startWorkers();
+            const restored = if (temp.dir.access(testing.io, "ui", .{})) |_| true else |_| false;
+            try testing.expectEqual(kind == .web or kind == .zip, restored);
+        }
+    }.run, .{});
 }
 
 test "buildStatusPayload: stored rate-limit values surface as integers" {

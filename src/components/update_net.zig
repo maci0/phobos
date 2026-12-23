@@ -84,18 +84,77 @@ pub fn hostPath(alloc: Allocator, io: Io, path: []const u8, fallback: []const u8
     return alloc.dupe(u8, resolved);
 }
 
+/// Where `path` leads when its last component is missing, following dangling
+/// links. FileNotFound when a parent directory is missing too.
+fn missingPath(alloc: Allocator, io: Io, path: []const u8) ![]const u8 {
+    var current = path;
+    for (0..8) |_| {
+        const parent = try Dir.cwd().realPathFileAlloc(io, Dir.path.dirname(current) orelse ".", alloc);
+        const full = try Dir.path.join(alloc, &.{ parent, Dir.path.basename(current) });
+        var buffer: [Dir.max_path_bytes]u8 = undefined;
+        const length = Dir.cwd().readLink(io, full, &buffer) catch |err| switch (err) {
+            error.NotLink, error.FileNotFound => return full,
+            else => return err,
+        };
+        const link = buffer[0..length];
+        current = if (Dir.path.isAbsolute(link)) try alloc.dupe(u8, link) else try Dir.path.join(alloc, &.{ parent, link });
+    }
+    return error.SymLinkLoop;
+}
+
+/// Name of the rollback copy beside the install `name`.
+fn backupName(alloc: Allocator, name: []const u8) ![]const u8 {
+    return alloc.print(".{s}.phobos-rollback", .{name});
+}
+
+/// An install or rollback that was cut short between its renames leaves only
+/// the rollback copy. Put it back at `path`, or at `path` under `fallback`, and
+/// return the resolved path. FileNotFound when neither has a rollback copy.
+fn restoreMissing(alloc: Allocator, io: Io, path: []const u8, fallback: []const u8) ![]const u8 {
+    for ([_][]const u8{ path, if (Dir.path.isAbsolute(path)) try Dir.path.join(alloc, &.{ fallback, path }) else path }) |candidate| {
+        const missing = missingPath(alloc, io, candidate) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        const name = Dir.path.basename(missing);
+        if (!validRelative(name)) continue;
+        const parent = try Dir.openDirAbsolute(io, Dir.path.dirname(missing).?, .{});
+        defer parent.close(io);
+        parent.renamePreserve(try backupName(alloc, name), parent, name, io) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        std.log.warn("an update of {s} was interrupted; its previous install is back in place", .{missing});
+        syncDirectory(io, parent);
+        return missing;
+    }
+    return error.FileNotFound;
+}
+
+/// Make renames in `dir` survive power loss. They are already in effect, so a
+/// failure is only logged.
+fn syncDirectory(io: Io, dir: Dir) void {
+    dir_sync.syncHandle(dir, io) catch |err|
+        std.log.warn("update directory sync failed: {s}", .{@errorName(err)});
+}
+
 pub const Target = struct {
     parent: Dir,
     name: []const u8,
     backup: []const u8,
 
+    /// Open the install at `path`, first repairing what an interrupted install or
+    /// rollback left behind. The caller serializes installs. `alloc` is an arena.
     pub fn open(alloc: Allocator, io: Io, path: []const u8, environment: ?*const std.process.Environ.Map) !Target {
         const home: ?[]const u8 = if (environment) |env| env.get("HOME") else null;
         // Accept "~<sep>..." as well as "~/...": POSIX configs keep '/' for
         // Moonraker parity, a Windows-written config uses Dir.path.sep.
         const home_rhs: ?[]const u8 = if (path.len >= 2 and path[0] == '~' and (path[1] == '/' or path[1] == std.Io.Dir.path.sep)) path[2..] else null;
         const expanded = if (home_rhs) |rhs| try std.Io.Dir.path.join(alloc, &.{ home orelse return error.InvalidPath, rhs }) else host_mod.expandHome(alloc, path, home) catch return error.InvalidPath;
-        const resolved = try hostPath(alloc, io, expanded, forge_x_chroot);
+        const resolved = hostPath(alloc, io, expanded, forge_x_chroot) catch |err| switch (err) {
+            error.FileNotFound => try restoreMissing(alloc, io, expanded, forge_x_chroot),
+            else => return err,
+        };
         const name = std.Io.Dir.path.basename(resolved);
         const parent_path = std.Io.Dir.path.dirname(resolved) orelse return error.InvalidPath;
         if (!validRelative(name) or std.mem.eql(u8, resolved, "/")) return error.InvalidPath;
@@ -103,7 +162,40 @@ pub const Target = struct {
         errdefer parent.close(io);
         var target = try parent.openDir(io, name, .{ .follow_symlinks = false });
         target.close(io);
-        return .{ .parent = parent, .name = name, .backup = try alloc.print(".{s}.phobos-rollback", .{name}) };
+        const opened: Target = .{ .parent = parent, .name = name, .backup = try backupName(alloc, name) };
+        opened.sweepStages(io) catch |err| std.log.warn("cannot remove old update staging: {s}", .{@errorName(err)});
+        return opened;
+    }
+
+    /// Remove staging directories that a crash or power loss left in `parent`.
+    /// A rollback copy found in one returns to its place unless there is one
+    /// already. Staging with any other displaced install stays: it belongs to
+    /// another target, and may be the only copy.
+    fn sweepStages(self: Target, io: Io) !void {
+        const listing = try self.parent.openDir(io, ".", .{ .iterate = true });
+        defer listing.close(io);
+        var entries = listing.iterate();
+        while (try entries.next(io)) |entry| {
+            if (!isStageName(entry.name)) continue;
+            {
+                const stage = listing.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+                defer stage.close(io);
+                if (stage.renamePreserve(self.backup, listing, self.backup, io)) |_| {
+                    syncDirectory(io, listing);
+                } else |err| switch (err) {
+                    error.FileNotFound, error.PathAlreadyExists => {},
+                    else => return err,
+                }
+                var contents = stage.iterate();
+                const foreign = while (try contents.next(io)) |item| {
+                    for ([_][]const u8{ "release.zip", "new", self.backup }) |own| {
+                        if (std.mem.eql(u8, item.name, own)) break;
+                    } else break true;
+                } else false;
+                if (foreign) continue;
+            }
+            try listing.deleteTree(io, entry.name);
+        }
     }
 
     pub fn close(self: Target, io: Io) void {
@@ -317,29 +409,6 @@ fn isStageName(name: []const u8) bool {
     return true;
 }
 
-/// Remove staging directories that a crash or power loss left in `parent`.
-/// One that holds a displaced install is the only copy of it and stays.
-/// The caller serializes installs, so no live staging directory is present.
-fn sweepStages(io: Io, parent: Dir) !void {
-    const listing = try parent.openDir(io, ".", .{ .iterate = true });
-    defer listing.close(io);
-    var entries = listing.iterate();
-    while (try entries.next(io)) |entry| {
-        if (!isStageName(entry.name)) continue;
-        const displaced = blk: {
-            const stage = listing.openDir(io, entry.name, .{ .follow_symlinks = false }) catch break :blk true;
-            defer stage.close(io);
-            for ([_][]const u8{ "previous", "current" }) |name| {
-                if (stage.statFile(io, name, .{ .follow_symlinks = false })) |_| {
-                    break :blk true;
-                } else |err| if (err != error.FileNotFound) break :blk true;
-            }
-            break :blk false;
-        };
-        if (!displaced) try listing.deleteTree(io, entry.name);
-    }
-}
-
 fn temporary(io: Io, parent: Dir, name_buffer: []u8) ![]const u8 {
     for (0..8) |_| {
         var random: [stage_random]u8 = undefined;
@@ -354,7 +423,8 @@ fn temporary(io: Io, parent: Dir, name_buffer: []u8) ![]const u8 {
     return error.PathAlreadyExists;
 }
 
-/// The old directory is retained for rollback. A failed publish restores it.
+/// The old directory is retained for rollback. A failed publish restores it, and
+/// `Target.open` repairs an interrupted one.
 /// Install `release` over the target. A normal update returns false when the
 /// installed version already matches. `recover` (Forge-X `ZipDeploy.recover`)
 /// installs over a missing or invalid release and over the same version; an
@@ -363,8 +433,6 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
     if (target.read(alloc, io, src)) |old| {
         if (!recover and std.mem.eql(u8, std.mem.trimStart(u8, old.version, "v"), std.mem.trimStart(u8, release.version, "v"))) return false;
     } else |err| if (!recover or err == error.GitDirectory) return err;
-    sweepStages(io, target.parent) catch |err|
-        std.log.warn("cannot remove old update staging: {s}", .{@errorName(err)});
     var name_buffer: [96]u8 = undefined;
     const stage_name = try temporary(io, target.parent, &name_buffer);
     var cleanup = true;
@@ -442,9 +510,9 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
 }
 
 fn publish(io: Io, target: Target, stage: Dir, has_backup: bool, cleanup: *bool) !void {
-    if (has_backup) try target.parent.renamePreserve(target.backup, stage, "previous", io);
+    if (has_backup) try target.parent.renamePreserve(target.backup, stage, target.backup, io);
     target.parent.renamePreserve(target.name, target.parent, target.backup, io) catch |err| {
-        if (has_backup) stage.renamePreserve("previous", target.parent, target.backup, io) catch {
+        if (has_backup) stage.renamePreserve(target.backup, target.parent, target.backup, io) catch {
             cleanup.* = false;
             return error.RestoreFailed;
         };
@@ -455,25 +523,14 @@ fn publish(io: Io, target: Target, stage: Dir, has_backup: bool, cleanup: *bool)
             cleanup.* = false;
             return error.RestoreFailed;
         };
-        if (has_backup) stage.renamePreserve("previous", target.parent, target.backup, io) catch {
+        if (has_backup) stage.renamePreserve(target.backup, target.parent, target.backup, io) catch {
             cleanup.* = false;
             return error.RestoreFailed;
         };
         return err;
     };
-    // The extracted files were fsynced before the swaps, but the directory
-    // entries themselves were not: without fsyncing both directories a
-    // power loss can drop the rename that published the new tree (and the
-    // rollback copy) and resurrect the previous layout. Syncing both
-    // makes the completed publish/rollback durable.
-    dir_sync.syncHandle(target.parent, io) catch |err| {
-        std.log.warn("update publish: parent directory sync failed: {s}", .{@errorName(err)});
-        return err;
-    };
-    dir_sync.syncHandle(stage, io) catch |err| {
-        std.log.warn("update publish: staging directory sync failed: {s}", .{@errorName(err)});
-        return err;
-    };
+    syncDirectory(io, target.parent);
+    syncDirectory(io, stage);
 }
 
 pub fn rollback(alloc: Allocator, io: Io, target: Target, src: Source) !void {
@@ -488,36 +545,27 @@ pub fn rollback(alloc: Allocator, io: Io, target: Target, src: Source) !void {
         std.log.warn("rollback staging cleanup failed for {s}: {s}", .{ stage_name, @errorName(err) });
     const stage = try target.parent.openDir(io, stage_name, .{});
     defer stage.close(io);
-    try target.parent.renamePreserve(target.name, stage, "current", io);
+    try target.parent.renamePreserve(target.name, stage, target.backup, io);
     target.parent.renamePreserve(target.backup, target.parent, target.name, io) catch |err| {
-        stage.renamePreserve("current", target.parent, target.name, io) catch {
+        stage.renamePreserve(target.backup, target.parent, target.name, io) catch {
             cleanup = false;
             return error.RestoreFailed;
         };
         return err;
     };
-    stage.renamePreserve("current", target.parent, target.backup, io) catch |err| {
+    stage.renamePreserve(target.backup, target.parent, target.backup, io) catch |err| {
         target.parent.renamePreserve(target.name, target.parent, target.backup, io) catch {
             cleanup = false;
             return error.RestoreFailed;
         };
-        stage.renamePreserve("current", target.parent, target.name, io) catch {
+        stage.renamePreserve(target.backup, target.parent, target.name, io) catch {
             cleanup = false;
             return error.RestoreFailed;
         };
         return err;
     };
-    // Same durability contract as publish(): fsync both directories so the
-    // rollback swaps survive a power loss instead of leaving the new tree
-    // live again after a crash.
-    dir_sync.syncHandle(target.parent, io) catch |err| {
-        std.log.warn("update rollback: parent directory sync failed: {s}", .{@errorName(err)});
-        return err;
-    };
-    dir_sync.syncHandle(stage, io) catch |err| {
-        std.log.warn("update rollback: staging directory sync failed: {s}", .{@errorName(err)});
-        return err;
-    };
+    syncDirectory(io, target.parent);
+    syncDirectory(io, stage);
 }
 
 const testing = std.testing;
@@ -636,19 +684,165 @@ test "web ZIP install preserves settings executable modes and both rollback vers
 test "an abandoned staging directory is removed unless it holds a displaced install" {
     var temp = testing.tmpDir(.{});
     defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
     const io = testing.io;
     const partial = stage_prefix ++ "00112233445566778899aabb";
     const previous = stage_prefix ++ "10112233445566778899aabb";
-    const current = stage_prefix ++ "20112233445566778899aabb";
+    const other = stage_prefix ++ "20112233445566778899aabb";
     const linked = stage_prefix ++ "30112233445566778899aabb";
-    for ([_][]const u8{ partial ++ "/new", previous ++ "/previous", current ++ "/current", stage_prefix ++ "notes", "client/new" }) |path|
+    for ([_][]const u8{ partial ++ "/new", previous ++ "/previous", other ++ "/.other.phobos-rollback", stage_prefix ++ "notes", "client/new" }) |path|
         try temp.dir.createDirPath(io, path);
     try temp.dir.writeFile(io, .{ .sub_path = partial ++ "/release.zip", .data = "partial" });
     try temp.dir.symLink(io, "client", linked, .{ .is_directory = true });
-    try sweepStages(io, temp.dir);
+    const target = try Target.open(arena.allocator(), io, try temp.dir.realPathFileAlloc(io, "client", arena.allocator()), null);
+    defer target.close(io);
     try testing.expectError(error.FileNotFound, temp.dir.access(io, partial, .{}));
-    for ([_][]const u8{ previous ++ "/previous", current ++ "/current", stage_prefix ++ "notes", linked, "client/new" }) |path|
+    for ([_][]const u8{ previous ++ "/previous", other ++ "/.other.phobos-rollback", stage_prefix ++ "notes", linked, "client/new" }) |path|
         try temp.dir.access(io, path, .{});
+}
+
+/// `testing.io` that stops renaming after `renames` calls, as a crash does, or
+/// that cannot sync.
+const CutShort = struct {
+    var renames: usize = 0;
+
+    fn rename(userdata: ?*anyopaque, old_dir: Dir, old_path: []const u8, new_dir: Dir, new_path: []const u8) Dir.RenamePreserveError!void {
+        if (renames == 0) return error.Unexpected;
+        renames -= 1;
+        return testing.io.vtable.dirRenamePreserve(userdata, old_dir, old_path, new_dir, new_path);
+    }
+
+    fn sync(_: ?*anyopaque, _: Io.File) Io.File.SyncError!void {
+        return error.InputOutput;
+    }
+};
+
+fn writeInstall(dir: Dir, path: []const u8, version: []const u8) !void {
+    try dir.createDirPath(testing.io, path);
+    const install_dir = try dir.openDir(testing.io, path, .{});
+    defer install_dir.close(testing.io);
+    var buffer: [128]u8 = undefined;
+    const data = try std.mem.print(&buffer, "{{\"project_owner\":\"owner\",\"project_name\":\"project\",\"version\":\"{s}\"}}", .{version});
+    try install_dir.writeFile(testing.io, .{ .sub_path = "release_info.json", .data = data });
+}
+
+/// Install 2.0 over 1.0, or roll 1.0 back to 0.9, and stop after `renames`
+/// renames. Then open the target again and check both installs.
+fn expectRepaired(op: enum { first_install, install, rollback }, renames: usize, sync_fails: bool) !void {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try writeInstall(temp.dir, "client", "1.0");
+    if (op != .first_install) try writeInstall(temp.dir, ".client.phobos-rollback", "0.9");
+    const path = try temp.dir.realPathFileAlloc(testing.io, "client", alloc);
+    var vtable = testing.io.vtable.*;
+    vtable.dirRenamePreserve = CutShort.rename;
+    if (sync_fails) vtable.fileSync = CutShort.sync;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    const total: usize = if (op == .first_install) 2 else 3;
+    {
+        const target = try Target.open(alloc, testing.io, path, null);
+        defer target.close(testing.io);
+        CutShort.renames = renames;
+        const outcome = if (op == .rollback) rollback(alloc, io, target, fixture_source) else outcome: {
+            var name_buffer: [96]u8 = undefined;
+            const stage = try temp.dir.openDir(testing.io, try temporary(testing.io, target.parent, &name_buffer), .{});
+            defer stage.close(testing.io);
+            try writeInstall(stage, "new", "2.0");
+            var cleanup = true;
+            break :outcome publish(io, target, stage, op == .install, &cleanup);
+        };
+        if (renames >= total) try outcome else if (outcome) |_| return error.TestUnexpectedResult else |_| {}
+    }
+    const target = try Target.open(alloc, testing.io, path, null);
+    defer target.close(testing.io);
+    const finished = if (op == .rollback) renames > 0 else renames >= total;
+    const expected: [2]?[]const u8 = if (op == .rollback)
+        if (finished) .{ "0.9", "1.0" } else .{ "1.0", "0.9" }
+    else if (finished) .{ "2.0", "1.0" } else .{ "1.0", if (op == .install) "0.9" else null };
+    for ([_][]const u8{ target.name, target.backup }, expected) |name, version| {
+        const dir = target.parent.openDir(testing.io, name, .{}) catch |err| {
+            try testing.expectEqual(error.FileNotFound, err);
+            try testing.expectEqual(null, version);
+            continue;
+        };
+        defer dir.close(testing.io);
+        try testing.expectEqualStrings(version orelse "", (try installed(alloc, testing.io, dir, fixture_source)).version);
+    }
+    const listing = try temp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer listing.close(testing.io);
+    var entries = listing.iterate();
+    while (try entries.next(testing.io)) |entry| try testing.expect(!isStageName(entry.name));
+}
+
+test "an install or rollback cut short after any rename is repaired when the target opens" {
+    for (0..3) |renames| try expectRepaired(.first_install, renames, false);
+    for (0..4) |renames| try expectRepaired(.install, renames, false);
+    for (0..4) |renames| try expectRepaired(.rollback, renames, false);
+}
+
+test "a completed install or rollback succeeds when the directory cannot be synced" {
+    try expectRepaired(.first_install, 2, true);
+    try expectRepaired(.install, 3, true);
+    try expectRepaired(.rollback, 3, true);
+}
+
+test "fuzz an interrupted install or rollback keeps every version" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var bytes: [3]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            try expectRepaired(@fromBackingInt(@as(u2, @intCast(bytes[0] % 3))), bytes[1] % 5, bytes[2] & 1 != 0);
+        }
+    }.run, .{});
+}
+
+test "a missing install is restored through a dangling link and under the fallback root" {
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try temp.dir.realPathFileAlloc(testing.io, ".", alloc);
+    try writeInstall(temp.dir, "www/.client.phobos-rollback", "1.0");
+    try temp.dir.symLink(testing.io, "www/client", "link", .{ .is_directory = true });
+    const linked = try Target.open(alloc, testing.io, try Dir.path.join(alloc, &.{ root, "link" }), null);
+    defer linked.close(testing.io);
+    try testing.expectEqualStrings("1.0", (try linked.read(alloc, testing.io, fixture_source)).version);
+
+    try writeInstall(temp.dir, "chroot/phobos-test/.client.phobos-rollback", "1.0");
+    const restored = try restoreMissing(alloc, testing.io, "/phobos-test/client", try Dir.path.join(alloc, &.{ root, "chroot" }));
+    try testing.expectEqualStrings(try Dir.path.join(alloc, &.{ root, "chroot/phobos-test/client" }), restored);
+    try temp.dir.access(testing.io, "chroot/phobos-test/client/release_info.json", .{});
+
+    try temp.dir.symLink(testing.io, "loop", "loop", .{});
+    try testing.expectError(error.SymLinkLoop, missingPath(alloc, testing.io, try Dir.path.join(alloc, &.{ root, "loop" })));
+    try testing.expectError(error.FileNotFound, restoreMissing(alloc, testing.io, try Dir.path.join(alloc, &.{ root, "gone/client" }), ""));
+    try testing.expectError(error.FileNotFound, Target.open(alloc, testing.io, try Dir.path.join(alloc, &.{ root, "gone" }), null));
+}
+
+test "fuzz missing paths resolve below their parent" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var temp = testing.tmpDir(.{});
+            defer temp.cleanup();
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const root = try temp.dir.realPathFileAlloc(testing.io, ".", alloc);
+            var bytes: [12]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const name = try alloc.print("{x}", .{bytes});
+            const path = try Dir.path.join(alloc, &.{ root, name });
+            try testing.expectEqualStrings(path, try missingPath(alloc, testing.io, path));
+            try testing.expectError(error.FileNotFound, restoreMissing(alloc, testing.io, path, root));
+            try writeInstall(temp.dir, try backupName(alloc, name), "1.0");
+            try testing.expectEqualStrings(path, try restoreMissing(alloc, testing.io, path, root));
+        }
+    }.run, .{});
 }
 
 test "fuzz staging names accept only generated directories" {

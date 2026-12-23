@@ -105,11 +105,15 @@ renames. A failed publish restores the current install and its prior backup.
 The previous install remains at `.<directory>.phobos-rollback`; rollback swaps
 the two validated versions without downloading or contacting GitHub. Service
 failure leaves the installed version and backup available and returns an error.
-This is a directory replacement with a brief rename gap, not a filesystem
-transaction across power loss. An unrecoverable rename failure retains the
-private staging directory for repair rather than deleting an original copy.
-The next install removes `.phobos-update-*` staging directories that a crash left
-behind, except one that holds a displaced install.
+The replacement is two or three renames, not one transaction. A crash, a power
+loss or a failed rename between them can leave the path missing or the rollback
+copy inside a staging directory. The daemon repairs that at startup, and every
+status, refresh, update or rollback of the source repairs it too: the rollback
+copy returns to a missing path, a copy in staging returns to
+`.<directory>.phobos-rollback`, and `.phobos-update-*` directories are removed. A
+rollback that was cut short is completed. So removing a web client by hand means
+removing its rollback copy as well. A staging directory that holds the install of
+another source, or one from v0.11.0 or older with a displaced install, stays.
 
 Automated download, extraction, install, rollback and service tests use loopback
 HTTP, owned temporary directories, temporary Git repositories, or injected callbacks.
