@@ -291,6 +291,9 @@ lives in those docs; this section captures the load-bearing parameters per metho
   (registered per-root via `register_static_file_handler`). A single
   `Range: bytes=...` request answers 206 with `Content-Range` (416 when
   unsatisfiable); other units and multi-range sets are ignored (200 full body).
+  Responses name the file in `Content-Disposition` and carry `Last-Modified`;
+  `If-Modified-Since` with that value answers 304, `If-Range` with another value
+  sends the whole file, and `HEAD` answers the headers alone.
 
 ### 3.3 database (database.py)
 

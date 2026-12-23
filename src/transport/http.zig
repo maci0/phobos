@@ -171,6 +171,10 @@ pub const HttpCreds = struct {
     host: ?[]const u8 = null,
     /// `Content-Type` header.
     content_type: ?[]const u8 = null,
+    /// `Range`, `If-Range` and `If-Modified-Since`, used by file downloads.
+    range: ?[]const u8 = null,
+    if_range: ?[]const u8 = null,
+    if_modified_since: ?[]const u8 = null,
 };
 
 /// Shared dispatch trampoline (see jsonrpc.callHandlerTramp) — one definition
@@ -421,8 +425,8 @@ pub fn handleParsed(
     }
 
     // Unsupported HTTP verb (PUT/PATCH/HEAD/...): 405 when the path is a known
-    // HTTP route, else 404. HEAD must not alias to GET — std.http.Server
-    // would strip the body, silently answering a different contract.
+    // HTTP route, else 404. serveConnInner maps HEAD to GET
+    // for file downloads only, as Moonraker does.
     const verb = method orelse {
         if (hasRouteForPath(srv, path)) return methodNotAllowedResponse(srv, path, alloc);
         // File-serve paths accept GET/DELETE only (folded into the Allow set).
@@ -623,8 +627,10 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
 
         // Copy head fields before reading the body: the body reader
         // invalidates the string memory backing `req.head`.
-        const verb = RequestType.fromHttp(req.head.method);
         const target = try alloc.dupe(u8, req.head.target);
+        // HEAD exists for file downloads only, as in Moonraker; std.http omits
+        // the body.
+        const verb: ?RequestType = if (req.head.method == .HEAD and srv.file_ctx != null and isFileServePath(pathOf(target))) .GET else RequestType.fromHttp(req.head.method);
         var creds = try extractCreds(&req, target, alloc);
         const addr = authz.resolveClientAddr(peer_ip, creds.x_real_ip, creds.x_forwarded_for, srv.use_xheaders);
         creds.remote_ip = try alloc.dupe(u8, addr.client);
@@ -764,7 +770,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
             // logAccess stays off this path to avoid double lines.
             // A failure escaping after the head is sent truncates the
             // download; name the file and error so it is not a silent close.
-            sendFileStreaming(io, &req, file_request, alloc, headers) catch |err| {
+            sendFileStreaming(io, &req, file_request, creds, alloc, headers) catch |err| {
                 std.log.warn("file download failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
                 return;
             };
@@ -1169,23 +1175,65 @@ const ByteRange = union(enum) {
         if (end < start) return .unsatisfiable;
         return .{ .satisfiable = .{ .start = start, .end = end } };
     }
-
-    fn requestRange(req: *std.http.Server.Request, size: u64) ByteRange {
-        var it = req.iterateHeaders();
-        while (it.next()) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "range")) return parse(h.value, size);
-        }
-        return .ignore;
-    }
 };
+
+/// What a download request asks of a file with this size and modification date.
+/// Conditions compare the date text: clients echo the `Last-Modified` they got.
+fn downloadRange(creds: HttpCreds, size: u64, last_modified: []const u8) union(enum) { not_modified, range: ByteRange } {
+    if (creds.if_modified_since) |date| if (std.mem.eql(u8, date, last_modified)) return .not_modified;
+    // A resumed download of a changed file restarts from the beginning.
+    if (creds.if_range) |version| if (!std.mem.eql(u8, version, last_modified)) return .{ .range = .ignore };
+    return .{ .range = .parse(creds.range orelse "", size) };
+}
+
+/// `seconds` since the epoch as an HTTP date, e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn httpDate(buf: *[29]u8, seconds: i64) []const u8 {
+    // Clamp to years 1970..9999, which always fill the buffer exactly.
+    const time: std.time.epoch.EpochSeconds = .{ .secs = @intCast(std.math.clamp(seconds, 0, 253_402_300_799)) };
+    const day = time.getEpochDay();
+    const year_day = day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const clock_time = time.getDaySeconds();
+    // 1970-01-01 was a Thursday.
+    const weekday = ([_][]const u8{ "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed" })[@intCast(day.day % 7)];
+    const month = ([_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" })[month_day.month.numeric() - 1];
+    return std.mem.print(buf, "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT", .{
+        weekday,                      @as(u32, month_day.day_index) + 1, month,                             year_day.year,
+        clock_time.getHoursIntoDay(), clock_time.getMinutesIntoHour(),   clock_time.getSecondsIntoMinute(),
+    }) catch unreachable;
+}
+
+/// `Content-Disposition` naming the download `name`: an ASCII fallback plus the
+/// exact UTF-8 name (RFC 6266).
+fn attachmentHeader(alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("attachment; filename=\"");
+    for (name) |c| switch (c) {
+        '"', '\\' => try w.writeAll(&.{ '\\', c }),
+        // One mark per character: the lead byte of a UTF-8 sequence counts.
+        0...0x1f, 0x7f, 0xc0...0xff => try w.writeByte('?'),
+        0x80...0xbf => {},
+        else => try w.writeByte(c),
+    };
+    try w.writeAll("\"; filename*=UTF-8''");
+    try std.Uri.Component.percentEncode(w, name, struct {
+        fn plain(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
+        }
+    }.plain);
+    return out.toOwnedSlice();
+}
 
 /// Stream a file from disk to the HTTP response in 64 KB chunks, with
 /// content-length set from the file size, so a download uses constant memory
 /// regardless of file size (large gcode would otherwise buffer whole-file in the
 /// request arena). Replies 404 if the file can't be opened. A satisfiable
 /// single `Range` request answers 206 with `Content-Range` (Tornado's
-/// StaticFileHandler parity); an unsatisfiable one answers 416.
-fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, alloc: std.mem.Allocator, headers: []const std.http.Header) !void {
+/// StaticFileHandler parity); an unsatisfiable one answers 416, and a matching
+/// `If-Modified-Since` 304.
+fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, creds: HttpCreds, alloc: std.mem.Allocator, headers: []const std.http.Header) !void {
     const f = file_request.openFile(io, alloc) catch |err| {
         if (err == error.Forbidden) return req.respond("{\"error\":{\"code\":403,\"message\":\"Forbidden\"}}", .{ .status = .forbidden, .extra_headers = headers });
         if (err != error.FileNotFound and err != error.NotFound and err != error.NotDir) {
@@ -1205,7 +1253,10 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
         });
     };
 
-    const range = ByteRange.requestRange(req, st.size);
+    var date_buf: [29]u8 = undefined;
+    const last_modified = httpDate(&date_buf, st.mtime.toSeconds());
+    const wanted = downloadRange(creds, st.size, last_modified);
+    const range: ByteRange = if (wanted == .range) wanted.range else .ignore;
     if (range == .unsatisfiable) {
         const hdrs = try alloc.alloc(std.http.Header, headers.len + 1);
         @memcpy(hdrs[0..headers.len], headers);
@@ -1220,7 +1271,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     var fr = f.reader(io, &rbuf);
     var start: u64 = 0;
     var length: u64 = st.size;
-    var status: std.http.Status = .ok;
+    var status: std.http.Status = if (wanted == .not_modified) .not_modified else .ok;
     if (range == .satisfiable) {
         start = range.satisfiable.start;
         length = range.satisfiable.end - range.satisfiable.start + 1;
@@ -1230,34 +1281,31 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
             return error.DownloadAborted;
         };
     }
-    // One extra slot for Accept-Ranges, two when Content-Range joins, plus
-    // one for the download CSP below.
-    const base_count: usize = if (range == .satisfiable) 2 else 1;
-    const extra_count: usize = base_count + 1;
-    const file_headers = try alloc.alloc(std.http.Header, headers.len + extra_count);
-    @memcpy(file_headers[0..headers.len], headers);
+    var list: std.ArrayList(std.http.Header) = try .initCapacity(alloc, headers.len + 5);
+    list.appendSliceAssumeCapacity(headers);
     const extension = std.Io.Dir.path.extension(file_request.rel);
     const mime: []const u8 = if (std.ascii.eqlIgnoreCase(extension, ".png")) "image/png" else if (std.ascii.eqlIgnoreCase(extension, ".jpg") or std.ascii.eqlIgnoreCase(extension, ".jpeg")) "image/jpeg" else if (std.ascii.eqlIgnoreCase(extension, ".zip")) "application/zip" else "application/octet-stream";
-    for (file_headers[0..headers.len]) |*header| {
+    for (list.items) |*header| {
         if (std.ascii.eqlIgnoreCase(header.name, "content-type")) header.value = mime;
     }
-    var n: usize = headers.len;
-    file_headers[n] = .{ .name = "Accept-Ranges", .value = "bytes" };
-    n += 1;
+    list.appendAssumeCapacity(.{ .name = "Accept-Ranges", .value = "bytes" });
+    list.appendAssumeCapacity(.{ .name = "Last-Modified", .value = last_modified });
+    list.appendAssumeCapacity(.{ .name = "Content-Disposition", .value = try attachmentHeader(alloc, std.Io.Dir.path.basename(file_request.rel)) });
     // Downloads are inert bytes, never a document in this origin: sandbox
     // the response so a served .svg/.html (custom macros, uploads) cannot
     // run script under the API origin even if a client sniffs past the
     // octet-stream type and nosniff. JSON responses keep the shared set.
-    file_headers[n] = .{ .name = "Content-Security-Policy", .value = "default-src 'none'; sandbox" };
-    n += 1;
+    list.appendAssumeCapacity(.{ .name = "Content-Security-Policy", .value = "default-src 'none'; sandbox" });
     if (range == .satisfiable) {
-        file_headers[n] = .{ .name = "Content-Range", .value = try alloc.print("bytes {d}-{d}/{d}", .{ range.satisfiable.start, range.satisfiable.end, st.size }) };
+        list.appendAssumeCapacity(.{ .name = "Content-Range", .value = try alloc.print("bytes {d}-{d}/{d}", .{ range.satisfiable.start, range.satisfiable.end, st.size }) });
     }
     var send_buf: [16 * 1024]u8 = undefined;
     var bw = try req.respondStreaming(&send_buf, .{
         .content_length = length,
-        .respond_options = .{ .status = status, .extra_headers = file_headers },
+        .respond_options = .{ .status = status, .extra_headers = list.items },
     });
+    // Both keep the Content-Length a full GET would send, without the body.
+    if (req.head.method == .HEAD or status == .not_modified) return bw.flush();
     // Send the advertised size; growth is ignored and truncation aborts the response.
     fr.interface.streamExact64(&bw.writer, length) catch |err| {
         // A mid-stream failure (file shrank, disk error, client gone) leaves
@@ -1453,6 +1501,12 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             if (h.value.len != 0) creds.idempotency_key = try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
             creds.content_type = try alloc.dupe(u8, h.value);
+        } else if (std.ascii.eqlIgnoreCase(h.name, "range")) {
+            creds.range = try alloc.dupe(u8, h.value);
+        } else if (std.ascii.eqlIgnoreCase(h.name, "if-range")) {
+            creds.if_range = try alloc.dupe(u8, h.value);
+        } else if (std.ascii.eqlIgnoreCase(h.name, "if-modified-since")) {
+            creds.if_modified_since = try alloc.dupe(u8, h.value);
         }
     }
 
@@ -2818,6 +2872,85 @@ test "file downloads carry a sandbox CSP" {
             found_csp = true;
     }
     try std.testing.expect(found_csp);
+}
+
+test "httpDate formats IMF-fixdate and clamps" {
+    var buf: [29]u8 = undefined;
+    try std.testing.expectEqualStrings("Sun, 06 Nov 1994 08:49:37 GMT", httpDate(&buf, 784111777));
+    try std.testing.expectEqualStrings("Thu, 29 Feb 2024 00:00:00 GMT", httpDate(&buf, 1709164800));
+    try std.testing.expectEqualStrings("Thu, 01 Jan 1970 00:00:00 GMT", httpDate(&buf, -5));
+    try std.testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", httpDate(&buf, std.math.maxInt(i64)));
+}
+
+test "fuzz httpDate always fills its buffer" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [29]u8 = undefined;
+            const text = httpDate(&buf, smith.valueWithHash(i64, 0));
+            try std.testing.expectEqual(@as(usize, 29), text.len);
+            try std.testing.expect(std.mem.endsWith(u8, text, " GMT"));
+        }
+    }.run, .{});
+}
+
+test "attachmentHeader escapes quotes, controls and non-ASCII names" {
+    const a = std.testing.allocator;
+    const value = try attachmentHeader(a, "a \"\xc3\xa9\r\n.gcode");
+    defer a.free(value);
+    try std.testing.expectEqualStrings("attachment; filename=\"a \\\"???.gcode\"; filename*=UTF-8''a%20%22%C3%A9%0D%0A.gcode", value);
+}
+
+test "fuzz attachmentHeader never emits a control or non-ASCII byte" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var name: [32]u8 = undefined;
+            smith.bytesWithHash(&name, 0);
+            const value = try attachmentHeader(std.testing.allocator, &name);
+            defer std.testing.allocator.free(value);
+            for (value) |c| try std.testing.expect(c >= 0x20 and c < 0x7f);
+        }
+    }.run, .{});
+}
+
+test "downloads answer HEAD, conditional and resumed requests" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    const uploaded = try ts.uploadFile(alloc, "gcodes", null, "d.gcode", "0123456789");
+    defer alloc.free(uploaded);
+    const stat = try ts.tmp.dir.statFile(ts.io, "gcodes/d.gcode", .{});
+    var date_buf: [29]u8 = undefined;
+    const date = httpDate(&date_buf, stat.mtime.toSeconds());
+    const old = "Thu, 01 Jan 1970 00:00:00 GMT";
+
+    for ([_]struct { method: []const u8 = "GET", name: []const u8 = "X", value: []const u8 = "", tail: []const u8 = "", status: []const u8, length: usize, body: []const u8 }{
+        .{ .status = "200 OK", .length = 10, .body = "0123456789" },
+        .{ .method = "HEAD", .status = "200 OK", .length = 10, .body = "" },
+        .{ .name = "If-Modified-Since", .value = date, .status = "304 Not Modified", .length = 10, .body = "" },
+        .{ .name = "If-Modified-Since", .value = old, .status = "200 OK", .length = 10, .body = "0123456789" },
+        .{ .name = "If-Range", .value = date, .tail = "Range: bytes=8-\r\n\r\n", .status = "206 Partial Content", .length = 2, .body = "89" },
+        .{ .name = "If-Range", .value = old, .tail = "Range: bytes=8-\r\n\r\n", .status = "200 OK", .length = 10, .body = "0123456789" },
+        // The headers survive reading a request body.
+        .{ .name = "Range", .value = "bytes=8-", .tail = "Content-Length: 2\r\n\r\n{}", .status = "206 Partial Content", .length = 2, .body = "89" },
+    }) |case| {
+        const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+        defer stream.close(ts.io);
+        var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+        var wb: [512]u8 = undefined;
+        var writer = stream.writer(deadline.io(), &wb);
+        try writer.interface.print("{s} /server/files/gcodes/d.gcode HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{s}: {s}\r\n{s}", .{ case.method, case.name, case.value, if (case.tail.len != 0) case.tail else "\r\n" });
+        try writer.interface.flush();
+        var rb: [4096]u8 = undefined;
+        var reader = stream.reader(deadline.io(), &rb);
+        const reply = try reader.interface.allocRemaining(alloc, .limited(4096));
+        defer alloc.free(reply);
+        try std.testing.expectStringStartsWith(reply["HTTP/1.1 ".len..], case.status);
+        const head_end = std.mem.find(u8, reply, "\r\n\r\n").?;
+        try std.testing.expectEqualStrings(case.body, reply[head_end + 4 ..]);
+        var length_buf: [32]u8 = undefined;
+        for ([_][]const u8{ try std.mem.print(&length_buf, "content-length: {d}\r\n", .{case.length}), "Content-Disposition: attachment; filename=\"d.gcode\"", "Last-Modified: " }) |line|
+            try std.testing.expect(std.mem.find(u8, reply, line) != null);
+    }
 }
 
 test "ByteRange.parse: single-range forms, suffix, unsatisfiable, ignored" {
