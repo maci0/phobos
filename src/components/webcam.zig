@@ -96,22 +96,10 @@ pub const Webcam = struct {
     /// is safe to use after the Webcam is freed.
     pub fn asJson(self: *const Webcam, alloc: std.mem.Allocator) !std.json.Value {
         var obj: std.json.ObjectMap = .empty;
-        try obj.put(alloc, "name", .{ .string = try alloc.dupe(u8, self.name) });
-        try obj.put(alloc, "enabled", .{ .bool = self.enabled });
-        try obj.put(alloc, "icon", .{ .string = try alloc.dupe(u8, self.icon) });
-        try obj.put(alloc, "aspect_ratio", .{ .string = try alloc.dupe(u8, self.aspect_ratio) });
-        try obj.put(alloc, "target_fps", .{ .integer = self.target_fps });
-        try obj.put(alloc, "target_fps_idle", .{ .integer = self.target_fps_idle });
-        try obj.put(alloc, "location", .{ .string = try alloc.dupe(u8, self.location) });
-        try obj.put(alloc, "service", .{ .string = try alloc.dupe(u8, self.service) });
-        try obj.put(alloc, "stream_url", .{ .string = try alloc.dupe(u8, self.stream_url) });
-        try obj.put(alloc, "snapshot_url", .{ .string = try alloc.dupe(u8, self.snapshot_url) });
-        try obj.put(alloc, "flip_horizontal", .{ .bool = self.flip_horizontal });
-        try obj.put(alloc, "flip_vertical", .{ .bool = self.flip_vertical });
-        try obj.put(alloc, "rotation", .{ .integer = self.rotation });
-        try obj.put(alloc, "source", .{ .string = try alloc.dupe(u8, self.source) });
-        try obj.put(alloc, "extra_data", try jv.deepCopy(alloc, .{ .object = self.extra_data }));
-        try obj.put(alloc, "uid", .{ .string = try alloc.dupe(u8, self.uid) });
+        inline for (@typeInfo(Webcam).@"struct".field_names) |field| {
+            const value = jsonValue(@field(self, field));
+            try obj.put(alloc, field, if (value == .string) .{ .string = try alloc.dupe(u8, value.string) } else try jv.deepCopy(alloc, value));
+        }
         return .{ .object = obj };
     }
 
@@ -145,7 +133,6 @@ pub const Webcam = struct {
 // --- CAM_FIELDS mapping (API field → DB field, from webcam.py) ---
 
 // Maps API field name → DB (camelCase) field name for persistence.
-// Extra fields (location, rotation, extra_data) stored directly.
 const CamFieldMapping = struct {
     api: []const u8,
     db: []const u8,
@@ -163,7 +150,21 @@ const cam_fields = [_]CamFieldMapping{
     .{ .api = "target_fps_idle", .db = "targetFpsIdle" },
     .{ .api = "aspect_ratio", .db = "aspectRatio" },
     .{ .api = "icon", .db = "icon" },
+    .{ .api = "location", .db = "location" },
+    .{ .api = "rotation", .db = "rotation" },
+    .{ .api = "extra_data", .db = "extra_data" },
 };
+
+/// JSON form of one `Webcam` field, borrowing its strings and object.
+fn jsonValue(value: anytype) std.json.Value {
+    return switch (@TypeOf(value)) {
+        []const u8 => .{ .string = value },
+        bool => .{ .bool = value },
+        i64 => .{ .integer = value },
+        std.json.ObjectMap => .{ .object = value },
+        else => comptime unreachable,
+    };
+}
 
 // --- Context ---
 
@@ -524,35 +525,7 @@ pub const WebcamCtx = struct {
 /// Convert a Webcam to its DB representation (camelCase keys, matches _save_cam).
 fn toDbValue(alloc: std.mem.Allocator, cam: *const Webcam) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
-    // Apply CAM_FIELDS mapping
-    for (cam_fields) |f| {
-        if (std.mem.eql(u8, f.api, "name")) {
-            try obj.put(alloc, f.db, .{ .string = cam.name });
-        } else if (std.mem.eql(u8, f.api, "service")) {
-            try obj.put(alloc, f.db, .{ .string = cam.service });
-        } else if (std.mem.eql(u8, f.api, "target_fps")) {
-            try obj.put(alloc, f.db, .{ .integer = cam.target_fps });
-        } else if (std.mem.eql(u8, f.api, "stream_url")) {
-            try obj.put(alloc, f.db, .{ .string = cam.stream_url });
-        } else if (std.mem.eql(u8, f.api, "snapshot_url")) {
-            try obj.put(alloc, f.db, .{ .string = cam.snapshot_url });
-        } else if (std.mem.eql(u8, f.api, "flip_horizontal")) {
-            try obj.put(alloc, f.db, .{ .bool = cam.flip_horizontal });
-        } else if (std.mem.eql(u8, f.api, "flip_vertical")) {
-            try obj.put(alloc, f.db, .{ .bool = cam.flip_vertical });
-        } else if (std.mem.eql(u8, f.api, "enabled")) {
-            try obj.put(alloc, f.db, .{ .bool = cam.enabled });
-        } else if (std.mem.eql(u8, f.api, "target_fps_idle")) {
-            try obj.put(alloc, f.db, .{ .integer = cam.target_fps_idle });
-        } else if (std.mem.eql(u8, f.api, "aspect_ratio")) {
-            try obj.put(alloc, f.db, .{ .string = cam.aspect_ratio });
-        } else if (std.mem.eql(u8, f.api, "icon")) {
-            try obj.put(alloc, f.db, .{ .string = cam.icon });
-        }
-    }
-    try obj.put(alloc, "location", .{ .string = cam.location });
-    try obj.put(alloc, "rotation", .{ .integer = cam.rotation });
-    try obj.put(alloc, "extra_data", .{ .object = cam.extra_data });
+    inline for (cam_fields) |f| try obj.put(alloc, f.db, jsonValue(@field(cam, f.api)));
     return .{ .object = obj };
 }
 

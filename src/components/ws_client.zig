@@ -91,12 +91,7 @@ pub const WsClient = struct {
 
     /// Connect to `host:port` and complete the WS upgrade handshake for `path`.
     /// Heap-allocated (stable address; reader/writer hold pointers into it).
-    /// Unbounded; see `connectBounded` for a deadline covering the whole
-    /// connect + TLS + upgrade exchange.
-    pub fn connect(gpa: std.mem.Allocator, io: Io, host: []const u8, port: u16, path: []const u8, tls_opts: ?tls_transport.Options) !*WsClient {
-        return connectBounded(gpa, io, .none, host, port, path, tls_opts);
-    }
-
+    /// `timeout` covers the whole connect + TLS + upgrade exchange.
     pub fn connectBounded(gpa: std.mem.Allocator, io: Io, timeout: Io.Timeout, host: []const u8, port: u16, path: []const u8, tls_opts: ?tls_transport.Options) !*WsClient {
         // One deadline covers the TCP connect, TLS, and WS upgrade. The
         // connect itself races a concurrent task (threaded Io panics on a
@@ -346,7 +341,7 @@ test "WsClient: message larger than the reader buffer" {
     const payload: [9000]u8 = @splat('x');
     var future = try io.concurrent(testServer, .{ &server, io, @as([]const u8, &payload) });
     defer future.cancel(io);
-    const ws = try WsClient.connect(testing.allocator, io, "localhost", testServerPort(&server), "/websocket", null);
+    const ws = try WsClient.connectBounded(testing.allocator, io, .none, "localhost", testServerPort(&server), "/websocket", null);
     defer ws.deinit();
     const message = try ws.readMessage(testing.allocator);
     defer testing.allocator.free(message.data);
@@ -400,7 +395,7 @@ test "WebSocket heartbeat detects a silent peer and accepts matching pongs" {
         defer server.deinit(aio);
         var peer = try aio.concurrent(Peer.run, .{ &server, aio, answer, false });
         defer peer.cancel(aio) catch {};
-        const ws = try WsClient.connect(testing.allocator, aio, "127.0.0.1", testServerPort(&server), "/", null);
+        const ws = try WsClient.connectBounded(testing.allocator, aio, .none, "127.0.0.1", testServerPort(&server), "/", null);
         defer ws.deinit();
         ws.enableHeartbeat(.fromMilliseconds(20), .fromMilliseconds(50));
         const started = Io.Clock.Timestamp.now(aio, .awake);
@@ -418,7 +413,7 @@ test "WebSocket heartbeat detects a silent peer and accepts matching pongs" {
     defer server.deinit(aio);
     var peer = try aio.concurrent(Peer.run, .{ &server, aio, false, true });
     defer peer.cancel(aio) catch {};
-    const ws = try WsClient.connect(testing.allocator, aio, "127.0.0.1", testServerPort(&server), "/", null);
+    const ws = try WsClient.connectBounded(testing.allocator, aio, .none, "127.0.0.1", testServerPort(&server), "/", null);
     defer ws.deinit();
     ws.enableHeartbeat(.fromMilliseconds(20), .fromMilliseconds(50));
     try testing.expectError(error.ReadFailed, ws.readMessage(testing.allocator));
@@ -491,7 +486,7 @@ test "WsClient: handshake then read a server text frame" {
     const payload = "{\"resource\":\"spool\",\"type\":\"deleted\",\"payload\":{\"id\":5}}";
     var sf = try io.concurrent(testServer, .{ &server, io, @as([]const u8, payload) });
 
-    const ws = try WsClient.connect(alloc, io, "127.0.0.1", port, "/api/v1/spool", null);
+    const ws = try WsClient.connectBounded(alloc, io, .none, "127.0.0.1", port, "/api/v1/spool", null);
     const msg = try ws.readMessage(alloc);
     defer alloc.free(msg.data);
     try testing.expectEqual(Opcode.text, msg.opcode);
@@ -526,7 +521,7 @@ test "WebSocket assembles fragments and answers interleaved pings" {
     };
     var future = try aio.concurrent(Peer.run, .{ &server, aio });
     defer future.cancel(aio) catch {};
-    const ws = try WsClient.connect(testing.allocator, aio, "127.0.0.1", testServerPort(&server), "/", null);
+    const ws = try WsClient.connectBounded(testing.allocator, aio, .none, "127.0.0.1", testServerPort(&server), "/", null);
     defer ws.deinit();
     const message = try ws.readMessage(testing.allocator);
     defer testing.allocator.free(message.data);
@@ -571,7 +566,7 @@ test "WebSocket TLS verifies the server certificate and hostname" {
     defer future.cancel(aio);
     var client: ?*WsClient = null;
     for (0..50) |_| {
-        client = WsClient.connect(testing.allocator, aio, "localhost", port, "/", .{ .host = "localhost", .ca_path = cert }) catch {
+        client = WsClient.connectBounded(testing.allocator, aio, .none, "localhost", port, "/", .{ .host = "localhost", .ca_path = cert }) catch {
             try aio.sleep(.fromMilliseconds(10), .awake);
             continue;
         };
