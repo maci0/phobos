@@ -2395,13 +2395,15 @@ test "fuzz expressions: operator soup never crashes" {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            const atoms = [_][]const u8{ "1", "-", " - ", "not ", " and ", " or ", " in ", " not in ", "x", ".y", "(", ")", "[", "]", ",", "|int", "|float", "\"s\"", "2.5", " is defined", "~", "//", "%", "{", "}", ":", "'%s%.1f\\n'", ".split()", "|urlencode" };
+            const atoms = [_][]const u8{ "1", "-", " - ", "not ", " and ", " or ", " in ", " not in ", "x", ".y", "(", ")", "[", "]", ",", "|int", "|float", "\"s\"", "2.5", " is defined", "~", "//", "%", "{", "}", ":", "'%s%.1f\\n'", ".split()", "|urlencode", " if ", " else " };
             var src: std.ArrayList(u8) = .empty;
             try src.appendSlice(a, "{ ");
             const n = smith.valueRangeAtMostWithHash(u8, 0, 24, 0);
             for (0..n) |i| try src.appendSlice(a, atoms[smith.valueRangeAtMostWithHash(u8, 0, atoms.len - 1, @intCast(i + 1))]);
             try src.appendSlice(a, " }");
             _ = renderTextForTest(a, src.items, &.{.{ "x", .{ .integer = 3 } }}) catch {};
+            const loop = try a.print("{{% for x in {s} %}}{{ x }}{{% else %}}-{{% endfor %}}", .{src.items[2 .. src.items.len - 2]});
+            _ = renderTextForTest(a, loop, &.{.{ "x", .{ .integer = 3 } }}) catch {};
         }
     }.run, .{});
 }
