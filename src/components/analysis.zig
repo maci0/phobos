@@ -210,8 +210,8 @@ pub const AnalysisCtx = struct {
     files: ?*const file_manager.FileCtx = null,
     /// Runtime handlers enter with Core held. Direct pre-runtime calls leave it null.
     core: ?*Core = null,
-    /// Set under Core by onKlippyState; read under Core by handleDumpConfig.
-    /// Atomic so lock-free readers never tear it.
+    /// Set under Core by onKlippyState. handleDumpConfig rechecks it under Core
+    /// before it commits.
     klippy_ready: std.atomic.Value(bool) = .init(false),
     runner: ?Runner = null,
     timeout: Io.Duration = default_estimator_timeout,
@@ -486,15 +486,8 @@ fn processedVersion(io: Io, file: Io.File, alloc: std.mem.Allocator) !?[]const u
     var read: usize = 0;
     var written: usize = 0;
     while (read < count) {
-        const length = std.unicode.utf8ByteSequenceLength(buffer[read]) catch {
-            read += 1;
-            continue;
-        };
-        if (length > count - read) {
-            read += 1;
-            continue;
-        }
-        if (!std.unicode.utf8ValidateSlice(buffer[read..][0..length])) {
+        const length: usize = std.unicode.utf8ByteSequenceLength(buffer[read]) catch 0;
+        if (length == 0 or length > count - read or !std.unicode.utf8ValidateSlice(buffer[read..][0..length])) {
             read += 1;
             continue;
         }
@@ -638,16 +631,18 @@ fn runFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator
         defer pending.deinit(io);
         try copyContents(io, processed, pending.file);
         try pending.file.sync(io);
-        // Commit under Core so a print cannot start between its check and replace.
-        if (ctx.core) |core| core.lock(io);
-        defer if (ctx.core) |core| core.unlock(io);
-        try checkWritable(ctx, io, path, source, alloc);
-        const current = try path.stat(io, alloc);
-        if (current.inode != before.inode or current.size != before.size or current.mtime.nanoseconds != before.mtime.nanoseconds or current.ctime.nanoseconds != before.ctime.nanoseconds) return error.EstimatorFileChanged;
-        var current_parent = try path.parent(io, alloc, .{});
-        defer current_parent.close(io);
-        if ((try current_parent.dir.stat(io)).inode != (try parent.dir.stat(io)).inode) return error.EstimatorFileChanged;
-        try pending.replace(io);
+        {
+            // Commit under Core so a print cannot start between its check and replace.
+            if (ctx.core) |core| core.lock(io);
+            defer if (ctx.core) |core| core.unlock(io);
+            try checkWritable(ctx, io, path, source, alloc);
+            const current = try path.stat(io, alloc);
+            if (current.inode != before.inode or current.size != before.size or current.mtime.nanoseconds != before.mtime.nanoseconds or current.ctime.nanoseconds != before.ctime.nanoseconds) return error.EstimatorFileChanged;
+            var current_parent = try path.parent(io, alloc, .{});
+            defer current_parent.close(io);
+            if ((try current_parent.dir.stat(io)).inode != (try parent.dir.stat(io)).inode) return error.EstimatorFileChanged;
+            try pending.replace(io);
+        }
         try parent.sync(io);
     }
     return .{ .object = result };
@@ -664,10 +659,7 @@ pub fn handleDumpConfig(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     try ctx.begin(io);
     defer ctx.end(io);
     if (!try ensureReady(ctx, io, alloc)) return error.EstimatorNotAvailable;
-    if (ctx.core) |core| core.lock(io);
-    const ready = ctx.klippy_ready.load(.acquire);
-    if (ctx.core) |core| core.unlock(io);
-    if (!ready) return error.EstimatorKlippyNotReady;
+    if (!ctx.klippy_ready.load(.acquire)) return error.EstimatorKlippyNotReady;
     const path = if (dest) |name| try rootPath(ctx, alloc, "config", name) else try toolPath(ctx, alloc, default_config_name);
     if (!path.root.full_access or path.rel.len == 0) return error.Forbidden;
     const output = try runCommand(ctx, io, alloc, &.{ ctx.estimator_path, "dump-config" }, probe_timeout);
@@ -682,13 +674,15 @@ pub fn handleDumpConfig(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     defer file.deinit(io);
     try file.file.writePositionalAll(io, output, 0);
     try file.file.sync(io);
-    if (ctx.core) |core| core.lock(io);
-    defer if (ctx.core) |core| core.unlock(io);
-    if (!ctx.klippy_ready.load(.acquire)) return error.EstimatorKlippyNotReady;
-    var current_parent = try path.parent(io, alloc, .{});
-    defer current_parent.close(io);
-    if ((try current_parent.dir.stat(io)).inode != (try parent.dir.stat(io)).inode) return error.Conflict;
-    try file.replace(io);
+    {
+        if (ctx.core) |core| core.lock(io);
+        defer if (ctx.core) |core| core.unlock(io);
+        if (!ctx.klippy_ready.load(.acquire)) return error.EstimatorKlippyNotReady;
+        var current_parent = try path.parent(io, alloc, .{});
+        defer current_parent.close(io);
+        if ((try current_parent.dir.stat(io)).inode != (try parent.dir.stat(io)).inode) return error.Conflict;
+        try file.replace(io);
+    }
     try parent.sync(io);
     return .{ .object = result };
 }
