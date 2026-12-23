@@ -99,6 +99,16 @@ pub fn receiveHeadKeepingTls(req: *http.Client.Request, redirect_buffer: []u8) !
     }
 }
 
+/// Fail when the connection closed before the whole body arrived, which the
+/// reader reports as a normal end. Call it once the body reader has ended.
+pub fn expectWholeBody(response: *const http.Client.Response) error{HttpBodyTruncated}!void {
+    switch (response.head.status) {
+        // These have no body, whatever length they name.
+        .no_content, .not_modified => return,
+        else => if (response.request.reader.state == .body_remaining_content_length) return error.HttpBodyTruncated,
+    }
+}
+
 pub const DownloadOptions = struct {
     max_bytes: usize,
     require_nonempty: bool = false,
@@ -111,7 +121,8 @@ pub const DownloadOptions = struct {
 
 /// Stream a bounded GET body to `output` with identity encoding.
 /// Errors: HttpStatus on non-2xx, TooLarge past `max_bytes`, Empty on a
-/// zero-length body when `require_nonempty`, InsecureRedirect under `keep_tls`.
+/// zero-length body when `require_nonempty`, HttpBodyTruncated on a body
+/// shorter than its Content-Length, InsecureRedirect under `keep_tls`.
 pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, output: Io.File, options: DownloadOptions) !usize {
     var client: http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
@@ -131,6 +142,7 @@ pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, output:
     if (options.require_nonempty and size == 0) return error.Empty;
     _ = reader.takeByte() catch |err| switch (err) {
         error.EndOfStream => {
+            try expectWholeBody(&response);
             try writer.end();
             if (options.sync) try output.sync(io);
             return size;
@@ -176,6 +188,7 @@ pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []con
         error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
         else => return err,
     };
+    try expectWholeBody(&response);
     return response.head.status;
 }
 
@@ -250,6 +263,8 @@ pub fn getConditional(
         error.ReadFailed => return error.HttpBodyReadFailed,
         else => |err| return err,
     };
+    errdefer gpa.free(body);
+    try expectWholeBody(&response);
     return .{ .status = status, .body = body, .etag = etag_out, .not_modified = false };
 }
 
@@ -663,7 +678,7 @@ test "fuzz downloadToFile response: hostile replies stay within the byte cap" {
             defer file.close(io);
             defer std.Io.Dir.cwd().deleteFile(io, out_rel) catch {};
             const size = downloadToFile(io, testing.allocator, url, file, .{ .max_bytes = cap, .require_nonempty = require_nonempty, .sync = seed[4] % 2 == 0, .keep_tls = seed[5] % 2 == 0 }) catch |err| switch (err) {
-                error.HttpStatus, error.TooLarge, error.Empty, error.ReadFailed, error.ConnectionResetByPeer, error.HttpContentEncodingUnsupported => {
+                error.HttpStatus, error.TooLarge, error.Empty, error.ReadFailed, error.ConnectionResetByPeer, error.HttpContentEncodingUnsupported, error.HttpBodyTruncated => {
                     serving.await(io);
                     return;
                 },
@@ -770,5 +785,50 @@ test "receiveHeadKeepingTls follows http hops up to the limit" {
         try testing.expectEqual(case.result, @as(anyerror!usize, fetching.await(io)));
         serving.await(io);
         try testing.expectEqual(case.replies.len, server.served);
+    }
+}
+
+test "a body shorter than its Content-Length is an error" {
+    const Fetch = struct {
+        fn stream(io: Io, url: []const u8, _: Io.File) !usize {
+            var client: http.Client = .{ .allocator = std.heap.smp_allocator, .io = io };
+            defer client.deinit();
+            var buf: [16]u8 = undefined;
+            var writer: Io.Writer = .fixed(&buf);
+            _ = try requestToWriter(&client, .GET, url, null, &.{}, &writer);
+            return writer.end;
+        }
+        fn conditional(io: Io, url: []const u8, _: Io.File) !usize {
+            var result = try getConditional(testing.allocator, io, url, null);
+            defer result.deinit(testing.allocator);
+            return result.body.len;
+        }
+        fn download(io: Io, url: []const u8, file: Io.File) !usize {
+            return downloadToFile(io, std.heap.smp_allocator, url, file, .{ .max_bytes = 16, .sync = false, .keep_tls = false });
+        }
+    };
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "out", .{});
+    defer file.close(io);
+    for ([_]struct { []const u8, anyerror!usize }{
+        .{ "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", 5 },
+        .{ "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello", error.HttpBodyTruncated },
+        .{ "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n", error.HttpBodyTruncated },
+        .{ "HTTP/1.1 200 OK\r\n\r\nhello", 5 },
+        .{ "HTTP/1.1 204 No Content\r\nContent-Length: 6\r\n\r\n", 0 },
+    }) |case| {
+        inline for (.{ Fetch.stream, Fetch.conditional, Fetch.download }) |fetch| {
+            var bound = try EtagServer.bind(io);
+            defer bound.deinit();
+            var server: RedirectServer = .{ .server = &bound, .replies = &.{case[0]} };
+            var serving = try io.concurrent(RedirectServer.serve, .{&server});
+            defer serving.cancel(io);
+            var url_buf: [96]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{bound.port()});
+            const limit: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+            try testing.expectEqual(case[1], @as(anyerror!usize, @import("../util/bounded.zig").run(io, limit, fetch, .{ io, url, file })));
+        }
     }
 }

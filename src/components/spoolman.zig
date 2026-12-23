@@ -1021,6 +1021,7 @@ fn proxyRoundTrip(
         error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
         else => |e| return e,
     };
+    try http_get.expectWholeBody(&response);
     return .{ .status = @backingInt(response.head.status), .reason = reason, .headers = headers_out, .body = body };
 }
 
@@ -2068,6 +2069,7 @@ test "handleProxy forwards to <server>/api with JSON body, headers and Spoolman 
     for ([_][]const u8{
         "HTTP/1.1 404 \xff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         "HTTP/1.1 200 OK\r\nX-Label: \xff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{}",
     }) |invalid| {
         task = try io.concurrent(Peer.serve, .{ &peer, &server, io, invalid });
         const unavailable = try handleProxy(@ptrCast(&ctx), try mkParams(a, "{\"request_method\":\"GET\",\"path\":\"/v1/spool\",\"use_v2_response\":true}"), a);
