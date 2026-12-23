@@ -1070,75 +1070,6 @@ fn skipAutomaticRefresh(ctx: *const UpdateCtx, name: []const u8, namespace: std.
     return marker == .string and std.mem.eql(u8, marker.string, "***skip***");
 }
 
-test "sourcesFromConfig status shape: version_info mirrors configured sources" {
-    const alloc = std.testing.allocator;
-    const body = "[update_manager]\nenable_system_updates: False\n\n[update_manager forge-x]\ntype: git_repo\nchannel: dev\npath: /no/such/forge-x\norigin: https://github.com/DrA1ex/ff5m.git\nprimary_branch: 1.4.2\n\n[update_manager fluidd]\ntype: web\nrepo: fluidd-core/fluidd\npath: /no/such/fluidd\n\n[update_manager guppyscreen]\ntype: zip\nchannel: stable\nrepo: DrA1ex/guppyscreen\npath: /no/such/guppy\n";
-    var cfg = config_helper.ConfigParser.init(alloc);
-    defer cfg.deinit();
-    try cfg.parseString(body);
-    var sources_arena = std.heap.ArenaAllocator.init(alloc);
-    defer sources_arena.deinit();
-    const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg);
-    var ctx = UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = sources, .bus = null, .io = null };
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const status = try handleStatus(@ptrCast(&ctx), .null, arena.allocator());
-    const info = status.object.get("version_info").?.object;
-    try std.testing.expect(info.get("system") == null);
-    try std.testing.expectEqualStrings("git_repo", info.get("forge-x").?.object.get("configured_type").?.string);
-    try std.testing.expectEqualStrings("dev", info.get("forge-x").?.object.get("channel").?.string);
-    try std.testing.expectEqualStrings("1.4.2", info.get("forge-x").?.object.get("branch").?.string);
-    try std.testing.expectEqualStrings("https://github.com/DrA1ex/ff5m.git", info.get("forge-x").?.object.get("remote_url").?.string);
-    try std.testing.expectEqualStrings("web", info.get("fluidd").?.object.get("configured_type").?.string);
-    try std.testing.expectEqualStrings("zip", info.get("guppyscreen").?.object.get("configured_type").?.string);
-}
-
-test "Forge-X skip markers affect automatic refresh only" {
-    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
-    defer db.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var marker: std.json.ObjectMap = .empty;
-    try marker.put(a, "last_cfg_hash", .{ .string = "***skip***" });
-    try db.dataStore().insertItem(a, "update_manager", "moonraker", .{ .object = marker });
-    var ctx = testCtx();
-    defer ctx.deinit();
-    ctx.store = db.dataStore();
-    const cached = try db.dataStore().getNamespace(a, "update_manager");
-    try testing.expect(!skipAutomaticRefresh(&ctx, "moonraker", cached));
-    ctx.compatibility = .forge_x;
-    try testing.expect(skipAutomaticRefresh(&ctx, "moonraker", cached));
-    try testing.expect(!skipAutomaticRefresh(&ctx, "klipper", cached));
-    try testing.expect(!skipAutomaticRefresh(&ctx, "moonraker", .null));
-    _ = try handleRefresh(&ctx, .null, a);
-}
-
-test "Forge-X failed service verification prevents Git commands" {
-    const Verify = struct {
-        calls: usize = 0,
-        fn run(raw: *anyopaque, _: std.mem.Allocator, name: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            try testing.expectEqualStrings("forge-x", name);
-            return error.PreflightRejected;
-        }
-    };
-    var verify: Verify = .{};
-    const sources = [_]Source{.{ .name = "forge-x", .type = .git_repo, .repo_path = "does-not-exist", .managed_services = &.{"forge-x"} }};
-    var ctx = testCtx();
-    defer ctx.deinit();
-    ctx.compatibility = .forge_x;
-    ctx.sources = &sources;
-    ctx.verify_service = Verify.run;
-    ctx.service_ctx = &verify;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    try testing.expectError(error.PreflightRejected, runUpdate(&ctx, arena_state.allocator(), "forge-x"));
-    try testing.expectEqual(@as(usize, 1), verify.calls);
-    try testing.expect(!ctx.busy.load(.acquire));
-}
-
 fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Allocator, automatic: bool) !std.json.Value {
     const name = (try webreq.optional([]const u8, params, "name"));
     if (name) |n| {
@@ -1766,6 +1697,75 @@ fn objParams(alloc: std.mem.Allocator, json_str: []const u8) !std.json.Value {
 
 fn testCtx() UpdateCtx {
     return .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &default_sources, .bus = null, .io = null };
+}
+
+test "sourcesFromConfig status shape: version_info mirrors configured sources" {
+    const alloc = std.testing.allocator;
+    const body = "[update_manager]\nenable_system_updates: False\n\n[update_manager forge-x]\ntype: git_repo\nchannel: dev\npath: /no/such/forge-x\norigin: https://github.com/DrA1ex/ff5m.git\nprimary_branch: 1.4.2\n\n[update_manager fluidd]\ntype: web\nrepo: fluidd-core/fluidd\npath: /no/such/fluidd\n\n[update_manager guppyscreen]\ntype: zip\nchannel: stable\nrepo: DrA1ex/guppyscreen\npath: /no/such/guppy\n";
+    var cfg = config_helper.ConfigParser.init(alloc);
+    defer cfg.deinit();
+    try cfg.parseString(body);
+    var sources_arena = std.heap.ArenaAllocator.init(alloc);
+    defer sources_arena.deinit();
+    const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg);
+    var ctx = UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = sources, .bus = null, .io = null };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const status = try handleStatus(@ptrCast(&ctx), .null, arena.allocator());
+    const info = status.object.get("version_info").?.object;
+    try std.testing.expect(info.get("system") == null);
+    try std.testing.expectEqualStrings("git_repo", info.get("forge-x").?.object.get("configured_type").?.string);
+    try std.testing.expectEqualStrings("dev", info.get("forge-x").?.object.get("channel").?.string);
+    try std.testing.expectEqualStrings("1.4.2", info.get("forge-x").?.object.get("branch").?.string);
+    try std.testing.expectEqualStrings("https://github.com/DrA1ex/ff5m.git", info.get("forge-x").?.object.get("remote_url").?.string);
+    try std.testing.expectEqualStrings("web", info.get("fluidd").?.object.get("configured_type").?.string);
+    try std.testing.expectEqualStrings("zip", info.get("guppyscreen").?.object.get("configured_type").?.string);
+}
+
+test "Forge-X skip markers affect automatic refresh only" {
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var marker: std.json.ObjectMap = .empty;
+    try marker.put(a, "last_cfg_hash", .{ .string = "***skip***" });
+    try db.dataStore().insertItem(a, "update_manager", "moonraker", .{ .object = marker });
+    var ctx = testCtx();
+    defer ctx.deinit();
+    ctx.store = db.dataStore();
+    const cached = try db.dataStore().getNamespace(a, "update_manager");
+    try testing.expect(!skipAutomaticRefresh(&ctx, "moonraker", cached));
+    ctx.compatibility = .forge_x;
+    try testing.expect(skipAutomaticRefresh(&ctx, "moonraker", cached));
+    try testing.expect(!skipAutomaticRefresh(&ctx, "klipper", cached));
+    try testing.expect(!skipAutomaticRefresh(&ctx, "moonraker", .null));
+    _ = try handleRefresh(&ctx, .null, a);
+}
+
+test "Forge-X failed service verification prevents Git commands" {
+    const Verify = struct {
+        calls: usize = 0,
+        fn run(raw: *anyopaque, _: std.mem.Allocator, name: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try testing.expectEqualStrings("forge-x", name);
+            return error.PreflightRejected;
+        }
+    };
+    var verify: Verify = .{};
+    const sources = [_]Source{.{ .name = "forge-x", .type = .git_repo, .repo_path = "does-not-exist", .managed_services = &.{"forge-x"} }};
+    var ctx = testCtx();
+    defer ctx.deinit();
+    ctx.compatibility = .forge_x;
+    ctx.sources = &sources;
+    ctx.verify_service = Verify.run;
+    ctx.service_ctx = &verify;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.PreflightRejected, runUpdate(&ctx, arena_state.allocator(), "forge-x"));
+    try testing.expectEqual(@as(usize, 1), verify.calls);
+    try testing.expect(!ctx.busy.load(.acquire));
 }
 
 test "update caches persist dotted and plain source names separately across reopen" {
