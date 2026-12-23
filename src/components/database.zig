@@ -752,7 +752,7 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // mint a pre-restore snapshot and then fail. The snapshot/undo
     // path is for a restore that runs.
     const dir_path = try backupDir(c, alloc);
-    if (!try backupExists(c.io orelse return error.BackendError, alloc, dir_path, filename)) return error.NotFound;
+    if (!try backupExists(c.io orelse return error.BackendError, alloc, dir_path, filename)) return error.InvalidParams;
     const src = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
     // Undoable restore: snapshot current state first and refuse to
@@ -1314,10 +1314,10 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     const del = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a);
     try testing.expectEqualStrings("bak1", del.object.get("filename").?.string);
     try testing.expectError(error.NotFound, handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"DELETE\"}"), a));
-    // Missing restore source: NotFound, and no pre-restore snapshot is
-    // minted for a restore that cannot run (the prune side effect would
-    // otherwise evict the oldest real backup).
-    try testing.expectError(error.NotFound, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"missing\"}"), a));
+    // Missing restore source: 400 as in Moonraker, and no pre-restore
+    // snapshot is minted for a restore that cannot run (the prune side effect
+    // would otherwise evict the oldest real backup).
+    try testing.expectError(error.InvalidParams, handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"missing\"}"), a));
     const listed2 = try handleList(@ptrCast(&ctx), .null, a);
     var pre_count: usize = 0;
     for (listed2.object.get("backups").?.array.items) |b| {
