@@ -98,12 +98,20 @@ pub const MemStore = struct {
         try ns.data.put(self.alloc, owned_key, owned_value);
     }
 
+    /// A dotted key names a record as is: paths into records are not split.
+    fn recordKey(key: ds.Key) []const u8 {
+        return switch (key) {
+            .dotted => |text| text,
+            .segments => |segments| segments[0],
+        };
+    }
+
     fn vtGetItem(ctx: *anyopaque, arena: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key) ds.Error!?std.json.Value {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         if (self.read_error) |err| return err;
         if (self.fail_reads) return ds.Error.BackendError;
         const n = self.getNs(ns) orelse return null;
-        const stored = n.data.get(request_key.dotted) orelse return null;
+        const stored = n.data.get(recordKey(request_key)) orelse return null;
         // Real backends decode a fresh tree per get; returning the stored
         // value would let a later put() free memory the caller still holds
         // (e.g. handleResetTotals snapshots totals, then saves zeros).
@@ -114,7 +122,7 @@ pub const MemStore = struct {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         if (self.write_error) |err| return err;
         if (self.fail_writes) return ds.Error.BackendError;
-        self.put(ns, request_key.dotted, value) catch return ds.Error.OutOfMemory;
+        self.put(ns, recordKey(request_key), value) catch return ds.Error.OutOfMemory;
         self.writes += 1;
     }
 
@@ -123,8 +131,8 @@ pub const MemStore = struct {
         if (self.write_error) |err| return err;
         if (self.fail_writes) return ds.Error.BackendError;
         const n = self.getNs(ns) orelse return ds.Error.NamespaceNotFound;
-        if (!n.data.contains(request_key.dotted)) return ds.Error.KeyNotFound;
-        self.put(ns, request_key.dotted, value) catch return ds.Error.OutOfMemory;
+        if (!n.data.contains(recordKey(request_key))) return ds.Error.KeyNotFound;
+        self.put(ns, recordKey(request_key), value) catch return ds.Error.OutOfMemory;
         self.writes += 1;
     }
 
@@ -133,9 +141,9 @@ pub const MemStore = struct {
         if (self.delete_error) |err| return err;
         if (self.read_error) |err| return err;
         const n = self.getNs(ns) orelse return ds.Error.KeyNotFound;
-        const stored = n.data.get(request_key.dotted) orelse return ds.Error.KeyNotFound;
+        const stored = n.data.get(recordKey(request_key)) orelse return ds.Error.KeyNotFound;
         const copy = jv.deepCopy(arena, stored) catch return ds.Error.OutOfMemory;
-        const gone = n.data.fetchRemove(request_key.dotted).?;
+        const gone = n.data.fetchRemove(recordKey(request_key)).?;
         self.alloc.free(gone.key);
         jv.free(self.alloc, gone.value);
         return copy;
@@ -197,9 +205,8 @@ pub const MemStore = struct {
         var it = n.data.iterator();
         while (it.next()) |entry| {
             const copy = jv.deepCopy(arena, entry.value_ptr.*) catch return ds.Error.OutOfMemory;
-            // ObjectMap.put does not copy the key; the stored key outlives
-            // the arena, so aliasing it is safe for the caller's read.
-            obj.put(arena, entry.key_ptr.*, copy) catch return ds.Error.OutOfMemory;
+            // A later delete frees the stored key while the caller holds this one.
+            try obj.put(arena, try arena.dupe(u8, entry.key_ptr.*), copy);
         }
         return .{ .object = obj };
     }
