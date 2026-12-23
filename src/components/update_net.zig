@@ -188,7 +188,7 @@ pub fn refresh(alloc: Allocator, io: Io, src: Source, current: Installed, api_ba
 }
 
 fn downloadRequest(alloc: Allocator, io: Io, url: []const u8, file: Io.File) !u64 {
-    const size = http_get.downloadToFile(io, alloc, url, max_archive, file, false) catch |err| switch (err) {
+    const size = http_get.downloadToFile(io, alloc, url, file, .{ .max_bytes = max_archive, .sync = false, .keep_tls = true }) catch |err| switch (err) {
         error.TooLarge => return error.ReleaseTooLarge,
         else => return err,
     };

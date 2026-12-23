@@ -61,6 +61,9 @@ Device and snapshot HTTP requests use `Client.request`, native body writers and
 response readers. `Client.fetch` assumes a failed body reader always has a
 specific `bodyErr`, which can be null after cancellation. The shared
 `http_get.requestToWriter` helper preserves a generic read failure in that case.
+`Request.receiveHead` follows a redirect to whatever scheme it names;
+`http_get.receiveHeadKeepingTls` replaces it where the body is installed and
+refuses https to http.
 Requests negotiate identity encoding and reject encoded responses; their owning
 future joins before the client, buffers or request storage are released.
 

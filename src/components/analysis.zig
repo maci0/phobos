@@ -19,6 +19,7 @@ const registry = @import("../server/registry.zig");
 const file_manager = @import("file_manager.zig");
 const Core = @import("../server/core.zig").Core;
 const jv = @import("../json/value.zig");
+const http_get = @import("http_get.zig");
 const Io = std.Io;
 
 const Registry = registry.Registry;
@@ -114,7 +115,7 @@ fn download(ctx: *AnalysisCtx, io: Io, a: std.mem.Allocator, work: *Workspace, p
         var queue: [2]Outcome = undefined;
         var tasks = Io.Select(Outcome).init(io, &queue);
         defer tasks.cancelDiscard();
-        try tasks.concurrent(.fetched, fetch, .{ io, std.heap.smp_allocator, url, max_binary_bytes, file, true });
+        try tasks.concurrent(.fetched, fetch, .{ io, std.heap.smp_allocator, url, file, http_get.DownloadOptions{ .max_bytes = max_binary_bytes, .require_nonempty = true, .sync = true, .keep_tls = true } });
         try tasks.concurrent(.expired, Io.sleep, .{ io, Io.Duration.fromSeconds(60), .awake });
         switch (try tasks.await()) {
             .expired => |r| {
@@ -235,7 +236,7 @@ pub const AnalysisCtx = struct {
             defer work.deinit(io);
             self.setRunner(.{ .context = self, .run = nativeRun });
             errdefer self.setRunner(null);
-            if (self.options.pin) |pin| try download(self, io, a, &work, pin, @import("http_get.zig").downloadToFile);
+            if (self.options.pin) |pin| try download(self, io, a, &work, pin, http_get.downloadToFile);
             const executable = try work.base.openFile(io, Io.Dir.path.basename(self.estimator_path), .{ .follow_symlinks = false, .allow_directory = false });
             defer executable.close(io);
             if ((try executable.stat(io)).kind != .file or !try ensureReady(self, io, a)) return error.EstimatorNotAvailable;
@@ -1357,9 +1358,9 @@ test "estimator download stages a pinned asset and rejects stale installed versi
     defer work.deinit(ts.io);
     try work.base.writeFile(ts.io, .{ .sub_path = "klipper_estimator_linux", .data = "previous" });
     const Fixture = struct {
-        fn fetch(io: Io, _: std.mem.Allocator, url: []const u8, limit: usize, file: Io.File, nonempty: bool) !usize {
+        fn fetch(io: Io, _: std.mem.Allocator, url: []const u8, file: Io.File, options: http_get.DownloadOptions) !usize {
             try testing.expect(std.mem.endsWith(u8, url, "/v0.4.0/klipper_estimator_linux"));
-            try testing.expect(limit == max_binary_bytes and nonempty);
+            try testing.expectEqual(http_get.DownloadOptions{ .max_bytes = max_binary_bytes, .require_nonempty = true, .sync = true, .keep_tls = true }, options);
             try file.writePositionalAll(io, fixture_script, 0);
             return fixture_script.len;
         }

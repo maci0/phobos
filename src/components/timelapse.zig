@@ -1146,7 +1146,7 @@ fn delayedSnapshot(self: *Timelapse, a: Allocator, s: Settings, output: Io.File)
     try self.snapshot(self.snapshot_ctx, a, self.io, s.snapshoturl, output);
 }
 fn downloadSnapshot(_: ?*anyopaque, a: Allocator, io: Io, url: []const u8, output: Io.File) !void {
-    _ = http_get.downloadToFile(io, a, url, max_snapshot_bytes, output, true) catch |err| switch (err) {
+    _ = http_get.downloadToFile(io, a, url, output, .{ .max_bytes = max_snapshot_bytes, .require_nonempty = true, .sync = true, .keep_tls = false }) catch |err| switch (err) {
         error.HttpStatus => return error.HttpStatus,
         error.Empty => return error.InvalidSnapshot,
         error.TooLarge => return error.SnapshotTooLarge,

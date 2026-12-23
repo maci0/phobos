@@ -52,10 +52,67 @@ pub fn requestToWriter(client: *http.Client, method: http.Method, url: []const u
     return requestToWriterRate(client, method, url, payload, headers, writer, null);
 }
 
+/// Whether a redirect from `from` to `to` keeps the transport security of `from`.
+fn redirectKeepsTls(from: std.Uri, to: std.Uri) bool {
+    const Protocol = http.Client.Protocol;
+    return Protocol.fromUri(from) != .tls or Protocol.fromUri(to) == .tls;
+}
+
+/// `Request.receiveHead` for a bodiless request whose response will be trusted
+/// or installed: any redirect from https to http fails with `InsecureRedirect`
+/// before the plaintext host is contacted. Call it in place of `receiveHead`,
+/// after `sendBodiless`; it honors `redirect_behavior`, and `req` stays owned by
+/// the caller. `redirect_buffer` must outlive `req`, whose `uri` may point into it.
+pub fn receiveHeadKeepingTls(req: *http.Client.Request, redirect_buffer: []u8) !http.Client.Response {
+    if (req.redirect_behavior == .unhandled) return req.receiveHead(redirect_buffer);
+    var aux = redirect_buffer;
+    const accept_encoding = req.accept_encoding;
+    var remaining = req.redirect_behavior.remaining();
+    req.redirect_behavior = .unhandled;
+    while (true) : (remaining -= 1) {
+        // The encoding of a redirect body is irrelevant; the final one is checked below.
+        req.accept_encoding = @splat(true);
+        const response = try req.receiveHead(&.{});
+        const head = &response.head;
+        if (head.status.class() != .redirect or head.status == .not_modified) {
+            if (!accept_encoding[@backingInt(head.content_encoding)]) return error.HttpContentEncodingUnsupported;
+            return response;
+        }
+        if (remaining == 0) return error.TooManyHttpRedirects;
+        const location = head.location orelse return error.HttpRedirectLocationMissing;
+        if (location.len > aux.len) return error.HttpRedirectLocationOversize;
+        @memcpy(aux[0..location.len], location);
+        const uri = req.uri.resolveInPlace(location.len, &aux) catch |err| switch (err) {
+            error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
+            else => return error.HttpRedirectLocationInvalid,
+        };
+        if (!redirectKeepsTls(req.uri, uri)) return error.InsecureRedirect;
+        const next = try req.client.request(req.method, uri, .{
+            .headers = req.headers,
+            .extra_headers = req.extra_headers,
+            .keep_alive = req.keep_alive,
+            .redirect_behavior = .unhandled,
+        });
+        req.deinit();
+        req.* = next;
+        try req.sendBodiless();
+    }
+}
+
+pub const DownloadOptions = struct {
+    max_bytes: usize,
+    require_nonempty: bool = false,
+    /// Sync `output` before returning. Required when the caller publishes it by
+    /// rename or link; not when it is read and discarded.
+    sync: bool,
+    /// Refuse redirects from https to http. For bodies that get installed.
+    keep_tls: bool,
+};
+
 /// Stream a bounded GET body to `output` with identity encoding.
 /// Errors: HttpStatus on non-2xx, TooLarge past `max_bytes`, Empty on a
-/// zero-length body when `require_nonempty`.
-pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, max_bytes: usize, output: Io.File, require_nonempty: bool) !usize {
+/// zero-length body when `require_nonempty`, InsecureRedirect under `keep_tls`.
+pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, output: Io.File, options: DownloadOptions) !usize {
     var client: http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
     var req = try client.request(.GET, try std.Uri.parse(url), .{ .headers = identity_headers, .keep_alive = false, .redirect_behavior = @fromBackingInt(3) });
@@ -63,19 +120,19 @@ pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, max_byt
     req.accept_encoding = identity_only;
     try req.sendBodiless();
     var head: [8192]u8 = undefined;
-    var response = try req.receiveHead(&head);
+    var response = try if (options.keep_tls) receiveHeadKeepingTls(&req, &head) else req.receiveHead(&head);
     if (response.head.status.class() != .success) return error.HttpStatus;
     var transfer: [16384]u8 = undefined;
     const reader = response.reader(&transfer);
-    var limited = reader.limited(.limited(max_bytes), &.{});
+    var limited = reader.limited(.limited(options.max_bytes), &.{});
     var output_buffer: [32768]u8 = undefined;
     var writer = output.writer(io, &output_buffer);
     const size = try limited.interface.streamRemaining(&writer.interface);
-    if (require_nonempty and size == 0) return error.Empty;
+    if (options.require_nonempty and size == 0) return error.Empty;
     _ = reader.takeByte() catch |err| switch (err) {
         error.EndOfStream => {
             try writer.end();
-            try output.sync(io);
+            if (options.sync) try output.sync(io);
             return size;
         },
         error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
@@ -84,6 +141,8 @@ pub fn downloadToFile(io: Io, alloc: std.mem.Allocator, url: []const u8, max_byt
 }
 
 /// `requestToWriter` plus GitHub rate-limit capture from the response head.
+/// A caller that passes `rate_out` reads release metadata, which decides what
+/// gets installed, so its redirects must keep TLS.
 pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []const u8, payload: ?[]const u8, headers: []const http.Header, writer: *Io.Writer, rate_out: ?*RateLimit) !http.Status {
     // Caller headers (e.g. a device-template Authorization) travel in
     // `extra_headers`, the only tier stdlib 0.17.1 actually emits in
@@ -109,7 +168,8 @@ pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []con
         try req.connection.?.flush();
     } else try req.sendBodiless();
     var redirect_buf: [8192]u8 = undefined;
-    var response = try req.receiveHead(if (follow_redirects) &redirect_buf else &.{});
+    const aux: []u8 = if (follow_redirects) &redirect_buf else &.{};
+    var response = try if (rate_out != null) receiveHeadKeepingTls(&req, aux) else req.receiveHead(aux);
     if (rate_out) |out| out.capture(&response.head);
     var transfer_buf: [1024]u8 = undefined;
     _ = response.reader(&transfer_buf).streamRemaining(writer) catch |err| switch (err) {
@@ -602,7 +662,7 @@ test "fuzz downloadToFile response: hostile replies stay within the byte cap" {
             var file = try std.Io.Dir.cwd().createFile(io, out_rel, .{});
             defer file.close(io);
             defer std.Io.Dir.cwd().deleteFile(io, out_rel) catch {};
-            const size = downloadToFile(io, testing.allocator, url, cap, file, require_nonempty) catch |err| switch (err) {
+            const size = downloadToFile(io, testing.allocator, url, file, .{ .max_bytes = cap, .require_nonempty = require_nonempty, .sync = seed[4] % 2 == 0, .keep_tls = seed[5] % 2 == 0 }) catch |err| switch (err) {
                 error.HttpStatus, error.TooLarge, error.Empty, error.ReadFailed, error.ConnectionResetByPeer, error.HttpContentEncodingUnsupported => {
                     serving.await(io);
                     return;
@@ -617,4 +677,98 @@ test "fuzz downloadToFile response: hostile replies stay within the byte cap" {
             try testing.expectEqual(size, written.len);
         }
     }.run, .{});
+}
+
+test "redirectKeepsTls refuses only https to http" {
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "https://a/", "http://a/", false },
+        .{ "https://a/", "https://b/", true },
+        .{ "http://a/", "https://a/", true },
+        .{ "http://a/", "http://b/", true },
+        .{ "https://a/", "HTTP://a/", false },
+        .{ "https://a/", "ftp://a/", false },
+    }) |case| try testing.expectEqual(case[2], redirectKeepsTls(try .parse(case[0]), try .parse(case[1])));
+}
+
+test "fuzz redirectKeepsTls: a chain that starts on https never reaches http" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var hops: [6]u8 = undefined;
+            smith.bytesWithHash(&hops, 0);
+            const urls = [_][]const u8{ "http://a/", "https://a/", "https://b/x" };
+            var at = try std.Uri.parse("https://start/");
+            for (hops) |hop| {
+                const next = try std.Uri.parse(urls[hop % urls.len]);
+                if (!redirectKeepsTls(at, next)) break;
+                at = next;
+                try testing.expectEqualStrings("https", at.scheme);
+            }
+        }
+    }.run, .{});
+}
+
+/// Answers one connection per reply, in order.
+const RedirectServer = struct {
+    server: *EtagServer,
+    replies: []const []const u8,
+    served: usize = 0,
+
+    fn serve(self: *RedirectServer) void {
+        const io = self.server.io;
+        for (self.replies) |reply| {
+            const stream = self.server.server.accept(io) catch return;
+            defer stream.close(io);
+            var rbuf: [2048]u8 = undefined;
+            var r = stream.reader(io, &rbuf);
+            while (true) {
+                const line = r.interface.takeDelimiterInclusive('\n') catch return;
+                if (line.len <= 2) break;
+            }
+            var wbuf: [512]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            w.interface.writeAll(reply) catch return;
+            w.interface.flush() catch return;
+            self.served += 1;
+        }
+    }
+};
+
+test "receiveHeadKeepingTls follows http hops up to the limit" {
+    const hop = "HTTP/1.1 302 Found\r\nLocation: next\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const end = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    const gzip = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const lost = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const Fetch = struct {
+        fn run(io: Io, url: []const u8, file: Io.File, done: *Io.Event) !usize {
+            defer done.set(io);
+            return downloadToFile(io, std.heap.smp_allocator, url, file, .{ .max_bytes = 16, .sync = false, .keep_tls = true });
+        }
+    };
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]struct { replies: []const []const u8, result: anyerror!usize }{
+        .{ .replies = &.{end}, .result = 5 },
+        .{ .replies = &.{ hop, hop, hop, end }, .result = 5 },
+        .{ .replies = &.{ hop, hop, hop, hop }, .result = error.TooManyHttpRedirects },
+        .{ .replies = &.{ hop, gzip }, .result = error.HttpContentEncodingUnsupported },
+        .{ .replies = &.{lost}, .result = error.HttpRedirectLocationMissing },
+    }) |case| {
+        var bound = try EtagServer.bind(io);
+        defer bound.deinit();
+        var server: RedirectServer = .{ .server = &bound, .replies = case.replies };
+        var serving = try io.concurrent(RedirectServer.serve, .{&server});
+        defer serving.cancel(io);
+        var url_buf: [96]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/dir/file", .{bound.port()});
+        const file = try tmp.dir.createFile(io, "out", .{});
+        defer file.close(io);
+        var done: Io.Event = .unset;
+        var fetching = try io.concurrent(Fetch.run, .{ io, url, file, &done });
+        defer _ = fetching.cancel(io) catch {};
+        try done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try testing.expectEqual(case.result, @as(anyerror!usize, fetching.await(io)));
+        serving.await(io);
+        try testing.expectEqual(case.replies.len, server.served);
+    }
 }
