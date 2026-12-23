@@ -629,7 +629,7 @@ pub fn handleWebcamPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
         error.MissingWebcamName => null,
         else => |e| return e,
     }) |existing| blk: {
-        if (std.mem.eql(u8, existing.source, "config")) return error.Forbidden;
+        if (std.mem.eql(u8, existing.source, "config")) return error.ConfigWebcam;
         var updated = try existing.dupe(c.gpa);
         errdefer freeWebcam(c.gpa, &updated);
         try updateCamFromParams(c, &updated, params);
@@ -669,9 +669,7 @@ pub fn handleWebcamDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.me
 
     const cam = try lookupCamera(c, params) orelse return error.NotFound;
 
-    if (std.mem.eql(u8, cam.source, "config")) {
-        return error.Forbidden;
-    }
+    if (std.mem.eql(u8, cam.source, "config")) return error.ConfigWebcam;
 
     const cam_json = try cam.asJson(alloc);
 
@@ -1143,6 +1141,13 @@ test "addFromConfig: config webcam is listed and cannot be overwritten" {
     try testing.expectEqualStrings("mjpegstreamer-adaptive", cam.get("service").?.string);
     try testing.expectEqualStrings("/webcam/?action=stream", cam.get("stream_url").?.string);
     try testing.expect(cam.get("enabled").?.bool);
+    const change = try mkParams(a, "{\"name\":\"cam\",\"icon\":\"other\"}");
+    for ([_]*const fn (*anyopaque, std.json.Value, std.mem.Allocator) anyerror!std.json.Value{ handleWebcamPost, handleWebcamDelete }) |handler| {
+        if (handler(@ptrCast(&ctx), change, a)) |_| return error.TestExpectedError else |err| {
+            // Moonraker raises a plain server error, which is a 400.
+            try testing.expectEqual(@as(i64, 400), (try @import("../jsonrpc.zig").errorReply(err, change, a)).rpc_code);
+        }
+    }
     const stored = try ctx.store.getNamespace(a, "webcams");
     try testing.expectEqual(@as(usize, 0), stored.object.count());
 }

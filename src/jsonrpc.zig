@@ -130,6 +130,7 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
     const status: std.http.Status, const message: []const u8 = switch (err) {
         error.InvalidParams => .{ .bad_request, "Invalid params" },
         error.MissingFilename => .{ .bad_request, "No data for argument: filename" },
+        error.ConfigWebcam => .{ .bad_request, "Cannot change a webcam sourced from Moonraker configuration" },
         error.MissingWebcamName => .{ .bad_request, "No data for argument: name" },
         error.Forbidden => .{ .forbidden, "Forbidden" },
         // file_manager.py _handle_operation_check.
