@@ -1,4 +1,4 @@
-//! machine.td1.* API component — Moonraker-compatible TD-1 filament sensor support.
+//! machine.td1.* API component: Moonraker-compatible TD-1 filament sensor support.
 //!
 //! Mirrors the endpoints registered in
 //! `vendor/moonraker/moonraker/components/td1.py`:
@@ -7,7 +7,7 @@
 //!   POST /machine/td1/reboot → machine.td1.reboot
 //!
 //! The TD-1 is a USB serial device (VID=0xE4B2, PID=0x0045) that reports
-//! filament TD (transparency/diameter) and color data. A background thread
+//! filament TD (transmission distance) and color data. A background thread
 //! discovers ttys every five seconds and owns one persistent serial reader per
 //! device. Readers retrieve errors.txt before exposing nullable readings and
 //! record CSV updates under Core. Device reboot uses the TD-1 settings protocol,
@@ -29,7 +29,7 @@ const scan_interval: std.Io.Duration = .fromSeconds(5);
 
 /// Parsed TD-1 serial line. Mirrors td1.py `_parse_line`: the device emits
 /// comma-separated lines; when there are ≥6 fields, field[4] is the TD value
-/// (transparency/diameter) and field[5] is the color (trimmed).
+/// (transmission distance) and field[5] is the color (trimmed).
 pub const ParsedTd1Line = struct {
     td: f64,
     /// Borrows from the input line (trimmed slice).
@@ -37,7 +37,7 @@ pub const ParsedTd1Line = struct {
 };
 
 /// Parse one TD-1 CSV line. Returns null when the line has fewer than 6 fields
-/// or field[4] is not a valid float — matching td1.py's guarded parse.
+/// or field[4] is not a valid float, matching td1.py's guarded parse.
 pub fn parseTd1Line(line: []const u8) ?ParsedTd1Line {
     if (!std.unicode.utf8ValidateSlice(line)) return null;
     var it = std.mem.splitScalar(u8, line, ',');
@@ -135,6 +135,8 @@ fn readTd1Ids(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, name: 
 
 /// Enumerate TD-1 serial devices by scanning `tty_root` (e.g. /sys/class/tty)
 /// for ttys whose USB device matches the TD-1 vid/pid and has a serial number.
+/// Only USB tty names are probed: every scan would otherwise open several
+/// attribute paths for each of the kernel's 64 virtual consoles.
 /// Device paths are formed as `<dev_prefix>/<tty-name>` (e.g. /dev/ttyACM0).
 /// Returned slice + its strings are owned by `alloc`.
 pub fn findTd1Devices(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8, dev_prefix: []const u8) []Td1Device {
@@ -144,6 +146,7 @@ pub fn findTd1Devices(io: std.Io, alloc: std.mem.Allocator, tty_root: []const u8
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (list.items.len == max_devices) break;
+        if (!std.mem.startsWith(u8, entry.name, "ttyACM") and !std.mem.startsWith(u8, entry.name, "ttyUSB")) continue;
         const ids = readTd1Ids(io, alloc, tty_root, entry.name) orelse continue;
         if (!isTd1VidPid(ids.vid, ids.pid) or ids.serial.len == 0 or !std.unicode.utf8ValidateSlice(ids.serial)) {
             alloc.free(ids.serial);
@@ -510,7 +513,7 @@ pub const Td1Ctx = struct {
         if (!self.conns.contains(conn.serial_number) and self.conns.count() >= max_devices) return error.ServiceUnavailable;
         const k = try self.gpa.dupe(u8, conn.serial_number);
         errdefer self.gpa.free(k);
-        // serial_number must be a SEPARATE allocation from the map key — deinit
+        // serial_number must be a SEPARATE allocation from the map key: deinit
         // frees both, so aliasing them would double-free.
         const sn = try self.gpa.dupe(u8, conn.serial_number);
         errdefer self.gpa.free(sn);
@@ -732,14 +735,16 @@ test "isTd1VidPid / parseUsbHex" {
 }
 
 test "findTd1Devices: matches TD-1 vid/pid in a temp sysfs tree, skips others" {
-    // ttyACM0 → TD-1 (match); ttyACM1 → other vendor; ttyS0 → no device dir.
+    // ttyACM0 is a TD-1, ttyACM1 has another vendor, ttyACM2 an invalid serial;
+    // ttyACM3 has no device directory and tty1 is not a USB name.
     var ttys = try FakeTtys.init(&.{
         .{ "ttyACM0", "e4b2\n", "0045\n", "TD1ABC\n" },
         .{ "ttyACM1", "1234\n", "5678\n", "OTHER\n" },
         .{ "ttyACM2", "e4b2\n", "0045\n", "\xff\n" },
+        .{ "tty1", "e4b2\n", "0045\n", "CONSOLE\n" },
     });
     defer ttys.deinit();
-    try ttys.tmp.dir.createDirPath(testing.io, "sys/ttyS0");
+    try ttys.tmp.dir.createDirPath(testing.io, "sys/ttyACM3");
 
     const devs = findTd1Devices(testing.io, testing.allocator, ttys.sys, "/dev");
     defer {
