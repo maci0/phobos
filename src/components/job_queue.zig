@@ -381,11 +381,12 @@ pub const JobQueueCtx = struct {
         self.mutex.unlock(self.clock_io);
     }
 
-    /// Whether the replay ledger holds every one of `keys`.
+    /// Whether the replay ledger holds every one of `keys`. It keeps only the
+    /// last `max_post_keys` of a request.
     fn hasPostKeys(self: *JobQueueCtx, keys: []const []const u8) bool {
         self.lockJobs();
         defer self.unlockJobs();
-        for (keys) |key| {
+        for (keys[keys.len -| max_post_keys..]) |key| {
             for (self.post_keys.items) |used| {
                 if (std.mem.eql(u8, used, key)) break;
             } else return false;
@@ -713,7 +714,7 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
 
-    const job_ids: []const []const u8 = if (all) &.{} else (try webreq.optionalList(alloc, params, "job_ids")) orelse &.{};
+    const job_ids: []const []const u8 = if (all) &.{} else (try webreq.optionalList(alloc, params, "job_ids")) orelse return error.InvalidParams;
     // One scan of the queue, however many of its jobs the request names.
     var wanted: std.StringHashMapUnmanaged(void) = .empty;
     defer wanted.deinit(alloc);
@@ -1201,6 +1202,9 @@ test "handleDeleteJob: an empty queue is neither written nor announced" {
         const state = try handleDeleteJob(&ctx, try mkParams(a, text), a);
         try testing.expectEqual(@as(usize, 0), state.object.get("queued_jobs").?.array.items.len);
     }
+    // Moonraker requires a list unless `all` is set.
+    for ([_][]const u8{ "{}", "{\"all\":false}" }) |text|
+        try testing.expectError(error.InvalidParams, handleDeleteJob(&ctx, try mkParams(a, text), a));
     try testing.expectEqual(@as(usize, 2), counter.frames);
     try testing.expectEqual(writes, mem.writes);
 }
@@ -1619,7 +1623,7 @@ test "stress: concurrent handlers + reader callback don't corrupt the queue" {
             const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"filenames\":[\"x.gcode\"]}", .{});
             _ = try handlePostJob(@ptrCast(&ctx), params, a);
             _ = try handleStatus(@ptrCast(&ctx), .null, a);
-            _ = try handleDeleteJob(@ptrCast(&ctx), .{ .object = .empty }, a);
+            _ = try handleDeleteJob(@ptrCast(&ctx), try mkParams(a, "{\"job_ids\":[]}"), a);
         }
     }
     // No append or reorder was lost: every queued job is present exactly once.
@@ -2905,6 +2909,13 @@ test "handlePostJob: a retried keyed reset queues nothing again" {
         const result = try handlePostJob(&ctx, try mkParams(a, try a.print("{{\"filenames\":[\"a.gcode\"],\"reset\":true,{s}}}", .{keys})), a);
         try testing.expectEqualStrings("a.gcode", result.object.get("queued_jobs").?.array.items[0].object.get("filename").?.string);
     }
+    // The ledger holds the end of a request with more files than keys.
+    const names: [max_post_keys + 2][]const u8 = @splat("a.gcode");
+    const many = try mkParams(a, try a.print("{{\"filenames\":{s},\"reset\":true,\"_idempotency_key\":\"many\"}}", .{try std.json.Stringify.valueAlloc(a, names, .{})}));
+    _ = try handlePostJob(&ctx, many, a);
+    printed = ctx.jobs.orderedRemove(0);
+    printed.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, max_post_keys + 1), (try handlePostJob(&ctx, many, a)).object.get("queued_jobs").?.array.items.len);
 }
 
 test "fuzz hasPostKeys: agrees with a search of the ledger" {
