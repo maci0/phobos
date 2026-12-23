@@ -95,11 +95,11 @@ test "internal Klippy scripts wait for acknowledgement without adding command hi
 const http_get = @import("../components/http_get.zig");
 const default_request_timeout: Io.Duration = .fromSeconds(5);
 
+fn updateShellOk(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!void {}
+
 /// Mock command runner for integration tests: returns fake service state for
 /// "systemctl show" calls and no-op for everything else, so tests never
 /// accidentally run real systemctl/reboot/shutdown on the host.
-fn updateShellOk(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!void {}
-
 fn mockRunCmd(ctx: *anyopaque, gpa: std.mem.Allocator, argv: []const []const u8) anyerror!MachineCtx.RunCmdResult {
     _ = ctx;
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "list-units")) {
