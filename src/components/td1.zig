@@ -865,6 +865,30 @@ test "persistent TD1 reader initializes nullable data, records CSV and completes
     try testing.expectEqual(@as(usize, 0), ctx.readers.count());
 }
 
+test "TD1 reader stops when its device is unplugged" {
+    const Pty = @import("../testutil/pty.zig").Pty;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const aio = threaded.io();
+    var pty = try Pty.init(aio);
+    var core = Core.init();
+    var ctx = Td1Ctx.init(std.heap.smp_allocator, aio);
+    defer ctx.deinit();
+    ctx.io = aio;
+    ctx.core = &core;
+    const reader = blk: {
+        defer pty.deinit();
+        const reader = try DeviceReader.create(&ctx, aio, &core, .{ .path = pty.path(), .serial = "GONE" });
+        try testing.expect(try core.run(aio, Td1Ctx.addReader, .{ &ctx, reader }));
+        try reader.start();
+        var request: [25]u8 = undefined;
+        _ = try pty.readSomeTimeout(&request, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        break :blk reader;
+    };
+    // The protocol deadline is 5 s, so an earlier finish means the hang-up ended the read.
+    try reader.finished.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+}
+
 test "scanOnce: a device node that cannot be opened is still listed" {
     var ttys = try FakeTtys.init(&.{.{ "ttyACM0", "e4b2\n", "0045\n", "NODEV\n" }});
     defer ttys.deinit();

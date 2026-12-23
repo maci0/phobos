@@ -1,10 +1,11 @@
 //! Minimal serial-port (UART / USB-CDC) driver over `std.Io.File` + termios.
 //!
-//! Used by the TD-1 filament sensor. Opens the character device read/write and
+//! Used by PanelDue, serial WLED strips and the TD-1 filament sensor. Opens the character device read/write and
 //! configures it for raw 8N1 at the requested baud (termios best-effort:
 //! failures, e.g. on a non-tty, are ignored so the byte path still works). An
 //! unsupported baud rate is an error. Writes block until complete; a read waits
 //! at most `read_timeout_ds` for the first byte and returns 0 when none arrives.
+//! Reading an unplugged device fails with `error.SerialDisconnected`.
 //!
 //! Tests cover regular-file bytes and pseudo-terminal baud/raw settings.
 //! Physical UART and USB-CDC timing still requires target hardware.
@@ -97,12 +98,21 @@ pub const Serial = struct {
     }
 
     /// Read up to `buf.len` bytes; returns the count actually read, 0 when the
-    /// read timeout expires without data or at end of file.
+    /// read timeout expires without data or at the end of a regular file. An
+    /// unplugged terminal is an error: its reads return end of file without
+    /// waiting, so a caller that retried would spin.
     pub fn readSome(self: *Serial, buf: []u8) !usize {
         return self.file.readStreaming(self.io, &.{buf}) catch |err| switch (err) {
-            error.EndOfStream => 0,
+            error.EndOfStream => if (try self.hungUp()) error.SerialDisconnected else 0,
             else => return err,
         };
+    }
+
+    /// Every ioctl on a hung-up terminal fails with EIO.
+    fn hungUp(self: *Serial) !bool {
+        var queued: c_int = 0;
+        const result = try self.io.operate(.{ .device_io_control = .{ .file = self.file, .code = std.posix.T.IOCOUTQ, .arg = &queued } });
+        return result.device_io_control == -@as(i32, @backingInt(std.posix.E.IO));
     }
 
     /// Cancel and join a read at `timeout`; unread bytes remain on the stream.
@@ -128,7 +138,7 @@ pub const Serial = struct {
 };
 
 // ===========================================================================
-// Tests — byte path against a regular file (termios no-ops on non-tty).
+// Tests: byte path against a regular file (termios no-ops on non-tty).
 // ===========================================================================
 
 const tmp_path = @import("../testutil/tmp_path.zig");
@@ -247,6 +257,20 @@ test "Serial deadlines cancel silent reads and writes to a stalled pseudo-termin
     try testing.expectEqualStrings("a", &byte);
     const payload: [64 * 1024]u8 = @splat('x');
     try testing.expectError(error.Timeout, serial.writeTimeout(&payload, timeout));
+}
+
+test "Serial.readSome reports an unplugged terminal instead of an endless zero" {
+    const Pty = @import("../testutil/pty.zig").Pty;
+    const aio = testing.io;
+    var pty = try Pty.init(aio);
+    var serial = blk: {
+        defer pty.deinit(); // Closing the master hangs up the other end.
+        break :blk try Serial.open(aio, pty.path(), 115200);
+    };
+    defer serial.close();
+    try testing.expect(try serial.hungUp());
+    var byte: [1]u8 = undefined;
+    for (0..2) |_| try testing.expectError(error.SerialDisconnected, serial.readSome(&byte));
 }
 
 test "fuzz Serial deadlines preserve bounded pseudo-terminal bytes" {
