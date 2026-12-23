@@ -24,29 +24,22 @@ def _read_version_literal(ver_path: str) -> Any:
 def discover_version(source_root: str) -> dict[str, Any]:
     """Best-effort Moonraker version/commit discovery.
 
-    Reads ``__version__.py`` and the git HEAD of the source tree (or its
-    parents, when ``source_root`` is ``vendor/moonraker/moonraker``).
+    Reads ``__version__.py`` and the git HEAD of the enclosing checkout.
     """
     info: dict[str, Any] = {"version": None, "commit": None}
     ver_path = os.path.join(source_root, "__version__.py")
     if os.path.isfile(ver_path):
         info["version"] = _read_version_literal(ver_path)
 
-    candidate = source_root
-    for _ in range(3):
-        try:
-            out = subprocess.run(
-                ["git", "-C", candidate, "rev-parse", "HEAD"],
-                check=False, capture_output=True, text=True, timeout=10,
-            )
-            if out.returncode == 0 and out.stdout.strip():
-                info["commit"] = out.stdout.strip()
-                break
-        except Exception:
-            pass
-        candidate = os.path.dirname(candidate.rstrip("/"))
-        if not candidate:
-            break
+    try:
+        out = subprocess.run(
+            ["git", "-C", source_root, "rev-parse", "HEAD"],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return info
+    if out.returncode == 0:
+        info["commit"] = out.stdout.strip() or None
     return info
 
 
@@ -69,11 +62,9 @@ def scan(source_root: str) -> dict[str, Any]:
     router_routes: list[dict[str, Any]] = []
 
     for path in _iter_py_files(source_root):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                source = fh.read()
-        except (OSError, UnicodeDecodeError):
-            continue
+        # An unreadable file fails the scan: its endpoints would vanish.
+        with open(path, encoding="utf-8") as fh:
+            source = fh.read()
         v = ex.extract_from_source(source, path, source_root)
         endpoints.extend(e.to_dict() for e in v.endpoints)
         remote_methods.extend(r.to_dict() for r in v.remote_methods)

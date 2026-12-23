@@ -26,12 +26,6 @@ _PARSER = ts.Parser(_LANGUAGE)
 
 DYNAMIC = "<dynamic>"
 
-# Endpoint prefixes Moonraker permits for HTTP transports (mirrors
-# common.py::ENDPOINT_PREFIXES).  Informational only; never used to reject input.
-ENDPOINT_PREFIXES = [
-    "access", "api", "debug", "machine", "printer", "server",
-]
-
 
 @dataclass
 class Endpoint:

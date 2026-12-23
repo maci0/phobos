@@ -3,6 +3,8 @@
 import json
 import os
 
+import pytest
+
 from api_scanner import __main__ as cli
 from api_scanner import scanner
 
@@ -44,6 +46,13 @@ def test_scan_over_tree(tmp_path):
     assert "server.info" in methods
     assert "machine.get_update" in methods
     assert "machine.post_update" in methods
+
+
+def test_scan_refuses_an_unreadable_source_file(tmp_path):
+    _build_tree(str(tmp_path))
+    (tmp_path / "broken.py").write_bytes(b"x = '\xff'\n")
+    with pytest.raises(UnicodeDecodeError):
+        scanner.scan(str(tmp_path))
 
 
 def test_scan_is_deterministic(tmp_path):

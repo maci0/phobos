@@ -13,6 +13,8 @@ Regenerate with:  PYTHONPATH=tools uv run --locked python -m api_scanner table \
 
 from __future__ import annotations
 
+from collections import Counter
+
 # Baselines and runtime dumps contain heterogeneous JSON records.
 from typing import Any
 
@@ -289,7 +291,6 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
     lines.append("## HTTP endpoints")
     lines.append("")
     rows: list[list[str]] = []
-    n_full = n_partial = n_noop = n_missing = 0
     for e in sorted(baseline.get("endpoints", []), key=lambda x: x["path"]):
         path = e["path"]
         comp = e.get("component", "")
@@ -306,14 +307,6 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
             impl = (path.rstrip("/") or "/") in ph_paths
             keys = [path, *methods, f"path:{path}", f"component:{comp}"]
             status, note = _status_for(keys, impl)
-        if status == S_FULL:
-            n_full += 1
-        elif status == S_PARTIAL:
-            n_partial += 1
-        elif status == S_NOOP:
-            n_noop += 1
-        else:
-            n_missing += 1
         rows.append(
             [
                 f"`{path}`",
@@ -328,8 +321,9 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
         _table(["Path", "Verbs", "Transports", "Component", "Status", "Notes"], rows)
     )
     lines.append("")
+    count = Counter(row[4] for row in rows)
     lines.append(
-        f"_Endpoints: {n_full} full, {n_partial} partial, {n_noop} no-op, {n_missing} missing._"
+        f"_Endpoints: {count[S_FULL]} full, {count[S_PARTIAL]} partial, {count[S_NOOP]} no-op, {count[S_MISSING]} missing._"
     )
     lines.append("")
 
@@ -343,10 +337,8 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
         comp = m.get("component", "")
         keys = [name, f"component:{comp}"]
         status, note = _status_for(keys, impl)
-        rows.append(
-            [f"`{name}`", ", ".join(m.get("transports", [])), comp, status, note]
-        )
-    lines.append(_table(["Method", "Transports", "Component", "Status", "Notes"], rows))
+        rows.append([f"`{name}`", comp, status, note])
+    lines.append(_table(["Method", "Component", "Status", "Notes"], rows))
     lines.append("")
 
     # --- Notifications -----------------------------------------------------

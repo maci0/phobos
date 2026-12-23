@@ -184,10 +184,7 @@ def scan_tree(root: Path):
         if spec is None:
             continue
         rel = str(path.relative_to(root))
-        try:
-            text = path.read_text(encoding="utf8", errors="replace")
-        except OSError:
-            continue
+        text = path.read_text(encoding="utf8", errors="replace")
         if path.suffix == ".vue":
             for off, code in _script_blocks(text):
                 _scan(spec, code, text[:off].count("\n"), rel, calls)

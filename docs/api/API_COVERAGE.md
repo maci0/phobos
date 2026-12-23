@@ -141,138 +141,138 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 
 ## JSON-RPC methods
 
-| Method | Transports | Component | Status | Notes |
-|---|---|---|---|---|
-| `access.delete_user` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.get_api_key` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.get_user` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.info` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.login` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.logout` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.oneshot_token` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.post_api_key` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.post_user` |  | authorization | ⚠️ Partial | Creates users with non-empty, dot-free names. Dotted usernames return 400 because dots denote nested DataStore keys; Moonraker can store those names. Names are not rewritten. |
-| `access.refresh_jwt` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.user.password` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `access.users.list` |  | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
-| `connection.register_remote_method` |  | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
-| `connection.send_event` |  | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
-| `debug.database.delete_item` |  | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
-| `debug.database.get_item` |  | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
-| `debug.database.list` |  | database | ✅ Full | No recorded behavior difference. |
-| `debug.database.post_item` |  | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
-| `debug.database.table` |  | database | ✅ Full | No recorded behavior difference. |
-| `debug.notifiers.test` |  | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
-| `machine.device_power.devices` |  | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
-| `machine.device_power.get_device` |  | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
-| `machine.device_power.off` |  | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
-| `machine.device_power.on` |  | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
-| `machine.device_power.post_device` |  | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
-| `machine.device_power.status` |  | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
-| `machine.peripherals.canbus` |  | machine | ⚠️ Partial | Queries unassigned Klipper/Katapult CAN nodes with a two-second deadline. Unavailable interfaces deliberately return an empty list instead of a missing-device 500. |
-| `machine.peripherals.serial` |  | machine | ✅ Full | No recorded behavior difference. |
-| `machine.peripherals.usb` |  | machine | ✅ Full | Streams vendor, product and class names from the owned usb.ids cache, with built-in OpenMoko/Klipper fallback entries. The daemon starts a bounded, atomic cache download. |
-| `machine.peripherals.video` |  | machine | ⚠️ Partial | Enumerates V4L2 formats, discrete resolutions and libcamera pipeline nodes. Libcamera nodes carry no enumerated modes. |
-| `machine.proc_stats` |  | proc_stats | ✅ Full | No recorded behavior difference. |
-| `machine.reboot` |  | machine | 🚫 No-op | Deliberate no-op: returns ok without rebooting the host. |
-| `machine.services.restart` |  | machine | ✅ Full | See machine.services.start. |
-| `machine.services.start` |  | machine | ✅ Full | Dispatches through the configured provider and allowed-service validation. Systemd/supervisord polling refreshes state; simple/none preserve their fixed-name behavior. See docs/MACHINE.md. |
-| `machine.services.stop` |  | machine | ✅ Full | See machine.services.start. |
-| `machine.shutdown` |  | machine | 🚫 No-op | Deliberate no-op: returns ok without shutting down the host. |
-| `machine.sudo.info` |  | machine | ✅ Full | No recorded behavior difference. |
-| `machine.sudo.password` |  | machine | ✅ Full | No recorded behavior difference. |
-| `machine.system_info` |  | machine | ⚠️ Partial | Collects native host information. Python version fields remain a stub; phobos does not claim to run CPython. |
-| `machine.td1.data` |  | td1 | ✅ Full | Owned persistent readers retrieve errors.txt, expose nullable initial readings and UTC scan times, and perform the device settings/reboot handshake. Physical device timing remains unverified. |
-| `machine.td1.reboot` |  | td1 | ✅ Full | Owned persistent readers retrieve errors.txt, expose nullable initial readings and UTC scan times, and perform the device settings/reboot handshake. Physical device timing remains unverified. |
-| `machine.update.client` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.full` |  | update_manager | ⚠️ Partial | Runs configured Git and Web/ZIP updates, including managed-service restarts. Package steps require an injected runner and are refused before starting when it is absent. See docs/UPDATES.md. |
-| `machine.update.klipper` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.moonraker` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.recover` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.refresh` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.rollback` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.status` |  | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git rollback_version, git_messages and corrupt come from the cached Moonraker record, never from the live repository. |
-| `machine.update.system` |  | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
-| `machine.update.upgrade` |  | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.wled.get_strip` |  | wled | ✅ Full | No recorded behavior difference. |
-| `machine.wled.off` |  | wled | ✅ Full | No recorded behavior difference. |
-| `machine.wled.on` |  | wled | ✅ Full | No recorded behavior difference. |
-| `machine.wled.post_strip` |  | wled | ✅ Full | No recorded behavior difference. |
-| `machine.wled.status` |  | wled | ✅ Full | No recorded behavior difference. |
-| `machine.wled.strips` |  | wled | ✅ Full | No recorded behavior difference. |
-| `machine.wled.toggle` |  | wled | ✅ Full | No recorded behavior difference. |
-| `printer.firmware_restart` |  | klippy_apis | ✅ Full | No recorded behavior difference. |
-| `printer.print.cancel` |  | klippy_apis | ✅ Full | No recorded behavior difference. |
-| `printer.print.pause` |  | klippy_apis | ✅ Full | No recorded behavior difference. |
-| `printer.print.resume` |  | klippy_apis | ✅ Full | No recorded behavior difference. |
-| `printer.print.start` |  | klippy_apis | ✅ Full | No recorded behavior difference. |
-| `printer.restart` |  | klippy_apis | ✅ Full | No recorded behavior difference. |
-| `server.analysis.dump_config` |  | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
-| `server.analysis.estimate` |  | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
-| `server.analysis.process` |  | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
-| `server.analysis.status` |  | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
-| `server.announcements.delete_feed` |  | announcements | ✅ Full | No recorded behavior difference. |
-| `server.announcements.dismiss` |  | announcements | ✅ Full | No recorded behavior difference. |
-| `server.announcements.feeds` |  | announcements | ✅ Full | No recorded behavior difference. |
-| `server.announcements.list` |  | announcements | ✅ Full | No recorded behavior difference. |
-| `server.announcements.post_feed` |  | announcements | ✅ Full | No recorded behavior difference. |
-| `server.announcements.update` |  | announcements | ✅ Full | Refreshes RSS with conditional requests. Development mode reads <data_path>/development/announcements/<feed>.xml. |
-| `server.config` |  | server | ✅ Full | No recorded behavior difference. |
-| `server.connection.identify` |  | websockets | ✅ Full | No recorded behavior difference. |
-| `server.database.compact` |  | database | ✅ Full | No recorded behavior difference. |
-| `server.database.delete_backup` |  | database | ✅ Full | No recorded behavior difference. |
-| `server.database.delete_item` |  | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
-| `server.database.get_item` |  | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
-| `server.database.list` |  | database | ✅ Full | No recorded behavior difference. |
-| `server.database.post_backup` |  | database | ✅ Full | No recorded behavior difference. |
-| `server.database.post_item` |  | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
-| `server.database.restore` |  | database | ✅ Full | No recorded behavior difference. |
-| `server.extensions.list` |  | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
-| `server.extensions.request` |  | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
-| `server.files.copy` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.delete_directory` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.delete_file` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.get_directory` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.list` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.metadata` |  | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields, filament_weights (PrusaSlicer forks and Simplify3D) and thumbnails. Filament names, types and colors, referenced tools and printer profile strings are not extracted, so parsing_errors reports only the 100-entry filament_weights limit. |
-| `server.files.metascan` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.move` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.post_directory` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.roots` |  | file_manager | ✅ Full | No recorded behavior difference. |
-| `server.files.thumbnails` |  | file_manager | ✅ Full | Extracts embedded PNGs to .thumbs files; metadata and thumbnail_path name downloadable files under the gcodes root. |
-| `server.files.zip` |  | file_manager | ⚠️ Partial | Writes atomic ZIP32 archives with DEFLATE or stored entries. ZIP64 is rejected; source lists are bounded to 4096 files, 1 MiB of retained paths and 65536 examined directory entries. See docs/FILE_MANAGEMENT.md. |
-| `server.gcode_store` |  | data_store | ✅ Full | No recorded behavior difference. |
-| `server.history.delete_job` |  | history | ✅ Full | No recorded behavior difference. |
-| `server.history.get_job` |  | history | ✅ Full | No recorded behavior difference. |
-| `server.history.list` |  | history | ✅ Full | No recorded behavior difference. |
-| `server.history.reset_totals` |  | history | ✅ Full | No recorded behavior difference. |
-| `server.history.totals` |  | history | ✅ Full | No recorded behavior difference. |
-| `server.info` |  | server | ✅ Full | Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. |
-| `server.job_queue.delete_job` |  | job_queue | ✅ Full | No recorded behavior difference. |
-| `server.job_queue.jump` |  | job_queue | ✅ Full | No recorded behavior difference. |
-| `server.job_queue.pause` |  | job_queue | ✅ Full | No recorded behavior difference. |
-| `server.job_queue.post_job` |  | job_queue | ✅ Full | No recorded behavior difference. |
-| `server.job_queue.start` |  | job_queue | ✅ Full | No recorded behavior difference. |
-| `server.job_queue.status` |  | job_queue | ✅ Full | No recorded behavior difference. |
-| `server.logs.rollover` |  | loghelper | ✅ Full | No recorded behavior difference. |
-| `server.mqtt.publish` |  | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
-| `server.mqtt.subscribe` |  | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
-| `server.notifiers.list` |  | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
-| `server.restart` |  | server | ✅ Full | No recorded behavior difference. |
-| `server.sensors.info` |  | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
-| `server.sensors.list` |  | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
-| `server.sensors.measurements` |  | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
-| `server.spoolman.get_spool_id` |  | spoolman | ✅ Full | No recorded behavior difference. |
-| `server.spoolman.post_spool_id` |  | spoolman | ✅ Full | No recorded behavior difference. |
-| `server.spoolman.proxy` |  | spoolman | ✅ Full | HTTP forwarding has a ten-second deadline. V1 preserves upstream status and reason text; v2 uses the JSON message field. Text and depth are validated. WebSocket state tracks connectivity and spool deletion. |
-| `server.spoolman.status` |  | spoolman | ✅ Full | Reports connection state, active spool and pending filament use. Extrusion accounting retains failed reports and retries at sync_rate; the active spool is checked on reconnect. |
-| `server.temperature_store` |  | data_store | ✅ Full | No recorded behavior difference. |
-| `server.webcams.delete_item` |  | webcam | ✅ Full | No recorded behavior difference. |
-| `server.webcams.get_item` |  | webcam | ✅ Full | No recorded behavior difference. |
-| `server.webcams.list` |  | webcam | ✅ Full | No recorded behavior difference. |
-| `server.webcams.post_item` |  | webcam | ✅ Full | No recorded behavior difference. |
-| `server.webcams.test` |  | webcam | ✅ Full | Resolves relative URLs against the routed public address, rewrites local wildcard listeners to loopback, and probes only the snapshot URL. DNS and snapshot requests use joined two-second deadlines outside Core. |
-| `server.websocket.id` |  | websockets | ✅ Full | No recorded behavior difference. |
+| Method | Component | Status | Notes |
+|---|---|---|---|
+| `access.delete_user` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.get_api_key` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.get_user` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.info` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.login` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.logout` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.oneshot_token` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.post_api_key` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.post_user` | authorization | ⚠️ Partial | Creates users with non-empty, dot-free names. Dotted usernames return 400 because dots denote nested DataStore keys; Moonraker can store those names. Names are not rewritten. |
+| `access.refresh_jwt` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.user.password` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `access.users.list` | authorization | ⚠️ Partial | JWT, oneshot tokens, API keys and trusted IP/CIDR clients are enforced. Configured hostnames use bounded reverse lookup via getent. LDAP is unsupported. |
+| `connection.register_remote_method` | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
+| `connection.send_event` | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
+| `debug.database.delete_item` | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
+| `debug.database.get_item` | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
+| `debug.database.list` | database | ✅ Full | No recorded behavior difference. |
+| `debug.database.post_item` | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
+| `debug.database.table` | database | ✅ Full | No recorded behavior difference. |
+| `debug.notifiers.test` | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
+| `machine.device_power.devices` | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
+| `machine.device_power.get_device` | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
+| `machine.device_power.off` | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
+| `machine.device_power.on` | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
+| `machine.device_power.post_device` | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
+| `machine.device_power.status` | power | ⚠️ Partial | All 14 upstream device types have adapters. Previously simulated types require explicit activation. Status refresh and device-specific limitations are documented in docs/POWER_BUTTONS.md. |
+| `machine.peripherals.canbus` | machine | ⚠️ Partial | Queries unassigned Klipper/Katapult CAN nodes with a two-second deadline. Unavailable interfaces deliberately return an empty list instead of a missing-device 500. |
+| `machine.peripherals.serial` | machine | ✅ Full | No recorded behavior difference. |
+| `machine.peripherals.usb` | machine | ✅ Full | Streams vendor, product and class names from the owned usb.ids cache, with built-in OpenMoko/Klipper fallback entries. The daemon starts a bounded, atomic cache download. |
+| `machine.peripherals.video` | machine | ⚠️ Partial | Enumerates V4L2 formats, discrete resolutions and libcamera pipeline nodes. Libcamera nodes carry no enumerated modes. |
+| `machine.proc_stats` | proc_stats | ✅ Full | No recorded behavior difference. |
+| `machine.reboot` | machine | 🚫 No-op | Deliberate no-op: returns ok without rebooting the host. |
+| `machine.services.restart` | machine | ✅ Full | See machine.services.start. |
+| `machine.services.start` | machine | ✅ Full | Dispatches through the configured provider and allowed-service validation. Systemd/supervisord polling refreshes state; simple/none preserve their fixed-name behavior. See docs/MACHINE.md. |
+| `machine.services.stop` | machine | ✅ Full | See machine.services.start. |
+| `machine.shutdown` | machine | 🚫 No-op | Deliberate no-op: returns ok without shutting down the host. |
+| `machine.sudo.info` | machine | ✅ Full | No recorded behavior difference. |
+| `machine.sudo.password` | machine | ✅ Full | No recorded behavior difference. |
+| `machine.system_info` | machine | ⚠️ Partial | Collects native host information. Python version fields remain a stub; phobos does not claim to run CPython. |
+| `machine.td1.data` | td1 | ✅ Full | Owned persistent readers retrieve errors.txt, expose nullable initial readings and UTC scan times, and perform the device settings/reboot handshake. Physical device timing remains unverified. |
+| `machine.td1.reboot` | td1 | ✅ Full | Owned persistent readers retrieve errors.txt, expose nullable initial readings and UTC scan times, and perform the device settings/reboot handshake. Physical device timing remains unverified. |
+| `machine.update.client` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.update.full` | update_manager | ⚠️ Partial | Runs configured Git and Web/ZIP updates, including managed-service restarts. Package steps require an injected runner and are refused before starting when it is absent. See docs/UPDATES.md. |
+| `machine.update.klipper` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.update.moonraker` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.update.recover` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.update.refresh` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.update.rollback` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.update.status` | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git rollback_version, git_messages and corrupt come from the cached Moonraker record, never from the live repository. |
+| `machine.update.system` | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
+| `machine.update.upgrade` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.wled.get_strip` | wled | ✅ Full | No recorded behavior difference. |
+| `machine.wled.off` | wled | ✅ Full | No recorded behavior difference. |
+| `machine.wled.on` | wled | ✅ Full | No recorded behavior difference. |
+| `machine.wled.post_strip` | wled | ✅ Full | No recorded behavior difference. |
+| `machine.wled.status` | wled | ✅ Full | No recorded behavior difference. |
+| `machine.wled.strips` | wled | ✅ Full | No recorded behavior difference. |
+| `machine.wled.toggle` | wled | ✅ Full | No recorded behavior difference. |
+| `printer.firmware_restart` | klippy_apis | ✅ Full | No recorded behavior difference. |
+| `printer.print.cancel` | klippy_apis | ✅ Full | No recorded behavior difference. |
+| `printer.print.pause` | klippy_apis | ✅ Full | No recorded behavior difference. |
+| `printer.print.resume` | klippy_apis | ✅ Full | No recorded behavior difference. |
+| `printer.print.start` | klippy_apis | ✅ Full | No recorded behavior difference. |
+| `printer.restart` | klippy_apis | ✅ Full | No recorded behavior difference. |
+| `server.analysis.dump_config` | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
+| `server.analysis.estimate` | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
+| `server.analysis.process` | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
+| `server.analysis.status` | analysis | ⚠️ Partial | The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits. |
+| `server.announcements.delete_feed` | announcements | ✅ Full | No recorded behavior difference. |
+| `server.announcements.dismiss` | announcements | ✅ Full | No recorded behavior difference. |
+| `server.announcements.feeds` | announcements | ✅ Full | No recorded behavior difference. |
+| `server.announcements.list` | announcements | ✅ Full | No recorded behavior difference. |
+| `server.announcements.post_feed` | announcements | ✅ Full | No recorded behavior difference. |
+| `server.announcements.update` | announcements | ✅ Full | Refreshes RSS with conditional requests. Development mode reads <data_path>/development/announcements/<feed>.xml. |
+| `server.config` | server | ✅ Full | No recorded behavior difference. |
+| `server.connection.identify` | websockets | ✅ Full | No recorded behavior difference. |
+| `server.database.compact` | database | ✅ Full | No recorded behavior difference. |
+| `server.database.delete_backup` | database | ✅ Full | No recorded behavior difference. |
+| `server.database.delete_item` | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
+| `server.database.get_item` | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
+| `server.database.list` | database | ✅ Full | No recorded behavior difference. |
+| `server.database.post_backup` | database | ✅ Full | No recorded behavior difference. |
+| `server.database.post_item` | database | ⚠️ Partial | Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit. |
+| `server.database.restore` | database | ✅ Full | No recorded behavior difference. |
+| `server.extensions.list` | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
+| `server.extensions.request` | extensions | ✅ Full | WebSocket agent registration, bounded bidirectional RPC, owned Klippy methods and agent events are implemented. Disconnect removes registrations and wakes pending callers. |
+| `server.files.copy` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.delete_directory` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.delete_file` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.get_directory` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.list` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.metadata` | file_manager | ⚠️ Partial | Extracts slicer, scalar print fields, filament_weights (PrusaSlicer forks and Simplify3D) and thumbnails. Filament names, types and colors, referenced tools and printer profile strings are not extracted, so parsing_errors reports only the 100-entry filament_weights limit. |
+| `server.files.metascan` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.move` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.post_directory` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.roots` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.thumbnails` | file_manager | ✅ Full | Extracts embedded PNGs to .thumbs files; metadata and thumbnail_path name downloadable files under the gcodes root. |
+| `server.files.zip` | file_manager | ⚠️ Partial | Writes atomic ZIP32 archives with DEFLATE or stored entries. ZIP64 is rejected; source lists are bounded to 4096 files, 1 MiB of retained paths and 65536 examined directory entries. See docs/FILE_MANAGEMENT.md. |
+| `server.gcode_store` | data_store | ✅ Full | No recorded behavior difference. |
+| `server.history.delete_job` | history | ✅ Full | No recorded behavior difference. |
+| `server.history.get_job` | history | ✅ Full | No recorded behavior difference. |
+| `server.history.list` | history | ✅ Full | No recorded behavior difference. |
+| `server.history.reset_totals` | history | ✅ Full | No recorded behavior difference. |
+| `server.history.totals` | history | ✅ Full | No recorded behavior difference. |
+| `server.info` | server | ✅ Full | Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. |
+| `server.job_queue.delete_job` | job_queue | ✅ Full | No recorded behavior difference. |
+| `server.job_queue.jump` | job_queue | ✅ Full | No recorded behavior difference. |
+| `server.job_queue.pause` | job_queue | ✅ Full | No recorded behavior difference. |
+| `server.job_queue.post_job` | job_queue | ✅ Full | No recorded behavior difference. |
+| `server.job_queue.start` | job_queue | ✅ Full | No recorded behavior difference. |
+| `server.job_queue.status` | job_queue | ✅ Full | No recorded behavior difference. |
+| `server.logs.rollover` | loghelper | ✅ Full | No recorded behavior difference. |
+| `server.mqtt.publish` | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
+| `server.mqtt.subscribe` | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
+| `server.notifiers.list` | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
+| `server.restart` | server | ✅ Full | No recorded behavior difference. |
+| `server.sensors.info` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
+| `server.sensors.list` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
+| `server.sensors.measurements` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
+| `server.spoolman.get_spool_id` | spoolman | ✅ Full | No recorded behavior difference. |
+| `server.spoolman.post_spool_id` | spoolman | ✅ Full | No recorded behavior difference. |
+| `server.spoolman.proxy` | spoolman | ✅ Full | HTTP forwarding has a ten-second deadline. V1 preserves upstream status and reason text; v2 uses the JSON message field. Text and depth are validated. WebSocket state tracks connectivity and spool deletion. |
+| `server.spoolman.status` | spoolman | ✅ Full | Reports connection state, active spool and pending filament use. Extrusion accounting retains failed reports and retries at sync_rate; the active spool is checked on reconnect. |
+| `server.temperature_store` | data_store | ✅ Full | No recorded behavior difference. |
+| `server.webcams.delete_item` | webcam | ✅ Full | No recorded behavior difference. |
+| `server.webcams.get_item` | webcam | ✅ Full | No recorded behavior difference. |
+| `server.webcams.list` | webcam | ✅ Full | No recorded behavior difference. |
+| `server.webcams.post_item` | webcam | ✅ Full | No recorded behavior difference. |
+| `server.webcams.test` | webcam | ✅ Full | Resolves relative URLs against the routed public address, rewrites local wildcard listeners to loopback, and probes only the snapshot URL. DNS and snapshot requests use joined two-second deadlines outside Core. |
+| `server.websocket.id` | websockets | ✅ Full | No recorded behavior difference. |
 
 ## Notifications
 
