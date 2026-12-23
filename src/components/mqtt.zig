@@ -126,7 +126,8 @@ pub const MqttConfig = struct {
 /// A pending `server.mqtt.subscribe`. Lives on the handler's stack while it is
 /// linked into `MqttCtx.waiters`.
 /// One claimed keyed publish; inflight distinguishes concurrent duplicate (wait) from completed replay.
-const PublishKey = struct { fingerprint: [32]u8, inflight: bool };
+/// The zero fingerprint marks a free slot.
+const PublishKey = struct { fingerprint: [32]u8 = @splat(0), inflight: bool = false };
 
 const ResponseFilter = struct {
     ptr: *anyopaque,
@@ -179,8 +180,7 @@ pub const MqttCtx = struct {
     api_timestamp_mutex: Io.Mutex = .init,
     /// Keyed publish fingerprints (in-flight/completed), ring-buffered.
     /// Guarded by publish_mutex; publish_idle wakes concurrent duplicates.
-    publish_keys: [max_publish_replays]PublishKey = undefined,
-    publish_key_len: usize = 0,
+    publish_keys: [max_publish_replays]PublishKey = @splat(.{}),
     publish_key_next: usize = 0,
     publish_mutex: Io.Mutex = .init,
     publish_idle: Io.Condition = .init,
@@ -904,15 +904,20 @@ fn validateTopic(topic: []const u8) error{InvalidParams}!void {
 /// qos/retain. Keyless calls are not deduped. Bounded by params depth.
 fn publishFingerprint(key: []const u8, topic: []const u8, qos: u2, retain: bool, payload: std.json.Value) [32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(key);
-    hash.update(topic);
+    // Length prefixes keep "a" + "bc" distinct from "ab" + "c".
+    inline for (.{ key, topic }) |text| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, text.len, .big);
+        hash.update(&len);
+        hash.update(text);
+    }
     hash.update(&.{ qos, @intFromBool(retain) });
     hash.update(&timestampDigest(payload));
     return hash.finalResult();
 }
 
 fn publishLookup(ctx: *MqttCtx, fingerprint: [32]u8) ?*PublishKey {
-    for (ctx.publish_keys[0..ctx.publish_key_len]) |*previous| if (std.mem.eql(u8, &previous.fingerprint, &fingerprint)) return previous;
+    for (&ctx.publish_keys) |*previous| if (std.mem.eql(u8, &previous.fingerprint, &fingerprint)) return previous;
     return null;
 }
 
@@ -953,7 +958,6 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
     }
     ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
     ctx.publish_key_next = (ctx.publish_key_next + 1) % max_publish_replays;
-    ctx.publish_key_len = @min(ctx.publish_key_len + 1, max_publish_replays);
     ctx.publish_mutex.unlock(io);
     ctx.publishAwait(topic, aw.written(), qos, retain, deadline) catch |err| {
         removePublishKey(ctx, io, fingerprint);
@@ -965,13 +969,7 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
 fn removePublishKey(self: *MqttCtx, io: Io, fingerprint: [32]u8) void {
     self.publish_mutex.lockUncancelable(io);
     defer self.publish_mutex.unlock(io);
-    for (self.publish_keys[0..self.publish_key_len], 0..) |previous, i| {
-        if (std.mem.eql(u8, &previous.fingerprint, &fingerprint)) {
-            self.publish_keys[i] = self.publish_keys[self.publish_key_len - 1];
-            self.publish_key_len -= 1;
-            break;
-        }
-    }
+    if (publishLookup(self, fingerprint)) |entry| entry.* = .{};
     self.publish_idle.broadcast(io);
 }
 
@@ -2280,9 +2278,29 @@ test "fuzz keyed publish fingerprint bounds ledger" {
             _ = publishLookup(&ctx, fp);
             removePublishKey(&ctx, testing.io, fp);
             finishPublish(&ctx, testing.io, fp);
-            try testing.expect(ctx.publish_key_len <= max_publish_replays);
+            try testing.expectEqual(@as(?*PublishKey, null), publishLookup(&ctx, fp));
         }
     }.run, .{});
+}
+
+test "a failed keyed publish frees its slot without hiding later keys" {
+    var ctx = MqttCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try ctx.setConfig(test_options);
+    // No broker: each publish fails and must release its claim.
+    inline for (.{ "first", "second", "third" }) |key| {
+        try testing.expectError(error.ServiceUnavailable, handlePublish(&ctx, try mkParams(a, "{\"topic\":\"t\",\"_idempotency_key\":\"" ++ key ++ "\"}"), a));
+    }
+    for (ctx.publish_keys) |entry| try testing.expect(!entry.inflight);
+    // A key claimed after a failure is found again.
+    const fingerprint = publishFingerprint("later", "t", 0, false, .null);
+    ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
+    finishPublish(&ctx, testing.io, fingerprint);
+    try testing.expect(!publishLookup(&ctx, fingerprint).?.inflight);
 }
 
 pub const PowerExchange = struct {
