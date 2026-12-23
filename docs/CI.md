@@ -8,7 +8,9 @@ printer credentials and does not deploy to a printer.
 ## Checks and build artifacts
 
 - Zig 0.17.1 is downloaded from the official archive (`scripts/setup-ci-zig.sh`)
-  and checked against the pinned SHA-256 for the runner architecture. Python
+  and checked against the pinned SHA-256 for the runner architecture. An
+  interrupted download resumes, and the archive is cached between jobs. The
+  checksum is verified on cached archives too. Python
   3.12 tooling uses `uv.lock`.
 - Formatting, build-policy tests, SQLite source hashes, Python tests and API
   registration/table checks must pass. Python lint/format checks cover the

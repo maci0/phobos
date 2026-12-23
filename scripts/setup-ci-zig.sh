@@ -53,9 +53,19 @@ mkdir -p "$directory"
 _archive_ok() {
     [[ -f "$directory/$archive" ]] && printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >/dev/null 2>&1
 }
-if [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]] || ! _archive_ok; then
-    curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"
+fetched=0
+if ! _archive_ok; then
+    rm -f -- "$directory/$archive"
+    # ziglang.org can be slow enough to hit --max-time, so later attempts resume.
+    for attempt in 1 2 3 4; do
+        if curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 15 --max-time 300 --continue-at - --output "$directory/$archive" "https://ziglang.org/download/0.17.1/$archive"; then break; fi
+        (( attempt < 4 )) || { echo "setup-ci-zig.sh: cannot download $archive" >&2; exit 1; }
+        sleep "$attempt"
+    done
     printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >&2
+    fetched=1
+fi
+if (( fetched )) || [[ ! -x "$toolchain/zig" || $("$toolchain/zig" version 2>/dev/null) != 0.17.1 ]]; then
     rm -rf -- "$toolchain"
     # GNU tar takes --no-same-owner/--no-same-permissions; BSD tar
     # (macOS) extracts without them by default for non-root users.

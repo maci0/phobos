@@ -3,8 +3,19 @@ description: Install the pinned Zig compiler and locked Python tooling
 runs:
   using: composite
   steps:
+    # Only the archive is cached; setup-ci-zig.sh checks its SHA-256 on every run.
+    - id: zig-archive
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .scratch/toolchains/zig-*.tar.xz
+        key: zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-ci-zig.sh') }}
     - shell: bash
       run: scripts/setup-ci-zig.sh
+    - if: steps.zig-archive.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .scratch/toolchains/zig-*.tar.xz
+        key: zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-ci-zig.sh') }}
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         # Pin the uv release itself: setup-uv otherwise installs the latest
