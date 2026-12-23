@@ -381,7 +381,7 @@ fn readMessages(requests: *Requests, ws: *std.http.Server.WebSocket) End {
                 requests.close();
             },
             .text, .binary => {
-                const message = Message.parse(msg.data) catch {
+                const message = Message.parse(std.heap.smp_allocator, msg.data) catch {
                     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
                     defer arena.deinit();
                     respond(srv, conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error")) catch requests.close();
@@ -404,9 +404,11 @@ const Message = struct {
     /// Memory it holds, which can be many times its length on the wire.
     size: usize,
     stop: ?StopReply = null,
+    /// Counts against `Requests.reserved_stop_bytes` while it waits.
+    reserved: bool = false,
 
-    fn parse(data: []const u8) !*Message {
-        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    fn parse(alloc: std.mem.Allocator, data: []const u8) !*Message {
+        var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), data, .{ .allocate = .alloc_always });
         const self = try arena.allocator().create(Message);
@@ -443,6 +445,7 @@ const Requests = struct {
     mutex: Io.Mutex = .init,
     queue: std.DoublyLinkedList = .{},
     queued_bytes: usize = 0,
+    reserved_bytes: usize = 0,
     /// Memory of the messages that tasks have taken.
     running_bytes: usize = 0,
     turn_held: bool = false,
@@ -463,7 +466,7 @@ const Requests = struct {
     const max_queued_bytes = 1024 * 1024;
     /// Memory of the messages that may run at once. A larger one runs alone.
     const max_running_bytes = 1024 * 1024;
-    /// More for emergency stops that wait for a change of identity.
+    /// For emergency stops that wait for a change of identity.
     const reserved_stop_bytes = 64 * 1024;
 
     /// Run or queue `message`, which this takes over. Reader task only.
@@ -539,10 +542,10 @@ const Requests = struct {
     /// that is not authorized yet waits only for the changes of identity.
     fn enqueue(self: *Requests, message: *Message) bool {
         const is_stop = message.stop == null and anyItem(message.root, jsonrpc.isStop);
-        const limit: usize = if (is_stop) max_queued_bytes + reserved_stop_bytes else max_queued_bytes;
         self.mutex.lockUncancelable(self.srv.io);
         defer self.mutex.unlock(self.srv.io);
-        if (self.queue.first != null and self.queued_bytes + message.size > limit) return false;
+        message.reserved = is_stop and self.reserved_bytes + message.size <= reserved_stop_bytes;
+        if (!message.reserved and self.queue.first != null and (self.queued_bytes + message.size > max_queued_bytes or !self.srv.conns.requestFits(message.size))) return false;
         if (is_stop) {
             var before = self.queue.last;
             while (before) |node| : (before = node.prev) {
@@ -551,17 +554,27 @@ const Requests = struct {
             }
             if (before) |node| self.queue.insertAfter(node, &message.node) else self.queue.prepend(&message.node);
         } else self.queue.append(&message.node);
-        self.queued_bytes += message.size;
+        self.waitingBytes(message).* += message.size;
+        _ = self.srv.conns.request_bytes.fetchAdd(message.size, .monotonic);
         if (!self.turn_held) self.startTask();
         if (self.tasks != 0) return true;
-        _ = self.pop();
+        self.release(self.pop().?.size);
         return false;
+    }
+
+    /// The counter of `message` while it waits.
+    fn waitingBytes(self: *Requests, message: *const Message) *usize {
+        return if (message.reserved) &self.reserved_bytes else &self.queued_bytes;
+    }
+
+    fn release(self: *Requests, size: usize) void {
+        _ = self.srv.conns.request_bytes.fetchSub(size, .monotonic);
     }
 
     /// Caller holds the mutex.
     fn pop(self: *Requests) ?*Message {
         const message: *Message = .from(self.queue.popFirst() orelse return null);
-        self.queued_bytes -= message.size;
+        self.waitingBytes(message).* -= message.size;
         return message;
     }
 
@@ -571,16 +584,22 @@ const Requests = struct {
     fn startTask(self: *Requests) void {
         if (self.canceled or self.tasks == max_tasks) return;
         const extra = self.tasks != 0;
-        if (extra) {
-            const message: *const Message = .from(self.queue.first.?);
-            if (!self.fits(message.size) or !self.srv.conns.reserveTask()) return;
-        }
-        self.group.concurrent(self.srv.io, runTask, .{self}) catch |err| {
-            if (extra) self.srv.conns.releaseTask();
-            return std.log.warn("request task for connection {d} failed: {s}", .{ self.conn.id, @errorName(err) });
-        };
+        const message: *Message = .from(self.queue.first.?);
+        if (extra and (!self.fits(message.size) or !self.srv.conns.requestFits(0) or !self.srv.conns.reserveTask())) return;
+        _ = self.pop();
+        self.running_bytes += message.size;
         self.tasks += 1;
         self.turn_held = true;
+        // The task may free the message before this returns.
+        self.group.concurrent(self.srv.io, runTask, .{ self, message }) catch |err| {
+            if (extra) self.srv.conns.releaseTask();
+            self.turn_held = false;
+            self.tasks -= 1;
+            self.running_bytes -= message.size;
+            self.waitingBytes(message).* += message.size;
+            self.queue.prepend(&message.node);
+            std.log.warn("request task for connection {d} failed: {s}", .{ self.conn.id, @errorName(err) });
+        };
     }
 
     /// Whether a message of `size` may run now. Caller holds the mutex.
@@ -607,11 +626,12 @@ const Requests = struct {
         }
     };
 
-    fn runTask(self: *Requests) void {
-        var task: Task = .{ .turn = .{ .pass = Task.passTurn, .waiting_change = &self.waiting_change }, .requests = self };
+    fn runTask(self: *Requests, first: *Message) void {
+        var task: Task = .{ .turn = .{ .pass = Task.passTurn, .waiting_change = &self.waiting_change }, .requests = self, .size = first.size };
         turn.current = &task.turn;
         defer turn.current = null;
-        while (self.next(&task)) |message| self.answer(message, false);
+        var message: ?*Message = first;
+        while (message) |current| : (message = self.next(&task)) self.answer(current, false);
     }
 
     /// The next message, or null when `task` must end: there is none, another
@@ -620,6 +640,7 @@ const Requests = struct {
         self.mutex.lockUncancelable(self.srv.io);
         defer self.mutex.unlock(self.srv.io);
         self.running_bytes -= task.size;
+        self.release(task.size);
         task.size = 0;
         if (task.holds_turn or !self.turn_held) {
             const waiting = if (self.queue.first) |node| Message.from(node).size else 0;
@@ -666,7 +687,10 @@ const Requests = struct {
     fn finish(self: *Requests) void {
         if (!self.canceled) self.waitIdle(.none) catch self.cancel();
         self.group.cancel(self.srv.io);
-        while (self.pop()) |message| message.destroy();
+        while (self.pop()) |message| {
+            self.release(message.size);
+            message.destroy();
+        }
     }
 };
 
@@ -1371,6 +1395,97 @@ test "an emergency stop reaches Klippy while it starts up" {
     try std.testing.expectEqualStrings("emergency_stop", sim.receivedAt(0));
 }
 
+test "at the memory limit over all connections each keeps one request running and one waiting" {
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    const others = Connections.max_request_bytes + 1;
+    _ = t.ts.conns.request_bytes.fetchAdd(others, .monotonic);
+    sim.hold_scripts.store(true, .release);
+    for (0..3) |i| try t.sendScript(i);
+    try t.expectReply(2, "\"code\":429");
+    try t.send(3, jsonrpc.stop_method, "{}");
+    try t.expectReceived(0, "gcode/script G0");
+    try t.expectReceived(1, "emergency_stop");
+    try t.expectReply(3, "\"result\":\"ok\"");
+    try sim.release();
+    try t.expectReply(1, "\"result\":\"ok\"");
+    try t.expectReceived(2, "gcode/script G1");
+    _ = t.ts.conns.request_bytes.fetchSub(others, .monotonic);
+    for (4..6) |i| try t.sendScript(i);
+    try t.expectReplies(4, &.{ "\"result\":\"ok\"", "\"result\":\"ok\"" });
+}
+
+test "an emergency stop that waits for a login has room behind a full queue" {
+    var f: Fixture = undefined;
+    try initFixture(&f, std.testing.allocator);
+    defer deinitFixture(&f);
+    var requests: Requests = .{ .srv = &f.srv, .conn = undefined, .tasks = 1, .turn_held = true };
+    const stop_text = "{\"jsonrpc\":\"2.0\",\"method\":\"printer.emergency_stop\",\"id\":1}";
+    const large: *Message = try .parse(std.testing.allocator, "1");
+    large.size = Requests.max_queued_bytes + 1;
+    try std.testing.expect(requests.enqueue(large));
+    const refused: *Message = try .parse(std.testing.allocator, "2");
+    defer refused.destroy();
+    try std.testing.expect(!requests.enqueue(refused));
+    const stop: *Message = try .parse(std.testing.allocator, stop_text);
+    try std.testing.expect(requests.enqueue(stop));
+    // Stops have a limit too.
+    const huge: *Message = try .parse(std.testing.allocator, stop_text);
+    defer huge.destroy();
+    huge.size = Requests.reserved_stop_bytes;
+    try std.testing.expect(!requests.enqueue(huge));
+    try std.testing.expectEqual(stop, requests.pop().?);
+    try std.testing.expectEqual(large, requests.pop().?);
+    try std.testing.expectEqual(0, requests.queued_bytes + requests.reserved_bytes);
+    for ([_]*Message{ stop, large }) |message| {
+        requests.release(message.size);
+        message.destroy();
+    }
+    try std.testing.expectEqual(0, f.conns.request_bytes.load(.monotonic));
+}
+
+test "a request that ends before its task has been started completely" {
+    var f: Fixture = undefined;
+    try initFixture(&f, std.testing.allocator);
+    defer deinitFixture(&f);
+    const Slow = struct {
+        var replied: Io.Event = undefined;
+        var fails: bool = undefined;
+
+        fn write(_: *anyopaque, _: []const u8) anyerror!void {
+            replied.set(std.testing.io);
+        }
+
+        /// Return after the request has sent its reply and freed its message.
+        fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, context: []const u8, alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
+            if (fails) return error.ConcurrencyUnavailable;
+            try std.testing.io.vtable.groupConcurrent(userdata, group, context, alignment, start);
+            replied.waitUncancelable(std.testing.io);
+            std.testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.groupConcurrent = Slow.groupConcurrent;
+    f.srv.io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const conn = try f.conns.add(f.srv.io, false);
+    var context: u8 = 0;
+    f.conns.attachWriter(f.srv.io, conn, &context, Slow.write);
+    var requests: Requests = .{ .srv = &f.srv, .conn = conn };
+    for ([_]bool{ false, true, false }) |fails| {
+        Slow.replied = .unset;
+        Slow.fails = fails;
+        const message: *Message = try .parse(std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"method\":\"server.info\",\"id\":1}");
+        try std.testing.expectEqual(!fails, requests.enqueue(message));
+        // It was not taken over.
+        if (fails) message.destroy();
+        try requests.waitIdle(.{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        try std.testing.expectEqual(0, requests.queued_bytes + requests.running_bytes + f.conns.request_bytes.load(.monotonic));
+        try std.testing.expect(requests.free());
+    }
+    requests.finish();
+}
+
 test "a full request queue refuses requests but not stops or pings" {
     const t = try StopTest.init();
     defer t.deinit();
@@ -1649,7 +1764,7 @@ test "an emergency stop waits only for the changes of identity sent before it" {
         "[{\"method\":\"printer.gcode.script\"}]",
         "{\"method\":\"printer.emergency_stop\"}",
         "[{\"method\":\"printer.emergency_stop\"}]",
-    }) |sent| requests.start(try Message.parse(sent));
+    }) |sent| requests.start(try Message.parse(std.testing.allocator, sent));
     for ([_]bool{ false, false, true, true, false }) |is_stop| {
         const message = requests.pop().?;
         defer message.destroy();
@@ -1678,6 +1793,7 @@ test "a connection that closes with requests in flight frees them once they end"
         try std.testing.expect(deadline.compare(.gt, .now(t.ts.io, .awake)));
         try t.ts.io.sleep(.fromMilliseconds(1), .awake);
     }
+    try std.testing.expectEqual(0, t.ts.conns.request_bytes.load(.monotonic));
     try std.testing.expectEqual(0, t.ts.conns.extra_tasks.load(.monotonic));
 }
 
@@ -1692,10 +1808,11 @@ test "a task that ends its request leaves a message that is too large for now" {
     @memset(text, 'x');
     text[0] = '"';
     text[text.len - 1] = '"';
-    const message: *Message = try .parse(text);
+    const message: *Message = try .parse(std.testing.allocator, text);
     defer message.destroy();
     requests.queue.append(&message.node);
     requests.queued_bytes = message.size;
+    f.conns.request_bytes.store(requests.running_bytes + message.size, .monotonic);
 
     var ending: Requests.Task = .{ .requests = &requests };
     requests.turn_held = true;
@@ -1706,6 +1823,7 @@ test "a task that ends its request leaves a message that is too large for now" {
     var last: Requests.Task = .{ .requests = &requests, .holds_turn = false, .size = requests.running_bytes };
     try std.testing.expectEqual(message, requests.next(&last));
     try std.testing.expectEqual(message.size, requests.running_bytes);
+    try std.testing.expectEqual(message.size, f.conns.request_bytes.load(.monotonic));
     try std.testing.expectEqual(0, requests.queued_bytes);
 }
 

@@ -111,7 +111,21 @@ pub const Connections = struct {
     /// Request tasks of all connections, not counting one for each connection.
     extra_tasks: std.atomic.Value(u32) = .init(0),
 
+    /// Memory of the requests that all connections have pending.
+    request_bytes: std.atomic.Value(usize) = .init(0),
+
     pub const max_extra_tasks = 64;
+
+    /// Above this, a connection may have one request running and one waiting.
+    /// Mainsail 2.20 and Fluidd 1.39 each have up to 16 requests pending while
+    /// they load, about 32 KiB.
+    pub const max_request_bytes = 2 * 1024 * 1024;
+
+    /// Whether `size` more is within the limit. Requests that arrive at the same
+    /// time on other connections may exceed it together.
+    pub fn requestFits(self: *const Connections, size: usize) bool {
+        return self.request_bytes.load(.monotonic) +| size <= max_request_bytes;
+    }
 
     /// Reserve a request task for a connection that already runs one.
     pub fn reserveTask(self: *Connections) bool {
