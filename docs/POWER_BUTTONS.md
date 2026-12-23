@@ -131,7 +131,12 @@ Button templates receive `event.elapsed_time`, `event.received_time`,
 event fields, and auxiliary value, at most once per rendered template. Events
 that bounce back to the previous state or arrive below `minimum_event_time`
 do not render an action. Templates of one button run one at a time; up to 8
-events wait meanwhile. Other buttons are not held back.
+events wait meanwhile. Other buttons are not held back. A template that names
+`printer.emergency_stop` differs from Moonraker: it starts at once, even while an
+earlier template of its button waits on a gcode script, and sees the `user_data`
+stored so far. Its other `call_method` calls still wait for the earlier
+templates, and are dropped when 9 earlier events are unfinished. A method name
+built inside the template (`'printer.' ~ x`) is not recognized.
 
 ```mermaid
 flowchart TD

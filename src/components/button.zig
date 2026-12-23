@@ -14,8 +14,10 @@ const max_user_data_bytes = 64 * 1024;
 /// Cap on configured buttons. Each live button pins a GPIO input handle and
 /// two tasks in `start`, so the map must not grow unbounded from a fat config.
 pub const max_buttons: usize = 64;
-/// Debounced events held while a template of the same button still runs.
-const max_pending_events = 8;
+/// Debounced events of one button that are running or waiting. A template that
+/// can stop the printer gets one more slot, so waiting events never refuse it.
+const max_events = 9;
+const stop_method = "printer.emergency_stop";
 
 pub const Event = struct {
     elapsed_time: f64 = 0,
@@ -24,31 +26,52 @@ pub const Event = struct {
     pressed: bool = false,
 };
 
+const Pending = struct {
+    id: u64,
+    event: Event,
+    started: bool = false,
+};
+
+const Action = struct {
+    template: templates.Template,
+    /// The template names the emergency stop, so it does not wait for the
+    /// earlier templates of its button.
+    stops: bool,
+
+    fn init(alloc: std.mem.Allocator, source: []const u8) !Action {
+        return .{ .template = try .init(alloc, source), .stops = std.mem.find(u8, source, stop_method) != null };
+    }
+};
+
 pub const Button = struct {
     name: []const u8,
     pin: gpio.Pin,
     minimum_event_time: f64 = 0,
     debounce_period: f64 = 0.05,
-    on_press: ?templates.Template = null,
-    on_release: ?templates.Template = null,
-    event: Event = .{},
+    on_press: ?Action = null,
+    on_release: ?Action = null,
     user_data: Value = .{ .object = .empty },
     candidate: bool = false,
     stable: bool = false,
     debounce_at: ?f64 = null,
     last_event_time: f64 = 0,
-    pending: [max_pending_events]Event = undefined,
-    pending_count: usize = 0,
+    /// Unfinished events, oldest first.
+    events: [max_events + 1]Pending = undefined,
+    event_count: usize = 0,
+    next_id: u64 = 0,
+    /// Signaled when an event leaves `events`.
+    finished: std.Io.Condition = .init,
     input: ?gpio.Input = null,
     reader: ?std.Io.Future(void) = null,
-    /// Set under Core when a debounce period starts.
+    /// Set under Core when a debounce period starts or an event finishes.
     wake: std.Io.Event = .unset,
     worker: ?std.Io.Future(void) = null,
+    renders: std.Io.Group = .init,
     owner: *ButtonCtx,
 
     fn deinit(self: *Button, alloc: std.mem.Allocator) void {
-        if (self.on_press) |*template| template.deinit();
-        if (self.on_release) |*template| template.deinit();
+        if (self.on_press) |*action| action.template.deinit();
+        if (self.on_release) |*action| action.template.deinit();
         json.free(alloc, self.user_data);
         alloc.free(self.name);
     }
@@ -63,13 +86,53 @@ pub const Button = struct {
         const elapsed = @max(0, at - self.last_event_time);
         self.last_event_time = at;
         if (elapsed < self.minimum_event_time) return;
-        if ((if (self.stable) self.on_press else self.on_release) == null) return;
-        if (self.pending_count == self.pending.len) {
+        const action = if (self.stable) self.on_press else self.on_release;
+        const limit: usize = if ((action orelse return).stops) max_events + 1 else max_events;
+        if (self.event_count >= limit) {
             std.log.warn("button '{s}' event dropped, its templates are still running", .{self.name});
             return;
         }
-        self.pending[self.pending_count] = .{ .pressed = self.stable, .elapsed_time = elapsed, .received_time = at };
-        self.pending_count += 1;
+        self.events[self.event_count] = .{ .id = self.next_id, .event = .{ .pressed = self.stable, .elapsed_time = elapsed, .received_time = at } };
+        self.event_count += 1;
+        self.next_id += 1;
+    }
+
+    fn actionFor(self: *const Button, event: Event) *const Action {
+        return if (event.pressed) &self.on_press.? else &self.on_release.?;
+    }
+
+    /// Core held: claim the oldest event that may start now.
+    fn takeEvent(self: *Button) ?Pending {
+        for (self.events[0..self.event_count], 0..) |*pending, i| {
+            if (pending.started or (i != 0 and !self.actionFor(pending.event).stops)) continue;
+            pending.started = true;
+            return pending.*;
+        }
+        return null;
+    }
+
+    /// Core held, released while waiting: return once every earlier event of
+    /// this button has finished. The slot kept for stops is not for waiting.
+    fn awaitTurn(self: *Button, id: u64) !void {
+        if (self.event_count > max_events and self.events[max_events].id == id) return error.TooManyEvents;
+        while (self.events[0].id != id) {
+            const io = self.owner.io orelse return error.Canceled;
+            const core = self.owner.core orelse return error.Canceled;
+            try self.finished.wait(io, &core.mutex);
+            if (self.owner.stopped.isSet()) return error.Canceled;
+        }
+    }
+
+    /// Core held.
+    fn finish(self: *Button, id: u64) void {
+        const index = for (self.events[0..self.event_count], 0..) |pending, i| {
+            if (pending.id == id) break i;
+        } else unreachable;
+        self.event_count -= 1;
+        @memmove(self.events[index..self.event_count], self.events[index + 1 ..][0 .. self.event_count - index]);
+        const io = self.owner.io orelse return;
+        self.finished.broadcast(io);
+        self.wake.set(io);
     }
 };
 
@@ -129,8 +192,8 @@ pub const ButtonCtx = struct {
         errdefer self.gpa.destroy(button);
         button.* = .{ .name = try self.gpa.dupe(u8, name), .pin = pin, .minimum_event_time = minimum, .debounce_period = debounce, .owner = self };
         errdefer button.deinit(self.gpa);
-        if (press) |source| button.on_press = try templates.Template.init(self.gpa, source);
-        if (release) |source| button.on_release = try templates.Template.init(self.gpa, source);
+        if (press) |source| button.on_press = try .init(self.gpa, source);
+        if (release) |source| button.on_release = try .init(self.gpa, source);
         const key = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(key);
         try self.buttons.put(key, button);
@@ -169,6 +232,8 @@ pub const ButtonCtx = struct {
         button.reader = null;
         if (button.worker) |*worker| worker.cancel(io);
         button.worker = null;
+        // The worker is gone, so no template can start any more.
+        button.renders.cancel(io);
         if (button.input) |input| input.close(io);
         button.input = null;
     }
@@ -176,12 +241,11 @@ pub const ButtonCtx = struct {
     pub fn initialize(_: *ButtonCtx, button: *Button, pressed: bool, now: f64) void {
         button.stable = pressed;
         button.candidate = pressed;
-        button.event.pressed = pressed;
         button.last_event_time = now;
         button.debounce_at = null;
     }
 
-    /// Edge readers call under Core; templates run on the button's own worker.
+    /// Edge readers call under Core; `runTemplates` starts the templates.
     pub fn edge(self: *ButtonCtx, name: []const u8, pressed: bool, now: f64) !void {
         const button = self.buttons.get(name) orelse return error.NotFound;
         // The worker may still be rendering when the last period ends.
@@ -197,25 +261,23 @@ pub const ButtonCtx = struct {
         for (names) |name| {
             const button = self.buttons.get(name).?;
             button.settle(now);
-            while (button.pending_count != 0) try self.renderNext(button, now, alloc);
+            while (button.takeEvent()) |pending| try self.render(button, pending, now, alloc);
         }
     }
 
-    /// Core held; a template method may release it. `now` is passed in so a
-    /// seeded tick replay keeps its timeline.
-    fn renderNext(self: *ButtonCtx, button: *Button, now: f64, alloc: std.mem.Allocator) !void {
-        button.event = button.pending[0];
-        button.event.render_time = now;
-        button.pending_count -= 1;
-        @memmove(button.pending[0..button.pending_count], button.pending[1..][0..button.pending_count]);
-        const template = if (button.event.pressed) &button.on_press.? else &button.on_release.?;
+    /// Core held; a template method may release it. A null `now` reads the clock;
+    /// a seeded tick replay passes its own time.
+    fn render(self: *ButtonCtx, button: *Button, pending: Pending, now: ?f64, alloc: std.mem.Allocator) !void {
+        defer button.finish(pending.id);
+        var event = pending.event;
+        event.render_time = now orelse clock.monotonicSeconds(self.io.?);
         var vars: std.json.ObjectMap = .empty;
-        try vars.put(alloc, "event", try eventValue(alloc, button.event));
+        try vars.put(alloc, "event", try eventValue(alloc, event));
         var user_data = (try json.deepCopy(alloc, button.user_data)).object;
         try user_data.put(alloc, "__native", .{ .string = "user_data" });
         try vars.put(alloc, "user_data", .{ .object = user_data });
-        var rendering = Render{ .ctx = self, .button = button };
-        _ = template.renderText(alloc, vars, .{ .ctx = &rendering, .call = Render.call }) catch |err|
+        var rendering = Render{ .ctx = self, .button = button, .id = pending.id, .event = event };
+        _ = button.actionFor(event).template.renderText(alloc, vars, .{ .ctx = &rendering, .call = Render.call }) catch |err|
             std.log.warn("button '{s}' template failed: {}", .{ button.name, err });
     }
 };
@@ -223,6 +285,8 @@ pub const ButtonCtx = struct {
 const Render = struct {
     ctx: *ButtonCtx,
     button: *Button,
+    id: u64,
+    event: Event,
     notified: bool = false,
 
     fn call(raw: *anyopaque, name: []const u8, args: []const Value, kwargs: std.json.ObjectMap, alloc: std.mem.Allocator) templates.RenderError!Value {
@@ -232,6 +296,11 @@ const Render = struct {
             const params: Value = if (args.len == 2) args[1] else .{ .object = kwargs };
             if (params != .object) return error.EvalError;
             const method = self.ctx.call_method orelse return error.EvalError;
+            // Only the stop itself may overtake; other methods keep their order.
+            if (!std.mem.eql(u8, args[0].string, stop_method)) self.button.awaitTurn(self.id) catch |err| {
+                if (err != error.Canceled) std.log.warn("button '{s}' call_method '{s}' dropped: {}", .{ self.button.name, args[0].string, err });
+                return error.EvalError;
+            };
             return method(self.ctx.method_ctx orelse return error.EvalError, args[0].string, params, alloc) catch |err| {
                 std.log.warn("button '{s}' call_method '{s}' failed: {}", .{ self.button.name, args[0].string, err });
                 return error.EvalError;
@@ -258,7 +327,7 @@ const Render = struct {
             var status: std.json.ObjectMap = .empty;
             try status.put(alloc, "name", .{ .string = self.button.name });
             try status.put(alloc, "type", .{ .string = "gpio" });
-            try status.put(alloc, "event", try eventValue(alloc, self.button.event));
+            try status.put(alloc, "event", try eventValue(alloc, self.event));
             try status.put(alloc, "aux", if (args.len == 1) args[0] else .null);
             var params: std.json.Array = .init(alloc);
             try params.append(.{ .object = status });
@@ -297,8 +366,9 @@ fn readEdges(button: *Button) void {
     }
 }
 
-/// One worker per button, as button.py locks per button: a template waiting on
-/// a long gcode script must not hold back another button's emergency stop.
+/// Each button debounces and starts its templates on its own worker. A template
+/// waiting on a long gcode script holds back later templates of its button, as
+/// button.py's lock does, except one that sends an emergency stop.
 fn runTemplates(button: *Button) void {
     const ctx = button.owner;
     const io = ctx.io orelse return;
@@ -318,13 +388,25 @@ fn runTemplates(button: *Button) void {
         if (ctx.core) |core| core.lock(io);
         defer if (ctx.core) |core| core.unlock(io);
         button.settle(@max(clock.monotonicSeconds(io), deadline orelse 0));
-        while (button.pending_count != 0 and !ctx.stopped.isSet()) {
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer arena.deinit();
-            ctx.renderNext(button, clock.monotonicSeconds(io), arena.allocator()) catch |err|
-                std.log.warn("button '{s}' event failed: {}", .{ button.name, err });
-        }
+        while (button.takeEvent()) |pending| button.renders.concurrent(io, renderEvent, .{ button, pending }) catch {
+            // Without a free task the worker renders, and may block.
+            if (ctx.core) |core| core.unlock(io);
+            defer if (ctx.core) |core| core.lock(io);
+            renderEvent(button, pending);
+        };
     }
+}
+
+fn renderEvent(button: *Button, pending: Pending) void {
+    const ctx = button.owner;
+    const io = ctx.io.?;
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    if (ctx.core) |core| core.lock(io);
+    defer if (ctx.core) |core| core.unlock(io);
+    if (ctx.stopped.isSet()) return button.finish(pending.id);
+    ctx.render(button, pending, null, arena.allocator()) catch |err|
+        std.log.warn("button '{s}' event failed: {}", .{ button.name, err });
 }
 
 test "button templates dispatch methods, persist user data and debounce GPIO edges" {
@@ -362,7 +444,6 @@ test "button templates dispatch methods, persist user data and debounce GPIO edg
     try ctx.tick(1.36, a);
     try std.testing.expectEqual(@as(usize, 1), calls.count);
     try std.testing.expectEqual(@as(i64, 1), button.user_data.object.get("count").?.integer);
-    try std.testing.expect(button.event.pressed);
     try ctx.edge("test", false, 1.5);
     try ctx.tick(1.56, a);
     try std.testing.expectEqual(false, button.user_data.object.get("released").?.bool);
@@ -505,10 +586,174 @@ test "a button waiting on its method does not delay another button" {
     const now = clock.monotonicSeconds(io);
     try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "heat", false, now });
     try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "heat", true, now + 1 });
-    try std.testing.expectEqual(@as(usize, 1), button.pending_count);
-    try std.testing.expectApproxEqAbs(now + 0.01, button.pending[0].received_time, 1e-6);
+    try std.testing.expectEqual(@as(usize, 2), button.event_count);
+    try std.testing.expectApproxEqAbs(now + 0.01, button.events[1].event.received_time, 1e-6);
     ctx.stop();
     try std.testing.expectEqual(@as(usize, 1), calls.repeats);
+}
+
+test "an emergency stop overtakes a gcode script of the same button on the Klippy socket" {
+    const Klippy = @import("klippy_connection.zig");
+    const printer = @import("printer.zig");
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    const stream = try server.socket.address.connect(io, .{ .mode = .stream });
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var core: Core = .init();
+    var connections = @import("../server/connections.zig").Connections.init(alloc, &core);
+    defer connections.deinit(io);
+    var bus = notify.NotifyBus.init(&core, &connections);
+    var klippy = try Klippy.KlippyCtx.init(alloc, &bus);
+    defer klippy.deinit();
+    klippy.setIo(io);
+    klippy.stream = stream;
+    klippy.state = .ready;
+    klippy.connected.store(true, .release);
+    var owner: printer.PrinterCtx = .{ .klippy = &klippy };
+    const Handlers = struct {
+        fn call(raw: *anyopaque, method: []const u8, params: Value, a: std.mem.Allocator) !Value {
+            if (std.mem.eql(u8, method, stop_method)) return printer.handleEmergencyStop(raw, params, a);
+            return printer.handleRestart(raw, params, a);
+        }
+    };
+    var cfg = Config.init(alloc);
+    defer cfg.deinit();
+    try cfg.parseString("[button test]\npin: gpio2\ndebounce_period: 0.01\non_press: {% do call_method('printer.restart') %}\non_release: {% do call_method('printer.emergency_stop') %}\n");
+    var ctx = ButtonCtx.init(alloc, &bus);
+    defer ctx.deinit();
+    try ctx.configure(&cfg);
+    ctx.io = io;
+    ctx.core = &core;
+    ctx.method_ctx = &owner;
+    ctx.call_method = Handlers.call;
+    const button = ctx.buttons.get("test").?;
+    button.worker = try io.concurrent(runTemplates, .{button});
+    var deadline: @import("../util/socket_deadline.zig").SocketDeadline = .{ .base_io = io, .timeout = timeout };
+    var buffer: [1024]u8 = undefined;
+    var reader = peer.reader(deadline.io(), &buffer);
+    for ([_][]const u8{ "gcode/script", "emergency_stop" }, 0..) |method, index| {
+        try core.run(io, ButtonCtx.edge, .{ &ctx, "test", index == 0, clock.monotonicSeconds(io) });
+        // No request is answered.
+        const wire = try reader.interface.takeDelimiterInclusive(0x03);
+        const request = try std.json.parseFromSlice(Value, alloc, wire[0 .. wire.len - 1], .{});
+        defer request.deinit();
+        try std.testing.expectEqualStrings(method, request.value.object.get("method").?.string);
+    }
+}
+
+test "a full button queue takes a stop and keeps the order of other methods" {
+    const io = std.testing.io;
+    const Calls = struct {
+        core: Core = .init(),
+        started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        stopped: std.Io.Event = .unset,
+        finished: std.Io.Event = .unset,
+        times: [max_events + 1]f64 = undefined,
+        count: usize = 0,
+        fn call(raw: *anyopaque, method: []const u8, params: Value, _: std.mem.Allocator) !Value {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const aio = std.testing.io;
+            if (std.mem.eql(u8, method, stop_method)) {
+                self.stopped.set(aio);
+                return .null;
+            }
+            self.times[self.count] = params.object.get("at").?.float;
+            self.count += 1;
+            self.core.unlock(aio);
+            defer self.core.lock(aio);
+            self.started.set(aio);
+            try self.release.wait(aio);
+            if (self.count == max_events) self.finished.set(aio);
+            return .null;
+        }
+        fn waitForEvents(self: *@This(), button: *Button, count: usize) !void {
+            for (0..2000) |_| {
+                self.core.lock(std.testing.io);
+                const reached = button.event_count == count;
+                self.core.unlock(std.testing.io);
+                if (reached) return;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.TestTimeout;
+        }
+    };
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    // A long hold stops the printer, a short one runs a script.
+    try cfg.parseString("[button test]\npin: gpio2\ndebounce_period: 0.01\non_press: {% do call_method('script', at=event.received_time) %}\non_release: {% if event.elapsed_time > 3 %}{% do call_method('printer.emergency_stop') %}{% else %}{% do call_method('script', at=event.received_time) %}{% endif %}\n");
+    var ctx = ButtonCtx.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.configure(&cfg);
+    var calls: Calls = .{};
+    ctx.io = io;
+    ctx.core = &calls.core;
+    ctx.method_ctx = &calls;
+    ctx.call_method = Calls.call;
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } };
+    const button = ctx.buttons.get("test").?;
+    button.worker = try io.concurrent(runTemplates, .{button});
+    // Past times, so that each debounce period has already ended.
+    var now = clock.monotonicSeconds(io) - 100;
+    ctx.initialize(button, false, now);
+    var pressed = false;
+    for (1..max_events + 1) |count| {
+        now += 1;
+        pressed = !pressed;
+        try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "test", pressed, now });
+        try calls.waitForEvents(button, count);
+    }
+    try calls.started.waitTimeout(io, timeout);
+    // With every place taken, a short hold is refused and a long one stops.
+    for ([_]f64{ 1, 1, 5 }) |hold| {
+        now += hold;
+        pressed = !pressed;
+        try calls.core.run(io, ButtonCtx.edge, .{ &ctx, "test", pressed, now });
+        try io.sleep(.fromMilliseconds(20), .awake);
+        try calls.waitForEvents(button, max_events);
+    }
+    try calls.stopped.waitTimeout(io, timeout);
+    try std.testing.expectEqual(@as(usize, 1), calls.count);
+    calls.release.set(io);
+    try calls.finished.waitTimeout(io, timeout);
+    ctx.stop();
+    try std.testing.expectEqual(max_events, calls.count);
+    try std.testing.expect(std.sort.isSorted(f64, calls.times[0..max_events], {}, std.sort.asc(f64)));
+}
+
+test "a button renders on its worker when no other task is free" {
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Calls = struct {
+        io: std.Io,
+        called: std.Io.Event = .unset,
+        fn call(raw: *anyopaque, _: []const u8, _: Value, _: std.mem.Allocator) !Value {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.called.set(self.io);
+            return .null;
+        }
+    };
+    var cfg = Config.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[button test]\npin: gpio2\ndebounce_period: 0.01\non_press: {% do call_method('go') %}\n");
+    var core: Core = .init();
+    var ctx = ButtonCtx.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    try ctx.configure(&cfg);
+    var calls: Calls = .{ .io = io };
+    ctx.io = io;
+    ctx.core = &core;
+    ctx.method_ctx = &calls;
+    ctx.call_method = Calls.call;
+    const button = ctx.buttons.get("test").?;
+    button.worker = try io.concurrent(runTemplates, .{button});
+    try core.run(io, ButtonCtx.edge, .{ &ctx, "test", true, clock.monotonicSeconds(io) });
+    try calls.called.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
 }
 
 test "button notification reaches a socket once with event fields and auxiliary data" {
@@ -579,7 +824,7 @@ test "fuzz button edge timing and templates stay bounded" {
             for (0..16) |index| {
                 now += @as(f64, @floatFromInt(smith.valueRangeAtMostWithHash(u8, 0, 100, @intCast(index)))) / 100;
                 try ctx.edge("test", index % 2 == 0, now);
-                try std.testing.expect(ctx.buttons.get("test").?.pending_count <= max_pending_events);
+                try std.testing.expect(ctx.buttons.get("test").?.event_count <= max_events);
                 try ctx.tick(now + 0.1, arena.allocator());
             }
         }
