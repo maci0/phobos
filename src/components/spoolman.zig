@@ -730,7 +730,7 @@ pub const SpoolmanCtx = struct {
         };
         if (name.len == 0 or name.len > self.extruder_name.len or !std.unicode.utf8ValidateSlice(name)) return error.InvalidParams;
         const epos: f64 = if (toolhead.object.get("position")) |position| blk: {
-            if (position != .array or position.array.items.len != 4) return error.InvalidParams;
+            if (position != .array or position.array.items.len < 4) return error.InvalidParams;
             break :blk switch (position.array.items[3]) {
                 .integer => |value| @floatFromInt(value),
                 .float => |value| value,
