@@ -262,12 +262,6 @@ fn errorResponse(alloc: std.mem.Allocator, status: std.http.Status, message: []c
     return .{ .status = status, .body = try errorBody(alloc, @backingInt(status), message) };
 }
 
-/// True if `path` matches any route (exact or pattern) on an HTTP transport.
-/// Used to answer 405 (not 404) when the path exists but not for this verb.
-fn hasRouteForPath(srv: *Server, path: []const u8) bool {
-    return allowedMethodsForPath(srv, path).len > 0;
-}
-
 /// Verbs served for a path as a value (never a slice of a local: callers dupe
 /// out of their own copy). `len == 0` means no HTTP route serves the path.
 const AllowList = struct {
@@ -323,13 +317,13 @@ fn allowedMethodsForPath(srv: *Server, path: []const u8) AllowList {
     return out;
 }
 
-/// A 405 with the mandatory `Allow` header (RFC 9110 §15.5.6). Body keeps the
-/// existing `{"error":{"code":405,...}}` envelope; `Allow` rides on
-/// `Response.allow` and the transport emits it.
-fn methodNotAllowedResponse(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !Response {
-    var resp = try errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
+/// The response when no route serves this verb at `path`: 405 with the `Allow`
+/// header RFC 9110 §15.5.6 requires when other verbs do, else 404.
+fn noRouteResponse(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !Response {
     const allow = allowedMethodsForPath(srv, path);
-    if (allow.len > 0) resp.allow = try alloc.dupe(u8, allow.slice());
+    if (allow.len == 0) return errorResponse(alloc, .not_found, "Not Found");
+    var resp = try errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
+    resp.allow = try alloc.dupe(u8, allow.slice());
     return resp;
 }
 
@@ -338,34 +332,17 @@ fn wrapResult(alloc: std.mem.Allocator, result: std.json.Value) ![]const u8 {
     return std.json.Stringify.valueAlloc(alloc, .{ .result = jv.StringifyValue{ .value = result } }, .{});
 }
 
-/// Handle GET /server/redirect. Mirrors Moonraker's RedirectHandler under the
-/// default configuration (no CORS domains): the URL is taken from `?url=` or a
-/// JSON body `{"url": ...}`, and — because no origin can pass the CORS check —
-/// the request is always rejected with a 400 error envelope. The two distinct
-/// messages ("No url argument provided" vs "Unauthorized URL redirect: <url>")
-/// match Moonraker exactly so clients see identical behavior.
+/// GET /server/redirect. Moonraker's RedirectHandler without `cors_domains`
+/// rejects every URL, taken from `?url=` or a JSON body `{"url": ...}`, with
+/// these two messages.
 pub fn handleRedirect(target: []const u8, body: []const u8, alloc: std.mem.Allocator) !Response {
-    // Resolve the url: query string takes precedence, then JSON body.
-    var url: ?[]const u8 = null;
-    const qp = queryParams(alloc, target) catch |err| return fileErrResponse(alloc, err);
-    if (qp == .object) {
-        if (qp.object.get("url")) |v| switch (v) {
-            .string => |s| url = s,
-            else => {},
-        };
+    const query = queryParams(alloc, target) catch |err| return fileErrResponse(alloc, err);
+    const fields = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{}) catch .null;
+    for ([_]std.json.Value{ query, fields }) |source| {
+        if (source != .object) continue;
+        const url = source.object.get("url") orelse continue;
+        if (url == .string) return errorResponse(alloc, .bad_request, try alloc.print("Unauthorized URL redirect: {s}", .{url.string}));
     }
-    if (url == null and body.len > 0) {
-        if (std.json.parseFromSlice(std.json.Value, alloc, body, .{})) |p| {
-            if (p.value == .object) {
-                if (p.value.object.get("url")) |v| switch (v) {
-                    .string => |s| url = try alloc.dupe(u8, s),
-                    else => {},
-                };
-            }
-        } else |_| {}
-    }
-
-    if (url) |u| return errorResponse(alloc, .bad_request, try alloc.print("Unauthorized URL redirect: {s}", .{u}));
     return errorResponse(alloc, .bad_request, "No url argument provided");
 }
 
@@ -424,25 +401,14 @@ pub fn handleParsed(
         }
     }
 
-    // Unsupported HTTP verb (PUT/PATCH/HEAD/...): 405 when the path is a known
-    // HTTP route, else 404. serveConnInner maps HEAD to GET
+    // PUT, PATCH, HEAD and other unrouted verbs. serveConnInner maps HEAD to GET
     // for file downloads only, as Moonraker does.
-    const verb = method orelse {
-        if (hasRouteForPath(srv, path)) return methodNotAllowedResponse(srv, path, alloc);
-        // File-serve paths accept GET/DELETE only (folded into the Allow set).
-        if (isFileServePath(path) and srv.file_ctx != null) return methodNotAllowedResponse(srv, path, alloc);
-        return errorResponse(alloc, .not_found, "Not Found");
-    };
+    const verb = method orelse return noRouteResponse(srv, path, alloc);
 
     // A regex route such as `/api/files/moonraker/(?P<relative_path>.+)`
     // passes its captured tail as a param.
     const pattern = if (srv.reg.lookup(verb, path) == null) srv.reg.lookupPattern(verb, path) else null;
-    const route = srv.reg.lookup(verb, path) orelse if (pattern) |m| m.route else {
-        // Distinguish wrong-verb (405, exact or pattern route) from a
-        // genuinely-unknown path (404).
-        if (hasRouteForPath(srv, path)) return methodNotAllowedResponse(srv, path, alloc);
-        return errorResponse(alloc, .not_found, "Not Found");
-    };
+    const route = srv.reg.lookup(verb, path) orelse if (pattern) |m| m.route else return noRouteResponse(srv, path, alloc);
 
     // Websocket-only routes (server.websocket.id, server.connection.identify)
     // are still registered so the API surface lists them. HTTP must 404, the
@@ -636,7 +602,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         creds.remote_ip = try alloc.dupe(u8, addr.client);
         if (addr.proxy) |proxy| creds.proxy_ip = try alloc.dupe(u8, proxy);
         const path = pathOf(target);
-        const headers = buildResponseHeaders(alloc, srv.cors_domains, creds.origin, srv.auth);
+        const headers = try buildResponseHeaders(alloc, srv.cors_domains, creds.origin, srv.auth);
 
         switch (req.upgradeRequested()) {
             .websocket => |key| {
@@ -663,11 +629,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         switch (req.head.method) {
             .POST, .PUT, .DELETE, .PATCH => {
                 if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, false)) {
-                    req.head.expect = null;
-                    const eb = try errorBody(alloc, 403, "Cross origin requests not allowed");
-                    req.respond(eb, .{ .status = .forbidden, .extra_headers = headers, .keep_alive = false }) catch {};
-                    logAccess(.forbidden, req.head.method, target, creds, null, started_ns, io);
-                    return;
+                    return refuseRequest(io, &req, alloc, headers, .forbidden, "Cross origin requests not allowed", target, creds, started_ns);
                 }
             },
             else => {},
@@ -686,21 +648,14 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
                 // auth_required). Reject before touching the multipart body,
                 // without a 100 Continue, then close.
                 const outcome = authenticate(srv, .HTTP, creds, alloc, true);
-                if (outcome == .unauthorized) {
-                    req.head.expect = null;
-                    const eb = try errorBody(alloc, 401, "Unauthorized");
-                    req.respond(eb, .{ .status = .unauthorized, .extra_headers = headers, .keep_alive = false }) catch {};
-                    logAccess(.unauthorized, req.head.method, target, creds, null, started_ns, io);
-                    return;
-                }
-                // The parser consumes the body only up to the closing boundary,
-                // so the connection is not byte-synced for another request.
-                const status = handleUploadStreaming(srv, fctx, &req, alloc, headers, is_octo_upload) catch |err| {
-                    // No response reached the client (it left, or OOM).
-                    std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
-                    return;
-                };
-                logAccess(status, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
+                if (outcome == .unauthorized) return refuseRequest(io, &req, alloc, headers, .unauthorized, "Unauthorized", target, creds, started_ns);
+                const reply = handleUploadStreaming(srv, fctx, &req, alloc, is_octo_upload) catch |err|
+                    return std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
+                // The body may hold unread bytes past the closing boundary or
+                // the point of failure, so the connection cannot be reused.
+                req.respond(reply.body, .{ .status = reply.status, .extra_headers = headers, .keep_alive = false }) catch |err|
+                    return std.log.warn("upload response to {s} failed ({s})", .{ creds.remote_ip orelse "?", @errorName(err) });
+                logAccess(reply.status, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
                 return;
             }
         }
@@ -715,33 +670,15 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         if (has_body and req.head.method == .POST and std.mem.eql(u8, path, "/server/jsonrpc") and
             !contentTypeIs(creds.content_type, "application/json"))
         {
-            req.head.expect = null;
-            const eb = try errorBody(alloc, 415, "Unsupported Media Type");
-            req.respond(eb, .{ .status = .unsupported_media_type, .extra_headers = headers, .keep_alive = false }) catch {};
-            logAccess(.unsupported_media_type, req.head.method, target, creds, null, started_ns, io);
-            return;
+            return refuseRequest(io, &req, alloc, headers, .unsupported_media_type, "Unsupported Media Type", target, creds, started_ns);
         }
 
-        const body = readBody(&req, alloc) catch |err| {
-            // The body is not fully consumed: answer and close so its
-            // remainder is never parsed as the next request.
-            // A dropped peer mid-body (ReadFailed/WriteFailed) cannot be
-            // answered, but it is still an attributable failure: without a
-            // line, an upload that died halfway looks like a clean close.
-            if (err == error.ReadFailed or err == error.WriteFailed) {
-                std.log.warn("http {t} {s} body read from {s} failed ({s})", .{ req.head.method, path, creds.remote_ip orelse "?", @errorName(err) });
-                return;
-            }
-            const status: std.http.Status, const message: []const u8 = switch (err) {
-                error.StreamTooLong => .{ .payload_too_large, "Request body too large" },
-                error.OutOfMemory => .{ .internal_server_error, "Internal Server Error" },
-                error.ReadFailed, error.WriteFailed => unreachable,
-            };
-            req.head.expect = null;
-            const eb = try errorBody(alloc, @backingInt(status), message);
-            req.respond(eb, .{ .status = status, .extra_headers = headers, .keep_alive = false }) catch {};
-            logAccess(status, req.head.method, target, creds, null, started_ns, io);
-            return;
+        // After a failure the body is not fully consumed, so its remainder must
+        // not be parsed as the next request.
+        const body = readBody(&req, alloc) catch |err| switch (err) {
+            error.ReadFailed, error.WriteFailed => return std.log.warn("http {t} {s} body read from {s} failed ({s})", .{ req.head.method, path, creds.remote_ip orelse "?", @errorName(err) }),
+            error.StreamTooLong => return refuseRequest(io, &req, alloc, headers, .payload_too_large, "Request body too large", target, creds, started_ns),
+            error.OutOfMemory => return refuseRequest(io, &req, alloc, headers, .internal_server_error, "Internal Server Error", target, creds, started_ns),
         };
 
         // CORS preflight: answer OPTIONS directly with the allow headers, no auth.
@@ -764,16 +701,9 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
         };
 
         if (resp.file_request) |file_request| {
-            // Stream the file from disk in 64 KB chunks — constant memory
-            // regardless of file size. Falls back to a 404 on open failure.
-            // sendFileStreaming logs its own failures (open/stat/stream);
-            // logAccess stays off this path to avoid double lines.
-            // A failure escaping after the head is sent truncates the
-            // download; name the file and error so it is not a silent close.
-            sendFileStreaming(io, &req, file_request, creds, alloc, headers) catch |err| {
-                std.log.warn("file download failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
-                return;
-            };
+            const status = sendFileStreaming(io, &req, file_request, creds, alloc, headers) catch |err|
+                return std.log.warn("file download failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
+            logAccess(status, req.head.method, target, creds, resp.user, started_ns, io);
         } else {
             // A 405 carries its Allow list as a real header, not just fields
             // in the body: clients discover the supported verbs from it.
@@ -808,6 +738,15 @@ fn serveConnInner(srv: *Server, stream: net.Stream) !void {
 
         if (!req.head.keep_alive) return;
     }
+}
+
+/// Answer a request before its body is read, without a 100 Continue. The caller
+/// closes the connection.
+fn refuseRequest(io: Io, req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8, target: []const u8, creds: HttpCreds, started_ns: u64) !void {
+    req.head.expect = null;
+    const body = try errorBody(alloc, @backingInt(status), message);
+    req.respond(body, .{ .status = status, .extra_headers = headers, .keep_alive = false }) catch {};
+    logAccess(status, req.head.method, target, creds, null, started_ns, io);
 }
 
 /// Answer a request that cannot be parsed safely. The caller closes the
@@ -853,9 +792,8 @@ fn headUnambiguous(head: []const u8) bool {
 /// warn. Moonraker logs 5xx at error; phobos keeps request failures at warn,
 /// as `jsonrpc.logFault` does. The log function escapes control bytes in
 /// `target`.
-/// Streaming-path failures log their own warn line rather than an access
-/// line (a truncated download/open failure names the file from
-/// `sendFileStreaming`).
+/// A response that was never sent, or a download cut short, gets its own warn
+/// line instead.
 /// WebSocket upgrades answer outside this path and are not access-logged.
 fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, started_ns: u64, io: Io) void {
     switch (status) {
@@ -871,11 +809,9 @@ fn logAccess(status: std.http.Status, method: std.http.Method, target: []const u
 /// Access lines longer than this are cut (long query strings).
 const access_line_max = 1024;
 
-/// `<status> <METHOD> <uri> (<ip>[ via <proxy>]) [<user>] <ms>ms`, Moonraker's
-/// access-log text. A proxy shows only when `use_xheaders` rewrote the client.
 /// Write `s` with control bytes shown as `\xNN` (and `\n`/`\r` as `\\n`/`\\r`),
 /// so an attacker-chosen target/user can neither forge log lines nor smuggle
-/// raw bytes into the log. Also drops credential-bearing query values.
+/// raw bytes into the log.
 fn writeLogSafe(w: *std.Io.Writer, s: []const u8) !void {
     const hex = "0123456789abcdef";
     for (s) |c| {
@@ -917,6 +853,8 @@ fn writeLogTarget(w: *std.Io.Writer, target: []const u8) !void {
     }
 }
 
+/// `<status> <METHOD> <uri> (<ip>[ via <proxy>]) [<user>] <ms>ms`, Moonraker's
+/// access-log text. A proxy shows only when `use_xheaders` rewrote the client.
 fn accessLine(buf: []u8, status: std.http.Status, method: std.http.Method, target: []const u8, creds: HttpCreds, user: ?[]const u8, elapsed_ns: u64) []const u8 {
     const ms = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_ms;
     const ip = creds.remote_ip orelse "";
@@ -1243,29 +1181,22 @@ fn attachmentHeader(alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
 
 /// Stream a file from disk to the HTTP response in 64 KB chunks, with
 /// content-length set from the file size, so a download uses constant memory
-/// regardless of file size (large gcode would otherwise buffer whole-file in the
-/// request arena). Replies 404 if the file can't be opened. A satisfiable
+/// regardless of file size. Replies 404 if the file can't be opened. A satisfiable
 /// single `Range` request answers 206 with `Content-Range` (Tornado's
 /// StaticFileHandler parity); an unsatisfiable one answers 416, and a matching
-/// `If-Modified-Since` 304.
-fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, creds: HttpCreds, alloc: std.mem.Allocator, headers: []const std.http.Header) !void {
+/// `If-Modified-Since` 304. Returns the status sent.
+fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_manager.Resolved, creds: HttpCreds, alloc: std.mem.Allocator, headers: []const std.http.Header) !std.http.Status {
     const f = file_request.openFile(io, alloc) catch |err| {
-        if (err == error.Forbidden) return req.respond("{\"error\":{\"code\":403,\"message\":\"Forbidden\"}}", .{ .status = .forbidden, .extra_headers = headers });
+        if (err == error.Forbidden) return sendError(req, alloc, headers, .forbidden, "Forbidden");
         if (err != error.FileNotFound and err != error.NotFound and err != error.NotDir) {
             std.log.warn("file download open failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
         }
-        return req.respond("{\"error\":{\"code\":404,\"message\":\"File not found\"}}", .{
-            .status = .not_found,
-            .extra_headers = headers,
-        });
+        return sendError(req, alloc, headers, .not_found, "File not found");
     };
     defer f.close(io);
     const st = f.stat(io) catch |err| {
-        std.log.warn("file download stat failed ({s})", .{@errorName(err)});
-        return req.respond("{\"error\":{\"code\":500,\"message\":\"Read error\"}}", .{
-            .status = .internal_server_error,
-            .extra_headers = headers,
-        });
+        std.log.warn("file download stat failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
+        return sendError(req, alloc, headers, .internal_server_error, "Read error");
     };
 
     var date_buf: [29]u8 = undefined;
@@ -1273,13 +1204,8 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     const wanted = downloadRange(creds, st.size, last_modified);
     const range: ByteRange = if (wanted == .range) wanted.range else .ignore;
     if (range == .unsatisfiable) {
-        const hdrs = try alloc.alloc(std.http.Header, headers.len + 1);
-        @memcpy(hdrs[0..headers.len], headers);
-        hdrs[headers.len] = .{ .name = "Content-Range", .value = try alloc.print("bytes */{d}", .{st.size}) };
-        return req.respond("{\"error\":{\"code\":416,\"message\":\"Range Not Satisfiable\"}}", .{
-            .status = .range_not_satisfiable,
-            .extra_headers = hdrs,
-        });
+        const content_range: std.http.Header = .{ .name = "Content-Range", .value = try alloc.print("bytes */{d}", .{st.size}) };
+        return sendError(req, alloc, try std.mem.concat(alloc, std.http.Header, &.{ headers, &.{content_range} }), .range_not_satisfiable, "Range Not Satisfiable");
     }
 
     var rbuf: [64 * 1024]u8 = undefined;
@@ -1291,10 +1217,7 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
         start = range.satisfiable.start;
         length = range.satisfiable.end - range.satisfiable.start + 1;
         status = .partial_content;
-        if (start > 0) fr.seekTo(start) catch |err| {
-            std.log.warn("file download seek failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
-            return error.DownloadAborted;
-        };
+        if (start > 0) try fr.seekTo(start);
     }
     var list: std.ArrayList(std.http.Header) = try .initCapacity(alloc, headers.len + 5);
     list.appendSliceAssumeCapacity(headers);
@@ -1320,16 +1243,19 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
         .respond_options = .{ .status = status, .extra_headers = list.items },
     });
     // Both keep the Content-Length a full GET would send, without the body.
-    if (req.head.method == .HEAD or status == .not_modified) return bw.flush();
+    if (req.head.method == .HEAD or status == .not_modified) {
+        try bw.flush();
+        return status;
+    }
     // Send the advertised size; growth is ignored and truncation aborts the response.
-    fr.interface.streamExact64(&bw.writer, length) catch |err| {
-        // A mid-stream failure (file shrank, disk error, client gone) leaves
-        // the response truncated; name the file so the 200-advertised partial
-        // download is attributable instead of a silent connection close.
-        std.log.warn("file download stream failed for {s} ({s})", .{ file_request.abs, @errorName(err) });
-        return error.DownloadAborted;
-    };
+    try fr.interface.streamExact64(&bw.writer, length);
     try bw.end();
+    return status;
+}
+
+fn sendError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8) !std.http.Status {
+    try req.respond(try errorBody(alloc, @backingInt(status), message), .{ .status = status, .extra_headers = headers });
+    return status;
 }
 
 /// Host of `origin` without scheme, user info and port; an IPv6 literal keeps
@@ -1424,62 +1350,31 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
     return trusted.isTrusted(ip);
 }
 
-/// Build the response header list: always content-type; plus the CORS allow
-/// headers (echoing `origin`) when it is permitted. Arena-allocated.
-fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) []const std.http.Header {
-    var list: std.ArrayList(std.http.Header) = .empty;
-    // 5 base headers + up to 4 CORS headers: one allocation instead of
-    // recompaction on every request.
-    list.ensureTotalCapacityPrecise(alloc, 9) catch {};
-    list.append(alloc, .{ .name = "content-type", .value = "application/json" }) catch |err| {
-        std.log.warn("response header assembly failed (content-type): {s}", .{@errorName(err)});
-        return &.{};
+/// The headers of every response, plus the CORS allow headers (echoing
+/// `origin`) when it is permitted. Allocated in `alloc`; `origin` is borrowed.
+fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) ![]const std.http.Header {
+    const base = [_]std.http.Header{
+        .{ .name = "content-type", .value = "application/json" },
+        // An uploaded file served by a download route must not be sniffed into
+        // active content, and no other origin may frame a response.
+        .{ .name = "X-Content-Type-Options", .value = "nosniff" },
+        .{ .name = "X-Frame-Options", .value = "DENY" },
+        .{ .name = "Referrer-Policy", .value = "no-referrer" },
+        // Shared caches must not serve one origin's grant to another.
+        .{ .name = "Vary", .value = "Origin" },
     };
-    // Low-cost hardening on every response: stop MIME sniffing turning a
-    // JSON/error body (or an uploaded file served below) into active
-    // content, and refuse framing by other origins. No CSP/HSTS: this is a
-    // JSON API over often-plain-HTTP LAN sockets, and a CSP would only
-    // affect the web UI served by the browser app, not these endpoints.
-    // A failed append drops only that header; log so OOM is visible.
-    list.append(alloc, .{ .name = "X-Content-Type-Options", .value = "nosniff" }) catch |err|
-        std.log.warn("response header assembly failed (X-Content-Type-Options): {s}", .{@errorName(err)});
-    list.append(alloc, .{ .name = "X-Frame-Options", .value = "DENY" }) catch |err|
-        std.log.warn("response header assembly failed (X-Frame-Options): {s}", .{@errorName(err)});
-    list.append(alloc, .{ .name = "Referrer-Policy", .value = "no-referrer" }) catch |err|
-        std.log.warn("response header assembly failed (Referrer-Policy): {s}", .{@errorName(err)});
-    // ACAO varies by Origin: tell shared caches not to serve one origin's
-    // grant to another. Without it a proxy/CDN can cache an allowed
-    // reflection (or a missing ACAO) across origins.
-    list.append(alloc, .{ .name = "Vary", .value = "Origin" }) catch |err|
-        std.log.warn("response header assembly failed (Vary): {s}", .{@errorName(err)});
-    if (origin) |o| {
-        // Never reflect an Origin carrying CR/LF (or other controls) into a
-        // response header value: that is response splitting. std.http would
-        // also reject most of these, but refuse before it gets there.
-        // One pass: \r and \n are < 0x20, so they are covered here too.
-        const origin_clean = blk: {
-            for (o) |c| if (c < 0x20 or c == 0x7f) break :blk false;
-            break :blk true;
-        };
-        if (origin_clean and corsOriginAllowed(cors_domains, o, auth, true)) {
-            // A wildcard cors_domain must never be combined with credentialed
-            // reflection: `Access-Control-Allow-Origin: <any-origin>` plus
-            // `Allow-Credentials: true` lets any website read authenticated
-            // responses. An origin only a wildcard admits is echoed without
-            // credentials so the browser blocks credentialed reads.
-            const credentials = corsOriginAllowed(cors_domains, o, auth, false);
-            list.append(alloc, .{ .name = "Access-Control-Allow-Origin", .value = o }) catch |err|
-                std.log.warn("response header assembly failed (Access-Control-Allow-Origin): {s}", .{@errorName(err)});
-            if (credentials) list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch |err|
-                std.log.warn("response header assembly failed (Access-Control-Allow-Credentials): {s}", .{@errorName(err)});
-            // Only verbs this server routes (RequestType) plus OPTIONS preflight;
-            // advertising PUT promised a verb that always answered 405/404.
-            list.append(alloc, .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, DELETE, OPTIONS" }) catch |err|
-                std.log.warn("response header assembly failed (Access-Control-Allow-Methods): {s}", .{@errorName(err)});
-            list.append(alloc, .{ .name = "Access-Control-Allow-Headers", .value = "Origin, Accept, Content-Type, X-Requested-With, X-CRSF-Token, Authorization, X-Access-Token, X-Api-Key" }) catch |err|
-                std.log.warn("response header assembly failed (Access-Control-Allow-Headers): {s}", .{@errorName(err)});
-        }
-    }
+    var list: std.ArrayList(std.http.Header) = try .initCapacity(alloc, base.len + 4);
+    list.appendSliceAssumeCapacity(&base);
+    const o = origin orelse return list.items;
+    // Control bytes in a reflected value would split the response.
+    for (o) |c| if (std.ascii.isControl(c)) return list.items;
+    if (!corsOriginAllowed(cors_domains, o, auth, true)) return list.items;
+    list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Origin", .value = o });
+    // An origin that only a wildcard admits gets no credentials: otherwise any
+    // website could read authenticated responses.
+    if (corsOriginAllowed(cors_domains, o, auth, false)) list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Credentials", .value = "true" });
+    list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, DELETE, OPTIONS" });
+    list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Headers", .value = "Origin, Accept, Content-Type, X-Requested-With, X-CRSF-Token, Authorization, X-Access-Token, X-Api-Key" });
     return list.items;
 }
 
@@ -1500,28 +1395,22 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             if (std.mem.startsWith(u8, h.value, bearer)) creds.jwt = try alloc.dupe(u8, h.value[bearer.len..]);
         } else if (std.ascii.eqlIgnoreCase(h.name, "x-access-token")) {
             if (creds.jwt == null) creds.jwt = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "x-api-key")) {
-            creds.api_key = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "x-real-ip")) {
-            creds.x_real_ip = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-for")) {
-            creds.x_forwarded_for = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
-            creds.origin = try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-origin")) {
             if (creds.origin == null) creds.origin = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "host")) {
-            creds.host = try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key")) {
             if (h.value.len != 0) creds.idempotency_key = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
-            creds.content_type = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "range")) {
-            creds.range = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "if-range")) {
-            creds.if_range = try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "if-modified-since")) {
-            creds.if_modified_since = try alloc.dupe(u8, h.value);
+        } else inline for (.{
+            .{ "x-api-key", "api_key" },
+            .{ "x-real-ip", "x_real_ip" },
+            .{ "x-forwarded-for", "x_forwarded_for" },
+            .{ "origin", "origin" },
+            .{ "host", "host" },
+            .{ "content-type", "content_type" },
+            .{ "range", "range" },
+            .{ "if-range", "if_range" },
+            .{ "if-modified-since", "if_modified_since" },
+        }) |field| {
+            if (std.ascii.eqlIgnoreCase(h.name, field[0])) @field(creds, field[1]) = try alloc.dupe(u8, h.value);
         }
     }
 
@@ -1532,18 +1421,12 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
         error.InvalidParams => std.json.Value.null,
     };
     if (qp == .object) {
-        if (qp.object.get("access_token")) |v| switch (v) {
-            .string => |s| if (creds.jwt == null) {
-                creds.jwt = s;
-            },
-            else => {},
+        // Query values are always strings.
+        if (creds.jwt == null) if (qp.object.get("access_token")) |v| {
+            creds.jwt = v.string;
         };
-        if (qp.object.get("token")) |v| switch (v) {
-            .string => |s| creds.oneshot = s,
-            else => {},
-        };
+        if (qp.object.get("token")) |v| creds.oneshot = v.string;
     }
-
     return creds;
 }
 
@@ -1727,29 +1610,20 @@ fn streamUntilSeparator(r: *std.Io.Reader, out: ?*std.Io.Writer, sep: []const u8
     }
 }
 
-/// Answer an upload with an error. Upload responses never keep the connection
-/// alive: the body may be unread past the point of failure.
-fn uploadError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: []const std.http.Header, status: std.http.Status, message: []const u8) !std.http.Status {
-    const body = try errorBody(alloc, @backingInt(status), message);
-    try req.respond(body, .{ .status = status, .extra_headers = headers, .keep_alive = false });
-    return status;
-}
-
 /// Stream a multipart/form-data upload straight from the socket to disk, so a
 /// large gcode upload runs in constant memory instead of buffering the whole body
 /// in the request arena. Form fields may precede or follow the staged file.
-/// Responds to `req` directly and returns the status sent. Auth matches the non-streaming path (unchanged).
+/// The caller authenticates first and sends the response.
 fn handleUploadStreaming(
     srv: *Server,
     fctx: *file_manager.FileCtx,
     req: *std.http.Server.Request,
     alloc: std.mem.Allocator,
-    headers: []const std.http.Header,
     /// true for the OctoPrint `/api/files/local` slicer-upload endpoint, which
     /// returns the OctoPrint response shape (raw, wrap_result=false) instead of
     /// Moonraker's `{result: ...}`.
     octoprint: bool,
-) !std.http.Status {
+) !Response {
     const io = srv.io;
     var rbuf: [64 * 1024]u8 = undefined;
     const r = req.readerExpectContinue(&rbuf) catch |err| switch (err) {
@@ -1758,10 +1632,10 @@ fn handleUploadStreaming(
     };
 
     // First line is "--<boundary>\r\n"; the inter-part separator is "\r\n--<boundary>".
-    const first = r.takeDelimiterInclusive('\n') catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+    const first = r.takeDelimiterInclusive('\n') catch return errorResponse(alloc, .bad_request, "Invalid upload form");
     const boundary_line = std.mem.trimEnd(u8, first, "\r\n");
     // An over-long boundary would make the separator outgrow the read buffer.
-    if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len > max_boundary_line) return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+    if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len > max_boundary_line) return errorResponse(alloc, .bad_request, "Invalid upload form");
     const part_sep = try alloc.print("\r\n{s}", .{boundary_line});
 
     var root_field: ?[]const u8 = null;
@@ -1779,21 +1653,21 @@ fn handleUploadStreaming(
     var parts_seen: usize = 0;
     parts: while (true) {
         parts_seen += 1;
-        if (parts_seen > max_upload_parts) return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+        if (parts_seen > max_upload_parts) return errorResponse(alloc, .bad_request, "Invalid upload form");
         // Part headers: lines until a blank line.
         var disp: ?[]const u8 = null;
         for (0..max_part_header_lines) |_| {
-            const line = r.takeDelimiterInclusive('\n') catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+            const line = r.takeDelimiterInclusive('\n') catch return errorResponse(alloc, .bad_request, "Invalid upload form");
             const l = std.mem.trimEnd(u8, line, "\r\n");
             if (l.len == 0) break;
             if (disp == null and std.ascii.startsWithIgnoreCase(l, "content-disposition:")) disp = try alloc.dupe(u8, l);
-        } else return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
-        const cd = disp orelse return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+        } else return errorResponse(alloc, .bad_request, "Invalid upload form");
+        const cd = disp orelse return errorResponse(alloc, .bad_request, "Invalid upload form");
 
         const upload_filename = extractUploadFilename(alloc, cd) catch
-            return uploadError(req, alloc, headers, .bad_request, "Invalid upload filename encoding");
+            return errorResponse(alloc, .bad_request, "Invalid upload filename encoding");
         if (upload_filename) |filename| {
-            if (file_name != null) return uploadError(req, alloc, headers, .bad_request, "Only one upload file is permitted");
+            if (file_name != null) return errorResponse(alloc, .bad_request, "Only one upload file is permitted");
             file_name = try alloc.dupe(u8, filename);
             // File part: resolve the destination from the fields seen so far and
             // stream its content straight to disk.
@@ -1803,25 +1677,25 @@ fn handleUploadStreaming(
             else
                 try alloc.print("{s}/{s}", .{ root_name, filename });
             const res = file_manager.resolveRequestPath(fctx, alloc, req_path) catch
-                return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
+                return errorResponse(alloc, .bad_request, "Invalid upload path");
             staged_destination = res;
-            if (!res.root.full_access or res.rel.len == 0) return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
-            upload_parent = res.parent(io, alloc, .{ .make_path = true }) catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
-            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
+            if (!res.root.full_access or res.rel.len == 0) return errorResponse(alloc, .bad_request, "Invalid upload path");
+            upload_parent = res.parent(io, alloc, .{ .make_path = true }) catch return errorResponse(alloc, .bad_request, "Invalid upload path");
+            staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return errorResponse(alloc, .internal_server_error, "Write error");
             var wbuf2: [32 * 1024]u8 = undefined;
             var fw = staged.?.file.writer(io, &wbuf2);
             streamUntilSeparator(r, &fw.interface, part_sep, max_upload_bytes) catch |err| {
                 const status, const message = uploadStreamFailure(err);
-                return uploadError(req, alloc, headers, status, message);
+                return errorResponse(alloc, status, message);
             };
-            fw.interface.flush() catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
-            staged.?.file.sync(io) catch return uploadError(req, alloc, headers, .internal_server_error, "Write error");
+            fw.interface.flush() catch return errorResponse(alloc, .internal_server_error, "Write error");
+            staged.?.file.sync(io) catch return errorResponse(alloc, .internal_server_error, "Write error");
         } else if (extractDispositionField(cd, "name")) |n| {
             // Small field value. Print/select fields may follow the file part.
             var vb: std.Io.Writer.Allocating = .init(alloc);
             streamUntilSeparator(r, &vb.writer, part_sep, max_field_bytes) catch |err| {
                 const status, const message = uploadStreamFailure(err);
-                return uploadError(req, alloc, headers, status, message);
+                return errorResponse(alloc, status, message);
             };
             if (std.mem.eql(u8, n, "root")) {
                 root_field = vb.written();
@@ -1835,76 +1709,75 @@ fn handleUploadStreaming(
                 var params: std.json.ObjectMap = .empty;
                 try params.put(alloc, "print", .{ .string = vb.written() });
                 print_requested = @import("../json/params.zig").required(bool, .{ .object = params }, "print") catch
-                    return uploadError(req, alloc, headers, .bad_request, "Invalid print argument");
+                    return errorResponse(alloc, .bad_request, "Invalid print argument");
             }
         } else {
             // Unknown field: discard, but still bound it so it can't run forever.
             streamUntilSeparator(r, null, part_sep, max_field_bytes) catch |err| {
                 const status, const message = uploadStreamFailure(err);
-                return uploadError(req, alloc, headers, status, message);
+                return errorResponse(alloc, status, message);
             };
         }
 
         // After the separator: "--" terminates the body; otherwise "\r\n" then the next part.
-        const lead = r.peek(2) catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+        const lead = r.peek(2) catch return errorResponse(alloc, .bad_request, "Invalid upload form");
         if (lead[0] == '-' and lead[1] == '-') break :parts;
-        if (!std.mem.eql(u8, lead, "\r\n")) return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
+        if (!std.mem.eql(u8, lead, "\r\n")) return errorResponse(alloc, .bad_request, "Invalid upload form");
         r.toss(2);
     }
 
-    const filename = file_name orelse return uploadError(req, alloc, headers, .bad_request, "No file name specified in upload form");
+    const filename = file_name orelse return errorResponse(alloc, .bad_request, "No file name specified in upload form");
     // The field may follow the file, so hash the staged copy, and only on request.
     if (checksum.len != 0) {
         const actual = stagedSha256(io, &staged.?) catch |err| {
             std.log.warn("upload checksum read failed ({s})", .{@errorName(err)});
-            return uploadError(req, alloc, headers, .internal_server_error, "Read error");
+            return errorResponse(alloc, .internal_server_error, "Read error");
         };
         if (!std.ascii.eqlIgnoreCase(&actual, checksum)) {
             const message = try alloc.print("File checksum mismatch: expected {f}, calculated {s}", .{ std.ascii.hexEscape(checksum[0..@min(checksum.len, 64)], .lower), &actual });
-            return uploadError(req, alloc, headers, .unprocessable_entity, message);
+            return errorResponse(alloc, .unprocessable_entity, message);
         }
     }
     const res = file_manager.finishUpload(fctx, alloc, &staged.?, staged_destination.?, root_field orelse "gcodes", path_field orelse "", filename, plate_index) catch |err| {
-        if (err == error.FileInUse or err == error.Forbidden) {
-            return uploadError(req, alloc, headers, .forbidden, if (err == error.FileInUse) "File currently in use" else "Path forbidden");
-        }
-        // A traversal/escape or unknown root is the client's bad path (400 +
-        // the same message the sibling resolve calls above use), not a 400
-        // whose body is the raw Zig error name. Everything else is an
-        // internal write failure: surface a stable message, never @errorName.
-        if (err == error.InvalidParams) return uploadError(req, alloc, headers, .bad_request, "Invalid upload path");
-        if (err == error.UploadChanged) {
-            return uploadError(req, alloc, headers, .conflict, "Upload storage changed during upload");
-        }
-        // Packaged (.gcode.3mf) extraction failures are caused by the
-        // uploaded bytes or the `plateindex` field, so they take a client
-        // status/message rather than the generic "Write error" below —
-        // ArchiveTooLarge is 413, the rest 400, malformed-zip errors from
-        // std.zip included. errorReply maps the named extraction errors;
-        // the std.zip parse errors it does not know are still the client's
-        // bad archive, never a server write failure.
-        if (err == error.ZipNoEndRecord or err == error.ZipInvalid or err == error.ZipTruncated or
-            err == error.ZipBadCdOffset or err == error.ZipBadCd64Size or err == error.ZipBadDirectorySize or
-            err == error.ZipCdOversized or err == error.ZipCdUndersized or err == error.ZipBadFilename or
-            err == error.ZipFilenameHasBackslash or err == error.ZipBadExtraFieldSize or
-            err == error.ZipBadFileOffset or err == error.ZipMismatchVersionNeeded or
-            err == error.ZipMismatchFlags or err == error.ZipMismatchCrc32 or err == error.ZipMismatchCompLen or
-            err == error.ZipMismatchUncompLen or err == error.ZipMismatchFilenameLen or
-            err == error.ZipDecompressTruncated or err == error.UnsupportedCompressionMethod or
-            err == error.ZipEncryptionUnsupported or err == error.ZipMultiDiskUnsupported or
-            err == error.EndOfStream)
-        {
-            return uploadError(req, alloc, headers, .bad_request, "Invalid archive");
-        }
-        {
-            const reply = try jsonrpc.errorReply(err, .null, alloc);
-            const code: u32 = @backingInt(reply.status);
-            if (code >= 400 and code < 500 and err != error.InvalidParams) {
-                return uploadError(req, alloc, headers, reply.status, reply.message);
-            }
-        }
-        std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
-        return uploadError(req, alloc, headers, .internal_server_error, "Write error");
+        const status: std.http.Status, const message: []const u8 = switch (err) {
+            error.FileInUse => .{ .forbidden, "File currently in use" },
+            error.Forbidden => .{ .forbidden, "Path forbidden" },
+            error.InvalidParams => .{ .bad_request, "Invalid upload path" },
+            error.UploadChanged => .{ .conflict, "Upload storage changed during upload" },
+            // std.zip rejected the client's packaged (.gcode.3mf) upload.
+            error.ZipNoEndRecord,
+            error.ZipInvalid,
+            error.ZipTruncated,
+            error.ZipBadCdOffset,
+            error.ZipBadCd64Size,
+            error.ZipBadDirectorySize,
+            error.ZipCdOversized,
+            error.ZipCdUndersized,
+            error.ZipBadFilename,
+            error.ZipFilenameHasBackslash,
+            error.ZipBadExtraFieldSize,
+            error.ZipBadFileOffset,
+            error.ZipMismatchVersionNeeded,
+            error.ZipMismatchFlags,
+            error.ZipMismatchCrc32,
+            error.ZipMismatchCompLen,
+            error.ZipMismatchUncompLen,
+            error.ZipMismatchFilenameLen,
+            error.ZipDecompressTruncated,
+            error.UnsupportedCompressionMethod,
+            error.ZipEncryptionUnsupported,
+            error.ZipMultiDiskUnsupported,
+            error.EndOfStream,
+            => .{ .bad_request, "Invalid archive" },
+            // errorReply maps the other packaged-upload errors to 4xx.
+            else => mapped: {
+                const reply = try jsonrpc.errorReply(err, .null, alloc);
+                if (reply.status.class() == .client_error) break :mapped .{ reply.status, reply.message };
+                std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
+                break :mapped .{ .internal_server_error, "Write error" };
+            },
+        };
+        return errorResponse(alloc, status, message);
     };
     const packaged = fctx.print_config.profile == .forge_x and std.mem.eql(u8, root_field orelse "gcodes", "gcodes") and @import("../components/gcode_3mf.zig").isPackaged(filename);
     if (packaged) {
@@ -1914,7 +1787,7 @@ fn handleUploadStreaming(
     // notify_filelist_changed + result build run under Core (emitLocked assumes it).
     const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch |err| {
         std.log.warn("upload '{s}' post-write failed: {s}", .{ filename, @errorName(err) });
-        return uploadError(req, alloc, headers, .internal_server_error, "Write error");
+        return errorResponse(alloc, .internal_server_error, "Write error");
     };
     if (packaged and print_requested and !result.object.get("print_started").?.bool and !result.object.get("print_queued").?.bool)
         fctx.promptUpload(alloc, "failed", filename, "Print did not start. The file was saved.");
@@ -1931,14 +1804,9 @@ fn handleUploadStreaming(
         var out: std.json.ObjectMap = .empty;
         try out.put(alloc, "files", .{ .object = files });
         try out.put(alloc, "done", .{ .bool = true });
-        const ov: std.json.Value = .{ .object = out };
-        const ob = try std.json.Stringify.valueAlloc(alloc, ov, .{});
-        try req.respond(ob, .{ .status = .ok, .extra_headers = headers, .keep_alive = false });
-        return .ok;
+        return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = out }, .{}) };
     }
-    const b = try wrapResult(alloc, result);
-    try req.respond(b, .{ .status = .ok, .extra_headers = headers, .keep_alive = false });
-    return .ok;
+    return .{ .status = .ok, .body = try wrapResult(alloc, result) };
 }
 
 /// Extract a `key="value"` parameter from a Content-Disposition header block.
@@ -2581,7 +2449,7 @@ test "buildResponseHeaders: CORS headers only when origin allowed" {
     defer arena.deinit();
     const a = arena.allocator();
     const allow = [_][]const u8{"*"};
-    const h1 = buildResponseHeaders(a, &allow, "http://ui.example", null);
+    const h1 = try buildResponseHeaders(a, &allow, "http://ui.example", null);
     var has_acao = false;
     for (h1) |h| if (std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Origin")) {
         has_acao = true;
@@ -2589,7 +2457,7 @@ test "buildResponseHeaders: CORS headers only when origin allowed" {
     };
     try std.testing.expect(has_acao);
     // No origin / no cors config → just content-type, no ACAO.
-    const h2 = buildResponseHeaders(a, &.{}, "http://ui.example", null);
+    const h2 = try buildResponseHeaders(a, &.{}, "http://ui.example", null);
     for (h2) |h| try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Origin"));
     // Wildcard origin: reflected ACAO but no credentials grant.
     var star_has_creds = false;
@@ -2599,7 +2467,7 @@ test "buildResponseHeaders: CORS headers only when origin allowed" {
     try std.testing.expect(!star_has_creds);
     // Explicit origin keeps the credentials grant.
     const exact = [_][]const u8{"http://ui.example"};
-    const h3 = buildResponseHeaders(a, &exact, "http://ui.example", null);
+    const h3 = try buildResponseHeaders(a, &exact, "http://ui.example", null);
     var exact_has_creds = false;
     for (h3) |h| if (std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Credentials")) {
         exact_has_creds = true;
@@ -2607,7 +2475,7 @@ test "buildResponseHeaders: CORS headers only when origin allowed" {
     };
     try std.testing.expect(exact_has_creds);
     // CR/LF in Origin is never reflected (response splitting).
-    const h4 = buildResponseHeaders(a, &allow, "http://ui.example\r\nX-Injected: 1", null);
+    const h4 = try buildResponseHeaders(a, &allow, "http://ui.example\r\nX-Injected: 1", null);
     for (h4) |h| try std.testing.expect(!std.ascii.eqlIgnoreCase(h.name, "Access-Control-Allow-Origin"));
     // Hardening headers ride on every response, CORS or not.
     var nosniff = false;
