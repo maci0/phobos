@@ -368,9 +368,18 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
 
 pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const info: *ServerInfo = @ptrCast(@alignCast(ctx));
-    // Off Core: copy the fields the Klippy task writes under their own lock.
+    // Off Core: copy the fields of the answer under their own lock. A copy of the
+    // whole struct would read the mutex while another task tries to take it.
     if (info.io) |io| info.state_mutex.lockUncancelable(io);
-    const snap = info.*;
+    const snap: ServerInfo = .{
+        .warnings = info.warnings,
+        .klippy_connected = info.klippy_connected,
+        .klippy_state = info.klippy_state,
+        .extra_components = info.extra_components,
+        .extra_count = info.extra_count,
+        .directory_names = info.directory_names,
+        .directory_count = info.directory_count,
+    };
     if (info.io) |io| info.state_mutex.unlock(io);
     const websocket_count = if (info.io) |io| (if (info.conns) |conns| conns.count(io) else 0) else 0;
     return buildServerInfo(&snap, websocket_count, (try webreq.optional(bool, params, "raw")) orelse false, alloc);
