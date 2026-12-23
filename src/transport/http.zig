@@ -356,10 +356,11 @@ pub fn handleParsed(
     // serves these through AuthorizedFileHandler (auth required).
     if ((method == .GET or method == .DELETE) and isFileServePath(path)) {
         if (srv.file_ctx) |fctx| {
-            if (authenticate(srv, transport, creds, alloc, true) == .unauthorized) {
-                return errorResponse(alloc, .unauthorized, "Unauthorized");
-            }
-            return handleFileServe(srv, fctx, method.?, path, alloc);
+            const outcome = authenticate(srv, transport, creds, alloc, true);
+            if (outcome == .unauthorized) return errorResponse(alloc, .unauthorized, "Unauthorized");
+            var resp = try handleFileServe(srv, fctx, method.?, path, alloc);
+            if (outcome == .user) resp.user = outcome.user;
+            return resp;
         }
     }
 
@@ -2974,6 +2975,20 @@ test "Authorization: only the Bearer scheme carries a JWT" {
     const basic = try std.mem.print(&req_buf, "GET /server/files/roots HTTP/1.1\r\nHost: x\r\nAuthorization: Basic dTpw\r\nX-Api-Key: {s}\r\n\r\n", .{&ts.app.auth_ctx.api_key});
     try std.testing.expectEqualStrings("HTTP/1.1 200 OK", try rawStatusLine(ts.io, ts.port(), basic, &buf));
     try std.testing.expectEqualStrings("HTTP/1.1 401 Unauthorized", try rawStatusLine(ts.io, ts.port(), "GET /access/info HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer junk\r\n\r\n", &buf));
+}
+
+test "file downloads and deletes name their user for the access log" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const creds: HttpCreds = .{ .api_key = &ts.app.auth_ctx.api_key, .remote_ip = "127.0.0.1" };
+    for ([_]RequestType{ .GET, .DELETE }) |verb| {
+        const resp = try handleParsed(ts.srv, .HTTP, verb, "/server/files/gcodes/absent.gcode", "", creds, arena.allocator());
+        try std.testing.expectEqual(std.http.Status.not_found, resp.status);
+        try std.testing.expectEqualStrings(authz.api_user, resp.user orelse return error.TestUnexpectedResult);
+    }
 }
 
 test "an untrusted WebSocket client must identify with credentials" {
