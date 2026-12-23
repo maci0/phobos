@@ -1152,9 +1152,10 @@ pub const KlippyCtx = struct {
     }
 
     /// Store a non-empty `gcode/script` script as a gcode store command
-    /// (klippy_connection.py `gcode_received`). Core held: the store is read
-    /// under Core.
+    /// (klippy_connection.py `gcode_received`), unless Klippy is disconnected.
+    /// Core held: the store is read under Core.
     fn recordGcodeCommand(self: *KlippyCtx, method: []const u8, params: std.json.Value) !void {
+        if (!self.isConnected()) return;
         if (!std.mem.eql(u8, method, "gcode/script") or params != .object) return;
         const ts = self.temp_store orelse return;
         const io = self.io orelse return;
@@ -1828,6 +1829,9 @@ test "gcode scripts and responses enter the gcode store like data_store.py" {
 
     var params: std.json.ObjectMap = .empty;
     try params.put(a, "script", .{ .string = "G28" });
+    // A script that Klippy cannot receive is not history.
+    try std.testing.expectError(error.KlippyDisconnected, ctx.requestOffCore("gcode/script", .{ .object = params }, a));
+    ctx.connected.store(true, .release);
     try ctx.recordGcodeCommand("gcode/script", .{ .object = params });
     // Blank scripts and other methods are not stored.
     var blank: std.json.ObjectMap = .empty;
