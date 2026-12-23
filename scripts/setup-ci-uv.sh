@@ -43,8 +43,7 @@ archive="uv-$arch-$host_os.tar.gz"
 directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/.scratch/toolchains"
 toolchain="$directory/uv-$arch-$host_os-$version"
 mkdir -p "$directory"
-# Reuse only when the cached archive still verifies (see
-# scripts/setup-ci-zig.sh): version alone trusts a tampered tree.
+# Reuse rules match scripts/setup-ci-zig.sh.
 _archive_ok() {
     [[ -f "$directory/$archive" ]] && printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >/dev/null 2>&1
 }

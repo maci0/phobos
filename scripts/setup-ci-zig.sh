@@ -47,11 +47,9 @@ archive="zig-$arch-$host_os-0.17.1.tar.xz"
 directory="$BUILD_ROOT/.scratch/toolchains"
 toolchain="$directory/zig-$arch-$host_os-0.17.1"
 mkdir -p "$directory"
-# Reuse an already-extracted pinned toolchain only when the cached
-# archive still verifies: version alone trusts a tampered/stale tree
-# in .scratch/toolchains (any local write could plant a fake `zig`
-# printing 0.17.1). Verify the archive when present; a mismatch or
-# missing validated archive forces re-download + re-extract.
+# Reuse an extracted toolchain only when it reports the pinned version and
+# its cached archive still matches the checksum. The extracted files are not
+# checked, so .scratch/toolchains must be writable only by the build user.
 _archive_ok() {
     [[ -f "$directory/$archive" ]] && printf '%s  %s\n' "$checksum" "$directory/$archive" | sha256_check >/dev/null 2>&1
 }
