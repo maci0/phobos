@@ -2,6 +2,7 @@
 const std = @import("std");
 const config = @import("../config/confighelper.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const AuxStrategy = @import("history.zig").AuxStrategy;
 const max_metadata_fields = 64;
 
 pub const Metadata = struct {
@@ -34,13 +35,7 @@ pub const Metadata = struct {
                 try field.put(a, "description", raw.get("desc") orelse .{ .string = try a.print("{s} tracker", .{parameter.string}) });
                 const strategy = raw.get("strategy") orelse std.json.Value{ .string = "basic" };
                 const normalized = try std.ascii.allocLowerString(a, strategy.string);
-                const allowed = [_][]const u8{ "basic", "delta", "accumulate", "average", "maximum", "minimum", "collect" };
-                var valid = false;
-                for (allowed) |name| if (std.mem.eql(u8, name, normalized)) {
-                    valid = true;
-                    break;
-                };
-                if (!valid) return error.InvalidConfig;
+                _ = AuxStrategy.parse(normalized) catch return error.InvalidConfig;
                 try field.put(a, "strategy", .{ .string = normalized });
                 try field.put(a, "units", raw.get("units") orelse .null);
                 for ([_][]const u8{ "init_tracker", "exclude_paused", "report_total", "report_maximum" }) |name| {
