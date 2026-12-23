@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Render the API coverage heatmap (docs/api/COVERAGE_HEATMAP.md) as a PNG.
+"""Render a historical API coverage heatmap table as a PNG.
 
-Parses the per-component table out of the Markdown (the maintained source of
-truth) and draws a Surface / Depth / Combined heatmap (green = complete, red =
-missing) with the coverage fractions annotated. Pure matplotlib; no seaborn.
+Parses the per-component table printed by tools/coverage_heatmap.py and draws
+a Surface / Depth / Combined heatmap (green = complete, red = missing) with
+the coverage fractions annotated. Pure matplotlib; no seaborn.
 
 Usage:
-    uv run --locked python tools/heatmap_png.py [docs/api/COVERAGE_HEATMAP.md] [docs/api/coverage_heatmap.png]
+    uv run --locked python tools/heatmap_png.py TABLE.md OUTPUT.png
 """
 
 from __future__ import annotations
@@ -94,8 +94,10 @@ def render(rows, out_path: str):
 
 def main(argv=None):
     argv = argv or sys.argv[1:]
-    md_path = argv[0] if argv else "docs/api/COVERAGE_HEATMAP.md"
-    out_path = argv[1] if len(argv) > 1 else "docs/api/coverage_heatmap.png"
+    if len(argv) != 2:
+        print("usage: heatmap_png.py TABLE.md OUTPUT.png", file=sys.stderr)
+        return 2
+    md_path, out_path = argv
     rows = parse(Path(md_path).read_text())
     if not rows:
         print("no component rows parsed", file=sys.stderr)

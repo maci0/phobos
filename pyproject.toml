@@ -137,7 +137,6 @@ select = [
 "conformance/*.py" = ["S603"]
 "tools/api_scanner/scanner.py" = ["S110", "S603", "S607"]
 "tools/api_scanner/tests/*.py" = ["S311"]
-"tools/coverage_heatmap.py" = ["S108"]
 "tools/perf_harness/klippy_stub.py" = ["S108"]
 "tools/release/*.py" = ["S603"]
 "tools/release/tests/*.py" = ["S603", "S607"]

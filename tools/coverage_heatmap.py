@@ -1,8 +1,9 @@
-"""Per-component API coverage heatmap and progress calculation.
+"""Reproduce the historical per-component API coverage heatmap.
 
 Reads the Moonraker baseline and phobos --dump-api output, groups endpoints
-and methods by component, and produces a markdown table with per-component
-coverage and implementation depth.
+and methods by component, and prints a Markdown table. Its depth column is
+hand-assigned and does not describe the current implementation; see
+docs/api/COVERAGE_HEATMAP.md.
 """
 
 from __future__ import annotations
@@ -12,9 +13,8 @@ import sys
 from collections import defaultdict
 from typing import Any
 
-# --- Implementation depth scores per component (0.0-1.0) ---
-# These reflect how much of the component's internals are actually implemented,
-# not just the API surface shapes.
+# Hand-assigned depth per component (0.0-1.0), with the notes made at the
+# time. Frozen so old reports can be reproduced: do not update or cite them.
 DEPTH_SCORES: dict[str, float] = {
     # Fully implemented: real internals, production-ready
     "authorization": 0.95,
@@ -206,19 +206,15 @@ def format_heatmap_markdown(report: list[dict[str, Any]], overall_pct: float) ->
     return "\n".join(lines)
 
 
-def compute_progress(report: list[dict[str, Any]]) -> float:
-    return compute_weighted_progress(report)
-
-
 def main() -> None:
     baseline_path = sys.argv[1] if len(sys.argv) > 1 else "api/api_surface.json"
-    phobos_path = sys.argv[2] if len(sys.argv) > 2 else "/tmp/d.json"
+    phobos_path = sys.argv[2] if len(sys.argv) > 2 else ".scratch/api-dump.json"
 
     baseline = load_json(baseline_path)
     phobos = load_json(phobos_path)
 
     report = build_component_report(baseline, phobos)
-    overall = compute_progress(report)
+    overall = compute_weighted_progress(report)
 
     print(format_heatmap_markdown(report, overall))
 
