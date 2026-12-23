@@ -227,18 +227,20 @@ pub fn encodePublish(
 ) ![]u8 {
     if (qos == 3 or (qos != 0 and packet_id == 0)) return error.MalformedPacket;
     try validateTopicName(topic);
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(alloc);
-
-    try appendStr(&body, alloc, topic);
-    if (qos > 0) try appendU16(&body, alloc, packet_id);
-    if (protocol == .v5) try body.append(alloc, 0);
-    try body.appendSlice(alloc, payload);
-
-    var flags: u4 = 0;
-    flags |= (@as(u4, qos) << 1);
-    if (retain) flags |= 0x1;
-    return frame(alloc, .publish, flags, body.items);
+    const len = 2 + topic.len + (if (qos > 0) @as(usize, 2) else 0) + @intFromBool(protocol == .v5) + payload.len;
+    if (len > max_remaining_length) return error.ValueTooLarge;
+    var length_buf: [4]u8 = undefined;
+    const length = try encodeVarInt(@intCast(len), &length_buf);
+    // Exact capacity: the payload is copied once and the list is returned as is.
+    var packet: std.ArrayList(u8) = try .initCapacity(alloc, 1 + length.len + len);
+    errdefer packet.deinit(alloc);
+    packet.appendAssumeCapacity((@as(u8, @backingInt(PacketType.publish)) << 4) | (@as(u8, qos) << 1) | @intFromBool(retain));
+    packet.appendSliceAssumeCapacity(length);
+    try appendStr(&packet, alloc, topic);
+    if (qos > 0) try appendU16(&packet, alloc, packet_id);
+    if (protocol == .v5) packet.appendAssumeCapacity(0);
+    packet.appendSliceAssumeCapacity(payload);
+    return packet.toOwnedSlice(alloc);
 }
 
 /// Encode a SUBSCRIBE packet for a single topic filter at the given qos.
