@@ -115,5 +115,10 @@ bindings on exit. Iterating an object yields keys in insertion order. Use
 `keys()`, `values()` or `items()` to select keys, values or pairs. The
 `list` and `tojson` filters convert collections. An explicit JSON null is
 defined and passes `is none`. Missing names or keys pass `is undefined`
-and use the fallback in `default`. This bounded subset does not execute
-arbitrary Python or load Jinja extensions.
+and use the fallback in `default`.
+
+List, tuple and dict literals are supported, as are `"%s" % value` formatting
+(`%s`, `%d`, `%i`, `%f`, `%.Nf`, `%%`), the `urlencode` filter and the string
+methods `startswith`, `endswith`, `split`, `strip`, `lower`, `upper` and
+`replace`. This bounded subset does not execute arbitrary Python or load Jinja
+extensions.
