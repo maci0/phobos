@@ -282,6 +282,10 @@ Use the chroot for service commands. Its `start-stop-daemon` supports the
 `-O` log option. A versioned executable path needs to be updated in the
 boot script and any manual launcher on each Phobos upgrade.
 
+`stop` returns before the daemon has exited, and `start` does nothing while it
+still runs. The daemon first records the running job, which takes well under a
+second unless a client has stopped reading; each such client can add five seconds.
+
 #### Roll back
 
 Stop the Phobos service with
