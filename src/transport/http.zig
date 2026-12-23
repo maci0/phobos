@@ -3210,9 +3210,12 @@ test "Core and the auth lock are free while a password is hashed" {
     defer ts.stop();
     const auth = ts.app.auth_ctx;
     const account = "{\"username\":\"alice\",\"password\":\"pw\"}";
+    // One hash takes about 2 s in a Debug build on a busy machine.
+    ts.request_timeout = .fromSeconds(60);
     alloc.free(try ts.postJsonWithHeaders(alloc, "/access/user", account, &.{.{ .name = "X-Api-Key", .value = &auth.api_key }}));
     const c = try @import("../testutil/ws_client.zig").connect(ts, alloc);
     defer c.close();
+    c.read_timeout_secs = 60;
     const Request = enum {
         http_login,
         ws_login,
@@ -3878,6 +3881,8 @@ test "an emergency stop is served while every connection handler is in use" {
     const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
     defer ts.stop();
     try ts.startKlippyBridge();
+    // Longer than the requests below may take: only a new connection ends an old one.
+    ts.srv.reserve_timeout = .fromSeconds(60);
     const address = try net.IpAddress.parse("127.0.0.1", ts.port());
     // Silent peers hold all handlers, and have used up the reserved ones too.
     var clients: [Listener.max_concurrent_conns + Listener.reserved_conns]net.Stream = undefined;

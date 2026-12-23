@@ -1913,13 +1913,24 @@ test "server shutdown cancels requests in flight" {
 }
 
 test "the limit on request tasks of all connections leaves each connection one" {
-    var core = Core.init();
-    var conns = Connections.init(std.testing.allocator, &core);
-    defer conns.deinit(std.testing.io);
+    const t = try StopTest.init();
+    defer t.deinit();
+    const sim = t.ts.klippy_sim.?;
+    const conns = t.ts.conns;
     for (0..Connections.max_extra_tasks) |_| try std.testing.expect(conns.reserveTask());
-    defer conns.extra_tasks.store(0, .monotonic);
     try std.testing.expect(!conns.reserveTask());
     try std.testing.expectEqual(Connections.max_extra_tasks, conns.extra_tasks.load(.monotonic));
+    sim.hold_scripts.store(true, .release);
+    for (0..2) |i| try t.sendScript(i);
+    try sim.waitReceived(1);
+    // Overtakes the second script, which would reach Klippy first if it ran.
+    try t.send(2, jsonrpc.stop_method, "{}");
+    try t.expectReceived(1, "emergency_stop");
+    try sim.release();
+    try t.expectReply(1, "\"result\":\"ok\"");
+    try t.expectReceived(2, "gcode/script G1");
+    try std.testing.expectEqual(Connections.max_extra_tasks, conns.extra_tasks.load(.monotonic));
+    for (0..Connections.max_extra_tasks) |_| conns.releaseTask();
 }
 
 test "fuzz websocket requests: every request with an id gets one reply" {
