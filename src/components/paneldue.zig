@@ -198,8 +198,8 @@ pub const PanelDue = struct {
         self.gcodes.close(io);
         // `cancel` joins each worker before the queues are drained below;
         // a still-running worker could enqueue into a queue being read.
-        if (self.serial_worker) |*worker| _ = worker.cancel(io);
-        if (self.gcode_worker) |*worker| _ = worker.cancel(io);
+        if (self.serial_worker) |*worker| worker.cancel(io);
+        if (self.gcode_worker) |*worker| worker.cancel(io);
         self.serial_worker = null;
         self.gcode_worker = null;
         while (self.output.getOne(io)) |bytes| self.gpa.free(bytes) else |_| {}

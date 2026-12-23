@@ -15,11 +15,12 @@
 //!
 //! `type: http` strips POST WLED JSON state to `{protocol}://{address}:{port}/json`
 //! within the strip `timeout`; `type: serial` strips write the same JSON to the
-//! `serial` device at `baud`, retaining one port and a joined reply reader. A strip added without a transport keeps its state
-//! in memory only. The state rules (wled_on, wled_off, wled_control, set_wled,
-//! _set_initial_state) follow wled.py. A failed send sets `error` and fails the
-//! request. An owned startup worker queries state and retries failed strips for
-//! 120 seconds; each HTTP command makes up to three attempts.
+//! `serial` device at `baud`, retaining one port and a joined reply reader. A
+//! strip added without a transport keeps its state in memory only. The state
+//! rules (wled_on, wled_off, wled_control, set_wled, _set_initial_state) follow
+//! wled.py. A failed send sets `error` and fails the request. An owned startup
+//! worker queries state and retries failed strips for 120 seconds; each HTTP
+//! command makes up to three attempts.
 //!
 //! CORE LOCK. Handlers run under Core; a send releases it for the device I/O and
 //! re-resolves the strip by name afterwards.

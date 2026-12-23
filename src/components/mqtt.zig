@@ -1046,7 +1046,7 @@ pub fn handlePublishPrefixed(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     const ctx: *MqttCtx = @ptrCast(@alignCast(ctx_ptr));
     const raw_topic = try webreq.required([]const u8, params, "topic");
     const cfg = &(ctx.config orelse return error.MqttNotConfigured);
-    const topic = if (((try webreq.optional(bool, params, "use_prefix")) orelse false))
+    const topic = if ((try webreq.optional(bool, params, "use_prefix")) orelse false)
         try alloc.print("{s}/{s}", .{ cfg.instance_name, std.mem.trimStart(u8, raw_topic, "/") })
     else
         raw_topic;

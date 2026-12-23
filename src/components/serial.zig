@@ -1,10 +1,11 @@
 //! Minimal serial-port (UART / USB-CDC) driver over `std.Io.File` + termios.
 //!
-//! Used by PanelDue, serial WLED strips and the TD-1 filament sensor. Opens the character device read/write and
-//! configures it for raw 8N1 at the requested baud (termios best-effort:
-//! failures, e.g. on a non-tty, are ignored so the byte path still works). An
-//! unsupported baud rate is an error. Writes block until complete; a read waits
-//! at most `read_timeout_ds` for the first byte and returns 0 when none arrives.
+//! Used by PanelDue, serial WLED strips and the TD-1 filament sensor. Opens the
+//! character device read/write and configures it for raw 8N1 at the requested
+//! baud (termios best-effort: failures, e.g. on a non-tty, are ignored so the
+//! byte path still works). An unsupported baud rate is an error. Writes block
+//! until complete; a read waits at most `read_timeout_ds` for the first byte and
+//! returns 0 when none arrives.
 //! Reading an unplugged device fails with `error.SerialDisconnected`.
 //!
 //! Tests cover regular-file bytes and pseudo-terminal baud/raw settings.

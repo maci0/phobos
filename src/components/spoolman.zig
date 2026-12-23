@@ -400,11 +400,11 @@ pub const SpoolmanCtx = struct {
         // `cancel` joins; `deinit` frees the server target/pending reports
         // right after, so neither worker may still be running on return.
         if (self.report_thread) |*t| {
-            _ = t.cancel(self.io.?);
+            t.cancel(self.io.?);
             self.report_thread = null;
         }
         if (self.ws_thread) |*t| {
-            _ = t.cancel(self.io.?);
+            t.cancel(self.io.?);
             self.ws_thread = null;
         }
     }
