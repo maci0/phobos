@@ -171,13 +171,10 @@ pub const SpoolmanCtx = struct {
         var self: SpoolmanCtx = .{ .store = store, .bus = bus, .io = null, .gpa = alloc };
         self.active_spool = try self.loadSpoolId();
         self.loadPendingReports() catch |err| {
-            self.pending_reports.deinit(self.gpa);
-            return err;
+            self.pending_reports.clearAndFree(self.gpa);
+            if (err != error.InvalidPendingReports) return err;
+            std.log.warn("Spoolman: ignoring malformed stored usage reports", .{});
         };
-        if (self.pending_reports.count() > max_pending_spools) {
-            self.pending_reports.deinit(self.gpa);
-            return error.InvalidPendingReports;
-        }
         self.reports_stored = self.pending_reports.count() != 0;
         // The active spool always retains accounting (matches reserveReport).
         if (self.active_spool) |id| {
@@ -271,6 +268,7 @@ pub const SpoolmanCtx = struct {
             }
             if (!std.math.isFinite(self.pending_reports.getPtr(id).?.used)) return error.InvalidPendingReports;
         }
+        if (self.pending_reports.count() > max_pending_spools) return error.InvalidPendingReports;
     }
 
     /// Stop both workers and free the server target and pending accounting.
@@ -676,7 +674,10 @@ pub const SpoolmanCtx = struct {
         return switch (v orelse return null) {
             .integer => |i| i,
             .null => null,
-            else => error.InvalidSpoolId,
+            else => {
+                std.log.warn("Spoolman: ignoring malformed stored spool ID", .{});
+                return null;
+            },
         };
     }
 
@@ -1732,10 +1733,14 @@ test "Spoolman pending filament use survives restart via DataStore" {
     try testing.expectEqual(@as(f64, 4), ctx2.pending_reports.get(7).?.used);
     try testing.expectEqual(@as(f64, 2), ctx2.pending_reports.get(8).?.used);
     try mem.dataStore().insertItem(a, db_namespace, pending_reports_key, .{ .string = "bad" });
-    try testing.expectError(error.InvalidPendingReports, SpoolmanCtx.init(testing.allocator, mem.dataStore(), &nb.bus));
+    // A damaged record must not keep the server from starting.
+    var ctx3 = try SpoolmanCtx.init(testing.allocator, mem.dataStore(), &nb.bus);
+    defer ctx3.deinit();
+    try testing.expectEqual(@as(?i64, 8), ctx3.getSpoolId());
+    try testing.expectEqual(@as(f64, 0), ctx3.pending_reports.get(8).?.used);
 }
 
-test "Spoolman initialization rejects unreadable or corrupt persisted selection" {
+test "Spoolman initialization fails on a store error and ignores a malformed selection" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
     var nb: NullBus = undefined;
@@ -1744,7 +1749,11 @@ test "Spoolman initialization rejects unreadable or corrupt persisted selection"
     try testing.expectError(error.BackendError, makeCtx(testing.allocator, &mem, &nb));
     mem.fail_reads = false;
     try mem.dataStore().insertItem(testing.allocator, db_namespace, active_spool_key, .{ .string = "bad" });
-    try testing.expectError(error.InvalidSpoolId, makeCtx(testing.allocator, &mem, &nb));
+    {
+        var ctx = try makeCtx(testing.allocator, &mem, &nb);
+        defer ctx.deinit();
+        try testing.expectEqual(@as(?i64, null), ctx.getSpoolId());
+    }
     try mem.dataStore().insertItem(testing.allocator, db_namespace, active_spool_key, .{ .integer = 17 });
     var ctx = try makeCtx(testing.allocator, &mem, &nb);
     defer ctx.deinit();
@@ -1771,11 +1780,9 @@ test "fuzz Spoolman persisted selection accepts only integer or null" {
                 else => .{ .float = 1.0 },
             };
             try mem.dataStore().insertItem(a, db_namespace, active_spool_key, value);
-            if (value == .integer or value == .null) {
-                var ctx = try makeCtx(a, &mem, &nb);
-                defer ctx.deinit();
-                try testing.expectEqual(if (value == .integer) @as(?i64, value.integer) else null, ctx.getSpoolId());
-            } else try testing.expectError(error.InvalidSpoolId, makeCtx(a, &mem, &nb));
+            var ctx = try makeCtx(a, &mem, &nb);
+            defer ctx.deinit();
+            try testing.expectEqual(if (value == .integer) @as(?i64, value.integer) else null, ctx.getSpoolId());
         }
     }.run, .{});
 }
