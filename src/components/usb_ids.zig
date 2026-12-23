@@ -307,13 +307,14 @@ pub const Ctx = struct {
         // Validators ride `extra_headers` (the only tier stdlib emits);
         // with validators present, redirects are not followed so they
         // cannot leak to a cross-origin target (a 3xx fails as HttpStatus).
-        const has_validator = headers.items.len != 0;
+        // "Accept" is always present and may follow a redirect.
+        const has_validator = headers.items.len > 1;
         var request = try client.request(.GET, try std.Uri.parse(self.url), .{ .headers = http_get.identity_headers, .extra_headers = headers.items, .keep_alive = false, .redirect_behavior = if (has_validator) .unhandled else @fromBackingInt(3) });
         defer request.deinit();
         request.accept_encoding = http_get.identity_only;
         try request.sendBodiless();
         var redirect_buffer: [8192]u8 = undefined;
-        var response = try request.receiveHead(if (has_validator) &.{} else &redirect_buffer);
+        var response = try http_get.receiveHeadKeepingTls(&request, if (has_validator) &.{} else &redirect_buffer);
         if (response.head.status == .not_modified) {
             if (!conditional) return error.InvalidNotModified;
             return;
@@ -596,6 +597,47 @@ test "usb ids download caches a complete file and revalidates with matching meta
     const request = conditional.request[0..conditional.request_len];
     try std.testing.expect(std.mem.find(u8, request, "If-None-Match: \"revision-1\"") != null);
     try std.testing.expect(std.mem.find(u8, request, "If-Modified-Since: Tue, 20 Oct 2026") != null);
+}
+
+test "usb ids download follows a redirect until it holds validators" {
+    const alloc = std.testing.allocator;
+    const aio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
+    defer alloc.free(root);
+    var database = try @import("../store/sqlite_store.zig").SqliteStore.open(aio, ":memory:");
+    defer database.deinit();
+    var ctx = try Ctx.init(alloc, aio, root, database.dataStore());
+    defer ctx.deinit();
+    for ([_]bool{ false, true }) |conditional| {
+        var target = try LocalHttp.init(aio, "1234 Redirected\n");
+        defer target.deinit();
+        const target_url = try target.url(alloc);
+        defer alloc.free(target_url);
+        const redirect = try alloc.print("HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{target_url});
+        defer alloc.free(redirect);
+        var peer = try LocalHttp.init(aio, "");
+        defer peer.deinit();
+        peer.raw_response = redirect;
+        const url = try peer.url(alloc);
+        defer alloc.free(url);
+        ctx.url = url;
+        var redirecting = try aio.concurrent(LocalHttp.serve, .{&peer});
+        defer redirecting.cancel(aio);
+        var serving = try aio.concurrent(LocalHttp.serve, .{&target});
+        defer serving.cancel(aio);
+        if (conditional) {
+            try std.testing.expectError(error.HttpStatus, ctx.update(true));
+            try std.testing.expect(!target.entered.isSet());
+        } else {
+            try ctx.update(true);
+            serving.await(aio);
+        }
+        const cached = try tmp.dir.readFileAlloc(aio, "misc/usb.ids", alloc, .limited(max_file_bytes));
+        defer alloc.free(cached);
+        try std.testing.expectEqualStrings("1234 Redirected\n", cached);
+    }
 }
 
 test "usb ids failed and truncated downloads preserve the previous cache" {
