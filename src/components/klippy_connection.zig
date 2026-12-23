@@ -60,6 +60,19 @@ pub fn klippyErrorMessage(response: std.json.Value) []const u8 {
     return if (raw.len == 0) "Malformed Klippy Response" else raw;
 }
 
+/// Python truthiness. Moonraker answers a falsy Klippy result with "ok".
+fn isFalsy(value: std.json.Value) bool {
+    return switch (value) {
+        .null => true,
+        .bool => |v| !v,
+        .integer => |v| v == 0,
+        .float => |v| v == 0,
+        .number_string, .string => |v| v.len == 0,
+        .array => |v| v.items.len == 0,
+        .object => |v| v.count() == 0,
+    };
+}
+
 // --- Klippy connection state ---
 
 /// Moonraker's `KlippyState`, reported as `server.info` `klippy_state`.
@@ -993,7 +1006,8 @@ pub const KlippyCtx = struct {
             };
         }
         if (waiter.response) |response| {
-            if (response.value.object.contains("error")) {
+            const result = response.value.object.get("result");
+            if (result == null or response.value.object.contains("error")) {
                 // Copy before the defer frees the frame. `rejectClient`
                 // publishes it for the handler.
                 const message = try self.gpa.dupe(u8, klippyErrorMessage(response.value));
@@ -1003,7 +1017,7 @@ pub const KlippyCtx = struct {
                 self.pending_error_mutex.unlock(io);
                 return error.KlippyRequestFailed;
             }
-            return jv.deepCopy(alloc, response.value.object.get("result") orelse .null);
+            return if (isFalsy(result.?)) .{ .string = "ok" } else jv.deepCopy(alloc, result.?);
         }
         return if (waiter.failed) error.KlippyDisconnected else error.OutOfMemory;
     }
@@ -2608,6 +2622,25 @@ test "klippy error messages follow Moonraker" {
     }
 }
 
+test "isFalsy follows Python truthiness" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "null", "false", "0", "0.0", "\"\"", "[]", "{}" }) |text|
+        try std.testing.expect(isFalsy(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{})));
+    for ([_][]const u8{ "true", "1", "0.5", "\"0\"", "[0]", "{\"a\":null}" }) |text|
+        try std.testing.expect(!isFalsy(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{})));
+}
+
+test "fuzz isFalsy: only zero is falsy among numbers" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const n = smith.valueWithHash(i64, 0);
+            try std.testing.expectEqual(n == 0, isFalsy(.{ .integer = n }));
+            try std.testing.expectEqual(n == 0, isFalsy(.{ .float = @floatFromInt(n) }));
+        }
+    }.run, .{});
+}
+
 /// Test-local Klippy: accepts one connection, answers `info` with `state`,
 /// `objects/subscribe` with an empty status and anything else with `{}`,
 /// records methods, and closes after `gcode/script`.
@@ -2700,7 +2733,8 @@ test "Klippy shutdown keeps the connection, allows FIRMWARE_RESTART and disconne
     var params: std.json.ObjectMap = .empty;
     try params.put(arena.allocator(), "script", .{ .string = "FIRMWARE_RESTART" });
     const result = try ctx.requestOffCore("gcode/script", .{ .object = params }, arena.allocator());
-    try std.testing.expect(result == .object);
+    // Klippy answers a script with `{}`.
+    try std.testing.expectEqualStrings("ok", result.string);
     try fake_task.await(io);
     fake.server.deinit(io);
     try std.Io.Dir.cwd().deleteFile(io, path);
