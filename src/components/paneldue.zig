@@ -552,9 +552,17 @@ pub const PanelDue = struct {
             var entries: std.json.Array = .init(a);
             var it = dir.iterate();
             while (try it.next(self.io.?)) |entry| {
+                if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
                 const child_rel = if (resolved.rel.len == 0) entry.name else try a.print("{s}/{s}", .{ resolved.rel, entry.name });
                 if (Files.pathExcluded(self.files.?.excludes, resolved.root.name, child_rel)) continue;
-                const kind = if (entry.kind == .unknown) (try dir.statFile(self.io.?, entry.name, .{ .follow_symlinks = false })).kind else entry.kind;
+                const kind = switch (entry.kind) {
+                    // A link that dangles or leaves the root is not listed.
+                    .sym_link, .unknown => ((Files.Resolved{ .root = resolved.root, .rel = child_rel, .abs = "" }).stat(self.io.?, a) catch |err| switch (err) {
+                        error.Canceled, error.OutOfMemory => return err,
+                        else => continue,
+                    }).kind,
+                    else => entry.kind,
+                };
                 if (kind != .directory and kind != .file) continue;
                 if (kind == .file) {
                     const ext = std.Io.Dir.path.extension(entry.name);
@@ -1291,6 +1299,32 @@ test "PanelDue file responses use the checked gcodes root and real metadata" {
     try h.due.receiveLine("M20 S2 P/macros");
     try testing.expectEqual(@as(usize, 2), get(try h.response(a), "files").array.items.len);
     try testing.expect(std.mem.startsWith(u8, try ctime(a, 0), "T"));
+}
+
+test "PanelDue lists links inside the root and skips names it cannot print" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "gcodes/2026");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.gcode", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gcodes/2026/part.gcode", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "gcodes/bad\xff.gcode", .data = "" });
+    try tmp.dir.symLink(io, "2026", "gcodes/latest", .{});
+    try tmp.dir.symLink(io, "2026/part.gcode", "gcodes/link.gcode", .{});
+    try tmp.dir.symLink(io, "missing.gcode", "gcodes/dangling.gcode", .{});
+    try tmp.dir.symLink(io, "../secret.gcode", "gcodes/outside.gcode", .{});
+    const path = try tmp.dir.realPathFileAlloc(io, "gcodes", testing.allocator);
+    defer testing.allocator.free(path);
+    const roots = [_]Files.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &roots);
+    defer h.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try h.due.receiveLine("M20 S2 P0:/");
+    const expected = try json(a, "[\"*2026\",\"*latest\",\"link.gcode\"]");
+    try testing.expectEqualDeep(expected.array.items, get(try h.response(a), "files").array.items);
 }
 
 test "PanelDue lists directories with several hundred files" {
