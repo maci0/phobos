@@ -451,7 +451,9 @@ pub const PowerCtx = struct {
         const off_when_shutdown = try configBool(cfg, section, "off_when_shutdown", false);
         const restart_klipper = try configBool(cfg, section, "restart_klipper_when_powered", false);
         if (adapter == .klipper_device and (off_when_shutdown or restart_klipper)) return error.InvalidValue;
-        const timer: ?f64 = if (cfg.get(section, "timer") != null) try configFloat(cfg, section, "timer", 0, 0.000001) else null;
+        // The network drivers check their own timer.
+        const own_timer = adapter == .gpio or adapter == .klipper_device or adapter == .rf;
+        const timer: ?f64 = if (own_timer and cfg.get(section, "timer") != null) try configFloat(cfg, section, "timer", 0, 0.000001) else null;
         const queries = if (driver != null) adapter != .rf and adapter != .klipper_device and adapter != .mqtt else urls[2] != null;
         const basic = if (adapter == .http and cfg.get(section, "user") != null and cfg.get(section, "password") != null)
             try native.basicAuthorization(a, try credentials.render(a, cfg.get(section, "user").?, self.links.globals), try credentials.render(a, cfg.get(section, "password").?, self.links.globals))
@@ -481,7 +483,7 @@ pub const PowerCtx = struct {
             .restart_klipper_when_powered = restart_klipper,
             .restart_delay = restart_delay,
             .restrict_action_processing = try configBool(cfg, section, "restrict_action_processing", true),
-            .timer = if (adapter == .gpio or adapter == .klipper_device or adapter == .rf) timer else null,
+            .timer = timer,
             .request_template = cfg.get(section, "request_template"),
             .response_template = cfg.get(section, "response_template"),
         });
@@ -1648,6 +1650,106 @@ pub const DeviceDouble = struct {
         return true;
     }
 };
+
+/// Loopback Shelly, Tasmota and TP-Link double: a relay that starts on and
+/// records the last command.
+const RelayDouble = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    kind: native.Kind,
+    on: bool = true,
+    buf: [512]u8 = undefined,
+    command: []const u8 = "",
+
+    fn serve(self: *RelayDouble) void {
+        while (true) self.serveNext() catch return;
+    }
+
+    fn serveNext(self: *RelayDouble) !void {
+        const stream = try self.server.accept(self.io);
+        defer stream.close(self.io);
+        var rbuf: [1024]u8 = undefined;
+        var r = stream.reader(self.io, &rbuf);
+        var w = stream.writer(self.io, &.{});
+        if (self.kind == .tplink_smartplug) {
+            const command = self.buf[0..try r.interface.takeInt(u32, .big)];
+            try r.interface.readSliceAll(command);
+            native.transform(command, true);
+            self.command = command;
+            var reply = "{\"system\":{\"get_sysinfo\":{\"relay_state\":1},\"set_relay_state\":{\"err_code\":0}},\"count_down\":{\"delete_all_rules\":{\"err_code\":0},\"add_rule\":{\"err_code\":0}}}".*;
+            native.transform(&reply, false);
+            try w.interface.writeInt(u32, reply.len, .big);
+            return w.interface.writeAll(&reply);
+        }
+        const line = try r.interface.takeDelimiterInclusive('\n');
+        self.command = self.buf[0..line.len];
+        @memcpy(self.buf[0..line.len], line);
+        while ((try r.interface.takeDelimiterInclusive('\n')).len > 2) {}
+        const counting = std.mem.find(u8, self.command, "turn=on&timer=") != null;
+        if (std.mem.find(u8, self.command, "off") != null) self.on = false;
+        try w.interface.print("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"ison\":{},\"timer_remaining\":{d},\"POWER1\":\"{s}\"}}", .{ self.on, @intFromBool(counting), if (self.on) "ON" else "OFF" });
+    }
+};
+
+/// Switch a configured device off and return what the relay received, or null
+/// when the device was not loaded.
+fn offCommand(arena: std.mem.Allocator, kind: native.Kind, timer: []const u8) !?[]const u8 {
+    const io = testing.io;
+    var ip = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var relay: RelayDouble = .{ .io = io, .server = try ip.listen(io, .{ .reuse_address = true }), .kind = kind };
+    defer relay.server.deinit(io);
+    var serving = try io.concurrent(RelayDouble.serve, .{&relay});
+    defer serving.cancel(io);
+    var ctx = testCtx(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    var cfg = Config.init(arena);
+    try cfg.parseString(try arena.print("[power d]\ntype: {t}\nenable_native_driver: true\naddress: 127.0.0.1\nport: {d}\ntimer: {s}\n", .{ kind, relay.server.socket.address.getPort(), timer }));
+    try ctx.configure(io, &cfg);
+    if (ctx.findDevice("d") == null) return null;
+    try testing.expectEqualStrings("off", try ctx.processDevice("d", "off", false, arena));
+    return try arena.dupe(u8, relay.command);
+}
+
+test "switching a relay with a configured timer off" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const Case = struct { native.Kind, []const u8, []const u8 };
+    for ([_]Case{
+        .{ .shelly, "GET /relay/0?turn=off HTTP/1.1\r\n", "GET /relay/0?turn=on&timer=5 HTTP/1.1\r\n" },
+        .{
+            .tasmota,
+            "GET /cm?user=admin&password=&cmnd=Power1%20off HTTP/1.1\r\n",
+            "GET /cm?user=admin&password=&cmnd=Backlog%20Delay%2050%3B%20Power1%20off HTTP/1.1\r\n",
+        },
+        .{
+            .tplink_smartplug,
+            "{\"system\":{\"set_relay_state\":{\"state\":0}}}",
+            "{\"count_down\":{\"add_rule\":{\"enable\":1,\"delay\":5,\"act\":0,\"name\":\"turn off\"}}}",
+        },
+    }) |case| {
+        const a = arena.allocator();
+        for ([_][]const u8{ "", "0", "0.0", "00" }) |none| try testing.expectEqualStrings(case[1], (try offCommand(a, case[0], none)).?);
+        try testing.expectEqualStrings(case[2], (try offCommand(a, case[0], "5")).?);
+        for ([_][]const u8{ "-1", "-0", "text", "1e3", ".", "5 s", "nan" }) |bad| try testing.expectEqual(null, try offCommand(a, case[0], bad));
+    }
+    // A plug counts whole seconds; Moonraker refuses this value too.
+    try testing.expectEqual(null, try offCommand(arena.allocator(), .tplink_smartplug, "5.5"));
+    try testing.expectEqualStrings("GET /relay/0?turn=on&timer=5.5 HTTP/1.1\r\n", (try offCommand(arena.allocator(), .shelly, "5.5")).?);
+}
+
+test "a GPIO timer must be a positive number" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "", "0", "-1", "text" }) |timer| {
+        var ctx = PowerCtx.init(testing.allocator, null);
+        defer ctx.deinit();
+        var cfg = Config.init(arena.allocator());
+        try cfg.parseString(try arena.allocator().print("[power relay]\npin: gpio4\ntimer: {s}\n", .{timer}));
+        try ctx.configure(testing.io, &cfg);
+        try testing.expect(ctx.findDevice("relay") == null);
+    }
+}
 
 test "deviceRequest: 2xx body, non-2xx and an expired deadline" {
     const io = testing.io;

@@ -26,17 +26,20 @@ pub const Driver = struct {
     section: Str,
     port: ?u16 = null,
     output: ?u16 = null,
-    timer: ?u32 = null,
+    /// Seconds until the device switches itself off, as written in the config.
+    timer: ?Str = null,
     delay: f64 = 1,
 
     pub fn opt(d: Driver, k: Str) ?Str {
         return d.cfg.get(d.section, k);
     }
-    /// The delay after which the device switches itself off. As in Moonraker,
-    /// a blank option means none.
-    fn timerText(d: Driver) ?Str {
+    /// Null when `timer` is blank or zero. Only plain decimals are accepted: a
+    /// relay that ignores a value it cannot read would stay on after an "off".
+    fn delayedOff(d: Driver) !?Str {
         const value = d.opt("timer") orelse return null;
-        return if (value.len == 0) null else value;
+        if (value.len == 0) return null;
+        if (std.mem.findNone(u8, value, "0123456789.") != null) return error.InvalidValue;
+        return if (try std.fmt.parseFloat(f64, value) == 0) null else value;
     }
     fn req(d: Driver, k: Str) !Str {
         const value = d.opt(k) orelse return error.InvalidValue;
@@ -90,10 +93,11 @@ pub const Driver = struct {
                     if (d.opt("device_type")) |v| if (!eql(u8, v, "light") and !eql(u8, v, "group")) return error.InvalidValue;
                 }
                 if (kind == .tplink_smartplug or kind == .shelly or kind == .tasmota) {
+                    d.timer = try d.delayedOff();
                     if (d.opt("output_id")) |v| d.output = try std.fmt.parseInt(u16, v, 10);
                     if (kind == .tplink_smartplug) {
                         if (std.mem.findScalar(u8, addr, '/')) |i| d.output = try std.fmt.parseInt(u16, addr[i + 1 ..], 10);
-                        if (d.timerText()) |t| d.timer = try std.fmt.parseInt(u32, t, 10);
+                        if (d.timer) |t| _ = try std.fmt.parseInt(u32, t, 10);
                     }
                 }
             },
@@ -186,7 +190,7 @@ pub const Driver = struct {
             .shelly => {
                 var query: Str = if (on != null) try a.print("?turn={s}", .{action}) else "";
                 if (on == false) {
-                    if (d.timerText()) |t| query = try a.print("?turn=on&timer={f}", .{escape(t)});
+                    if (d.timer) |t| query = try a.print("?turn=on&timer={f}", .{escape(t)});
                 }
                 request.url = try a.print("{s}/relay/{d}{s}", .{ base, d.output orelse 0, query });
             },
@@ -194,7 +198,7 @@ pub const Driver = struct {
                 const relay = try a.print("Power{d}", .{d.output orelse 1});
                 var command = if (on != null) try a.print("{s} {s}", .{ relay, action }) else relay;
                 if (on == false) {
-                    if (d.timerText()) |t| command = try a.print("Backlog Delay {s}0; {s}", .{ t, command });
+                    if (d.timer) |t| command = try a.print("Backlog Delay {s}0; {s}", .{ t, command });
                 }
                 request.url = try a.print("{s}/cm?user={f}&password={f}&cmnd={f}", .{ base, escape(user), escape(pass), escape(command) });
             },
@@ -247,7 +251,7 @@ pub const Driver = struct {
             },
             .shelly => {
                 const active = try state(try field(v, "ison"));
-                if (d.timerText() != null) {
+                if (d.timer != null) {
                     const t = try field(v, "timer_remaining");
                     return active and switch (t) {
                         .integer => t.integer == 0,
@@ -258,7 +262,7 @@ pub const Driver = struct {
                 return active;
             },
             .tasmota => {
-                if (on == false and d.timerText() != null) return false;
+                if (on == false and d.timer != null) return false;
                 const id = d.output orelse 1;
                 const key = try a.print("POWER{d}", .{id});
                 const power = field(v, key) catch if (id == 1) try field(v, "POWER") else return error.InvalidResponse;
@@ -403,13 +407,13 @@ pub const Driver = struct {
         }
     }
     fn plugCommand(d: Driver, io: Io, a: Alloc, on: ?bool) !bool {
-        if (on == false and d.timer != null) {
+        if (on == false) if (d.timer) |timer| {
             const clear = try d.exchange(io, a, "{\"count_down\":{\"delete_all_rules\":null}}");
             try acknowledge(clear, "count_down", "delete_all_rules");
-            const cmd = try std.json.Stringify.valueAlloc(a, .{ .count_down = .{ .add_rule = .{ .enable = 1, .delay = d.timer.?, .act = 0, .name = "turn off" } } }, .{});
+            const cmd = try std.json.Stringify.valueAlloc(a, .{ .count_down = .{ .add_rule = .{ .enable = 1, .delay = try std.fmt.parseInt(u32, timer, 10), .act = 0, .name = "turn off" } } }, .{});
             try acknowledge(try d.exchange(io, a, cmd), "count_down", "add_rule");
             return false;
-        }
+        };
         var child: ?Str = null;
         if (on == null or d.output != null) {
             const result = try d.exchange(io, a, "{\"system\":{\"get_sysinfo\":{}}}");
@@ -452,7 +456,7 @@ pub const Driver = struct {
     }
 };
 
-fn transform(bytes: []u8, decode: bool) void {
+pub fn transform(bytes: []u8, decode: bool) void {
     var key: u8 = 0xab;
     for (bytes) |*b| {
         const prev = b.*;
@@ -626,7 +630,7 @@ test "a blank timer is no timer in responses and TP-Link setup" {
     try testing.expect(try shelly.response(a, try std.json.parseFromSliceLeaky(V, a, "{\"ison\":true}", .{}), null));
     const tasmota = try Driver.init(&cfg, "power d", .tasmota);
     try testing.expect(try tasmota.response(a, try std.json.parseFromSliceLeaky(V, a, "{\"POWER1\":\"ON\"}", .{}), false));
-    try testing.expectEqual(@as(?u32, null), (try Driver.init(&cfg, "power d", .tplink_smartplug)).timer);
+    try testing.expectEqual(@as(?Str, null), (try Driver.init(&cfg, "power d", .tplink_smartplug)).timer);
 }
 
 test "device requests release partial allocations" {

@@ -84,8 +84,10 @@ it. Klipper devices apply it again on every Klippy ready. Bound services
 follow a configured `initial_state` even when the device already matches it.
 Learning the first state of a device never runs its service actions.
 A scheduled action that fails is retried after 5 seconds.
-GPIO, RF and Klippy timers turn an enabled device off. Shelly and Tasmota timers delay an off
-command using their device protocols. A repeated request for the current state
+GPIO, RF and Klippy timers turn an enabled device off. Shelly, Tasmota and TP-Link timers delay an
+off command using their device protocols. For these three a blank or zero `timer` means no timer,
+while Moonraker sends a zero delay to the device. A device whose `timer` is not a plain decimal
+number (for TP-Link a whole number) is skipped with a warning. A repeated request for the current state
 does not reset its timer or repeat its service actions.
 
 Status refresh precedes toggle resolution and the printing lock. External state
