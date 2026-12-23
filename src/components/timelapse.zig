@@ -1121,42 +1121,22 @@ fn validateExtraArguments(args: []const []const u8) !void {
 /// API-origin filtergraphs may use only pure transform filters. A denylist
 /// misses file-access filters whose option names vary (`subtitles=`,
 /// `lut3d=`, `psnr=stats_file=`, `sendcmd=f=`, `haldclut=`, ...), so parse
-/// each filter name and allowlist instead. Commas/semicolons inside
-/// expressions or quotes do not split chains.
+/// each filter name and allowlist instead. Like ffmpeg, only quotes keep a
+/// comma or semicolon from ending a filter: parentheses do not.
 fn unsafeFilterValue(value: []const u8) bool {
     const allowed = [_][]const u8{ "scale", "crop", "pad", "fps", "format", "setsar", "setdar", "transpose", "hflip", "vflip", "rotate", "null", "copy", "trim", "setpts", "settb", "eq", "hue", "negate", "fade", "unsharp", "gblur", "boxblur", "yadif", "deinterlace" };
-    var depth: usize = 0;
     var quoted = false;
-    var escaped = false;
-    var segment_start: usize = 0;
-    var i: usize = 0;
-    while (i <= value.len) : (i += 1) {
-        const end_of_chain = i == value.len;
-        const c = if (end_of_chain) 0 else value[i];
-        if (!end_of_chain) {
-            if (escaped) {
-                escaped = false;
-                continue;
-            }
-            if (c == '\\') {
-                escaped = true;
-                continue;
-            }
-            if (c == '\'') {
-                quoted = !quoted;
-                continue;
-            }
-            if (quoted) continue;
-            if (c == '(') depth += 1;
-            if (c == ')') depth -|= 1;
-            if (depth != 0 or (c != ',' and c != ';')) continue;
-        }
-        if (depth == 0 and (end_of_chain or c == ',' or c == ';')) {
-            if (!filterAllowed(allowed[0..], value[segment_start..i])) return true;
-            segment_start = i + 1;
-        }
-    }
-    return quoted or depth != 0;
+    var start: usize = 0;
+    for (value, 0..) |c, i| switch (c) {
+        '\\' => return true,
+        '\'' => quoted = !quoted,
+        ',', ';' => if (!quoted) {
+            if (!filterAllowed(&allowed, value[start..i])) return true;
+            start = i + 1;
+        },
+        else => {},
+    };
+    return quoted or !filterAllowed(&allowed, value[start..]);
 }
 
 fn filterAllowed(allowed: []const []const u8, segment: []const u8) bool {
@@ -1164,12 +1144,16 @@ fn filterAllowed(allowed: []const []const u8, segment: []const u8) bool {
     if (s.len == 0) return false;
     if (s[0] == '[') {
         const close = std.mem.findScalar(u8, s, ']') orelse return false;
+        // A quoted ']' does not end a label in ffmpeg.
+        if (std.mem.findScalar(u8, s[0..close], '\'') != null) return false;
         s = std.mem.trim(u8, s[close + 1 ..], " \t");
         if (s.len == 0) return false;
     }
     var name_end: usize = 0;
     while (name_end < s.len and (std.ascii.isAlphanumeric(s[name_end]) or s[name_end] == '_')) name_end += 1;
     if (name_end == 0) return false;
+    // A quote here would continue the name in ffmpeg.
+    if (name_end < s.len and std.mem.findScalar(u8, "=@[ \t", s[name_end]) == null) return false;
     const name = s[0..name_end];
     for (allowed) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -1605,6 +1589,20 @@ test "timelapse frame names, encoder arguments and filters reject malformed inpu
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf sendcmd=f=cmds")));
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf scale=640:480;movie=evil")));
     try validateExtraArguments(try extraArguments(a, "-vf scale=640:480,fps=fps=24,eq=brightness=0.1"));
+    try validateExtraArguments(try extraArguments(a, "-vf \"[in]rotate='if(gt(t,1),0,1)',hflip[out]\""));
+    // ffmpeg splits filters at commas inside parentheses, reads a quoted ']'
+    // as label text and joins quoted text to a filter name.
+    for ([_][]const u8{
+        "trim[(];[(]nullsink;movie=secret.mp4,scale[)];[)]null",
+        "scale=(1,movie=secret.mp4)",
+        "scale[']scale:'];[']scale:']drawtext=textfile=secret",
+        "null'sink'",
+        "scale=640:480,",
+        "scale='640",
+    }) |filter| {
+        try std.testing.expect(unsafeFilterValue(filter));
+        try std.testing.expectError(error.InvalidParams, validateExtraArguments(&.{ "-vf", filter }));
+    }
     // A dangling value option would consume the renderer's own `-f mp4`.
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-metadata")));
     try std.testing.expectError(error.InvalidParams, validateExtraArguments(try extraArguments(a, "-vf")));
@@ -1628,6 +1626,34 @@ test "fuzz timelapse settings, archive names and argument parsing remain bounded
             try std.testing.expect(std.unicode.utf8ValidateSlice(escaped));
         }
     }.check, .{});
+}
+
+test "fuzz timelapse filters: an accepted graph names only allowed filters" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            const parts = [_][]const u8{ "scale", "movie", "null", "=1", "(", ")", "[", "]", "'", ",", ";", " ", "\\", "@a" };
+            var buf: [128]u8 = undefined;
+            var graph: std.Io.Writer = .fixed(&buf);
+            for (0..smith.valueRangeAtMostWithHash(u8, 0, 16, 0)) |_|
+                try graph.writeAll(parts[smith.valueRangeAtMostWithHash(u8, 0, parts.len - 1, 1)]);
+            const text = graph.buffered();
+            if (unsafeFilterValue(text)) return;
+            // Outside quotes and labels every filter starts a segment, so
+            // removing both must leave only allowed names.
+            var quoted = false;
+            var label = false;
+            var plain_buf: [128]u8 = undefined;
+            var plain: std.Io.Writer = .fixed(&plain_buf);
+            for (text) |c| {
+                if (c == '\'') quoted = !quoted else if (quoted) continue else if (c == '[') label = true else if (c == ']') label = false else if (!label) try plain.writeByte(c);
+            }
+            var filters = std.mem.splitAny(u8, plain.buffered(), ",;");
+            while (filters.next()) |filter| {
+                const name = std.mem.trim(u8, filter, " ");
+                try std.testing.expect(std.mem.startsWith(u8, name, "scale") or std.mem.startsWith(u8, name, "null"));
+            }
+        }
+    }.run, .{});
 }
 
 test "fuzz timelapse handlers: arbitrary params never crash or publish invalid settings" {
