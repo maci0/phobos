@@ -465,29 +465,30 @@ pub const Observer = struct {
         return .{ .deadline = .{ .raw = .fromNanoseconds(@as(i96, deadline) * std.time.ns_per_ms), .clock = .awake } };
     }
 
-    /// One batch failed. A queue overflow lost events, so rebuild every
-    /// watch tree; any other batch error (malformed record, allocation
-    /// failure, host notify error) drops only that batch. The worker keeps
-    /// watching either way: dying here would silently stop every later
-    /// filelist update until restart.
+    /// One batch failed. A malformed record drops only that batch. After any
+    /// other error events are lost and pending changes may wait for a close
+    /// that was already read, so rebuild every watch tree and have clients
+    /// refresh the roots.
     fn recoverBatch(self: *Observer, err: anyerror) void {
         if (err == error.Canceled) return;
-        if (err == error.ObserverOverflow) {
-            std.log.warn("file observer event queue overflow; rebuilding watches", .{});
-            if (self.host.bus(self.host.ctx)) |bus| {
-                bus.core.run(self.io, Observer.rescanAll, .{self});
-            } else {
-                self.rescanAll();
-            }
-            return;
+        if (err == error.InvalidEvent) return std.log.warn("file observer batch dropped: {s}", .{@errorName(err)});
+        std.log.warn("file observer lost events ({s}); rebuilding watches", .{@errorName(err)});
+        if (self.host.bus(self.host.ctx)) |bus| {
+            bus.core.run(self.io, Observer.rescanAll, .{self});
+        } else {
+            self.rescanAll();
         }
-        std.log.warn("file observer batch dropped: {s}", .{@errorName(err)});
     }
 
+    /// An active observer replaces the API's own notifications, so incomplete
+    /// watches must not stay active.
     fn rescanAll(self: *Observer) void {
         for (0..self.host.root_count(self.host.ctx)) |index| {
-            self.updateRoot(index) catch |err|
-                std.log.warn("file observer rescan of root {d} failed: {s}", .{ index, @errorName(err) });
+            self.updateRoot(index) catch |err| {
+                self.active.store(false, .release);
+                std.log.warn("file observer stopped, only API changes are reported: rescan of root {d} failed: {s}", .{ index, @errorName(err) });
+                return;
+            };
         }
     }
 
@@ -670,4 +671,22 @@ test "file observer: overflow batch rebuilds watches instead of stopping" {
     try testing.expect(observer.watch_count > watches_before);
     observer.recoverBatch(error.Canceled);
     try testing.expect(observer.watch_count > watches_before);
+
+    // Files whose close event was in a dropped batch must not stay pending.
+    observer.active.store(true, .release);
+    for (0..max_pending) |index| {
+        var name: [32]u8 = undefined;
+        try observer.queue(.create_file, 0, try std.mem.print(&name, "file-{d}", .{index}), false, null);
+    }
+    observer.recoverBatch(error.ObserverPendingLimit);
+    try testing.expectEqual(@as(usize, 0), observer.pending_count);
+    try testing.expect(observer.active.load(.acquire));
+
+    // Too many directories: stop, so that API notifications resume.
+    for (0..max_watches) |index| {
+        var name: [32]u8 = undefined;
+        try tmp.dir.createDirPath(io, try std.mem.print(&name, "root/dir-{d}", .{index}));
+    }
+    observer.recoverBatch(error.ObserverWatchLimit);
+    try testing.expect(!observer.active.load(.acquire));
 }

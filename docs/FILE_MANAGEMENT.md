@@ -81,10 +81,12 @@ The daemon starts native inotify observation by default. Set
 creates, writes, renames and deletes emit file-list changes and invalidate
 metadata. Writes and atomic replacements coalesce before notification; `.thumbs`,
 `.git` and configured excludes do not produce events. Watch state is bounded to
-512 directories, 128 pending changes and 128 KiB of names. Overflow, exhausted
-capacity or an externally replaced root stops observation with a warning until
-restart; API mutation notifications then resume. Shutdown cancels and joins
-the observer before freeing roots or connection state.
+512 directories, 128 pending changes and 128 KiB of names. After a queue
+overflow, a full pending table or an externally replaced root, the watches are
+rebuilt and clients get `root_update`. When that fails, for example with more
+than 512 directories, observation stops with a warning until restart and API
+mutation notifications resume. Shutdown cancels and joins the observer before
+freeing roots or connection state.
 
 Inotify requires a kernel built with `CONFIG_INOTIFY_USER`. On kernels without
 it, select `none`; selecting `inotify` fails startup with `ObserverUnavailable`.
