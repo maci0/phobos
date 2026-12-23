@@ -4,9 +4,11 @@ Service operations use the configured provider and its discovered allow-list.
 `machine.reboot` and `machine.shutdown` remain no-ops.
 
 The daemon calls `MachineCtx.startServicePolling` after runtime I/O is wired.
-The existing proc-stat worker polls systemd and supervisord every two ticks,
-invalidates cached system information on a change, and emits
-`notify_service_state_changed` with one service object in the params array.
+While a WebSocket client is connected, the proc-stat worker polls systemd and
+supervisord every two ticks, invalidates cached system information on a change,
+and emits `notify_service_state_changed` with one service object in the params
+array. Without a client it runs no provider command and drops the cached system
+information, so the next request queries the provider.
 Tests call `pollServices` synchronously with an injected command runner.
 
 `MachineCtx.serviceAction` acquires Core for callers outside the dispatcher.

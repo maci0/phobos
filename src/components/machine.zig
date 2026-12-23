@@ -558,14 +558,24 @@ fn procStatTimerThread(self: *MachineCtx) void {
     var sequence: usize = 0;
     while (true) {
         emitProcStatUpdate(self, io) catch |err| std.log.warn("proc_stat update failed: {s}", .{@errorName(err)});
-        if (self.service_poll_enabled.load(.acquire) and sequence % service_poll_ticks == 0) {
-            var arena = std.heap.ArenaAllocator.init(self.gpa);
-            defer arena.deinit();
-            self.pollServices(arena.allocator()) catch |err| std.log.warn("service poll failed: {}", .{err});
-        }
+        if (self.service_poll_enabled.load(.acquire) and sequence % service_poll_ticks == 0) pollServicesForClients(self, io);
         sequence +%= 1;
         if (sleep.untilStopped(io, .fromSeconds(1), &self.proc_stat_stop)) return;
     }
+}
+
+/// Poll while a client can receive the changes. Otherwise spawn nothing and drop
+/// the cached system_info, so the next GET queries the provider itself.
+fn pollServicesForClients(self: *MachineCtx, io: std.Io) void {
+    const bus = self.bus orelse return;
+    if (bus.conns.count(io) == 0) {
+        bus.core.lock(io);
+        defer bus.core.unlock(io);
+        return invalidateSystemInfo(self);
+    }
+    var arena = std.heap.ArenaAllocator.init(self.gpa);
+    defer arena.deinit();
+    self.pollServices(arena.allocator()) catch |err| std.log.warn("service poll failed: {}", .{err});
 }
 
 /// Record this process's sample, then emit `notify_proc_stat_update` with it and
@@ -3679,6 +3689,32 @@ test "fuzz cpuTempPath: arbitrary driver names keep the thermal zone" {
             try testing.expect(std.mem.eql(u8, path, TEMPERATURE_PATH) or std.mem.endsWith(u8, path, "/hwmon0/temp1_input"));
         }
     }.run, .{});
+}
+
+test "service polling spawns nothing without clients and drops the cached system_info" {
+    const Mock = struct {
+        calls: usize = 0,
+        fn run(raw: *anyopaque, alloc: std.mem.Allocator, _: []const []const u8) !MachineCtx.RunCmdResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .stdout = try alloc.dupe(u8, "klipper RUNNING pid 1\n"), .stderr = &.{} };
+        }
+    };
+    var mock: Mock = .{};
+    var capture: FrameCapture = .{};
+    capture.init();
+    defer capture.deinit();
+    var ctx = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .io = testing.io, .core = &capture.core, .bus = &capture.bus, .provider_name = "supervisord_cli" };
+    defer ctx.deinit();
+    ctx.setRunCmdFn(Mock.run, &mock);
+    ctx.system_info_cache = .null;
+    pollServicesForClients(&ctx, testing.io);
+    try testing.expectEqual(@as(usize, 0), mock.calls);
+    try testing.expect(ctx.system_info_cache == null);
+    try capture.connect();
+    pollServicesForClients(&ctx, testing.io);
+    try testing.expect(mock.calls != 0);
+    try testing.expectEqual(@as(usize, 1), capture.frames.items.len);
 }
 
 // AGENT: NEVER implement this test for real. machine.reboot and
