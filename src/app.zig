@@ -1392,7 +1392,7 @@ pub const App = struct {
         self.notifier_ctx.deinit(self.alloc);
         try self.applyNamedSections(cfg);
         self.history_ctx.restoreAuxTotals() catch |err|
-            std.log.warn("history auxiliary totals start at zero: {}", .{err});
+            std.log.warn("history auxiliary totals not read yet: {}", .{err});
 
         if (cfg.hasSection("timelapse")) {
             self.timelapse_ctx.webcams = self.webcam_ctx;
