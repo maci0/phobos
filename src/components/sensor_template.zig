@@ -16,6 +16,7 @@
 //! arena-scoped per render; a template keeps only its source and statement tree.
 
 const std = @import("std");
+const confighelper = @import("../config/confighelper.zig");
 const jv = @import("../json/value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const rounding = @import("../util/rounding.zig");
@@ -1120,6 +1121,7 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         const nd: i64 = if (arg) |a| toInt(a) orelse return error.EvalError else 0;
         const method: []const u8 = if (arg2) |m| try toString(arena, m) else "common";
         if (std.mem.eql(u8, method, "common")) {
+            if (v == .integer and nd >= 0) return v;
             const rounded = rounding.roundHalfEven(f, nd);
             // Python round(int, nd) stays int; round(float, nd) stays float.
             if (v == .integer) {
@@ -1580,24 +1582,26 @@ fn toNumber(v: Value) RenderError!Value {
     };
 }
 
-/// ASCII spelling of a trimmed numeric string for `std.fmt` parsers:
-/// Unicode decimal digits (Arabic-Indic, fullwidth, ...) become ASCII and
-/// Python `_` separators are dropped. Plain ASCII passes through (no
-/// buffer copy when nothing changed). Jinja `|int`/`|float` on a sensor
-/// payload uses Python `int()`/`float()`, which accept Nd digits; an
-/// ASCII-only parse silently yielded the filter default 0.
-fn parseNumericString(s: []const u8) []const u8 {
+/// ASCII spelling of a trimmed numeric string for `std.fmt` parsers, held in
+/// `buf` when it differs from the text: Unicode decimal digits (Arabic-Indic,
+/// fullwidth, ...) become ASCII and Python `_` separators are dropped. Null for
+/// the hex floats and misplaced separators that `std.fmt` accepts and Python's
+/// `int()`/`float()` refuse.
+fn numericText(s: []const u8, buf: *[256]u8) ?[]const u8 {
     const t = unicode_case.trim(s);
-    var buf_storage: [256]u8 = undefined;
-    if (t.len > buf_storage.len) return t;
-    return unicode_case.asciiDigits(t, &buf_storage) orelse t;
+    if (confighelper.isHexFloat(t) or !confighelper.validSeparators(t)) return null;
+    if (t.len > buf.len) return t;
+    return unicode_case.asciiDigits(t, buf) orelse t;
 }
 
 fn toFloat(v: Value) ?f64 {
     return switch (v) {
         .float => |f| f,
         .integer => |i| @floatFromInt(i),
-        .number_string, .string => |s| std.fmt.parseFloat(f64, parseNumericString(s)) catch null,
+        .number_string, .string => |s| {
+            var buf: [256]u8 = undefined;
+            return std.fmt.parseFloat(f64, numericText(s, &buf) orelse return null) catch null;
+        },
         .bool => |b| if (b) 1.0 else 0.0,
         else => null,
     };
@@ -1607,9 +1611,11 @@ fn toInt(v: Value) ?i64 {
     return switch (v) {
         .integer => |i| i,
         .float => |f| jv.floatToInt(f),
-        .number_string, .string => |s| std.fmt.parseInt(i64, parseNumericString(s), 10) catch blk: {
-            const f = std.fmt.parseFloat(f64, parseNumericString(s)) catch break :blk null;
-            break :blk jv.floatToInt(f);
+        .number_string, .string => |s| {
+            var buf: [256]u8 = undefined;
+            const text = numericText(s, &buf) orelse return null;
+            return std.fmt.parseInt(i64, text, 10) catch
+                jv.floatToInt(std.fmt.parseFloat(f64, text) catch return null);
         },
         .bool => |b| if (b) 1 else 0,
         else => null,
@@ -2213,6 +2219,8 @@ test "filters: replace, length, join, round, default, capitalize, comment" {
     try testing.expectEqualStrings("Hello", try renderTextForTest(a, "{ s|capitalize }", &.{.{ "s", .{ .string = "hello" } }}));
     // Jinja round preserves int type; abs rejects strings.
     try testing.expectEqualStrings("2", try renderTextForTest(a, "{ 2|round }", &.{}));
+    // An integer above 2^53 does not survive a trip through f64.
+    try testing.expectEqualStrings("9007199254740993", try renderTextForTest(a, "{ 9007199254740993|round }", &.{}));
     try testing.expectEqualStrings("120", try renderTextForTest(a, "{ 123|round(-1) }", &.{}));
     try testing.expectError(error.EvalError, renderTextForTest(a, "{ s|abs }", &.{.{ "s", .{ .string = "-5" } }}));
     // Jinja trim(chars) strips those code points; join/list over strings
@@ -2262,6 +2270,40 @@ test "filters: upper, lower, title, length, first and last handle non-ASCII" {
     // parsing returned the 0 default for e.g. an Arabic-Indic payload.
     try testing.expectEqualStrings("123", try renderTextForTest(a, "{ s|int }", &.{.{ "s", .{ .string = "\u{661}\u{662}\u{663}" } }}));
     try testing.expectEqualStrings("1.5", try renderTextForTest(a, "{ s|float }", &.{.{ "s", .{ .string = "\u{ff11}.5" } }}));
+    // `std.fmt` reads both of these; Python refuses them and Jinja falls back.
+    for ([_][]const u8{ "0x10", "1__0", "_1", "1_" }) |bad| {
+        try testing.expectEqualStrings("0 0.0", try renderTextForTest(a, "{ s|int } { s|float }", &.{.{ "s", .{ .string = bad } }}));
+    }
+    try testing.expectEqualStrings("1000 1000.5", try renderTextForTest(a, "{ i|int } { f|float }", &.{ .{ "i", .{ .string = "1_000" } }, .{ "f", .{ .string = "1_000.5" } } }));
+}
+
+test "numericText keeps a rewritten number in the caller's buffer" {
+    var buf: [256]u8 = undefined;
+    const text = numericText(" 1_\u{662}\u{663} ", &buf).?;
+    try testing.expectEqualStrings("123", text);
+    try testing.expectEqual(@intFromPtr(&buf), @intFromPtr(text.ptr));
+    try testing.expectEqual(null, numericText("0x1p4", &buf));
+    const long: [buf.len + 1]u8 = @splat('1');
+    try testing.expectEqualStrings(&long, numericText(&long, &buf).?);
+}
+
+test "fuzz numericText returns a trimmed ASCII spelling no longer than its input" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const pieces = [_][]const u8{ "0", "7", "_", ".", "-", "e", "x", " ", "\u{661}", "\u{ff11}", "\xff", "a" };
+            var picks: [300]u8 = undefined;
+            smith.bytesWithHash(&picks, 0);
+            var input: std.ArrayList(u8) = .empty;
+            defer input.deinit(testing.allocator);
+            for (picks[0..smith.valueRangeAtMostWithHash(u16, 0, picks.len, 1)]) |pick| {
+                try input.appendSlice(testing.allocator, pieces[pick % pieces.len]);
+            }
+            var buf: [256]u8 = undefined;
+            if (numericText(input.items, &buf)) |text| try testing.expect(text.len <= input.items.len);
+            _ = toFloat(.{ .string = input.items });
+            _ = toInt(.{ .string = input.items });
+        }
+    }.run, .{});
 }
 
 test "template whitespace: newlines and Unicode spaces separate tokens like Jinja" {
