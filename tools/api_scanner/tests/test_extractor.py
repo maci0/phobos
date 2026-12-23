@@ -78,6 +78,20 @@ def test_multi_verb_endpoint_prefixes_methods():
         "server.history.get_job", "server.history.delete_job"]
 
 
+def test_string_escapes_decode_to_their_characters():
+    src = r"""
+class C:
+    def __init__(self):
+        self.server.register_endpoint(
+            "/a\x62/\u00e9\u2014\N{BULLET}/z", RequestType.GET, self.cb)
+        self.server.register_endpoint(r"/a\d", RequestType.GET, self.cb)
+        self.server.register_endpoint(f"{p}/\x63", RequestType.GET, self.cb)
+"""
+    v = extract_from_source(src, "server.py", "")
+    assert [e.path for e in v.endpoints] == [
+        "/ab/\u00e9\u2014\u2022/z", "/a\\d", "/c"]
+
+
 def test_legacy_string_list_verbs_match_moonraker_flags():
     e = _one_endpoint(
         "self.server.register_endpoint('/machine/timelapse/settings', "

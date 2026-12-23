@@ -145,20 +145,15 @@ def _decode_string(node: ts.Node) -> str | None:
     """Return the Python value of a ``string`` node, or None if it is not a
     plain ``str`` literal (bytes prefix, or a value we cannot reduce).
 
-    tree-sitter splits literal runs (``string_content``) from escapes
-    (``escape_sequence``), so the literal text is taken verbatim and only the
-    escape tokens are decoded.  A raw (``r``) prefix keeps escapes literal.
+    A raw (``r``) prefix keeps escapes literal.
     """
     prefix = ""
     out = ""
     for child in node.children:
         if child.type == "string_start":
             prefix = _text(child).rstrip("'\"").lower()
-            out = ""
         elif child.type == "string_content":
-            out += _text(child)
-        elif child.type == "escape_sequence":
-            out += _text(child) if "r" in prefix else _unescape(_text(child))
+            out += _text(child) if "r" in prefix else _content_text(child)
         elif child.type == "interpolation":
             # An f-string with a substitution is not a plain literal.
             return None
@@ -167,16 +162,27 @@ def _decode_string(node: ts.Node) -> str | None:
     return out
 
 
+def _content_text(node: ts.Node) -> str:
+    """Text of a ``string_content`` node with its escape children decoded."""
+    raw = node.text
+    assert raw is not None
+    out = ""
+    pos = 0
+    for child in node.children:
+        if child.type == "escape_sequence":
+            start = child.start_byte - node.start_byte
+            out += raw[pos:start].decode("utf-8") + _unescape(_text(child))
+            pos = child.end_byte - node.start_byte
+    return out + raw[pos:].decode("utf-8")
+
+
 def _unescape(escape: str) -> str:
     """Decode a single ``escape_sequence`` token (e.g. ``\\n``) the way the
-    parser would, without depending on ``ast``.  Non-ASCII codepoints survive
-    intact; an unrecognised escape is left verbatim."""
+    parser would, without depending on ``ast``.  An unrecognised escape is
+    left verbatim."""
     try:
-        return (escape.encode("utf-8")
-                      .decode("unicode_escape")
-                      .encode("latin-1", "backslashreplace")
-                      .decode("utf-8", "replace"))
-    except (UnicodeDecodeError, ValueError):
+        return escape.encode("ascii").decode("unicode_escape")
+    except UnicodeError:
         return escape
 
 
@@ -217,9 +223,7 @@ def _fstring_suffix(node: ts.Node) -> str:
     suffix = ""
     for child in node.children:
         if child.type == "string_content":
-            suffix += _text(child)
-        elif child.type == "escape_sequence":
-            suffix += _unescape(_text(child))
+            suffix += _content_text(child)
         elif child.type == "interpolation":
             suffix = ""  # a substitution resets the literal run
     return suffix or DYNAMIC
