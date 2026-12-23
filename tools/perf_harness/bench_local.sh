@@ -75,14 +75,8 @@ SERVER_PID=$PERF_CHILD_PID
 run_server 'phobos (ReleaseFast)'
 stop_child "$SERVER_PID"
 
-# Run Moonraker with its own pinned interpreter directly, not `uv run`:
-# without --locked/--with-file, bare `uv run` resolves/syncs whatever
-# pyproject/uv.lock it finds (or a default env) with no hash guarantee and
-# may write into the project .venv. MOONRAKER_PYTHON is documented as
-# "an existing Moonraker environment"; use it as-is (like capture.py
-# does for its pinned --with, but here the env is the operator's pinned
-# checkout, so no resolver runs at all). --offline only guarded one
-# resolution path while the cwd project file still drove the other.
+# Run Moonraker with its own interpreter, not `uv run`, which would resolve
+# this project's environment instead. conformance/capture.py does the same.
 start_child env PYTHONPATH=vendor/moonraker "$MOONRAKER_PYTHON" -m moonraker -d "$PERF_ROOT/$PERF_RUN/moonraker" -u "$PERF_RUN/m.sock" > "$PERF_RUN/moonraker.log" 2>&1
 SERVER_PID=$PERF_CHILD_PID
 run_server 'Moonraker'

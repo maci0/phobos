@@ -143,13 +143,8 @@ def format_summary(report: dict[str, Any]) -> str:
 def format_missing(report: dict[str, Any]) -> str:
     """Multi-line MISSING section."""
     lines: list[str] = []
-    for category, key in (
-        ("endpoints", "endpoints"),
-        ("jsonrpc_methods", "jsonrpc_methods"),
-        ("notifications", "notifications"),
-        ("router_routes", "router_routes"),
-    ):
-        missing = report[key]["missing"]
+    for category in ("endpoints", "jsonrpc_methods", "notifications", "router_routes"):
+        missing = report[category]["missing"]
         if missing:
             lines.append(f"\nMISSING {category} ({len(missing)}):")
             lines.extend(f"  - {item}" for item in missing)
