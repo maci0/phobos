@@ -387,8 +387,8 @@ pub const FileCtx = struct {
     }
 
     /// Call `function` with Core released, for work that takes long on a large
-    /// file or directory. Call under Core. `function` must not read `roots`:
-    /// the App replaces them under Core.
+    /// file or directory. Call under Core. A `Root` it uses stays valid: the App
+    /// frees published roots only at shutdown.
     fn outsideCore(self: *const FileCtx, io: std.Io, comptime function: anytype, args: anytype) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
         if (self.bus) |bus| bus.core.unlock(io);
         defer if (self.bus) |bus| bus.core.lock(io);
@@ -1640,29 +1640,25 @@ fn thumbnailsJson(io: std.Io, alloc: std.mem.Allocator, gcode: Resolved, thumbna
     var thumbs: std.json.Array = try .initCapacity(alloc, thumbnails.len);
     if (!gcode.root.full_access) return .{ .array = thumbs };
     for (thumbnails) |t| {
-        // Inner block: `defer` at loop-body level runs only at function
-        // exit, holding one fd per thumbnail until thumbnailsJson returns.
-        {
-            if (t.width <= 0 or t.height <= 0) continue;
-            const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
-            const image = try alloc.alloc(u8, size);
-            std.base64.standard.Decoder.decode(image, t.data) catch continue;
-            const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.{s}", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height, t.extension });
-            const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
-            storeThumbnail(io, alloc, .{ .root = gcode.root, .rel = image_rel, .abs = "" }, image) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.Forbidden => return err,
-                else => {
-                    std.log.warn("thumbnail {s} not stored: {s}", .{ image_rel, @errorName(err) });
-                    continue;
-                },
-            };
-            var tobj: std.json.ObjectMap = .empty;
-            try tobj.put(alloc, "width", .{ .integer = t.width });
-            try tobj.put(alloc, "height", .{ .integer = t.height });
-            try tobj.put(alloc, "size", .{ .integer = sizeI64(size) });
-            try tobj.put(alloc, "relative_path", .{ .string = relative_path });
-            thumbs.appendAssumeCapacity(.{ .object = tobj });
-        }
+        if (t.width <= 0 or t.height <= 0) continue;
+        const size = std.base64.standard.Decoder.calcSizeForSlice(t.data) catch continue;
+        const image = try alloc.alloc(u8, size);
+        std.base64.standard.Decoder.decode(image, t.data) catch continue;
+        const relative_path = try alloc.print(".thumbs/{s}-{d}x{d}.{s}", .{ std.Io.Dir.path.stem(gcode.rel), t.width, t.height, t.extension });
+        const image_rel = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(gcode.rel) orelse "", relative_path });
+        storeThumbnail(io, alloc, .{ .root = gcode.root, .rel = image_rel, .abs = "" }, image) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.Forbidden => return err,
+            else => {
+                std.log.warn("thumbnail {s} not stored: {s}", .{ image_rel, @errorName(err) });
+                continue;
+            },
+        };
+        var tobj: std.json.ObjectMap = .empty;
+        try tobj.put(alloc, "width", .{ .integer = t.width });
+        try tobj.put(alloc, "height", .{ .integer = t.height });
+        try tobj.put(alloc, "size", .{ .integer = sizeI64(size) });
+        try tobj.put(alloc, "relative_path", .{ .string = relative_path });
+        thumbs.appendAssumeCapacity(.{ .object = tobj });
     }
     return .{ .array = thumbs };
 }
@@ -1837,21 +1833,11 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const default_dest = try alloc.print("config/collection-{s}{s}{s}-{s}{s}{s}.zip", .{ timestamp[0..4], timestamp[5..7], timestamp[8..10], timestamp[11..13], timestamp[14..16], timestamp[17..19] });
     const dest = (try webreq.optional([]const u8, params, "dest")) orelse default_dest;
 
-    // The App can add roots while Core is released. Keep a stable snapshot;
-    // all source-list and path-resolution allocations die with this operation.
-    var scratch = std.heap.ArenaAllocator.init(ctx.gpa);
-    defer scratch.deinit();
-    const a = scratch.allocator();
-    const roots = try a.alloc(Root, ctx.roots.len);
-    for (ctx.roots, roots) |root, *copy| copy.* = .{ .name = try a.dupe(u8, root.name), .path = try a.dupe(u8, root.path), .full_access = root.full_access };
-    const excludes = try a.alloc([]const u8, ctx.excludes.len);
-    for (ctx.excludes, excludes) |exclude, *copy| copy.* = try a.dupe(u8, exclude);
-    const snapshot: FileCtx = .{ .gpa = ctx.gpa, .roots = roots, .bus = null, .io = io, .excludes = excludes };
-    const destination = try resolveRequestPath(&snapshot, a, dest);
-    if (!destination.root.full_access or archiveReserved(snapshot.excludes, destination)) return error.Forbidden;
+    const destination = try resolveRequestPath(ctx, alloc, dest);
+    if (!destination.root.full_access or archiveReserved(ctx.excludes, destination)) return error.Forbidden;
     if (destination.rel.len == 0) return error.InvalidParams;
     try ctx.checkInUse(destination, false);
-    return ctx.outsideCore(io, createArchive, .{ ctx, &snapshot, destination, requested, store_only, a, alloc }) catch |err| switch (err) {
+    return ctx.outsideCore(io, createArchive, .{ ctx, destination, requested, store_only, alloc }) catch |err| switch (err) {
         error.ArchiveTooLarge => error.InvalidParams,
         else => accessError(err),
     };
@@ -1885,19 +1871,20 @@ const ArchiveSources = struct {
     }
 };
 
-fn createArchive(ctx: *FileCtx, snapshot: *const FileCtx, destination: Resolved, requested: []const []const u8, store_only: bool, scratch: std.mem.Allocator, alloc: std.mem.Allocator) !std.json.Value {
+fn createArchive(ctx: *FileCtx, destination: Resolved, requested: []const []const u8, store_only: bool, alloc: std.mem.Allocator) !std.json.Value {
     const io = try ctx.requireIo();
     try ctx.transfer_mutex.lock(io);
     defer ctx.transfer_mutex.unlock(io);
+    var scratch_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
     var sources: ArchiveSources = .{};
-    defer sources.items.deinit(scratch);
-    defer sources.canonical.deinit(scratch);
     for (requested) |request| {
         var transient = std.heap.ArenaAllocator.init(ctx.gpa);
         defer transient.deinit();
         const a = transient.allocator();
-        const source = try resolveRequestPath(snapshot, a, request);
-        if (archiveReserved(snapshot.excludes, source)) return error.Forbidden;
+        const source = try resolveRequestPath(ctx, a, request);
+        if (archiveReserved(ctx.excludes, source)) return error.Forbidden;
         const info = source.stat(io, a) catch |err| return accessError(err);
         if (info.kind == .file) {
             try sources.append(io, scratch, a, source);
@@ -1925,7 +1912,7 @@ fn createArchive(ctx: *FileCtx, snapshot: *const FileCtx, destination: Resolved,
                 defer child_arena.deinit();
                 const ca = child_arena.allocator();
                 const child = try childResolved(ca, source, entry_name);
-                if (archiveReserved(snapshot.excludes, child)) continue;
+                if (archiveReserved(ctx.excludes, child)) continue;
                 const st = child.stat(io, ca) catch |err| switch (err) {
                     error.NotFound, error.FileNotFound, error.Forbidden, error.AccessDenied, error.PermissionDenied, error.SymLinkLoop => continue,
                     else => return err,
@@ -1965,8 +1952,8 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
     // Printing may have started while compression ran outside Core.
     try ctx.checkInUse(destination, false);
     var item = try buildPathInfo(alloc, try atomic.file.stat(io), destination.root.permissions());
-    try item.object.put(alloc, "path", .{ .string = try alloc.dupe(u8, destination.rel) });
-    try item.object.put(alloc, "root", .{ .string = try alloc.dupe(u8, destination.root.name) });
+    try item.object.put(alloc, "path", .{ .string = destination.rel });
+    try item.object.put(alloc, "root", .{ .string = destination.root.name });
     var notification: std.json.ObjectMap = .empty;
     try notification.put(alloc, "action", .{ .string = "create_file" });
     try notification.put(alloc, "item", item);
