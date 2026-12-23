@@ -220,7 +220,7 @@ pub fn requestWithRetry(gpa: std.mem.Allocator, io: std.Io, method: std.http.Met
 
 /// The keys of a string map in name order; the caller frees the slice only.
 /// Hash order would make side effects depend on insertion history instead
-/// of the seed (DST). Also serves WLED strips.
+/// of the seed (DST). Also serves WLED strips, buttons and TD-1 devices.
 pub fn sortedKeys(alloc: std.mem.Allocator, map: anytype) ![][]const u8 {
     const names = try alloc.alloc([]const u8, map.count());
     var it = map.keyIterator();

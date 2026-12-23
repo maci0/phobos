@@ -1,6 +1,6 @@
 //! GPIO buttons with debounced edge events and bounded action templates.
 const std = @import("std");
-const sort_strings = @import("../util/sort_strings.zig");
+const sortedKeys = @import("power.zig").sortedKeys;
 const gpio = @import("gpio_input.zig");
 const templates = @import("sensor_template.zig");
 const notify = @import("../server/notify.zig");
@@ -192,17 +192,8 @@ pub const ButtonCtx = struct {
     }
 
     pub fn tick(self: *ButtonCtx, now: f64, alloc: std.mem.Allocator) !void {
-        // Sorted by name: hash iteration order would fire same-tick button
-        // templates (and their side effects) in allocation-dependent order.
-        var names = try self.gpa.alloc([]const u8, self.buttons.count());
+        const names = try sortedKeys(self.gpa, self.buttons);
         defer self.gpa.free(names);
-        var it = self.buttons.keyIterator();
-        var i: usize = 0;
-        while (it.next()) |k| {
-            names[i] = k.*;
-            i += 1;
-        }
-        sort_strings.sort(names);
         for (names) |name| {
             const button = self.buttons.get(name).?;
             button.settle(now);

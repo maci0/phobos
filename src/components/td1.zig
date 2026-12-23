@@ -15,7 +15,7 @@
 //! Protocol tests use pseudo-terminals; physical device timing is unverified.
 
 const std = @import("std");
-const sort_strings = @import("../util/sort_strings.zig");
+const sortedKeys = @import("power.zig").sortedKeys;
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
 const serial_mod = @import("serial.zig");
@@ -625,16 +625,9 @@ pub fn handleGetData(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     try out.put(alloc, "status", .{ .string = "ok" });
 
     var devices: std.json.ObjectMap = .empty;
-    // Sorted serials: StringHashMap iteration is hash order, so an
-    // unsorted walk makes response bytes depend on insertion history (DST).
-    var serials: std.ArrayList([]const u8) = .empty;
-    defer serials.deinit(alloc);
-    {
-        var kit = ctx.conns.keyIterator();
-        while (kit.next()) |k| try serials.append(alloc, k.*);
-    }
-    sort_strings.sort(serials.items);
-    for (serials.items) |serial| {
+    const serials = try sortedKeys(alloc, ctx.conns);
+    defer alloc.free(serials);
+    for (serials) |serial| {
         const conn = ctx.conns.getPtr(serial).?;
         if (try conn.getData(alloc)) |dd| {
             try devices.put(alloc, conn.serial_number, .{ .object = dd });
