@@ -306,9 +306,12 @@ pub const HistoryPage = struct { limit: i64, start: i64, ascending: bool };
 /// Result of a VACUUM compact (Moonraker `compact_database`).
 pub const Compaction = struct { previous_size: i64, new_size: i64 };
 
-/// Result of a restore (Moonraker `restore_database`): namespaces whose
-/// rows were replaced, rebuilt from `backup/<filename>` by the caller.
-pub const RestoreInfo = struct { restored_tables: [][]const u8 };
+/// Result of a restore (Moonraker `restore_database`): the backup's tables
+/// and namespaces.
+pub const RestoreInfo = struct {
+    restored_tables: []const []const u8,
+    restored_namespaces: []const []const u8,
+};
 
 pub const VTable = struct {
     getItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!?json.Value,

@@ -28,7 +28,8 @@
 //!   item    → {"namespace": "ns", "key": "k", "value": <v>}
 //!   compact → {"previous_size": N, "new_size": N}
 //!   backup  → {"filename": ..., "backup_path": ..., "pruned_backups": [...]}
-//!   restore → {"restored_tables": [...], "pruned_backups": [...]}
+//!   restore → {"restored_tables": [...], "restored_namespaces": [...],
+//!              "pre_restore_backup": ..., "pruned_backups": [...]}
 //!
 //! compact/backup/restore run the store backend's native operation
 //! (SQLite VACUUM / online backup API; file-backend JSON archive).
@@ -916,10 +917,13 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const snapshot = try snapshotBeforeRestore(c, alloc);
     const info = (try c.store.restoreDatabase(alloc, src_z)) orelse return error.BackendError;
     const prune = pruneBackupsRetain(c, alloc, snapshot, filename);
-    var arr: std.json.Array = .init(alloc);
-    for (info.restored_tables) |name| try arr.append(.{ .string = name });
+    var tables: std.json.Array = .init(alloc);
+    for (info.restored_tables) |name| try tables.append(.{ .string = name });
+    var namespaces: std.json.Array = .init(alloc);
+    for (info.restored_namespaces) |name| try namespaces.append(.{ .string = name });
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "restored_tables", .{ .array = arr });
+    try obj.put(alloc, "restored_tables", .{ .array = tables });
+    try obj.put(alloc, "restored_namespaces", .{ .array = namespaces });
     try obj.put(alloc, "pre_restore_backup", .{ .string = snapshot });
     var pruned_arr: std.json.Array = .init(alloc);
     for (prune.pruned) |name| try pruned_arr.append(.{ .string = try alloc.dupe(u8, name) });
@@ -1431,7 +1435,8 @@ test "handleBackup/handleRestore: round trip via sqlite backup file + list" {
     try testing.expectEqual(@as(usize, 1), listed.object.get("backups").?.array.items.len);
     _ = try sqlite.deleteItem(a, "moonraker", "k1");
     const rs = try handleRestore(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\"}"), a);
-    try testing.expectEqual(@as(usize, 1), rs.object.get("restored_tables").?.array.items.len);
+    try testing.expectEqualStrings("namespace_store", rs.object.get("restored_tables").?.array.items[0].string);
+    try testing.expectEqualStrings("moonraker", rs.object.get("restored_namespaces").?.array.items[0].string);
     try testing.expectEqual(@as(i64, 42), (try sqlite.getItem(a, "moonraker", "k1")).?.integer);
     // Restore is undoable: it snapshots current state first and names it.
     const pre = rs.object.get("pre_restore_backup").?;

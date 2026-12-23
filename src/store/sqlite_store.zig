@@ -1341,9 +1341,14 @@ pub const SqliteStore = struct {
                 try self.execSql("DELETE FROM job_totals;");
             }
         }
+        var tables: std.ArrayList([]const u8) = .empty;
+        try tables.append(arena, "namespace_store");
+        for (legacy_tables) |table| {
+            if (try self.hasTableIn("backup", table.name)) try tables.append(arena, table.name);
+        }
+        const namespaces = try restored.toOwnedSlice(arena);
         try self.execSql("COMMIT;");
-        const tables = try restored.toOwnedSlice(arena);
-        return .{ .restored_tables = tables };
+        return .{ .restored_tables = try tables.toOwnedSlice(arena), .restored_namespaces = namespaces };
     }
 
     /// `INSERT INTO <table>(common...) SELECT common... FROM backup.<table>`,
@@ -3382,7 +3387,9 @@ test "SqliteStore restore validates the attached backup, not the live schema" {
     }
     const info = try live.restoreDatabase(a, try a.dupeSentinel(u8, src_path, 0));
     try testing.expectEqual(@as(usize, 1), info.restored_tables.len);
-    try testing.expectEqualStrings("demo", info.restored_tables[0]);
+    try testing.expectEqualStrings("namespace_store", info.restored_tables[0]);
+    try testing.expectEqual(@as(usize, 1), info.restored_namespaces.len);
+    try testing.expectEqualStrings("demo", info.restored_namespaces[0]);
     try testing.expectEqual(@as(i64, 113), (try live.getItem(a, "demo", "k")).?.integer);
 }
 

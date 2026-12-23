@@ -418,7 +418,9 @@ pub const FileStore = struct {
         }
         // Deletions above must survive power loss too.
         if (self.path.len > 0) dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
-        return .{ .restored_tables = try restored_names.toOwnedSlice(arena) };
+        // The file backend's namespaces stand for the one SQL table.
+        const tables = try arena.dupe([]const u8, &.{"namespace_store"});
+        return .{ .restored_tables = tables, .restored_namespaces = try restored_names.toOwnedSlice(arena) };
     }
 
     // --- DataStore vtable adapter -----------------------------------------
@@ -606,7 +608,8 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     try fs.insertItem(a, "keep", "k", .{ .integer = 9 });
     try fs.insertItem(a, "extra", "k", .{ .integer = 3 });
     const info = try fs.restoreDatabase(a, dest_z);
-    try testing.expectEqual(@as(usize, 2), info.restored_tables.len);
+    try testing.expectEqual(@as(usize, 1), info.restored_tables.len);
+    try testing.expectEqual(@as(usize, 2), info.restored_namespaces.len);
     try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
     try testing.expect((try fs.getItem(a, "extra", "k")) == null);
     try testing.expectEqual(@as(usize, 0), (try fs.getNamespace(a, "extra")).object.count());
@@ -795,7 +798,7 @@ test "fuzz FileStore restore: mutated archives never crash or mutate on error" {
             try fs.insertItem(a, "keep", "k", .{ .integer = 99 });
             try fs.insertItem(a, "extra", "k", .{ .integer = 3 });
             if (fs.restoreDatabase(a, src_z)) |info| {
-                for (info.restored_tables) |ns| {
+                for (info.restored_namespaces) |ns| {
                     const ns_z = try a.dupeSentinel(u8, ns, 0);
                     _ = try fs.getNamespace(a, ns_z);
                 }
