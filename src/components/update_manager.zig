@@ -3139,6 +3139,33 @@ fn expectOnlyString(arr: std.json.Value, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, arr.array.items[0].string);
 }
 
+test "a git command that is canceled or times out leaves no index.lock" {
+    for ([_]bool{ true, false }) |cancel| {
+        var repo = try TestRepo.init();
+        defer repo.deinit();
+        try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitattributes", .data = "*.txt filter=slow\n" });
+        try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "a\n" });
+        try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "add", "." }, null));
+        try testCommit(repo.path, "filtered");
+        // Git holds the lock while the filter writes the file.
+        try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "config", "filter.slow.smudge", "sleep 30" }, null));
+        try repo.tmp.dir.deleteFile(testing.io, "a.txt");
+
+        var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var reset = try io.concurrent(gitRun, .{ io, std.heap.smp_allocator, repo.path, &.{ "reset", "--hard" }, @as(i64, if (cancel) 60 else 3), null });
+        var tries: usize = 0;
+        const locked = while (tries < 1000) : (tries += 1) {
+            if (repo.tmp.dir.access(testing.io, ".git/index.lock", .{})) |_| break true else |_| {}
+            try testing.io.sleep(.fromMilliseconds(2), .awake);
+        } else false;
+        try testing.expectError(if (cancel) error.Canceled else error.Timeout, if (cancel) reset.cancel(io) else reset.await(io));
+        try testing.expect(locked);
+        try testing.expectError(error.FileNotFound, repo.tmp.dir.access(testing.io, ".git/index.lock", .{}));
+    }
+}
+
 test "appendPyListItem matches Python repr for quoted and control names" {
     const cases = [_]struct { name: []const u8, want: []const u8 }{
         .{ .name = "simple.py", .want = "'simple.py'" },

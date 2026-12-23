@@ -50,6 +50,8 @@ data cannot be consumed into a discarded temporary buffer.
 `std.process.run` applies its timeout while draining output, then waits for the
 child without a deadline. `util/process.zig` cancels the whole operation at the
 deadline so closing stdout and stderr cannot leave a service or Git command hung.
+On a deadline or a cancellation the command's process group gets SIGTERM and up to
+one second to exit before SIGKILL, so Git removes its lock files.
 Service actions require a discovered unit for systemd and supervisord. Simple
 and none providers accept only fixed allowed names; requests cannot add arbitrary
 service names or script paths.

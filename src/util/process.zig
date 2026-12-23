@@ -1,7 +1,7 @@
 //! Child-process deadlines include termination after the output pipes close.
 //!
 //! Children run in their own process group (`pgid: 0` at spawn). On
-//! timeout or cancellation the whole group is killed, so grandchildren
+//! timeout or cancellation the whole group is ended, so grandchildren
 //! spawned by the child (a shell script's `sleep`, a pipeline stage) are
 //! not orphaned holding the output pipes open. `std.process.run`/`Child.kill` signals only the
 //! direct pid, which leaves those grandchildren behind.
@@ -10,6 +10,11 @@ const builtin = @import("builtin");
 const std = @import("std");
 
 const group_capable = builtin.os.tag != .windows;
+
+/// Time a group gets to clean up after SIGTERM. Git removes its lock files then;
+/// after a SIGKILL they stay and refuse every later command. Below the time the
+/// listener waits for connections at shutdown.
+const term_grace: std.Io.Duration = .fromSeconds(1);
 
 /// Caller owns stdout and stderr. Cancellation kills and reaps the child
 /// (and its process group).
@@ -97,19 +102,39 @@ fn runGroup(alloc: std.mem.Allocator, io: std.Io, options: std.process.RunOption
     };
 }
 
-/// Kill the child's process group without a grace period, then reap via
-/// `child.kill` (no-op if already waited). Best-effort: group
-/// signalling is unavailable on Windows, where `child.kill` alone applies.
+/// End the child's process group and reap the child: SIGTERM, up to `term_grace`
+/// for the group to exit, then SIGKILL. A child that was already waited for gets
+/// no grace; only processes it left behind remain. Uncancelable. Group signalling
+/// is unavailable on Windows, where `child.kill` alone applies.
 /// Exported for callers that spawn directly (e.g. machine's password
 /// check) and must not orphan grandchildren the way a leader-only
 /// `child.kill` would; such callers spawn with `pgid = 0` on Linux.
 pub fn killGroup(io: std.Io, child: *std.process.Child, pid: std.posix.pid_t) void {
-    if (!group_capable) {
-        child.kill(io);
-        return;
+    if (!group_capable) return child.kill(io);
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    // Reaping the leader closes its pipes. A process that writes a message while it
+    // cleans up would then get SIGPIPE, so they stay open until the group has ended.
+    const pipes = [_]?std.Io.File{ child.stdout, child.stderr };
+    child.stdout = null;
+    child.stderr = null;
+    defer for (pipes) |pipe| if (pipe) |file| file.close(io);
+    // The group exists until its leader is reaped.
+    var reaper: ?std.Io.Future(void) = if (child.id != null) io.concurrent(reap, .{ io, child }) catch null else null;
+    if (reaper != null) {
+        std.posix.kill(-pid, .TERM) catch {};
+        const start = std.Io.Clock.Timestamp.now(io, .awake);
+        while (start.untilNow(io).raw.nanoseconds < term_grace.nanoseconds) {
+            std.posix.kill(-pid, @fromBackingInt(@intCast(0))) catch break;
+            io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
     }
     std.posix.kill(-pid, .KILL) catch {};
-    child.kill(io);
+    if (reaper) |*task| task.await(io) else child.kill(io);
+}
+
+fn reap(io: std.Io, child: *std.process.Child) void {
+    _ = child.wait(io) catch {};
 }
 
 test "process deadline includes children that close both output pipes" {
@@ -166,6 +191,45 @@ test "process timeout kills the whole process group, not just the child" {
         std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
     }
     try std.testing.expect(!alive);
+}
+
+test "an ended process group may remove its lock files" {
+    if (!group_capable) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const holder = "trap 'sleep 0.1; echo ending >&2; rm lock; exit 1' TERM; : > lock; while :; do sleep 0.02; done";
+    // The holder leads the group, or outlives a leader that exits at once.
+    for ([_][]const u8{ holder, "sh -c \"" ++ holder ++ "\" & wait" }) |script| for ([_]bool{ false, true }) |cancel| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const options: std.process.RunOptions = .{
+            .argv = &.{ "sh", "-c", script },
+            .cwd = .{ .dir = tmp.dir },
+            .timeout = .{ .duration = .{ .raw = if (cancel) .fromSeconds(30) else .fromMilliseconds(500), .clock = .awake } },
+        };
+        var child = try io.concurrent(run, .{ std.heap.smp_allocator, io, options });
+        if (cancel) {
+            var tries: usize = 0;
+            while (tries < 1000 and std.meta.isError(tmp.dir.access(io, "lock", .{}))) : (tries += 1) try io.sleep(.fromMilliseconds(10), .awake);
+            try std.testing.expectError(error.Canceled, child.cancel(io));
+        } else try std.testing.expectError(error.Timeout, child.await(io));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "lock", .{}));
+    };
+}
+
+test "a process group that ignores SIGTERM is killed after the grace" {
+    if (!group_capable) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Timeout, run(std.testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "trap '' TERM; while :; do sleep 0.02; done" },
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } },
+    }));
+    const elapsed = start.untilNow(io).raw.toMilliseconds();
+    try std.testing.expect(elapsed >= term_grace.toMilliseconds() and elapsed < 10_000);
 }
 
 fn grandchildAlive(pid_path: []const u8) bool {
