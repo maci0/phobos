@@ -411,6 +411,8 @@ fn configPath(ctx: *const AnalysisCtx, alloc: std.mem.Allocator, override: ?[]co
     };
 }
 
+/// Copies into a private workspace that is deleted after the command, so
+/// nothing is synced.
 fn copyOpen(io: Io, source: Io.File, destination: file_manager.Resolved, alloc: std.mem.Allocator) !void {
     const stat = try source.stat(io);
     var parent = try destination.parent(io, alloc, .{ .make_path = true });
@@ -419,7 +421,6 @@ fn copyOpen(io: Io, source: Io.File, destination: file_manager.Resolved, alloc: 
     defer output.deinit(io);
     try copyContents(io, source, output.file);
     try output.replace(io);
-    try parent.sync(io);
 }
 
 fn copyContents(io: Io, source: Io.File, destination: Io.File) !void {
@@ -429,7 +430,6 @@ fn copyContents(io: Io, source: Io.File, destination: Io.File) !void {
     var writer = destination.writer(io, &buffer);
     try reader.interface.streamExact64(&writer.interface, stat.size);
     try writer.flush();
-    try destination.sync(io);
 }
 
 const Workspace = struct {
@@ -634,6 +634,7 @@ fn runFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator
         var pending = try parent.dir.createFileAtomic(io, parent.name, .{ .replace = true, .permissions = before.permissions });
         defer pending.deinit(io);
         try copyContents(io, processed, pending.file);
+        try pending.file.sync(io);
         // Commit under Core so a print cannot start between its check and replace.
         if (ctx.core) |core| core.lock(io);
         defer if (ctx.core) |core| core.unlock(io);
