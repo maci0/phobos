@@ -209,6 +209,8 @@ fn parseNodes(arena: std.mem.Allocator, tl: *TokList, stop: []const []const u8) 
                     if (tl.depth > Ctx.max_depth) return error.ParseError;
                     try nodes.append(arena, try if (std.mem.eql(u8, kw, "if")) parseIf(arena, tl, s) else parseFor(arena, tl, s));
                 } else {
+                    // These words belong to an open block.
+                    for ([_][]const u8{ "elif", "else", "endif", "endfor" }) |word| if (std.mem.eql(u8, kw, word)) return error.ParseError;
                     try nodes.append(arena, .{ .expr_stmt = if (std.mem.eql(u8, kw, "do")) unicode_case.trim(s[2..]) else s });
                 }
             },
@@ -741,7 +743,7 @@ const Parser = struct {
                     if (self.peek() == '(') {
                         const prefix = if (v == .object) v.object.get("__native") else null;
                         const path = if (prefix) |p| if (p == .string) try self.ctx.arena.print("{s}.{s}", .{ p.string, name }) else name else name;
-                        if (prefix == null and v == .object and (std.mem.eql(u8, name, "items") or std.mem.eql(u8, name, "keys") or std.mem.eql(u8, name, "values"))) {
+                        if (self.skip == 0 and prefix == null and v == .object and (std.mem.eql(u8, name, "items") or std.mem.eql(u8, name, "keys") or std.mem.eql(u8, name, "values"))) {
                             self.pos += 1;
                             if (self.peek() != ')') return error.ParseError;
                             self.pos += 1;
@@ -813,7 +815,7 @@ const Parser = struct {
         if (first) |v| try arr.append(if (missing(v)) .null else v);
         while (self.peek() != close) {
             const item = try self.parseExpr();
-            try arr.append(if (missing(item)) .null else item);
+            if (self.skip == 0) try arr.append(if (missing(item)) .null else item);
             try self.endItem(close);
         }
         self.pos += 1;
@@ -1226,11 +1228,10 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         return .{ .string = try joinArray(arena, v, sep) };
     } else if (std.mem.eql(u8, name, "list")) {
         // Jinja list(): arrays pass through, objects list their keys,
-        // strings list their code points, undefined lists empty; other
-        // scalars error (not iterable).
+        // strings list their code points, undefined lists empty; none and
+        // other scalars error (not iterable).
         return switch (v) {
             .array => v,
-            .null => .{ .array = .init(arena) },
             .string, .number_string => |s| blk: {
                 var arr: std.json.Array = .init(arena);
                 var pos: usize = 0;
@@ -2315,6 +2316,9 @@ test "malformed templates error, never crash" {
     try testing.expectError(error.ParseError, renderToMap(a, "{% for %}{% endfor %}", "{}"));
     try testing.expectError(error.ParseError, Template.init(a, "{%%}"));
     try testing.expectError(error.ParseError, Template.init(a, "{%   %}"));
+    for ([_][]const u8{ "{% endif %}", "{% if x %}{% endfor %}{% endif %}", "{% if x %}{% else %}{% elif y %}{% endif %}", "{% for i in x %}{% endif %}{% endfor %}" }) |unbalanced|
+        try testing.expectError(error.ParseError, Template.init(a, unbalanced));
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{ none|list }", &.{}));
     // Operating on undefined errors (member access on the undefined value)...
     try testing.expectError(error.EvalError, renderToMap(a, "{ undefined_var.attr }", "{}"));
     // ...but a bare undefined name renders empty (Jinja undefined), not an error.
