@@ -832,6 +832,7 @@ fn headUnambiguous(head: []const u8) bool {
         if (line.len == 0) break;
         const colon = std.mem.findScalar(u8, line, ':') orelse return false;
         const name = line[0..colon];
+        if (name.len == 0) return false;
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
         if (std.mem.findAny(u8, value, "\r\n\x00") != null) return false;
         for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
@@ -3378,6 +3379,7 @@ test "headUnambiguous: accepts ordinary heads and refuses smuggling shapes" {
         post ++ "X: a\x00b\r\n\r\n",
         "GET /\n HTTP/1.1\r\n\r\n",
         "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET / HTTP/1.1\r\n: nameless\r\n\r\n",
     }) |head| try std.testing.expect(!headUnambiguous(head));
 }
 
