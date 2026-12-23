@@ -296,6 +296,11 @@ const Cli = struct {
     fn schemaFilter(self: *const Cli) []const u8 {
         return self.filter_buf[0..self.filter_len];
     }
+
+    fn appendSchemaFilter(self: *Cli, word: []const u8) error{NoSpaceLeft}!void {
+        const separator = if (self.filter_len == 0) "" else " ";
+        self.filter_len += (try std.mem.print(self.filter_buf[self.filter_len..], "{s}{s}", .{ separator, word })).len;
+    }
 };
 
 const ParseResult = struct {
@@ -324,30 +329,20 @@ const known_bare_words = [_][]const u8{ "--help", "--version", "--dump-api", "--
 /// The nearest known name to `input` (dashes and any `=value` stripped), for
 /// "did you mean" hints: a prefix match, or edit distance at most 2.
 fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
-    var name = input;
-    while (name.len > 0 and name[0] == '-') name = name[1..];
-    if (std.mem.findScalar(u8, name, '=')) |eq| name = name[0..eq];
+    const name = std.mem.sliceTo(std.mem.trimStart(u8, input, "-"), '=');
     if (name.len == 0 or name.len > 32) return null;
     // Flags are lower-case, but `--OUTPUT`/`--HELP` are one case flip from a
     // known flag, not a stranger: match them case-insensitively when the
-    // exact-cased edit distance below would miss entirely.
+    // edit distance below would miss entirely. An exact match is not a near
+    // miss (e.g. `-- --help`): no suggestion. A bare word (`version`) or a
+    // boolean given a value (`--help=x`) does name a known flag in the wrong
+    // form, so suggest its canonical spelling.
     for (candidates) |candidate| {
-        var cand = candidate;
-        while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
-        if (name.len == cand.len and std.ascii.eqlIgnoreCase(name, cand) and !std.mem.eql(u8, name, cand)) return candidate;
-    }
-    // Exact match is not a near miss (e.g. `-- --help`): no suggestion.
-    // A bare word (`version`) or a boolean given a value (`--help=x`) does
-    // name a known flag in the wrong form, so suggest its canonical spelling.
-    for (candidates) |candidate| {
-        var cand0 = candidate;
-        while (cand0.len > 0 and cand0[0] == '-') cand0 = cand0[1..];
-        if (std.mem.eql(u8, name, cand0)) return if (std.mem.eql(u8, input, candidate)) null else candidate;
+        if (std.ascii.eqlIgnoreCase(name, bareName(candidate))) return if (std.mem.eql(u8, input, candidate)) null else candidate;
     }
     for (candidates) |candidate| {
-        var cand = candidate;
-        while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
-        if (name.len >= 3 and (std.mem.startsWith(u8, cand, name) or std.mem.startsWith(u8, name, cand))) return candidate;
+        const known = bareName(candidate);
+        if (name.len >= 3 and (std.mem.startsWith(u8, known, name) or std.mem.startsWith(u8, name, known))) return candidate;
     }
     // Single-character short flags (`-x`) are one edit from every known short
     // flag, so suggesting `-h` for `-x`/`-V` is noise. Only suggest for them
@@ -358,14 +353,11 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
     var best_dist: usize = 3;
     var tied = false;
     for (candidates) |candidate| {
-        var cand = candidate;
-        while (cand.len > 0 and cand[0] == '-') cand = cand[1..];
-        const dist = editDistance(name, cand);
+        const dist = editDistance(name, bareName(candidate));
         if (dist < best_dist) {
             best = candidate;
             best_dist = dist;
             tied = false;
-            if (dist == 0) break;
         } else if (dist == best_dist) {
             tied = true;
         }
@@ -375,25 +367,32 @@ fn suggestName(input: []const u8, candidates: []const []const u8) ?[]const u8 {
     return if (best_dist <= 2 and !tied) best else null;
 }
 
+fn bareName(flag: []const u8) []const u8 {
+    return std.mem.trimStart(u8, flag, "-");
+}
+
 fn isFlagWord(word: []const u8) bool {
     return word.len > 1 and word[0] == '-';
 }
 
 /// Candidates for a mistyped word: short flags for single-dash words,
 /// schema paths under `schema`, bare words against flags plus commands.
-fn bareCandidates(cli: Cli, a: []const u8) []const []const u8 {
-    if (a.len >= 1 and a[0] == '-' and !(a.len >= 2 and a[1] == '-')) return &known_short_flags;
-    if (cli.schema and !(a.len > 0 and a[0] == '-')) return &known_schema_commands;
-    if (!(a.len > 0 and a[0] == '-')) return &known_bare_words;
-    return &known_long_flags;
+fn bareCandidates(cli: *const Cli, a: []const u8) []const []const u8 {
+    if (std.mem.startsWith(u8, a, "--")) return &known_long_flags;
+    if (std.mem.startsWith(u8, a, "-")) return &known_short_flags;
+    return if (cli.schema) &known_schema_commands else &known_bare_words;
+}
+
+fn unsupportedFlag(comptime flag: []const u8, comptime mode: []const u8, subject: []const u8) Failure {
+    return .{ .kind = .usage, .message = flag ++ " is not supported with " ++ mode, .subject = subject };
 }
 
 /// Failure for a word that is not a known flag or (under `schema`) path.
-fn unknownArg(cli: *const Cli, a: []const u8, candidates: []const []const u8) Failure {
+fn unknownArg(cli: *const Cli, a: []const u8) Failure {
     if (cli.schema and a.len == 0) {
         return .{ .kind = .usage, .message = "unknown command path", .subject = a, .hint = "run 'phobos schema' to list commands" };
     }
-    var f: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = a, .suggestion = suggestName(a, candidates) };
+    var f: Failure = .{ .kind = .usage, .message = "unknown argument", .subject = a, .suggestion = suggestName(a, bareCandidates(cli, a)) };
     if (std.mem.eql(u8, a, "serve")) f.hint = "omit 'serve': it is the default command";
     return f;
 }
@@ -426,20 +425,14 @@ fn parseArgs(args: []const []const u8) ParseResult {
     var i: usize = 0;
     args: while (i < args.len) : (i += 1) {
         const a = args[i];
+        if (cli.schema and a.len > 0 and a[0] != '-') {
+            cli.appendSchemaFilter(a) catch {
+                failure = failure orelse .{ .kind = .usage, .message = "command path too long", .subject = a };
+            };
+            continue;
+        }
         if (positional_only) {
-            if (cli.schema and a.len > 0 and a[0] != '-') {
-                const separator: usize = @intFromBool(cli.filter_len != 0);
-                if (cli.filter_len + separator + a.len > max_schema_filter_len) {
-                    failure = failure orelse .{ .kind = .usage, .message = "command path too long", .subject = a };
-                    continue;
-                }
-                if (separator != 0) cli.filter_buf[cli.filter_len] = ' ';
-                @memcpy(cli.filter_buf[cli.filter_len + separator ..][0..a.len], a);
-                cli.filter_len += separator + a.len;
-            } else {
-                const candidates: []const []const u8 = bareCandidates(cli, a);
-                failure = failure orelse unknownArg(&cli, a, candidates);
-            }
+            failure = failure orelse unknownArg(&cli, a);
             continue;
         }
         if (std.mem.eql(u8, a, "--")) {
@@ -452,15 +445,6 @@ fn parseArgs(args: []const []const u8) ParseResult {
             cli.dump_api = true;
         } else if (std.mem.eql(u8, a, "schema") and !cli.schema) {
             cli.schema = true;
-        } else if (cli.schema and a.len > 0 and a[0] != '-') {
-            const separator: usize = @intFromBool(cli.filter_len != 0);
-            if (cli.filter_len + separator + a.len > max_schema_filter_len) {
-                failure = failure orelse .{ .kind = .usage, .message = "command path too long", .subject = a };
-                continue;
-            }
-            if (separator != 0) cli.filter_buf[cli.filter_len] = ' ';
-            @memcpy(cli.filter_buf[cli.filter_len + separator ..][0..a.len], a);
-            cli.filter_len += separator + a.len;
         } else {
             inline for (value_flags) |f| {
                 const inline_value = std.mem.startsWith(u8, a, f.long ++ "=");
@@ -511,8 +495,7 @@ fn parseArgs(args: []const []const u8) ParseResult {
                 }
             }
             // A silently dropped flag would look like it took effect.
-            const candidates: []const []const u8 = bareCandidates(cli, a);
-            failure = failure orelse unknownArg(&cli, a, candidates);
+            failure = failure orelse unknownArg(&cli, a);
         }
     }
     // --dump-api ignores --config by construction; refuse it instead of
@@ -522,27 +505,18 @@ fn parseArgs(args: []const []const u8) ParseResult {
     // nothing (the schema document declares them only for serve, and
     // --data-path also for dump-api).
     if (failure == null and cli.dump_api and cli.config_path != null) {
-        failure = .{ .kind = .usage, .message = "--config is not supported with --dump-api", .subject = cli.config_path };
+        failure = unsupportedFlag("--config", "--dump-api", cli.config_path.?);
     }
-    if (failure == null and (cli.version or cli.schema)) {
-        if (cli.config_path) |path| {
-            failure = if (cli.version)
-                .{ .kind = .usage, .message = "--config is not supported with --version", .subject = path }
-            else
-                .{ .kind = .usage, .message = "--config is not supported with schema", .subject = path };
-        } else if (cli.data_path) |path| {
-            failure = if (cli.version)
-                .{ .kind = .usage, .message = "--data-path is not supported with --version", .subject = path }
-            else
-                .{ .kind = .usage, .message = "--data-path is not supported with schema", .subject = path };
-        } else if (cli.compat_explicit) {
-            // --compat is read only by serve and --dump-api (the schema
-            // declares it as a global for those two); with --version or
-            // schema it would silently do nothing, like --config above.
-            failure = if (cli.version)
-                .{ .kind = .usage, .message = "--compat is not supported with --version", .subject = cli.compatibility.name() }
-            else
-                .{ .kind = .usage, .message = "--compat is not supported with schema", .subject = cli.compatibility.name() };
+    // --compat is read only by serve and --dump-api, as the schema declares.
+    inline for (.{ .{ cli.version, "--version" }, .{ cli.schema, "schema" } }) |mode| {
+        if (failure == null and mode[0]) {
+            if (cli.config_path) |path| {
+                failure = unsupportedFlag("--config", mode[1], path);
+            } else if (cli.data_path) |path| {
+                failure = unsupportedFlag("--data-path", mode[1], path);
+            } else if (cli.compat_explicit) {
+                failure = unsupportedFlag("--compat", mode[1], cli.compatibility.name());
+            }
         }
     }
     // One output mode per invocation: combining two would silently drop one
@@ -655,33 +629,20 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
             try writeJsonString(w, f.message);
             try w.writeAll(",\"hint\":");
             try writeJsonString(w, f.hint);
-            if (f.subject != null or f.cause != null or f.suggestion != null or f.conflicts_with != null) {
-                try w.writeAll(",\"details\":{");
-                var first = true;
-                if (f.subject) |subject| {
-                    try w.writeAll("\"subject\":");
-                    try writeJsonString(w, subject);
-                    first = false;
-                }
-                if (f.cause) |cause| {
-                    if (!first) try w.writeByte(',');
-                    try w.writeAll("\"cause\":");
-                    try writeJsonString(w, @errorName(cause));
-                    first = false;
-                }
-                if (f.suggestion) |suggestion| {
-                    if (!first) try w.writeByte(',');
-                    try w.writeAll("\"suggestion\":");
-                    try writeJsonString(w, suggestion);
-                    first = false;
-                }
-                if (f.conflicts_with) |other| {
-                    if (!first) try w.writeByte(',');
-                    try w.writeAll("\"conflicts_with\":");
-                    try writeJsonString(w, other);
-                }
-                try w.writeByte('}');
+            const details = [_]struct { []const u8, ?[]const u8 }{
+                .{ "subject", f.subject },
+                .{ "cause", if (f.cause) |cause| @errorName(cause) else null },
+                .{ "suggestion", f.suggestion },
+                .{ "conflicts_with", f.conflicts_with },
+            };
+            var opening: []const u8 = ",\"details\":{";
+            for (details) |detail| {
+                const value = detail[1] orelse continue;
+                try w.print("{s}\"{s}\":", .{ opening, detail[0] });
+                try writeJsonString(w, value);
+                opening = ",";
             }
+            if (opening.len == 1) try w.writeByte('}');
             try w.writeAll("}}\n");
         },
     }
@@ -703,10 +664,7 @@ fn fail(mode: OutputMode, f: Failure) noreturn {
 /// be read is `<dir>/config/moonraker.conf`. The process exits next, so the
 /// joined path is deliberately not freed.
 fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror) noreturn {
-    const subject: ?[]const u8 = if (config_path) |path| path else if (data_path) |path| blk: {
-        const joined = std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch break :blk path;
-        break :blk joined;
-    } else null;
+    const subject = config_path orelse if (data_path) |path| std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch path else null;
     // Name the ephemeral-store refusal directly: a parse-generic message
     // would send the operator hunting for a syntax error that is not there.
     const ephemeral = err == error.InvalidDatabasePath;
@@ -778,15 +736,7 @@ fn renderSchema(alloc: std.mem.Allocator, filter: []const u8) ![]u8 {
     for (specCmds()) |cmd| {
         if (!schemaSelected(cmd.name, filter)) continue;
         if (count != 0) try list.append(alloc, ',');
-        try list.appendSlice(alloc, "{\"name\":\"");
-        try list.appendSlice(alloc, cmd.name);
-        try list.appendSlice(alloc, "\",\"description\":\"");
-        try list.appendSlice(alloc, cmd.description);
-        try list.appendSlice(alloc, "\",\"effects\":\"");
-        try list.appendSlice(alloc, cmd.effects);
-        try list.appendSlice(alloc, "\",");
-        try list.appendSlice(alloc, cmd.body);
-        try list.append(alloc, '}');
+        try list.print(alloc, "{{\"name\":\"{s}\",\"description\":\"{s}\",\"effects\":\"{s}\",{s}}}", .{ cmd.name, cmd.description, cmd.effects, cmd.body });
         count += 1;
     }
     if (count == 0) return error.UnknownPath;
@@ -933,9 +883,9 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| configLoadFail(cli.output, alloc, cli.config_path, data_path, err);
     defer startup.deinit();
     std.log.info("bind host='{s}' port={d} version={s} mode={s}", .{ startup.host, startup.port, build_options.phobos_version, currentOptimizeModeName() });
-    std.log.info("datastore backend={s}{s}", .{ @tagName(startup.backend), startup.db_path orelse "" });
+    std.log.info("datastore backend={s} path={s}", .{ @tagName(startup.backend), startup.db_path orelse "(data path)" });
     if (data_path) |dp| std.log.info("data path={s}", .{dp});
-    var server_app = try startup.createAppTmp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility);
+    var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility);
     defer server_app.deinit(aio);
     try server_app.update_ctx.setGitEnvironment(init.environ_map);
 
@@ -1047,11 +997,7 @@ const StartupConfig = struct {
         self.* = .{ .alloc = self.alloc };
     }
 
-    fn createApp(self: *StartupConfig, aio: std.Io, data_path: ?[]const u8, home_directory: ?[]const u8, profile: compat.Profile) !app.App {
-        return self.createAppTmp(aio, data_path, home_directory, null, profile);
-    }
-
-    fn createAppTmp(self: *StartupConfig, aio: std.Io, data_path: ?[]const u8, home_directory: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) !app.App {
+    fn createApp(self: *StartupConfig, aio: std.Io, data_path: ?[]const u8, home_directory: ?[]const u8, tmpdir: ?[]const u8, profile: compat.Profile) !app.App {
         var result = try app.App.initWithStoreTmp(self.alloc, self.backend, aio, self.db_path, data_path, tmpdir);
         errdefer result.deinit(aio);
         result.setCompatibility(profile);
@@ -1167,133 +1113,68 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
     defer server_app.deinit(aio);
     server_app.setCompatibility(profile);
 
-    // Collect endpoints from the registry, grouped by path.
-    var path_map = std.StringHashMap(EndpointEntry).init(alloc);
-    defer {
-        var it = path_map.valueIterator();
-        while (it.next()) |e| e.methods_list.deinit(alloc);
-        path_map.deinit();
-    }
-    for (server_app.reg.routes.items) |*route| {
-        const gop = try path_map.getOrPut(route.path);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .{
-                .path = route.path,
-                .wrap_result = route.wrap_result,
-                .auth_required = route.auth_required,
-                .methods_list = .empty,
-            };
-        }
-        try gop.value_ptr.methods_list.append(alloc, route.method);
-    }
+    const routes = try alloc.dupe(registry.Route, server_app.reg.routes.items);
+    defer alloc.free(routes);
+    // The sort is stable: the first registered route of a path supplies its flags.
+    std.mem.sort(registry.Route, routes, {}, routePathLessThan);
 
-    // Sorted endpoint paths.
-    var ep_paths: std.ArrayList([]const u8) = .empty;
-    defer ep_paths.deinit(alloc);
-    var ep_it = path_map.keyIterator();
-    while (ep_it.next()) |k| try ep_paths.append(alloc, k.*);
-    sort_strings.sort(ep_paths.items);
+    var method_names: std.ArrayList([]const u8) = .empty;
+    defer method_names.deinit(alloc);
+    var method_it = server_app.dispatcher.methods.keyIterator();
+    while (method_it.next()) |name| try method_names.append(alloc, name.*);
+    sort_strings.sort(method_names.items);
 
-    // Sorted JSON-RPC method names from dispatcher.
-    var jrpc_names: std.ArrayList([]const u8) = .empty;
-    defer jrpc_names.deinit(alloc);
-    var dit = server_app.dispatcher.methods.keyIterator();
-    while (dit.next()) |k| try jrpc_names.append(alloc, k.*);
-    sort_strings.sort(jrpc_names.items);
-
-    // Sorted notification names.
-    var notif_names: std.ArrayList([]const u8) = .empty;
-    defer notif_names.deinit(alloc);
-    for (notify.all_names) |n| try notif_names.append(alloc, n);
-    sort_strings.sort(notif_names.items);
+    var notifications = notify.all_names;
+    sort_strings.sort(&notifications);
 
     // Transport routes phobos serves (sorted). These are the non-register_endpoint
     // Tornado routes (api/api_surface.json router_routes): the JSON-RPC bridge,
     // the client websocket, the Klippy bridge socket, and the CORS redirect.
     const router_routes = [_][]const u8{ "/klippysocket", "/server/jsonrpc", "/server/redirect", "/websocket" };
 
-    // Serialize.
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     var w: std.json.Stringify = .{ .writer = &aw.writer };
-
     try w.beginObject();
-
     try w.objectField("compatibility");
     try w.write(profile.name());
-
-    // endpoints
     try w.objectField("endpoints");
     try w.beginArray();
-    for (ep_paths.items) |path| {
-        const e = path_map.get(path).?;
-        const multi = e.methods_list.items.len > 1;
-
-        const sorted_verbs = try alloc.dupe(registry.RequestType, e.methods_list.items);
-        defer alloc.free(sorted_verbs);
-        std.mem.sort(registry.RequestType, sorted_verbs, {}, rtLt);
-
-        var jrpc_method: []const u8 = "";
-        var jrpc_buf: [registry.max_method_name]u8 = undefined;
-        if (!multi) {
-            jrpc_method = registry.deriveMethodName(
-                &jrpc_buf,
-                path,
-                sorted_verbs[0],
-                false,
-            ) catch "";
-        }
-
-        try w.beginObject();
-        try w.objectField("auth_required");
-        try w.write(e.auth_required);
-        try w.objectField("jsonrpc_method");
-        try w.write(jrpc_method);
-        try w.objectField("methods");
-        try w.beginArray();
-        for (sorted_verbs) |v| try w.write(@tagName(v));
-        try w.endArray();
-        try w.objectField("path");
-        try w.write(path);
-        try w.objectField("wrap_result");
-        try w.write(e.wrap_result);
-        try w.endObject();
+    var rest: []const registry.Route = routes;
+    while (rest.len > 0) {
+        const first = rest[0];
+        var verb_buf: [std.enums.values(registry.RequestType).len]registry.RequestType = undefined;
+        var verbs: std.ArrayList(registry.RequestType) = .initBuffer(&verb_buf);
+        while (rest.len > 0 and std.mem.eql(u8, rest[0].path, first.path)) : (rest = rest[1..]) verbs.appendAssumeCapacity(rest[0].method);
+        std.mem.sort(registry.RequestType, verbs.items, {}, verbLessThan);
+        var name_buf: [registry.max_method_name]u8 = undefined;
+        const name: []const u8 = if (verbs.items.len > 1) "" else registry.deriveMethodName(&name_buf, first.path, first.method, false) catch "";
+        try w.write(.{
+            .auth_required = first.auth_required,
+            .jsonrpc_method = name,
+            .methods = verbs.items,
+            .path = first.path,
+            .wrap_result = first.wrap_result,
+        });
     }
     try w.endArray();
-
-    // jsonrpc_methods
     try w.objectField("jsonrpc_methods");
-    try w.beginArray();
-    for (jrpc_names.items) |m| try w.write(m);
-    try w.endArray();
-
-    // notifications
+    try w.write(method_names.items);
     try w.objectField("notifications");
-    try w.beginArray();
-    for (notif_names.items) |n| try w.write(n);
-    try w.endArray();
-
-    // router_routes
+    try w.write(notifications);
     try w.objectField("router_routes");
-    try w.beginArray();
-    for (router_routes) |r| try w.write(r);
-    try w.endArray();
-
+    try w.write(router_routes);
     try w.endObject();
-
     return aw.toOwnedSlice();
 }
 
-fn rtLt(_: void, x: registry.RequestType, y: registry.RequestType) bool {
-    return @backingInt(x) < @backingInt(y);
+fn routePathLessThan(_: void, a: registry.Route, b: registry.Route) bool {
+    return std.mem.lessThan(u8, a.path, b.path);
 }
 
-const EndpointEntry = struct {
-    path: []const u8,
-    wrap_result: bool,
-    auth_required: bool,
-    methods_list: std.ArrayList(registry.RequestType),
-};
+fn verbLessThan(_: void, a: registry.RequestType, b: registry.RequestType) bool {
+    return @backingInt(a) < @backingInt(b);
+}
 
 // --- tests ---------------------------------------------------------------
 
@@ -1898,7 +1779,7 @@ test "startup uses one config snapshot for bind, storage and components" {
     try std.testing.expectEqualStrings("scratch.db", startup.db_path.?);
     const parsed = startup.cfg.?;
     try tmp.dir.deleteFile(aio, "config/moonraker.conf");
-    var server_app = try startup.createApp(aio, base, "/startup-home", .moonraker);
+    var server_app = try startup.createApp(aio, base, "/startup-home", null, .moonraker);
     defer server_app.deinit(aio);
     try std.testing.expectEqual(parsed, server_app.cfg.?);
     try std.testing.expect(startup.cfg == null);
