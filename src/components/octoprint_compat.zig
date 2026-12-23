@@ -93,6 +93,14 @@ pub const OctoPrintCtx = struct {
         return if (std.mem.eql(u8, info.klippy_state, "ready")) .ready else .failed;
     }
 
+    fn hasHeater(self: *const OctoPrintCtx, name: []const u8) bool {
+        const store = self.temp_store orelse return false;
+        const io = store.io orelse return false;
+        store.temp_mutex.lockUncancelable(io);
+        defer store.temp_mutex.unlock(io);
+        return store.sensors.contains(name);
+    }
+
     fn printerState(self: *const OctoPrintCtx) []const u8 {
         switch (self.connectionState()) {
             .offline => return "Offline",
@@ -316,7 +324,8 @@ pub fn handleCommand(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 }
 
 /// GET /api/printerprofiles → the single _default profile.
-pub fn handlePrinterProfiles(_: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+pub fn handlePrinterProfiles(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const ctx: *const OctoPrintCtx = @ptrCast(@alignCast(ctx_ptr));
     const makeAxis = struct {
         fn f(a: std.mem.Allocator, speed: f64) !std.json.Value {
             var ax: std.json.ObjectMap = .empty;
@@ -341,8 +350,8 @@ pub fn handlePrinterProfiles(_: *anyopaque, _: std.json.Value, alloc: std.mem.Al
     try def.put(alloc, "model", .{ .string = "Default" });
     try def.put(alloc, "default", .{ .bool = true });
     try def.put(alloc, "current", .{ .bool = true });
-    try def.put(alloc, "heatedBed", .{ .bool = false });
-    try def.put(alloc, "heatedChamber", .{ .bool = false });
+    try def.put(alloc, "heatedBed", .{ .bool = ctx.hasHeater("heater_bed") });
+    try def.put(alloc, "heatedChamber", .{ .bool = ctx.hasHeater("chamber") });
     try def.put(alloc, "axes", .{ .object = axes });
 
     var profiles: std.json.ObjectMap = .empty;
@@ -605,6 +614,23 @@ test "handlePrinterProfiles returns _default profile with axes" {
     try testing.expectEqual(@as(f64, 6000.0), axes.get("x").?.object.get("speed").?.float);
     try testing.expectEqual(@as(f64, 6000.0), axes.get("z").?.object.get("speed").?.float);
     try testing.expectEqual(@as(f64, 300.0), axes.get("e").?.object.get("speed").?.float);
+}
+
+test "handlePrinterProfiles reports a heated bed only when Klippy has one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temps = try @import("data_store.zig").DataStoreCtx.init(testing.allocator);
+    defer temps.deinit();
+    temps.setIo(testing.io);
+    var ctx = OctoPrintCtx{ .temp_store = &temps };
+    for ([_]bool{ false, true }) |heated| {
+        if (heated) temps.pushTemp(testing.io, "heater_bed", 60, 60, null, null);
+        const r = try handlePrinterProfiles(@ptrCast(&ctx), .null, a);
+        const def = r.object.get("profiles").?.object.get("_default").?.object;
+        try testing.expectEqual(heated, def.get("heatedBed").?.bool);
+        try testing.expect(!def.get("heatedChamber").?.bool);
+    }
 }
 
 test "escapeForLog escapes control bytes, passes clean text through" {
