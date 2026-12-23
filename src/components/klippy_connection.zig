@@ -1284,7 +1284,7 @@ pub const KlippyCtx = struct {
         // Log only real transitions: repeat sets (e.g. handshakeCompleteLocked
         // re-publishing the current state) must not spam on every handshake.
         // `disconnected` already logs via the reader-loop/connect warns, but
-        // as the terminal transition it stays visible here too -- one line
+        // as the terminal transition it stays visible here too: one line
         // per drop, not per retry (connect failures never reach setState).
         if (changed) std.log.info("klippy state {s} -> {s}", .{ @tagName(self.state), @tagName(new_state) });
         self.state = new_state;

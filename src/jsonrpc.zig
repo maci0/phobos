@@ -367,7 +367,7 @@ pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
 }
 
 /// Log a handler fault that maps to a 5xx reply. Expected client errors
-/// (4xx: bad params, not found, unauthorized) stay silent -- they are the
+/// (4xx: bad params, not found, unauthorized) stay silent: they are the
 /// caller's to see in the reply; 5xx means this process failed to serve a
 /// valid request, and the generic "Internal Server Error" reply carries no
 /// clue which method or why. `reply.status` decides, so a handler error

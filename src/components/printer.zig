@@ -229,7 +229,7 @@ fn klippyRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocat
     const self: *PrinterCtx = @ptrCast(@alignCast(ctx));
     const k = self.klippy orelse return error.KlippyDisconnected;
     if (!k.isConnected()) return error.KlippyDisconnected;
-    var sent = try std.json.ObjectMap.init(alloc, &.{}, &.{});
+    var sent: std.json.ObjectMap = .empty;
     if (script) |s| try sent.put(alloc, "script", .{ .string = s });
     return k.requestFor(params, k.bus.core, method, .{ .object = sent }, alloc);
 }

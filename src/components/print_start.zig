@@ -21,7 +21,7 @@ pub fn startPrint(k: *KlippyCtx, client: std.json.Value, filename: []const u8, a
     // just opened the virtual SD card. It is already printing.
     if (k.repeatPrint(filename)) return .{ .string = "ok" };
     const script = try config.script(alloc, filename);
-    var params_obj = try std.json.ObjectMap.init(alloc, &.{}, &.{});
+    var params_obj: std.json.ObjectMap = .empty;
     try params_obj.put(alloc, "script", .{ .string = script });
     const result = try k.requestFor(client, k.bus.core, "gcode/script", .{ .object = params_obj }, alloc);
     k.notePrint(filename);

@@ -105,22 +105,6 @@ pub const ServerInfo = struct {
     }
 };
 
-/// Substitute literal newlines in `w` with "<br/>" into `alloc`-owned memory.
-/// Returned slice always borrows or allocates fresh; caller owns it.
-fn substituteNewlines(alloc: std.mem.Allocator, w: []const u8) ![]const u8 {
-    if (std.mem.findScalar(u8, w, '\n') == null) return alloc.dupe(u8, w);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    for (w) |c| {
-        if (c == '\n') {
-            try out.appendSlice(alloc, "<br/>");
-        } else {
-            try out.append(alloc, c);
-        }
-    }
-    return out.toOwnedSlice(alloc);
-}
-
 /// Build the `server.info` payload as an `std.json.Value`. Allocations are made
 /// in `alloc` (caller owns; in production this is the per-request arena).
 /// `websocket_count` is the live Connections count (0 when no registry is
@@ -147,7 +131,7 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
 
     var warns: std.json.Array = .init(alloc);
     for (info.warnings) |w| {
-        const text = if (raw) try alloc.dupe(u8, w) else try substituteNewlines(alloc, w);
+        const text = if (raw) try alloc.dupe(u8, w) else try std.mem.replaceOwned(u8, alloc, w, "\n", "<br/>");
         try warns.append(.{ .string = text });
     }
     try obj.put(alloc, "warnings", .{ .array = warns });
