@@ -290,7 +290,7 @@ pub const SpoolmanCtx = struct {
     pub fn setIo(self: *SpoolmanCtx, io: std.Io) void {
         self.io = io;
         // Emit current connection state now that the event loop is live.
-        self.emitStatus(false);
+        self.emitStatus();
     }
 
     /// Apply `[spoolman] server` like spoolman.py `_get_spoolman_urls`: an
@@ -325,31 +325,22 @@ pub const SpoolmanCtx = struct {
         self.sync_rate_seconds = @intCast(seconds);
     }
 
-    /// Emit notify_spoolman_status_changed. `locked` selects emitLocked (caller
-    /// holds the Core lock) vs emit (lock-taking, for the WS supervisor thread).
-    fn emitStatus(self: *SpoolmanCtx, locked: bool) void {
+    /// Emit notify_spoolman_status_changed; takes Core.
+    fn emitStatus(self: *SpoolmanCtx) void {
         const io = self.io orelse return;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
-        const a = arena.allocator();
+        self.emitStatusIn(io, arena.allocator()) catch |err|
+            std.log.warn("spoolman status notification failed: {s}", .{@errorName(err)});
+    }
+
+    fn emitStatusIn(self: *SpoolmanCtx, io: std.Io, alloc: std.mem.Allocator) !void {
         var payload: std.json.ObjectMap = .empty;
-        payload.put(a, "spoolman_connected", .{ .bool = self.connected() }) catch |err| {
-            std.log.warn("spoolman status payload build failed: {s}", .{@errorName(err)});
-            return;
-        };
-        // Moonraker send_event("spoolman:spoolman_status_changed", {...}) → params
-        // is the single-element data tuple [{...}]; emit requires a JSON array.
-        var arr: std.json.Array = .init(a);
-        arr.append(.{ .object = payload }) catch |err| {
-            std.log.warn("spoolman status payload build failed: {s}", .{@errorName(err)});
-            return;
-        };
-        if (locked)
-            self.bus.emitLocked(io, notify.names.spoolman_status_changed, .{ .array = arr }) catch |err|
-                std.log.warn("spoolman status notification failed: {s}", .{@errorName(err)})
-        else
-            self.bus.emit(io, notify.names.spoolman_status_changed, .{ .array = arr }) catch |err|
-                std.log.warn("spoolman status notification failed: {s}", .{@errorName(err)});
+        try payload.put(alloc, "spoolman_connected", .{ .bool = self.connected() });
+        // The event's data tuple: one object.
+        var params: std.json.Array = .init(alloc);
+        try params.append(.{ .object = payload });
+        try self.bus.emit(io, notify.names.spoolman_status_changed, .{ .array = params });
     }
 
     fn wsLock(self: *SpoolmanCtx) void {
@@ -459,7 +450,7 @@ pub const SpoolmanCtx = struct {
             std.log.info("Spoolman websocket connected to {s}:{d}", .{ host, self.ws_port });
             self.check_spool_pending.store(true, .release);
             self.report_wake.set(io);
-            self.emitStatus(false);
+            self.emitStatus();
 
             while (!self.ws_stop.isSet()) {
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -472,7 +463,7 @@ pub const SpoolmanCtx = struct {
             }
 
             self.ws_connected.store(false, .release);
-            self.emitStatus(false);
+            self.emitStatus();
             self.freeWs();
             if (self.ws_stop.isSet()) break;
             // A server that accepts and drops at once must not be dialed in a tight loop.

@@ -1071,8 +1071,13 @@ const GenericRequest = struct {
         self.url = owned;
     }
 
-    fn setPayload(self: *GenericRequest, payload: ?[]const u8) !void {
-        const owned = if (payload) |p| try self.alloc.dupe(u8, p) else null;
+    /// A string is sent as is, null clears the body, the rest becomes JSON.
+    fn setBody(self: *GenericRequest, body: std.json.Value) error{OutOfMemory}!void {
+        const owned = switch (body) {
+            .null => null,
+            .string => |text| try self.alloc.dupe(u8, text),
+            else => try std.json.Stringify.valueAlloc(self.alloc, body, .{}),
+        };
         if (self.payload) |old| self.alloc.free(old);
         self.payload = owned;
     }
@@ -1107,15 +1112,7 @@ const GenericRequest = struct {
             if (args.len != 0) return error.EvalError;
             if (kwargs.get("method")) |value| self.method = std.meta.stringToEnum(std.http.Method, if (value == .string) value.string else return error.EvalError) orelse return error.EvalError;
             if (kwargs.get("url")) |value| try self.setUrl(if (value == .string) value.string else return error.EvalError);
-            if (kwargs.get("body")) |value| {
-                if (value == .string) try self.setPayload(value.string) else if (value == .null) try self.setPayload(null) else {
-                    // Non-string body: serialized JSON. Free the old payload
-                    // only after the new one is built.
-                    const serialized = try std.json.Stringify.valueAlloc(self.alloc, value, .{});
-                    if (self.payload) |old| self.alloc.free(old);
-                    self.payload = serialized;
-                }
-            }
+            if (kwargs.get("body")) |value| try self.setBody(value);
             self.send() catch |err| {
                 self.failure = err;
                 return error.EvalError;
@@ -1134,11 +1131,7 @@ const GenericRequest = struct {
             try self.setUrl(args[0].string);
         } else if (std.mem.eql(u8, name, "http_request.set_body")) {
             if (args.len != 1) return error.EvalError;
-            if (args[0] == .string) try self.setPayload(args[0].string) else if (args[0] == .null) try self.setPayload(null) else {
-                const serialized = try std.json.Stringify.valueAlloc(self.alloc, args[0], .{});
-                if (self.payload) |old| self.alloc.free(old);
-                self.payload = serialized;
-            }
+            try self.setBody(args[0]);
         } else if (std.mem.eql(u8, name, "http_request.add_header")) {
             if (args.len != 2 or args[0] != .string or args[1] != .string) return error.EvalError;
             try self.addHeader(args[0].string, args[1].string);
@@ -1154,8 +1147,7 @@ const GenericRequest = struct {
             self.method = .GET;
             self.freeOwnedUrl();
             self.url = self.default_url;
-            if (self.payload) |old| self.alloc.free(old);
-            self.payload = null;
+            try self.setBody(.null);
             self.clearHeaders();
         } else return error.EvalError;
         return .null;
@@ -1382,6 +1374,13 @@ fn queryUrl(ctx: *PowerCtx, dev: *const Device, name: []const u8, alloc: std.mem
     return parseStatus(alloc, type_str, body) orelse error.InvalidResponse;
 }
 
+/// The entry of `actions` that `text` spells. The protocol-token fold (either
+/// Python case direction) accepts spellings such as "oﬀ", as Moonraker does.
+pub fn canonicalAction(text: []const u8, actions: []const []const u8) ?[]const u8 {
+    for (actions) |action| if (unicode_case.eqlFoldToken(text, action)) return action;
+    return null;
+}
+
 // --- GET /machine/device_power/devices → machine.device_power.devices ---
 
 /// Returns `{ "devices": [ { device, status, locked_while_printing, type, is_shutdown }, ... ] }`.
@@ -1416,22 +1415,10 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     // GET = status query; POST applies `action` (on/off/toggle). Key on the
     // transport's injected `_method`, NOT on whether `action` is present:
     // otherwise `GET ...?action=on` would power the device on (unsafe method).
-    const is_post = if ((try webreq.optional([]const u8, params, "_method"))) |m| std.mem.eql(u8, m, "POST") else false;
+    const is_post = if (try webreq.optional([]const u8, params, "_method")) |m| std.mem.eql(u8, m, "POST") else false;
     const action: []const u8 = if (is_post) blk: {
-        const a = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
-        // Canonicalize with the protocol-token fold (either Python case
-        // direction), as the response checks above: ASCII folding
-        // rejects "oﬀ"/"falſe" spellings Moonraker accepts.
-        const al: []const u8 = canon: {
-            if (unicode_case.eqlFoldToken(a, "on")) break :canon "on";
-            if (unicode_case.eqlFoldToken(a, "off")) break :canon "off";
-            if (unicode_case.eqlFoldToken(a, "toggle")) break :canon "toggle";
-            break :canon a;
-        };
-        if (!std.mem.eql(u8, al, "on") and !std.mem.eql(u8, al, "off") and !std.mem.eql(u8, al, "toggle")) {
-            return error.InvalidParams;
-        }
-        break :blk al;
+        const requested = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
+        break :blk canonicalAction(requested, &.{ "on", "off", "toggle" }) orelse return error.InvalidParams;
     } else "status";
 
     // `toggle` is relative, not absolute: a lost-response retry with the

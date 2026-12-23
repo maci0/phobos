@@ -404,20 +404,25 @@ pub const WledCtx = struct {
         }
     }
 
+    /// Map keys in `alloc`, in name order: hash order depends on insertion
+    /// history, so a seeded run would not replay (DST).
+    fn sortedNames(self: *WledCtx, alloc: std.mem.Allocator) ![][]const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        errdefer names.deinit(alloc);
+        var it = self.strips.keyIterator();
+        while (it.next()) |name| try names.append(alloc, name.*);
+        sort_strings.sort(names.items);
+        return names.toOwnedSlice(alloc);
+    }
+
     /// One initialization pass. Core must be held when wired. Failed strips
     /// retain their error and are retried by the startup worker.
     pub fn applyInitialStates(self: *WledCtx) void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        var names: std.ArrayList([]const u8) = .empty;
-        var it = self.strips.keyIterator();
-        while (it.next()) |k| names.append(a, k.*) catch return;
-        // Sorted init order (DST): hash iteration would fire the per-strip
-        // device queries in capacity-history order, so a seeded run's
-        // network/log trace would not replay. Same pattern as handleStrips.
-        sort_strings.sort(names.items);
-        for (names.items) |name| {
+        const names = self.sortedNames(a) catch return;
+        for (names) |name| {
             if (self.init_stop.isSet()) return;
             const strip = self.findStrip(name) orelse continue;
             if (strip.initialized) continue;
@@ -687,16 +692,9 @@ fn processKeyed(
 pub fn handleStrips(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *WledCtx = @ptrCast(@alignCast(ctx_ptr));
     var strips_obj: std.json.ObjectMap = .empty;
-    // Sorted by name: `strips` is a StringHashMap, so value iteration would
-    // serialize in hash order and break seeded replay (DST).
-    var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(alloc);
-    {
-        var kit = ctx.strips.keyIterator();
-        while (kit.next()) |k| try names.append(alloc, k.*);
-    }
-    sort_strings.sort(names.items);
-    for (names.items) |name| {
+    const names = try ctx.sortedNames(alloc);
+    defer alloc.free(names);
+    for (names) |name| {
         const s = ctx.strips.getPtr(name).?;
         try strips_obj.put(alloc, s.name, try buildStripInfo(alloc, s));
     }
@@ -721,36 +719,20 @@ pub fn handleSingleStrip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std
     if (ctx.findStrip(strip_name) == null) return error.NotFound;
     // GET is read-only: only POST reads `action` (Moonraker
     // _handle_single_wled_request), so GET ?action=on cannot drive hardware.
-    const is_post = if ((try webreq.optional([]const u8, params, "_method"))) |m| std.mem.eql(u8, m, "POST") else false;
+    const is_post = if (try webreq.optional([]const u8, params, "_method")) |m| std.mem.eql(u8, m, "POST") else false;
     if (is_post) {
-        const a = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
-        // Canonicalize with the protocol-token fold (either Python case
-        // direction, as `eqlFoldToken`): ASCII folding rejects spellings
-        // like "oﬀ" (ﬀ ↔ FF) that Moonraker's case ops accept.
-        const action: []const u8 = blk: {
-            if (unicode_case.eqlFoldToken(a, "on")) break :blk "on";
-            if (unicode_case.eqlFoldToken(a, "off")) break :blk "off";
-            if (unicode_case.eqlFoldToken(a, "toggle")) break :blk "toggle";
-            if (unicode_case.eqlFoldToken(a, "control")) break :blk "control";
-            break :blk a;
-        };
-        if (!std.mem.eql(u8, action, "on") and
-            !std.mem.eql(u8, action, "off") and
-            !std.mem.eql(u8, action, "toggle") and
-            !std.mem.eql(u8, action, "control"))
-        {
-            return error.InvalidParams;
-        }
+        const requested = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
+        const action = power.canonicalAction(requested, &.{ "on", "off", "toggle", "control" }) orelse return error.InvalidParams;
         processKeyed(
             ctx,
             alloc,
             params,
             strip_name,
             action,
-            ((try webreq.optional(i64, params, "preset")) orelse -1),
-            ((try webreq.optional(i64, params, "brightness")) orelse -1),
-            ((try webreq.optional(i64, params, "intensity")) orelse -1),
-            ((try webreq.optional(i64, params, "speed")) orelse -1),
+            (try webreq.optional(i64, params, "preset")) orelse -1,
+            (try webreq.optional(i64, params, "brightness")) orelse -1,
+            (try webreq.optional(i64, params, "intensity")) orelse -1,
+            (try webreq.optional(i64, params, "speed")) orelse -1,
         ) catch |err| return ctx.requestError(alloc, params, strip_name, err);
     }
     const strip = ctx.findStrip(strip_name) orelse return error.NotFound;
@@ -825,18 +807,15 @@ pub fn handleSetWledState(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
                 status = "on";
             } else if (unicode_case.eqlFoldToken(s, "false")) {
                 status = "off";
-            } else {
-                const sl = try unicode_case.lower(alloc, s);
-                status = sl;
-            }
+            } else status = try unicode_case.lower(alloc, s);
         },
         else => {},
     };
 
-    const preset = ((try webreq.optional(i64, params, "preset")) orelse -1);
-    const brightness = ((try webreq.optional(i64, params, "brightness")) orelse -1);
-    const intensity = ((try webreq.optional(i64, params, "intensity")) orelse -1);
-    const speed = ((try webreq.optional(i64, params, "speed")) orelse -1);
+    const preset = (try webreq.optional(i64, params, "preset")) orelse -1;
+    const brightness = (try webreq.optional(i64, params, "brightness")) orelse -1;
+    const intensity = (try webreq.optional(i64, params, "intensity")) orelse -1;
+    const speed = (try webreq.optional(i64, params, "speed")) orelse -1;
 
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "status", .{ .string = "ok" });
@@ -862,14 +841,14 @@ pub fn handleSetWled(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     const strip_name = try webreq.required([]const u8, params, "strip");
     const strip = ctx.findStrip(strip_name) orelse return error.NotFound;
 
-    const index_raw = ((try webreq.optional(i64, params, "index")) orelse -1);
+    const index_raw = (try webreq.optional(i64, params, "index")) orelse -1;
     const index: ?usize = if (index_raw < 0) null else std.math.cast(usize, index_raw) orelse return error.InvalidParams;
     if (index) |i| if (i == 0 or i > strip.chain_count) return error.InvalidParams;
     const color = [4]f64{
-        ((try webreq.optional(f64, params, "red")) orelse 0),
-        ((try webreq.optional(f64, params, "green")) orelse 0),
-        ((try webreq.optional(f64, params, "blue")) orelse 0),
-        ((try webreq.optional(f64, params, "white")) orelse 0),
+        (try webreq.optional(f64, params, "red")) orelse 0,
+        (try webreq.optional(f64, params, "green")) orelse 0,
+        (try webreq.optional(f64, params, "blue")) orelse 0,
+        (try webreq.optional(f64, params, "white")) orelse 0,
     };
     // A non-finite channel has no byte form: reject it like addStrip's
     // initial_color and mqtt's timeout, instead of silently sending 0.

@@ -928,7 +928,7 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
     const cfg = &(ctx.config orelse return error.MqttNotConfigured);
     try validateTopic(topic);
     const qos = try requestQos(cfg, params);
-    const retain = ((try webreq.optional(bool, params, "retain")) orelse false);
+    const retain = (try webreq.optional(bool, params, "retain")) orelse false;
     const payload = if (params == .object) params.object.get("payload") orelse .null else .null;
     if (jv.exceedsDepth(payload, jv.max_value_depth)) return error.InvalidParams;
     var aw: std.Io.Writer.Allocating = .init(ctx.gpa);
