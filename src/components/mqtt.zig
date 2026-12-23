@@ -478,6 +478,7 @@ pub const MqttCtx = struct {
         const self: *MqttCtx = @ptrCast(@alignCast(ctx));
         if (self.reader_stop.isSet()) return;
         const cfg = &self.config.?;
+        self.wakeWaiters(topic, payload);
         if (cfg.enable_moonraker_api and std.mem.eql(u8, topic, cfg.api_request_topic)) {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
             defer arena.deinit();
@@ -489,7 +490,6 @@ pub const MqttCtx = struct {
                 std.log.warn("mqtt api response publish to {s} failed: {s}", .{ cfg.api_response_topic, @errorName(err) });
             return;
         }
-        self.wakeWaiters(topic, payload);
         if (self.on_message) |cb| cb(self.on_message_ctx.?, topic, payload);
     }
 
@@ -2314,6 +2314,20 @@ test "a zero qos selects default_qos for sensor subscriptions" {
     try testing.expectEqual(@as(?u2, 1), ctx.permanent_topics.get("zero"));
     try testing.expectEqual(@as(?u2, 1), ctx.permanent_topics.get("absent"));
     try testing.expectEqual(@as(?u2, 2), ctx.permanent_topics.get("two"));
+}
+
+test "a subscriber on the API request topic receives the request" {
+    var ctx = MqttCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.io = testing.io;
+    try ctx.setConfig(test_options);
+    var waiter: Waiter = .{ .topic = ctx.config.?.api_request_topic, .qos = 0 };
+    ctx.waiters.append(&waiter.node);
+    defer ctx.waiters.remove(&waiter.node);
+    MqttCtx.onPublish(&ctx, waiter.topic, "{}");
+    try testing.expect(waiter.done.isSet());
+    defer testing.allocator.free(waiter.payload.?);
+    try testing.expectEqualStrings("{}", waiter.payload.?);
 }
 
 pub const PowerExchange = struct {
