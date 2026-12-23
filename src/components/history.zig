@@ -838,77 +838,24 @@ fn prepJob(c: *const HistoryCtx, alloc: std.mem.Allocator, job_val: std.json.Val
 
 // --- Handlers ---
 
-/// since/before predicate shared by the full-namespace fallback in
-/// `handleList` and the paged walk in `collectFilteredPage`, so both paths
-/// filter identically (non-object records never match).
+/// The since/before filter; a negative bound is none. A job without the time
+/// in question does not match, nor does a record that is no job.
 fn jobMatchesSinceBefore(job_val: std.json.Value, since: f64, before: f64) bool {
-    const job_obj = switch (job_val) {
-        .object => |o| o,
-        else => return false,
-    };
-    if (since >= 0) {
-        const st = switch (job_obj.get("start_time") orelse .null) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => -1.0,
-        };
-        if (st <= since) return false;
-    }
+    if (job_val != .object) return false;
+    if (since >= 0 and (statNumber(job_val.object, "start_time") orelse -1) <= since) return false;
     if (before >= 0) {
-        const et = switch (job_obj.get("end_time") orelse .null) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => -1.0,
-        };
-        if (et < 0 or et >= before) return false;
+        const end = statNumber(job_val.object, "end_time") orelse return false;
+        if (end < 0 or end >= before) return false;
     }
     return true;
-}
-
-/// Paged filtered history list: returns the `start`/`limit` window of
-/// matches in `ascending` order, or null when the backend has no page
-/// fast path (caller falls back to loadAllJobs). Walks the store in
-/// bounded chunks so a small window never decodes the whole namespace;
-/// a mid-walk null abandons the partial result (returns null) rather
-/// than emitting a truncated list.
-fn collectFilteredPage(
-    c: *HistoryCtx,
-    alloc: std.mem.Allocator,
-    opts: struct { limit: i64, start: i64, ascending: bool, since: f64, before: f64 },
-) !?[]JobEntry {
-    const want_skip = std.math.lossyCast(usize, @max(@as(i64, 0), opts.start));
-    const want_take = std.math.lossyCast(usize, @max(@as(i64, 0), opts.limit));
-    const chunk: i64 = 64;
-    const chunk_usize: usize = @intCast(chunk);
-    var out: std.ArrayList(JobEntry) = .empty;
-    defer out.deinit(alloc);
-    try out.ensureTotalCapacityPrecise(alloc, @min(want_take, chunk_usize));
-    var offset: i64 = 0;
-    var skipped: usize = 0;
-    while (true) {
-        const page = (try c.store.getHistoryPage(alloc, .{ .limit = chunk, .start = offset, .ascending = opts.ascending })) orelse return null;
-        if (page.len == 0) break;
-        for (page) |je| {
-            if (!jobMatchesSinceBefore(je.val, opts.since, opts.before)) continue;
-            if (skipped < want_skip) {
-                skipped += 1;
-                continue;
-            }
-            try out.append(alloc, je);
-            if (out.items.len >= want_take) return try out.toOwnedSlice(alloc);
-        }
-        if (page.len < chunk_usize) break;
-        offset += chunk;
-    }
-    return try out.toOwnedSlice(alloc);
 }
 
 /// GET /server/history/list
 pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
 
-    const limit_raw = ((try webreq.optional(i64, params, "limit")) orelse 50);
-    const start = ((try webreq.optional(i64, params, "start")) orelse 0);
+    const limit = (try webreq.optional(i64, params, "limit")) orelse 50;
+    const start = (try webreq.optional(i64, params, "start")) orelse 0;
     const since = ((try webreq.optional(f64, params, "since")) orelse -1.0);
     const before = ((try webreq.optional(f64, params, "before")) orelse -1.0);
     // A non-finite bound has no time meaning: "nan" fails both `< 0` tests
@@ -928,77 +875,42 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     }
     const ascending = std.mem.eql(u8, order, "ASC");
 
-    // Filtered list with a positive limit: walk the store page in the
-    // requested order, applying the same since/before predicates, and stop
-    // once `start + limit` matches are collected. This bounds decoding to
-    // the scanned window instead of decoding the whole namespace
-    // (loadAllJobs) for every filtered request. A backend without page
-    // support (null) falls back to the full-namespace path below; a
-    // mid-walk null likewise discards the partial walk and falls back, so
-    // ordering/filter semantics never depend on page support.
-    const filtered_page = if ((since >= 0 or before >= 0) and limit_raw > 0)
-        try collectFilteredPage(c, alloc, .{
-            .limit = limit_raw,
-            .start = start,
-            .ascending = ascending,
-            .since = since,
-            .before = before,
-        })
-    else
-        null;
-    if (filtered_page) |jobs| {
-        var jobs_arr: std.json.Array = .init(alloc);
-        try jobs_arr.ensureTotalCapacityPrecise(jobs.len);
-        for (jobs) |je| {
-            const prepped = try prepJob(c, alloc, je.val, je.key);
-            try jobs_arr.append(prepped);
+    // Moonraker applies `start` only with a positive `limit`.
+    const limited = limit > 0;
+    const wanted = if (limited) std.math.lossyCast(usize, limit) else std.math.maxInt(usize);
+    const first = if (limited) std.math.lossyCast(usize, start) else 0;
+    // Matches of a filter can be anywhere: walk the history in chunks, so that
+    // a small window decodes only the jobs up to its end.
+    const chunked = limited and (since >= 0 or before >= 0);
+    var page: ds.HistoryPage = .{ .limit = if (chunked) 64 else limit, .start = if (chunked) 0 else start, .ascending = ascending };
+    var skip = if (chunked) first else 0;
+    var jobs: std.json.Array = .init(alloc);
+    walk: while (true) {
+        const stored = try c.store.getHistoryPage(alloc, page);
+        const found = stored orelse all: {
+            // The store cannot page these records: start over with all of them.
+            jobs.clearRetainingCapacity();
+            skip = first;
+            const all = try loadAllJobs(c, alloc);
+            if (!ascending) std.mem.reverse(JobEntry, all);
+            break :all all;
+        };
+        for (found) |job| {
+            if (!jobMatchesSinceBefore(job.val, since, before)) continue;
+            if (skip > 0) {
+                skip -= 1;
+                continue;
+            }
+            try jobs.append(try prepJob(c, alloc, job.val, job.key));
+            if (jobs.items.len >= wanted) break :walk;
         }
-        var obj: std.json.ObjectMap = .empty;
-        try obj.put(alloc, "count", .{ .integer = @intCast(jobs_arr.items.len) });
-        try obj.put(alloc, "jobs", .{ .array = jobs_arr });
-        return .{ .object = obj };
-    }
-
-    const page = if (since < 0 and before < 0)
-        try c.store.getHistoryPage(alloc, .{ .limit = limit_raw, .start = start, .ascending = ascending })
-    else
-        null;
-    const all_jobs = page orelse try loadAllJobs(c, alloc);
-
-    // Filter by since/before. Pre-size: with no time filter every entry
-    // passes, so the list would otherwise grow by doubling (realloc
-    // churn on the 266-job benchmark fixture) for no reason.
-    var filtered: std.ArrayList(JobEntry) = .empty;
-    try filtered.ensureTotalCapacityPrecise(alloc, all_jobs.len);
-    for (all_jobs) |je| {
-        if (!jobMatchesSinceBefore(je.val, since, before)) continue;
-        try filtered.append(alloc, je);
-    }
-
-    // Reverse if DESC
-    if (!ascending and page == null) {
-        std.mem.reverse(JobEntry, filtered.items);
-    }
-
-    // Moonraker applies `start` only with a positive `limit` (history.py
-    // "LIMIT ? OFFSET ?"); SQLite treats a negative OFFSET as 0. lossyCast
-    // clamps i64 values that a 32-bit usize cannot hold.
-    var remaining = filtered.items;
-    if (limit_raw > 0 and page == null) {
-        remaining = remaining[@min(std.math.lossyCast(usize, start), remaining.len)..];
-        remaining = remaining[0..@min(std.math.lossyCast(usize, limit_raw), remaining.len)];
-    }
-
-    var jobs_arr: std.json.Array = .init(alloc);
-    try jobs_arr.ensureTotalCapacityPrecise(remaining.len);
-    for (remaining) |je| {
-        const prepped = try prepJob(c, alloc, je.val, je.key);
-        try jobs_arr.append(prepped);
+        if (stored == null or !chunked or found.len < page.limit) break;
+        page.start += page.limit;
     }
 
     var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "count", .{ .integer = @intCast(jobs_arr.items.len) });
-    try obj.put(alloc, "jobs", .{ .array = jobs_arr });
+    try obj.put(alloc, "count", .{ .integer = @intCast(jobs.items.len) });
+    try obj.put(alloc, "jobs", .{ .array = jobs });
     return .{ .object = obj };
 }
 
