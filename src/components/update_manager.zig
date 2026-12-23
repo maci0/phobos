@@ -18,8 +18,9 @@
 //! COMMANDS. git runs only when `io` is set and the source has a `repo_path`:
 //! refresh and `status?refresh=true` run `git fetch origin --prune`; a single
 //! update runs the steps of `updateRepo`; recover and rollback run the `git
-//! reset`/`clean`/`checkout` steps documented at their handlers. apt-get and pip lines go only to an installed `shell` runner; the
-//! daemon installs none, so system and requirements updates are refused with
+//! reset`/`clean`/`checkout` steps documented at their handlers. apt-get and
+//! pip lines go only to an installed `shell` runner; the daemon installs none,
+//! so system and requirements updates are refused with
 //! error.NoPackageProvider. Each handler emits Moonraker's
 //! `notify_update_response` lines and returns the bare "ok" ack. Tests fetch
 //! only local temporary repositories.
@@ -982,8 +983,8 @@ fn emitRefreshed(ctx: *UpdateCtx, alloc: std.mem.Allocator, payload: std.json.Va
 
 /// Build the `notify_update_response` notification object (CommandHelper
 /// notification shape): `{ message, application, proc_id, complete }`. proc_id
-/// mirrors Moonraker's `id(web_request)`; a stable per-request integer; phobos
-/// uses a monotonic counter.
+/// is a stable integer per request (Moonraker's `id(web_request)`); phobos uses
+/// a monotonic counter.
 fn buildResponseNotification(
     alloc: std.mem.Allocator,
     application: []const u8,

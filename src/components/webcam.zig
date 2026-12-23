@@ -262,8 +262,8 @@ pub const WebcamCtx = struct {
     }
 
     /// Emit notify_webcams_changed with current webcam list.
-    /// Uses emitLocked; handlers run under the held Core lock.
-    /// Payload: [{"webcams": [...]}]; matches Moonraker's _notify_webcams.
+    /// Uses emitLocked because handlers run under the held Core lock.
+    /// Payload, as in Moonraker's _notify_webcams: [{"webcams": [...]}].
     fn emitWebcamsChanged(self: *WebcamCtx, arena: std.mem.Allocator) void {
         const io = self.io orelse return;
         const list = self.listJson(arena) catch |err| {
