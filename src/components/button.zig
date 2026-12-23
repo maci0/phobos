@@ -293,10 +293,11 @@ pub const ButtonCtx = struct {
         var vars: std.json.ObjectMap = .empty;
         try vars.put(alloc, "event", try eventValue(alloc, event));
         var user_data = (try json.deepCopy(alloc, button.user_data)).object;
-        try user_data.put(alloc, "__native", .{ .string = "user_data" });
+        // The template engine knows the map by its entries.
+        try user_data.ensureUnusedCapacity(alloc, 1);
         try vars.put(alloc, "user_data", .{ .object = user_data });
         var rendering = Render{ .ctx = self, .button = button, .id = pending.id, .event = event };
-        _ = button.actionFor(event).template.renderText(alloc, vars, .{ .ctx = &rendering, .call = Render.call }) catch |err|
+        _ = button.actionFor(event).template.renderText(alloc, vars, .{ .ctx = &rendering, .call = Render.call, .dict = "user_data" }) catch |err|
             std.log.warn("button '{s}' template failed: {}", .{ button.name, err });
     }
 };
@@ -504,12 +505,29 @@ test "user data cannot hold itself" {
     }
 }
 
+test "user data is a plain dictionary to a template" {
+    const alloc = std.testing.allocator;
+    var ctx = ButtonCtx.init(alloc, null);
+    defer ctx.deinit();
+    var cfg = Config.init(alloc);
+    defer cfg.deinit();
+    try cfg.parseString("[button test]\npin: gpio2\non_press:\n {% set before = 'full' if user_data else 'empty' %}\n {% do user_data.__setitem__('a', 1) %}\n {% do user_data.__setitem__('seen', [before, user_data|string, user_data|length, user_data.get('b', 2), user_data.keys()|join]) %}\n");
+    try ctx.configure(&cfg);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    try ctx.edge("test", true, 0);
+    try ctx.tick(1, arena.allocator());
+    const data = ctx.buttons.get("test").?.user_data;
+    const text = try std.json.Stringify.valueAlloc(arena.allocator(), data, .{});
+    try std.testing.expectEqualStrings("{\"a\":1,\"seen\":[\"empty\",\"{'a': 1}\",1,2,\"a\"]}", text);
+}
+
 test "user data fills its limit, and a value above it changes nothing" {
     var ctx = ButtonCtx.init(std.testing.allocator, null);
     defer ctx.deinit();
     var cfg = Config.init(std.testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[button test]\npin: gpio2\non_press: {% do user_data.__setitem__('k' ~ user_data|length, 'x' * 20000) %}\non_release: {% do user_data.__setitem__('k1', 'y' * 20000) %}\n");
+    try cfg.parseString("[button test]\npin: gpio2\non_press: {% do user_data.__setitem__('k' ~ user_data|length, 'x' * 20000) %}\non_release: {% do user_data.__setitem__('k0', 'y' * 20000) %}\n");
     try ctx.configure(&cfg);
     const button = ctx.buttons.get("test").?;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

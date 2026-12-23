@@ -40,6 +40,9 @@ pub const RenderError = error{ ParseError, EvalError, OutOfMemory };
 pub const Native = struct {
     ctx: *anyopaque,
     call: *const fn (*anyopaque, []const u8, []const Value, std.json.ObjectMap, std.mem.Allocator) RenderError!Value,
+    /// The variable whose `__setitem__` is a native call. Its map needs capacity
+    /// even when it is empty.
+    dict: []const u8 = "",
 };
 
 /// Temporary render storage stays on the bounded handler stack.
@@ -76,7 +79,7 @@ pub const Template = struct {
         var bounded = std.heap.FixedBufferAllocator.init(&storage);
         const scratch = bounded.allocator();
         var scope: Scope = .{};
-        var ctx = Ctx{ .arena = scratch, .scope = &scope, .out = null, .native = native };
+        var ctx = Ctx{ .arena = scratch, .scope = &scope, .out = null, .native = native, .dict = if (native) |n| vars.get(n.dict) orelse .null else .null };
         var it = vars.iterator();
         while (it.next()) |entry| try scope.vars.put(scratch, entry.key_ptr.*, entry.value_ptr.*);
         var output: [max_render_bytes]u8 = undefined;
@@ -405,10 +408,21 @@ const Ctx = struct {
     scope: *Scope,
     out: ?*std.json.ObjectMap, // set_result target (sensor path); null otherwise
     native: ?Native = null,
+    /// The map of `Native.dict`, or null. A template may give its name to another value.
+    dict: Value = .null,
+    /// Entries of the maps that `dict` replaced, which variables and lists may still hold.
+    replaced: std.ArrayList([*]const u8) = .empty,
     depth: u16 = 0,
     steps_left: usize = max_render_steps,
 
     const max_depth: u16 = 64;
+
+    /// Whether `v` is the native map, also as it was before a key was added.
+    fn isDict(self: *const Ctx, v: Value) bool {
+        if (v != .object or self.dict != .object or v.object.entries.capacity == 0) return false;
+        const entries = v.object.entries.bytes;
+        return entries == self.dict.object.entries.bytes or std.mem.findScalar([*]const u8, self.replaced.items, entries) != null;
+    }
 
     fn step(self: *Ctx) RenderError!void {
         if (self.steps_left == 0) return error.EvalError;
@@ -813,14 +827,21 @@ const Parser = struct {
 
     fn postfixOps(self: *Parser, start: Value, with_filter: bool) RenderError!Value {
         var v = start;
-        while (self.peek()) |c| {
+        while (true) {
+            if (self.ctx.isDict(v)) v = self.ctx.dict;
+            const c = self.peek() orelse break;
             try self.ctx.step();
             switch (c) {
                 '.' => {
                     self.pos += 1;
                     const name = try self.parseIdent();
                     if (self.peek() == '(') {
-                        const prefix = if (v == .object) v.object.get("__native") else null;
+                        const prefix: ?Value = if (v != .object)
+                            null
+                        else if (std.mem.eql(u8, name, "__setitem__") and self.ctx.isDict(v))
+                            .{ .string = self.ctx.native.?.dict }
+                        else
+                            v.object.get("__native");
                         const path = if (prefix) |p| if (p == .string) try self.ctx.arena.print("{s}.{s}", .{ p.string, name }) else name else name;
                         if (self.skip == 0 and prefix == null and v == .object and (std.mem.eql(u8, name, "items") or std.mem.eql(u8, name, "keys") or std.mem.eql(u8, name, "values"))) {
                             self.pos += 1;
@@ -1058,20 +1079,22 @@ const Parser = struct {
                 if (missing(arg.*)) arg.* = .null;
                 try checkWalk(arg.*);
             };
-            if (std.mem.endsWith(u8, name, ".__setitem__")) for (args[0..n]) |arg| if (holdsNative(arg)) return error.EvalError;
+            const sets = std.mem.endsWith(u8, name, ".__setitem__");
+            if (sets) for (args[0..n]) |arg| if (holdsDict(self.ctx, arg)) return error.EvalError;
             const result = try native.call(native.ctx, name, args[0..n], kwargs, self.ctx.arena);
-            if (std.mem.endsWith(u8, name, ".__setitem__") and n == 2 and args[0] == .string) {
-                const root = name[0 .. name.len - ".__setitem__".len];
-                if (self.ctx.scope.find(root)) |value| if (value.* == .object) {
-                    if (value.object.getPtr(args[0].string)) |slot| {
-                        slot.* = args[1];
-                    } else {
-                        // Copies of the map share its index, which cannot
-                        // hold an entry that only one of them has.
-                        value.object = try value.object.clone(self.ctx.arena);
-                        try value.object.put(self.ctx.arena, args[0].string, args[1]);
-                    }
-                };
+            if (sets and n == 2 and args[0] == .string) {
+                const old = self.ctx.dict;
+                if (old != .object) return result;
+                if (old.object.getPtr(args[0].string)) |slot| {
+                    slot.* = args[1];
+                } else {
+                    // Copies of the map share its index, which cannot
+                    // hold an entry that only one of them has.
+                    var grown = try old.object.clone(self.ctx.arena);
+                    try grown.put(self.ctx.arena, args[0].string, args[1]);
+                    try self.ctx.replaced.append(self.ctx.arena, old.object.entries.bytes);
+                    self.ctx.dict = .{ .object = grown };
+                }
             }
             return result;
         }
@@ -1850,12 +1873,11 @@ fn children(v: Value) ?[]const Value {
     };
 }
 
-/// Whether `v` is or holds an object that a native `__setitem__` changes. Stored
-/// in that object, it would contain itself.
-fn holdsNative(v: Value) bool {
-    if (v == .object and v.object.contains("__native")) return true;
+/// Whether `v` is or holds the native map. Stored in that map, it would contain itself.
+fn holdsDict(ctx: *const Ctx, v: Value) bool {
+    if (ctx.isDict(v)) return true;
     return for (children(v) orelse return false) |part| {
-        if (holdsNative(part)) break true;
+        if (holdsDict(ctx, part)) break true;
     } else false;
 }
 
@@ -2020,15 +2042,25 @@ test "fuzz checkWalk accepts exactly the values that a full walk can visit" {
             }
             const fits = levels <= jv.max_value_depth and nodes <= max_render_steps;
             try testing.expectEqual(fits, if (checkWalk(v)) |_| true else |_| false);
-            try testing.expect(!holdsNative(.{ .integer = 1 }));
+            const map: Value = .{ .object = blk: {
+                var map: std.json.ObjectMap = .empty;
+                try map.put(a, "v", v);
+                break :blk map;
+            } };
+            if (fits) {
+                var scope: Scope = .{};
+                const ctx: Ctx = .{ .arena = a, .scope = &scope, .out = null, .dict = map };
+                try testing.expect(!holdsDict(&ctx, v));
+                try testing.expect(holdsDict(&ctx, newArray(a, try a.dupe(Value, &.{ v, map }))));
+            }
         }
     }.run, .{});
 }
 
 test "a native __setitem__ inside a loop is visible after it" {
     const Store = struct {
-        fn call(_: *anyopaque, _: []const u8, _: []const Value, _: std.json.ObjectMap, _: std.mem.Allocator) RenderError!Value {
-            return .null;
+        fn call(_: *anyopaque, name: []const u8, _: []const Value, _: std.json.ObjectMap, _: std.mem.Allocator) RenderError!Value {
+            return if (std.mem.eql(u8, name, "data.__setitem__")) .null else error.EvalError;
         }
     };
     var unused: u8 = 0;
@@ -2036,18 +2068,32 @@ test "a native __setitem__ inside a loop is visible after it" {
     defer arena.deinit();
     const a = arena.allocator();
     var data: std.json.ObjectMap = .empty;
-    try data.put(a, "__native", .{ .string = "data" });
+    try data.ensureUnusedCapacity(a, 1);
     var vars: std.json.ObjectMap = .empty;
     try vars.put(a, "data", .{ .object = data });
     const cases = [_][2][]const u8{
         .{ "{% for i in range(3) %}{% do data.__setitem__('n', data.n|default(0) + i) %}{% endfor %}{ data.n }", "3" },
-        // More keys than a map holds without a hash index, and an older copy of it.
-        .{ "{% set old = data %}{% for i in range(20) %}{% do data.__setitem__('k' ~ i, i) %}{% endfor %}{ data.k19 }{ old.k19 is defined }{ data|length }", "19False21" },
+        // More keys than a map holds without a hash index, and a second name for it.
+        .{ "{% set old = data %}{% for i in range(20) %}{% do data.__setitem__('k' ~ i, i) %}{% endfor %}{ data.k19 }{ old.k19 is defined }{ data|length }", "19True20" },
+        .{ "{% set d = data %}{% do d.__setitem__('a', 1) %}{% do d.__setitem__('b', 2) %}{ data }", "{'a': 1, 'b': 2}" },
+        // Another value under the map's name, and the map behind a second one.
+        .{ "{% set d = data %}{% set data = 5 %}{% do d.__setitem__('a', 1) %}{ data }{ d }", "5{'a': 1}" },
+        .{ "{% set h = [data] %}{% do data.__setitem__('a', 1) %}{% do h[0].__setitem__('b', 2) %}{ h[0].b }{ data }{ h|first }", "2{'a': 1, 'b': 2}{'a': 1, 'b': 2}" },
+        .{ "{ data }{ data|length }{% if data %}full{% else %}empty{% endif %}{ data.get('a', 7) }{ data.items()|length }", "{}0empty70" },
     };
     for (cases) |case| {
         var template = try Template.init(testing.allocator, case[0]);
         defer template.deinit();
-        try testing.expectEqualStrings(case[1], try template.renderText(a, vars, .{ .ctx = &unused, .call = Store.call }));
+        try testing.expectEqualStrings(case[1], try template.renderText(a, vars, .{ .ctx = &unused, .call = Store.call, .dict = "data" }));
+    }
+    for ([_][]const u8{
+        "{% set data = {'x': 1} %}{% do data.__setitem__('y', 2) %}",
+        "{% for data in [{'x': 1}] %}{% do data.__setitem__('y', 2) %}{% endfor %}",
+        "{% set h = [data] %}{% do data.__setitem__('a', 1) %}{% do data.__setitem__('b', h) %}",
+    }) |source| {
+        var template = try Template.init(testing.allocator, source);
+        defer template.deinit();
+        try testing.expectError(error.EvalError, template.renderText(a, vars, .{ .ctx = &unused, .call = Store.call, .dict = "data" }));
     }
 }
 
