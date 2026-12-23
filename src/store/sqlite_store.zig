@@ -598,22 +598,22 @@ pub const SqliteStore = struct {
         // Neither source can contribute an id past this many to the page.
         const bound = start +| limit;
         var jobs: std.ArrayList(Job) = .empty;
-        {
-            const stmt = try self.cachedStmt(if (page.ascending) .history_keys_asc else .history_keys_desc);
-            defer resetStmt(stmt);
-            while (jobs.items.len < bound) {
-                switch (c.sqlite3_step(stmt)) {
-                    c.SQLITE_ROW => {},
-                    c.SQLITE_DONE => break,
-                    else => return Error.BackendError,
-                }
-                const key = colBytes(stmt, 0);
-                const id = std.fmt.parseInt(u64, key, 16) catch return null;
-                var canonical: [16]u8 = undefined;
-                if (!std.mem.eql(u8, key, std.mem.print(&canonical, "{X:0>6}", .{id}) catch unreachable)) return null;
-                if (c.sqlite3_column_int64(stmt, 1) == 0) return null;
-                try jobs.append(arena, .{ .id = id, .from_kv = true });
+        // Open until the page is read: each record would otherwise start and
+        // end a read transaction of its own.
+        const keys = try self.cachedStmt(if (page.ascending) .history_keys_asc else .history_keys_desc);
+        defer resetStmt(keys);
+        while (jobs.items.len < bound) {
+            switch (c.sqlite3_step(keys)) {
+                c.SQLITE_ROW => {},
+                c.SQLITE_DONE => break,
+                else => return Error.BackendError,
             }
+            const key = colBytes(keys, 0);
+            const id = std.fmt.parseInt(u64, key, 16) catch return null;
+            var canonical: [16]u8 = undefined;
+            if (!std.mem.eql(u8, key, std.mem.print(&canonical, "{X:0>6}", .{id}) catch unreachable)) return null;
+            if (c.sqlite3_column_int64(keys, 1) == 0) return null;
+            try jobs.append(arena, .{ .id = id, .from_kv = true });
         }
         if (try self.hasTable("job_history")) {
             if (jobs.items.len == 0) return try self.tablePage(arena, page);
