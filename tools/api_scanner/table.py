@@ -13,10 +13,14 @@ Regenerate with:  PYTHONPATH=tools uv run --locked python -m api_scanner table \
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 
 # Baselines and runtime dumps contain heterogeneous JSON records.
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Status legend.
 S_FULL = "✅ Full"
@@ -276,6 +280,45 @@ def _status_for(keys: list[str], implemented: bool) -> tuple[str, str]:
         if k in DELTAS:
             return DELTAS[k]
     return (S_FULL, MATCHES)
+
+
+# A top-level Zig test as `zig fmt` leaves it: one line, or up to the next `}`
+# in the first column.
+TEST_BLOCK = re.compile(
+    r"^test\b(?:[^\n]*\}$|.*?^\}$)", re.MULTILINE | re.DOTALL
+)
+
+
+def undocumented_unsent(source: Path) -> list[str]:
+    """Wire names of notifications that no shipped code sends and DELTAS does
+    not mark as different. `source` is phobos's `src` directory.
+
+    The API dump lists every name of `server/notify.zig`, sent or not. A name
+    counts as sent when `names.<name>` occurs in another file outside its test
+    blocks; `testutil` does not count.
+    """
+    registry = source / "server" / "notify.zig"
+    declared = dict(
+        re.findall(
+            r'^    pub const (\w+) = "(notify_\w+)";',
+            registry.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+    )
+    if not declared:
+        raise ValueError(f"{registry} declares no notification")
+    sent: set[str] = set()
+    for path in source.rglob("*.zig"):
+        if path == registry or path.is_relative_to(source / "testutil"):
+            continue
+        shipped = TEST_BLOCK.sub("", path.read_text(encoding="utf-8"))
+        sent.update(re.findall(r"\bnames\.(\w+)", shipped))
+    return sorted(
+        wire
+        for name, wire in declared.items()
+        if name not in sent
+        and DELTAS.get(f"notify:{wire}", (S_FULL, ""))[0] == S_FULL
+    )
 
 
 def _md_escape(s: str) -> str:

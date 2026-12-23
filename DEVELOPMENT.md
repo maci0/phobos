@@ -248,6 +248,10 @@ uv run --locked python -m pytest tools/api_scanner/tests -q \
   --basetemp=.scratch/api-scanner-tests
 ```
 
+Known differences are in `DELTAS` in `tools/api_scanner/table.py`, which
+`docs/api/API_COVERAGE.md` is generated from. `table --check` also fails for a
+notification that is declared but never sent, unless `DELTAS` gives the reason.
+
 When upstream Moonraker adds or changes endpoints, `diff` lists what moved:
 implement the delta, regenerate the baseline, and confirm that every name is covered again.
 

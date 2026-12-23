@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import random
+
+import pytest
+
 from api_scanner.table import (
     S_FULL,
     S_MISSING,
@@ -9,6 +13,7 @@ from api_scanner.table import (
     S_PARTIAL,
     classify_extra,
     generate,
+    undocumented_unsent,
 )
 
 BASELINE = {
@@ -100,6 +105,60 @@ def test_extensions_section_lists_extras():
     assert "`printer.info`" in md
 
 
+def write_source(root, names, files):
+    """A phobos `src` directory with the notification `names` and `files`."""
+    (root / "server").mkdir(parents=True)
+    declared = "".join(f'    pub const {n} = "notify_{n}";\n' for n in names)
+    (root / "server" / "notify.zig").write_text(
+        f"pub const names = struct {{\n{declared}}};\n// names.{names[0]}\n"
+    )
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return root
+
+
+def test_unsent_notification_needs_a_reason(tmp_path):
+    names = ["sent", "only_tested", "only_testutil", "nowhere", "agent_event", "sudo_alert"]
+    source = write_source(tmp_path / "src", names, {
+        "components/a.zig": "test { _ = names.only_tested; }\n\n"
+        'test "a" {\n    if (x) {\n    }\n    _ = names.only_tested;\n}\n\n'
+        "fn b() void {\n    bus.emit(io, notify.names.sent, x);\n}\n",
+        "testutil/server.zig": "const n = names.only_testutil;\n",
+    })
+    # sudo_alert has a reason in DELTAS. The agent_event entry says Full.
+    assert undocumented_unsent(source) == [
+        "notify_agent_event", "notify_nowhere", "notify_only_tested", "notify_only_testutil",
+    ]
+
+
+def test_unsent_check_refuses_a_registry_it_cannot_read(tmp_path):
+    source = write_source(tmp_path / "src", ["a"], {})
+    (source / "server" / "notify.zig").write_text("pub const names = .{};\n")
+    with pytest.raises(ValueError, match="declares no notification"):
+        undocumented_unsent(source)
+
+
+def test_unsent_check_finds_every_name_in_random_sources(tmp_path):
+    rng = random.Random(1234)
+    noise = ["", "// comment\n", "const tested = 1;\n", "\u00fc\n", "names .x\n", '"names"\n']
+    for case in range(100):
+        names = [f"n{i}" for i in range(rng.randint(1, 8))]
+        sent = {n for n in names if rng.random() < 0.5}
+        files = {
+            f"d{i}/{n}.zig": "".join(rng.sample([
+                rng.choice(noise),
+                f"fn f() void {{\n    x(names.{n});\n}}\n" if n in sent else "",
+                f"test {{\n    _ = names.{rng.choice(names)};\n}}\n",
+                f"test {{ _ = names.{rng.choice(names)}; }}\n",
+            ], 4))
+            for i, n in enumerate(names)
+        }
+        source = write_source(tmp_path / str(case), names, files)
+        assert undocumented_unsent(source) == sorted(f"notify_{n}" for n in names if n not in sent)
+
+
 def test_table_check_detects_stale(tmp_path):
     import json
 
@@ -110,18 +169,25 @@ def test_table_check_detects_stale(tmp_path):
     dump = tmp_path / "dump.json"
     dump.write_text(json.dumps(PHOBOS))
     out = tmp_path / "API_COVERAGE.md"
+    source = write_source(tmp_path / "src", ["klippy_ready"], {"a.zig": "names.klippy_ready"})
+    paths = ["--baseline", str(base), "--phobos", str(dump), "--phobos-source", str(source),
+             "--output", str(out)]
 
     # Generate → writes the file, exit 0.
-    rc = cli.main(["table", "--baseline", str(base), "--phobos", str(dump), "--output", str(out)])
+    rc = cli.main(["table", *paths])
     assert rc == 0
     assert out.is_file()
     # --check on the fresh file passes.
-    rc = cli.main(["table", "--baseline", str(base), "--phobos", str(dump), "--output", str(out), "--check"])
+    rc = cli.main(["table", *paths, "--check"])
     assert rc == 0
     # Corrupt the file → --check fails (exit 1).
     out.write_text("stale\n")
-    rc = cli.main(["table", "--baseline", str(base), "--phobos", str(dump), "--output", str(out), "--check"])
+    rc = cli.main(["table", *paths, "--check"])
     assert rc == 1
+    # A notification that nothing sends fails before the file is compared.
+    cli.main(["table", *paths])
+    (source / "a.zig").write_text("")
+    assert cli.main(["table", *paths, "--check"]) == 1
 
 
 def test_no_crash_on_empty_inputs():

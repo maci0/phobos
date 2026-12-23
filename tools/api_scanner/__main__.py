@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from . import coverage as cov_module
@@ -19,6 +20,7 @@ from . import table as table_module
 
 DEFAULT_SOURCE = "vendor/moonraker/moonraker"
 DEFAULT_BASELINE = "api/api_surface.json"
+PHOBOS_SOURCE = Path(__file__).resolve().parents[2] / "src"
 
 
 def _dump(obj: dict[str, Any]) -> str:
@@ -99,6 +101,12 @@ def cmd_table(args: argparse.Namespace) -> int:
     if not os.path.isfile(args.phobos):
         sys.stderr.write(f"phobos dump not found: {args.phobos}\n")
         return 2
+    if unsent := table_module.undocumented_unsent(args.phobos_source):
+        sys.stderr.write(
+            f"never sent: {', '.join(unsent)}; send them or add a "
+            '"notify:<name>" entry with the reason to DELTAS in table.py\n'
+        )
+        return 1
     rendered = table_module.generate(_load(args.baseline), _load(args.phobos))
     if args.check:
         if not os.path.isfile(args.output):
@@ -174,6 +182,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Moonraker baseline JSON (default: %(default)s)")
     tbl.add_argument("--phobos", required=True,
                      help="Path to phobos --dump-api JSON output")
+    tbl.add_argument("--phobos-source", type=Path, default=PHOBOS_SOURCE,
+                     help="phobos src directory, searched for sent notifications")
     tbl.add_argument("--output", default="docs/api/API_COVERAGE.md",
                      help="Write the table here; empty for stdout (default: %(default)s)")
     tbl.add_argument("--check", action="store_true",
