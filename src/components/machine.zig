@@ -1924,6 +1924,8 @@ fn performServiceAction(ctx: *MachineCtx, name: []const u8, alloc: std.mem.Alloc
         }
     }
     if (!ctx.serviceAllowed(name)) return error.ServiceNotAllowed;
+    // Like Moonraker, the server restarts its own unit but never stops or starts it.
+    if (action != .restart and std.mem.eql(u8, name, ctx.unit_name)) return error.ServiceNotAllowed;
     const provider = providerKind(ctx.provider_name);
     if ((provider == .systemd or provider == .supervisord) and (ctx.io != null or ctx.run_cmd_fn != null)) {
         try discoverServices(ctx, alloc);
@@ -3856,6 +3858,11 @@ test "service handlers: start/stop/restart update state; disallowed names refuse
     try testing.expectError(error.InvalidParams, handleServiceStart(@ptrCast(&c), .null, a));
     try testing.expectError(error.InvalidParams, handleServiceStop(@ptrCast(&c), .null, a));
     try testing.expectError(error.InvalidParams, handleServiceRestart(@ptrCast(&c), .null, a));
+
+    // The server's own unit can only be restarted.
+    try testing.expectError(error.ServiceNotAllowed, handleServiceStop(@ptrCast(&c), try objParams(a, "{\"service\":\"moonraker\"}"), a));
+    try testing.expectError(error.ServiceNotAllowed, handleServiceStart(@ptrCast(&c), try objParams(a, "{\"service\":\"moonraker\"}"), a));
+    try testing.expectEqualStrings("ok", (try handleServiceRestart(@ptrCast(&c), try objParams(a, "{\"service\":\"moonraker\"}"), a)).string);
 
     // A phobos component name is not a systemd unit to restart.
     try testing.expectError(error.ServiceNotAllowed, handleServiceRestart(@ptrCast(&c), try objParams(a, "{\"service\":\"history\"}"), a));
