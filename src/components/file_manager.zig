@@ -4654,6 +4654,8 @@ test "file observer: live registered roots update watches and notify clients" {
     defer ts.stop();
     const client = try ws.connect(ts, testing.allocator);
     defer client.close();
+    // Registration notifies at once; a reply proves this connection receives.
+    testing.allocator.free(try client.call(testing.allocator, "server.info", null));
     try testing.expect(ts.app.file_ctx.observer == null);
     try ts.app.file_ctx.startObserver();
     for ([_][]const u8{ "first", "replacement" }) |base| {
