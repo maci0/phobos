@@ -136,7 +136,7 @@ pub const FileCtx = struct {
     /// io is unset.
     metadata_cache_mutex: std.Io.Mutex = .init,
     /// Serializes moves, copies and archives, which release Core while they
-    /// transfer data. Never wait for it with Core held; see `lockTransfers`.
+    /// transfer data, and the publishing of uploads. Never wait for it with Core held; see `lockTransfers`.
     transfer_mutex: std.Io.Mutex = .init,
     /// `root/relative` paths omitted from listings. Forge-X `excludes`.
     excludes: [][]const u8 = &.{},
@@ -2009,7 +2009,7 @@ pub fn finishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, staged: *std.Io.Fil
     const requested = try std.Io.Dir.path.join(alloc, &.{ root, path, filename });
     const destination = try resolveRequestPath(ctx, alloc, requested);
     if (!packaged and std.mem.eql(u8, initial.abs, destination.abs)) {
-        if (ctx.bus) |bus| try bus.core.run(io, publishUpload, .{ ctx, alloc, staged, destination }) else try publishUpload(ctx, alloc, staged, destination);
+        try publishOffCore(ctx, io, alloc, staged, destination);
         return destination;
     }
     // Atomic's named staging descriptor may be write-only on ARM Linux.
@@ -2045,8 +2045,17 @@ pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.Fil
         try writer.end();
         try output.file.sync(io);
     }
-    if (ctx.bus) |bus| try bus.core.run(io, publishUpload, .{ ctx, alloc, &output, resolved }) else try publishUpload(ctx, alloc, &output, resolved);
+    try publishOffCore(ctx, io, alloc, &output, resolved);
     return resolved;
+}
+
+/// Call off Core. Waits for a running transfer: a move deletes its source after
+/// copying it, and an upload that arrived there in between with it.
+fn publishOffCore(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
+    try ctx.transfer_mutex.lock(io);
+    defer ctx.transfer_mutex.unlock(io);
+    if (ctx.bus) |bus| return bus.core.run(io, publishUpload, .{ ctx, alloc, output, resolved });
+    return publishUpload(ctx, alloc, output, resolved);
 }
 
 fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
@@ -2254,6 +2263,43 @@ test "a copy waits for another transfer without holding Core" {
     try copy.await(io);
     try testing.expect(core_free);
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/b.gcode"));
+}
+
+test "an upload waits for a running transfer without holding Core" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var core = @import("../server/core.zig").Core.init();
+    var conns = @import("../server/connections.zig").Connections.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var c = tr.ctx();
+    c.bus = &bus;
+    defer c.deinit();
+    const initial = try resolveRequestPath(&c, a, "config/a.cfg");
+    // The upload keeps its name, or is relocated.
+    for ([_][]const u8{ "a.cfg", "b.cfg" }) |name| {
+        var staged = try tr.tmp.dir.createFileAtomic(io, "config/a.cfg", .{ .replace = true });
+        defer staged.deinit(io);
+        try staged.file.writePositionalAll(io, name, 0);
+        const path = try std.Io.Dir.path.join(a, &.{ "config", name });
+
+        try c.transfer_mutex.lock(io);
+        var upload = try io.concurrent(finishUpload, .{ &c, a, &staged, initial, "config", "", name, null });
+        var ms: usize = 0;
+        while (c.transfer_mutex.state.load(.acquire) != .contended and tr.exists(path) == .missing and ms < 10_000) : (ms += 1) try io.sleep(.fromMilliseconds(1), .awake);
+        const early = tr.exists(path);
+        const core_free = core.mutex.tryLock();
+        if (core_free) core.unlock(io);
+        c.transfer_mutex.unlock(io);
+        _ = try upload.await(io);
+        try testing.expectEqual(StatKind.missing, early);
+        try testing.expect(core_free);
+        try testing.expectEqualStrings(name, try tr.tmp.dir.readFileAlloc(io, path, a, .limited(32)));
+    }
 }
 
 test "resolveRequestPath: unknown root → InvalidParams" {
