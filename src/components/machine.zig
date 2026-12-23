@@ -139,6 +139,9 @@ const cmd_timeout_s: f64 = 6;
 /// Cap on the stdout and on the stderr bytes one spawned command may buffer.
 const cmd_output_limit = 256 * 1024;
 const service_poll_ticks = 2;
+/// Seconds between the timer's discovery attempts while the provider command
+/// fails, as `systemctl` does on a host without systemd. Requests always try.
+const discovery_retry_s = 60;
 /// Cap on the services registry. Discovery admits at most
 /// `max_allowed_services` config-listed names plus the arbitrary
 /// moonraker*/klipper* prefix names; a hostile or broken provider
@@ -270,6 +273,8 @@ pub const MachineCtx = struct {
     services: std.array_hash_map.String(ServiceEntry) = .empty,
     /// Set once service discovery has run (it runs at most once, like Moonraker).
     services_discovered: bool = false,
+    /// Error and monotonic time of the last failed discovery. Guarded by Core.
+    discovery_failure: ?struct { err: anyerror, time: f64 } = null,
     allowed_services: ?[][]const u8 = null,
     /// When true, setIo will NOT spawn a proc_stat timer thread. Set by test
     /// harnesses before calling httpServer to avoid background-thread + thread-
@@ -575,6 +580,11 @@ fn pollServicesForClients(self: *MachineCtx, io: std.Io) void {
         bus.core.lock(io);
         defer bus.core.unlock(io);
         return invalidateSystemInfo(self);
+    }
+    {
+        bus.core.lock(io);
+        defer bus.core.unlock(io);
+        if (self.discovery_failure) |failure| if (clock.monotonicSeconds(io) - failure.time < discovery_retry_s) return;
     }
     var arena = std.heap.ArenaAllocator.init(self.gpa);
     defer arena.deinit();
@@ -1304,9 +1314,12 @@ fn discoverServices(ctx: *MachineCtx, alloc: std.mem.Allocator) !void {
         .simple, .none => return,
     };
     const result = ctx.runServiceCmd(alloc, argv, cmd_timeout_s) catch |err| {
-        std.log.warn("service discovery via '{s}' failed; no services discovered: {s}", .{ argv[0], @errorName(err) });
+        const repeated = if (ctx.discovery_failure) |last| last.err == err else false;
+        if (!repeated) std.log.warn("service discovery via '{s}' failed; no services discovered: {s}", .{ argv[0], @errorName(err) });
+        ctx.discovery_failure = .{ .err = err, .time = clock.monotonicSeconds(ctx.clock_io) };
         return;
     };
+    ctx.discovery_failure = null;
     defer alloc.free(result.stdout);
     defer alloc.free(result.stderr);
     var lines = std.mem.splitScalar(u8, result.stdout, '\n');
@@ -3925,6 +3938,34 @@ test "fuzz service polling parses bounded provider replies without host commands
             };
         }
     }.run, .{});
+}
+
+test "the timer retries a failing discovery once a minute, a request at once" {
+    var capture: FrameCapture = .{};
+    capture.init();
+    defer capture.deinit();
+    try capture.connect();
+    const Mock = struct {
+        runs: usize = 0,
+        fn run(raw: *anyopaque, _: std.mem.Allocator, _: []const []const u8) !MachineCtx.RunCmdResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            return error.CommandFailed;
+        }
+    };
+    var mock: Mock = .{};
+    var ctx = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .io = testing.io, .core = &capture.core, .bus = &capture.bus };
+    defer ctx.deinit();
+    ctx.setRunCmdFn(Mock.run, &mock);
+    for (0..3) |_| pollServicesForClients(&ctx, testing.io);
+    try testing.expectEqual(@as(usize, 1), mock.runs);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try ctx.pollServices(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), mock.runs);
+    ctx.discovery_failure.?.time -= discovery_retry_s;
+    pollServicesForClients(&ctx, testing.io);
+    try testing.expectEqual(@as(usize, 3), mock.runs);
 }
 
 test "service polling retries discovery after a transient provider failure" {

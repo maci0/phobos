@@ -30,6 +30,8 @@ active, `stopping` is deactivating, and other reported states are inactive.
 `supervisorctl status` exit code 3 is accepted for stopped programs.
 `[machine] supervisord_config_path` supplies `supervisorctl -c <path>` for
 discovery, actions, and polling. The path is one argv entry, never shell text.
+When the discovery command fails, as `systemctl` does without systemd, polling
+repeats it once a minute; a request that needs services runs it at once.
 
 The proc-stat worker samples its own CPU and memory use every second. It reads
 host CPU, memory, network and temperature files only while a client is connected.
