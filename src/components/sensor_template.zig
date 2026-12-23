@@ -61,7 +61,8 @@ pub const Template = struct {
         self.arena.deinit();
     }
 
-    /// Caller owns the text. Variables are borrowed; evaluation and output are bounded.
+    /// Caller owns the text, stripped of surrounding whitespace as template.py
+    /// does. Variables are borrowed; evaluation and output are bounded.
     pub fn renderText(self: *const Template, alloc: std.mem.Allocator, vars: std.json.ObjectMap, native: ?Native) RenderError![]const u8 {
         var storage: [max_render_bytes]u8 = undefined;
         var bounded = std.heap.FixedBufferAllocator.init(&storage);
@@ -73,7 +74,7 @@ pub const Template = struct {
         var output: [max_render_bytes]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&output);
         try exec(&ctx, self.nodes, &writer);
-        return alloc.dupe(u8, writer.buffered());
+        return alloc.dupe(u8, unicode_case.trim(writer.buffered()));
     }
 
     /// Execute with `payload` + `set_result`, recording measurements into

@@ -2931,7 +2931,7 @@ test "generic HTTP renders request and response templates against a local device
     defer ctx.deinit();
     ctx.setIo(io);
     var url: [96]u8 = undefined;
-    try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = try device.url(&url, "/switch"), .request_template = "{% do http_request.set_method('POST') %}{% do http_request.set_body('on') %}{% do http_request.add_header('content-type', 'text/plain') %}{% do http_request.send() %}", .response_template = "{% set response = http_request.last_response().json() %}{% if response.power == 1 %}on{% else %}off{% endif %}" });
+    try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = try device.url(&url, "/switch"), .request_template = "{% do http_request.set_method('POST') %}{% do http_request.set_body('on') %}{% do http_request.add_header('content-type', 'text/plain') %}{% do http_request.send() %}", .response_template = "{% set response = http_request.last_response().json() %}\n{% if response.power == 1 %}\non\n{% else %}\noff\n{% endif %}" });
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("on", try ctx.processDevice("plug", "on", false, arena.allocator()));

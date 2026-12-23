@@ -42,11 +42,11 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]co
 pub fn render(a: std.mem.Allocator, source: []const u8, globals: std.json.ObjectMap) ![]const u8 {
     var template = try Template.init(a, source);
     defer template.deinit();
-    return std.mem.trim(u8, try template.renderText(a, globals, null), &std.ascii.whitespace);
+    return template.renderText(a, globals, null);
 }
 
 fn expandPath(a: std.mem.Allocator, path: []const u8, home: ?[]const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, path, "~") and !std.mem.eql(u8, path, "~") and !(path.len > 1 and (path[1] == '/' or std.Io.Dir.path.isSep(path[1])))) return error.UnsupportedHomeDirectory;
+    if (std.mem.startsWith(u8, path, "~") and !std.mem.eql(u8, path, "~") and !(path.len > 1 and std.Io.Dir.path.isSep(path[1]))) return error.UnsupportedHomeDirectory;
     return host_mod.expandHome(a, path, home);
 }
 
