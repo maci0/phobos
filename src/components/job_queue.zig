@@ -1523,7 +1523,6 @@ const NoopStore = struct {
         return null;
     }
     fn i(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {}
-    fn u(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {}
     fn d(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds.Error!std.json.Value {
         return .null;
     }
@@ -1533,7 +1532,7 @@ const NoopStore = struct {
     fn gn(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8) ds.Error!std.json.Value {
         return .null;
     }
-    const vtable: ds.VTable = .{ .getItem = g, .insertItem = i, .updateItem = u, .deleteItem = d, .listNamespaces = ln, .getNamespace = gn };
+    const vtable: ds.VTable = .{ .getItem = g, .insertItem = i, .deleteItem = d, .listNamespaces = ln, .getNamespace = gn };
     var dummy: u8 = 0;
     fn store() ds.DataStore {
         return .{ .ctx = @ptrCast(&dummy), .vtable = &vtable };

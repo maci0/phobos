@@ -1016,7 +1016,6 @@ const NullDS = struct {
         return null;
     }
     fn vtInsert(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {}
-    fn vtUpdate(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {}
     fn vtDelete(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds.Error!std.json.Value {
         return ds.Error.KeyNotFound;
     }
@@ -1029,7 +1028,6 @@ const NullDS = struct {
     const vtable: ds.VTable = .{
         .getItem = vtGetItem,
         .insertItem = vtInsert,
-        .updateItem = vtUpdate,
         .deleteItem = vtDelete,
         .listNamespaces = vtList,
         .getNamespace = vtGetNs,

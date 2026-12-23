@@ -8,7 +8,7 @@
 //! Pure Zig, no C dependency: the lean alternative to the SQLite backend for
 //! deployments that don't need Moonraker `moonraker-sql.db` compatibility. The
 //! dotted-key path semantics are shared with the other backends via
-//! `datastore.zig` (`parseKey`/`getPath`/`insertPath`/`updatePath`/`deletePath`).
+//! `datastore.zig` (`parseKey`/`getPath`/`insertPath`/`deletePath`).
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
@@ -149,18 +149,6 @@ pub const FileStore = struct {
         var record: json.Value = .null;
         if (segs.len > 1) record = obj.get(segs[0]) orelse .{ .object = .empty };
         const new_record = try ds.insertPath(arena, record, segs[1..], value);
-        try obj.put(arena, segs[0], new_record);
-        try self.save(arena, namespace, obj);
-    }
-
-    pub fn updateItem(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
-        const pk = try ds.parseKey(key);
-        const segs = pk.slice();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        var obj = try self.load(arena, namespace);
-        const record = obj.get(segs[0]) orelse return Error.KeyNotFound;
-        const new_record = try ds.updatePath(arena, record, segs[1..], value);
         try obj.put(arena, segs[0], new_record);
         try self.save(arena, namespace, obj);
     }
@@ -374,7 +362,6 @@ pub const FileStore = struct {
     const vtable: ds.VTable = .{
         .getItem = vtGetItem,
         .insertItem = vtInsertItem,
-        .updateItem = vtUpdateItem,
         .deleteItem = vtDeleteItem,
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
@@ -391,9 +378,6 @@ pub const FileStore = struct {
     }
     fn vtInsertItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key, value: json.Value) Error!void {
         return insertItem(@ptrCast(@alignCast(ctx)), arena, namespace, key, value);
-    }
-    fn vtUpdateItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key, value: json.Value) Error!void {
-        return updateItem(@ptrCast(@alignCast(ctx)), arena, namespace, key, value);
     }
     fn vtDeleteItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key) Error!json.Value {
         return deleteItem(@ptrCast(@alignCast(ctx)), arena, namespace, key);
@@ -447,8 +431,7 @@ test "FileStore: insert / get / update / delete round-trip + persistence" {
         try fs.insertItem(a, "moonraker", "file_manager.metadata_version", .{ .integer = 3 });
         const got = (try fs.getItem(a, "moonraker", "file_manager.metadata_version")).?;
         try testing.expectEqual(@as(i64, 3), got.integer);
-        // update
-        try fs.updateItem(a, "moonraker", "file_manager.metadata_version", .{ .integer = 4 });
+        try fs.insertItem(a, "moonraker", "file_manager.metadata_version", .{ .integer = 4 });
         try testing.expectEqual(@as(i64, 4), (try fs.getItem(a, "moonraker", "file_manager.metadata_version")).?.integer);
         // a string record + a whole-namespace read
         try fs.insertItem(a, "moonraker", "instance_id", .{ .string = "abc123" });
@@ -491,7 +474,6 @@ test "FileStore: missing key/namespace error/empty as expected" {
     defer fs.deinit();
 
     try testing.expect((try fs.getItem(a, "nope", "x")) == null);
-    try testing.expectError(Error.KeyNotFound, fs.updateItem(a, "nope", "x", .{ .integer = 1 }));
     try testing.expectError(Error.KeyNotFound, fs.deleteItem(a, "nope", "x"));
     const empty = try fs.getNamespace(a, "nope");
     try testing.expectEqual(@as(usize, 0), empty.object.count());

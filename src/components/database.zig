@@ -1875,7 +1875,7 @@ test "database item handlers preserve array key segments on both backends" {
             const got = try handleGetItem(&ctx, body, a);
             try testing.expectEqual(@as(i64, 42), got.object.get("value").?.integer);
             var segments: [ds.max_key_segments][]const u8 = undefined;
-            try store.updateItem(a, "fluidd", try requestKey(body.object.get("key").?, &segments), .{ .integer = 43 });
+            try store.insertItem(a, "fluidd", try requestKey(body.object.get("key").?, &segments), .{ .integer = 43 });
             const removed = try handleDeleteItem(&ctx, body, a);
             try testing.expectEqual(@as(i64, 43), removed.object.get("value").?.integer);
             try testing.expectError(error.MissingDbKey, handleGetItem(&ctx, body, a));

@@ -1318,7 +1318,6 @@ test "handleList: unreadable store errors instead of reporting no entries" {
         const vtable: ds.VTable = .{
             .getItem = getItem,
             .insertItem = insertItem,
-            .updateItem = insertItem,
             .deleteItem = deleteItem,
             .listNamespaces = listNamespaces,
             .getNamespace = getNamespace,

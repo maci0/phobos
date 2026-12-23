@@ -2,9 +2,7 @@
 //!
 //! One implementation for every component test, so the copies cannot
 //! drift: keys and values are deep-copied into the store's allocator
-//! (callers pass per-request arena memory), `updateItem` requires an
-//! existing key (`NamespaceNotFound`/`KeyNotFound`, matching the real
-//! backends), and reads return a deep copy (matching the backends'
+//! (callers pass per-request arena memory), and reads return a deep copy (matching the backends'
 //! per-get decode). The `writes` counter and `fail_reads`/`fail_writes`
 //! switches let tests assert write counts and inject backend errors.
 //! `read_error`/`write_error`/`delete_error` inject a specific `ds.Error`;
@@ -126,16 +124,6 @@ pub const MemStore = struct {
         self.writes += 1;
     }
 
-    fn vtUpdateItem(ctx: *anyopaque, _: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key, value: std.json.Value) ds.Error!void {
-        const self: *MemStore = @ptrCast(@alignCast(ctx));
-        if (self.write_error) |err| return err;
-        if (self.fail_writes) return ds.Error.BackendError;
-        const n = self.getNs(ns) orelse return ds.Error.NamespaceNotFound;
-        if (!n.data.contains(recordKey(request_key))) return ds.Error.KeyNotFound;
-        self.put(ns, recordKey(request_key), value) catch return ds.Error.OutOfMemory;
-        self.writes += 1;
-    }
-
     fn vtDeleteItem(ctx: *anyopaque, arena: std.mem.Allocator, ns: [:0]const u8, request_key: ds.Key) ds.Error!std.json.Value {
         const self: *MemStore = @ptrCast(@alignCast(ctx));
         if (self.delete_error) |err| return err;
@@ -214,7 +202,6 @@ pub const MemStore = struct {
     pub const vtable: ds.VTable = .{
         .getItem = vtGetItem,
         .insertItem = vtInsertItem,
-        .updateItem = vtUpdateItem,
         .deleteItem = vtDeleteItem,
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
@@ -222,17 +209,18 @@ pub const MemStore = struct {
     };
 };
 
-test "insert, update-requires-existing, delete, namespace isolation" {
+test "insert, replace, delete, injected write error" {
     const testing = std.testing;
     const a = std.testing.allocator;
     var mem = MemStore.init(a);
     defer mem.deinit();
     const store = mem.dataStore();
     try testing.expectEqual(@as(?std.json.Value, null), try store.getItem(a, "ns", "k"));
-    try testing.expectError(ds.Error.NamespaceNotFound, store.updateItem(a, "ns", "k", .null));
     try store.insertItem(a, "ns", "k", .{ .integer = 1 });
-    try testing.expectError(ds.Error.KeyNotFound, store.updateItem(a, "ns", "missing", .null));
-    try store.updateItem(a, "ns", "k", .{ .integer = 2 });
+    try store.insertItem(a, "ns", "k", .{ .integer = 2 });
+    try testing.expectEqual(@as(usize, 2), mem.writes);
+    mem.write_error = error.BackendError;
+    try testing.expectError(error.BackendError, store.insertItem(a, "ns", "k", .{ .integer = 3 }));
     try std.testing.expectEqual(@as(i64, 2), (try store.getItem(a, "ns", "k")).?.integer);
     const removed = try store.deleteItem(a, "ns", "k");
     try std.testing.expectEqual(@as(i64, 2), removed.integer);

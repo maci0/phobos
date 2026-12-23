@@ -439,18 +439,6 @@ pub const SqliteStore = struct {
         try self.execSql("COMMIT");
     }
 
-    pub fn updateItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
-        const pk = try ds.parseKey(key);
-        const segs = pk.slice();
-        self.lockRmw();
-        defer self.unlockRmw();
-        try self.beginWriteTx();
-        errdefer self.rollbackWriteTx();
-        const record = (try self.getRecord(arena, namespace, segs[0])) orelse return Error.KeyNotFound;
-        try self.putRecord(arena, namespace, segs[0], try ds.updatePath(arena, record, segs[1..], value));
-        try self.execSql("COMMIT");
-    }
-
     pub fn deleteItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         const pk = try ds.parseKey(key);
         const segs = pk.slice();
@@ -986,7 +974,6 @@ pub const SqliteStore = struct {
     pub const vtable: ds.VTable = .{
         .getItem = vtGetItem,
         .insertItem = vtInsertItem,
-        .updateItem = vtUpdateItem,
         .deleteItem = vtDeleteItem,
         .listNamespaces = vtListNamespaces,
         .getNamespace = vtGetNamespace,
@@ -1004,9 +991,6 @@ pub const SqliteStore = struct {
     }
     fn vtInsertItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key, value: json.Value) Error!void {
         return insertItem(@ptrCast(@alignCast(ctx)), arena, namespace, key, value);
-    }
-    fn vtUpdateItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key, value: json.Value) Error!void {
-        return updateItem(@ptrCast(@alignCast(ctx)), arena, namespace, key, value);
     }
     fn vtDeleteItem(ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: ds.Key) Error!json.Value {
         return deleteItem(@ptrCast(@alignCast(ctx)), arena, namespace, key);
@@ -1904,19 +1888,18 @@ test "SqliteStore: dotted mutations preserve migrated job records" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for (0..3) |operation| {
+    for (0..2) |operation| {
         var s = try SqliteStore.open(testing.io, ":memory:");
         defer s.deinit();
         try createJobHistory(&s);
         switch (operation) {
             0 => try s.insertItem(a, "history", "000001.metadata.layers", .{ .integer = 8 }),
-            1 => try s.updateItem(a, "history", "000001.metadata.layers", .{ .integer = 8 }),
-            2 => try testing.expectEqual(@as(i64, 3), (try s.deleteItem(a, "history", "000001.metadata.layers")).integer),
+            1 => try testing.expectEqual(@as(i64, 3), (try s.deleteItem(a, "history", "000001.metadata.layers")).integer),
             else => unreachable,
         }
         try testing.expectEqualStrings("a.gcode", (try s.getItem(a, "history", "000001.filename")).?.string);
         const layers = try s.getItem(a, "history", "000001.metadata.layers");
-        if (operation == 2) try testing.expect(layers == null) else try testing.expectEqual(@as(i64, 8), layers.?.integer);
+        if (operation == 1) try testing.expect(layers == null) else try testing.expectEqual(@as(i64, 8), layers.?.integer);
         try testing.expectEqual(@as(usize, 2), (try s.getNamespace(a, "history")).object.count());
     }
 }
@@ -2034,7 +2017,7 @@ test "SqliteStore: migrated totals stay visible and mutations preserve other fie
     try testing.expectEqualStrings("reading", all.get("aux_totals").?.array.items[0].object.get("field").?.string);
     try testing.expectEqual(@as(f64, 10), all.get("totals").?.object.get("total_time").?.float);
     try s.insertItem(a, "history_totals", "totals.total_jobs", .{ .integer = 11 });
-    try s.updateItem(a, "history_totals", "totals.total_time", .{ .integer = 20 });
+    try s.insertItem(a, "history_totals", "totals.total_time", .{ .integer = 20 });
     _ = try s.deleteItem(a, "history_totals", "totals.total_jobs");
     try testing.expect((try s.getItem(a, "history_totals", "totals.total_jobs")) == null);
     try testing.expectEqual(@as(i64, 20), (try s.getItem(a, "history_totals", "totals.total_time")).?.integer);
@@ -2065,16 +2048,15 @@ test "fuzz SqliteStore: migrated dotted mutations retain unrelated job fields" {
             var bytes: [8]u8 = undefined;
             smith.bytesWithHash(&bytes, 0);
             const number = std.mem.readInt(i64, &bytes, .little);
-            const operation = bytes[0] % 3;
+            const operation = bytes[0] % 2;
             switch (operation) {
                 0 => try s.insertItem(a, "history", "000001.metadata.layers", .{ .integer = number }),
-                1 => try s.updateItem(a, "history", "000001.metadata.layers", .{ .integer = number }),
-                2 => _ = try s.deleteItem(a, "history", "000001.metadata.layers"),
+                1 => _ = try s.deleteItem(a, "history", "000001.metadata.layers"),
                 else => unreachable,
             }
             try testing.expectEqualStrings("a.gcode", (try s.getItem(a, "history", "000001.filename")).?.string);
             const layers = try s.getItem(a, "history", "000001.metadata.layers");
-            if (operation == 2) try testing.expect(layers == null) else try testing.expectEqual(number, layers.?.integer);
+            if (operation == 1) try testing.expect(layers == null) else try testing.expectEqual(number, layers.?.integer);
         }
     }.run, .{});
 }
@@ -2378,7 +2360,7 @@ test "SqliteStore: insert/get/update/delete + persistence (in-file)" {
         defer s.deinit();
         try s.insertItem(a, "moonraker", "file_manager.metadata_version", .{ .integer = 3 });
         try testing.expectEqual(@as(i64, 3), (try s.getItem(a, "moonraker", "file_manager.metadata_version")).?.integer);
-        try s.updateItem(a, "moonraker", "file_manager.metadata_version", .{ .integer = 4 });
+        try s.insertItem(a, "moonraker", "file_manager.metadata_version", .{ .integer = 4 });
         try s.insertItem(a, "moonraker", "instance_id", .{ .string = "abc" });
     }
     {

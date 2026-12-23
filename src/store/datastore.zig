@@ -24,12 +24,6 @@
 //!     objects for missing ones (getitem_with_default); the final segment is
 //!     assigned. A non-object encountered at an intermediate segment is an
 //!     error (`NotAnObject`).
-//!   * update_item: the top-level record must already exist. Single segment:
-//!     if both existing record and new value are objects, they are *merged*
-//!     (dict.update); otherwise replaced. Multiple segments: intermediate
-//!     path must already exist and resolve to an object, and the final
-//!     segment must already be present; if existing leaf and value are both
-//!     objects they merge, else the leaf is replaced.
 //!   * delete_item: walks to the parent of the final segment (which must
 //!     exist) and removes the final key, returning the removed value. If the
 //!     top-level record becomes empty (single-segment delete, or the record
@@ -40,6 +34,7 @@
 
 const std = @import("std");
 const json = std.json;
+const sort_strings = @import("../util/sort_strings.zig");
 
 /// Row cap for the debug `get_table` read (`server.database.get_table`):
 /// a debug dump must not materialize an unbounded table (every history
@@ -181,73 +176,10 @@ pub fn insertPath(
         }
     }
     switch (cur.*) {
-        .object => |*obj| {
-            const last = segments[segments.len - 1];
-            const dup = try alloc.dupe(u8, last);
-            const gop = try obj.getOrPut(alloc, dup);
-            if (gop.found_existing) alloc.free(dup);
-            gop.value_ptr.* = value;
-        },
+        .object => |*obj| (try getOrCreateObject(alloc, obj, segments[segments.len - 1])).* = value,
         else => return Error.NotAnObject,
     }
     return root;
-}
-
-/// Update `value` at the dotted path within an existing `record`, returning
-/// the updated record. Mirrors database.py `update_item`: requires the path
-/// to already exist; object values merge rather than replace.
-pub fn updatePath(
-    alloc: std.mem.Allocator,
-    record: json.Value,
-    segments: []const []const u8,
-    value: json.Value,
-) Error!json.Value {
-    if (segments.len == 0) {
-        // Single-segment update: merge objects, else replace.
-        if (record == .object and value == .object) {
-            var rec = record;
-            try mergeInto(alloc, &rec.object, value.object);
-            return rec;
-        }
-        return value;
-    }
-
-    if (record != .object) return Error.KeyNotFound;
-    var root = record;
-    var cur: *json.Value = &root;
-    for (segments[0 .. segments.len - 1]) |seg| {
-        switch (cur.*) {
-            .object => |obj| {
-                cur = obj.getPtr(seg) orelse return Error.KeyNotFound;
-            },
-            else => return Error.NotAnObject,
-        }
-    }
-    switch (cur.*) {
-        .object => |*obj| {
-            const last = segments[segments.len - 1];
-            const existing = obj.getPtr(last) orelse return Error.KeyNotFound;
-            if (existing.* == .object and value == .object) {
-                try mergeInto(alloc, &existing.object, value.object);
-            } else {
-                existing.* = value;
-            }
-        },
-        else => return Error.NotAnObject,
-    }
-    return root;
-}
-
-/// Shallow-merge `src` entries into `dst` (database.py uses dict.update).
-/// Keys are duplicated with `alloc`; values are taken by reference.
-fn mergeInto(alloc: std.mem.Allocator, dst: *json.ObjectMap, src: json.ObjectMap) Error!void {
-    var it = src.iterator();
-    while (it.next()) |e| {
-        const dup = try alloc.dupe(u8, e.key_ptr.*);
-        const gop = try dst.getOrPut(alloc, dup);
-        if (gop.found_existing) alloc.free(dup);
-        gop.value_ptr.* = e.value_ptr.*;
-    }
 }
 
 /// Result of a dotted-path delete.
@@ -316,7 +248,6 @@ pub const RestoreInfo = struct {
 pub const VTable = struct {
     getItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!?json.Value,
     insertItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key, value: json.Value) Error!void,
-    updateItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key, value: json.Value) Error!void,
     deleteItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!json.Value,
     listNamespaces: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error![][]const u8,
     getNamespace: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value,
@@ -356,9 +287,6 @@ pub const DataStore = struct {
     }
     pub fn insertItem(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
         return self.vtable.insertItem(self.ctx, arena, namespace, Key.init(key), value);
-    }
-    pub fn updateItem(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
-        return self.vtable.updateItem(self.ctx, arena, namespace, Key.init(key), value);
     }
     pub fn deleteItem(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
         return self.vtable.deleteItem(self.ctx, arena, namespace, Key.init(key));
@@ -417,34 +345,22 @@ pub const DataStore = struct {
         if (self.vtable.getTable) |op| return op(self.ctx, arena, table_name, row_cap);
         if (!std.mem.eql(u8, table_name, "namespace_store")) return Error.TableNotFound;
         const namespaces = try self.listNamespaces(arena);
+        sort_strings.sort(namespaces);
         var rows: std.ArrayList(json.Value) = .empty;
         for (namespaces) |ns| {
-            var ns_obj = try self.getNamespace(arena, try arena.dupeSentinel(u8, ns, 0));
-            if (ns_obj != .object) continue;
-            var it = ns_obj.object.iterator();
-            while (it.next()) |kv| {
+            const records = try self.getNamespace(arena, try arena.dupeSentinel(u8, ns, 0));
+            if (records != .object) continue;
+            const keys = try arena.dupe([]const u8, records.object.keys());
+            sort_strings.sort(keys);
+            for (keys) |key| {
                 if (row_cap > 0 and rows.items.len >= row_cap) return Error.BackendError;
                 var row: json.ObjectMap = .empty;
                 try row.put(arena, "namespace", .{ .string = ns });
-                try row.put(arena, "key", .{ .string = kv.key_ptr.* });
-                try row.put(arena, "value", kv.value_ptr.*);
+                try row.put(arena, "key", .{ .string = key });
+                try row.put(arena, "value", records.object.get(key).?);
                 try rows.append(arena, .{ .object = row });
             }
         }
-        std.mem.sort(json.Value, rows.items, {}, struct {
-            fn lessThan(_: void, a: json.Value, b: json.Value) bool {
-                const ans = if (a == .object) (a.object.get("namespace") orelse .null) else .null;
-                const bns = if (b == .object) (b.object.get("namespace") orelse .null) else .null;
-                const ak = if (a == .object) (a.object.get("key") orelse .null) else .null;
-                const bk = if (b == .object) (b.object.get("key") orelse .null) else .null;
-                const as = if (ans == .string) ans.string else "";
-                const bs = if (bns == .string) bns.string else "";
-                if (!std.mem.eql(u8, as, bs)) return std.mem.lessThan(u8, as, bs);
-                const aks = if (ak == .string) ak.string else "";
-                const bks = if (bk == .string) bk.string else "";
-                return std.mem.lessThan(u8, aks, bks);
-            }
-        }.lessThan);
         return rows.toOwnedSlice(arena);
     }
 };
@@ -463,7 +379,6 @@ const MemStore = struct {
         return &.{
             .getItem = getItem,
             .insertItem = insertItem,
-            .updateItem = insertItem,
             .deleteItem = deleteItem,
             .listNamespaces = listNamespaces,
             .getNamespace = getNamespace,
@@ -596,30 +511,6 @@ test "insertPath: non-object intermediate is overwritten at root, error deeper" 
     try testing.expectEqual(@as(i64, 9), got.integer);
 }
 
-test "updatePath: merges objects on single segment" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const base = try parseJson(a, "{\"x\":1,\"y\":2}");
-    const add = try parseJson(a, "{\"y\":9,\"z\":3}");
-    const rec = try updatePath(a, base.value, &.{}, add.value);
-    try testing.expectEqual(@as(i64, 1), (try getPath(rec, &.{"x"})).integer);
-    try testing.expectEqual(@as(i64, 9), (try getPath(rec, &.{"y"})).integer);
-    try testing.expectEqual(@as(i64, 3), (try getPath(rec, &.{"z"})).integer);
-}
-
-test "updatePath: nested requires existing leaf" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const base = try parseJson(a, "{\"b\":{\"c\":1}}");
-    const rec = try updatePath(a, base.value, &.{ "b", "c" }, .{ .integer = 5 });
-    try testing.expectEqual(@as(i64, 5), (try getPath(rec, &.{ "b", "c" })).integer);
-
-    const base2 = try parseJson(a, "{\"b\":{\"c\":1}}");
-    try testing.expectError(Error.KeyNotFound, updatePath(a, base2.value, &.{ "b", "missing" }, .{ .integer = 5 }));
-}
-
 test "deletePath: nested delete keeps record, returns removed value" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -697,13 +588,10 @@ test "fuzz path ops: random JSON + key segments never crash or leak" {
             const val_choices = [_][]const u8{ "1", "true", "{\"k\":2}", "\"v\"" };
             const vparsed = parseJson(a, val_choices[buf[5] % val_choices.len]) catch return;
 
-            const op = buf[6] % 3;
-            switch (op) {
-                0 => _ = insertPath(a, parsed.value, segs[0..nseg], vparsed.value) catch {},
-                1 => _ = updatePath(a, parsed.value, segs[0..nseg], vparsed.value) catch {},
-                2 => _ = deletePath(parsed.value, segs[0..nseg]) catch {},
-                else => unreachable,
-            }
+            if (buf[6] % 2 == 0)
+                _ = insertPath(a, parsed.value, segs[0..nseg], vparsed.value) catch {}
+            else
+                _ = deletePath(parsed.value, segs[0..nseg]) catch {};
         }
     }.run, .{});
 }
