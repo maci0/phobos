@@ -521,9 +521,17 @@ test "WS agent disconnect wakes pending callers and cancels its own outstanding 
     const list = try ts.get(alloc, "/server/extensions/list");
     defer alloc.free(list);
     try std.testing.expect(std.mem.find(u8, list, "\"agents\":[]") != null);
-    ts.app.extensions_ctx.pending_mutex.lockUncancelable(ts.io);
-    defer ts.app.extensions_ctx.pending_mutex.unlock(ts.io);
-    try std.testing.expectEqual(@as(usize, 0), ts.app.extensions_ctx.pending.count());
+    // The agent's own request ends on another task.
+    const deadline: Io.Clock.Timestamp = .fromNow(ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (true) {
+        {
+            ts.app.extensions_ctx.pending_mutex.lockUncancelable(ts.io);
+            defer ts.app.extensions_ctx.pending_mutex.unlock(ts.io);
+            if (ts.app.extensions_ctx.pending.count() == 0) break;
+        }
+        try std.testing.expect(deadline.compare(.gt, .now(ts.io, .awake)));
+        try ts.io.sleep(.fromMilliseconds(1), .awake);
+    }
 }
 
 test "WS upgrade times out on silent and incomplete response headers" {
