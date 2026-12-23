@@ -1873,6 +1873,53 @@ test "SqliteStore.open keeps the shared-memory lock while restricting permission
     try testing.expect(std.mem.find(u8, locks, held) != null);
 }
 
+test "SqliteStore.open waits for a lock another connection releases" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/live.db", .{root}, 0);
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_initialize());
+    var other: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(other);
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_open_v2(path.ptr, &other, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX, null));
+    try testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(other, "CREATE TABLE t(x); BEGIN EXCLUSIVE;", null, null, null));
+    const thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, struct {
+        fn release(db: ?*c.sqlite3, clock: std.Io) void {
+            clock.sleep(.fromMilliseconds(200), .awake) catch {};
+            _ = c.sqlite3_exec(db, "COMMIT;", null, null, null);
+        }
+    }.release, .{ other, io });
+    defer thread.join();
+    var db = try SqliteStore.open(io, path);
+    defer db.deinit();
+    const stmt = try db.prepare("PRAGMA journal_mode");
+    defer _ = c.sqlite3_finalize(stmt);
+    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
+    try testing.expectEqualStrings("wal", colTextRaw(stmt, 0).?);
+}
+
+test "SqliteStore.open closes the database when a late step fails" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var path_buf: [512]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buf, "{s}/live.db", .{root}, 0);
+    {
+        // A table under the index's name makes creating that index fail.
+        var seed = try SqliteStore.open(io, path);
+        defer seed.deinit();
+        try seed.execSql("CREATE TABLE job_totals (provider TEXT, field TEXT); CREATE TABLE idx_job_totals_provider_field (x);");
+    }
+    try testing.expectError(Error.BackendError, SqliteStore.open(io, path));
+    // Closing the last connection removes the write-ahead log.
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "live.db-wal", .{}));
+}
+
 test "SqliteStore backup publishes a verified durable file atomically" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
@@ -3053,6 +3100,18 @@ test "SqliteStore getHistoryMaxJobId tracks KV and table maxima" {
     try testing.expectEqual(@as(?u64, 42), try s.getHistoryMaxJobId(a));
     _ = try s.deleteItem(a, "history", "00000A");
     try testing.expectEqual(@as(?u64, 42), try s.getHistoryMaxJobId(a));
+}
+
+test "SqliteStore getHistoryMaxJobId reports a failed table read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    // abs() of the smallest integer raises an overflow while stepping.
+    try s.execSql("CREATE TABLE job_history (raw INTEGER); INSERT INTO job_history VALUES (-9223372036854775807 - 1);");
+    try s.execSql("ALTER TABLE job_history ADD COLUMN job_id INTEGER GENERATED ALWAYS AS (abs(raw));");
+    try testing.expectError(Error.BackendError, s.getHistoryMaxJobId(a));
 }
 
 test "SqliteStore reuses history page statements across calls" {
