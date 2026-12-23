@@ -168,14 +168,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     tbl = sub.add_parser(
         "table",
-        help="Generate the per-call API coverage table (Markdown) to stdout.",
+        help="Generate the per-call API coverage table (Markdown).",
     )
     tbl.add_argument("--baseline", default=DEFAULT_BASELINE,
                      help="Moonraker baseline JSON (default: %(default)s)")
     tbl.add_argument("--phobos", required=True,
                      help="Path to phobos --dump-api JSON output")
     tbl.add_argument("--output", default="docs/api/API_COVERAGE.md",
-                     help="Write the table here instead of stdout (default: %(default)s)")
+                     help="Write the table here; empty for stdout (default: %(default)s)")
     tbl.add_argument("--check", action="store_true",
                      help="Exit 1 if --output is stale (CI gate); don't rewrite it.")
     tbl.set_defaults(func=cmd_table)

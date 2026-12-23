@@ -8,7 +8,7 @@ Driven by:
   * the curated DELTAS below: known behavioural differences.
 
 Regenerate with:  PYTHONPATH=tools uv run --locked python -m api_scanner table \\
-                    --phobos <dump.json> > docs/api/API_COVERAGE.md
+                    --phobos <dump.json>
 """
 
 from __future__ import annotations

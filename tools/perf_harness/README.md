@@ -29,8 +29,8 @@ latency, RSS and CPU time per completed request are better.
 
 Requires [`vegeta`](https://github.com/tsenart/vegeta) for load and `perf` or
 `bpftrace` for profiling, plus `curl`, `jq`, `uv` and Zig. `profile.sh` also needs
-[FlameGraph](https://github.com/brendangregg/FlameGraph) at `$FLAMEGRAPH_DIR`
-(default `~/FlameGraph`). Set `MOONRAKER_PYTHON` to an existing Moonraker
+[FlameGraph](https://github.com/brendangregg/FlameGraph) at `$FLAMEGRAPH_DIR`,
+which has no default. Set `MOONRAKER_PYTHON` to an existing Moonraker
 environment for `bench_local.sh`; it defaults to `vendor/moonraker/.venv/bin/python`.
 The scripts do not install dependencies.
 
@@ -80,7 +80,7 @@ have matching workloads, rates, durations and repetitions. Sibling
 `phobos/idle.json` and `moonraker/idle.json` supply `rss_kib_median` and
 `cpu_percent_one_core`. It rejects missing or invalid measurements, draws trial
 min/max ranges, and records input SHA256s beside the four PNGs. It contains no
-historical measurements and does not write to `docs/` automatically. Run it
+historical measurements and does not write to `docs/` automatically. Run
 `uv run --locked tools/perf_harness/plot_perf.py` so the project-locked
 matplotlib is available.
 
