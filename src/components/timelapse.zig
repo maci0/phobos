@@ -11,6 +11,7 @@ const notify = @import("../server/notify.zig");
 const registry = @import("../server/registry.zig");
 const process = @import("../util/process.zig");
 const clock = @import("../util/clock.zig");
+const sleep = @import("../util/sleep.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const http_get = @import("http_get.zig");
 const files = @import("file_manager.zig");
@@ -141,6 +142,9 @@ pub const Timelapse = struct {
     enabled: bool = false,
     mutex: Io.Mutex = .init,
     lifecycle: Io.Mutex = .init,
+    /// Orders settings updates. Not `lifecycle`: finishing a print holds that
+    /// for the whole render.
+    settings_update: Io.Mutex = .init,
     settings: Settings = .{},
     settings_arena: ?std.heap.ArenaAllocator = null,
     blocked: [@typeInfo(Settings).@"struct".field_names.len]bool = @splat(false),
@@ -1154,9 +1158,9 @@ extern "c" fn phobos_local_strftime(seconds: i64, buffer: [*]u8, capacity: usize
 pub fn handleSettings(raw: *anyopaque, args: Value, a: Allocator) anyerror!Value {
     const self: *Timelapse = @ptrCast(@alignCast(raw));
     if (!self.enabled) return error.NotReady;
-    self.lifecycle.lockUncancelable(self.io);
-    defer self.lifecycle.unlock(self.io);
     const post = std.mem.eql(u8, string(field(args, "_method")), "POST");
+    if (post) self.settings_update.lockUncancelable(self.io);
+    defer if (post) self.settings_update.unlock(self.io);
     var owned = std.heap.ArenaAllocator.init(self.gpa);
     defer owned.deinit();
     var s = try self.settingsCopy(owned.allocator());
@@ -1169,7 +1173,7 @@ pub fn handleSettings(raw: *anyopaque, args: Value, a: Allocator) anyerror!Value
         }
         try validate(s);
         // Status callbacks take `mutex` under Core, so the database write
-        // stays outside it. `lifecycle` orders concurrent updates.
+        // stays outside it.
         if (self.store) |db| try db.insertItem(a, "timelapse", "config", try json(a, s));
         {
             self.mutex.lockUncancelable(self.io);
@@ -1409,6 +1413,31 @@ test "timelapse settings write the database without holding the state mutex" {
     const a = arena_state.allocator();
     _ = try handleSettings(&f.ctx, try json(a, .{ ._method = "POST", .output_framerate = 24 }), a);
     try std.testing.expect(!Store.held);
+    try std.testing.expectEqual(@as(i64, 24), f.ctx.settings.output_framerate);
+}
+
+test "timelapse settings answer while a finished print renders" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena_state.deinit();
+    const Client = struct {
+        fn run(ctx: *Timelapse, a: Allocator, done: *Io.Event) !void {
+            _ = try handleSettings(ctx, .null, a);
+            _ = try handleSettings(ctx, try json(a, .{ ._method = "POST", .output_framerate = 24 }), a);
+            done.set(ctx.io);
+        }
+    };
+    var done: Io.Event = .unset;
+    f.ctx.lifecycle.lockUncancelable(f.ctx.io);
+    var client = f.ctx.io.concurrent(Client.run, .{ &f.ctx, arena_state.allocator(), &done }) catch |err| {
+        f.ctx.lifecycle.unlock(f.ctx.io);
+        return err;
+    };
+    const answered = sleep.untilStopped(f.ctx.io, .fromSeconds(5), &done);
+    f.ctx.lifecycle.unlock(f.ctx.io);
+    try client.await(f.ctx.io);
+    try std.testing.expect(answered);
     try std.testing.expectEqual(@as(i64, 24), f.ctx.settings.output_framerate);
 }
 
