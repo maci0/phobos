@@ -1548,6 +1548,36 @@ test "sensor replacement removes the prior sensor's history fields" {
     try testing.expectEqual(@as(usize, 1), ctx.sensors.count());
 }
 
+test "a failed sensor replacement leaves none of its new history fields" {
+    var cfg = confighelper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[sensor env]\nparameter_temp:\n  units = C\nhistory_field_max:\n  parameter = temp\n  strategy = maximum\nhistory_field_values:\n  parameter = temp\n  strategy = collect\n");
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator, parser: *const confighelper.ConfigParser) !void {
+            var history = @import("history.zig").HistoryCtx{
+                .clock_io = testing.io,
+                .store = undefined,
+                .bus = undefined,
+                .io = null,
+                .current_job_id = null,
+                .job_user = "",
+                .gpa = alloc,
+            };
+            defer history.deinit();
+            var ctx = SensorCtx.init(alloc, null);
+            defer ctx.deinit();
+            ctx.history_ctx = &history;
+            _ = try ctx.addSensor("env", .{ .type = "mqtt", .config = parser, .section = "sensor env" });
+            _ = ctx.addSensor("env", .{ .type = "mqtt", .config = parser, .section = "sensor env" }) catch |err| {
+                // Both prior fields before the swap started, or none.
+                try testing.expect(history.aux_fields.items.len != 1);
+                try testing.expectEqual(@as(usize, 1), ctx.sensors.count());
+                return err;
+            };
+        }
+    }.run, .{&cfg});
+}
+
 test "extended sensor metadata preserves option order and groups history fields by parameter" {
     var cfg = confighelper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
