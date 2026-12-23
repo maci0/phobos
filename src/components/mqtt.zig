@@ -587,7 +587,7 @@ pub const MqttCtx = struct {
             std.log.warn("MQTT sensor subscription to '{s}' refused: {s}", .{ topic, @errorName(err) });
             return;
         };
-        const requested = qos orelse cfg.default_qos;
+        const requested = cfg.effectiveQos(qos orelse 0);
         self.waiters_mutex.lockUncancelable(io);
         if (self.permanent_topics.getPtr(topic)) |existing| {
             if (existing.* >= requested) {
@@ -678,7 +678,7 @@ pub const MqttCtx = struct {
     pub fn powerExchange(self: *MqttCtx, alloc: std.mem.Allocator, x: PowerExchange) ![]const u8 {
         const io = self.io orelse return error.ServiceUnavailable;
         const cfg = self.config orelse return error.MqttNotConfigured;
-        const qos = x.qos orelse cfg.default_qos;
+        const qos = cfg.effectiveQos(x.qos orelse 0);
         try validateTopic(x.topic);
         var waiter: Waiter = .{ .topic = x.topic, .qos = qos, .filter = x.filter };
         try self.addWaiter(io, &waiter);
@@ -2301,6 +2301,19 @@ test "a failed keyed publish frees its slot without hiding later keys" {
     ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
     finishPublish(&ctx, testing.io, fingerprint);
     try testing.expect(!publishLookup(&ctx, fingerprint).?.inflight);
+}
+
+test "a zero qos selects default_qos for sensor subscriptions" {
+    var ctx = MqttCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.io = testing.io;
+    try ctx.setConfig(.{ .address = "127.0.0.1", .instance_name = "phobos", .default_qos = 1 });
+    ctx.subscribeTopicLive("zero", 0);
+    ctx.subscribeTopicLive("absent", null);
+    ctx.subscribeTopicLive("two", 2);
+    try testing.expectEqual(@as(?u2, 1), ctx.permanent_topics.get("zero"));
+    try testing.expectEqual(@as(?u2, 1), ctx.permanent_topics.get("absent"));
+    try testing.expectEqual(@as(?u2, 2), ctx.permanent_topics.get("two"));
 }
 
 pub const PowerExchange = struct {
