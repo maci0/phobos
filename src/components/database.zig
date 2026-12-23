@@ -727,6 +727,7 @@ const PruneOutcome = struct {
     failed: []const u8 = &.{},
 };
 
+/// `alloc` is the request arena; the outcome borrows from it.
 fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, protect: ?[]const u8) PruneOutcome {
     const io = c.io orelse return .{};
     const dir_path = backupDir(c, alloc) catch |err| {
@@ -741,11 +742,8 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
         },
     };
     defer dir.close(io);
+    // The outcome returns some of these names, so none is freed here.
     var entries: std.ArrayList(struct { name: []const u8, mtime: i96 }) = .empty;
-    defer {
-        for (entries.items) |e| alloc.free(e.name);
-        entries.deinit(alloc);
-    }
     var it = dir.iterate();
     // Reclaim crash-interrupted staging files: a `<name>.tmp` left by a
     // power loss mid-publish is never listed as a backup and would
@@ -786,7 +784,6 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             return .{};
         };
         entries.append(alloc, .{ .name = name, .mtime = st.mtime.nanoseconds }) catch |err| {
-            alloc.free(name);
             std.log.warn("database backup prune skipped, entry allocation failed: {s}", .{@errorName(err)});
             return .{};
         };
@@ -805,7 +802,6 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
     }.lt);
     const excess = entries.items.len - max_backups;
     var pruned: std.ArrayList([]const u8) = .empty;
-    errdefer pruned.deinit(alloc);
     var failed: ?[]const u8 = null;
     var deleted: usize = 0;
     for (entries.items) |e| {
@@ -1492,6 +1488,7 @@ test "destructive backup lifecycle requires a privileged principal" {
     const priv_bk = try handleBackup(@ptrCast(&ctx), try mkParams(a, "{\"filename\":\"bak1\",\"_method\":\"POST\",\"_current_user\":\"_API_KEY_USER_\"}"), a);
     // Retention deleted exactly one seeded backup to hold the cap, and said so.
     try testing.expectEqual(@as(usize, 1), priv_bk.object.get("pruned_backups").?.array.items.len);
+    try testing.expectEqualStrings("seed-000", priv_bk.object.get("pruned_backups").?.array.items[0].string);
     {
         var present: usize = 0;
         for (0..max_backups) |i| {
