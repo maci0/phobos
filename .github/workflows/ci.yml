@@ -126,7 +126,7 @@ jobs:
       # -O ReleaseFast there, so re-running the identical binary in the
       # Debug/ReleaseSafe jobs only recompiled the same tests (already
       # exercised in those modes by the full suite above at host width).
-      - if: startsWith(matrix.runner, 'ubuntu-24.04') && matrix.runner != 'ubuntu-24.04-arm' && matrix.mode == 'ReleaseFast'
+      - if: matrix.runner == 'ubuntu-24.04' && matrix.mode == 'ReleaseFast'
         name: JSON lanes at shipped baseline width
         run: |
           set -o pipefail
@@ -194,11 +194,6 @@ jobs:
             (( lane_ran >= 1 )) || { echo "ci: error: lane $lane_test ran $lane_ran tests at baseline width; refusing a zero-test pass (tests may have been lost from the lane binary)" >&2; rm -f -- "$lane_log"; exit 1; }
             rm -f -- "$lane_log"
           done
-      # Say which legs skip the lane step instead of leaving four
-      # matrices silently without it: baseline lanes run only above.
-      - if: "${{ !(startsWith(matrix.runner, 'ubuntu-24.04') && matrix.runner != 'ubuntu-24.04-arm' && matrix.mode == 'ReleaseFast') }}"
-        name: JSON lanes at shipped baseline width (not this leg)
-        run: 'echo "ci: baseline-width lane step skipped for runner=${{ matrix.runner }} mode=${{ matrix.mode }}, it runs only in the ubuntu-24.04 ReleaseFast leg"'
       # Tabulate the saved log into one row per reported test so the
       # upload carries per-test results (status + skip reason) that
       # survive the run, not only exit codes in a terse stream. Zig's
@@ -370,9 +365,9 @@ jobs:
           # Rebuild-and-compare (the reproducibility proof CI otherwise lacks):
           # a second build into a fresh prefix with a shifted checkout path
           # (a symlink hop does not change the prefix-mapped root, so copy the
-          # source tree) and varied TZ/locale must be byte-identical. Warm
-          # cache makes this seconds, not minutes. Doubles as the single-build
-          # >2min skip rule's exception: cache-warm rebuild is cheap. The copy
+          # source tree) and varied TZ/locale must be byte-identical. The copy
+          # leaves .scratch out, so the second build compiles the project
+          # again and shares only the global cache. The copy
           # has no .git, so build-release.sh's HEAD-derived epoch falls back
           # to 0 there while the main build uses HEAD time: pin
           # SOURCE_DATE_EPOCH=0 explicitly on BOTH builds (also exercises
