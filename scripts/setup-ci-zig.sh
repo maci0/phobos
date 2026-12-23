@@ -37,10 +37,8 @@ case "$(uname -s)/$(uname -m)" in
 esac
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
-    sha256() { sha256sum "$@"; }
     sha256_check() { sha256sum --check; }
 elif command -v shasum >/dev/null 2>&1; then
-    sha256() { shasum -a 256 "$@"; }
     sha256_check() { shasum -a 256 --check -; }
 else
     echo 'setup-ci-zig.sh: required command missing: sha256sum (or shasum)' >&2; exit 1

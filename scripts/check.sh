@@ -19,10 +19,9 @@ export TZ=UTC
 # Hermetic global cache for EVERY zig invocation below (see
 # scripts/build-release.sh: `zig build` has no --global-cache-dir in
 # 0.17.1). Pinned here, before any build/test, so no step can
-# read/write the ambient ~/.cache/zig; the lane step's later pin is
-# then a no-op reaffirmation.
-REPO_ROOT_EARLY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$REPO_ROOT_EARLY/.scratch/zig-global-cache}"
+# read/write the ambient ~/.cache/zig.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$REPO_ROOT/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
 
 usage() {
@@ -44,7 +43,6 @@ if (($#)); then
     esac
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 fail() {
@@ -96,10 +94,8 @@ jq_version="$(jq --version)"
 [[ "$jq_version" == "jq-1.7"* ]] || fail "jq version is '$jq_version', expected jq-1.7 (pinned in .github/workflows/ci.yml)."
 # GNU sha256sum (Linux); BSD/macOS fallback is shasum -a 256.
 if command -v sha256sum >/dev/null 2>&1; then
-    sha256() { sha256sum "$@"; }
     sha256_check() { sha256sum --check "$@"; }
 elif command -v shasum >/dev/null 2>&1; then
-    sha256() { shasum -a 256 "$@"; }
     sha256_check() { shasum -a 256 --check "$@"; }
 else
     fail "sha256sum (or shasum) not found. Install coreutils (Linux) or use BSD shasum — the SQLite hash step needs it."
@@ -440,7 +436,7 @@ print(f"zig reachable check OK: {len(allset)} files, 0 unreachable test files")
 PY
 
 step_start "Python tests"
-# --durations=0 (all, not just 10): per-test times and every skip reason
+# --durations=0 (all, not just 10): per-test times and every skip
 # reason land in the CI log, so a silently-gated test (e.g. vegeta missing,
 # test_metrics.py skipif) is visible instead of buried. Cost: log lines only.
 uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
@@ -848,14 +844,6 @@ done
 PHOBOS_VERIFY_ALLOW_EMPTY=1 scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/empty-archive" >/dev/null \
     || { echo "check.sh: verify-backup-restore refused an empty archive under PHOBOS_VERIFY_ALLOW_EMPTY=1" >&2; exit 1; }
 
-step_start "API coverage prelude"
-export PYTHONPATH="$REPO_ROOT/tools"
-# No -j cap: zig defaults to all cores; the old -j2 measured 12-23% slower
-# cold on a 4-core runner with no recorded rationale (single-TU SQLite
-# still bounds the gain). Drop the cap; memory stays bounded by --maxrss if set.
-# The Debug dump build installs into an owned prefix, never zig-out: a
-# plain `zig build` here overwrote whatever mode a developer had launched
-# from zig-out with a Debug binary they then measured as shipped.
 step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM, scalar tail)"
 # Shipped-level exactness: the Debug builds below and scripts/test.sh
 # compile the JSON SIMD lanes at the host width (32 on x86_64/aarch64
@@ -874,8 +862,6 @@ step_start "JSON lanes at shipped widths (baseline x86_64/aarch64, no-vector ARM
 # (no float reassociation/FMA surface), so exact vs std.json is the
 # contract on every level. Mirror of the CI step in
 # .github/workflows/ci.yml (keep the two in step).
-export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$PWD/.scratch/zig-global-cache}"
-mkdir -p -- "$XDG_CACHE_HOME"
 lane_level() {
   local label=$1 target=$2 cpu=$3 run_bin=${4:-}
   for lane_test in src/json/value.zig src/json/parse.zig; do
@@ -912,7 +898,7 @@ lane_level() {
 # under qemu-aarch64 when present.
 case "$(uname -m)" in
   x86_64|amd64) lane_level "x86_64 baseline width 16" x86_64-linux-musl baseline identity ;;
-  *) echo "check.sh: lane x86_64 baseline width 16: not executed ($(uname -m) host); compile-only below" ;;
+  *) lane_level "x86_64 baseline width 16" x86_64-linux-musl baseline "" ;;
 esac
 if command -v qemu-aarch64 >/dev/null 2>&1; then
   lane_level "aarch64 baseline width 16" aarch64-linux-musl baseline qemu-aarch64
@@ -956,7 +942,9 @@ step_start "every artifact compiles in Debug (float-abi probe included)"
 # compile-all above already compiled every artifact (probes and test
 # binary included) in Debug; the float-abi probe binary itself runs
 # only on a matching native target, so no run here. This block only
-# stages the fresh prefix the API-dump + install-set checks below read.
+# stages the fresh prefix the API-dump + install-set checks below read,
+# never zig-out: overwriting a binary someone launched from there would
+# swap the mode they measure.
 rm -rf -- .scratch/ci-coverage-build
 mkdir -p -- .scratch/ci-coverage-build
 zig build --seed=0 --cache-dir .scratch/zig-cache -Doptimize=Debug --prefix .scratch/ci-coverage-build
@@ -974,6 +962,7 @@ if [[ "$installed" != "$expected" ]]; then
     exit 1
 fi
 step_start "API coverage (upstream + Forge-X) and generated table"
+export PYTHONPATH="$REPO_ROOT/tools"
 "$PWD/.scratch/ci-coverage-build/bin/phobos" -d "$PWD/.scratch/ci-api-data" --dump-api > .scratch/ci-api.json
 uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/ci-api.json
 "$PWD/.scratch/ci-coverage-build/bin/phobos" --compat forge-x -d "$PWD/.scratch/ci-forge-x-data" --dump-api > .scratch/ci-forge-x.json
