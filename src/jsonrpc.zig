@@ -347,12 +347,6 @@ pub fn logSlowDispatch(transport: TransportType, method: []const u8, started_ns:
     }
 }
 
-/// Log a handler fault that maps to a 5xx reply. Expected client errors
-/// (4xx: bad params, not found, unauthorized) stay silent -- they are the
-/// caller's to see in the reply; 5xx means this process failed to serve a
-/// valid request, and the generic "Internal Server Error" reply carries no
-/// clue which method or why. `reply.status` decides, so a handler error
-/// with an explicit 5xx mapping (klippy timeout, agent gone) logs too.
 /// Request correlation context for `logFault`: the JSON-RPC `id` is
 /// rendered caller-side (never the raw Value, which may be unprintable),
 /// plus the WS connection id when the caller has one. Either may be null.
@@ -381,6 +375,12 @@ pub fn formatRequestId(buf: []u8, id: std.json.Value) []const u8 {
     };
 }
 
+/// Log a handler fault that maps to a 5xx reply. Expected client errors
+/// (4xx: bad params, not found, unauthorized) stay silent -- they are the
+/// caller's to see in the reply; 5xx means this process failed to serve a
+/// valid request, and the generic "Internal Server Error" reply carries no
+/// clue which method or why. `reply.status` decides, so a handler error
+/// with an explicit 5xx mapping (klippy timeout, agent gone) logs too.
 pub fn logFault(transport: TransportType, method: []const u8, err: anyerror, reply: ErrorReply, ctx: FaultContext) void {
     const code: u32 = @backingInt(reply.status);
     if (code < 500) return;
@@ -662,6 +662,8 @@ pub const Dispatcher = struct {
         const handler_alloc = handler_arena.allocator();
 
         const id: std.json.Value = obj.get("id") orelse .null;
+        var id_buf: [64]u8 = undefined;
+        const fmt_id = formatRequestId(&id_buf, id);
         const jsonrpc_field = obj.get("jsonrpc") orelse .null;
         // Malformed envelopes (bad/missing "jsonrpc", non-string "method")
         // otherwise vanish: `logFault` reports only 5xx handler faults and
@@ -672,20 +674,16 @@ pub const Dispatcher = struct {
         // not a request, so it stays silent by design.
         if (jsonrpc_field != .string or !std.mem.eql(u8, jsonrpc_field.string, "2.0")) {
             if (obj.get("method") != null or (obj.get("result") == null and obj.get("error") == null)) {
-                var id_buf: [64]u8 = undefined;
-                std.log.warn("{t} malformed request (connection {}, request {s}): bad or missing jsonrpc field", .{ caller.transport, caller.connection_id orelse 0, formatRequestId(&id_buf, id) });
+                std.log.warn("{t} malformed request (connection {}, request {s}): bad or missing jsonrpc field", .{ caller.transport, caller.connection_id orelse 0, fmt_id });
             }
             return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
         }
         const method_field = obj.get("method") orelse return null;
         if (method_field != .string) {
-            var id_buf: [64]u8 = undefined;
-            std.log.warn("{t} malformed request (connection {}, request {s}): method is not a string", .{ caller.transport, caller.connection_id orelse 0, formatRequestId(&id_buf, id) });
+            std.log.warn("{t} malformed request (connection {}, request {s}): method is not a string", .{ caller.transport, caller.connection_id orelse 0, fmt_id });
             return try jv.errorResponse(alloc, id, -32600, "Invalid Request");
         }
         const method = method_field.string;
-        var id_buf: [64]u8 = undefined;
-        const fmt_id = formatRequestId(&id_buf, id);
 
         const entry = self.methods.get(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
         if (std.mem.findScalar(TransportType, entry.transports, caller.transport) == null) {
