@@ -198,8 +198,8 @@ before returning their borrowed buffers. Pseudo-terminal tests cover silent read
 and a write that fills the peer's queue. Physical UART timing remains unverified.
 
 WLED startup queries `{"v":true}` before its configured initial state. An owned
-worker retries only pending strips every two seconds for 120 seconds; it stops
-before context teardown. HTTP commands make at most three attempts, with a 100 ms
+worker retries only pending strips every two seconds for 120 seconds, unless a
+request reaches the strip first; it stops before context teardown. HTTP commands make at most three attempts, with a 100 ms
 pause between failed attempts. Unsupported serial baud rates fail when a strip
 is added. Each serial strip owns a persistent port and joined
 reader that drains replies, validates bounded JSON lines, and wakes a pending state

@@ -79,7 +79,8 @@ invalid one; the server keeps running.
 At startup GPIO lines and RF transmitters are switched to `initial_state`, or off
 when it is not set. Network, Klipper and MQTT devices report `init` until their
 first state arrives, retrying every 5 seconds, and `initial_state` is applied
-after that. Klipper devices apply it again on every Klippy ready. Bound services
+after that. A request, a queued job or a shutdown rule that acts first replaces
+it. Klipper devices apply it again on every Klippy ready. Bound services
 follow a configured `initial_state` even when the device already matches it.
 Learning the first state of a device never runs its service actions.
 A scheduled action that fails is retried after 5 seconds.
@@ -112,7 +113,8 @@ outcome is ambiguous: after a timeout, a lost connection, or a truncated body th
 device may already have acted, so such a request is delivered at most once. Idempotent methods (GET/HEAD/PUT/DELETE/OPTIONS/TRACE) retry, and any
 method retries after a 4xx answer or a connect refusal. Status queries without a
 template are sent once per poll.
-The response template must render exactly `on` or `off`, ignoring case.
+The response template must render `on` or `off`, ignoring case and surrounding
+whitespace.
 
 `[button <name>]` requires `pin` and at least one of `on_press` or `on_release`.
 A button with an invalid option or an unavailable GPIO line is logged and skipped.
