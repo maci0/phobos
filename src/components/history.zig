@@ -933,22 +933,10 @@ pub fn handleGetJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     return .{ .object = obj };
 }
 
-/// Multi-verb dispatch for /server/history/job (GET vs DELETE).
-/// Called for both "server.history.get_job" and "server.history.delete_job"
-/// JSON-RPC methods, and for both HTTP GET/DELETE routes.
-/// The transport injects "_method" so we can distinguish.
+/// GET and DELETE share the route; the transport names the verb in `_method`.
 pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    // The transport injects "_method" (HTTP verb or JSON-RPC method name).
-    // DELETE is explicit; absent or anything else defaults to GET.
-    const is_delete = switch (params) {
-        .object => |o| switch (o.get("_method") orelse std.json.Value{ .null = {} }) {
-            .string => |s| unicode_case.eqlFoldToken(s, "delete"),
-            else => false,
-        },
-        else => false,
-    };
-    if (is_delete) return handleDeleteJob(ctx, params, alloc);
-    return handleGetJob(ctx, params, alloc);
+    const verb = (try webreq.optional([]const u8, params, "_method")) orelse "GET";
+    return if (std.mem.eql(u8, verb, "DELETE")) handleDeleteJob(ctx, params, alloc) else handleGetJob(ctx, params, alloc);
 }
 
 /// DELETE /server/history/job: delete by uid or all=true. Moonraker sends no

@@ -37,7 +37,6 @@ const std = @import("std");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
-const unicode_case = @import("../util/unicode_case.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
 const clock = @import("../util/clock.zig");
@@ -792,19 +791,10 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     return buildResponse(c, alloc);
 }
 
-/// Multi-verb dispatch for /server/job_queue/job (POST=enqueue, DELETE=remove).
+/// POST and DELETE share the route; the transport names the verb in `_method`.
 pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    // The transport injects "_method" (HTTP verb or JSON-RPC method name).
-    // POST is explicit; absent or anything else defaults to DELETE.
-    const is_post = switch (params) {
-        .object => |o| switch (o.get("_method") orelse std.json.Value{ .null = {} }) {
-            .string => |s| unicode_case.eqlFoldToken(s, "post"),
-            else => false,
-        },
-        else => false,
-    };
-    if (is_post) return handlePostJob(ctx, params, alloc);
-    return handleDeleteJob(ctx, params, alloc);
+    const verb = (try webreq.optional([]const u8, params, "_method")) orelse "DELETE";
+    return if (std.mem.eql(u8, verb, "POST")) handlePostJob(ctx, params, alloc) else handleDeleteJob(ctx, params, alloc);
 }
 
 /// POST /server/job_queue/pause — pauses the queue only; a running print

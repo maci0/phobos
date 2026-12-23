@@ -803,13 +803,8 @@ fn checkWakes(self: *AnnouncementsCtx, arena: std.mem.Allocator) !void {
             std.log.warn("failed to persist announcement '{s}': {}, dismiss state lost on restart", .{ due_key, err });
         };
 
-        var inner: std.json.ObjectMap = .empty;
-        try inner.put(arena, "entry_id", .{ .string = eid });
-        var params: std.json.Array = .init(arena);
-        try params.append(.{ .object = inner });
-        self.bus.emitLocked(io, notify.names.announcement_wake, .{ .array = params }) catch |err| {
+        self.bus.emitLocked(io, notify.names.announcement_wake, try entryIdParams(arena, eid)) catch |err|
             std.log.warn("announcement wake notification failed: {}", .{err});
-        };
     }
     self.wake_at.store(earliestWake(ns.object), .monotonic);
 }
@@ -928,6 +923,7 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     var result: std.json.ObjectMap = .empty;
     try result.put(alloc, "entry_id", .{ .string = entry_id });
     if (boolMember(entry, "dismissed")) return .{ .object = result };
+    const event = try entryIdParams(alloc, entry_id);
 
     try entry.object.put(alloc, "dismissed", .{ .bool = true });
     const cur_time = clock.wallSeconds(c.clock_io);
@@ -945,27 +941,17 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         std.log.warn("failed to persist dismissed announcement '{s}': {}, dismiss state lost on restart", .{ key, err });
     };
 
-    // Emit notify_announcement_dismissed (uses emitLocked — handler runs under Core lock).
-    emitAnnouncementDismissed(c, alloc, entry_id);
+    c.queueNotification(notify.names.announcement_dismissed, event);
     return .{ .object = result };
 }
 
-// --- Notification emission ---
-
-/// Emit `notify_announcement_dismissed` for a single entry.
-fn emitAnnouncementDismissed(ctx: *AnnouncementsCtx, alloc: std.mem.Allocator, entry_id: []const u8) void {
-    _ = ctx.io orelse return;
-    var inner: std.json.ObjectMap = .empty;
-    inner.put(alloc, "entry_id", .{ .string = entry_id }) catch |err| {
-        std.log.warn("announcement_dismissed notification for {s} dropped (params alloc failed: {s})", .{ entry_id, @errorName(err) });
-        return;
-    };
+/// Params of the dismissed and wake notifications.
+fn entryIdParams(alloc: std.mem.Allocator, entry_id: []const u8) !std.json.Value {
+    var entry: std.json.ObjectMap = .empty;
+    try entry.put(alloc, "entry_id", .{ .string = entry_id });
     var params: std.json.Array = .init(alloc);
-    params.append(.{ .object = inner }) catch |err| {
-        std.log.warn("announcement_dismissed notification for {s} dropped (params alloc failed: {s})", .{ entry_id, @errorName(err) });
-        return;
-    };
-    ctx.queueNotification(notify.names.announcement_dismissed, .{ .array = params });
+    try params.append(.{ .object = entry });
+    return .{ .array = params };
 }
 
 /// GET /server/announcements/feeds
@@ -1086,24 +1072,10 @@ pub fn registerAnnouncements(reg: *Registry, ctx: *AnnouncementsCtx) !void {
     );
 }
 
-/// Multi-verb dispatch for /server/announcements/feed.
-/// Both HTTP and JSON-RPC transports inject `_method` into params
-/// (HTTP calls `jsonrpc.requestParams` in `transport/http.zig`; JSON-RPC
-/// does likewise in `jsonrpc.zig`)
-/// so we can branch on the verb, matching Moonraker's `_handle_feed_request`
-/// which checks `web_request.get_request_type()`.
+/// POST and DELETE share the route; the transport names the verb in `_method`.
 fn handleFeedDispatchMulti(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const verb: []const u8 = switch (params) {
-        .object => |o| if (o.get("_method")) |v| switch (v) {
-            .string => |s| s,
-            else => "POST",
-        } else "POST",
-        else => "POST",
-    };
-    if (std.mem.eql(u8, verb, "DELETE")) {
-        return handleDeleteFeed(ctx, params, alloc);
-    }
-    return handlePostFeed(ctx, params, alloc);
+    const verb = (try webreq.optional([]const u8, params, "_method")) orelse "POST";
+    return if (std.mem.eql(u8, verb, "DELETE")) handleDeleteFeed(ctx, params, alloc) else handlePostFeed(ctx, params, alloc);
 }
 
 // --- Tests ---
@@ -2441,7 +2413,7 @@ test "fuzz delayed announcement callbacks preserve payloads and drain in order" 
                 var request = std.heap.ArenaAllocator.init(testing.allocator);
                 defer request.deinit();
                 const id = try request.allocator().print("e{d}", .{byte});
-                emitAnnouncementDismissed(&env.ctx, request.allocator(), id);
+                env.ctx.queueNotification(notify.names.announcement_dismissed, try entryIdParams(request.allocator(), id));
             }
             try testing.expectEqual(bytes.len, env.ctx.pending.items.len);
             env.ctx.dispatchNotifications(std.math.maxInt(i96));
@@ -2495,7 +2467,7 @@ test "announcement workers are opt-in, deliver delayed callbacks and join before
         {
             var request = std.heap.ArenaAllocator.init(alloc);
             defer request.deinit();
-            core.run(io, emitAnnouncementDismissed, .{ &ctx, request.allocator(), @as([]const u8, "owned-entry") });
+            core.run(io, AnnouncementsCtx.queueNotification, .{ &ctx, @as([]const u8, notify.names.announcement_dismissed), try entryIdParams(request.allocator(), "owned-entry") });
         }
         try testing.expect(sleep.untilStopped(io, .fromSeconds(2), &recorder.done));
     }
