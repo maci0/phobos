@@ -1336,7 +1336,9 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
     var it = req.iterateHeaders();
     while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-            creds.jwt = try alloc.dupe(u8, h.value);
+            // Other schemes (a reverse proxy's Basic credentials) are not ours.
+            const bearer = "Bearer ";
+            if (std.mem.startsWith(u8, h.value, bearer)) creds.jwt = try alloc.dupe(u8, h.value[bearer.len..]);
         } else if (std.ascii.eqlIgnoreCase(h.name, "x-access-token")) {
             if (creds.jwt == null) creds.jwt = try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "x-api-key")) {
@@ -2784,6 +2786,23 @@ test "client-supplied _current_user does not make a request trusted" {
     );
     defer alloc.free(rpc);
     try std.testing.expect(std.mem.find(u8, rpc, "\"trusted\":false") != null);
+}
+
+test "Authorization: only the Bearer scheme carries a JWT" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ts = try untrustedServer(alloc, threaded.io(), &tmp);
+    defer ts.stop();
+    var buf: [1024]u8 = undefined;
+    var req_buf: [512]u8 = undefined;
+
+    // A reverse proxy's Basic credentials do not mask a valid API key.
+    const basic = try std.mem.print(&req_buf, "GET /server/files/roots HTTP/1.1\r\nHost: x\r\nAuthorization: Basic dTpw\r\nX-Api-Key: {s}\r\n\r\n", .{&ts.app.auth_ctx.api_key});
+    try std.testing.expectEqualStrings("HTTP/1.1 200 OK", try rawStatusLine(ts.io, ts.port(), basic, &buf));
+    try std.testing.expectEqualStrings("HTTP/1.1 401 Unauthorized", try rawStatusLine(ts.io, ts.port(), "GET /access/info HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer junk\r\n\r\n", &buf));
 }
 
 test "an untrusted WebSocket client must identify with credentials" {

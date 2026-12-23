@@ -1857,13 +1857,10 @@ pub fn authenticateRequest(
     const now = nowSecondsInt(c.io);
 
     // 1) JWT. A malformed or invalid JWT is an explicit failure in Moonraker.
-    if (creds.jwt) |raw| {
-        const token = stripBearer(raw);
-        if (token.len > 0) {
-            const user = jwtUser(c, alloc, token, now, true) orelse return .{ .unauthorized = {} };
-            return .{ .user = user };
-        }
-    }
+    if (creds.jwt) |token| if (token.len > 0) {
+        const user = jwtUser(c, alloc, token, now, true) orelse return .{ .unauthorized = {} };
+        return .{ .user = user };
+    };
 
     // 2) Oneshot token
     if (creds.oneshot) |tok| {
@@ -1911,12 +1908,6 @@ pub fn authenticateRequest(
 
     if (!auth_required) return .{ .anonymous = {} };
     return .{ .unauthorized = {} };
-}
-
-fn stripBearer(raw: []const u8) []const u8 {
-    const prefix = "Bearer ";
-    if (std.mem.startsWith(u8, raw, prefix)) return raw[prefix.len..];
-    return raw;
 }
 
 // --- Registration ---
@@ -3681,8 +3672,6 @@ test "fuzz resolveClientAddr: forwarded headers never crash and keep proxy seman
             }
             try testing.expect(std.mem.findScalar(u8, hop, ',') == null);
             try testing.expect(hop.len == 0 or (hop[0] != ' ' and hop[0] != '\t' and hop[hop.len - 1] != ' ' and hop[hop.len - 1] != '\t'));
-            const stripped = stripBearer(xff);
-            try testing.expect(std.mem.eql(u8, stripped, xff) or (std.mem.startsWith(u8, xff, "Bearer ") and std.mem.eql(u8, stripped, xff["Bearer ".len..])));
         }
     }.run, .{});
 }
