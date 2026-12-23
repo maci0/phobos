@@ -241,7 +241,12 @@ pub const MachineCtx = struct {
     moonraker_stats: [moonraker_stats_len]MoonrakerSample = @splat(.{}),
     moonraker_stats_head: usize = 0,
     moonraker_stats_count: usize = 0,
-    moonraker_stats_mutex: std.Io.Mutex = .init,
+    /// Guards the ring above and the host readings below. Taken after Core, never before it.
+    stats_mutex: std.Io.Mutex = .init,
+    host_stats: ?HostStats = null,
+    /// Counters of the previous host reading, for per-tick CPU and bandwidth deltas.
+    cpu_prev: std.ArrayList(CpuSample) = .empty,
+    net_prev: [max_net_ifaces]NetSample = @splat(.{}),
     /// Cached system_info, invalidated by service actions and polled changes.
     /// Cache replacement and copies hold Core; provider I/O releases it.
     /// Network identity remains a snapshot until the next cache invalidation.
@@ -263,14 +268,6 @@ pub const MachineCtx = struct {
     /// typically the test harness. Caller owns returned stdout and stderr.
     run_cmd_fn: ?RunCmdFn = null,
     run_cmd_ctx: ?*anyopaque = null,
-    /// Previous-tick per-interface byte totals for computing proc_stats network
-    /// bandwidth (bytes/sec). Inline + fixed-size (no heap); touched only by the
-    /// single proc_stat timer thread, so no lock.
-    net_prev: [max_net_ifaces]NetSample = @splat(.{}),
-    /// Separate baseline for the GET /machine/proc_stats handler so a GET can't
-    /// perturb the timer's `net_prev` (which would spike the pushed samples). GETs
-    /// are Core-serialised, so this needs no lock either.
-    net_prev_get: [max_net_ifaces]NetSample = @splat(.{}),
 
     pub const ServiceEntry = struct {
         active_state: []const u8,
@@ -285,8 +282,7 @@ pub const MachineCtx = struct {
         time: f64 = 0,
         cpu_usage: f64 = 0,
         memory: i64 = 0,
-        // mem_units is always "kB" — emitted as a constant at JSON-build time
-        // (buildMoonrakerStats) rather than stored per sample (×30 slots).
+        // mem_units is always "kB", so `sampleJson` adds it.
     };
 
     /// Map a systemctl state string to an interned (static) slice. Returns
@@ -529,6 +525,8 @@ pub const MachineCtx = struct {
         self.conns = null;
         self.bus = null;
         if (self.system_info_arena) |*ar| ar.deinit();
+        if (self.host_stats) |*stats| stats.arena.deinit();
+        self.cpu_prev.deinit(self.gpa);
         if (self.sudo_password) |p| self.gpa.free(p);
         if (self.provider_owned) self.gpa.free(self.provider_name);
         if (self.script_path_owned) self.gpa.free(self.script_path);
@@ -550,20 +548,12 @@ pub const MachineCtx = struct {
 
 // --- Proc stat timer — periodic notify_proc_stat_update emission ---
 
-/// Background thread spawned via std.Thread.spawn. Emits `notify_proc_stat_update`
-/// every second until `proc_stat_stop` is set.  First emission is immediate
-/// (matching Moonraker's behaviour of emitting on websocket connect).
+/// Samples process statistics every second, emits `notify_proc_stat_update` and
+/// polls services every other tick. The first pass is immediate.
 fn procStatTimerThread(self: *MachineCtx) void {
     const io = self.io orelse return;
-    var first: bool = true;
     var sequence: usize = 0;
-    while (!self.proc_stat_stop.isSet()) {
-        if (!first) {
-            // Sleep the 1-second tick in 100 ms chunks so deinit→join returns
-            // within ~100 ms instead of up to a full second (see util/sleep.zig).
-            if (sleep.untilStopped(io, .fromSeconds(1), &self.proc_stat_stop)) break;
-        }
-        first = false;
+    while (true) {
         emitProcStatUpdate(self, io) catch |err| std.log.warn("proc_stat update failed: {s}", .{@errorName(err)});
         if (self.service_poll_enabled.load(.acquire) and sequence % service_poll_ticks == 0) {
             var arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -571,79 +561,81 @@ fn procStatTimerThread(self: *MachineCtx) void {
             self.pollServices(arena.allocator()) catch |err| std.log.warn("service poll failed: {}", .{err});
         }
         sequence +%= 1;
+        if (sleep.untilStopped(io, .fromSeconds(1), &self.proc_stat_stop)) return;
     }
 }
 
-/// Read system files and emit `notify_proc_stat_update` on the bus.
-/// Reuses the same parser functions as handleProcStats.
+/// Record this process's sample, then emit `notify_proc_stat_update` with it and
+/// the host readings. Without a client the host files are not read.
 fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
     const bus = self.bus orelse return;
-    // Per-tick arena freed on return: emit/fanout copies params into its own
-    // frame buffer and the moonraker_stats ring stores only scalars, so nothing
-    // here outlives the call. Previously this used smp_allocator with no free —
-    // an unbounded leak once per second.
     var arena = std.heap.ArenaAllocator.init(self.gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var cpu_temp: std.json.Value = .null;
-    var network: std.json.Value = .{ .object = .empty };
-    var sys_cpu: std.json.Value = .{ .object = .empty };
-    var sys_mem: std.json.Value = .{ .object = .empty };
-    var mem: i64 = 0;
+    const memory = if (readFile(io, alloc, "/proc/self/statm")) |txt| parseProcMem(txt) else 0;
+    const sample: MachineCtx.MoonrakerSample = .{ .time = clock.wallSeconds(io), .cpu_usage = procCpuUsage(self, io), .memory = memory };
+    pushMoonrakerSample(self, io, sample);
+    const clients = bus.conns.count(io);
+    if (clients == 0) return;
 
-    // Read CPU temperature.
-    if (readFile(io, alloc, TEMPERATURE_PATH)) |txt| {
-        if (parseCpuTemp(txt)) |t| cpu_temp = .{ .float = t };
+    {
+        // Read the files before taking Core; the reading stays fresh for the emit below.
+        self.stats_mutex.lockUncancelable(io);
+        defer self.stats_mutex.unlock(io);
+        _ = try refreshHostStats(self, io, alloc);
     }
+    bus.core.lock(io);
+    defer bus.core.unlock(io);
+    self.stats_mutex.lockUncancelable(io);
+    defer self.stats_mutex.unlock(io);
+    const stats = try refreshHostStats(self, io, alloc);
+    var event: std.json.ObjectMap = .empty;
+    // The queue is only in the GET reply; the notification carries the newest sample.
+    try event.put(alloc, "moonraker_stats", try sampleJson(alloc, sample));
+    inline for (host_stat_keys) |key| try event.put(alloc, key, @field(stats, key));
+    try event.put(alloc, "websocket_connections", .{ .integer = std.math.lossyCast(i64, clients) });
+    var params: std.json.Array = .init(alloc);
+    try params.append(.{ .object = event });
+    try bus.emitLocked(io, notify.names.proc_stat_update, .{ .array = params });
+}
 
-    // Read network stats, then fill in per-interface bandwidth from the delta
-    // against the previous tick.
-    if (readFile(io, alloc, NET_DEV_PATH)) |txt| {
-        network = try parseNetDev(alloc, txt);
-        applyBandwidth(&self.net_prev, network, clock.monotonicSeconds(io));
+/// Host readings from one pass over /proc and /sys. `arena` owns the values.
+const HostStats = struct {
+    arena: std.heap.ArenaAllocator,
+    time: f64,
+    cpu_temp: std.json.Value = .null,
+    network: std.json.Value = .{ .object = .empty },
+    system_cpu_usage: std.json.Value = .{ .object = .empty },
+    system_memory: std.json.Value = .{ .object = .empty },
+};
+/// `HostStats` fields under their proc_stats response names.
+const host_stat_keys = .{ "cpu_temp", "network", "system_cpu_usage", "system_memory" };
+/// Shorter than the timer period, so every tick reads and a GET in between
+/// reuses that reading instead of shortening the next delta.
+const host_stats_max_age_s = 0.9;
+
+/// The current host readings, taken again when older than `host_stats_max_age_s`.
+/// Caller holds `stats_mutex` for as long as it uses the result. File text goes
+/// to `scratch`.
+fn refreshHostStats(self: *MachineCtx, io: std.Io, scratch: std.mem.Allocator) !*const HostStats {
+    const now = clock.monotonicSeconds(io);
+    if (self.host_stats) |*stats| if (now - stats.time < host_stats_max_age_s) return stats;
+    var next: HostStats = .{ .arena = .init(self.gpa), .time = now };
+    errdefer next.arena.deinit();
+    const alloc = next.arena.allocator();
+    if (readFile(io, scratch, TEMPERATURE_PATH)) |txt| {
+        if (parseCpuTemp(txt)) |t| next.cpu_temp = .{ .float = t };
     }
-
-    // Read system CPU usage.
-    if (readFile(io, alloc, CPU_STAT_PATH)) |txt| {
-        sys_cpu = try parseCpuStat(alloc, txt);
+    if (readFile(io, scratch, NET_DEV_PATH)) |txt| {
+        next.network = try parseNetDev(alloc, txt);
+        applyBandwidth(&self.net_prev, next.network, now);
     }
-
-    // Read system memory.
-    if (readFile(io, alloc, MEMINFO_PATH)) |txt| {
-        sys_mem = try parseSystemMemory(alloc, txt);
-    }
-
-    // Read process RSS (kB) for moonraker_stats.memory.
-    if (readFile(io, alloc, "/proc/self/statm")) |txt| {
-        mem = parseProcMem(txt);
-    }
-
-    // Process CPU usage since last tick (thread-local tracking).
-    const cpu_usage = procCpuUsage(self, io);
-
-    pushMoonrakerSample(self, io, .{ .time = clock.wallSeconds(io), .cpu_usage = cpu_usage, .memory = mem });
-
-    const samples = buildMoonrakerStats(self, alloc, io);
-
-    // Event payload: mirrors Moonraker's proc_stats:proc_stat_update shape.
-    var event_data: std.json.ObjectMap = .empty;
-    try event_data.put(alloc, "moonraker_stats", samples);
-    try event_data.put(alloc, "cpu_temp", cpu_temp);
-    try event_data.put(alloc, "network", network);
-    try event_data.put(alloc, "system_cpu_usage", sys_cpu);
-    try event_data.put(alloc, "system_memory", sys_mem);
-    const ws_count: i64 = if (self.conns) |c| blk: {
-        const raw: usize = c.count(io);
-        break :blk std.math.cast(i64, raw) orelse 0;
-    } else 0;
-    try event_data.put(alloc, "websocket_connections", .{ .integer = ws_count });
-
-    // JSON-RPC params: [event_data].
-    var params_arr: std.json.Array = .init(alloc);
-    try params_arr.append(.{ .object = event_data });
-
-    _ = try bus.emit(io, notify.names.proc_stat_update, .{ .array = params_arr });
+    if (readFile(io, scratch, CPU_STAT_PATH)) |txt| next.system_cpu_usage = try parseCpuStat(alloc, txt, self.gpa, &self.cpu_prev);
+    if (readFile(io, scratch, MEMINFO_PATH)) |txt| next.system_memory = try parseSystemMemory(alloc, txt);
+    if (self.host_stats) |*stats| stats.arena.deinit();
+    self.host_stats = next;
+    return &self.host_stats.?;
 }
 
 /// Parse RSS (resident set size in kB) from /proc/self/statm field 1.
@@ -680,8 +672,8 @@ fn procCpuUsage(self: *MachineCtx, io: std.Io) f64 {
 
 /// Push a sample into the rolling moonraker_stats ring buffer. Thread-safe.
 fn pushMoonrakerSample(self: *MachineCtx, io: std.Io, sample: MachineCtx.MoonrakerSample) void {
-    self.moonraker_stats_mutex.lockUncancelable(io);
-    defer self.moonraker_stats_mutex.unlock(io);
+    self.stats_mutex.lockUncancelable(io);
+    defer self.stats_mutex.unlock(io);
 
     self.moonraker_stats[self.moonraker_stats_head] = sample;
     self.moonraker_stats_head = (self.moonraker_stats_head + 1) % MachineCtx.moonraker_stats_len;
@@ -690,72 +682,24 @@ fn pushMoonrakerSample(self: *MachineCtx, io: std.Io, sample: MachineCtx.Moonrak
     }
 }
 
-/// Read the current ring buffer as a JSON array of {time, cpu_usage, memory,
-/// mem_units} objects in chronological order (oldest first). Locks the mutex
-/// when io is available.
-fn buildMoonrakerStats(self: *MachineCtx, alloc: std.mem.Allocator, io: ?std.Io) std.json.Value {
-    if (io) |i| self.moonraker_stats_mutex.lockUncancelable(i);
-    defer if (io) |i| self.moonraker_stats_mutex.unlock(i);
+/// One moonraker_stats entry.
+fn sampleJson(alloc: std.mem.Allocator, sample: MachineCtx.MoonrakerSample) !std.json.Value {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "time", .{ .float = sample.time });
+    try obj.put(alloc, "cpu_usage", .{ .float = sample.cpu_usage });
+    try obj.put(alloc, "memory", .{ .integer = sample.memory });
+    try obj.put(alloc, "mem_units", .{ .string = "kB" });
+    return .{ .object = obj };
+}
 
-    var arr = std.json.Array.init(alloc);
-
-    const count = self.moonraker_stats_count;
-    if (count == 0) {
-        // Return a single zeroed sample so the array shape is present.
-        var sample: std.json.ObjectMap = .empty;
-        sample.put(alloc, "time", .{ .float = 0 }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            return .{ .array = arr };
-        };
-        sample.put(alloc, "cpu_usage", .{ .float = 0 }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            return .{ .array = arr };
-        };
-        sample.put(alloc, "memory", .{ .integer = 0 }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            return .{ .array = arr };
-        };
-        sample.put(alloc, "mem_units", .{ .string = "kB" }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            return .{ .array = arr };
-        };
-        arr.append(.{ .object = sample }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            return .{ .array = arr };
-        };
-        return .{ .array = arr };
-    }
-
-    // Start from the oldest entry. When the buffer hasn't wrapped, start at 0.
-    // When it has wrapped, start at head (the oldest element is right after the
-    // newest, which is head-1).
-    const start: usize = if (count < MachineCtx.moonraker_stats_len) @as(usize, 0) else self.moonraker_stats_head;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        const idx = (start + i) % MachineCtx.moonraker_stats_len;
-        const s = self.moonraker_stats[idx];
-        var sample: std.json.ObjectMap = .empty;
-        sample.put(alloc, "time", .{ .float = s.time }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            continue;
-        };
-        sample.put(alloc, "cpu_usage", .{ .float = s.cpu_usage }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            continue;
-        };
-        sample.put(alloc, "memory", .{ .integer = s.memory }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            continue;
-        };
-        sample.put(alloc, "mem_units", .{ .string = "kB" }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            continue;
-        };
-        arr.append(.{ .object = sample }) catch |err| {
-            std.log.warn("moonraker stats sample allocation failed: {}", .{err});
-            continue;
-        };
-    }
+/// The ring as a JSON array, oldest first. Before the first sample it holds one
+/// zeroed entry. Caller holds `stats_mutex` when the timer runs.
+fn buildMoonrakerStats(self: *const MachineCtx, alloc: std.mem.Allocator) !std.json.Value {
+    var arr: std.json.Array = .init(alloc);
+    if (self.moonraker_stats_count == 0) try arr.append(try sampleJson(alloc, .{}));
+    const len = MachineCtx.moonraker_stats_len;
+    const start = self.moonraker_stats_head + len - self.moonraker_stats_count;
+    for (0..self.moonraker_stats_count) |i| try arr.append(try sampleJson(alloc, self.moonraker_stats[(start + i) % len]));
     return .{ .array = arr };
 }
 
@@ -1478,7 +1422,7 @@ pub fn handleSystemInfo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.A
 /// service_state / network. Called under Core whenever a service action mutates
 /// ctx.services. Safe to free here because handleSystemInfo runs under Core too
 /// (it never serializes the cache directly — it returns a deep copy).
-pub fn invalidateSystemInfo(ctx: *MachineCtx) void {
+fn invalidateSystemInfo(ctx: *MachineCtx) void {
     if (ctx.system_info_arena) |*ar| ar.deinit();
     ctx.system_info_arena = null;
     ctx.system_info_cache = null;
@@ -1533,34 +1477,40 @@ fn buildPython(alloc: std.mem.Allocator) !std.json.Value {
 // proc_stats handler
 // ===========================================================================
 
-/// Parse system-wide CPU usage line aggregates from /proc/stat. We compute a
-/// single-sample utilisation snapshot (Moonraker tracks deltas; with one
-/// request we report the instantaneous busy fraction since boot, which is a
-/// faithful subset of the rolling shape). Returns per-cpu busy percent.
-///
-/// Returned map keys borrow `text`.
-pub fn parseCpuStat(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
+/// Previous totals of one /proc/stat row.
+const CpuSample = struct { sum: u64 = 0, idle: u64 = 0 };
+/// Rows past the kernel's largest NR_CPUS are ignored.
+const max_cpu_rows = 8193;
+
+/// Per-CPU busy percent since the totals in `prev`, which this call replaces.
+/// Slot 0 is the aggregate row and slot n + 1 is `cpuN`; `gpa` owns the list.
+/// Like Moonraker, a row without a previous sample is not reported.
+fn parseCpuStat(alloc: std.mem.Allocator, text: []const u8, gpa: std.mem.Allocator, prev: *std.ArrayList(CpuSample)) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "cpu")) continue;
         var fields = std.mem.tokenizeAny(u8, line, " \t\r");
         const name = fields.next() orelse continue;
-        var sum: i128 = 0;
-        var idle: i128 = 0;
+        const number = std.mem.cutPrefix(u8, name, "cpu") orelse continue;
+        const slot = if (number.len == 0) 0 else (std.fmt.parseInt(usize, number, 10) catch continue) +| 1;
+        if (slot >= max_cpu_rows) continue;
+        var cur: CpuSample = .{};
         var idx: usize = 0;
         while (fields.next()) |tok| : (idx += 1) {
-            const v = std.fmt.parseInt(i128, tok, 10) catch break;
-            sum += v;
-            if (idx == 3) idle = v; // 4th value is idle
+            const v = std.fmt.parseInt(u64, tok, 10) catch break;
+            cur.sum +|= v;
+            if (idx == 3) cur.idle = v;
         }
-        if (sum <= 0) continue;
-        const used: f64 = @floatFromInt(sum - idle);
-        const total: f64 = @floatFromInt(sum);
-        // Percent to 2 decimals, half-even like Python round(); the old
-        // std.math.round form sent exact ties (1/800 -> 0.125%) up to 0.13.
-        const pct = rounding.roundHalfEven(100.0 * (used / total), 2);
-        try obj.put(alloc, try alloc.dupe(u8, name), .{ .float = pct });
+        if (cur.sum == 0) continue;
+        if (slot >= prev.items.len) try prev.appendNTimes(gpa, .{}, slot + 1 - prev.items.len);
+        const last = prev.items[slot];
+        prev.items[slot] = cur;
+        // The kernel's idle count can step back, so neither difference may wrap.
+        const total = cur.sum -| last.sum;
+        if (last.sum == 0 or total == 0) continue;
+        const used = total -| (cur.idle -| last.idle);
+        const percent = 100.0 * (@as(f64, @floatFromInt(used)) / @as(f64, @floatFromInt(total)));
+        try obj.put(alloc, try alloc.dupe(u8, name), .{ .float = rounding.roundHalfEven(percent, 2) });
     }
     return .{ .object = obj };
 }
@@ -1598,78 +1548,56 @@ fn parseSecondInt(line: []const u8) ?i64 {
     return std.fmt.parseInt(i64, num, 10) catch null;
 }
 
-/// Parse /proc/net/dev into the network shape:
-///   { "<dev>": { rx_bytes, tx_bytes, rx_packets, tx_packets,
-///                rx_errs, tx_errs, rx_drop, tx_drop, bandwidth } }
-/// Keys borrow `text`.
-/// Cap on tracked interfaces for bandwidth computation (lo, eth0, wlan0, can0,
-/// usb0… — 8 is ample for an appliance).
-const max_net_ifaces = 8;
+/// Interfaces with a stored bandwidth baseline.
+const max_net_ifaces = 16;
 
-/// One interface's previous byte total + timestamp, for bandwidth deltas.
+/// One interface's byte total at `time`. An unused slot has time 0.
 const NetSample = struct {
     name: [16]u8 = undefined,
     name_len: u8 = 0,
     total: u64 = 0,
     time: f64 = 0,
-    used: bool = false,
 };
 
 /// Bytes/sec between two cumulative totals over `dt` seconds. Returns 0 for a
 /// non-positive interval or a counter reset/rollover (cur < prev).
 fn computeBandwidth(prev_total: u64, cur_total: u64, dt: f64) f64 {
     if (!std.math.isFinite(dt) or dt <= 0) return 0;
-    if (cur_total < prev_total) return 0;
-    return @as(f64, @floatFromInt(cur_total - prev_total)) / dt;
+    return rounding.roundHalfEven(@as(f64, @floatFromInt(cur_total -| prev_total)) / dt, 2);
 }
 
-/// Overwrite each interface's `bandwidth` field in a parsed /proc/net/dev object
-/// with the real bytes/sec delta vs the previous tick, and refresh the cache.
-/// First sighting of an interface leaves bandwidth at 0 (no baseline yet).
-/// Matches proc_stats.py's per-tick `bytes_sec` computation.
-/// Fill each interface's per-second `bandwidth` from the rx/tx delta vs its
-/// previous sample stored in `prev`. The caller passes which baseline to use: the
-/// timer thread its own `net_prev`, the GET handler a separate `net_prev_get`, so
-/// the two never share state and a GET can't skew the pushed timer samples.
+/// Fill each interface's `bandwidth` with the rx+tx bytes per second since its
+/// sample in `prev`, and replace that sample. An interface without one keeps 0
+/// and takes the slot that was updated longest ago.
 fn applyBandwidth(prev: *[max_net_ifaces]NetSample, network: std.json.Value, now: f64) void {
-    if (network != .object) return;
-    var it = network.object.iterator();
-    while (it.next()) |entry| {
-        const name = entry.key_ptr.*;
-        const dev = entry.value_ptr.*;
-        if (dev != .object) continue;
-        const rx: i64 = if (dev.object.get("rx_bytes")) |v| (if (v == .integer) v.integer else 0) else 0;
-        const tx: i64 = if (dev.object.get("tx_bytes")) |v| (if (v == .integer) v.integer else 0) else 0;
-        // Saturating add in u64: rx+tx as i64 overflows (UB in ReleaseFast,
-        // panic in Debug) when each exceeds maxInt/2, e.g. both maxInt.
-        const cur_total: u64 = std.math.add(u64, @max(@as(i64, 0), rx), @max(@as(i64, 0), tx)) catch std.math.maxInt(u64);
-
-        var slot: ?*NetSample = null;
-        var free_slot: ?*NetSample = null;
-        for (prev) |*s| {
-            if (s.used and std.mem.eql(u8, s.name[0..s.name_len], name)) {
-                slot = s;
-                break;
+    for (network.object.keys(), network.object.values()) |name, *dev| {
+        const rx: u64 = @intCast(@max(0, dev.object.get("rx_bytes").?.integer));
+        const tx: u64 = @intCast(@max(0, dev.object.get("tx_bytes").?.integer));
+        const total = rx +| tx;
+        var slot = &prev[0];
+        const known = for (prev) |*sample| {
+            if (std.mem.eql(u8, sample.name[0..sample.name_len], name)) {
+                slot = sample;
+                break true;
             }
-            if (!s.used and free_slot == null) free_slot = s;
+            if (sample.time < slot.time) slot = sample;
+        } else false;
+        if (known) {
+            dev.object.getPtr("bandwidth").?.* = .{ .float = computeBandwidth(slot.total, total, now - slot.time) };
+        } else {
+            if (name.len > slot.name.len) continue;
+            @memcpy(slot.name[0..name.len], name);
+            slot.name_len = @intCast(name.len);
         }
-        if (slot) |s| {
-            const bw = computeBandwidth(s.total, cur_total, now - s.time);
-            if (dev.object.getPtr("bandwidth")) |bp| bp.* = .{ .float = bw };
-            s.total = cur_total;
-            s.time = now;
-        } else if (free_slot) |s| {
-            if (name.len <= s.name.len) {
-                @memcpy(s.name[0..name.len], name);
-                s.name_len = @intCast(name.len);
-                s.total = cur_total;
-                s.time = now;
-                s.used = true;
-            }
-        }
+        slot.total = total;
+        slot.time = now;
     }
 }
 
+/// Parse /proc/net/dev into the network shape:
+///   { "<dev>": { rx_bytes, tx_bytes, rx_packets, tx_packets,
+///                rx_errs, tx_errs, rx_drop, tx_drop, bandwidth } }
+/// `bandwidth` is 0 until `applyBandwidth`. Strings are owned by `alloc`.
 pub fn parseNetDev(alloc: std.mem.Allocator, text: []const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -1719,48 +1647,23 @@ pub fn parseCpuTemp(text: []const u8) ?f64 {
 ///     system_cpu_usage, system_uptime, system_memory,
 ///     websocket_connections }
 ///
-/// moonraker_stats is read from the rolling 30-sample ring buffer populated by
-/// the proc_stat timer thread. Without a timer running (io == null), returns
-/// a single zeroed sample so the array shape is present and non-empty.
+/// moonraker_stats holds up to 30 one-second samples. Without io every reading
+/// is empty and moonraker_stats is one zeroed sample.
 pub fn handleProcStats(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
-
-    var cpu_temp: std.json.Value = .null;
-    var network: std.json.Value = .{ .object = .empty };
-    var sys_cpu: std.json.Value = .{ .object = .empty };
-    var sys_mem: std.json.Value = .{ .object = .empty };
-
-    if (ctx.io) |io| {
-        if (readFile(io, alloc, TEMPERATURE_PATH)) |txt| {
-            if (parseCpuTemp(txt)) |t| cpu_temp = .{ .float = t };
-        }
-        if (readFile(io, alloc, NET_DEV_PATH)) |txt| {
-            network = try parseNetDev(alloc, txt);
-            // Fill per-interface bandwidth from the rx/tx delta since the last
-            // sample (Moonraker reports this on the GET too, not just the push).
-            // Uses the GET's OWN baseline so it never perturbs the timer's samples.
-            applyBandwidth(&ctx.net_prev_get, network, clock.monotonicSeconds(ctx.clock_io));
-        }
-        if (readFile(io, alloc, CPU_STAT_PATH)) |txt| {
-            sys_cpu = try parseCpuStat(alloc, txt);
-        }
-        if (readFile(io, alloc, MEMINFO_PATH)) |txt| {
-            sys_mem = try parseSystemMemory(alloc, txt);
+    var out: std.json.ObjectMap = .empty;
+    {
+        if (ctx.io) |io| ctx.stats_mutex.lockUncancelable(io);
+        defer if (ctx.io) |io| ctx.stats_mutex.unlock(io);
+        const stats: ?*const HostStats = if (ctx.io) |io| try refreshHostStats(ctx, io, alloc) else null;
+        try out.put(alloc, "moonraker_stats", try buildMoonrakerStats(ctx, alloc));
+        inline for (host_stat_keys) |key| {
+            const empty: std.json.Value = if (comptime std.mem.eql(u8, key, "cpu_temp")) .null else .{ .object = .empty };
+            try out.put(alloc, key, if (stats) |s| try jv.deepCopy(alloc, @field(s, key)) else empty);
         }
     }
-
-    // Read from the rolling ring buffer (populated by the timer thread).
-    // Falls back to a single zeroed sample when no timer has run yet.
-    const samples = buildMoonrakerStats(ctx, alloc, ctx.io);
-
-    var out: std.json.ObjectMap = .empty;
-    try out.put(alloc, "moonraker_stats", samples);
     try out.put(alloc, "throttled_state", .null);
-    try out.put(alloc, "cpu_temp", cpu_temp);
-    try out.put(alloc, "network", network);
-    try out.put(alloc, "system_cpu_usage", sys_cpu);
     try out.put(alloc, "system_uptime", .{ .float = clock.bootSeconds(ctx.clock_io) });
-    try out.put(alloc, "system_memory", sys_mem);
     const ws_count: i64 = if (ctx.conns) |c| blk: {
         const cio = ctx.io orelse break :blk 0;
         break :blk @intCast(c.count(cio));
@@ -3328,26 +3231,35 @@ test "fuzz parseSchedContainer: arbitrary first line never crashes" {
 
 // ---- parseCpuStat ----
 
-test "parseCpuStat: computes busy percent per cpu" {
+test "parseCpuStat: busy percent covers only the time since the previous sample" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var prev: std.ArrayList(CpuSample) = .empty;
+    defer prev.deinit(testing.allocator);
     // cpu: user nice system idle iowait irq softirq ...
-    const txt = "cpu  100 0 50 850 0 0 0 0\ncpu0 10 0 5 85 0 0 0\nintr 999\n";
-    const v = try parseCpuStat(a, txt);
-    // total=1000, idle=850 → used=150 → 15.0%
-    try testing.expectEqual(@as(f64, 15.0), v.object.get("cpu").?.float);
-    // cpu0: total=100, idle=85 → 15.0% busy, same ratio as the aggregate.
-    try testing.expectEqual(@as(f64, 15.0), v.object.get("cpu0").?.float);
-    try testing.expect(v.object.get("intr") == null);
+    const first = try parseCpuStat(a, "cpu  100 0 50 850 0 0 0 0\ncpu1 10 0 5 85 0 0 0\nintr 999\n", testing.allocator, &prev);
+    try testing.expectEqual(@as(usize, 0), first.object.count());
+    // cpu: 200 more ticks, 150 idle. cpu1: 100 more, 100 idle. cpu0 came online.
+    const v = try parseCpuStat(a, "cpu  140 0 60 1000 0 0 0 0\ncpu0 1 0 0 9\ncpu1 10 0 5 185 0 0 0\nintr 999\n", testing.allocator, &prev);
+    try testing.expectEqual(@as(usize, 2), v.object.count());
+    try testing.expectEqual(@as(f64, 25.0), v.object.get("cpu").?.float);
+    try testing.expectEqual(@as(f64, 0.0), v.object.get("cpu1").?.float);
+    // A stepped-back idle count and unchanged rows neither wrap nor divide by zero.
+    const w = try parseCpuStat(a, "cpu  340 0 60 900 0 0 0 0\ncpu0 1 0 0 9\n", testing.allocator, &prev);
+    try testing.expectEqual(@as(f64, 100.0), w.object.get("cpu").?.float);
+    try testing.expect(w.object.get("cpu0") == null);
 }
 
 test "parseCpuStat: exact percent ties round half-even" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var prev: std.ArrayList(CpuSample) = .empty;
+    defer prev.deinit(testing.allocator);
+    _ = try parseCpuStat(a, "cpu  1 0 0 1 0 0 0 0\n", testing.allocator, &prev);
     // used=1, total=800 -> 0.125% -> 0.12 (half-even), not 0.13.
-    const v = try parseCpuStat(a, "cpu  1 0 0 799 0 0 0 0\n");
+    const v = try parseCpuStat(a, "cpu  2 0 0 800 0 0 0 0\n", testing.allocator, &prev);
     try testing.expectEqual(@as(f64, 0.12), v.object.get("cpu").?.float);
 }
 
@@ -3355,8 +3267,13 @@ test "parseCpuStat: garbage safe" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const v = try parseCpuStat(a, "cpu garbage tokens here\ncpu\n");
-    try testing.expectEqual(@as(usize, 0), v.object.count());
+    var prev: std.ArrayList(CpuSample) = .empty;
+    defer prev.deinit(testing.allocator);
+    for (0..2) |_| {
+        const v = try parseCpuStat(a, "cpu garbage tokens here\ncpu\ncpufreq 1 2 3 4\ncpu99999999999999999999 1 1 1 1\ncpu8192 1 1 1 1\n", testing.allocator, &prev);
+        try testing.expectEqual(@as(usize, 0), v.object.count());
+    }
+    try testing.expectEqual(@as(usize, 0), prev.items.len);
 }
 
 // ---- parseSystemMemory ----
@@ -3422,6 +3339,7 @@ test "parseNetDev: garbage safe (no crash, empty)" {
 test "computeBandwidth: bytes/sec delta, guards reset and zero interval" {
     try testing.expectEqual(@as(f64, 1000.0), computeBandwidth(1000, 2000, 1.0));
     try testing.expectEqual(@as(f64, 500.0), computeBandwidth(0, 1000, 2.0));
+    try testing.expectEqual(@as(f64, 333.33), computeBandwidth(0, 1000, 3.0));
     try testing.expectEqual(@as(f64, 0.0), computeBandwidth(2000, 1000, 1.0)); // counter reset
     try testing.expectEqual(@as(f64, 0.0), computeBandwidth(1000, 2000, 0.0)); // zero interval
     try testing.expectEqual(@as(f64, 0.0), computeBandwidth(1000, 2000, -1.0)); // negative interval
@@ -3463,6 +3381,27 @@ test "applyBandwidth: zero on first sight, real delta on second tick" {
     const n2 = try parseNetDev(a, t2);
     applyBandwidth(&c.net_prev, n2, 12.0);
     try testing.expectEqual(@as(f64, 1500.0), n2.object.get("eth0").?.object.get("bandwidth").?.float);
+}
+
+test "applyBandwidth: a new interface takes the slot of one that disappeared" {
+    var c = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const row = "{s}: {d} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+    for (0..max_net_ifaces) |i| {
+        const name = try a.print("veth{d}", .{i});
+        applyBandwidth(&c.net_prev, try parseNetDev(a, try a.print(row, .{ name, 100 })), @floatFromInt(i + 1));
+    }
+    applyBandwidth(&c.net_prev, try parseNetDev(a, try a.print(row, .{ "wlan0", 100 })), 20.0);
+    const net = try parseNetDev(a, try a.print(row, .{ "wlan0", 300 }));
+    applyBandwidth(&c.net_prev, net, 21.0);
+    try testing.expectEqual(@as(f64, 200.0), net.object.get("wlan0").?.object.get("bandwidth").?.float);
+    // Only the interface seen longest ago lost its sample.
+    const kept = try parseNetDev(a, try a.print(row, .{ "veth1", 290 }));
+    applyBandwidth(&c.net_prev, kept, 21.0);
+    try testing.expectEqual(@as(f64, 10.0), kept.object.get("veth1").?.object.get("bandwidth").?.float);
 }
 
 test "parseProcMem: page-size math, negative and overflow saturate" {
@@ -3599,6 +3538,86 @@ test "handleProcStats: full shape present" {
     try testing.expectEqual(@as(usize, 0), o.get("system_cpu_usage").?.object.count());
     try testing.expectEqual(@as(usize, 0), o.get("system_memory").?.object.count());
     try testing.expectEqual(@as(i64, 0), o.get("websocket_connections").?.integer);
+}
+
+/// A bus with one connected client whose frames are captured.
+const FrameCapture = struct {
+    core: Core = .init(),
+    conns: @import("../server/connections.zig").Connections = undefined,
+    bus: NotifyBus = undefined,
+    frames: std.ArrayList([]u8) = .empty,
+
+    fn init(self: *FrameCapture) void {
+        self.conns = .init(testing.allocator, &self.core);
+        self.bus = .init(&self.core, &self.conns);
+    }
+
+    fn connect(self: *FrameCapture) !void {
+        self.conns.attachWriter(testing.io, try self.conns.add(testing.io, false), self, write);
+    }
+
+    fn deinit(self: *FrameCapture) void {
+        for (self.frames.items) |frame| testing.allocator.free(frame);
+        self.frames.deinit(testing.allocator);
+        self.conns.deinit(testing.io);
+    }
+
+    fn write(raw: *anyopaque, bytes: []const u8) !void {
+        const self: *FrameCapture = @ptrCast(@alignCast(raw));
+        const copy = try testing.allocator.dupe(u8, bytes);
+        errdefer testing.allocator.free(copy);
+        try self.frames.append(testing.allocator, copy);
+    }
+};
+
+test "proc_stat notification carries one sample object, and idle ticks read no host files" {
+    var capture: FrameCapture = .{};
+    capture.init();
+    defer capture.deinit();
+    var ctx = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io, .io = testing.io, .core = &capture.core, .bus = &capture.bus, .conns = &capture.conns };
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try emitProcStatUpdate(&ctx, testing.io);
+    try testing.expectEqual(@as(usize, 1), ctx.moonraker_stats_count);
+    try testing.expect(ctx.host_stats == null);
+
+    try capture.connect();
+    try emitProcStatUpdate(&ctx, testing.io);
+    try testing.expectEqual(@as(usize, 1), capture.frames.items.len);
+    const frame = try std.json.parseFromSliceLeaky(std.json.Value, a, capture.frames.items[0], .{});
+    try testing.expectEqualStrings(notify.names.proc_stat_update, frame.object.get("method").?.string);
+    const event = frame.object.get("params").?.array.items[0].object;
+    // The golden capture's notify_proc_stat_update keys.
+    for ([_][]const u8{ "cpu_temp", "moonraker_stats", "network", "system_cpu_usage", "system_memory", "websocket_connections" }) |key| {
+        try testing.expect(event.contains(key));
+    }
+    try testing.expectEqual(@as(usize, 6), event.count());
+    try testing.expectEqualStrings("kB", event.get("moonraker_stats").?.object.get("mem_units").?.string);
+    try testing.expectEqual(@as(i64, 1), event.get("websocket_connections").?.integer);
+
+    // The GET right after reuses that reading and returns the whole queue.
+    const taken = ctx.host_stats.?.time;
+    const get = (try handleProcStats(&ctx, .null, a)).object;
+    try testing.expectEqual(taken, ctx.host_stats.?.time);
+    try testing.expectEqual(@as(usize, 2), get.get("moonraker_stats").?.array.items.len);
+    try testing.expectEqual(event.get("network").?.object.count(), get.get("network").?.object.count());
+}
+
+test "moonraker_stats keeps the newest samples in order after the ring wraps" {
+    var ctx = MachineCtx{ .gpa = testing.allocator, .clock_io = testing.io };
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const len = MachineCtx.moonraker_stats_len;
+    for (0..len + 5) |i| {
+        pushMoonrakerSample(&ctx, testing.io, .{ .memory = @intCast(i) });
+        const items = (try buildMoonrakerStats(&ctx, arena.allocator())).array.items;
+        try testing.expectEqual(@min(i + 1, len), items.len);
+        for (items, i + 1 - items.len..) |item, want| try testing.expectEqual(@as(i64, @intCast(want)), item.object.get("memory").?.integer);
+    }
 }
 
 // AGENT: NEVER implement this test for real. machine.reboot and
@@ -4654,7 +4673,10 @@ test "fuzz_machine_parsers: arbitrary bytes never crash any /proc parser" {
             _ = parseVirtualization(text);
             _ = parseCpuTemp(text);
             _ = userForUid(text, 0);
-            _ = try parseCpuStat(a, text);
+            var prev: std.ArrayList(CpuSample) = .empty;
+            defer prev.deinit(testing.allocator);
+            _ = try parseCpuStat(a, text, testing.allocator, &prev);
+            _ = try parseCpuStat(a, text, testing.allocator, &prev);
             _ = try parseSystemMemory(a, text);
             _ = try parseNetDev(a, text);
         }

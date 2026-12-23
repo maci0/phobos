@@ -29,6 +29,13 @@ active, `stopping` is deactivating, and other reported states are inactive.
 `[machine] supervisord_config_path` supplies `supervisorctl -c <path>` for
 discovery, actions, and polling. The path is one argv entry, never shell text.
 
+The proc-stat worker samples its own CPU and memory use every second. It reads
+host CPU, memory, network and temperature files only while a client is connected.
+`machine.proc_stats` reuses a reading younger than 0.9 seconds and takes a new one
+otherwise. CPU percentages and bandwidth cover the time since the previous reading,
+so the first one reports no CPU rows and zero bandwidth. The notification carries
+the newest `moonraker_stats` sample; the endpoint returns up to 30.
+
 USB lookups stream `<data_path>/misc/usb.ids` without retaining the table.
 The daemon starts an owned task that downloads a missing cache; setup and test
 servers do not start downloads. A forced update uses conditional request metadata
