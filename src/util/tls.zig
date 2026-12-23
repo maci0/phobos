@@ -6,7 +6,7 @@ const tls = std.crypto.tls;
 const Certificate = std.crypto.Certificate;
 const socket_deadline = @import("socket_deadline.zig");
 
-/// TLS transport options for `connectTls`. When `insecure` is set, the server
+/// Options for `connect`. When `insecure` is set, the server
 /// certificate is accepted as a self-signed cert with no host verification
 /// (for self-signed brokers / tests). Otherwise the cert is verified for `host`
 /// against `ca_path` (a PEM bundle) when given, or the system CA bundle.
@@ -30,7 +30,7 @@ pub const State = struct {
 };
 
 /// Run the TLS handshake on `stream`, failing once `timeout` expires.
-/// Post-handshake I/O is unbounded.
+/// Later I/O on `stream` has no deadline until `rebindIo` sets one.
 pub fn connect(gpa: std.mem.Allocator, io: Io, stream: net.Stream, to: Options, timeout: Io.Timeout) !*State {
     const t = try gpa.create(State);
     errdefer gpa.destroy(t);
