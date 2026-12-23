@@ -2799,23 +2799,17 @@ test "fuzz SqliteStore restore: mutated backups never crash or mutate on error" 
                 try good.insertItem(a, "demo", "k", .{ .integer = 7 });
                 good.deinit();
             }
-            var bytes: [4096]u8 = undefined;
-            smith.bytesWithHash(&bytes, 0);
-            var crafted_len: usize = bytes.len;
+            var noise: [4096]u8 = undefined;
+            smith.bytesWithHash(&noise, 0);
+            var crafted: []u8 = &noise;
             if (smith.value(bool)) {
-                const valid = try std.Io.Dir.cwd().readFileAlloc(io, src_path, a, .limited(bytes.len));
-                if (valid.len == 0) return;
-                @memcpy(bytes[0..valid.len], valid);
-                const at = smith.valueRangeAtMostWithHash(u16, 0, @intCast(valid.len - 1), 1);
-                const span = smith.valueRangeAtMostWithHash(u16, 0, 24, 2);
-                const end = @min(at + span, valid.len);
-                smith.bytesWithHash(bytes[at..end], 3);
-                crafted_len = if (smith.value(bool))
-                    smith.valueRangeAtMostWithHash(u16, 0, @intCast(valid.len), 4)
-                else
-                    valid.len;
+                crafted = try std.Io.Dir.cwd().readFileAlloc(io, src_path, a, .limited(1 << 20));
+                const at = smith.valueRangeAtMostWithHash(u32, 0, @intCast(crafted.len - 1), 1);
+                const span = smith.valueRangeAtMostWithHash(u32, 0, 24, 2);
+                smith.bytesWithHash(crafted[at..@min(at + span, crafted.len)], 3);
+                if (smith.value(bool)) crafted = crafted[0..smith.valueRangeAtMostWithHash(u32, 0, @intCast(crafted.len), 4)];
             }
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = crafted_path, .data = bytes[0..crafted_len] });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = crafted_path, .data = crafted });
             try live.insertItem(a, "demo", "k", .{ .integer = 99 });
             if (live.restoreDatabase(a, try a.dupeSentinel(u8, crafted_path, 0))) |info| {
                 _ = info;
