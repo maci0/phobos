@@ -182,6 +182,19 @@ pub fn parseKlippyState(result: std.json.Value) ?State {
     return klippy_state_map.get(s.string);
 }
 
+/// Required objects an `objects/list` result lacks; null without a list.
+fn missingRequirements(result: std.json.Value) ?std.EnumSet(methods.KlippyRequirement) {
+    if (result != .object) return null;
+    const objects = result.object.get("objects") orelse return null;
+    if (objects != .array) return null;
+    var missing: std.EnumSet(methods.KlippyRequirement) = .full;
+    for (objects.array.items) |object| {
+        if (object != .string) continue;
+        missing.remove(std.meta.stringToEnum(methods.KlippyRequirement, object.string) orelse continue);
+    }
+    return missing;
+}
+
 /// A JSON-RPC request frame with the string id waiters are keyed by.
 /// `method` is a phobos constant; `params_json` is serialized JSON, "" for `{}`.
 fn formatRequest(alloc: std.mem.Allocator, method: []const u8, id: u64, params_json: []const u8) ![]u8 {
@@ -631,7 +644,8 @@ pub const KlippyCtx = struct {
     ///   1. `info` with `client_info` identifies phobos; poll `info` while
     ///      Klippy reports `startup`.
     ///   2. `objects/subscribe` with `response_template` for status pushes.
-    ///   3. When ready: heater sensors for the temperature store.
+    ///   3. When ready: the objects Moonraker requires, then heater sensors
+    ///      for the temperature store.
     ///   4. `gcode/subscribe_output` for gcode responses.
     ///   5. When ready: register remote methods, then `notify_klippy_ready`.
     /// `shutdown` and `error` keep the connection, as in Moonraker. A Klippy
@@ -652,7 +666,10 @@ pub const KlippyCtx = struct {
             defer self.gpa.free(resp);
             self.seedSubscribedStatus(io, resp);
         }
-        if (self.state == .ready) try self.subscribeTemperatureSensors(io);
+        if (self.state == .ready) {
+            try self.checkRequirements(io);
+            try self.subscribeTemperatureSensors(io);
+        }
         self.gpa.free(try self.handshakeRequest(io, "gcode/subscribe_output", gcode_subscribe_params));
         if (self.state == .ready) {
             for (self.remote_methods) |name| {
@@ -752,6 +769,24 @@ pub const KlippyCtx = struct {
                 std.log.warn("klippy handshake dispatch skipped frame during '{s}': {s}", .{ method, @errorName(err) });
         }
         return error.KlippyRequestFailed;
+    }
+
+    /// Report the required objects missing from `objects/list` in
+    /// `server.info`. Like Moonraker, report none when Klippy sends no list.
+    fn checkRequirements(self: *KlippyCtx, io: std.Io) !void {
+        const info = self.server_info orelse return;
+        const response = try self.handshakeRequest(io, "objects/list", "{}");
+        defer self.gpa.free(response);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const result = parseKlippyResult(arena.allocator(), response) catch |err|
+            return std.log.warn("klippy object list not read: {s}", .{@errorName(err)});
+        const missing = missingRequirements(result) orelse return std.log.warn("klippy sent no object list", .{});
+        var it = missing.iterator();
+        while (it.next()) |name| std.log.warn("printer.cfg has no [{s}], which clients need", .{@tagName(name)});
+        info.state_mutex.lockUncancelable(io);
+        defer info.state_mutex.unlock(io);
+        info.missing_requirements = missing;
     }
 
     /// `objects/query` `heaters`, then subscribe `available_sensors` and
@@ -1349,6 +1384,7 @@ pub const KlippyCtx = struct {
             if (self.io) |io| info.state_mutex.lockUncancelable(io);
             defer if (self.io) |io| info.state_mutex.unlock(io);
             info.klippy_connected = new_state != .disconnected;
+            if (new_state == .disconnected) info.missing_requirements = .empty;
             info.klippy_state = if (new_state == .ready and !self.isConnected()) "startup" else @tagName(new_state);
         }
         return changed;
@@ -3104,6 +3140,42 @@ const FakeKlippy = struct {
         }
     }
 };
+
+test "missingRequirements names the objects a list lacks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { []const u8, ?std.EnumSet(methods.KlippyRequirement) }{
+        .{ "{\"objects\":[\"gcode\",\"virtual_sdcard\",\"display_status\",\"pause_resume\"]}", .empty },
+        .{ "{\"objects\":[\"virtual_sdcard 2\",1,null,\"display_status\"]}", .initMany(&.{ .pause_resume, .virtual_sdcard }) },
+        .{ "{\"objects\":[]}", .full },
+        .{ "{\"objects\":{}}", null },
+        .{ "{}", null },
+        .{ "null", null },
+    };
+    for (cases) |case| {
+        const result = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), case[0], .{});
+        const missing = missingRequirements(result);
+        try std.testing.expectEqual(case[1] == null, missing == null);
+        if (case[1]) |expected| try std.testing.expect(expected.eql(missing.?));
+    }
+}
+
+test "fuzz missingRequirements: listed and missing objects are complements" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var noise: [16]u8 = undefined;
+            smith.bytesWithHash(&noise, 0);
+            const listed = smith.valueWithHash(methods.KlippyRequirement, 1);
+            var items = [_]std.json.Value{ .{ .string = &noise }, .{ .integer = 1 }, .{ .string = @tagName(listed) } };
+            var object: std.json.ObjectMap = .empty;
+            defer object.deinit(std.testing.allocator);
+            try object.put(std.testing.allocator, "objects", .{ .array = .fromOwnedSlice(std.testing.allocator, &items) });
+            const missing = missingRequirements(.{ .object = object }).?;
+            try std.testing.expect(!missing.contains(listed));
+            try std.testing.expectEqual(std.enums.values(methods.KlippyRequirement).len - 1, missing.count());
+        }
+    }.run, .{});
+}
 
 test "Klippy shutdown keeps the connection, allows FIRMWARE_RESTART and disconnects once" {
     const alloc = std.testing.allocator;

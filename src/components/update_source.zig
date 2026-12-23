@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const config_helper = @import("../config/confighelper.zig");
+const ServerInfo = @import("../server/methods.zig").ServerInfo;
 const testing = std.testing;
 
 /// Shared by persistent-file validation here and archive handling in
@@ -145,7 +146,7 @@ pub fn remoteOwnerRepo(remote: []const u8) struct { owner: []const u8, repo: []c
 /// them together by freeing the arena (nothing is freed individually, so an
 /// error part-way leaks nothing beyond the arena). Default sources keep their
 /// static strings.
-pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.ConfigParser) ![]Source {
+pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.ConfigParser, info: ?*ServerInfo) ![]Source {
     var list: std.ArrayList(Source) = .empty;
     const system_on = cfg.getBoolean("update_manager", "enable_system_updates") catch |err| if (err == config_helper.ConfigError.NoOption) true else return err;
     if (system_on) try list.append(arena, default_sources[0]);
@@ -159,7 +160,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         const name = std.mem.cutPrefix(u8, sect[prefix.len..], "client ") orelse sect[prefix.len..];
         if (name.len == 0) continue;
         for (list.items) |known| if (std.mem.eql(u8, known.name, name)) {
-            std.log.warn("[{s}] ignored: update source '{s}' already added", .{ sect, name });
+            ServerInfo.warn(info, "[{s}] ignored: update source '{s}' already added", .{ sect, name });
             continue :sections;
         };
         const typ_raw = cfg.get(sect, "type") orelse "git_repo";
@@ -213,7 +214,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
             }
         }
         if (path.len == 0 and stype != .system) {
-            std.log.warn("[{s}] ignored: option 'path' is missing", .{sect});
+            ServerInfo.warn(info, "[{s}] ignored: option 'path' is missing", .{sect});
             continue;
         }
         try list.append(arena, .{
@@ -305,7 +306,7 @@ test "sourcesFromConfig: forge-x clients and system updates off" {
     try cfg.parseString(body);
     var sources_arena = std.heap.ArenaAllocator.init(alloc);
     defer sources_arena.deinit();
-    const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg);
+    const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg, null);
     // Sources must not borrow the parser's strings.
     cfg.deinit();
     cfg = config_helper.ConfigParser.init(alloc);
@@ -341,7 +342,7 @@ test "source persistent files retain relative names and reject reserved paths" {
     try cfg.parseString("[update_manager client]\ntype: zip\npath: /srv/client\npersistent_files: settings/theme, local.json\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg, null);
     const paths = sources[sources.len - 1].persistent_files;
     try testing.expectEqual(@as(usize, 2), paths.len);
     try testing.expectEqualStrings("settings/theme", paths[0]);
@@ -351,7 +352,7 @@ test "source persistent files retain relative names and reject reserved paths" {
         cfg = config_helper.ConfigParser.init(testing.allocator);
         const body = try arena.allocator().print("[update_manager client]\ntype: zip\npersistent_files: {s}\n", .{path});
         try cfg.parseString(body);
-        try testing.expectError(error.InvalidPersistentFile, sourcesFromConfig(arena.allocator(), &cfg));
+        try testing.expectError(error.InvalidPersistentFile, sourcesFromConfig(arena.allocator(), &cfg, null));
     }
 }
 
@@ -366,7 +367,7 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
         var cfg = config_helper.ConfigParser.init(testing.allocator);
         defer cfg.deinit();
         try cfg.parseString(body);
-        try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg));
+        try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg, null));
     }
 }
 
@@ -376,7 +377,7 @@ test "sourcesFromConfig accepts Moonraker's client section, repo and persistent 
     try cfg.parseString("[update_manager client ui]\ntype: web\npath: /srv/ui\nrepo: /owner/ui/\npersistent_files:\n  my themes/\n  /config.json\nreport_anomalies: false\n\n[update_manager ui]\ntype: web\nrepo: other/ui\n\n[update_manager system]\ntype: web\nrepo: other/system\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg, null);
     try testing.expectEqual(default_sources.len + 1, sources.len);
     const ui = sources[sources.len - 1];
     try testing.expectEqualStrings("ui", ui.name);
@@ -401,7 +402,7 @@ test "sourcesFromConfig reads channel and pinned_commit and rejects a malformed 
         try cfg.parseString(try std.mem.print(&buffer, "[update_manager plugin]\ntype: git_repo\npath: /tmp/plugin\norigin: https://github.com/o/r\nchannel: beta\npinned_commit: {s}\n", .{case.pin}));
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const parsed = sourcesFromConfig(arena.allocator(), &cfg);
+        const parsed = sourcesFromConfig(arena.allocator(), &cfg, null);
         if (!case.valid) {
             try testing.expectError(error.InvalidPinnedCommit, parsed);
             continue;
@@ -472,7 +473,7 @@ test "sourcesFromConfig rejects unknown source types instead of dropping the sec
     var cfg = config_helper.ConfigParser.init(testing.allocator);
     defer cfg.deinit();
     try cfg.parseString("[update_manager pkg]\ntype: bogus\n");
-    try testing.expectError(error.InvalidSourceType, sourcesFromConfig(arena.allocator(), &cfg));
+    try testing.expectError(error.InvalidSourceType, sourcesFromConfig(arena.allocator(), &cfg, null));
 }
 
 test "sourcesFromConfig leaves out a client without a path and keeps the next one" {
@@ -481,7 +482,7 @@ test "sourcesFromConfig leaves out a client without a path and keeps the next on
     try cfg.parseString("[update_manager a]\ntype: git_repo\n\n[update_manager b]\ntype: web\nrepo: o/b\n\n[update_manager c]\ntype: zip\nrepo: o/c\npath: /srv/c\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg, null);
     try testing.expectEqual(default_sources.len + 1, sources.len);
     try testing.expectEqualStrings("c", sources[sources.len - 1].name);
 }
@@ -492,7 +493,7 @@ test "sourcesFromConfig keeps type: system client sections" {
     try cfg.parseString("[update_manager pkg]\ntype: system\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg, null);
     var found: ?Source = null;
     for (sources) |s| if (std.mem.eql(u8, s.name, "pkg")) {
         found = s;
@@ -507,7 +508,7 @@ test "sourcesFromConfig parses requirements into the Source field pip reads" {
     try cfg.parseString("[update_manager moonraker2]\ntype: git_repo\npath: /srv/moonraker\nrequirements: scripts/moonraker-requirements.txt\n");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const sources = try sourcesFromConfig(arena.allocator(), &cfg);
+    const sources = try sourcesFromConfig(arena.allocator(), &cfg, null);
     var found: ?Source = null;
     for (sources) |s| if (std.mem.eql(u8, s.name, "moonraker2")) {
         found = s;
@@ -589,7 +590,7 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             };
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
-            const sources = sourcesFromConfig(arena.allocator(), &cfg) catch |err| switch (err) {
+            const sources = sourcesFromConfig(arena.allocator(), &cfg, null) catch |err| switch (err) {
                 error.InvalidPersistentFile, error.InvalidManagedService, error.InvalidSourceType, error.InvalidPinnedCommit, error.ParseError, error.NoSection, error.NoOption, error.InvalidValue => return,
                 error.OutOfMemory => return err,
             };

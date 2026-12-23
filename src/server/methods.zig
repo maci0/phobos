@@ -77,6 +77,22 @@ pub const OptionalComponent = enum {
     const unsupported: std.EnumSet(OptionalComponent) = .initMany(&.{ .ldap, .simplyprint, .zeroconf });
 };
 
+/// Sections that are no component of their own: the server, and an option
+/// group of the history component.
+const other_sections = [_][]const u8{ "server", "history_field" };
+
+/// Limits of `ServerInfo.warn`.
+const max_warnings = 32;
+const max_warning_bytes = 256;
+
+/// Printer objects Moonraker expects from Klipper.
+pub const KlippyRequirement = enum { display_status, pause_resume, virtual_sdcard };
+
+pub fn contains(names: []const []const u8, name: []const u8) bool {
+    for (names) |known| if (std.mem.eql(u8, known, name)) return true;
+    return false;
+}
+
 /// Server-wide context shared by the core handlers. Owns the bits of state the
 /// `server.info` payload needs (websocket count, warnings). Allocated and held
 /// by the application for the lifetime of the process.
@@ -84,6 +100,8 @@ pub const ServerInfo = struct {
     /// Startup/runtime warning strings (may contain '\n', substituted with
     /// "<br/>" unless `raw` is requested).
     warnings: []const []const u8 = &.{},
+    /// Owns `warnings` and `unknown`. Null: `warn` only logs.
+    arena: ?std.mem.Allocator = null,
     /// Dynamic Klippy connection state. Updated by the KlippyCtx on state
     /// transitions. Defaults match the disconnected spine.
     klippy_connected: bool = false,
@@ -103,6 +121,11 @@ pub const ServerInfo = struct {
     loaded: std.EnumSet(OptionalComponent) = .empty,
     /// Optional components whose section is present but cannot be used.
     failed: std.EnumSet(OptionalComponent) = .empty,
+    /// First words, each once, of the sections phobos does not know. Borrowed
+    /// from the configuration.
+    unknown: []const []const u8 = &.{},
+    /// Required objects the connected Klippy lacks. Guarded by `state_mutex`.
+    missing_requirements: std.EnumSet(KlippyRequirement) = .empty,
     /// Live file-manager root names. Empty means the default config/logs/gcodes
     /// list. Updated under `state_mutex` when Klippy registers more roots.
     directory_names: [8][]const u8 = .{ "", "", "", "", "", "", "", "" },
@@ -117,13 +140,44 @@ pub const ServerInfo = struct {
     }
 
     /// Report the optional components of the configured sections, before the
-    /// server accepts requests.
-    pub fn loadSections(self: *ServerInfo, sections: []const []const u8) void {
+    /// server accepts requests. The section names must outlive `self`.
+    pub fn loadSections(self: *ServerInfo, sections: []const []const u8) error{OutOfMemory}!void {
+        var unknown: std.StringArrayHashMapUnmanaged(void) = .empty;
         for (sections) |section| {
             const word = section[0 .. std.mem.findAny(u8, section, " \t") orelse section.len];
-            const component = std.meta.stringToEnum(OptionalComponent, word) orelse continue;
-            (if (OptionalComponent.unsupported.contains(component)) &self.failed else &self.loaded).insert(component);
+            if (std.meta.stringToEnum(OptionalComponent, word)) |component| {
+                const supported = !OptionalComponent.unsupported.contains(component);
+                (if (supported) &self.loaded else &self.failed).insert(component);
+                if (supported) continue;
+            } else {
+                if (contains(&components, word) or contains(&other_sections, word)) continue;
+                if (self.arena) |arena| try unknown.put(arena, word, {});
+            }
+            self.warn("[{s}] is not supported", .{section});
         }
+        self.unknown = unknown.keys();
+    }
+
+    /// Log a problem in the configuration and show it to clients, before the
+    /// server accepts requests. Name the section, the option and the reason,
+    /// never a configured value: it may be a secret. Clients see the first
+    /// `max_warnings` problems, each cut after `max_warning_bytes`.
+    pub fn warn(self: ?*ServerInfo, comptime format: []const u8, args: anytype) void {
+        std.log.warn(format, args);
+        const info = self orelse return;
+        const arena = info.arena orelse return;
+        if (info.warnings.len == max_warnings) return;
+        var buf: [max_warning_bytes + 1]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        writer.print(format, args) catch {}; // Full: the text is cut.
+        info.addWarning(arena, writer.buffered()) catch |err| std.log.warn("warning not shown to clients: {}", .{err});
+    }
+
+    fn addWarning(self: *ServerInfo, arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
+        const list = try arena.alloc([]const u8, self.warnings.len + 1);
+        @memcpy(list[0..self.warnings.len], self.warnings);
+        list[self.warnings.len] = try arena.dupe(u8, unicode_case.truncateUtf8(text, max_warning_bytes));
+        self.warnings = list;
     }
 
     /// Report a component as failed instead of loaded, before the server
@@ -153,6 +207,7 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
     var failures: std.json.Array = .init(alloc);
     var failed = info.failed.iterator();
     while (failed.next()) |c| try failures.append(.{ .string = @tagName(c) });
+    for (info.unknown) |name| try failures.append(.{ .string = name });
     try obj.put(alloc, "failed_components", .{ .array = failures });
     var dirs: std.json.Array = .init(alloc);
     if (info.directory_count > 0) {
@@ -171,7 +226,10 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
 
     try obj.put(alloc, "websocket_count", .{ .integer = @intCast(websocket_count) });
     try obj.put(alloc, "moonraker_version", .{ .string = build_options.moonraker_version });
-    try obj.put(alloc, "missing_klippy_requirements", .{ .array = .init(alloc) });
+    var requirements: std.json.Array = .init(alloc);
+    var missing = info.missing_requirements.iterator();
+    while (missing.next()) |name| try requirements.append(.{ .string = @tagName(name) });
+    try obj.put(alloc, "missing_klippy_requirements", .{ .array = requirements });
 
     var api_arr: std.json.Array = .init(alloc);
     for (api_version) |v| try api_arr.append(.{ .integer = v });
@@ -410,6 +468,8 @@ pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
         .klippy_state = info.klippy_state,
         .loaded = info.loaded,
         .failed = info.failed,
+        .unknown = info.unknown,
+        .missing_requirements = info.missing_requirements,
         .directory_names = info.directory_names,
         .directory_count = info.directory_count,
     };
@@ -483,16 +543,57 @@ test "buildServerInfo: disconnected shape and keys" {
 test "server.info reports the component of every configured section once" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var info = ServerInfo{};
-    info.loadSections(&.{ "server", "power psu", "power lamp", "spoolman", "sensor\troom", "mqtt", "simplyprint", "unknown", "webcam front", "powerful" });
+    var info = ServerInfo{ .arena = arena.allocator() };
+    try info.loadSections(&.{ "server", "power psu", "power lamp", "spoolman", "sensor\troom", "mqtt", "simplyprint", "pwer psu", "history_field x", "webcam front", "powerful", "pwer lamp" });
     info.failComponent(.mqtt);
     const result = (try buildServerInfo(&info, 0, false, arena.allocator())).object;
     const reported = result.get("components").?.array.items[components.len..];
     try std.testing.expectEqual(@as(usize, 3), reported.len);
     for ([_][]const u8{ "power", "sensor", "spoolman" }, reported) |expected, c| try std.testing.expectEqualStrings(expected, c.string);
     const failed = result.get("failed_components").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), failed.len);
-    for ([_][]const u8{ "mqtt", "simplyprint" }, failed) |expected, c| try std.testing.expectEqualStrings(expected, c.string);
+    try std.testing.expectEqual(@as(usize, 4), failed.len);
+    for ([_][]const u8{ "mqtt", "simplyprint", "pwer", "powerful" }, failed) |expected, c| try std.testing.expectEqualStrings(expected, c.string);
+    const warnings = result.get("warnings").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), warnings.len);
+    for ([_][]const u8{ "simplyprint", "pwer psu", "powerful", "pwer lamp" }, warnings) |section, w| {
+        var buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.mem.print(&buf, "[{s}] is not supported", .{section}), w.string);
+    }
+}
+
+test "ServerInfo.warn keeps a bounded number of warnings of bounded length" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var info = ServerInfo{};
+    info.warn("[a] not loaded: {d}", .{1});
+    ServerInfo.warn(null, "[a] not loaded: {d}", .{1});
+    try std.testing.expectEqual(@as(usize, 0), info.warnings.len);
+    info.arena = arena.allocator();
+    // The limit falls inside a two-byte character.
+    const long: [max_warning_bytes][2]u8 = @splat("\u{e9}".*);
+    info.warn("[a{s}]", .{std.mem.sliceAsBytes(&long)});
+    try std.testing.expectEqual(max_warning_bytes, info.warnings[0].len);
+    info.warn("[ab{s}]", .{std.mem.sliceAsBytes(&long)});
+    try std.testing.expectEqual(max_warning_bytes - 1, info.warnings[1].len);
+    for (0..max_warnings) |n| info.warn("[b {d}]", .{n});
+    try std.testing.expectEqual(max_warnings, info.warnings.len);
+    try std.testing.expectEqualStrings("[b 0]", info.warnings[2]);
+}
+
+test "fuzz ServerInfo.warn: warnings are bounded UTF-8" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var info = ServerInfo{ .arena = arena.allocator() };
+            var text: [400]u8 = undefined;
+            const len = smith.sliceWithHash(&text, 0);
+            info.warn("{s}", .{text[0..len]});
+            try std.testing.expect(info.warnings[0].len <= max_warning_bytes);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(info.warnings[0]));
+            try std.testing.expect(std.mem.startsWith(u8, text[0..len], info.warnings[0]));
+        }
+    }.run, .{});
 }
 
 test "fuzz loadSections: a component is loaded or failed, never both" {
@@ -503,8 +604,11 @@ test "fuzz loadSections: a component is loaded or failed, never both" {
             const component = smith.valueWithHash(OptionalComponent, 1);
             var buf: [64]u8 = undefined;
             const section = try std.mem.print(&buf, "{s} {s}", .{ @tagName(component), noise });
-            var info = ServerInfo{};
-            info.loadSections(&.{ &noise, section });
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var info = ServerInfo{ .arena = arena.allocator() };
+            try info.loadSections(&.{ &noise, section, &noise });
+            try std.testing.expect(info.unknown.len <= 1);
             try std.testing.expect(info.loaded.contains(component) != info.failed.contains(component));
             info.failComponent(component);
             try std.testing.expect(!info.loaded.contains(component) and info.failed.contains(component));

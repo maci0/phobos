@@ -5,6 +5,7 @@ const gpio = @import("gpio_input.zig");
 const templates = @import("sensor_template.zig");
 const notify = @import("../server/notify.zig");
 const Core = @import("../server/core.zig").Core;
+const ServerInfo = @import("../server/methods.zig").ServerInfo;
 const Config = @import("../config/confighelper.zig").ConfigParser;
 const clock = @import("../util/clock.zig");
 const sleep = @import("../util/sleep.zig");
@@ -161,6 +162,8 @@ pub const ButtonCtx = struct {
     io: ?std.Io = null,
     core: ?*Core = null,
     gpio_root: []const u8 = "/dev",
+    /// Shows a rejected section to clients.
+    server_info: ?*ServerInfo = null,
     buttons: std.StringHashMap(*Button),
     stopped: std.Io.Event = .unset,
     method_ctx: ?*anyopaque = null,
@@ -190,7 +193,7 @@ pub const ButtonCtx = struct {
             if (!std.mem.startsWith(u8, section, "button ")) continue;
             self.configureButton(cfg, section) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                std.log.warn("failed to load button [{s}]: {}", .{ section, err });
+                ServerInfo.warn(self.server_info, "[{s}] not loaded: {s}", .{ section, @errorName(err) });
             };
         }
     }

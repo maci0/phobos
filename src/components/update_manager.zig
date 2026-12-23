@@ -1885,7 +1885,7 @@ test "sourcesFromConfig status shape: version_info mirrors configured sources" {
     try cfg.parseString(body);
     var sources_arena = std.heap.ArenaAllocator.init(alloc);
     defer sources_arena.deinit();
-    const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg);
+    const sources = try sourcesFromConfig(sources_arena.allocator(), &cfg, null);
     var ctx = UpdateCtx{ .clock_io = std.testing.io, .gpa = alloc, .sources = sources, .bus = null, .io = null };
     defer ctx.deinit();
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -3906,7 +3906,7 @@ test "source services parse explicit choices and disabled defaults" {
     );
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const sources = try sourcesFromConfig(arena_state.allocator(), &cfg);
+    const sources = try sourcesFromConfig(arena_state.allocator(), &cfg, null);
     var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = sources, .bus = null };
     defer ctx.deinit();
     try testing.expectEqualStrings("moonraker-2", ctx.findSource("moonraker-2").?.managed_services[0]);
@@ -3914,7 +3914,7 @@ test "source services parse explicit choices and disabled defaults" {
     try testing.expectEqual(@as(usize, 2), ctx.findSource("client").?.managed_services.len);
     try testing.expectEqual(@as(usize, 0), ctx.findSource("web").?.managed_services.len);
     try cfg.parseString("[update_manager invalid]\ntype: zip\nmanaged_services: shutdown\n");
-    try testing.expectError(error.InvalidManagedService, sourcesFromConfig(arena_state.allocator(), &cfg));
+    try testing.expectError(error.InvalidManagedService, sourcesFromConfig(arena_state.allocator(), &cfg, null));
 }
 
 test "fuzz service restart callbacks propagate failures without a command lock" {

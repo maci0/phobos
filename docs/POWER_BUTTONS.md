@@ -8,9 +8,9 @@ Explicit HTTP URLs continue to use the URL adapter. A missing output URL
 cannot perform a switch. GPIO, generic HTTP, Tasmota and Shelly keep their
 existing activation behavior.
 
-An invalid `[power]` or `[button]` section logs a warning and is skipped; the
-server and the other sections keep working. An unsupported power `type` also stops
-the `[power]` sections after it from loading.
+An invalid `[power]` or `[button]` section is skipped, with a warning in the log
+and in `server.info`; the server and the other sections keep working. An
+unsupported power `type` also stops the `[power]` sections after it from loading.
 
 **Review the target, initial state, timers, bound services and queue hooks
 before activating a driver.** Initial states can switch real equipment at

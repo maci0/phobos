@@ -16,6 +16,7 @@ const registry = @import("server/registry.zig");
 const connections = @import("server/connections.zig");
 const notify = @import("server/notify.zig");
 const methods = @import("server/methods.zig");
+const contains = methods.contains;
 const ws = @import("transport/ws.zig");
 const http_transport = @import("transport/http.zig");
 const unicode_case = @import("util/unicode_case.zig");
@@ -352,11 +353,6 @@ fn remoteMethodRequest(alloc: std.mem.Allocator, method: []const u8, params: std
     return try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = target, .params = kwargs }, .{});
 }
 
-fn contains(names: []const []const u8, name: []const u8) bool {
-    for (names) |entry| if (std.mem.eql(u8, entry, name)) return true;
-    return false;
-}
-
 /// power.py `set_device_power` state rules: a bool, or a case-insensitive
 /// "on", "off", "toggle", "true" or "false". Anything else is ignored.
 fn devicePowerAction(state: std.json.Value) ?[]const u8 {
@@ -524,10 +520,12 @@ fn optional(value: anytype) !?@typeInfo(@TypeOf(value)).error_union.payload {
     return value catch |err| if (err == error.NoOption) return null else return err;
 }
 
-/// Options of one `[<kind> <name>]` section. Failures log the option name.
+/// Options of one `[<kind> <name>]` section.
 const Section = struct {
     cfg: *const config_helper.ConfigParser,
     name: []const u8,
+    /// Set to the option that `required` or `value` rejects.
+    rejected: *?[]const u8,
 
     fn text(self: Section, key: []const u8) ?[]const u8 {
         return self.cfg.get(self.name, key);
@@ -535,7 +533,7 @@ const Section = struct {
 
     fn required(self: Section, key: []const u8) ![]const u8 {
         return self.text(key) orelse {
-            std.log.warn("[{s}] needs {s}", .{ self.name, key });
+            self.rejected.* = key;
             return error.NoOption;
         };
     }
@@ -547,7 +545,7 @@ const Section = struct {
             f64 => self.cfg.getFloat(self.name, key),
             else => comptime unreachable,
         }) catch |err| {
-            std.log.warn("[{s}] has an invalid {s}", .{ self.name, key });
+            self.rejected.* = key;
             return err;
         };
         return found orelse default;
@@ -1120,7 +1118,8 @@ pub const App = struct {
         {
             const sections = try cfg.sectionNames(self.alloc);
             defer self.alloc.free(sections);
-            self.info.loadSections(sections);
+            self.info.arena = self.roots_arena.allocator();
+            try self.info.loadSections(sections);
         }
         self.data_store_ctx.setIo(aio);
         self.ensureInstanceUuid(aio);
@@ -1251,7 +1250,7 @@ pub const App = struct {
         // rejects unknown types and bad booleans, but swallowing that here
         // kept the default source set while the operator's invalid client
         // section was dropped with only a stdout warning.
-        const srcs = update_manager_component.sourcesFromConfig(sources_arena.allocator(), cfg) catch |err| {
+        const srcs = update_manager_component.sourcesFromConfig(sources_arena.allocator(), cfg, self.info) catch |err| {
             sources_arena.deinit();
             return err;
         };
@@ -1265,10 +1264,10 @@ pub const App = struct {
             if (try optional(cfg.getBoolean("announcements", "enable_moonlight"))) |v| self.announcements_ctx.moonlight_enabled = v;
             if (cfg.get("announcements", "subscriptions")) |raw| {
                 var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
-                while (it.next()) |name| {
-                    self.announcements_ctx.addSubscription(name) catch |err| {
-                        std.log.warn("announcement subscription '{s}' not added: {}", .{ name, err });
-                    };
+                var position: usize = 1;
+                while (it.next()) |name| : (position += 1) {
+                    self.announcements_ctx.addSubscription(name) catch |err|
+                        self.info.warn("[announcements] option 'subscriptions': entry {d} not added: {s}", .{ position, @errorName(err) });
                 }
             }
         }
@@ -1378,19 +1377,24 @@ pub const App = struct {
         // [mqtt] (mqtt.py MQTTClient). Moonraker fails the component on a bad
         // option; phobos warns and leaves MQTT unconfigured.
         if (cfg.hasSection("mqtt")) self.applyMqttConfig(aio, cfg) catch |err| {
-            std.log.warn("invalid [mqtt] config: {}, MQTT disabled", .{err});
+            self.info.warn("[mqtt] not loaded: {s}", .{@errorName(err)});
             self.info.failComponent(.mqtt);
         };
 
+        self.power_ctx.server_info = self.info;
+        self.button_ctx.server_info = self.info;
         self.power_ctx.links = .{ .klippy = self.klippy_ctx, .mqtt = self.mqtt_ctx, .datadir = self.datadir, .home = self.mqtt_ctx.home_directory };
         // Moonraker serves without a component whose configuration is rejected.
         self.power_ctx.configure(aio, cfg) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => std.log.warn("invalid [power] config: {}, remaining power devices not loaded", .{err}),
+            else => {
+                self.info.warn("[power] has a section of unknown type, it and the sections after it are not loaded: {s}", .{@errorName(err)});
+                self.info.failComponent(.power);
+            },
         };
         self.button_ctx.configure(cfg) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => std.log.warn("invalid [button] config: {}, remaining buttons not loaded", .{err}),
+            else => self.info.warn("[button] sections not loaded: {s}", .{@errorName(err)}),
         };
 
         self.notifier_ctx.deinit(self.alloc);
@@ -1421,10 +1425,14 @@ pub const App = struct {
             const kind, const name = std.mem.cutScalar(u8, section, ' ') orelse continue;
             if (name.len == 0) continue;
             const load = loaders.get(kind) orelse continue;
-            load(self, .{ .cfg = cfg, .name = section }, name) catch |err| switch (err) {
+            var rejected: ?[]const u8 = null;
+            load(self, .{ .cfg = cfg, .name = section, .rejected = &rejected }, name) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.InvalidStoreSize => return error.InvalidValue,
-                else => std.log.warn("[{s}] not loaded: {s}", .{ section, @errorName(err) }),
+                else => if (rejected) |option|
+                    self.info.warn("[{s}] not loaded: option '{s}': {s}", .{ section, option, @errorName(err) })
+                else
+                    self.info.warn("[{s}] not loaded: {s}", .{ section, @errorName(err) }),
             };
         }
     }
@@ -3484,13 +3492,32 @@ test "setConfig reports the components of the configured sections" {
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
     const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra.conf", .data = "[td1]\n" });
     // [mqtt] lacks its address.
-    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[mqtt]\n[power psu]\ntype: gpio\npin: gpiochip0/gpio1\n[power lamp]\ntype: gpio\npin: gpiochip0/gpio2\n[spoolman]\nserver: http://spool.lan:7912\n[simplyprint]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[mqtt]\n[power psu]\ntype: gpio\npin: gpiochip0/gpio1\n[power lamp]\ntype: gpio\npin: gpiochip0/gpio2\n[power old]\ntype: gpio\npin: hunter2\n[button]\n[button b]\npin: gpiochip0/gpio3\n[spoolman]\nserver: http://spool.lan:7912\n[simplyprint]\n[wled desk]\ntype: http\n[notifier n]\nurl: json://hunter2\n[sensor room]\nqos: 7\n[update_manager ui]\ntype: web\n[update_manager klipper]\n[pwer psu]\n[include extra.conf]\n" });
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
     try app.setConfig(io, cfg_path);
-    try std.testing.expect(app.info.loaded.eql(.initMany(&.{ .power, .spoolman })));
+    // One bad section leaves its component listed, as in Moonraker.
+    try std.testing.expect(app.info.loaded.eql(.initMany(&.{ .button, .notifier, .power, .sensor, .spoolman, .td1, .update_manager, .wled })));
     try std.testing.expect(app.info.failed.eql(.initMany(&.{ .mqtt, .simplyprint })));
+    try std.testing.expectEqual(@as(usize, 1), app.info.unknown.len);
+    try std.testing.expectEqualStrings("pwer", app.info.unknown[0]);
+    const all = try std.mem.join(alloc, "\n", app.info.warnings);
+    defer alloc.free(all);
+    // Neither configured value ("hunter2") appears.
+    try std.testing.expectEqualStrings(
+        \\[simplyprint] is not supported
+        \\[pwer psu] is not supported
+        \\[update_manager ui] ignored: option 'path' is missing
+        \\[update_manager klipper] ignored: update source 'klipper' already added
+        \\[mqtt] not loaded: MissingAddress
+        \\[power old] not loaded: InvalidPin
+        \\[button b] not loaded: MissingButtonTemplate
+        \\[wled desk] not loaded: option 'address': NoOption
+        \\[notifier n] not loaded: option 'events': NoOption
+        \\[sensor room] not loaded: InvalidQos
+    , all);
 }
 
 test "canonicalPath follows a directory symlink" {

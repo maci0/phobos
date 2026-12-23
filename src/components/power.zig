@@ -42,6 +42,7 @@ const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
 const Core = @import("../server/core.zig").Core;
+const ServerInfo = @import("../server/methods.zig").ServerInfo;
 const gpio_sysfs = @import("gpio_sysfs.zig");
 const http_get = @import("http_get.zig");
 const templates = @import("sensor_template.zig");
@@ -322,6 +323,8 @@ pub const Device = struct {
 
 pub const PowerCtx = struct {
     links: native.Links = .{},
+    /// Shows a rejected section to clients.
+    server_info: ?*ServerInfo = null,
     /// Owns the template globals in `links`.
     secrets: std.heap.ArenaAllocator,
     mqtt_ready: bool = false,
@@ -405,7 +408,7 @@ pub const PowerCtx = struct {
             }
             self.configureDevice(cfg, section, kind, adapter) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                std.log.warn("failed to load power device [{s}]: {}", .{ section, err });
+                ServerInfo.warn(self.server_info, "[{s}] not loaded: {s}", .{ section, @errorName(err) });
             };
         }
     }

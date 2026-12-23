@@ -616,6 +616,8 @@ test "server.info names every configured section like Moonraker, and the calls c
         \\[ldap]
         \\[simplyprint]
         \\[zeroconf]
+        \\[pwer lamp]
+        \\[pwer fan]
         \\
     });
     const config_path = try tmp.dir.realPathFileAlloc(std.testing.io, "moonraker.conf", alloc);
@@ -640,7 +642,8 @@ test "server.info names every configured section like Moonraker, and the calls c
         "power",      "proc_stats",      "secrets",           "sensor",        "shell_command", "spoolman",           "td1",              "template",
         "timelapse",  "update_manager",  "webcam",            "websockets",    "wled",
     }, info.get("components").?);
-    try expectNames(&.{ "ldap", "simplyprint", "zeroconf" }, info.get("failed_components").?);
+    try expectNames(&.{ "ldap", "pwer", "simplyprint", "zeroconf" }, info.get("failed_components").?);
+    try expectNames(&.{ "[ldap] is not supported", "[pwer fan] is not supported", "[pwer lamp] is not supported", "[simplyprint] is not supported", "[zeroconf] is not supported" }, info.get("warnings").?);
 
     // The first calls Mainsail, Fluidd and KlipperScreen make for a reported
     // component. An error becomes a message on the page.
@@ -694,6 +697,33 @@ fn expectNames(expected: []const []const u8, value: std.json.Value) !void {
     for (0..@max(expected.len, actual.len)) |i| {
         try std.testing.expectEqualStrings(if (i < expected.len) expected[i] else "", if (i < actual.len) actual[i] else "");
     }
+}
+
+test "server.info names the missing Klipper objects while Klippy is connected" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const Missing = struct {
+        fn expect(server: *TestServer, names: []const []const u8) !void {
+            const body = try server.get(alloc, "/server/info");
+            defer alloc.free(body);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed.deinit();
+            try expectNames(names, parsed.value.object.get("result").?.object.get("missing_klippy_requirements").?);
+        }
+    };
+    // The simulator does not list it.
+    try Missing.expect(ts, &.{"pause_resume"});
+    ts.klippy_sim.?.stop();
+    for (0..500) |_| {
+        ts.app.info.state_mutex.lockUncancelable(ts.io);
+        const connected = ts.app.info.klippy_connected;
+        ts.app.info.state_mutex.unlock(ts.io);
+        if (!connected) break;
+        try ts.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.KlippyStillConnected;
+    try Missing.expect(ts, &.{});
 }
 
 test "Klippy task cancellation joins a stalled handshake" {

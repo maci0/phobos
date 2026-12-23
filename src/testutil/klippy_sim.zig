@@ -4,8 +4,9 @@
 //! Unix-domain socket, accepts a single connection, and speaks the
 //! \x03-delimited JSON-RPC 2.0 protocol that the real Klippy uses.  The
 //! simulator answers the bridge handshake (`info` polls, `objects/subscribe`,
-//! `objects/query`, `gcode/subscribe_output`), then answers gcode, print and
-//! query requests with fixed results. It never pushes unsolicited status.
+//! `objects/list` without `pause_resume`, `objects/query`,
+//! `gcode/subscribe_output`), then answers gcode, print and query requests with
+//! fixed results. It never pushes unsolicited status.
 //!
 //! Usage:
 //!   var sim = try KlippySim.init(alloc, ".zig-cache/tmp/<sub_path>/klippy.sock");
@@ -257,6 +258,8 @@ pub const KlippySim = struct {
                 // Heaters for the temperature store. No sensors here: the
                 // client skips the second subscribe and stays ready.
                 "\"result\":{\"eventtime\":1.0,\"status\":{\"heaters\":{\"available_sensors\":[],\"available_monitors\":[]}}}"
+            else if (std.mem.eql(u8, request.method, "objects/list"))
+                "\"result\":{\"objects\":[\"webhooks\",\"display_status\",\"virtual_sdcard\"]}"
             else if (std.mem.eql(u8, request.method, "gcode/subscribe_output")) gcode: {
                 gcode_done = true;
                 break :gcode "\"result\":{}";
