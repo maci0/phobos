@@ -83,6 +83,15 @@ pub const FileStore = struct {
     /// Serialize `obj` and write it to `<namespace>.json` atomically (temp+rename).
     fn save(self: *FileStore, arena: std.mem.Allocator, namespace: []const u8, obj: json.ObjectMap) Error!void {
         const fname = try fileName(arena, namespace);
+        // A namespace without keys does not exist, as in the SQLite store.
+        if (obj.count() == 0) {
+            self.dir.deleteFile(self.io, fname) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return Error.BackendError,
+            };
+            if (self.path.len > 0) dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
+            return;
+        }
         var aw: std.Io.Writer.Allocating = .init(arena);
         var jw: json.Stringify = .{ .writer = &aw.writer };
         // Same SIMD plain-ASCII fast path as the SQLite backend: this save
@@ -168,15 +177,11 @@ pub const FileStore = struct {
     }
 
     /// Bulk form of deleteItem for the whole `history` namespace: one
-    /// load + one atomic save instead of load/save per job (the per-item
+    /// deletion instead of load/save per job (the per-item
     /// loop in history delete-all rewrote the entire file N times).
     pub fn deleteAllHistoryJobs(self: *FileStore, arena: std.mem.Allocator) Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        _ = try self.load(arena, "history");
-        // Empty object, not a removed file: deleting every key the slow
-        // way leaves an empty namespace file (save of the last record's
-        // removal), so the on-disk shape is unchanged.
         try self.save(arena, "history", .empty);
     }
 
@@ -546,6 +551,21 @@ test "FileStore: missing key/namespace error/empty as expected" {
     try testing.expectError(Error.KeyNotFound, fs.deleteItem(a, "nope", "x"));
     const empty = try fs.getNamespace(a, "nope");
     try testing.expectEqual(@as(usize, 0), empty.object.count());
+}
+
+test "FileStore: deleting the last key removes the namespace" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fs = try FileStore.open(testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", a));
+    defer fs.deinit();
+    try fs.insertItem(a, "gone", "k", .{ .integer = 1 });
+    try fs.insertItem(a, "history", "000001", .{ .integer = 1 });
+    _ = try fs.deleteItem(a, "gone", "k");
+    try fs.deleteAllHistoryJobs(a);
+    try testing.expectEqual(@as(usize, 0), (try fs.listNamespaces(a)).len);
 }
 
 test "FileStore: a namespace cannot leave the database directory" {
