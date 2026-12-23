@@ -636,10 +636,6 @@ pub const HistoryCtx = struct {
         self.setCurrentJobId(job_id_u64);
         self.setCurrentFilename(filename);
 
-        // Update totals.
-        self.incrementTotalJobs(a) catch |err|
-            std.log.warn("history total_jobs update failed: {}", .{err});
-
         // Emit.
         const prepped = try prepJob(self, a, .{ .object = job_obj }, job_id_str);
         emitHistoryChanged(self, a, "added", prepped);
@@ -740,7 +736,7 @@ pub const HistoryCtx = struct {
         // Fold this job's aux values into the cross-job totals.
         self.accumulateAux();
 
-        // Update totals: total_time += total_duration, total_print_time += print_duration,
+        // Update totals: total_jobs += 1, total_time += total_duration, total_print_time += print_duration,
         // total_filament_used += filament_used, longest_job/longest_print = max.
         self.updateTotalsOnFinish(a, total_duration, print_duration, filament_used) catch |err|
             std.log.warn("history totals update failed: {}", .{err});
@@ -766,26 +762,6 @@ pub const HistoryCtx = struct {
             }
         }
         return std.math.add(u64, max_id, 1) catch error.JobIdExhausted;
-    }
-
-    fn incrementTotalJobs(self: *HistoryCtx, alloc: std.mem.Allocator) !void {
-        const totals = try loadTotals(self, alloc);
-        if (totals == .object) {
-            if (totals.object.get("total_jobs")) |v| {
-                const cur: f64 = switch (v) {
-                    .float => |f| f,
-                    .integer => |i| @floatFromInt(i),
-                    else => 0.0,
-                };
-                var new_obj: std.json.ObjectMap = .empty;
-                var it = totals.object.iterator();
-                while (it.next()) |kv| {
-                    try new_obj.put(alloc, kv.key_ptr.*, kv.value_ptr.*);
-                }
-                try new_obj.put(alloc, "total_jobs", .{ .float = cur + 1.0 });
-                try saveTotals(self, alloc, .{ .object = new_obj });
-            }
-        }
     }
 
     /// Update totals after a job finishes.
@@ -817,6 +793,7 @@ pub const HistoryCtx = struct {
                 }
             }
         };
+        try addTotal.add(&new_obj, alloc, "total_jobs", 1);
         try addTotal.add(&new_obj, alloc, "total_time", total_dur);
         try addTotal.add(&new_obj, alloc, "total_print_time", print_dur);
         try addTotal.add(&new_obj, alloc, "total_filament_used", filament);
@@ -2470,6 +2447,7 @@ test "finishJob is idempotent: a second finish does not double-count totals" {
     ctx.onJobStateChanged(JobEvent.complete, ps_start, ps_done);
     ctx.handleKlippyShutdown(ps_done);
     const totals = try loadTotals(&ctx, a);
+    try testing.expectEqual(@as(f64, 1), totals.object.get("total_jobs").?.float);
     try testing.expectEqual(@as(f64, 100), totals.object.get("total_time").?.float);
     try testing.expectEqual(@as(f64, 90), totals.object.get("total_print_time").?.float);
     try testing.expectEqual(@as(f64, 5), totals.object.get("total_filament_used").?.float);
@@ -2497,7 +2475,7 @@ test "started replay: duplicate started for same job does not cancel, recount or
     ctx.onJobStateChanged(JobEvent.started, ps, ps);
     try testing.expectEqual(first_id, ctx.current_job_id.?);
     const totals0 = try loadTotals(&ctx, a);
-    try testing.expectEqual(@as(f64, 1), totals0.object.get("total_jobs").?.float);
+    try testing.expectEqual(@as(f64, 0), totals0.object.get("total_jobs").?.float);
     const mid = try ctx.store.getItem(a, "history", "000001");
     try testing.expectEqualStrings("in_progress", mid.?.object.get("status").?.string);
     // Finish once; aux recorded before the replay must survive.
