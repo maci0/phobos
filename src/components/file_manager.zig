@@ -1308,20 +1308,13 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         // because the first attempt moved it. Replay the recorded result
         // only when the computed target still exists (guards a reused key
         // whose source simply vanished).
-        if (is_move) {
-            const dst_kind0 = try resolvedKind(io, alloc, dst);
-            var tgt0 = dst;
-            if (dst_kind0 == .dir) {
-                const base = std.Io.Dir.path.basename(src.abs);
-                tgt0.rel = try std.Io.Dir.path.join(alloc, &.{ dst.rel, base });
-                tgt0.abs = try std.Io.Dir.path.join(alloc, &.{ dst.abs, base });
-            }
-            if (ctx.move_replays.find(idem_key, try replayIdentity(alloc, src, tgt0))) |recorded| {
-                if (try resolvedKind(io, alloc, tgt0) != .missing) {
-                    return buildNotifyInfo(io, alloc, recorded, tgt0.root, tgt0.rel, tgt0.abs, .{ .root = src.root, .rel = src.rel });
-                }
-            }
-        }
+        // A destination that is a directory now either received the source
+        // or is the moved source itself.
+        if (is_move) for ([_]Resolved{ dst, try childResolved(alloc, dst, std.Io.Dir.path.basename(src.abs)) }) |moved| {
+            const recorded = ctx.move_replays.find(idem_key, try replayIdentity(alloc, src, moved)) orelse continue;
+            if (try resolvedKind(io, alloc, moved) == .missing) continue;
+            return buildNotifyInfo(io, alloc, recorded, moved.root, moved.rel, moved.abs, .{ .root = src.root, .rel = src.rel });
+        };
         return error.NotFound;
     }
     // file_manager.py checks the requested destination, then a moved source.
@@ -1331,12 +1324,10 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         if (!src.root.full_access) return error.Forbidden;
         try ctx.checkInUse(src, src_kind == .dir);
     }
-    var target = dst;
-    if (dst_kind == .dir) {
-        const base = std.Io.Dir.path.basename(src.abs);
-        target.rel = try std.Io.Dir.path.join(alloc, &.{ dst.rel, base });
-        target.abs = try std.Io.Dir.path.join(alloc, &.{ dst.abs, base });
-    }
+    // shutil.move and copy2 place the source inside an existing directory;
+    // copytree creates its destination and refuses an existing one.
+    const copies_tree = !is_move and src_kind == .dir;
+    const target = if (dst_kind == .dir and !copies_tree) try childResolved(alloc, dst, std.Io.Dir.path.basename(src.abs)) else dst;
     if (std.mem.eql(u8, src.abs, target.abs)) return error.InvalidParams;
     if (src_kind == .dir and std.mem.startsWith(u8, target.abs, src.abs) and
         target.abs.len > src.abs.len and target.abs[src.abs.len] == std.Io.Dir.path.sep) return error.InvalidParams;
@@ -1355,6 +1346,9 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
                 return buildNotifyInfo(io, alloc, recorded, target.root, target.rel, target.abs, null);
             }
         }
+        if (copies_tree and dst_kind != .missing) return error.InvalidParams;
+    } else if (dst_kind == .dir and try resolvedKind(io, alloc, target) != .missing) {
+        return error.InvalidParams; // shutil.move never overwrites inside a directory
     }
 
     var action: []const u8 = undefined;
@@ -2486,6 +2480,7 @@ test "linked copy cycles and links into the output are rejected" {
     const list = try handleList(@ptrCast(&ctx), try objParams(a, "{\"root\":\"gcodes\"}"), a);
     try testing.expectEqual(@as(usize, 1), list.array.items.len);
     try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/source\",\"dest\":\"gcodes/copy\"}"), a));
+    try tr.tmp.dir.deleteTree(tr.io, "gcodes/copy");
     try tr.tmp.dir.deleteFile(tr.io, "gcodes/source/loop");
     try tr.tmp.dir.symLink(tr.io, "../copy", "gcodes/source/output", .{});
     try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&ctx), try objParams(a, "{\"source\":\"gcodes/source\",\"dest\":\"gcodes/copy\"}"), a));
@@ -3063,6 +3058,8 @@ test "handleCopy: keyed directory retry replays create_dir without re-copying" {
     try tr.writeFile("gcodes/real/file.gcode", "G2\n");
     const retry = try handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/real\",\"dest\":\"gcodes/copied\",\"_idempotency_key\":\"cpd1\"}"), a);
     try testing.expectEqualStrings("create_dir", retry.object.get("action").?.string);
+    try testing.expectEqualStrings("copied", retry.object.get("item").?.object.get("path").?.string);
+    try testing.expectEqual(StatKind.missing, tr.exists("gcodes/copied/real"));
     const copied_file = try std.Io.Dir.path.join(a, &.{ tr.roots[0].path, "copied/file.gcode" });
     try testing.expectEqualStrings("G1\n", try Dir.cwd().readFileAlloc(tr.io, copied_file, a, .limited(32)));
 }
@@ -3084,10 +3081,54 @@ test "handleCopy/Move: destination directory receives the source inside it" {
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/sub/orig.gcode"));
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/orig.gcode")); // copy left source
 
+    try tr.tmp.dir.deleteFile(tr.io, "gcodes/sub/orig.gcode");
     // Move onto the directory → lands at gcodes/sub/orig.gcode, source gone.
     const rm = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/orig.gcode\",\"dest\":\"gcodes/sub\"}"), a);
     try testing.expectEqualStrings("move_file", rm.object.get("action").?.string);
     try testing.expectEqual(StatKind.missing, tr.exists("gcodes/orig.gcode"));
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/sub/orig.gcode"));
+}
+
+test "handleMove: keyed retry of a directory move finds the renamed directory" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/old/file.gcode", "G1\n");
+    var c = tr.ctx();
+    defer c.deinit();
+    const request = try objParams(a, "{\"source\":\"gcodes/old\",\"dest\":\"gcodes/new\",\"_idempotency_key\":\"mvd\"}");
+    for (0..2) |_| {
+        const moved = try handleMove(@ptrCast(&c), request, a);
+        try testing.expectEqualStrings("move_dir", moved.object.get("action").?.string);
+        try testing.expectEqualStrings("new", moved.object.get("item").?.object.get("path").?.string);
+    }
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/new/file.gcode"));
+}
+
+test "handleCopy/Move: an occupied destination is refused like shutil" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/a.gcode", "new\n");
+    try tr.writeFile("gcodes/sub/a.gcode", "keep\n");
+    try tr.writeFile("gcodes/tree/b.gcode", "G1\n");
+    var c = tr.ctx();
+    defer c.deinit();
+    // Moving into a directory does not overwrite the file it already holds.
+    try testing.expectError(error.InvalidParams, handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/sub\"}"), a));
+    try testing.expectEqualStrings("keep\n", try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/sub/a.gcode", a, .limited(32)));
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/a.gcode"));
+    // Copying a directory neither merges into nor nests in an existing one.
+    try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"gcodes/sub\"}"), a));
+    try testing.expectError(error.InvalidParams, handleCopy(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/tree\",\"dest\":\"gcodes/a.gcode\"}"), a));
+    try testing.expectEqual(StatKind.missing, tr.exists("gcodes/sub/tree"));
+    // Naming the file itself still overwrites it.
+    _ = try handleMove(@ptrCast(&c), try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/sub/a.gcode\"}"), a);
+    try testing.expectEqualStrings("new\n", try tr.tmp.dir.readFileAlloc(tr.io, "gcodes/sub/a.gcode", a, .limited(32)));
 }
 
 test "handleCopy: source == destination is rejected (no self-truncation)" {
