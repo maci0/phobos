@@ -1229,6 +1229,40 @@ test "handleDeleteJob: all=true empties queue" {
     try testing.expectEqual(@as(usize, 0), result.object.get("queued_jobs").?.array.items.len);
 }
 
+test "handleDeleteJob: an empty queue is neither written nor announced" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    const Counter = struct {
+        frames: usize = 0,
+        fn write(raw: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.frames += 1;
+        }
+    };
+    var counter: Counter = .{};
+    conns.attachWriter(testing.io, try conns.add(testing.io, false), &counter, Counter.write);
+    var ctx = try JobQueueCtx.init(a, testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    ctx.io = testing.io;
+    _ = try handlePostJob(&ctx, try mkParams(a, "{\"filenames\":[\"a.gcode\"]}"), a);
+    _ = try handleDeleteJob(&ctx, try mkParams(a, "{\"all\":true}"), a);
+    try testing.expectEqual(@as(usize, 2), counter.frames);
+    const writes = mem.writes;
+    for ([_][]const u8{ "{\"all\":true}", "{\"job_ids\":[\"x\"]}" }) |text| {
+        const state = try handleDeleteJob(&ctx, try mkParams(a, text), a);
+        try testing.expectEqual(@as(usize, 0), state.object.get("queued_jobs").?.array.items.len);
+    }
+    try testing.expectEqual(@as(usize, 2), counter.frames);
+    try testing.expectEqual(writes, mem.writes);
+}
+
 test "handleDeleteJob: by job_ids removes specific jobs" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
