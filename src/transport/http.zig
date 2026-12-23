@@ -432,18 +432,7 @@ fn routeResponse(
             addQueryArgs(alloc, &args, try alloc.print("?{s}", .{body}), typed) catch |err| return fileErrResponse(alloc, err);
         }
     }
-    // `_method` for every route; the caller's identity for access.* and for
-    // the privileged-principal handlers (database backup/restore lifecycle,
-    // debug.database.* namespace-guard bypasses, machine.sudo.password,
-    // machine.sudo.info).
-    const injects_identity = std.mem.startsWith(u8, path, "/access/") or
-        std.mem.startsWith(u8, path, "/debug/database/") or
-        std.mem.eql(u8, path, "/server/database/backup") or
-        std.mem.eql(u8, path, "/server/database/restore") or
-        std.mem.eql(u8, path, "/server/database/compact") or
-        std.mem.eql(u8, path, "/machine/sudo/info") or
-        std.mem.eql(u8, path, "/machine/sudo/password");
-    var params = try jsonrpc.requestParams(alloc, args, verb, caller, injects_identity);
+    var params = try jsonrpc.requestParams(alloc, args, verb, caller, route.identity);
     if (pattern) |m| try params.object.put(alloc, m.name, .{ .string = m.value });
 
     // Run the handler under the serialized core. `Core.run` needs a

@@ -491,6 +491,20 @@ fn paramStr(params: std.json.Value, key: []const u8) []const u8 {
     };
 }
 
+/// True for methods whose handler reads the caller's identity: access.*, and
+/// those that only the privileged principals may call. A handler that gates on
+/// the identity must be listed here, because it trusts a call without one as
+/// internal. Both transports use this list (HTTP through `registry.Route`).
+pub fn takesIdentity(method: []const u8) bool {
+    if (std.mem.startsWith(u8, method, "access.") or std.mem.startsWith(u8, method, "debug.database.")) return true;
+    for ([_][]const u8{
+        "server.database.post_backup", "server.database.delete_backup",
+        "server.database.restore",     "server.database.compact",
+        "machine.sudo.info",           "machine.sudo.password",
+    }) |name| if (std.mem.eql(u8, method, name)) return true;
+    return false;
+}
+
 /// Build handler params from the request's object: drop client-supplied
 /// transport keys, set `_method` to `verb`, and when `identity` is set add the
 /// caller's user and client address. Entries are copied shallowly into `alloc`.
@@ -651,21 +665,7 @@ pub const Dispatcher = struct {
 
         var scoped_caller = caller;
         if (!std.mem.startsWith(u8, method, "connection.")) scoped_caller.connection_id = null;
-        // Identity is injected for access.* plus the handlers that gate on
-        // the privileged principals (database backup/restore lifecycle,
-        // debug.database.* namespace-guard bypasses, and
-        // machine.sudo.password/machine.sudo.info). Every other method gets
-        // the key stripped, so a client cannot spoof it: requestParams
-        // always drops the client-supplied value first.
-        const injects_identity = std.mem.startsWith(u8, method, "access.") or
-            std.mem.startsWith(u8, method, "debug.database.") or
-            std.mem.eql(u8, method, "server.database.post_backup") or
-            std.mem.eql(u8, method, "server.database.delete_backup") or
-            std.mem.eql(u8, method, "server.database.restore") or
-            std.mem.eql(u8, method, "server.database.compact") or
-            std.mem.eql(u8, method, "machine.sudo.info") or
-            std.mem.eql(u8, method, "machine.sudo.password");
-        var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, injects_identity);
+        var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, takesIdentity(method));
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {
             const reply = try errorReply(err, params, handler_alloc);
             logFault(caller.transport, method, err, reply, log_ctx);

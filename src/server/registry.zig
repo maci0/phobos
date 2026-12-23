@@ -58,6 +58,8 @@ pub const Route = struct {
     handler: HandlerFn,
     /// Run without the Core lock (see ApiDef.off_core).
     off_core: bool = false,
+    /// See `jsonrpc.takesIdentity`.
+    identity: bool,
 };
 
 /// Maximum dotted method name length we derive without allocation.
@@ -148,6 +150,7 @@ pub const Registry = struct {
                 .ctx = ctx,
                 .handler = handler,
                 .off_core = def.off_core,
+                .identity = comptime jsonrpc.takesIdentity(deriveNameConst(def.path, verb, multi)),
             });
             const slots = try self.path_index.getOrPutValue(self.alloc, def.path, .initFill(null));
             slots.value_ptr.set(verb, idx);
@@ -304,6 +307,28 @@ test "registerEndpoint multi-verb registers all routes and methods" {
     try std.testing.expect(d.methods.get("machine.get_device") != null);
     try std.testing.expect(d.methods.get("machine.post_device") != null);
     try std.testing.expect(d.methods.get("machine.delete_device") != null);
+}
+
+test "HTTP routes take the caller's identity exactly when their JSON-RPC methods do" {
+    const alloc = std.testing.allocator;
+    var d = jsonrpc.Dispatcher.init(alloc);
+    defer d.deinit();
+    var reg = Registry.init(alloc, &d);
+    defer reg.deinit();
+    inline for (.{
+        .{ "/access/user", true, true },
+        .{ "/server/database/backup", true, true },
+        .{ "/server/database/restore", false, true },
+        .{ "/server/database/item", true, false },
+        .{ "/server/info", false, false },
+    }) |case| {
+        const verbs: []const RequestType = if (case[1]) &.{ .POST, .DELETE } else &.{.POST};
+        try reg.registerEndpoint(.{ .path = case[0], .methods = verbs }, @ptrCast(&_ctx), dummyHandler);
+        for (verbs) |verb| {
+            try std.testing.expectEqual(case[2], reg.lookup(verb, case[0]).?.identity);
+            try std.testing.expectEqual(case[2], jsonrpc.takesIdentity(try nameOf(case[0], verb, case[1])));
+        }
+    }
 }
 
 test "registerEndpoint HTTP-only transport derives no JSON-RPC method" {
