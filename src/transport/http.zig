@@ -1505,6 +1505,10 @@ const max_upload_bytes = 2 * 1024 * 1024 * 1024;
 /// Multipart form fields (root/path) are a few bytes; cap them tight so a giant
 /// field value can't balloon the request arena before the file part is reached.
 const max_field_bytes = 64 * 1024;
+/// Moonraker reads five fields. These caps bound the request arena, since every
+/// field value and disposition line stays allocated until the upload ends.
+const max_upload_parts = 32;
+const max_part_header_lines = 16;
 /// RFC 2046 boundary: at most 70 characters, after the leading "--".
 const max_boundary_line = 2 + 70;
 
@@ -1694,15 +1698,18 @@ fn handleUploadStreaming(
     var staged: ?std.Io.File.Atomic = null;
     defer if (staged) |*file| file.deinit(io);
 
+    var parts_seen: usize = 0;
     parts: while (true) {
+        parts_seen += 1;
+        if (parts_seen > max_upload_parts) return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
         // Part headers: lines until a blank line.
         var disp: ?[]const u8 = null;
-        while (true) {
+        for (0..max_part_header_lines) |_| {
             const line = r.takeDelimiterInclusive('\n') catch return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
             const l = std.mem.trimEnd(u8, line, "\r\n");
             if (l.len == 0) break;
-            if (std.ascii.startsWithIgnoreCase(l, "content-disposition:")) disp = try alloc.dupe(u8, l);
-        }
+            if (disp == null and std.ascii.startsWithIgnoreCase(l, "content-disposition:")) disp = try alloc.dupe(u8, l);
+        } else return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
         const cd = disp orelse return uploadError(req, alloc, headers, .bad_request, "Invalid upload form");
 
         const upload_filename = extractUploadFilename(alloc, cd) catch
@@ -3219,6 +3226,28 @@ test "a HEAD request with body headers is answered and closes the connection" {
         }
         try std.testing.expect(closes);
         try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+    }
+}
+
+test "upload forms with unbounded parts or part headers are refused" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    const file = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.gcode\"\r\n\r\nG28\n\r\n--b--\r\n";
+    for ([_]struct { repeat: []const u8, count: usize, accepted: bool }{
+        .{ .repeat = "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n", .count = max_upload_parts - 1, .accepted = true },
+        .{ .repeat = "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n", .count = max_upload_parts, .accepted = false },
+        .{ .repeat = "Content-Disposition: form-data; name=\"x\"\r\n", .count = max_part_header_lines, .accepted = false },
+    }) |case| {
+        var body: std.Io.Writer.Allocating = .init(alloc);
+        defer body.deinit();
+        if (std.mem.startsWith(u8, case.repeat, "Content")) try body.writer.writeAll("--b\r\n");
+        for (0..case.count) |_| try body.writer.writeAll(case.repeat);
+        if (std.mem.startsWith(u8, case.repeat, "Content")) try body.writer.writeAll("\r\nv\r\n");
+        try body.writer.writeAll(file);
+        const reply = try ts.postJson(alloc, "/server/files/upload", body.written());
+        defer alloc.free(reply);
+        try std.testing.expectEqual(case.accepted, std.mem.find(u8, reply, "\"error\"") == null);
     }
 }
 
