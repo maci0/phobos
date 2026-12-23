@@ -5,7 +5,7 @@ Per-call implementation status of every Moonraker API surface element, with any 
 - Moonraker baseline: `0.11.1.dev11+g73e8d79` (commit `73e8d797660c`).
 - Endpoints: 125 · JSON-RPC methods: 130 · notifications: 27 · remote methods: 14.
 
-Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differences) · 🚫 No-op (deliberate, host-safety) · ❌ Missing. These labels summarize curated differences; name coverage does not prove behavioral conformance.
+Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differences) · 🚫 No-op (deliberate: accepted, but does nothing) · ❌ Missing. These labels summarize curated differences; name coverage does not prove behavioral conformance.
 
 ## HTTP endpoints
 
@@ -45,13 +45,13 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/machine/peripherals/serial` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | No recorded behavior difference. |
 | `/machine/peripherals/usb` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | Streams vendor, product and class names from the owned usb.ids cache, with built-in OpenMoko/Klipper fallback entries. The daemon starts a bounded, atomic cache download. |
 | `/machine/peripherals/video` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Enumerates V4L2 formats, discrete resolutions and libcamera pipeline nodes. Libcamera nodes carry no enumerated modes. |
-| `/machine/proc_stats` | GET | HTTP, WEBSOCKET, INTERNAL | proc_stats | ✅ Full | No recorded behavior difference. |
+| `/machine/proc_stats` | GET | HTTP, WEBSOCKET, INTERNAL | proc_stats | ⚠️ Partial | throttled_state is always null: phobos does not read the Raspberry Pi firmware flags. |
 | `/machine/reboot` | POST | HTTP, WEBSOCKET, INTERNAL | machine | 🚫 No-op | Deliberate no-op: returns ok without rebooting the host. |
 | `/machine/services/restart` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | See machine.services.start. |
 | `/machine/services/start` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | Dispatches through the configured provider and allowed-service validation. Systemd/supervisord polling refreshes state; simple/none preserve their fixed-name behavior. See docs/MACHINE.md. |
 | `/machine/services/stop` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | See machine.services.start. |
 | `/machine/shutdown` | POST | HTTP, WEBSOCKET, INTERNAL | machine | 🚫 No-op | Deliberate no-op: returns ok without shutting down the host. |
-| `/machine/sudo/info` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | No recorded behavior difference. |
+| `/machine/sudo/info` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | sudo_requested is always false and request_messages is empty: no phobos component asks for the password. |
 | `/machine/sudo/password` | POST | HTTP, WEBSOCKET, INTERNAL | machine | ✅ Full | No recorded behavior difference. |
 | `/machine/system_info` | GET | HTTP, WEBSOCKET, INTERNAL | machine | ⚠️ Partial | Collects native host information. Python version fields remain a stub; phobos does not claim to run CPython. |
 | `/machine/td1/data` | GET | HTTP, WEBSOCKET, INTERNAL | td1 | ✅ Full | Owned persistent readers retrieve errors.txt, expose nullable initial readings and UTC scan times, and perform the device settings/reboot handshake. Physical device timing remains unverified. |
@@ -60,8 +60,8 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/machine/update/full` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Runs configured Git and Web/ZIP updates, including managed-service restarts. Package steps require an injected runner and are refused before starting when it is absent. See docs/UPDATES.md. |
 | `/machine/update/klipper` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/moonraker` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
-| `/machine/update/recover` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
-| `/machine/update/refresh` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
+| `/machine/update/recover` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | hard resets and cleans the existing repository, where Moonraker clones it again. update_deps is accepted and ignored. |
+| `/machine/update/refresh` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | See machine.update.status. |
 | `/machine/update/rollback` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ✅ Full | No recorded behavior difference. |
 | `/machine/update/status` | GET | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git rollback_version, git_messages and corrupt come from the cached Moonraker record, never from the live repository. |
 | `/machine/update/system` | POST | HTTP, WEBSOCKET, INTERNAL | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
@@ -101,7 +101,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/files/directory` | GET, POST, DELETE | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/list` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/metadata` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ⚠️ Partial | Extracts every Moonraker slicer field, start and end bytes and PNG or JPG thumbnails from the first and last 256 KiB. print_start_time and job_id stay null, file_processors stays empty, QOI thumbnails are skipped and no 32x32 thumbnail is generated. See docs/FILE_MANAGEMENT.md. |
-| `/server/files/metascan` | POST | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
+| `/server/files/metascan` | POST | HTTP, WEBSOCKET, INTERNAL | file_manager | ⚠️ Partial | See server.files.metadata. |
 | `/server/files/move` | POST | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/roots` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | No recorded behavior difference. |
 | `/server/files/thumbnails` | GET | HTTP, WEBSOCKET, INTERNAL | file_manager | ✅ Full | Extracts embedded PNGs to .thumbs files; metadata and thumbnail_path name downloadable files under the gcodes root. |
@@ -117,11 +117,11 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/job_queue/pause` | POST | HTTP, WEBSOCKET, INTERNAL | job_queue | ✅ Full | No recorded behavior difference. |
 | `/server/job_queue/start` | POST | HTTP, WEBSOCKET, INTERNAL | job_queue | ✅ Full | No recorded behavior difference. |
 | `/server/job_queue/status` | GET | HTTP, WEBSOCKET, INTERNAL | job_queue | ✅ Full | No recorded behavior difference. |
-| `/server/logs/rollover` | POST | HTTP, WEBSOCKET, INTERNAL | loghelper | ✅ Full | No recorded behavior difference. |
+| `/server/logs/rollover` | POST | HTTP, WEBSOCKET, INTERNAL | loghelper | ⚠️ Partial | Reports a failure for both applications: phobos writes no log file and detects no Klipper service unit. |
 | `/server/mqtt/publish` | POST | <dynamic> | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `/server/mqtt/subscribe` | POST | <dynamic> | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `/server/notifiers/list` | GET | HTTP, WEBSOCKET, INTERNAL | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
-| `/server/restart` | POST | HTTP, WEBSOCKET, INTERNAL | server | ✅ Full | No recorded behavior difference. |
+| `/server/restart` | POST | HTTP, WEBSOCKET, INTERNAL | server | 🚫 No-op | Returns ok without restarting phobos. Restart its service instead. |
 | `/server/sensors/info` | GET | HTTP, WEBSOCKET, INTERNAL | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `/server/sensors/list` | GET | HTTP, WEBSOCKET, INTERNAL | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `/server/sensors/measurements` | GET | HTTP, WEBSOCKET, INTERNAL | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
@@ -133,11 +133,11 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/webcams/list` | GET | HTTP, WEBSOCKET, INTERNAL | webcam | ✅ Full | No recorded behavior difference. |
 | `/server/webcams/test` | POST | HTTP, WEBSOCKET, INTERNAL | webcam | ✅ Full | Resolves relative URLs against the routed public address, rewrites local wildcard listeners to loopback, and probes only the snapshot URL. DNS and snapshot requests use joined two-second deadlines outside Core. |
 | `/server/websocket/id` | GET | WEBSOCKET | websockets | ✅ Full | No recorded behavior difference. |
-| `/server/zeroconf/ssdp` | GET | HTTP | zeroconf | ✅ Full | No recorded behavior difference. |
+| `/server/zeroconf/ssdp` | GET | HTTP | zeroconf | ⚠️ Partial | Always 404. phobos does not advertise itself over SSDP or mDNS. |
 | `<dynamic>` | <dynamic> | <dynamic> | application | ✅ Full | Dynamic endpoint registration: Klipper-registered endpoints are proxied via the is_remote path, not a fixed route. |
 | `<dynamic>` | GET, POST | HTTP, WEBSOCKET, INTERNAL | klippy_connection | ✅ Full | Dynamic endpoint registration: Klipper-registered endpoints are proxied via the is_remote path, not a fixed route. |
 
-_Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
+_Endpoints: 80 full, 42 partial, 3 no-op, 0 missing._
 
 ## JSON-RPC methods
 
@@ -173,13 +173,13 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `machine.peripherals.serial` | machine | ✅ Full | No recorded behavior difference. |
 | `machine.peripherals.usb` | machine | ✅ Full | Streams vendor, product and class names from the owned usb.ids cache, with built-in OpenMoko/Klipper fallback entries. The daemon starts a bounded, atomic cache download. |
 | `machine.peripherals.video` | machine | ⚠️ Partial | Enumerates V4L2 formats, discrete resolutions and libcamera pipeline nodes. Libcamera nodes carry no enumerated modes. |
-| `machine.proc_stats` | proc_stats | ✅ Full | No recorded behavior difference. |
+| `machine.proc_stats` | proc_stats | ⚠️ Partial | throttled_state is always null: phobos does not read the Raspberry Pi firmware flags. |
 | `machine.reboot` | machine | 🚫 No-op | Deliberate no-op: returns ok without rebooting the host. |
 | `machine.services.restart` | machine | ✅ Full | See machine.services.start. |
 | `machine.services.start` | machine | ✅ Full | Dispatches through the configured provider and allowed-service validation. Systemd/supervisord polling refreshes state; simple/none preserve their fixed-name behavior. See docs/MACHINE.md. |
 | `machine.services.stop` | machine | ✅ Full | See machine.services.start. |
 | `machine.shutdown` | machine | 🚫 No-op | Deliberate no-op: returns ok without shutting down the host. |
-| `machine.sudo.info` | machine | ✅ Full | No recorded behavior difference. |
+| `machine.sudo.info` | machine | ⚠️ Partial | sudo_requested is always false and request_messages is empty: no phobos component asks for the password. |
 | `machine.sudo.password` | machine | ✅ Full | No recorded behavior difference. |
 | `machine.system_info` | machine | ⚠️ Partial | Collects native host information. Python version fields remain a stub; phobos does not claim to run CPython. |
 | `machine.td1.data` | td1 | ✅ Full | Owned persistent readers retrieve errors.txt, expose nullable initial readings and UTC scan times, and perform the device settings/reboot handshake. Physical device timing remains unverified. |
@@ -188,8 +188,8 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `machine.update.full` | update_manager | ⚠️ Partial | Runs configured Git and Web/ZIP updates, including managed-service restarts. Package steps require an injected runner and are refused before starting when it is absent. See docs/UPDATES.md. |
 | `machine.update.klipper` | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.moonraker` | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.recover` | update_manager | ✅ Full | No recorded behavior difference. |
-| `machine.update.refresh` | update_manager | ✅ Full | No recorded behavior difference. |
+| `machine.update.recover` | update_manager | ⚠️ Partial | hard resets and cleans the existing repository, where Moonraker clones it again. update_deps is accepted and ignored. |
+| `machine.update.refresh` | update_manager | ⚠️ Partial | See machine.update.status. |
 | `machine.update.rollback` | update_manager | ✅ Full | No recorded behavior difference. |
 | `machine.update.status` | update_manager | ⚠️ Partial | Reads Git and release caches and installed state. GitHub rate-limit fields carry the last release-metadata response headers, null until one runs. Git rollback_version, git_messages and corrupt come from the cached Moonraker record, never from the live repository. |
 | `machine.update.system` | update_manager | ⚠️ Partial | Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution. |
@@ -235,7 +235,7 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `server.files.get_directory` | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.list` | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.metadata` | file_manager | ⚠️ Partial | Extracts every Moonraker slicer field, start and end bytes and PNG or JPG thumbnails from the first and last 256 KiB. print_start_time and job_id stay null, file_processors stays empty, QOI thumbnails are skipped and no 32x32 thumbnail is generated. See docs/FILE_MANAGEMENT.md. |
-| `server.files.metascan` | file_manager | ✅ Full | No recorded behavior difference. |
+| `server.files.metascan` | file_manager | ⚠️ Partial | See server.files.metadata. |
 | `server.files.move` | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.post_directory` | file_manager | ✅ Full | No recorded behavior difference. |
 | `server.files.roots` | file_manager | ✅ Full | No recorded behavior difference. |
@@ -254,11 +254,11 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `server.job_queue.post_job` | job_queue | ✅ Full | No recorded behavior difference. |
 | `server.job_queue.start` | job_queue | ✅ Full | No recorded behavior difference. |
 | `server.job_queue.status` | job_queue | ✅ Full | No recorded behavior difference. |
-| `server.logs.rollover` | loghelper | ✅ Full | No recorded behavior difference. |
+| `server.logs.rollover` | loghelper | ⚠️ Partial | Reports a failure for both applications: phobos writes no log file and detects no Klipper service unit. |
 | `server.mqtt.publish` | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `server.mqtt.subscribe` | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `server.notifiers.list` | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
-| `server.restart` | server | ✅ Full | No recorded behavior difference. |
+| `server.restart` | server | 🚫 No-op | Returns ok without restarting phobos. Restart its service instead. |
 | `server.sensors.info` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `server.sensors.list` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `server.sensors.measurements` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
@@ -284,7 +284,7 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `notify_announcement_update` | announcements | ✅ Full | Handler updates schedule an owned notification after 50 ms. |
 | `notify_announcement_wake` | announcements | ✅ Full | No recorded behavior difference. |
 | `notify_button_event` | button | ✅ Full | GPIO button templates emit the configured button name, event fields and auxiliary value, at most once per rendered template. |
-| `notify_cpu_throttled` | proc_stats | ✅ Full | No recorded behavior difference. |
+| `notify_cpu_throttled` | proc_stats | ❌ Missing | Never sent. Needs the Raspberry Pi firmware flags, see machine.proc_stats. |
 | `notify_filelist_changed` | file_manager | ✅ Full | No recorded behavior difference. |
 | `notify_gcode_response` | server | ✅ Full | No recorded behavior difference. |
 | `notify_history_changed` | history | ✅ Full | No recorded behavior difference. |
@@ -298,12 +298,12 @@ _Endpoints: 88 full, 35 partial, 2 no-op, 0 missing._
 | `notify_service_state_changed` | machine | ✅ Full | Emitted for successful API actions and changes found by periodic provider polling. |
 | `notify_spoolman_status_changed` | spoolman | ✅ Full | No recorded behavior difference. |
 | `notify_status_update` | common | ✅ Full | No recorded behavior difference. |
-| `notify_sudo_alert` | machine | ✅ Full | No recorded behavior difference. |
+| `notify_sudo_alert` | machine | ❌ Missing | Never sent. Moonraker sends it when its systemd installation check needs the sudo password; phobos has no such check. |
 | `notify_update_refreshed` | update_manager | ✅ Full | No recorded behavior difference. |
 | `notify_update_response` | update_manager | ✅ Full | No recorded behavior difference. |
-| `notify_user_created` | authorization | ✅ Full | No recorded behavior difference. |
-| `notify_user_deleted` | authorization | ✅ Full | No recorded behavior difference. |
-| `notify_user_logged_out` | authorization | ✅ Full | No recorded behavior difference. |
+| `notify_user_created` | authorization | ❌ Missing | Never sent yet. |
+| `notify_user_deleted` | authorization | ❌ Missing | Never sent yet. |
+| `notify_user_logged_out` | authorization | ❌ Missing | Never sent yet. |
 | `notify_webcams_changed` | webcam | ✅ Full | No recorded behavior difference. |
 
 ## phobos methods/notifications beyond the static baseline

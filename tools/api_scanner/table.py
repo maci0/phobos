@@ -99,6 +99,42 @@ DELTAS: dict[str, tuple[str, str]] = {
         S_NOOP,
         "Host shutdown is deliberately disabled; the remote call executes no host action.",
     ),
+    "server.restart": (
+        S_NOOP,
+        "Returns ok without restarting phobos. Restart its service instead.",
+    ),
+    "server.logs.rollover": (
+        S_PARTIAL,
+        "Reports a failure for both applications: phobos writes no log file and detects no Klipper service unit.",
+    ),
+    "path:/server/zeroconf/ssdp": (
+        S_PARTIAL,
+        "Always 404. phobos does not advertise itself over SSDP or mDNS.",
+    ),
+    "machine.proc_stats": (
+        S_PARTIAL,
+        "throttled_state is always null: phobos does not read the Raspberry Pi firmware flags.",
+    ),
+    "machine.sudo.info": (
+        S_PARTIAL,
+        "sudo_requested is always false and request_messages is empty: no phobos component asks for the password.",
+    ),
+    "notify:notify_sudo_alert": (
+        S_MISSING,
+        "Never sent. Moonraker sends it when its systemd installation check needs the sudo password; phobos has no such check.",
+    ),
+    "notify:notify_cpu_throttled": (
+        S_MISSING,
+        "Never sent. Needs the Raspberry Pi firmware flags, see machine.proc_stats.",
+    ),
+    "notify:notify_user_created": (S_MISSING, "Never sent yet."),
+    "notify:notify_user_deleted": (S_MISSING, "Never sent yet."),
+    "notify:notify_user_logged_out": (S_MISSING, "Never sent yet."),
+    "machine.update.recover": (
+        S_PARTIAL,
+        "hard resets and cleans the existing repository, where Moonraker clones it again. update_deps is accepted and ignored.",
+    ),
+    "machine.update.refresh": (S_PARTIAL, "See machine.update.status."),
     "machine.update.system": (
         S_PARTIAL,
         "Package commands require an injected runner. The daemon installs none and refuses them with NoPackageProvider before execution.",
@@ -115,6 +151,7 @@ DELTAS: dict[str, tuple[str, str]] = {
         S_PARTIAL,
         "Extracts every Moonraker slicer field, start and end bytes and PNG or JPG thumbnails from the first and last 256 KiB. print_start_time and job_id stay null, file_processors stays empty, QOI thumbnails are skipped and no 32x32 thumbnail is generated. See docs/FILE_MANAGEMENT.md.",
     ),
+    "server.files.metascan": (S_PARTIAL, "See server.files.metadata."),
     "component:analysis": (
         S_PARTIAL,
         "The optional daemon runner supports pinned downloads, ready-time configuration and processing on upload or rescan. See docs/ANALYSIS.md for activation and limits.",
@@ -282,7 +319,7 @@ def generate(baseline: dict[str, Any], phobos: dict[str, Any]) -> str:
     lines.append("")
     lines.append(
         "Status: ✅ Full (no recorded delta) · ⚠️ Partial (known "
-        "behavior differences) · 🚫 No-op (deliberate, host-safety) · "
+        "behavior differences) · 🚫 No-op (deliberate: accepted, but does nothing) · "
         "❌ Missing. These labels summarize curated differences; name coverage does not prove behavioral conformance."
     )
     lines.append("")
