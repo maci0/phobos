@@ -43,7 +43,6 @@ const jsonrpc = @import("../jsonrpc.zig");
 const webreq = @import("../json/params.zig");
 
 const Registry = registry.Registry;
-const RequestType = registry.RequestType;
 const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 const JobStateCtx = @import("job_state.zig").JobStateCtx;
 const sanitizePrintFilename = @import("print_config.zig").sanitizePrintFilename;
@@ -96,60 +95,32 @@ pub fn filterObjectList(alloc: std.mem.Allocator, value: std.json.Value, hidden:
     const objects = value.object.get("objects") orelse return value;
     if (objects != .array) return value;
     var kept: std.json.Array = .init(alloc);
-    for (objects.array.items) |item| {
-        if (item != .string) {
-            try kept.append(item);
-            continue;
-        }
-        var skip = false;
-        for (hidden) |name| {
-            if (std.mem.eql(u8, name, item.string)) {
-                skip = true;
-                break;
-            }
-        }
-        if (!skip) try kept.append(item);
-    }
-    var out: std.json.ObjectMap = .empty;
-    var it = value.object.iterator();
-    while (it.next()) |e| {
-        if (std.mem.eql(u8, e.key_ptr.*, "objects")) {
-            try out.put(alloc, e.key_ptr.*, .{ .array = kept });
-        } else {
-            try out.put(alloc, e.key_ptr.*, e.value_ptr.*);
-        }
-    }
-    return .{ .object = out };
+    for (objects.array.items) |item| if (item != .string or !contains(hidden, item.string)) try kept.append(item);
+    return withField(alloc, value.object, "objects", .{ .array = kept });
 }
 
 /// Drop hidden object names from an `objects/query` result. Klippy puts them
 /// under `status`. A bare object map is filtered at the top level.
 pub fn filterHiddenQuery(alloc: std.mem.Allocator, value: std.json.Value, hidden: []const []const u8) !std.json.Value {
     if (hidden.len == 0 or value != .object) return value;
-    const status_key: []const u8 = if (value.object.get("status") != null) "status" else "";
-    const target = if (status_key.len == 0) value else value.object.get("status").?;
+    const status = value.object.get("status");
+    const target = status orelse value;
     if (target != .object) return value;
     var kept: std.json.ObjectMap = .empty;
-    var it = target.object.iterator();
-    while (it.next()) |e| {
-        var skip = false;
-        for (hidden) |name| {
-            if (std.mem.eql(u8, name, e.key_ptr.*)) {
-                skip = true;
-                break;
-            }
-        }
-        if (!skip) try kept.put(alloc, e.key_ptr.*, e.value_ptr.*);
-    }
-    if (status_key.len == 0) return .{ .object = kept };
-    var out: std.json.ObjectMap = .empty;
-    var oit = value.object.iterator();
-    while (oit.next()) |e| {
-        if (std.mem.eql(u8, e.key_ptr.*, "status")) {
-            try out.put(alloc, e.key_ptr.*, .{ .object = kept });
-        } else try out.put(alloc, e.key_ptr.*, e.value_ptr.*);
-    }
-    return .{ .object = out };
+    for (target.object.keys(), target.object.values()) |name, fields| if (!contains(hidden, name)) try kept.put(alloc, name, fields);
+    return if (status == null) .{ .object = kept } else withField(alloc, value.object, "status", .{ .object = kept });
+}
+
+fn contains(names: []const []const u8, name: []const u8) bool {
+    for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
+    return false;
+}
+
+/// A shallow copy of `object` with its existing field `key` set to `value`.
+fn withField(alloc: std.mem.Allocator, object: std.json.ObjectMap, key: []const u8, value: std.json.Value) !std.json.Value {
+    var copy = try object.clone(alloc);
+    copy.putAssumeCapacity(key, value);
+    return .{ .object = copy };
 }
 
 /// The params object sent to Klippy for a proxied request: the client's
@@ -220,15 +191,15 @@ pub const ProxyEndpoint = struct {
 /// documented `vendor/moonraker/docs/external_api/printer.md` surface and the set a real Klippy
 /// reports. Each is registered with `is_remote=true`: GET|POST HTTP route, one
 /// plain dotted JSON-RPC method (`printer.<dotted endpoint>`).
-const ProxySpec = struct { path: []const u8, methods: []const RequestType, endpoint: []const u8, off_core: bool = false };
+const ProxySpec = struct { path: []const u8, endpoint: []const u8, off_core: bool = false };
 const proxy_specs = [_]ProxySpec{
-    .{ .path = "/printer/info", .methods = &.{ .GET, .POST }, .endpoint = "info", .off_core = true },
-    .{ .path = "/printer/objects/list", .methods = &.{ .GET, .POST }, .endpoint = "objects/list", .off_core = true },
-    .{ .path = "/printer/objects/query", .methods = &.{ .GET, .POST }, .endpoint = "objects/query", .off_core = true },
-    .{ .path = "/printer/objects/subscribe", .methods = &.{ .GET, .POST }, .endpoint = "objects/subscribe" },
-    .{ .path = "/printer/query_endstops/status", .methods = &.{ .GET, .POST }, .endpoint = "query_endstops/status", .off_core = true },
-    .{ .path = "/printer/gcode/script", .methods = &.{ .GET, .POST }, .endpoint = "gcode/script" },
-    .{ .path = "/printer/gcode/help", .methods = &.{ .GET, .POST }, .endpoint = "gcode/help", .off_core = true },
+    .{ .path = "/printer/info", .endpoint = "info", .off_core = true },
+    .{ .path = "/printer/objects/list", .endpoint = "objects/list", .off_core = true },
+    .{ .path = "/printer/objects/query", .endpoint = "objects/query", .off_core = true },
+    .{ .path = "/printer/objects/subscribe", .endpoint = "objects/subscribe" },
+    .{ .path = "/printer/query_endstops/status", .endpoint = "query_endstops/status", .off_core = true },
+    .{ .path = "/printer/gcode/script", .endpoint = "gcode/script" },
+    .{ .path = "/printer/gcode/help", .endpoint = "gcode/help", .off_core = true },
 };
 
 // ---------------------------------------------------------------------------
@@ -306,43 +277,15 @@ pub fn handleEmergencyStop(ctx: *anyopaque, params: std.json.Value, alloc: std.m
 // --- Registration ---
 
 pub fn registerPrinter(reg: *Registry, ctx: *PrinterCtx) !void {
-    const c: *anyopaque = @ptrCast(ctx);
-
-    try reg.registerEndpoint(
-        .{ .path = "/printer/print/start", .methods = &.{.POST} },
-        c,
-        handlePrintStart,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/printer/print/pause", .methods = &.{.POST} },
-        c,
-        handlePrintPause,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/printer/print/resume", .methods = &.{.POST} },
-        c,
-        handlePrintResume,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/printer/print/cancel", .methods = &.{.POST} },
-        c,
-        handlePrintCancel,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/printer/restart", .methods = &.{.POST} },
-        c,
-        handleRestart,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/printer/firmware_restart", .methods = &.{.POST} },
-        c,
-        handleFirmwareRestart,
-    );
-    try reg.registerEndpoint(
-        .{ .path = "/printer/emergency_stop", .methods = &.{.POST} },
-        c,
-        handleEmergencyStop,
-    );
+    inline for (.{
+        .{ "print/start", handlePrintStart },
+        .{ "print/pause", handlePrintPause },
+        .{ "print/resume", handlePrintResume },
+        .{ "print/cancel", handlePrintCancel },
+        .{ "restart", handleRestart },
+        .{ "firmware_restart", handleFirmwareRestart },
+        .{ "emergency_stop", handleEmergencyStop },
+    }) |route| try reg.registerEndpoint(.{ .path = "/printer/" ++ route[0], .methods = &.{.POST} }, @ptrCast(ctx), route[1]);
 
     // Standard Klipper-proxied endpoints (is_remote). info / objects.* /
     // gcode.* / query_endstops.status. Each forwards to Klippy verbatim and
@@ -350,7 +293,7 @@ pub fn registerPrinter(reg: *Registry, ctx: *PrinterCtx) !void {
     inline for (proxy_specs, 0..) |spec, i| {
         ctx.proxies[i] = .{ .parent = ctx, .endpoint = spec.endpoint, .off_core = spec.off_core };
         try reg.registerEndpoint(
-            .{ .path = spec.path, .methods = spec.methods, .is_remote = true, .off_core = spec.off_core },
+            .{ .path = spec.path, .methods = &.{ .GET, .POST }, .is_remote = true, .off_core = spec.off_core },
             @ptrCast(&ctx.proxies[i]),
             ProxyEndpoint.handle,
         );
