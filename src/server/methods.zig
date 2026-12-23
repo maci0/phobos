@@ -170,135 +170,55 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
 /// authenticated user via `server.config`/`orig`. Option-name match is
 /// case-insensitive on the lowercased parsed name.
 fn isCredentialOption(name: []const u8) bool {
-    if (name.len == 0) return false;
-    // Match under Unicode case folding (allocation-free, no length cap):
-    // a fixed ASCII-lower buffer missed spellings Python's `str.lower`
-    // maps onto a needle (Kelvin sign U+212A -> "k", so "api_<K>ey" is
-    // "api_key") and returned false for names over 256 bytes, echoing
-    // plaintext credentials. '_' and '-' are ASCII and cannot occur
-    // inside a multi-byte UTF-8 sequence, so byte scans stay sound.
-    // Any `_`- or `-`-delimited segment matching a needle redacts:
-    // `auth_token_val`, `x_api_key_y`, `signing_key`, `tls_key` and
-    // `api-key` all carry credential values, while benign names like
-    // `job_transition_delay` contain no needle segment.
+    // Match under Unicode case folding: Python's `str.lower` maps e.g. the Kelvin
+    // sign U+212A to "k", so "api_<K>ey" is "api_key". '_' and '-' cannot occur
+    // inside a multi-byte UTF-8 sequence.
     inline for (.{ "username", "address", "port", "plain", "enable_api_key" }) |excluded| {
         if (unicode_case.eqlFoldToken(name, excluded)) return false;
     }
-    inline for (.{ "password", "passwd", "pwd", "secret", "token", "apikey", "credential", "credentials", "privatekey", "authkey", "private_key", "auth_key", "api_key" }) |needle| {
-        if (unicode_case.eqlFoldToken(name, needle)) return true;
-    }
-    {
-        var pos: usize = 0;
-        while (pos <= name.len) {
-            const end = findSegmentEnd(name, pos);
-            const segment = name[pos..end];
-            inline for (.{ "password", "passwd", "pwd", "secret", "token", "apikey", "key", "credential", "credentials" }) |needle| {
-                if (unicode_case.eqlFoldToken(segment, needle)) return true;
-            }
-            if (end >= name.len) break;
-            pos = end + 1;
+    // Names a secret on disk.
+    if (unicode_case.eqlFoldToken(name, "secrets_path")) return true;
+    // Any `_`- or `-`-delimited segment matching a needle redacts:
+    // `auth_token_val`, `x_api_key_y`, `signing_key` and `password_file` all
+    // carry credentials, while `job_transition_delay` has no such segment.
+    var segments = std.mem.tokenizeAny(u8, name, "_-");
+    while (segments.next()) |segment| {
+        inline for (.{ "password", "passwd", "pwd", "secret", "token", "apikey", "key", "credential", "credentials", "privatekey", "authkey" }) |needle| {
+            if (unicode_case.eqlFoldToken(segment, needle)) return true;
         }
     }
-    // Value-holding file options that name a secret on disk.
-    if (unicode_case.eqlFoldToken(name, "password_file") or unicode_case.eqlFoldToken(name, "secrets_path")) return true;
     return false;
 }
 
-fn findSegmentEnd(name: []const u8, start: usize) usize {
-    var i = start;
-    while (i < name.len) : (i += 1) {
-        if (name[i] == '_' or name[i] == '-') return i;
+fn isCredentialQueryName(name: []const u8) bool {
+    inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "auth", "key" }) |needle| {
+        if (unicode_case.eqlFoldToken(name, needle)) return true;
     }
-    return name.len;
+    return false;
 }
 
-/// True when `val` carries a credential in URL userinfo or a credential
-/// query parameter (power `on_url`/`off_url`/`status_url` with embedded
-/// passwords, device URLs with `?password=`). The option name itself is
-/// benign (`on_url`), so the name check alone echoes the secret; scrub
-/// only the credential part, keeping the rest of the URL readable.
-fn urlCarriesCredential(val: []const u8) bool {
-    if (findCredentialQueryValue(val) != null) return true;
-    const scheme_end = std.mem.find(u8, val, "://") orelse return false;
-    const after = val[scheme_end + 3 ..];
-    const authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
-    const authority = after[0..authority_end];
-    return std.mem.findScalar(u8, authority, '@') != null;
-}
-
-fn findCredentialQueryValue(val: []const u8) ?[]const u8 {
-    var rest = val;
-    while (std.mem.findScalar(u8, rest, '?')) |q| {
-        const query = rest[q + 1 ..];
-        var pos: usize = 0;
-        while (pos < query.len) {
-            const amp = std.mem.findScalarPos(u8, query, pos, '&') orelse query.len;
-            const pair = query[pos..amp];
-            const eq = std.mem.findScalar(u8, pair, '=');
-            const pname = if (eq) |e| pair[0..e] else pair;
-            inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "auth", "key" }) |needle| {
-                if (unicode_case.eqlFoldToken(pname, needle)) {
-                    if (eq) |e| return pair[e + 1 ..];
-                    return pair[pair.len..];
-                }
-            }
-            if (amp >= query.len) break;
-            pos = amp + 1;
-        }
-        _ = &rest;
-        break;
-    }
-    return null;
-}
-
-/// Replace URL-embedded credentials with `********`, preserving the rest
-/// of the value. Caller owns the result.
+/// Replace credentials in URL userinfo and credential query values (power
+/// `on_url`, device URLs with `?password=`) with `********`. Everything else is
+/// kept as it is. Caller owns the result.
 fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
-    if (!urlCarriesCredential(val)) return try alloc.dupe(u8, val);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     var rest = val;
-    // Scrub userinfo: scheme://<userinfo>@host -> scheme://********@host,
-    // also JWT-style scheme://user:pass@host.
     if (std.mem.find(u8, rest, "://")) |scheme_end| {
         const after = rest[scheme_end + 3 ..];
         const authority_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
-        const authority = after[0..authority_end];
-        if (std.mem.findScalar(u8, authority, '@')) |at| {
-            try out.appendSlice(alloc, rest[0 .. scheme_end + 3]);
-            try out.appendSlice(alloc, "********");
-            try out.appendSlice(alloc, authority[at..]);
+        if (std.mem.findScalar(u8, after[0..authority_end], '@')) |at| {
+            try out.print(alloc, "{s}********{s}", .{ rest[0 .. scheme_end + 3], after[at..authority_end] });
             rest = after[authority_end..];
         }
     }
-    // Scrub credential query values.
-    if (std.mem.findScalar(u8, rest, '?')) |q| {
-        try out.appendSlice(alloc, rest[0 .. q + 1]);
-        const query = rest[q + 1 ..];
-        var pos: usize = 0;
-        var first = true;
-        while (pos <= query.len) {
-            const amp = std.mem.findScalarPos(u8, query, pos, '&') orelse query.len;
-            const pair = query[pos..@min(amp, query.len)];
-            if (!first) try out.append(alloc, '&');
-            first = false;
-            const eq = std.mem.findScalar(u8, pair, '=');
-            const pname = if (eq) |e| pair[0..e] else pair;
-            var is_cred = false;
-            inline for (.{ "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "auth", "key" }) |needle| {
-                if (unicode_case.eqlFoldToken(pname, needle)) is_cred = true;
-            }
-            if (is_cred and eq != null) {
-                try out.appendSlice(alloc, pair[0 .. eq.? + 1]);
-                try out.appendSlice(alloc, "********");
-            } else {
-                try out.appendSlice(alloc, pair);
-            }
-            if (amp >= query.len) break;
-            pos = amp + 1;
-        }
-    } else {
-        try out.appendSlice(alloc, rest);
+    const query_start = if (std.mem.findScalar(u8, rest, '?')) |q| q + 1 else rest.len;
+    try out.appendSlice(alloc, rest[0..query_start]);
+    var pairs = std.mem.splitScalar(u8, rest[query_start..], '&');
+    while (pairs.next()) |pair| {
+        if (pair.ptr != rest[query_start..].ptr) try out.append(alloc, '&');
+        const name, _ = std.mem.cutScalar(u8, pair, '=') orelse .{ "", "" };
+        if (isCredentialQueryName(name)) try out.print(alloc, "{s}=********", .{name}) else try out.appendSlice(alloc, pair);
     }
     return out.toOwnedSlice(alloc);
 }
@@ -312,7 +232,8 @@ fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) 
 /// component config sections (with defaults matching stock Moonraker),
 /// overlayed with the parsed `ConfigParser` data when available.
 /// `orig` reflects the raw config-file values (strings, pre-coercion).
-/// `files` lists config files and their sections when known.
+/// `files` lists config files and their sections when known. The result
+/// borrows names from `cfg`; `alloc` is the request arena.
 /// When `cfg` is null (tests/dump-api), returns defaults only.
 ///
 /// Mirror of Moonraker's `_handle_config_request` which returns every
@@ -324,91 +245,30 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
     // config file.  Sorted alphabetically to match Moonraker serialization.
     var config_obj = try buildConfigDefaults(alloc);
 
-    // Track which sections came from the parsed config file for the `files` field.
-    var file_sections: std.ArrayList([]const u8) = .empty;
-
-    // Overlay parsed config sections on top of defaults.
-    if (cfg) |c| {
-        const sections = try c.sectionNames(alloc);
-        defer alloc.free(sections);
-        for (sections) |sec_name| {
-            try file_sections.append(alloc, try alloc.dupe(u8, sec_name));
-
-            var sec_obj: std.json.ObjectMap = .empty;
-            const opts = try c.optionNames(sec_name, alloc);
-            defer alloc.free(opts);
-            for (opts) |opt_name| {
-                if (c.get(sec_name, opt_name)) |val| {
-                    try sec_obj.put(alloc, try alloc.dupe(u8, opt_name), .{ .string = try redactedValue(alloc, opt_name, val) });
-                }
-            }
-
-            // Merge: start from defaults (if any), then overlay parsed values.
-            // Preserve the default's type when coercing string values from the
-            // config file (matching Moonraker's get_parsed_config behaviour).
-            const existing_default = config_obj.get(sec_name);
-            if (existing_default != null and existing_default.? == .object) {
-                var merged: std.json.ObjectMap = .empty;
-                var it = existing_default.?.object.iterator();
-                while (it.next()) |entry| {
-                    const default_key = entry.key_ptr.*;
-                    const default_val = entry.value_ptr.*;
-
-                    // If the parsed config has this key, coerce its string
-                    // value to match the default type.
-                    const override_val = sec_obj.get(default_key);
-                    if (override_val != null and override_val.? == .string) {
-                        const final_val = try coerceStringToValue(alloc, override_val.?.string, default_val);
-                        try merged.put(alloc, try alloc.dupe(u8, default_key), final_val);
-                    } else {
-                        try merged.put(alloc, try alloc.dupe(u8, default_key), try jv.deepCopy(alloc, default_val));
-                    }
-                }
-                // Add any parsed keys not present in defaults.
-                var oit = sec_obj.iterator();
-                while (oit.next()) |entry| {
-                    if (!merged.contains(entry.key_ptr.*)) {
-                        try merged.put(alloc, try alloc.dupe(u8, entry.key_ptr.*), try jv.deepCopy(alloc, entry.value_ptr.*));
-                    }
-                }
-                try config_obj.put(alloc, try alloc.dupe(u8, sec_name), .{ .object = merged });
-            } else {
-                try config_obj.put(alloc, try alloc.dupe(u8, sec_name), .{ .object = sec_obj });
-            }
-        }
-    }
-
-    // Build `orig`: raw config-file values as strings (pre-coercion), with
-    // a `DEFAULT` section for any DEFAULT-annotated entries.
+    // `orig`: raw config-file values as strings (pre-coercion).
     var orig_obj: std.json.ObjectMap = .empty;
     try orig_obj.put(alloc, "DEFAULT", .{ .object = .empty });
-    if (cfg) |c| {
-        const sections = try c.sectionNames(alloc);
-        defer alloc.free(sections);
-        for (sections) |sec_name| {
-            var sec_obj: std.json.ObjectMap = .empty;
-            const opts = try c.optionNames(sec_name, alloc);
-            defer alloc.free(opts);
-            for (opts) |opt_name| {
-                if (c.get(sec_name, opt_name)) |val| {
-                    try sec_obj.put(alloc, try alloc.dupe(u8, opt_name), .{ .string = try redactedValue(alloc, opt_name, val) });
-                }
-            }
-            try orig_obj.put(alloc, try alloc.dupe(u8, sec_name), .{ .object = sec_obj });
+    var file_sections: std.json.Array = .init(alloc);
+    if (cfg) |c| for (try c.sectionNames(alloc)) |name| {
+        try file_sections.append(.{ .string = name });
+        var raw: std.json.ObjectMap = .empty;
+        // Moonraker coerces a configured value to the type its component reads.
+        var section: std.json.ObjectMap = if (config_obj.get(name)) |defaults| try defaults.object.clone(alloc) else .empty;
+        for (try c.optionNames(name, alloc)) |option| {
+            const value = try redactedValue(alloc, option, c.get(name, option) orelse continue);
+            try raw.put(alloc, option, .{ .string = value });
+            try section.put(alloc, option, if (section.get(option)) |default| try coerceStringToValue(alloc, value, default) else .{ .string = value });
         }
-    }
+        try orig_obj.put(alloc, name, .{ .object = raw });
+        try config_obj.put(alloc, name, .{ .object = section });
+    };
 
     // Build `files` array (matches Moonraker's `get_file_sections`).
     var files_arr: std.json.Array = .init(alloc);
     if (config_file_path) |path| {
-        const basename = std.Io.Dir.path.basename(path);
         var fobj: std.json.ObjectMap = .empty;
-        try fobj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, basename) });
-        var sarr: std.json.Array = .init(alloc);
-        for (file_sections.items) |s| {
-            try sarr.append(.{ .string = s });
-        }
-        try fobj.put(alloc, "sections", .{ .array = sarr });
+        try fobj.put(alloc, "filename", .{ .string = std.Io.Dir.path.basename(path) });
+        try fobj.put(alloc, "sections", .{ .array = file_sections });
         try files_arr.append(.{ .object = fobj });
     }
 
@@ -596,32 +456,11 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
 
 pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const info: *ServerInfo = @ptrCast(@alignCast(ctx));
-    // server.info is off_core (runs lock-free, in parallel). Build a local
-    // snapshot: the immutable fields by reference, the Klippy-mutated fields read
-    // under the leaf `state_mutex`, and the websocket count into the local (never
-    // mutate the shared `info` from a concurrent read handler).
-    var snap = ServerInfo{
-        .warnings = info.warnings,
-        .cfg = info.cfg,
-        .config_file_path = info.config_file_path,
-        .extra_components = info.extra_components,
-        .extra_count = info.extra_count,
-    };
-    var websocket_count: u64 = 0;
-    if (info.io) |io| {
-        info.state_mutex.lockUncancelable(io);
-        snap.klippy_connected = info.klippy_connected;
-        snap.klippy_state = info.klippy_state;
-        snap.directory_count = info.directory_count;
-        snap.directory_names = info.directory_names;
-        info.state_mutex.unlock(io);
-        if (info.conns) |c| websocket_count = @intCast(c.count(io));
-    } else {
-        snap.klippy_connected = info.klippy_connected;
-        snap.klippy_state = info.klippy_state;
-        snap.directory_count = info.directory_count;
-        snap.directory_names = info.directory_names;
-    }
+    // Off Core: copy the fields the Klippy task writes under their own lock.
+    if (info.io) |io| info.state_mutex.lockUncancelable(io);
+    const snap = info.*;
+    if (info.io) |io| info.state_mutex.unlock(io);
+    const websocket_count = if (info.io) |io| (if (info.conns) |conns| conns.count(io) else 0) else 0;
     return buildServerInfo(&snap, websocket_count, (try webreq.optional(bool, params, "raw")) orelse false, alloc);
 }
 
