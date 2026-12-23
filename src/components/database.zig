@@ -360,7 +360,9 @@ fn handleItemPost(
     if (jv.exceedsDepth(value, jv.max_value_depth)) return error.InvalidParams;
     const ns_z = try alloc.dupeSentinel(u8, namespace, 0);
 
-    c.store.insertItem(alloc, ns_z, path, value) catch |err| return requestError(err);
+    // Moonraker stores no null record; null is a value only inside a record.
+    if (value != .null or (try ds.parseKey(path)).len > 1)
+        c.store.insertItem(alloc, ns_z, path, value) catch |err| return requestError(err);
     return buildItemResponse(alloc, namespace, key, value);
 }
 
@@ -1119,6 +1121,26 @@ test "database policies hide auth records and honor persisted namespace access" 
     try testing.expectError(error.Forbidden, handleGetItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"authorized_users\"}"), a));
     try testing.expectError(error.Forbidden, handlePostItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"authorized_users\",\"key\":\"user\",\"value\":\"x\"}"), a));
     try testing.expectError(error.Forbidden, handleDeleteItemDebug(&ctx, try mkParams(a, "{\"namespace\":\"authorized_users\",\"key\":\"user\"}"), a));
+}
+
+test "handlePostItem: a null record is not stored, a null member is" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sqlite = try @import("../store/sqlite_store.zig").SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    var ctx: DbCtx = .{ .store = sqlite.dataStore() };
+    const posted = try handlePostItem(&ctx, try mkParams(a, "{\"namespace\":\"ui\",\"key\":\"gone\",\"value\":null}"), a);
+    try testing.expect(posted.object.get("value").? == .null);
+    try testing.expectError(error.MissingDbKey, handleGetItem(&ctx, try mkParams(a, "{\"namespace\":\"ui\",\"key\":\"gone\"}"), a));
+    // A null value leaves an earlier record in place.
+    _ = try handlePostItem(&ctx, try mkParams(a, "{\"namespace\":\"ui\",\"key\":\"kept\",\"value\":1}"), a);
+    _ = try handlePostItem(&ctx, try mkParams(a, "{\"namespace\":\"ui\",\"key\":\"kept\",\"value\":null}"), a);
+    const kept = try handleGetItem(&ctx, try mkParams(a, "{\"namespace\":\"ui\",\"key\":\"kept\"}"), a);
+    try testing.expectEqual(@as(i64, 1), kept.object.get("value").?.integer);
+    _ = try handlePostItem(&ctx, try mkParams(a, "{\"namespace\":\"ui\",\"key\":\"a.b\",\"value\":null}"), a);
+    const member = try handleGetItem(&ctx, try mkParams(a, "{\"namespace\":\"ui\",\"key\":\"a.b\"}"), a);
+    try testing.expect(member.object.get("value").? == .null);
 }
 
 test "handleListDebug: includes forbidden namespaces" {
