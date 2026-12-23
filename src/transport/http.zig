@@ -210,6 +210,44 @@ pub fn queryParams(alloc: std.mem.Allocator, target: []const u8) !std.json.Value
     return .{ .object = obj };
 }
 
+/// Arguments the transport consumes; Moonraker never passes them to a handler.
+const excluded_args = [_][]const u8{ "_", "token", "access_token", "connection_id" };
+
+/// Put the query arguments of `target` into `args`. With `typed`, a
+/// `name:int`, `:float`, `:bool` or `:json` suffix converts the value, which
+/// stays a string when it does not convert (Moonraker `_convert_type`).
+fn addQueryArgs(alloc: std.mem.Allocator, args: *std.json.ObjectMap, target: []const u8, typed: bool) !void {
+    const query = try queryParams(alloc, target);
+    if (query != .object) return;
+    var it = query.object.iterator();
+    next: while (it.next()) |arg| {
+        const key = arg.key_ptr.*;
+        for (excluded_args) |name| if (std.mem.eql(u8, key, name)) continue :next;
+        const hint = if (typed) std.mem.findScalarLast(u8, key, ':') else null;
+        const value = if (hint) |i| try convertArg(alloc, arg.value_ptr.string, key[i + 1 ..]) else arg.value_ptr.*;
+        try args.put(alloc, key[0 .. hint orelse key.len], value);
+    }
+}
+
+fn convertArg(alloc: std.mem.Allocator, text: []const u8, hint: []const u8) error{OutOfMemory}!std.json.Value {
+    const number = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.eql(u8, hint, "int")) {
+        if (std.fmt.parseInt(i64, number, 10)) |v| return .{ .integer = v } else |_| {}
+    } else if (std.mem.eql(u8, hint, "float")) {
+        const v = std.fmt.parseFloat(f64, number) catch std.math.nan(f64);
+        if (std.math.isFinite(v)) return .{ .float = v };
+    } else if (std.mem.eql(u8, hint, "bool")) {
+        return .{ .bool = std.ascii.eqlIgnoreCase(text, "true") };
+    } else if (std.mem.eql(u8, hint, "json")) {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .string = text },
+        };
+        if (!jv.exceedsDepth(v, jv.max_value_depth)) return v;
+    }
+    return .{ .string = text };
+}
+
 /// Build a Moonraker-shaped error body `{"error":{"code":<code>,"message":<m>}}`.
 fn errorBody(alloc: std.mem.Allocator, code: i64, message: []const u8) ![]const u8 {
     return std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = code, .message = message } }, .{});
@@ -432,52 +470,34 @@ fn routeResponse(
     caller: jsonrpc.Caller,
     alloc: std.mem.Allocator,
 ) !Response {
-    // Params come from a JSON object body (POST) or the query string, with
-    // string values like Moonraker's `WebRequest` arg coercion. A non-empty
-    // body that is not a JSON object is a client error (400), never silently
-    // discarded in favor of the query string: that hid typos in field names
-    // and let a query param override a malformed body. Form-encoded bodies
-    // (application/x-www-form-urlencoded) are still accepted, matching
-    // Tornado's argument parsing; they carry no Content-Type here because
-    // handleParsed does not receive headers, so any non-JSON body that
-    // parses as form pairs is treated as form data.
-    var src: ?std.json.ObjectMap = null;
+    // Moonraker merges query and form arguments, then a JSON object body over
+    // them. A non-empty body that is neither is a client error (400), so a
+    // typo in it is never hidden by the query string. Any body that parses as
+    // form pairs is form data: handleParsed receives no Content-Type.
+    var args: std.json.ObjectMap = .empty;
+    // `objects/` routes name Klipper objects, which may contain a colon.
+    const typed = !std.mem.startsWith(u8, path, "/printer/objects/");
+    addQueryArgs(alloc, &args, target, typed) catch |err| return fileErrResponse(alloc, err);
     if (body.len > 0) {
         if (std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{})) |parsed| {
             if (jv.exceedsDepth(parsed, jv.max_value_depth)) return errorResponse(alloc, .bad_request, "Request body nested too deeply");
-            if (parsed == .object) {
-                src = parsed.object;
-            } else if (parsed != .null) {
-                // Valid JSON but not an object (array/scalar): params are an
-                // object by contract; reject rather than fall through to query.
-                return errorResponse(alloc, .bad_request, "Invalid params");
+            switch (parsed) {
+                .object => |fields| {
+                    var it = fields.iterator();
+                    while (it.next()) |field| try args.put(alloc, field.key_ptr.*, field.value_ptr.*);
+                },
+                .null => {},
+                else => return errorResponse(alloc, .bad_request, "Invalid params"),
             }
         } else |_| {
-            // Not JSON: only a form body with at least one explicit
-            // `key=value` pair counts. A bare token (no '=') is garbage a
-            // client almost certainly meant as JSON — 400 it.
-            const has_pair = blk: {
-                var it = std.mem.splitScalar(u8, body, '&');
-                while (it.next()) |pair| {
-                    if (pair.len == 0) continue;
-                    if (std.mem.findScalar(u8, pair, '=')) |e| {
-                        if (e > 0) break :blk true;
-                    }
-                }
-                break :blk false;
-            };
-            const form_target = try alloc.print("?{s}", .{body});
-            const form = if (has_pair) queryParams(alloc, form_target) catch std.json.Value.null else std.json.Value.null;
-            if (form == .object) {
-                src = form.object;
-            } else {
-                return errorResponse(alloc, .bad_request, "Invalid params");
-            }
+            // Only a body with at least one explicit `key=value` pair is a
+            // form. A bare token (no '=') is almost certainly broken JSON.
+            var pairs = std.mem.splitScalar(u8, body, '&');
+            while (pairs.next()) |pair| {
+                if ((std.mem.findScalar(u8, pair, '=') orelse 0) > 0) break;
+            } else return errorResponse(alloc, .bad_request, "Invalid params");
+            addQueryArgs(alloc, &args, try alloc.print("?{s}", .{body}), typed) catch |err| return fileErrResponse(alloc, err);
         }
-    }
-    if (src == null) {
-        const qp = queryParams(alloc, target) catch |err| return fileErrResponse(alloc, err);
-        if (qp == .object) src = qp.object;
     }
     // `_method` for every route; the caller's identity for access.* and for
     // the privileged-principal handlers (database backup/restore lifecycle,
@@ -490,7 +510,7 @@ fn routeResponse(
         std.mem.eql(u8, path, "/server/database/compact") or
         std.mem.eql(u8, path, "/machine/sudo/info") or
         std.mem.eql(u8, path, "/machine/sudo/password");
-    var params = try jsonrpc.requestParams(alloc, src, verb, caller, injects_identity);
+    var params = try jsonrpc.requestParams(alloc, args, verb, caller, injects_identity);
     if (pattern) |m| try params.object.put(alloc, m.name, .{ .string = m.value });
 
     // Run the handler under the serialized core. `Core.run` needs a
@@ -2092,6 +2112,51 @@ test "queryParams parses key/value pairs into a string-valued object" {
     try std.testing.expectEqualStrings("temperature", encoded.object.get("temperature_sensor tvocValue").?.string);
     try std.testing.expectEqualStrings("hello +%.gcode", encoded.object.get("file").?.string);
     try std.testing.expectEqualStrings("量", encoded.object.get("重").?.string);
+}
+
+test "addQueryArgs: type hints convert and transport arguments are dropped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var args: std.json.ObjectMap = .empty;
+    try addQueryArgs(a, &args, "/x?i:int=7&bad:int=7x&f:float=1.5&n:float=nan&t:bool=True&z:bool=1&j:json=%7B%22k%22:%5B1%5D%7D&bj:json=%7B&u:what=v&p=q&_=1&token=t&access_token=a&connection_id=3", true);
+    const out = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = args }, .{});
+    try std.testing.expectEqualStrings(
+        \\{"i":7,"bad":"7x","f":1.5,"n":"nan","t":true,"z":false,"j":{"k":[1]},"bj":"{","u":"v","p":"q"}
+    , out);
+    // Klipper object names keep their colon.
+    args = .empty;
+    try addQueryArgs(a, &args, "/x?sensor%20a:int=temperature", false);
+    try std.testing.expectEqualStrings("temperature", args.get("sensor a:int").?.string);
+}
+
+test "fuzz addQueryArgs: arbitrary queries convert or are refused" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var value: [24]u8 = undefined;
+            smith.bytesWithHash(&value, 0);
+            const hint = ([_][]const u8{ "int", "float", "bool", "json", "" })[smith.valueRangeAtMostWithHash(u8, 0, 4, 1)];
+            const target = try arena.allocator().print("?k:{s}={s}", .{ hint, value });
+            var args: std.json.ObjectMap = .empty;
+            addQueryArgs(arena.allocator(), &args, target, true) catch |err| return try std.testing.expectEqual(error.InvalidParams, err);
+            for (excluded_args) |name| try std.testing.expect(args.get(name) == null);
+        }
+    }.run, .{});
+}
+
+test "handleParsed: query arguments reach a handler beside a JSON body" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    const stored = try ts.postJson(alloc, "/server/database/item?namespace=merge&key=from_query&value=1",
+        \\{"key":"from_body","value":{"n":2}}
+    );
+    defer alloc.free(stored);
+    const item = try ts.get(alloc, "/server/database/item?namespace=merge&key=from_body");
+    defer alloc.free(item);
+    try std.testing.expect(std.mem.find(u8, item, "{\"n\":2}") != null);
 }
 
 test "handleParsed: GET /server/info wraps result with klippy_connected false" {
