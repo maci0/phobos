@@ -791,7 +791,7 @@ test "mqtt status initial snapshot reaches loopback broker with selected fields"
     };
     var peer = try aio.concurrent(Peer.run, .{ &broker, &done });
     defer peer.cancel(aio);
-    var client = try mqtt_client.MqttClient.connect(std.heap.smp_allocator, aio, "127.0.0.1", broker.port(), .{ .client_id = "status-test" });
+    var client = try mqtt_client.MqttClient.connect(std.heap.smp_allocator, aio, .none, "127.0.0.1", broker.port(), .{ .client_id = "status-test" }, null);
     defer client.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -605,10 +605,7 @@ pub const PowerCtx = struct {
     /// the first error is returned.
     fn runDue(self: *PowerCtx, now_seconds: f64, alloc: std.mem.Allocator) !void {
         const names = try self.sortedNames(alloc);
-        defer {
-            for (names) |name| alloc.free(name);
-            alloc.free(names);
-        }
+        defer alloc.free(names);
         var failure: ?anyerror = null;
         for (names) |name| self.runDevice(name, now_seconds, alloc) catch |err| {
             if (failure == null) failure = err;
@@ -617,17 +614,14 @@ pub const PowerCtx = struct {
         if (failure) |err| return err;
     }
 
-    /// Device names copied into `alloc`. Hash order would make side effects
-    /// depend on insertion history instead of the seed (DST).
+    /// Map keys, which live as long as the context; the caller frees the slice.
+    /// Hash order would make side effects depend on insertion history instead
+    /// of the seed (DST).
     fn sortedNames(self: *PowerCtx, alloc: std.mem.Allocator) ![][]const u8 {
         var names: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (names.items) |name| alloc.free(name);
-            names.deinit(alloc);
-        }
-        try names.ensureTotalCapacityPrecise(alloc, self.devices.count());
+        errdefer names.deinit(alloc);
         var it = self.devices.keyIterator();
-        while (it.next()) |name| names.appendAssumeCapacity(try alloc.dupe(u8, name.*));
+        while (it.next()) |name| try names.append(alloc, name.*);
         sort_strings.sort(names.items);
         return names.toOwnedSlice(alloc);
     }

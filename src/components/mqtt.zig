@@ -377,10 +377,7 @@ pub const MqttCtx = struct {
         errdefer self.gpa.destroy(client);
         const opts = self.connectOptions(cfg);
         const timeout: Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = connect_timeout, .clock = .awake }) };
-        client.* = if (cfg.enable_tls)
-            try MqttClient.connectTlsBounded(self.gpa, io, timeout, cfg.address, cfg.port, opts, .{ .host = cfg.address })
-        else
-            try MqttClient.connectBounded(self.gpa, io, timeout, cfg.address, cfg.port, opts);
+        client.* = try MqttClient.connect(self.gpa, io, timeout, cfg.address, cfg.port, opts, if (cfg.enable_tls) .{ .host = cfg.address } else null);
         errdefer client.deinit();
         client.on_publish = onPublish;
         client.on_publish_ctx = self;

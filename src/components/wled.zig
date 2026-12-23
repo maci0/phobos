@@ -412,7 +412,7 @@ pub const WledCtx = struct {
         const a = arena.allocator();
         var names: std.ArrayList([]const u8) = .empty;
         var it = self.strips.keyIterator();
-        while (it.next()) |k| names.append(a, a.dupe(u8, k.*) catch return) catch return;
+        while (it.next()) |k| names.append(a, k.*) catch return;
         // Sorted init order (DST): hash iteration would fire the per-strip
         // device queries in capacity-history order, so a seeded run's
         // network/log trace would not replay. Same pattern as handleStrips.

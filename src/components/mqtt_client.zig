@@ -111,59 +111,12 @@ pub const MqttClient = struct {
         done: Io.Event = .unset,
     };
 
-    /// Connect to `host:port`, send CONNECT, await an accepted CONNACK.
-    /// Accepts IPv4, IPv6, or a DNS hostname.
+    /// Connect to `host:port` (IPv4, IPv6 or a DNS hostname), send CONNECT and
+    /// await an accepted CONNACK, over TLS when `tls_opts` is set. `timeout`
+    /// covers the TCP connect and both handshakes: `error.ConnectTimeout`,
+    /// `error.ReadFailed` or `error.WriteFailed` once it expires. Later I/O is
+    /// not bounded by it.
     pub fn connect(
-        gpa: std.mem.Allocator,
-        io: Io,
-        host: []const u8,
-        port: u16,
-        opts: proto.ConnectOptions,
-    ) !MqttClient {
-        return connectInner(gpa, io, .none, host, port, opts, null);
-    }
-
-    /// Like `connect`, but the CONNECT/CONNACK handshake fails with
-    /// `error.ReadFailed`/`WriteFailed` once `timeout` expires. The TCP
-    /// connect and post-handshake I/O are unbounded.
-    pub fn connectBounded(
-        gpa: std.mem.Allocator,
-        io: Io,
-        timeout: Io.Timeout,
-        host: []const u8,
-        port: u16,
-        opts: proto.ConnectOptions,
-    ) !MqttClient {
-        return connectInner(gpa, io, timeout, host, port, opts, null);
-    }
-
-    /// Like `connect`, but wraps the transport in TLS (MQTT over TLS, e.g. port
-    /// 8883). The CONNECT/CONNACK handshake then flows over the encrypted channel.
-    pub fn connectTls(
-        gpa: std.mem.Allocator,
-        io: Io,
-        host: []const u8,
-        port: u16,
-        opts: proto.ConnectOptions,
-        tls_opts: TlsOpts,
-    ) !MqttClient {
-        return connectInner(gpa, io, .none, host, port, opts, tls_opts);
-    }
-
-    /// TLS variant of `connectBounded`; `timeout` also covers the TLS handshake.
-    pub fn connectTlsBounded(
-        gpa: std.mem.Allocator,
-        io: Io,
-        timeout: Io.Timeout,
-        host: []const u8,
-        port: u16,
-        opts: proto.ConnectOptions,
-        tls_opts: TlsOpts,
-    ) !MqttClient {
-        return connectInner(gpa, io, timeout, host, port, opts, tls_opts);
-    }
-
-    fn connectInner(
         gpa: std.mem.Allocator,
         io: Io,
         timeout: Io.Timeout,
@@ -172,7 +125,6 @@ pub const MqttClient = struct {
         opts: proto.ConnectOptions,
         tls_opts: ?TlsOpts,
     ) !MqttClient {
-        // One deadline covers the TCP connect and the handshake.
         const deadline = timeout.toDeadline(io);
         const stream = try connectTcp(io, deadline, host, port);
         errdefer stream.close(io);
@@ -637,7 +589,7 @@ fn drainClient(client: *MqttClient) void {
     while (true) _ = client.readOne() catch return;
 }
 
-test "connectBounded bounds a TCP connect the listener never completes" {
+test "connect bounds a TCP connect the listener never completes" {
     const io = testing.io;
     // With no accept and a backlog of 0, Linux completes at most one
     // handshake; later SYNs are dropped, so the next connect hangs.
@@ -649,17 +601,17 @@ test "connectBounded bounds a TCP connect the listener never completes" {
     for (&filler) |*f| f.* = connectTcp(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }, "127.0.0.1", port) catch null;
     const started = Io.Clock.awake.now(io);
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } };
-    try testing.expectError(error.ConnectTimeout, MqttClient.connectBounded(testing.allocator, io, timeout, "127.0.0.1", port, .{ .client_id = "syn-dropped" }));
+    try testing.expectError(error.ConnectTimeout, MqttClient.connect(testing.allocator, io, timeout, "127.0.0.1", port, .{ .client_id = "syn-dropped" }, null));
     try testing.expect(started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 2_000);
 }
 
-test "connectBounded fails at its deadline when the broker never sends CONNACK" {
+test "connect fails at its deadline when the broker never sends CONNACK" {
     const io = testing.io;
     // The kernel accepts the TCP connection into the backlog; nothing replies.
     var server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
     defer server.deinit(io);
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
-    try testing.expectError(error.ReadFailed, MqttClient.connectBounded(testing.allocator, io, timeout, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "silent" }));
+    try testing.expectError(error.ReadFailed, MqttClient.connect(testing.allocator, io, timeout, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "silent" }, null));
 }
 
 test "publishAwait completes QoS 1 and 2, then unsubscribes in every protocol" {
@@ -669,7 +621,7 @@ test "publishAwait completes QoS 1 and 2, then unsubscribes in every protocol" {
         defer broker.server.deinit(io);
         var peer = try io.concurrent(AckBroker.run, .{&broker});
         defer peer.cancel(io) catch {};
-        var client = try MqttClient.connectBounded(std.heap.smp_allocator, io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "allprotocols", .protocol = protocol });
+        var client = try MqttClient.connect(std.heap.smp_allocator, io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "allprotocols", .protocol = protocol }, null);
         defer client.deinit();
         var reader = try io.concurrent(drainClient, .{&client});
         defer {
@@ -695,7 +647,7 @@ test "MQTT 5 publishAwait reports PUBACK, PUBREC and PUBCOMP rejection" {
         defer broker.server.deinit(io);
         var peer = try io.concurrent(AckBroker.run, .{&broker});
         defer peer.cancel(io) catch {};
-        var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "reject", .protocol = .v5 });
+        var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "reject", .protocol = .v5 }, null);
         defer client.deinit();
         var reader = try io.concurrent(drainClient, .{&client});
         defer {
@@ -712,7 +664,7 @@ test "publish identifiers wrap without collision and bounded slots free only aft
     defer broker.server.deinit(io);
     var peer = try io.concurrent(AckBroker.run, .{&broker});
     defer peer.cancel(io) catch {};
-    var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "window" });
+    var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "window" }, null);
     defer client.deinit();
     client.next_id = std.math.maxInt(u16);
     for (0..max_pending) |_| try client.publish("topic", "payload", 1, false);
@@ -731,7 +683,7 @@ test "a refused subscription releases its packet id and keeps the connection usa
         defer broker.server.deinit(io);
         var peer = try io.concurrent(AckBroker.run, .{&broker});
         defer peer.cancel(io) catch {};
-        var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "suback", .protocol = protocol });
+        var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "suback", .protocol = protocol }, null);
         defer client.deinit();
         try client.subscribe("topic", 1);
         try testing.expectEqual(proto.PacketType.suback, try client.readOne());
@@ -748,7 +700,7 @@ test "publishAwait timeout and disconnect wake pending requests" {
         defer broker.server.deinit(io);
         var peer = try io.concurrent(AckBroker.run, .{&broker});
         defer peer.cancel(io) catch {};
-        var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "wake" });
+        var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "wake" }, null);
         defer client.deinit();
         var reader = try io.concurrent(drainClient, .{&client});
         defer {
@@ -767,7 +719,7 @@ test "publishAwait timeout includes a blocked write mutex and a stalled socket" 
         defer broker.server.deinit(io);
         var peer = try io.concurrent(AckBroker.run, .{&broker});
         defer peer.cancel(io) catch {};
-        var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "blocked" });
+        var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "blocked" }, null);
         defer client.deinit();
         const payload = try std.heap.smp_allocator.alloc(u8, if (stall_socket) max_packet_len else 1);
         defer std.heap.smp_allocator.free(payload);
@@ -785,7 +737,7 @@ test "a broker that stops reading fails an untimed publish at the write timeout"
     defer broker.server.deinit(io);
     var peer = try io.concurrent(AckBroker.run, .{&broker});
     defer peer.cancel(io) catch {};
-    var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "stalled" });
+    var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "stalled" }, null);
     defer client.deinit();
     client.write_timeout = .fromMilliseconds(30);
     const payload = try std.heap.smp_allocator.alloc(u8, max_packet_len);
@@ -815,7 +767,7 @@ test "shutdownRecv closes the socket when its task has a pending cancellation" {
     defer broker.server.deinit(io);
     var peer = try io.concurrent(AckBroker.run, .{&broker});
     defer peer.cancel(io) catch {};
-    var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "shutdown" });
+    var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "shutdown" }, null);
     defer client.deinit();
     const Closer = struct {
         fn run(c: *MqttClient) void {
@@ -838,7 +790,7 @@ test "cancelPending releases an unlimited publish wait and cancellation retires 
         defer broker.server.deinit(io);
         var peer = try io.concurrent(AckBroker.run, .{&broker});
         defer peer.cancel(io) catch {};
-        var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "cancel" });
+        var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "cancel" }, null);
         defer client.deinit();
         const Wait = struct {
             done: Io.Event = .unset,
@@ -868,7 +820,7 @@ test "inbound QoS 2 duplicates are acknowledged without duplicate delivery" {
     defer broker.server.deinit(io);
     var peer = try io.concurrent(AckBroker.run, .{&broker});
     defer peer.cancel(io) catch {};
-    var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "duplicate", .protocol = .v5 });
+    var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "duplicate", .protocol = .v5 }, null);
     defer client.deinit();
     const Count = struct {
         count: std.atomic.Value(u32) = .init(0),
@@ -898,7 +850,7 @@ test "fuzz publishAwait and unsubscribe complete mixed QoS windows across protoc
             defer broker.server.deinit(io);
             var peer = try io.concurrent(AckBroker.run, .{&broker});
             defer peer.cancel(io) catch {};
-            var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "fuzzacks", .protocol = protocol });
+            var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.server.socket.address.getPort(), .{ .client_id = "fuzzacks", .protocol = protocol }, null);
             defer client.deinit();
             var reader = try io.concurrent(drainClient, .{&client});
             defer {
@@ -1074,7 +1026,7 @@ test "shared broker fixture negotiates every protocol and records unsubscribe fi
         var done: Io.Event = .unset;
         var peer = try io.concurrent(Run.run, .{ &broker, &done });
         defer peer.cancel(io);
-        var client = try MqttClient.connect(std.heap.smp_allocator, io, "127.0.0.1", broker.port(), .{ .client_id = "sharedfixture", .protocol = protocol });
+        var client = try MqttClient.connect(std.heap.smp_allocator, io, .none, "127.0.0.1", broker.port(), .{ .client_id = "sharedfixture", .protocol = protocol }, null);
         defer client.deinit();
         var reader = try io.concurrent(drainClient, .{&client});
         defer {
@@ -1107,7 +1059,7 @@ test "client connects, CONNACK accepted, publishes to broker" {
     // Broker services 1 frame (the publish) after the handshake.
     var bf = try io.concurrent(TestBroker.run, .{ &broker, @as(usize, 1) });
 
-    var client = try MqttClient.connect(testing.allocator, io, "127.0.0.1", p, .{ .client_id = "phobos-test" });
+    var client = try MqttClient.connect(testing.allocator, io, .none, "127.0.0.1", p, .{ .client_id = "phobos-test" }, null);
     defer client.deinit();
 
     try client.publish("phobos/instance/test", "hello-broker", 0, false);
@@ -1174,7 +1126,7 @@ test "client connects over TLS (socat OpenSSL proxy → plaintext broker)" {
     var client: ?MqttClient = null;
     var tries: usize = 0;
     while (tries < 50) : (tries += 1) {
-        if (MqttClient.connectTls(testing.allocator, io, "127.0.0.1", tport, .{ .client_id = "phobos-tls" }, .{ .host = "localhost", .insecure = true })) |c| {
+        if (MqttClient.connect(testing.allocator, io, .none, "127.0.0.1", tport, .{ .client_id = "phobos-tls" }, .{ .host = "localhost", .insecure = true })) |c| {
             client = c;
             break;
         } else |_| {
@@ -1202,7 +1154,7 @@ test "client subscribes and receives an injected publish" {
     // Broker services 1 frame (the subscribe), then injects a publish.
     var bf = try io.concurrent(TestBroker.run, .{ &broker, @as(usize, 1) });
 
-    var client = try MqttClient.connect(testing.allocator, io, "localhost", p, .{ .client_id = "c" });
+    var client = try MqttClient.connect(testing.allocator, io, .none, "localhost", p, .{ .client_id = "c" }, null);
     defer client.deinit();
 
     var cap: Captured = .{};
@@ -1231,7 +1183,7 @@ test "TLS setup frees every partial buffer allocation" {
     defer server.deinit(io);
     for (0..6) |index| {
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = index });
-        try testing.expectError(error.OutOfMemory, MqttClient.connectTls(failing.allocator(), io, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "oom" }, .{ .host = "127.0.0.1", .insecure = true }));
+        try testing.expectError(error.OutOfMemory, MqttClient.connect(failing.allocator(), io, .none, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "oom" }, .{ .host = "127.0.0.1", .insecure = true }));
         try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
 }
@@ -1259,7 +1211,7 @@ test "connect preserves PUBLISH buffered with CONNACK when the client moves" {
     defer future.cancel(io) catch {};
     const client = try testing.allocator.create(MqttClient);
     defer testing.allocator.destroy(client);
-    client.* = try MqttClient.connect(testing.allocator, io, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "buffered" });
+    client.* = try MqttClient.connect(testing.allocator, io, .none, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "buffered" }, null);
     defer client.deinit();
     var captured: Captured = .{};
     client.on_publish = Captured.cb;
@@ -1296,7 +1248,7 @@ test "readOne completes QoS 2 handshakes; ping and disconnect reach the broker" 
     var replies: [12]u8 = undefined;
     var future = try io.concurrent(Broker.run, .{ &server, io, &replies });
     defer future.cancel(io) catch {};
-    var client = try MqttClient.connect(testing.allocator, io, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "qos2" });
+    var client = try MqttClient.connect(testing.allocator, io, .none, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "qos2" }, null);
     defer client.deinit();
     var captured: Captured = .{};
     client.on_publish = Captured.cb;
@@ -1342,7 +1294,7 @@ test "fuzz readOne: arbitrary broker bytes after CONNACK never crash the client"
             };
             var future = try io.concurrent(Broker.serve, .{ &server, io, @as([]const u8, &bytes), protocol });
             defer future.cancel(io) catch {};
-            var client = try MqttClient.connect(testing.allocator, io, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "fuzz", .protocol = protocol });
+            var client = try MqttClient.connect(testing.allocator, io, .none, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "fuzz", .protocol = protocol }, null);
             defer client.deinit();
             // The fixed input ends, so the stream closes and readOne errors.
             while (true) _ = client.readOne() catch break;
@@ -1403,7 +1355,7 @@ test "fuzz readOne QoS2 sequence: deliveries dedup and PUBREL always releases" {
             };
             var future = try io.concurrent(Broker.serve, .{ &server, io, @as([]const u8, stream_bytes[0..stream_len]), protocol });
             defer future.cancel(io) catch {};
-            var client = try MqttClient.connect(testing.allocator, io, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "fuzz2", .protocol = protocol });
+            var client = try MqttClient.connect(testing.allocator, io, .none, "127.0.0.1", server.socket.address.getPort(), .{ .client_id = "fuzz2", .protocol = protocol }, null);
             defer client.deinit();
             var delivery_count: usize = 0;
             const Capture = struct {
