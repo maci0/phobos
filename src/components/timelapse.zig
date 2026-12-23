@@ -1211,8 +1211,8 @@ pub fn handleRender(raw: *anyopaque, args: Value, a: Allocator) anyerror!Value {
     return self.render(a, args);
 }
 pub fn register(reg: *registry.Registry, self: *Timelapse) !void {
-    try reg.registerEndpoint(.{ .path = "/machine/timelapse/settings", .methods = &.{ .GET, .POST }, .off_core = true }, self, handleSettings);
-    try reg.registerEndpoint(.{ .path = "/machine/timelapse/lastframeinfo", .methods = &.{.GET}, .off_core = true }, self, handleInfo);
+    try reg.registerEndpoint(.{ .path = "/machine/timelapse/settings", .methods = &.{ .GET, .POST }, .off_core = true, .brief = true }, self, handleSettings);
+    try reg.registerEndpoint(.{ .path = "/machine/timelapse/lastframeinfo", .methods = &.{.GET}, .off_core = true, .brief = true }, self, handleInfo);
     try reg.registerEndpoint(.{ .path = "/machine/timelapse/saveframes", .methods = &.{.POST}, .off_core = true }, self, handleSave);
     try reg.registerEndpoint(.{ .path = "/machine/timelapse/render", .methods = &.{.POST}, .off_core = true }, self, handleRender);
 }
@@ -1412,6 +1412,23 @@ test "timelapse settings validate, persist typed values and protect configured f
     try std.testing.expectError(error.InvalidParams, handleSettings(&f.ctx, try json(a, .{ ._method = "POST", .targetlength = 0 }), a));
     try std.testing.expectEqual(@as(i64, 10), f.ctx.settings.targetlength);
     try std.testing.expectError(error.InvalidParams, handleSettings(&f.ctx, try json(a, .{ ._method = "POST", .parkpos = "left\nM112" }), a));
+}
+
+test "timelapse settings of one connection apply in the order sent" {
+    const jsonrpc = @import("../jsonrpc.zig");
+    const f = try Fixture.init();
+    defer f.deinit();
+    var dispatcher = jsonrpc.Dispatcher.init(std.testing.allocator);
+    defer dispatcher.deinit();
+    var reg = registry.Registry.init(std.testing.allocator, &dispatcher);
+    defer reg.deinit();
+    try register(&reg, &f.ctx);
+    // The next request starts once these have ended, but beside a render.
+    for ([_][]const u8{ "get_settings", "post_settings", "lastframeinfo", "render" }, [_]bool{ true, true, true, false }) |name, keeps_turn| {
+        var buf: [64]u8 = undefined;
+        const entry = dispatcher.methods.get(try std.mem.print(&buf, "machine.timelapse.{s}", .{name})).?;
+        try std.testing.expectEqual(keeps_turn, entry.keeps_turn);
+    }
 }
 
 test "timelapse settings write the database without holding the state mutex" {
