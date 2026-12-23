@@ -73,9 +73,9 @@ pub const JobQueueCtx = struct {
     /// Owned allocator for the in-memory job list (persisted on each change).
     gpa: std.mem.Allocator,
     /// In-memory ordered list of queued jobs (owned by gpa).
-    jobs: std.ArrayList(QueuedJob),
+    jobs: std.ArrayList(QueuedJob) = .empty,
     /// Current queue state string.
-    queue_state: []const u8,
+    queue_state: []const u8 = "paused",
     /// Guards `jobs`, `queue_state` and `pause_requested`. They are mutated by
     /// Core-locked handlers and job-state events AND, off-Core, by the dispatch
     /// worker thread. Held only around the structural ops; NEVER across a
@@ -147,14 +147,6 @@ pub const JobQueueCtx = struct {
             .bus = bus,
             .io = null,
             .gpa = alloc,
-            .jobs = .empty,
-            .queue_state = "paused",
-            .klippy = null,
-            .dispatchFn = null,
-            .transition_gcode = null,
-            .transition_delay = 0.01,
-            .delay_thread = null,
-            .delay_cancel = .unset,
         };
         errdefer ctx.deinit();
         try ctx.loadFromStore();
@@ -447,7 +439,7 @@ pub const JobQueueCtx = struct {
         const qj = val.object.get("queued_jobs") orelse return;
         if (qj != .array) return;
         for (qj.array.items) |item| {
-            if (self.jobs.items.len >= max_queued_jobs) return;
+            if (self.jobs.items.len >= max_queued_jobs) break;
             if (item != .object) continue;
             const obj2 = item.object;
             const filename = obj2.get("filename") orelse continue;
@@ -461,11 +453,9 @@ pub const JobQueueCtx = struct {
             // cannot address. Non-finite time_added has no JSON form and
             // would poison time_in_queue; fall back to 0 like a missing one.
             if (filename.string.len == 0 or job_id.string.len == 0) continue;
-            var duplicate = false;
-            for (self.jobs.items) |existing| if (std.mem.eql(u8, existing.job_id, job_id.string)) {
-                duplicate = true;
-                break;
-            };
+            const duplicate = for (self.jobs.items) |existing| {
+                if (std.mem.eql(u8, existing.job_id, job_id.string)) break true;
+            } else false;
             if (duplicate) continue;
             const time_added_raw = switch (obj2.get("time_added") orelse .null) {
                 .float => |f| f,
@@ -477,29 +467,16 @@ pub const JobQueueCtx = struct {
             errdefer self.gpa.free(owned_filename);
             const owned_id = try self.gpa.dupe(u8, job_id.string);
             errdefer self.gpa.free(owned_id);
-            // Seed the dedup ledger so a client retry after a restart does
-            // not re-enqueue a job restored from the persisted queue.
-            // Server-generated ids are harmless ledger entries (bounded).
-            // Runs before jobs.append (still the last fallible op in this
-            // iteration) in its own block: after the append, a failure here
-            // would fire the errdefers above on strings the job already owns.
-            {
-                const owned_key = try self.gpa.dupe(u8, job_id.string);
-                errdefer self.gpa.free(owned_key);
-                try self.post_keys.append(self.gpa, owned_key);
-                if (self.post_keys.items.len > max_post_keys) {
-                    const excess = self.post_keys.items.len - max_post_keys;
-                    for (self.post_keys.items[0..excess]) |old_key| self.gpa.free(old_key);
-                    std.mem.copyForwards([]const u8, self.post_keys.items[0..max_post_keys], self.post_keys.items[excess..]);
-                    self.post_keys.shrinkRetainingCapacity(max_post_keys);
-                }
-            }
             try self.jobs.append(self.gpa, .{
                 .filename = owned_filename,
                 .job_id = owned_id,
                 .time_added = time_added,
             });
         }
+        // A client retry after a restart must not queue a restored job again.
+        const newest = self.jobs.items[self.jobs.items.len -| max_post_keys..];
+        try self.post_keys.ensureTotalCapacity(self.gpa, newest.len);
+        for (newest) |job| self.post_keys.appendAssumeCapacity(try self.gpa.dupe(u8, job.job_id));
     }
 };
 
@@ -566,13 +543,6 @@ fn genJobId(io: std.Io, alloc: std.mem.Allocator, seq: u32) ![]u8 {
 
 // --- Helpers ---
 
-fn buildQueueObj(alloc: std.mem.Allocator, jobs_arr: std.json.Value, state: []const u8) !std.json.Value {
-    var obj: std.json.ObjectMap = .empty;
-    try obj.put(alloc, "queued_jobs", jobs_arr);
-    try obj.put(alloc, "queue_state", .{ .string = state });
-    return .{ .object = obj };
-}
-
 /// The queued jobs as clients see them. Caller holds the jobs lock.
 fn queueJson(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Array {
     const now = clock.wallSeconds(c.clock_io);
@@ -585,7 +555,14 @@ fn queueJson(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Array {
 fn buildResponse(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Value {
     c.lockJobs();
     defer c.unlockJobs();
-    return buildQueueObj(alloc, .{ .array = try queueJson(c, alloc) }, c.queue_state);
+    return buildResponseLocked(c, alloc);
+}
+
+fn buildResponseLocked(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Value {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "queued_jobs", .{ .array = try queueJson(c, alloc) });
+    try obj.put(alloc, "queue_state", .{ .string = c.queue_state });
+    return .{ .object = obj };
 }
 
 /// Send `notify_job_queue_changed`. No-op without io.
@@ -645,13 +622,9 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
         // index, so the bounded post_keys ledger suppresses the replay.
         // job_ids in-body takes precedence when present.
         if (op_key.len != 0) {
-            var derived: std.ArrayList([]const u8) = .empty;
-            defer derived.deinit(alloc);
-            try derived.ensureTotalCapacity(alloc, files.len);
-            for (files, 0..) |file, idx| {
-                derived.appendAssumeCapacity(try alloc.print("{s}:{d}:{s}", .{ op_key, idx, file }));
-            }
-            client_ids = derived.toOwnedSlice(alloc) catch return error.OutOfMemory;
+            const derived = try alloc.alloc([]const u8, files.len);
+            for (derived, files, 0..) |*id, file, i| id.* = try alloc.print("{s}:{d}:{s}", .{ op_key, i, file });
+            client_ids = derived;
             keyed_request = files.len != 0;
         }
     }
@@ -740,54 +713,29 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
 
-    // Nothing to delete: no write and, as in Moonraker, no notification.
-    const empty = blk: {
+    const job_ids: []const []const u8 = if (all) &.{} else (try webreq.optionalList(alloc, params, "job_ids")) orelse &.{};
+    // One scan of the queue, however many of its jobs the request names.
+    var wanted: std.StringHashMapUnmanaged(void) = .empty;
+    defer wanted.deinit(alloc);
+    for (job_ids) |id| try wanted.put(alloc, id, {});
+    {
         c.lockJobs();
         defer c.unlockJobs();
-        break :blk c.jobs.items.len == 0;
-    };
-    if (empty) return buildResponse(c, alloc);
-
-    if (all) {
-        {
-            c.lockJobs();
-            defer c.unlockJobs();
-            for (c.jobs.items) |*j| j.deinit(c.gpa);
-            c.jobs.clearRetainingCapacity();
-        }
-        c.saveToStore(alloc);
-        emitQueueChanged(c, alloc, "jobs_removed", true);
-    } else {
-        const job_ids = (try webreq.optionalList(alloc, params, "job_ids")) orelse &.{};
-        if (job_ids.len == 0) {
-            // Nothing deleted — return current state without notification
-            return buildResponse(c, alloc);
-        }
-        {
-            // Hash the requested ids once: queue can hold 8192 jobs and a
-            // delete can name many, so the former jobs×ids scan plus an
-            // orderedRemove per hit was O(jobs×ids + jobs²) under the lock.
-            var wanted: std.StringHashMapUnmanaged(void) = .empty;
-            defer wanted.deinit(c.gpa);
-            try wanted.ensureTotalCapacity(c.gpa, @intCast(job_ids.len));
-            for (job_ids) |id| if (!wanted.contains(id)) wanted.putAssumeCapacityNoClobber(id, {});
-            c.lockJobs();
-            defer c.unlockJobs();
-            var w: usize = 0;
-            for (c.jobs.items) |*job| {
-                if (wanted.contains(job.job_id)) {
-                    job.deinit(c.gpa);
-                } else {
-                    c.jobs.items[w] = job.*;
-                    w += 1;
-                }
+        // Nothing to delete: no write and, as in Moonraker, no notification.
+        if (c.jobs.items.len == 0 or (!all and job_ids.len == 0)) return buildResponseLocked(c, alloc);
+        var kept: usize = 0;
+        for (c.jobs.items) |*job| {
+            if (all or wanted.contains(job.job_id)) {
+                job.deinit(c.gpa);
+            } else {
+                c.jobs.items[kept] = job.*;
+                kept += 1;
             }
-            c.jobs.shrinkRetainingCapacity(w);
         }
-        c.saveToStore(alloc);
-        emitQueueChanged(c, alloc, "jobs_removed", true);
+        c.jobs.shrinkRetainingCapacity(kept);
     }
-
+    c.saveToStore(alloc);
+    emitQueueChanged(c, alloc, "jobs_removed", true);
     return buildResponse(c, alloc);
 }
 
@@ -851,19 +799,10 @@ pub fn handleJump(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     {
         c.lockJobs();
         defer c.unlockJobs();
-        // Find the job, then move it to the front if not already there.
-        var found_idx: ?usize = null;
-        for (c.jobs.items, 0..) |*j, i| {
-            if (std.mem.eql(u8, j.job_id, job_id)) {
-                found_idx = i;
-                break;
-            }
-        }
-        const idx = found_idx orelse return error.InvalidParams;
-        if (idx != 0) {
-            const job = c.jobs.orderedRemove(idx);
-            c.jobs.insert(c.gpa, 0, job) catch return error.OutOfMemory;
-        }
+        const index = for (c.jobs.items, 0..) |job, i| {
+            if (std.mem.eql(u8, job.job_id, job_id)) break i;
+        } else return error.InvalidParams;
+        c.jobs.insertAssumeCapacity(0, c.jobs.orderedRemove(index));
     }
 
     c.saveToStore(alloc);
