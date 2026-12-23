@@ -107,14 +107,19 @@ pub fn validFeedName(name: []const u8) bool {
     // the same policy as authorization.validateUsername. Combining
     // marks (NFD spellings) stay allowed; no normalization is applied,
     // matching Moonraker/Python byte-exact name handling.
-    if (std.mem.findAny(u8, name, "/\\?#% \t\r\n\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") != null) return false;
-    if (!std.unicode.utf8ValidateSlice(name)) return false;
     var view = std.unicode.Utf8View.init(name) catch return false;
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
         if (unicode_case.isBidiControl(cp)) return false;
-        if (cp >= 0x80 and cp <= 0x9F) return false; // C1 controls
         if (switch (cp) {
+            // Controls and space, then URL and path structure.
+            0...' ',
+            0x7F...0x9F,
+            '/',
+            '\\',
+            '?',
+            '#',
+            '%',
             0x00AD, // soft hyphen (format)
             0x0600...0x0605,
             0x06DD,
@@ -422,37 +427,33 @@ pub const AnnouncementsCtx = struct {
                 if (err != error.FileNotFound) std.log.warn("failed to read local announcement feed '{s}' from {s}: {}", .{ name, path, err });
                 continue;
             };
-            // Inner block: `defer` at loop-body level runs only at function
-            // exit, holding one fd per feed until refreshLocalFeeds returns.
+            defer file.close(io);
+            const stat = file.stat(io) catch |err| {
+                std.log.warn("failed to stat local announcement feed '{s}' from {s}: {}", .{ name, path, err });
+                continue;
+            };
+            if (stat.kind != .file) continue;
+            const mtime = stat.mtime.nanoseconds;
+            if (mtime <= (self.local_mtimes.get(name) orelse 0)) continue;
+            var read_buf: [4096]u8 = undefined;
+            var reader = file.reader(io, &read_buf);
+            const body = reader.interface.allocRemaining(arena, .limited(max_feed_bytes)) catch |err| {
+                std.log.warn("failed to read local announcement feed '{s}' from {s}: {}", .{ name, path, err });
+                continue;
+            };
+            // rss.parse validates UTF-8 after transcoding a declared
+            // ISO-8859-1/windows-1252 body; gating on raw UTF-8 here
+            // would drop such local feeds before that boundary.
             {
-                defer file.close(io);
-                const stat = file.stat(io) catch |err| {
-                    std.log.warn("failed to stat local announcement feed '{s}' from {s}: {}", .{ name, path, err });
-                    continue;
-                };
-                if (stat.kind != .file) continue;
-                const mtime = stat.mtime.nanoseconds;
-                if (mtime <= (self.local_mtimes.get(name) orelse 0)) continue;
-                var read_buf: [4096]u8 = undefined;
-                var reader = file.reader(io, &read_buf);
-                const body = reader.interface.allocRemaining(arena, .limited(max_feed_bytes)) catch |err| {
-                    std.log.warn("failed to read local announcement feed '{s}' from {s}: {}", .{ name, path, err });
-                    continue;
-                };
-                // rss.parse validates UTF-8 after transcoding a declared
-                // ISO-8859-1/windows-1252 body; gating on raw UTF-8 here
-                // would drop such local feeds before that boundary.
-                {
-                    const key = try self.gpa.dupe(u8, name);
-                    errdefer self.gpa.free(key);
-                    if (try self.local_mtimes.fetchPut(self.gpa, key, mtime)) |_| self.gpa.free(key);
-                }
-                if (index == null) index = try EntryIndex.load(self, arena);
-                changed = (self.applyFeed(arena, &index.?, name, body) catch |err| blk: {
-                    std.log.warn("failed to apply announcement feed '{s}': {}", .{ name, err });
-                    break :blk false;
-                }) or changed;
+                const key = try self.gpa.dupe(u8, name);
+                errdefer self.gpa.free(key);
+                if (try self.local_mtimes.fetchPut(self.gpa, key, mtime)) |_| self.gpa.free(key);
             }
+            if (index == null) index = try EntryIndex.load(self, arena);
+            changed = (self.applyFeed(arena, &index.?, name, body) catch |err| blk: {
+                std.log.warn("failed to apply announcement feed '{s}': {}", .{ name, err });
+                break :blk false;
+            }) or changed;
         }
         return changed;
     }
