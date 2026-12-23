@@ -55,6 +55,7 @@ const config_helper = @import("../config/confighelper.zig");
 const DataStore = @import("../store/datastore.zig").DataStore;
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
 const process = @import("../util/process.zig");
+const turn = @import("../server/turn.zig");
 const net_update = @import("update_net.zig");
 const http_get = @import("http_get.zig");
 
@@ -78,6 +79,9 @@ fn localHour(seconds: i64) !i64 {
 
 // --- Context ---
 
+/// `UpdateCtx.updating` during a full update.
+const full_update = "full";
+
 pub const UpdateCtx = struct {
     compatibility: @import("../compat.zig").Profile = .moonraker,
     clock_io: std.Io,
@@ -100,6 +104,12 @@ pub const UpdateCtx = struct {
     status_mutex: std.Io.Mutex = .init,
     /// Tracks whether an update or recovery is currently in progress.
     busy: std.atomic.Value(bool) = .init(false),
+    /// Guards the two fields below, and `busy` while an operation ends.
+    queue_mutex: std.Io.Mutex = .init,
+    /// Operations that wait for the running one, first come first served.
+    waiting: std.DoublyLinkedList = .{},
+    /// What a running update works on: a source name, "full" or "".
+    updating: []const u8 = "",
     /// Startup environment without inherited Git repository/config overrides.
     /// Owned by this context and immutable once request workers start.
     git_environment: ?std.process.Environ.Map = null,
@@ -254,16 +264,85 @@ pub const UpdateCtx = struct {
     pub fn beginMutation(self: *UpdateCtx) !void {
         if (self.isPrinting()) return error.UpdateRefusedPrinting;
         if (self.busy.swap(true, .acq_rel)) return error.UpdateBusy;
+        self.clearFailure();
+    }
+
+    const Waiter = struct {
+        node: std.DoublyLinkedList.Node = .{},
+        updating: []const u8,
+        ready: std.Io.Event = .unset,
+    };
+
+    /// Like `beginMutation`, but wait for the running operation to end. The next
+    /// request of the connection starts once this one has its place. `updating`
+    /// must outlive the operation.
+    fn queueMutation(self: *UpdateCtx, updating: []const u8) !void {
+        if (self.isPrinting()) return error.UpdateRefusedPrinting;
+        const io = self.clock_io;
+        var waiter: Waiter = .{ .updating = updating };
+        const waits = waits: {
+            self.queue_mutex.lockUncancelable(io);
+            defer self.queue_mutex.unlock(io);
+            if (!self.busy.swap(true, .acq_rel)) {
+                self.updating = updating;
+                break :waits false;
+            }
+            self.waiting.append(&waiter.node);
+            break :waits true;
+        };
+        turn.pass();
+        if (waits) {
+            waiter.ready.wait(io) catch |err| {
+                self.leaveQueue(&waiter);
+                // The session must end too, not start its next request.
+                io.recancel();
+                return err;
+            };
+            if (self.isPrinting()) {
+                self.endMutation();
+                return error.UpdateRefusedPrinting;
+            }
+        }
+        self.clearFailure();
+    }
+
+    /// Give up a place in the queue, or the operation if it was granted already.
+    fn leaveQueue(self: *UpdateCtx, waiter: *Waiter) void {
+        {
+            self.queue_mutex.lockUncancelable(self.clock_io);
+            defer self.queue_mutex.unlock(self.clock_io);
+            if (!waiter.ready.isSet()) return self.waiting.remove(&waiter.node);
+        }
+        self.endMutation();
+    }
+
+    /// Whether an update of `name` or a full update runs.
+    fn isUpdating(self: *UpdateCtx, name: []const u8) bool {
+        self.queue_mutex.lockUncancelable(self.clock_io);
+        defer self.queue_mutex.unlock(self.clock_io);
+        return std.mem.eql(u8, self.updating, name) or std.mem.eql(u8, self.updating, full_update);
+    }
+
+    fn clearFailure(self: *UpdateCtx) void {
         self.failure_mutex.lockUncancelable(self.clock_io);
         defer self.failure_mutex.unlock(self.clock_io);
         if (self.git_failure) |bytes| self.gpa.free(bytes);
         self.git_failure = null;
     }
 
-    /// End what `beginMutation` started. The kept status is out of date now.
+    /// End what `beginMutation` or `queueMutation` started, and let the next
+    /// waiting operation start. The kept status is out of date now.
     pub fn endMutation(self: *UpdateCtx) void {
         self.keepStatus(null);
-        self.busy.store(false, .release);
+        self.queue_mutex.lockUncancelable(self.clock_io);
+        defer self.queue_mutex.unlock(self.clock_io);
+        const node = self.waiting.popFirst() orelse {
+            self.updating = "";
+            return self.busy.store(false, .release);
+        };
+        const next: *Waiter = @alignCast(@fieldParentPtr("node", node));
+        self.updating = next.updating;
+        next.ready.set(self.clock_io);
     }
 
     /// Replace the kept status text. Takes ownership of `text`.
@@ -1152,9 +1231,13 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
     if (ctx.busy.load(.acquire) or ctx.isPrinting()) return error.UpdateBusy;
     const cached_own = if (automatic and ctx.store != null) try ctx.store.?.getNamespace(alloc, "update_manager") else .null;
     const payload = blk: {
-        try ctx.commands.lock(ctx.clock_io);
+        if (!ctx.commands.tryLock()) {
+            turn.pass();
+            try ctx.commands.lock(ctx.clock_io);
+        }
         defer ctx.commands.unlock(ctx.clock_io);
         if (ctx.busy.load(.acquire) or ctx.isPrinting()) return error.UpdateBusy;
+        turn.pass();
         for (ctx.sources) |src| {
             if (name) |n| if (!std.mem.eql(u8, src.name, n)) continue;
             if (automatic and skipAutomaticRefresh(ctx, src.name, cached_own)) continue;
@@ -1195,9 +1278,10 @@ fn notifyLine(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8, proc_i
 fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerror!std.json.Value {
     if (ctx.isPrinting()) return error.UpdateRefusedPrinting;
     const src = ctx.findSource(app) orelse return error.NotFound;
+    if (ctx.isUpdating(app)) return error.UpdateBusy;
     if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     const proc_id = nextProcId(ctx);
-    try ctx.beginMutation();
+    try ctx.queueMutation(src.name);
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Updating {s}...", .{app});
@@ -1564,7 +1648,7 @@ fn runFullUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator) anyerror!std.json.Va
         if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     }
     const proc_id = nextProcId(ctx);
-    try ctx.beginMutation();
+    try ctx.queueMutation(full_update);
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, "full", proc_id, false, "Preparing full software update...", .{});
@@ -1605,7 +1689,7 @@ pub fn handleRecover(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     if (!src.isGit() and !net) return error.InvalidParams;
 
     const proc_id = nextProcId(ctx);
-    try ctx.beginMutation();
+    try ctx.queueMutation("");
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Recovering {s}...", .{app});
@@ -1685,7 +1769,7 @@ pub fn handleRollback(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     if (src.type == .system) return error.InvalidParams;
 
     const proc_id = nextProcId(ctx);
-    try ctx.beginMutation();
+    try ctx.queueMutation("");
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Rolling Back {s}...", .{app});
@@ -1747,15 +1831,15 @@ pub fn registerUpdateManager(reg: *Registry, ctx: *UpdateCtx) !void {
 
     // Command state has its own mutex; subprocess waits never hold Core.
     try reg.registerEndpoint(.{ .path = "/machine/update/status", .methods = &.{.GET}, .off_core = true }, c, handleStatus);
-    try reg.registerEndpoint(.{ .path = "/machine/update/refresh", .methods = &.{.POST}, .off_core = true }, c, handleRefresh);
-    try reg.registerEndpoint(.{ .path = "/machine/update/upgrade", .methods = &.{.POST}, .off_core = true }, c, handleUpdateClient);
-    try reg.registerEndpoint(.{ .path = "/machine/update/full", .methods = &.{.POST}, .off_core = true }, c, handleFull);
-    try reg.registerEndpoint(.{ .path = "/machine/update/moonraker", .methods = &.{.POST}, .off_core = true }, c, handleUpdateMoonraker);
-    try reg.registerEndpoint(.{ .path = "/machine/update/klipper", .methods = &.{.POST}, .off_core = true }, c, handleUpdateKlipper);
-    try reg.registerEndpoint(.{ .path = "/machine/update/system", .methods = &.{.POST}, .off_core = true }, c, handleUpdateSystem);
-    try reg.registerEndpoint(.{ .path = "/machine/update/client", .methods = &.{.POST}, .off_core = true }, c, handleUpdateClient);
-    try reg.registerEndpoint(.{ .path = "/machine/update/recover", .methods = &.{.POST}, .off_core = true }, c, handleRecover);
-    try reg.registerEndpoint(.{ .path = "/machine/update/rollback", .methods = &.{.POST}, .off_core = true }, c, handleRollback);
+    try reg.registerEndpoint(.{ .path = "/machine/update/refresh", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleRefresh);
+    try reg.registerEndpoint(.{ .path = "/machine/update/upgrade", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleUpdateClient);
+    try reg.registerEndpoint(.{ .path = "/machine/update/full", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleFull);
+    try reg.registerEndpoint(.{ .path = "/machine/update/moonraker", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleUpdateMoonraker);
+    try reg.registerEndpoint(.{ .path = "/machine/update/klipper", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleUpdateKlipper);
+    try reg.registerEndpoint(.{ .path = "/machine/update/system", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleUpdateSystem);
+    try reg.registerEndpoint(.{ .path = "/machine/update/client", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleUpdateClient);
+    try reg.registerEndpoint(.{ .path = "/machine/update/recover", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleRecover);
+    try reg.registerEndpoint(.{ .path = "/machine/update/rollback", .methods = &.{.POST}, .off_core = true, .brief = true }, c, handleRollback);
 }
 
 // ===========================================================================
@@ -3757,6 +3841,149 @@ test "fuzz service restart callbacks propagate failures without a command lock" 
             if (runner.fail) {
                 try testing.expectError(error.ServiceFailed, restartServices(&ctx, testing.allocator, source));
             } else try restartServices(&ctx, testing.allocator, source);
+        }
+    }.check, .{});
+}
+
+/// Runs one queued operation and appends its name to `log`.
+const QueuedOperation = struct {
+    ctx: *UpdateCtx,
+    name: []const u8,
+    log: *std.ArrayList(u8),
+    /// The operation ends when this is set. Null ends it at once.
+    end: ?*std.Io.Event = null,
+
+    fn run(self: QueuedOperation) !void {
+        try self.ctx.queueMutation(self.name);
+        defer self.ctx.endMutation();
+        // `queueMutation` runs one operation at a time, so the log needs no lock.
+        self.log.appendSliceAssumeCapacity(self.name);
+        if (self.end) |end| end.waitUncancelable(testing.io);
+    }
+
+    fn waitQueued(ctx: *UpdateCtx, count: usize) !void {
+        const deadline: std.Io.Clock.Timestamp = .fromNow(testing.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+        while (true) {
+            {
+                ctx.queue_mutex.lockUncancelable(testing.io);
+                defer ctx.queue_mutex.unlock(testing.io);
+                if (ctx.busy.load(.acquire) and ctx.waiting.len() == count) return;
+            }
+            try testing.expect(deadline.compare(.gt, .now(testing.io, .awake)));
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+test "updates wait for the running one in the order sent" {
+    var ctx = testCtx();
+    defer ctx.deinit();
+    var storage: [8]u8 = undefined;
+    var log: std.ArrayList(u8) = .initBuffer(&storage);
+    var end: std.Io.Event = .unset;
+    var a = try testing.io.concurrent(QueuedOperation.run, .{.{ .ctx = &ctx, .name = "a", .log = &log, .end = &end }});
+    defer a.cancel(testing.io) catch {};
+    defer end.set(testing.io);
+    try QueuedOperation.waitQueued(&ctx, 0);
+    // As in Moonraker, a second update of the same item is refused.
+    try testing.expect(ctx.isUpdating("a"));
+    try testing.expect(!ctx.isUpdating("b"));
+    var b = try testing.io.concurrent(QueuedOperation.run, .{.{ .ctx = &ctx, .name = "b", .log = &log }});
+    defer b.cancel(testing.io) catch {};
+    try QueuedOperation.waitQueued(&ctx, 1);
+    var c = try testing.io.concurrent(QueuedOperation.run, .{.{ .ctx = &ctx, .name = "c", .log = &log }});
+    defer c.cancel(testing.io) catch {};
+    try QueuedOperation.waitQueued(&ctx, 2);
+    var d = try testing.io.concurrent(QueuedOperation.run, .{.{ .ctx = &ctx, .name = "d", .log = &log }});
+    defer d.cancel(testing.io) catch {};
+    try QueuedOperation.waitQueued(&ctx, 3);
+    try testing.expectError(error.Canceled, c.cancel(testing.io));
+    end.set(testing.io);
+    try a.await(testing.io);
+    try b.await(testing.io);
+    try d.await(testing.io);
+    try testing.expectEqualStrings("abd", log.items);
+    try testing.expect(!ctx.busy.load(.acquire));
+    try testing.expect(!ctx.isUpdating("d"));
+}
+
+test "a queued update passes the turn and is refused once a print runs" {
+    const Next = struct {
+        turn: turn.Turn = .{ .pass = pass },
+        ctx: *UpdateCtx,
+        printing: bool = false,
+        passed: usize = 0,
+        fn pass(held: *turn.Turn) void {
+            const self: *@This() = @fieldParentPtr("turn", held);
+            self.passed += 1;
+            // The next request finds this one started or in the queue.
+            std.debug.assert(self.ctx.busy.load(.acquire));
+            if (self.ctx.waiting.len() == 0) return;
+            self.printing = true;
+            self.ctx.endMutation();
+        }
+        fn isPrinting(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.printing;
+        }
+    };
+    var ctx = testCtx();
+    defer ctx.deinit();
+    var next: Next = .{ .ctx = &ctx };
+    ctx.printing_check = Next.isPrinting;
+    ctx.printing_ctx = &next;
+    turn.current = &next.turn;
+    defer turn.current = null;
+    try ctx.queueMutation("a");
+    try testing.expectEqual(1, next.passed);
+    try testing.expectError(error.UpdateRefusedPrinting, ctx.queueMutation("b"));
+    try testing.expectEqual(2, next.passed);
+    try testing.expect(!ctx.busy.load(.acquire));
+}
+
+test "an update of the item that is updating is refused" {
+    var ctx = testCtx();
+    defer ctx.deinit();
+    const name = ctx.sources[0].name;
+    for ([_][]const u8{ name, full_update }) |updating| {
+        try ctx.queueMutation(updating);
+        defer ctx.endMutation();
+        try testing.expectError(error.UpdateBusy, runUpdate(&ctx, testing.allocator, name));
+    }
+}
+
+test "every update request keeps the turn until it has its place" {
+    var dispatcher = @import("../jsonrpc.zig").Dispatcher.init(testing.allocator);
+    defer dispatcher.deinit();
+    var reg = Registry.init(testing.allocator, &dispatcher);
+    defer reg.deinit();
+    var ctx = testCtx();
+    defer ctx.deinit();
+    try registerUpdateManager(&reg, &ctx);
+    var methods = dispatcher.methods.iterator();
+    while (methods.next()) |method|
+        try testing.expectEqual(!std.mem.eql(u8, method.key_ptr.*, "machine.update.status"), method.value_ptr.keeps_turn);
+}
+
+test "fuzz queued updates: one runs at a time, and each runs or leaves" {
+    try testing.fuzz({}, struct {
+        fn check(_: void, smith: *testing.Smith) !void {
+            var ctx = testCtx();
+            defer ctx.deinit();
+            var storage: [8]u8 = undefined;
+            var log: std.ArrayList(u8) = .initBuffer(&storage);
+            var futures: [storage.len]std.Io.Future(@typeInfo(@TypeOf(QueuedOperation.run)).@"fn".return_type.?) = undefined;
+            var ran: usize = 0;
+            {
+                for (&futures) |*future| future.* = try testing.io.concurrent(QueuedOperation.run, .{.{ .ctx = &ctx, .name = "x", .log = &log }});
+                for (&futures) |*future| {
+                    const result = if (smith.value(bool)) future.cancel(testing.io) else future.await(testing.io);
+                    if (result) ran += 1 else |err| try testing.expectEqual(error.Canceled, err);
+                }
+            }
+            try testing.expectEqual(ran, log.items.len);
+            try testing.expect(!ctx.busy.load(.acquire));
+            try testing.expectEqual(null, ctx.waiting.first);
         }
     }.check, .{});
 }
