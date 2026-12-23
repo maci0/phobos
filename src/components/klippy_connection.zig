@@ -40,6 +40,9 @@ const read_buffer_size = 64 * 1024;
 const Subscriber = struct {
     /// The client that receives the response itself, or null for phobos.
     connection_id: ?u64 = null,
+    /// The subscription. `call` copies only this part of the response, which
+    /// covers every client. Phobos reads its own values from the published status.
+    objects: std.json.ObjectMap = .empty,
 };
 
 /// One in-flight request awaiting its response. The persistent reader routes
@@ -1120,6 +1123,9 @@ pub const KlippyCtx = struct {
                 const message = klippyErrorMessage(response.value);
                 return if (try jsonrpc.setErrorReply(alloc, options.client, .bad_request, message)) error.UpstreamRequestFailed else error.KlippyRequestFailed;
             }
+            if (options.subscriber) |from| if (result.? == .object) if (result.?.object.getPtr("status")) |status| {
+                status.* = try connections.filterStatus(response.arena.allocator(), from.objects, status.*, true);
+            };
             return if (isFalsy(result.?)) .{ .string = "ok" } else jv.deepCopy(alloc, result.?);
         }
         return if (waiter.failed) error.KlippyConnectionLost else error.OutOfMemory;
@@ -1258,11 +1264,7 @@ pub const KlippyCtx = struct {
         errdefer self.bus.conns.clearSubscriptions(io, conn);
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
-        var result = try self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .subscriber = .{ .connection_id = conn.id } }, alloc);
-        if (result == .object) if (result.object.getPtr("status")) |status| {
-            status.* = try connections.filterStatus(alloc, objects.object, status.*, true);
-        };
-        return result;
+        return self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .subscriber = .{ .connection_id = conn.id, .objects = objects.object } }, alloc);
     }
 
     /// Resubscribe after an internal component adds objects. Caller is off Core.
