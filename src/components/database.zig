@@ -567,21 +567,6 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     return .{ .object = obj };
 }
 
-/// Delete oldest backups beyond `max_backups` (newest kept). Best-effort:
-/// a failed prune never fails the backup that just succeeded, but the
-/// just-written file is always retained. Ordering is by file mtime, then
-/// name: default timestamped names sort chronologically, and the name
-/// tiebreak makes same-second bursts deterministic; explicitly named
-/// backups still bound total count. A crash-interrupted `<name>.tmp`
-/// staging file is past its publish/abort window once the fresh backup
-/// exists, so the prune reclaims it too (a later backup for the same
-/// name would overwrite it anyway; see backupDatabase).
-/// `retain` names the just-written backup and `protect` names the backup a
-/// pending restore is about to read: neither is ever pruned, even when its
-/// mtime ties with (or the filesystem reports it older than) seeded files
-/// created moments earlier — mtime alone cannot guarantee that. Without
-/// `protect`, pruning the pre-restore snapshot could delete the oldest
-/// backup — often the very one being restored.
 /// Reported to the caller as `pruned_backups` and logged: pruning is
 /// the only path that deletes restore points without an explicit
 /// delete request, so a success response that hides it leaves a
@@ -598,6 +583,21 @@ fn putPruned(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, outcome: PruneO
     if (outcome.failed.len != 0) try obj.put(alloc, "prune_failed", .{ .string = outcome.failed });
 }
 
+/// Delete oldest backups beyond `max_backups` (newest kept). Best-effort:
+/// a failed prune never fails the backup that just succeeded, but the
+/// just-written file is always retained. Ordering is by file mtime, then
+/// name: default timestamped names sort chronologically, and the name
+/// tiebreak makes same-second bursts deterministic; explicitly named
+/// backups still bound total count. A crash-interrupted `<name>.tmp`
+/// staging file is past its publish/abort window once the fresh backup
+/// exists, so the prune reclaims it too (a later backup for the same
+/// name would overwrite it anyway; see backupDatabase).
+/// `retain` names the just-written backup and `protect` names the backup a
+/// pending restore is about to read: neither is ever pruned, even when its
+/// mtime ties with (or the filesystem reports it older than) seeded files
+/// created moments earlier — mtime alone cannot guarantee that. Without
+/// `protect`, pruning the pre-restore snapshot could delete the oldest
+/// backup — often the very one being restored.
 /// `alloc` is the request arena; the outcome borrows from it.
 fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: []const u8, protect: ?[]const u8) PruneOutcome {
     const io = c.io orelse return .{};
