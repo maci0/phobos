@@ -1195,7 +1195,7 @@ const GenericRequest = struct {
             return self.marker(alloc);
         }
         if (std.mem.eql(u8, name, "http_request.last_response")) return if (self.sent) self.marker(alloc) else .null;
-        if (std.mem.eql(u8, name, "response.json")) return std.json.parseFromSliceLeaky(std.json.Value, alloc, self.response.body, .{}) catch error.EvalError;
+        if (std.mem.eql(u8, name, "response.json")) return templates.parseJson(alloc, self.response.body);
         if (std.mem.eql(u8, name, "response.text")) return .{ .string = self.response.body };
         if (std.mem.eql(u8, name, "response.has_error")) return .{ .bool = self.response_error != null };
         if (std.mem.eql(u8, name, "response.raise_for_status")) {

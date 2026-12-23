@@ -971,32 +971,23 @@ const Parser = struct {
         while (self.digitAt(self.pos) or (self.digitAt(self.pos + 1) and self.src[self.pos] == '_')) self.pos += 1;
     }
 
-    /// Arguments of a call; the cursor is at its '('.
+    /// Arguments of a call; the cursor is at its '('. A trailing comma is allowed.
     fn parseArgs(self: *Parser, args: *[max_call_args]Value, kwargs: *std.json.ObjectMap) RenderError!usize {
         self.pos += 1; // '('
         var n: usize = 0;
-        if (self.peek() != ')') {
-            while (true) {
-                const start = self.pos;
-                const key = self.parseIdent() catch "";
-                const keyword = self.peek() == '=' and (self.pos + 1 >= self.src.len or self.src[self.pos + 1] != '=');
-                if (keyword) {
-                    self.pos += 1;
-                    try kwargs.put(self.ctx.arena, key, try self.parseExpr());
-                } else {
-                    self.pos = start;
-                    if (n >= args.len) return error.ParseError;
-                    args[n] = try self.parseExpr();
-                    n += 1;
-                }
-                const sep = self.peek() orelse return error.ParseError;
-                if (sep == ',') {
-                    self.pos += 1;
-                    continue;
-                }
-                if (sep == ')') break;
-                return error.ParseError;
+        while (self.peek() != ')') {
+            const start = self.pos;
+            const key = self.parseIdent() catch "";
+            if (key.len != 0 and self.peek() == '=' and !std.mem.startsWith(u8, self.src[self.pos..], "==")) {
+                self.pos += 1;
+                try kwargs.put(self.ctx.arena, key, try self.parseExpr());
+            } else {
+                self.pos = start;
+                if (n >= args.len) return error.ParseError;
+                args[n] = try self.parseExpr();
+                n += 1;
             }
+            try self.endItem(')');
         }
         self.pos += 1; // ')'
         return n;
@@ -1203,7 +1194,7 @@ fn applyFilter(arena: std.mem.Allocator, filter: Filter, v: Value, args: FilterA
                 .string => |str| str,
                 else => return error.EvalError,
             };
-            return std.json.parseFromSliceLeaky(Value, arena, s, .{}) catch return error.EvalError;
+            return parseJson(arena, s);
         },
         .float => {
             // A failed conversion yields the default (the argument as given, else
@@ -1400,6 +1391,12 @@ fn applyFilter(arena: std.mem.Allocator, filter: Filter, v: Value, args: FilterA
             return newArray(arena, items);
         },
     }
+}
+
+/// JSON from a device or broker. Printing recurses, so deep nesting is refused.
+pub fn parseJson(arena: std.mem.Allocator, text: []const u8) RenderError!Value {
+    const value = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return error.EvalError;
+    return if (jv.exceedsDepth(value, jv.max_value_depth)) error.EvalError else value;
 }
 
 /// Python `int(text, base)`, whose prefix (`0x`) is optional.
@@ -2781,6 +2778,24 @@ test "text and lists join and repeat but do not count as numbers" {
     try testing.expectError(error.OutOfMemory, template.renderText(testing.allocator, .empty, null));
 }
 
+test "a deeply nested payload is refused instead of overflowing the serializer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var results: std.json.ObjectMap = .empty;
+    var template = try Template.init(testing.allocator, "{ set_result(\"length\", payload|fromjson|tojson|length) }");
+    defer template.deinit();
+    inline for (.{ jv.max_value_depth, jv.max_value_depth + 1, 300 }) |depth| {
+        const payload = @as([depth]u8, @splat('[')) ++ @as([depth]u8, @splat(']'));
+        const result = template.render(arena.allocator(), &payload, &results);
+        if (depth > jv.max_value_depth) {
+            try testing.expectError(error.EvalError, result);
+        } else {
+            try result;
+            try testing.expectEqual(2 * depth, results.get("length").?.integer);
+        }
+    }
+}
+
 test "filters take keyword arguments" {
     try expectLikeJinja(&.{
         .{ "{ 2.675|round(precision=2) }{ 2.675|round(precision=2, method=\"ceil\") }{ 2.675|round(2, method=\"floor\") }{ 2.675|round(method=\"ceil\") }", "2.672.682.673.0" },
@@ -2789,6 +2804,7 @@ test "filters take keyword arguments" {
         .{ "{ \"ff\"|int(base=16) } { \"0x1F\"|int(0, 16) } { \"-0b11\"|int(0, 2) } { \"12\"|int(base=8) } { \"zz\"|int(4, 16) }", "255 31 -3 10 4" },
         .{ "{ \"a-a\"|replace(old=\"a\", new=\"b\") }{ \"a-a\"|replace(\"a\", \"b\", 1) }{ \"a-a\".replace(\"a\", \"b\", 1) }{ \"ab\"|replace(\"\", \"-\", count=2) }", "b-bb-ab-a-a-b" },
         .{ "{ \"a\"|upper() }{ xs|tojson(indent=2)|length > 0 }", "ATrue" },
+        .{ "{ 2.675|round(\n  2,\n) }{ \"a-b\"|replace(old=\"-\", new=\"\", ) }", "2.67ab" },
         .{ "{ 2.675|round(nope=1) }", "ERROR" },
         .{ "{ 2.675|round(2, precision=1) }", "ERROR" },
         .{ "{ \"a\"|upper(1) }", "ERROR" },
@@ -2832,10 +2848,12 @@ test "whitespace control and raw blocks match Jinja" {
 
 test "a syntax error anywhere fails when the template is loaded" {
     for ([_][]const u8{
-        "{ 1 + }",                      "{ (1 }",                           "{ xs[0:1] }",                   "{% set x = 1 + %}", "{% if 1 + %}{% endif %}",      "{% if 0 %}{% elif ( %}{% endif %}",
-        "{% for x in ( %}{% endfor %}", "{% for x in xs if %}{% endfor %}", "{% do %}",                      "{% do 1 1 %}",      "{% if 0 %}{ 1 1 }{% endif %}", "{ 1, 2 }",
+        "{ 1 + }",                       "{ (1 }",                           "{ xs[0:1] }",   "{% set x = 1 + %}", "{% if 1 + %}{% endif %}",      "{% if 0 %}{% elif ( %}{% endif %}",
+        "{% for x in ( %}{% endfor %}",  "{% for x in xs if %}{% endfor %}", "{% do %}",      "{% do 1 1 %}",      "{% if 0 %}{ 1 1 }{% endif %}", "{ 1, 2 }",
+        "{ 2|round(,) }",                "{ 2|round(1,,) }",                 "{ 2|round(1 }", "{ 2|round(=1) }",
         // Tags Jinja does not know, or this subset does not.
-        "{% xs %}",                     "{% break %}",                      "{% with y = 1 %}{% endwith %}",
+          "{% xs %}",                     "{% break %}",
+        "{% with y = 1 %}{% endwith %}",
     }) |source| {
         errdefer std.debug.print("template: {s}\n", .{source});
         try testing.expectError(error.ParseError, Template.init(testing.allocator, source));
