@@ -1890,6 +1890,37 @@ test "handleDeleteJob: all=true clears all jobs" {
     try testing.expectEqual(@as(usize, 2), dj.items.len);
 }
 
+test "handleDeleteJob: deleting jobs sends no notification" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    for ([_][]const u8{ "000001", "000002" }) |uid|
+        try insertJob(&mem, a, uid, "{\"filename\":\"a.gcode\",\"status\":\"completed\"}");
+    var core = NullCore.init();
+    var conns = NullConns.init(a, &core);
+    defer conns.deinit(testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    const Counter = struct {
+        frames: usize = 0,
+        fn write(raw: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.frames += 1;
+        }
+    };
+    var counter: Counter = .{};
+    conns.attachWriter(testing.io, try conns.add(testing.io, false), &counter, Counter.write);
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = testing.io, .current_job_id = null, .job_user = "" };
+    emitHistoryChanged(&ctx, a, "added", .null);
+    try testing.expectEqual(@as(usize, 1), counter.frames);
+    for ([_][]const u8{ "{\"uid\":\"000001\"}", "{\"all\":true}" }) |text| {
+        const result = try handleDeleteJob(&ctx, try mkParams(a, text), a);
+        try testing.expectEqual(@as(usize, 1), result.object.get("deleted_jobs").?.array.items.len);
+    }
+    try testing.expectEqual(@as(usize, 1), counter.frames);
+}
+
 test "handleTotals: returns base totals when none stored" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
