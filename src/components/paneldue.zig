@@ -589,9 +589,7 @@ pub const PanelDue = struct {
     fn metadata(self: *PanelDue, a: Allocator, raw: []const u8) !Value {
         var path = std.mem.trimStart(u8, raw, "/");
         if (std.mem.startsWith(u8, path, "gcodes/")) path = path[7..];
-        var params: std.json.ObjectMap = .empty;
-        try params.put(a, "filename", .{ .string = path });
-        return Files.handleMetadata(@ptrCast(self.files.?), .{ .object = params }, a);
+        return Files.fileMetadata(self.files.?, a, path);
     }
 
     fn fileResponse(self: *PanelDue, a: Allocator, args: []const []const u8) !void {

@@ -57,7 +57,8 @@ files, matching the pinned Moonraker version. Excluded paths and `.git` are
 omitted; canonical file aliases deduplicate. Escaping links are rejected for
 explicit selections and omitted while listing a selected directory.
 
-Archives run outside Core and serialize independently. The source list is
+Listings, metadata parsing, copies and archives run outside Core. Moves, copies
+and archives run one at a time. The source list is
 bounded to 4096 files, 1 MiB of retained paths and 65536 examined directory
 entries; ZIP64 extents are rejected. Failed requests preserve an existing
 destination and remove the temporary file. The loaded-file guard is checked

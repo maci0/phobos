@@ -136,11 +136,12 @@ pub const FileCtx = struct {
     metadata_cache: std.StringHashMapUnmanaged(MetaEntry) = .empty,
     /// Sum of `MetaEntry.bytes` in `metadata_cache`.
     metadata_cache_bytes: usize = 0,
-    /// Guards metadata_cache. metadata runs under Core today, but lock anyway so
-    /// the cache stays correct if it ever moves off-Core. No-op when io unset.
+    /// Guards metadata_cache, which is read and filled outside Core. No-op when
+    /// io is unset.
     metadata_cache_mutex: std.Io.Mutex = .init,
-    /// Archive compression runs outside Core, one archive at a time.
-    archive_mutex: std.Io.Mutex = .init,
+    /// Serializes moves, copies and archives, which release Core while they
+    /// transfer data. Never wait for it with Core held; see `lockTransfers`.
+    transfer_mutex: std.Io.Mutex = .init,
     /// `root/relative` paths omitted from listings. Forge-X `excludes`.
     excludes: [][]const u8 = &.{},
     excludes_owned: bool = false,
@@ -334,28 +335,20 @@ pub const FileCtx = struct {
     fn cacheMetadata(self: *FileCtx, abs: []const u8, size: u64, mtime: f64, value: std.json.Value) void {
         self.lockMeta();
         defer self.unlockMeta();
-        // Build the new copy FIRST. Freeing the old entry's arena before the copy
-        // succeeded would, on a deep-copy OOM, leave a stale map entry pointing at
-        // freed memory → use-after-free on the next hit and a double-free at evict
-        // /deinit. So everything below only frees the old arena once `copy` exists.
+        // The old entry stays valid until the new copy exists.
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         const copy = jv.deepCopy(arena.allocator(), value) catch {
             arena.deinit();
             return;
         };
         const bytes = arena.queryCapacity();
-        // Replace: free the old arena only now that the new copy is in hand.
         self.evictEntry(abs);
         if (bytes > metadata_cache_max_bytes) {
             arena.deinit();
             return;
         }
-        // Evict one entry at a time until the new one fits. Clearing the
-        // whole cache here made extended listings of more than `cap` files
-        // miss every file on every listing (the fill-then-clear cycle left
-        // only a tail resident, freed by the next listing's first overflow).
-        // Entries are validated by (size, mtime) on lookup, so evicting an
-        // arbitrary resident is safe. Same count/byte bounds as before.
+        // Evict only until the new entry fits: clearing everything would make
+        // each extended listing of more than `cap` files miss every file.
         while (self.metadata_cache.count() >= metadata_cache_cap or self.metadata_cache_bytes + bytes > metadata_cache_max_bytes) {
             var it = self.metadata_cache.iterator();
             const victim_key = (it.next() orelse break).key_ptr.*;
@@ -407,6 +400,20 @@ pub const FileCtx = struct {
             if (std.mem.eql(u8, r.name, name)) return r;
         }
         return null;
+    }
+
+    /// Call `function` with Core released, for work that takes long on a large
+    /// file or directory. Call under Core. `function` must not read `roots`:
+    /// the App replaces them under Core.
+    fn outsideCore(self: *const FileCtx, io: std.Io, comptime function: anytype, args: anytype) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
+        if (self.bus) |bus| bus.core.unlock(io);
+        defer if (self.bus) |bus| bus.core.lock(io);
+        return @call(.auto, function, args);
+    }
+
+    /// Take `transfer_mutex`. Call under Core.
+    fn lockTransfers(self: *FileCtx, io: std.Io) !void {
+        return self.outsideCore(io, std.Io.Mutex.lock, .{ &self.transfer_mutex, io });
     }
 
     fn requireIo(self: *const FileCtx) error{NotReady}!std.Io {
@@ -679,15 +686,32 @@ pub const Resolved = struct {
         return result;
     }
 
+    /// A complete, synced copy that is not visible yet.
+    const StagedCopy = struct {
+        parent: Parent,
+        file: std.Io.File.Atomic,
+
+        /// Without `publish` this discards the copy.
+        fn deinit(self: *StagedCopy, io: std.Io) void {
+            self.file.deinit(io);
+            self.parent.close(io);
+        }
+
+        fn publish(self: *StagedCopy, io: std.Io) !void {
+            try self.file.replace(io);
+            try self.parent.sync(io);
+        }
+    };
+
     /// Dir.copyFile reopens its source by name; keep the checked file open here.
-    pub fn copyTo(self: Resolved, io: std.Io, alloc: std.mem.Allocator, destination: Resolved) !void {
+    fn stageCopy(self: Resolved, io: std.Io, alloc: std.mem.Allocator, destination: Resolved) !StagedCopy {
         const source = try self.openFile(io, alloc);
         defer source.close(io);
         const info = try source.stat(io);
         var p = try destination.parent(io, alloc, .{ .make_path = true });
-        defer p.close(io);
+        errdefer p.close(io);
         var output = try p.dir.createFileAtomic(io, p.name, .{ .permissions = info.permissions, .replace = true });
-        defer output.deinit(io);
+        errdefer output.deinit(io);
         var reader: std.Io.File.Reader = .initSize(source, io, &.{}, info.size);
         var buf: [4096]u8 = undefined;
         var writer = output.file.writer(io, &buf);
@@ -698,8 +722,13 @@ pub const Resolved = struct {
         try writer.flush();
         // File.Atomic.replace renames without syncing; match the upload path.
         try output.file.sync(io);
-        try output.replace(io);
-        try p.sync(io);
+        return .{ .parent = p, .file = output };
+    }
+
+    pub fn copyTo(self: Resolved, io: std.Io, alloc: std.mem.Allocator, destination: Resolved) !void {
+        var staged = try self.stageCopy(io, alloc, destination);
+        defer staged.deinit(io);
+        try staged.publish(io);
     }
 };
 
@@ -1067,7 +1096,10 @@ pub fn handleList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     const io = try ctx.requireIo();
     const root_name = ((try webreq.optional([]const u8, params, "root")) orelse "gcodes");
     const root = ctx.findRoot(root_name) orelse return error.InvalidParams;
+    return ctx.outsideCore(io, listRoot, .{ ctx, io, alloc, root });
+}
 
+fn listRoot(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, root: Root) !std.json.Value {
     var arr: std.json.Array = .init(alloc);
     const base: Resolved = .{ .root = root, .rel = "", .abs = root.path };
     var walker = RootWalker.init(io, alloc, base, .list) catch |err| switch (err) {
@@ -1075,12 +1107,12 @@ pub fn handleList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Al
         else => return err,
     };
     defer walker.deinit(io);
-    const gcodes_only = std.mem.eql(u8, root_name, "gcodes");
+    const gcodes_only = std.mem.eql(u8, root.name, "gcodes");
     while (try walker.next(io)) |entry| {
         if (entry.kind == .directory) continue;
         // get_file_list lists only gcode extensions in the gcodes root.
         if (gcodes_only and !isGcodeExt(entry.basename)) continue;
-        if (pathExcluded(ctx.excludes, root_name, entry.path)) continue;
+        if (pathExcluded(ctx.excludes, root.name, entry.path)) continue;
         const rel = try alloc.dupe(u8, entry.path);
         const stat = try entryStat(io, alloc, entry.dir, entry.basename, entry.kind, .{ .root = root, .rel = rel, .abs = "" }) orelse continue;
         if (stat.kind != .file) continue;
@@ -1135,7 +1167,10 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     const path = ((try webreq.optional([]const u8, params, "path")) orelse "gcodes");
     const extended = ((try webreq.optional(bool, params, "extended")) orelse false);
     const resolved = try resolveRequestPath(ctx, alloc, path);
+    return ctx.outsideCore(io, readDirectory, .{ ctx, io, alloc, resolved, extended });
+}
 
+fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: Resolved, extended: bool) !std.json.Value {
     var dirs: std.json.Array = .init(alloc);
     var files: std.json.Array = .init(alloc);
 
@@ -1148,7 +1183,7 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
         const child_rel = if (resolved.rel.len == 0) entry.name else try alloc.print("{s}/{s}", .{ resolved.rel, entry.name });
         if (pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
-        const child: Resolved = .{ .root = resolved.root, .rel = child_rel, .abs = "" };
+        var child: Resolved = .{ .root = resolved.root, .rel = child_rel, .abs = "" };
         const stat = try entryStat(io, alloc, dir, entry.name, kind, child) orelse continue;
         const permissions = if (std.mem.eql(u8, entry.name, ".git")) "" else if (kind == .sym_link and stat.kind == .file) "r" else resolved.root.permissions();
         var info = try buildPathInfo(alloc, stat, permissions);
@@ -1159,10 +1194,9 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
             },
             .file => {
                 if (extended and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(entry.name)) {
-                    var metadata_params: std.json.ObjectMap = .empty;
-                    try metadata_params.put(alloc, "filename", .{ .string = child_rel });
+                    child.abs = try std.Io.Dir.path.join(alloc, &.{ resolved.abs, entry.name });
                     // A file without metadata is still listed (`gcode_metadata.get(rel, {})`).
-                    if (handleMetadata(ctx_ptr, .{ .object = metadata_params }, alloc)) |metadata| {
+                    if (metadataOf(ctx, alloc, child)) |metadata| {
                         var fields = metadata.object.iterator();
                         while (fields.next()) |field| try info.object.put(alloc, field.key_ptr.*, field.value_ptr.*);
                     } else |err| switch (err) {
@@ -1316,6 +1350,8 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const src = try resolveRequestPath(ctx, alloc, source);
     const dst = try resolveRequestPath(ctx, alloc, dest);
     if (!dst.root.full_access) return error.Forbidden;
+    try ctx.lockTransfers(io);
+    defer ctx.transfer_mutex.unlock(io);
     const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
     const src_kind = try resolvedKind(io, alloc, src);
     if (src_kind == .missing) {
@@ -1373,7 +1409,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         var dp = target.parent(io, alloc, .{}) catch |err| return accessError(err);
         defer dp.close(io);
         sp.dir.rename(sp.name, dp.dir, dp.name, io) catch |err| switch (err) {
-            error.CrossDevice => moveByCopy(io, alloc, src, target, sp, dp, src_kind) catch |copy_err| return accessError(copy_err),
+            error.CrossDevice => moveByCopy(ctx, io, alloc, src, target, sp, dp, src_kind) catch |copy_err| return accessError(copy_err),
             else => return accessError(err),
         };
         // Directory entries are not durable until the directories sync;
@@ -1389,12 +1425,16 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         }
         ctx.move_replays.record(ctx.gpa, idem_key, identity, action);
     } else if (src_kind == .dir) {
-        try copyTree(io, alloc, src, target);
+        try ctx.outsideCore(io, copyTree, .{ io, alloc, src, target });
         action = "create_dir";
         ctx.copy_replays.record(ctx.gpa, idem_key, identity, action);
     } else {
+        var staged = ctx.outsideCore(io, Resolved.stageCopy, .{ src, io, alloc, target }) catch |err| return accessError(err);
+        defer staged.deinit(io);
+        // Printing may have started during the copy.
+        try ctx.checkInUse(target, false);
         action = if (try resolvedKind(io, alloc, target) == .file) "modify_file" else "create_file";
-        src.copyTo(io, alloc, target) catch |err| return accessError(err);
+        staged.publish(io) catch |err| return accessError(err);
         ctx.copy_replays.record(ctx.gpa, idem_key, identity, action);
     }
     const info = try buildNotifyInfo(io, alloc, action, target.root, target.rel, target.abs, if (is_move) .{ .root = src.root, .rel = src.rel } else null);
@@ -1403,17 +1443,23 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
 }
 
 /// Move between filesystems. The source is removed only after the whole copy
-/// succeeded; a failed directory copy is discarded.
-fn moveByCopy(io: std.Io, alloc: std.mem.Allocator, source: Resolved, target: Resolved, source_parent: Resolved.Parent, target_parent: Resolved.Parent, kind: StatKind) !void {
+/// succeeded; a failed directory copy is discarded. Call under Core, which is
+/// released during the copy.
+fn moveByCopy(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, source: Resolved, target: Resolved, source_parent: Resolved.Parent, target_parent: Resolved.Parent, kind: StatKind) !void {
     if (kind != .dir) {
-        try source.copyTo(io, alloc, target);
+        var staged = try ctx.outsideCore(io, Resolved.stageCopy, .{ source, io, alloc, target });
+        defer staged.deinit(io);
+        // Printing may have started during the copy.
+        try ctx.checkInUse(source, false);
+        try ctx.checkInUse(target, false);
+        try staged.publish(io);
         return source_parent.dir.deleteFile(io, source_parent.name);
     }
     if (try resolvedKind(io, alloc, target) != .missing) return error.InvalidParams;
-    copyTree(io, alloc, source, target) catch |err| {
-        target_parent.dir.deleteTree(io, target_parent.name) catch |cleanup| std.log.warn("partial copy {s} left behind: {s}", .{ target.rel, @errorName(cleanup) });
-        return err;
-    };
+    errdefer target_parent.dir.deleteTree(io, target_parent.name) catch |cleanup|
+        std.log.warn("partial copy {s} left behind: {s}", .{ target.rel, @errorName(cleanup) });
+    try ctx.outsideCore(io, copyTree, .{ io, alloc, source, target });
+    try ctx.checkInUse(source, true);
     try source_parent.dir.deleteTree(io, source_parent.name);
 }
 
@@ -1510,13 +1556,26 @@ pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8)
 pub fn handleMetadata(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
-    const filename = try webreq.required([]const u8, params, "filename");
+    const resolved = try resolveGcode(ctx, alloc, try webreq.required([]const u8, params, "filename"));
+    return ctx.outsideCore(io, metadataOf, .{ ctx, alloc, resolved });
+}
 
+/// The metadata of `filename` under the gcodes root. Core stays held.
+pub fn fileMetadata(ctx: *FileCtx, alloc: std.mem.Allocator, filename: []const u8) !std.json.Value {
+    return metadataOf(ctx, alloc, try resolveGcode(ctx, alloc, filename));
+}
+
+fn resolveGcode(ctx: *const FileCtx, alloc: std.mem.Allocator, filename: []const u8) !Resolved {
     // Moonraker keeps metadata only for gcode files under the gcodes root;
     // anything else is 404 "Metadata not available for <filename>".
     if (!isGcodeExt(filename)) return error.MetadataNotAvailable;
     const req = try alloc.print("gcodes/{s}", .{filename});
-    const resolved = try resolveRequestPath(ctx, alloc, req);
+    return resolveRequestPath(ctx, alloc, req);
+}
+
+/// The cached or newly parsed metadata of a gcode file. Needs no Core.
+fn metadataOf(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved) !std.json.Value {
+    const io = try ctx.requireIo();
     const file = resolved.openFile(io, alloc) catch |err| return switch (accessError(err)) {
         error.NotFound => error.MetadataNotAvailable,
         else => |e| e,
@@ -1526,7 +1585,7 @@ pub fn handleMetadata(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const mtime = mtimeSecs(st);
 
     // Return the cached record if the file is unchanged (size + mtime). Avoids
-    // re-reading 256 KiB + re-parsing the gcode header on every request.
+    // re-reading and re-parsing up to 512 KiB on every request.
     if (ctx.cachedMetadata(alloc, resolved.abs, st.size, mtime)) |cached| return cached;
 
     const value = try buildMetadata(io, ctx.gpa, alloc, file, st, resolved);
@@ -1735,9 +1794,12 @@ pub fn handleMetascan(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const resolved = try resolveRequestPath(ctx, alloc, req);
     if (!isGcodeExt(filename)) return error.InvalidParams;
     if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, filename);
+    return ctx.outsideCore(io, rescan, .{ ctx, io, alloc, resolved });
+}
+
+fn rescan(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: Resolved) !std.json.Value {
     const file = resolved.openFile(io, alloc) catch |err| return accessError(err);
     defer file.close(io);
-
     const st = try file.stat(io);
     const value = try buildMetadata(io, ctx.gpa, alloc, file, st, resolved);
     ctx.cacheMetadata(resolved.abs, st.size, mtimeSecs(st), value);
@@ -1796,10 +1858,7 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
     if (!destination.root.full_access or archiveReserved(snapshot.excludes, destination)) return error.Forbidden;
     if (destination.rel.len == 0) return error.InvalidParams;
     try ctx.checkInUse(destination, false);
-    const core = if (ctx.bus) |bus| bus.core else null;
-    if (core) |c| c.unlock(io);
-    defer if (core) |c| c.lock(io);
-    return createArchive(ctx, &snapshot, destination, requested, store_only, a, alloc) catch |err| switch (err) {
+    return ctx.outsideCore(io, createArchive, .{ ctx, &snapshot, destination, requested, store_only, a, alloc }) catch |err| switch (err) {
         error.ArchiveTooLarge => error.InvalidParams,
         else => accessError(err),
     };
@@ -1835,8 +1894,8 @@ const ArchiveSources = struct {
 
 fn createArchive(ctx: *FileCtx, snapshot: *const FileCtx, destination: Resolved, requested: []const []const u8, store_only: bool, scratch: std.mem.Allocator, alloc: std.mem.Allocator) !std.json.Value {
     const io = try ctx.requireIo();
-    try ctx.archive_mutex.lock(io);
-    defer ctx.archive_mutex.unlock(io);
+    try ctx.transfer_mutex.lock(io);
+    defer ctx.transfer_mutex.unlock(io);
     var sources: ArchiveSources = .{};
     defer sources.items.deinit(scratch);
     defer sources.canonical.deinit(scratch);
@@ -2001,12 +2060,10 @@ pub fn prepareUpload(ctx: *FileCtx, alloc: std.mem.Allocator, source: std.Io.Fil
 fn publishUpload(ctx: *FileCtx, alloc: std.mem.Allocator, output: *std.Io.File.Atomic, resolved: Resolved) !void {
     try ctx.replaceUpload(alloc, output, resolved);
     if (std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) {
-        var params: std.json.ObjectMap = .empty;
-        try params.put(alloc, "filename", .{ .string = resolved.rel });
         if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, resolved.rel);
         // The file is already published: a metadata failure must not report
         // the upload as failed.
-        _ = handleMetadata(ctx, .{ .object = params }, alloc) catch |err| switch (err) {
+        _ = ctx.outsideCore(try ctx.requireIo(), metadataOf, .{ ctx, alloc, resolved }) catch |err| switch (err) {
             error.Canceled => return err,
             else => std.log.warn("no metadata for upload {s}: {s}", .{ resolved.rel, @errorName(err) }),
         };
@@ -2172,6 +2229,39 @@ test "resolveRequestPath: valid path stays inside root" {
     try testing.expectEqualStrings("gcodes", r.root.name);
     try testing.expectEqualStrings("sub/file.gcode", r.rel);
     try testing.expect(std.mem.startsWith(u8, r.abs, tr.roots[0].path));
+}
+
+test "a copy waits for another transfer without holding Core" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/a.gcode", "G28\n");
+    var core = @import("../server/core.zig").Core.init();
+    var conns = @import("../server/connections.zig").Connections.init(a, &core);
+    defer conns.deinit(io);
+    var bus = NotifyBus.init(&core, &conns);
+    var c = tr.ctx();
+    c.bus = &bus;
+    defer c.deinit();
+    const params = try objParams(a, "{\"source\":\"gcodes/a.gcode\",\"dest\":\"gcodes/b.gcode\"}");
+
+    try c.transfer_mutex.lock(io);
+    var copy = try io.concurrent(struct {
+        fn run(ctx: *FileCtx, p: std.json.Value, alloc: std.mem.Allocator) anyerror!void {
+            _ = try ctx.bus.?.core.run(testing.io, handleCopy, .{ @as(*anyopaque, @ptrCast(ctx)), p, alloc });
+        }
+    }.run, .{ &c, params, a });
+    var ms: usize = 0;
+    while (c.transfer_mutex.state.load(.acquire) != .contended and ms < 10_000) : (ms += 1) try io.sleep(.fromMilliseconds(1), .awake);
+    const core_free = core.mutex.tryLock();
+    if (core_free) core.unlock(io);
+    c.transfer_mutex.unlock(io);
+    try copy.await(io);
+    try testing.expect(core_free);
+    try testing.expectEqual(StatKind.file, tr.exists("gcodes/b.gcode"));
 }
 
 test "resolveRequestPath: unknown root → InvalidParams" {
@@ -4634,8 +4724,6 @@ test "file observer: live registered roots update watches and notify clients" {
     defer ts.stop();
     const client = try ws.connect(ts, testing.allocator);
     defer client.close();
-    // Registration notifies at once; a reply proves this connection receives.
-    testing.allocator.free(try client.call(testing.allocator, "server.info", null));
     try testing.expect(ts.app.file_ctx.observer == null);
     try ts.app.file_ctx.startObserver();
     for ([_][]const u8{ "first", "replacement" }) |base| {
