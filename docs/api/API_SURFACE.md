@@ -527,10 +527,13 @@ Endpoints with `auth_required=False`: `/access/login`, `/access/refresh_jwt`,
 **CORS:** `cors_domains` config; `check_cors(origin)` matches origin against allowed
 regex domains; wildcards/trailing-slash rejected. Applied in request handlers.
 
-> **phobos:** implemented. `[authorization] cors_domains` (`*`, `*.domain`, or
-> exact origin/host); the matched `Origin` is echoed with
-> `Access-Control-Allow-Origin/-Credentials/-Methods/-Headers`, and `OPTIONS`
-> preflight is answered `204` with those headers (no auth).
+> **phobos:** implemented. `[authorization] cors_domains` takes Moonraker's
+> patterns (`*` matches any text, as in `*://app.example.com`) plus a bare host,
+> `host:port` or `*.domain` for any scheme and port; the matched `Origin` is
+> echoed with `Access-Control-Allow-Origin/-Credentials/-Methods/-Headers`, and
+> `OPTIONS` preflight is answered `204` with those headers (no auth). Patterns
+> that name no host (`*`, `*://*`) grant no credentials and never permit a
+> cross-origin POST or DELETE.
 
 Users persisted in DB namespace with `UserInfo` (username, password hash, salt, source
 `moonraker`|`ldap`, jwt_secret, jwk_id, groups; default group `admin`).

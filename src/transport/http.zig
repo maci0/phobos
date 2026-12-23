@@ -137,9 +137,8 @@ pub const Server = struct {
     /// connections relay frames to/from the live Klippy process.
     klippy_ctx: ?*klippy_connection.KlippyCtx = null,
     extensions_ctx: ?*ExtensionsCtx = null,
-    /// Allowed CORS origins from `[authorization] cors_domains`. An entry of `*`
-    /// matches any origin; `*.example.com` matches subdomains; otherwise an exact
-    /// match. A nonempty list also permits trusted Origin IPs. Empty = no CORS.
+    /// Allowed CORS origin patterns from `[authorization] cors_domains`; see
+    /// `corsOriginAllowed`. Empty = no CORS.
     cors_domains: []const []const u8 = &.{},
     /// Moonraker `[server] use_xheaders`, default true. When set, `X-Real-Ip`
     /// and `X-Forwarded-For` replace the socket peer for trusted-client checks
@@ -1263,41 +1262,83 @@ fn sendFileStreaming(io: Io, req: *std.http.Server.Request, file_request: file_m
     try bw.end();
 }
 
-/// True if `origin` is permitted by `cors_domains` (Moonraker rules): `*` allows
-/// any; `*.example.com` matches subdomains; otherwise an exact origin or host match.
-/// A nonempty list also enables the trusted-Origin-IP fallback.
+/// Host of `origin` without scheme, user info and port; an IPv6 literal keeps
+/// its brackets and port.
 fn originHost(origin: []const u8) []const u8 {
     var rest = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
     const authority_end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
     rest = rest[0..authority_end];
     if (std.mem.findScalar(u8, rest, '@')) |at| rest = rest[at + 1 ..];
-    // Strip a trailing :port for the wildcard/exact host comparisons; the
-    // full origin (with port) still matches an exact configured origin.
-    if (std.mem.findScalar(u8, rest, ']')) |close| {
-        // IPv6 literal: keep through ']'; a following ":port" is dropped
-        // by the host comparisons below only when the pattern has no port.
-        _ = close;
-    } else if (std.mem.findScalar(u8, rest, ':')) |colon| {
-        rest = rest[0..colon];
-    }
-    return rest;
+    if (std.mem.findScalar(u8, rest, ']') != null) return rest;
+    return rest[0 .. std.mem.findScalar(u8, rest, ':') orelse rest.len];
 }
 
+/// `*` matches any run of characters, every other byte itself.
+fn globMatch(pattern: []const u8, text: []const u8) bool {
+    var p: usize = 0;
+    var t: usize = 0;
+    var retry: ?struct { p: usize, t: usize } = null;
+    while (t < text.len) {
+        if (p < pattern.len and pattern[p] == '*') {
+            p += 1;
+            retry = .{ .p = p, .t = t };
+        } else if (p < pattern.len and pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if (retry) |*r| {
+            r.t += 1;
+            p = r.p;
+            t = r.t;
+        } else return false;
+    }
+    return std.mem.allEqual(u8, pattern[p..], '*');
+}
+
+/// True when `pattern` admits web hosts it does not name (`*`, `*://*`,
+/// `http://*:8080`): the probe host cannot occur in a configured pattern.
+fn corsPatternNamesNoHost(pattern: []const u8) bool {
+    const port = if (std.mem.findScalarLast(u8, pattern, ':')) |i| i + 1 else pattern.len;
+    const has_port = port < pattern.len and for (pattern[port..]) |c| {
+        if (!std.ascii.isDigit(c) and c != '*') break false;
+    } else true;
+    const base = if (has_port) pattern[0 .. port - 1] else pattern;
+    return globMatch(base, "http://\x01") or globMatch(base, "https://\x01");
+}
+
+/// Moonraker drops patterns with a wildcard after a dot of the host
+/// (`example.*`): anyone can register a matching domain.
+fn corsPatternUnsafe(pattern: []const u8) bool {
+    var after_dot = false;
+    for (pattern, 0..) |c, i| switch (c) {
+        '.' => after_dot = after_dot or i > 0,
+        ':' => after_dot = false,
+        '*' => if (after_dot) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// True if `cors_domains` permits `origin`. As in Moonraker, a pattern's `*`
+/// matches anything and the pattern covers the whole origin
+/// (`*://app.example.com`, `http://*.lan:*`). Phobos also accepts a bare host,
+/// host:port, or `*.domain` for any scheme and port. A nonempty list enables
+/// the trusted-Origin-IP fallback. `allow_wildcard` false skips patterns that
+/// name no host.
 fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     if (origin.len == 0) return false;
     const host = originHost(origin);
     // Authority with port (for host:port patterns) alongside stripped host.
-    var authority = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
-    authority = authority[0 .. std.mem.findAny(u8, authority, "/?#") orelse authority.len];
+    const after_scheme = if (std.mem.find(u8, origin, "://")) |i| origin[i + 3 ..] else origin;
+    var authority = after_scheme[0 .. std.mem.findAny(u8, after_scheme, "/?#") orelse after_scheme.len];
     if (std.mem.findScalar(u8, authority, '@')) |at| authority = authority[at + 1 ..];
+    // Browsers send scheme://authority only; anything longer could smuggle a
+    // permitted name past a wildcard.
+    const plain = authority.len == after_scheme.len;
     for (cors_domains) |d| {
-        if (std.mem.eql(u8, d, "*")) {
-            if (allow_wildcard) return true;
-            continue;
-        }
-        if (std.mem.eql(u8, d, origin)) return true;
-        if (std.mem.eql(u8, d, host) or std.mem.eql(u8, d, authority)) return true;
+        if (!allow_wildcard and corsPatternNamesNoHost(d)) continue;
+        for ([_][]const u8{ "*", origin, host, authority }) |exact| if (std.mem.eql(u8, d, exact)) return true;
         if (std.mem.startsWith(u8, d, "*.") and host.len > d.len - 1 and std.mem.endsWith(u8, host, d[1..])) return true;
+        if (plain and !corsPatternUnsafe(d) and globMatch(d, origin)) return true;
     }
     const ctx = auth orelse return false;
     return cors_domains.len != 0 and trustedOriginIP(&ctx.trusted, origin);
@@ -1354,14 +1395,12 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
             // A wildcard cors_domain must never be combined with credentialed
             // reflection: `Access-Control-Allow-Origin: <any-origin>` plus
             // `Allow-Credentials: true` lets any website read authenticated
-            // responses. With `*` configured, echo the origin but withhold
+            // responses. An origin only a wildcard admits is echoed without
             // credentials so the browser blocks credentialed reads.
-            const wildcard = for (cors_domains) |d| {
-                if (std.mem.eql(u8, d, "*")) break true;
-            } else false;
+            const credentials = corsOriginAllowed(cors_domains, o, auth, false);
             list.append(alloc, .{ .name = "Access-Control-Allow-Origin", .value = o }) catch |err|
                 std.log.warn("response header assembly failed (Access-Control-Allow-Origin): {s}", .{@errorName(err)});
-            if (!wildcard) list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch |err|
+            if (credentials) list.append(alloc, .{ .name = "Access-Control-Allow-Credentials", .value = "true" }) catch |err|
                 std.log.warn("response header assembly failed (Access-Control-Allow-Credentials): {s}", .{@errorName(err)});
             // Only verbs this server routes (RequestType) plus OPTIONS preflight;
             // advertising PUT promised a verb that always answered 405/404.
@@ -2948,6 +2987,53 @@ test "corsOriginAllowed: wildcard requires a real subdomain" {
     try std.testing.expect(!corsOriginAllowed(&wild, "https://attacker.com/.example.com", null, true));
     try std.testing.expect(corsOriginAllowed(&wild, "https://user@ui.example.com", null, true));
     try std.testing.expect(!corsOriginAllowed(&wild, "https://ui.example.com@attacker.com", null, true));
+}
+
+test "corsOriginAllowed: Moonraker's documented glob patterns" {
+    const Case = struct { pattern: []const u8, origin: []const u8, allowed: bool, guard: bool };
+    for ([_]Case{
+        .{ .pattern = "*://app.fluidd.xyz", .origin = "https://app.fluidd.xyz", .allowed = true, .guard = true },
+        .{ .pattern = "*://app.fluidd.xyz", .origin = "https://app.fluidd.xyz.evil.com", .allowed = false, .guard = false },
+        .{ .pattern = "*://app.fluidd.xyz", .origin = "http://evil.com/://app.fluidd.xyz", .allowed = false, .guard = false },
+        .{ .pattern = "*://app.fluidd.xyz", .origin = "http://a@evil.com://app.fluidd.xyz", .allowed = false, .guard = false },
+        .{ .pattern = "*://localhost:*", .origin = "http://localhost:8080", .allowed = true, .guard = true },
+        .{ .pattern = "*://localhost:*", .origin = "http://localhost", .allowed = false, .guard = false },
+        .{ .pattern = "http://*.lan:*", .origin = "http://a.b.lan:81", .allowed = true, .guard = true },
+        .{ .pattern = "http://example.*", .origin = "http://example.evil", .allowed = false, .guard = false },
+        .{ .pattern = "192.168.*", .origin = "http://192.168.0.2", .allowed = false, .guard = false },
+        // Patterns that name no host never satisfy the CSRF guard.
+        .{ .pattern = "*", .origin = "http://evil.com", .allowed = true, .guard = false },
+        .{ .pattern = "*://*", .origin = "http://evil.com", .allowed = true, .guard = false },
+        .{ .pattern = "http*", .origin = "https://evil.com", .allowed = true, .guard = false },
+        .{ .pattern = "https://*", .origin = "https://evil.com", .allowed = true, .guard = false },
+        .{ .pattern = "http://*:8080", .origin = "http://evil.com:8080", .allowed = true, .guard = false },
+        .{ .pattern = "*:*", .origin = "http://evil.com:1", .allowed = true, .guard = false },
+    }) |case| {
+        errdefer std.log.warn("cors case {s} {s}", .{ case.pattern, case.origin });
+        try std.testing.expectEqual(case.allowed, corsOriginAllowed(&.{case.pattern}, case.origin, null, true));
+        try std.testing.expectEqual(case.guard, corsOriginAllowed(&.{case.pattern}, case.origin, null, false));
+    }
+}
+
+test "fuzz globMatch: agrees with a recursive reference" {
+    try std.testing.fuzz({}, struct {
+        fn reference(p: []const u8, t: []const u8) bool {
+            if (p.len == 0) return t.len == 0;
+            if (p[0] == '*') return reference(p[1..], t) or (t.len != 0 and reference(p, t[1..]));
+            return t.len != 0 and p[0] == t[0] and reference(p[1..], t[1..]);
+        }
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var p: [8]u8 = undefined;
+            var t: [10]u8 = undefined;
+            smith.bytesWithHash(&p, 0);
+            smith.bytesWithHash(&t, 1);
+            for (&p) |*c| c.* = "*ab"[c.* % 3];
+            for (&t) |*c| c.* = "ab"[c.* % 2];
+            const pattern = p[0..smith.valueRangeAtMostWithHash(u8, 0, p.len, 2)];
+            const text = t[0..smith.valueRangeAtMostWithHash(u8, 0, t.len, 3)];
+            try std.testing.expectEqual(reference(pattern, text), globMatch(pattern, text));
+        }
+    }.run, .{});
 }
 
 test "fuzz originAllowed never crashes and allows a missing origin" {
