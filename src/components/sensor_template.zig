@@ -363,33 +363,55 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
                 if (!taken) if (node_if.else_body) |eb| try exec(ctx, eb, w);
             },
             .for_ => |node_for| {
-                const seq = try evalExprSrc(ctx, node_for.seq);
-                const iterable = if (seq == .object or seq == .string) try applyNamedFilter(ctx.arena, "list", seq, null, null) else seq;
-                const items: []const Value = switch (iterable) {
+                // Jinja reads a trailing `if` as a filter on the items here,
+                // not as an inline conditional.
+                var p = Parser{ .src = node_for.seq, .ctx = ctx };
+                const seq = try p.parseOr();
+                const condition = if (p.match("if")) p.src[p.pos..] else null;
+                if (condition == null and p.peek() != null) return error.ParseError;
+                var items: []const Value = switch (seq) {
                     .array => |a| a.items,
-                    else => &.{},
+                    .object, .string => (try applyNamedFilter(ctx.arena, "list", seq, null, null)).array.items,
+                    else => if (missing(seq)) &.{} else return error.EvalError,
                 };
-                if (items.len == 0) {
-                    if (node_for.else_body) |eb| try exec(ctx, eb, w);
-                } else {
-                    const outer = ctx.vars;
-                    defer ctx.vars = outer;
-                    ctx.vars = .empty;
-                    for (items, 0..) |item, idx| {
-                        ctx.vars.clearRetainingCapacity();
-                        var bindings = outer.iterator();
-                        while (bindings.next()) |e| try ctx.vars.put(ctx.arena, e.key_ptr.*, e.value_ptr.*);
-                        try ctx.step();
-                        try bindLoop(ctx, node_for, item, idx, items.len);
-                        try exec(ctx, node_for.body, w);
+                const outer = ctx.vars;
+                ctx.vars = .empty;
+                defer ctx.vars = outer;
+                if (condition) |source| {
+                    try copyVars(ctx, outer);
+                    var kept: std.ArrayList(Value) = .empty;
+                    for (items) |item| {
+                        try bindTargets(ctx, node_for, item);
+                        if (truthy(try evalExprSrc(ctx, source))) try kept.append(ctx.arena, item);
                     }
+                    items = kept.items;
                 }
+                var loop: std.json.ObjectMap = .empty;
+                for (items, 0..) |item, idx| {
+                    ctx.vars.clearRetainingCapacity();
+                    try copyVars(ctx, outer);
+                    try ctx.step();
+                    try bindTargets(ctx, node_for, item);
+                    try bindLoop(ctx, &loop, idx, items.len);
+                    try exec(ctx, node_for.body, w);
+                }
+                if (items.len == 0) if (node_for.else_body) |eb| {
+                    // A `set` in the else body stays inside the block.
+                    ctx.vars.clearRetainingCapacity();
+                    try copyVars(ctx, outer);
+                    try exec(ctx, eb, w);
+                };
             },
         }
     }
 }
 
-fn bindLoop(ctx: *Ctx, nf: anytype, item: Value, idx: usize, total: usize) RenderError!void {
+fn copyVars(ctx: *Ctx, from: std.StringHashMapUnmanaged(Value)) RenderError!void {
+    var it = from.iterator();
+    while (it.next()) |e| try ctx.vars.put(ctx.arena, e.key_ptr.*, e.value_ptr.*);
+}
+
+fn bindTargets(ctx: *Ctx, nf: anytype, item: Value) RenderError!void {
     if (nf.nvars == 2) {
         // `for k, v in obj` over an array of [k,v] pairs is unusual; support
         // index unpacking only when item is a 2-element array.
@@ -403,14 +425,19 @@ fn bindLoop(ctx: *Ctx, nf: anytype, item: Value, idx: usize, total: usize) Rende
     } else {
         try ctx.vars.put(ctx.arena, nf.vars[0], item);
     }
-    // loop.index / loop.index0 / loop.first / loop.last / loop.length
-    var loop: std.json.ObjectMap = .empty;
+}
+
+/// `loop` keeps its storage across iterations: evaluation memory is bounded
+/// and never freed during a render.
+fn bindLoop(ctx: *Ctx, loop: *std.json.ObjectMap, idx: usize, total: usize) RenderError!void {
     try loop.put(ctx.arena, "index", .{ .integer = @intCast(idx + 1) });
     try loop.put(ctx.arena, "index0", .{ .integer = @intCast(idx) });
+    try loop.put(ctx.arena, "revindex", .{ .integer = @intCast(total - idx) });
+    try loop.put(ctx.arena, "revindex0", .{ .integer = @intCast(total - idx - 1) });
     try loop.put(ctx.arena, "first", .{ .bool = idx == 0 });
     try loop.put(ctx.arena, "last", .{ .bool = idx + 1 == total });
     try loop.put(ctx.arena, "length", .{ .integer = @intCast(total) });
-    try ctx.vars.put(ctx.arena, "loop", .{ .object = loop });
+    try ctx.vars.put(ctx.arena, "loop", .{ .object = loop.* });
 }
 
 fn evalExprSrc(ctx: *Ctx, src: []const u8) RenderError!Value {
@@ -980,7 +1007,7 @@ const Parser = struct {
         // Bound the count in i128 so a hostile lo/hi (e.g. i64.min) can't
         // overflow the subtraction.
         if (@as(i128, hi) - @as(i128, lo) > 100_000) return error.EvalError;
-        var arr: std.json.Array = .init(self.ctx.arena);
+        var arr = try std.json.Array.initCapacity(self.ctx.arena, @intCast(@max(0, @as(i128, hi) - lo)));
         var k = lo;
         while (k < hi) : (k += 1) try arr.append(.{ .integer = k });
         return .{ .array = arr };
@@ -1993,6 +2020,21 @@ test "dict literals, formatting, string methods, urlencode and escapes match Jin
     }) |source| try testing.expectError(error.EvalError, renderTextForTest(a, source, &.{}));
     for ([_][]const u8{ "{ {\"a\" 1} }", "{ {\"a\": 1 \"b\": 2} }", "{ \"\\u12\" }", "{ \"\\xzz\" }", "{ \"open }", "{ [1 2] }" }) |source|
         try testing.expectError(error.ParseError, renderTextForTest(a, source, &.{}));
+}
+
+test "for loops filter items, reject non-iterables and run five hundred times in bounded memory" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("21False22 32True21 ", try renderTextForTest(a, "{% for x in [1, 2, 3] if x > 1 %}{ x }{ loop.index }{ loop.last }{ loop.length }{ loop.revindex } {% endfor %}", &.{}));
+    try testing.expectEqualStrings("none", try renderTextForTest(a, "{% for x in [1] if x > 1 %}{ x }{% else %}none{% endfor %}", &.{}));
+    try testing.expectEqualStrings("b", try renderTextForTest(a, "{% set d = {\"a\": 0, \"b\": 1} %}{% for k, v in d.items() if v %}{ k }{% endfor %}", &.{}));
+    try testing.expectEqualStrings("e", try renderTextForTest(a, "{% for x in zz %}{% else %}e{% endfor %}", &.{}));
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{% for x in none %}{% endfor %}", &.{}));
+    try testing.expectError(error.EvalError, renderTextForTest(a, "{% for x in 5 %}{% endfor %}", &.{}));
+    var template = try Template.init(testing.allocator, "{% for i in range(500) %}{% if loop.last %}{ i }{% endif %}{% endfor %}");
+    defer template.deinit();
+    try testing.expectEqualStrings("499", try template.renderText(a, .empty, null));
 }
 
 test "sensor template: chained comparisons match Jinja" {
