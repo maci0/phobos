@@ -476,19 +476,15 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
                 if (std.mem.startsWith(u8, ref, "refs/heads/")) branch = ref["refs/heads/".len..];
             } else detached = true;
 
-            // version: git describe --tags --always --long --dirty
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--tags", "--always", "--long", "--dirty" }, ctx)) |v| {
-                version = v;
-            }
-
-            // full_version_string: git describe --tags --always --long --dirty
-            // (same as version; Moonraker's get_version_from_git returns this)
-            try obj.put(alloc, "full_version_string", .{ .string = try alloc.dupe(u8, version) });
-
-            // remote_version: git describe --tags origin/<branch> --always
             const remote_ref = try alloc.print("origin/{s}", .{branch});
-            if (gitRefSafe(remote_ref)) if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--tags", remote_ref, "--always" }, ctx)) |rv| {
-                remote_version = rv;
+            var full_version: []const u8 = version;
+            if (gitOutput(live_io, alloc, src.repo_path, &describe_head, ctx)) |described| {
+                full_version = described;
+                version = try liveGitVersion(live_io, alloc, src.repo_path, described, "HEAD", ctx);
+            }
+            try obj.put(alloc, "full_version_string", .{ .string = full_version });
+            if (gitRefSafe(remote_ref)) if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--always", "--tags", "--long", "--abbrev=8", remote_ref }, ctx)) |described| {
+                remote_version = try liveGitVersion(live_io, alloc, src.repo_path, described, remote_ref, ctx);
             };
 
             // current_hash: git rev-parse HEAD (probed output reused when known)
@@ -512,7 +508,7 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
 
             // Moonraker's is_dirty is the `--dirty` suffix of git describe:
             // tracked changes only, untracked files never count.
-            is_dirty = std.mem.endsWith(u8, version, "-dirty");
+            is_dirty = std.mem.endsWith(u8, full_version, "-dirty");
             var modified: std.ArrayList(u8) = .empty;
             var untracked: std.ArrayList(u8) = .empty;
             if (at_top) {
@@ -615,6 +611,17 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
     // GitDeploy appends `name` last.
     try obj.put(alloc, "name", .{ .string = src.name });
     return .{ .object = obj };
+}
+
+const describe_head = [_][]const u8{ "describe", "--always", "--tags", "--long", "--dirty", "--abbrev=8" };
+
+/// The version Moonraker shows for `ref`: `<tag>-<commits since>`, or
+/// `v0.0.0-<commit count>` when no tag reaches it. `alloc` is a request arena.
+fn liveGitVersion(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, described: []const u8, ref: []const u8, ctx: ?*const UpdateCtx) ![]const u8 {
+    // Without a tag `describe --always` prints a bare hash.
+    if (std.mem.find(u8, described, "-g") != null) return shortGitVersion(described);
+    const count = gitOutput(io, alloc, repo_path, &.{ "rev-list", "--count", ref }, ctx) orelse return "?";
+    return alloc.print("v0.0.0-{s}", .{count});
 }
 
 /// Moonraker GIT_MAX_LOG_CNT.
@@ -839,14 +846,11 @@ const live_git_fields = [_][]const u8{
 };
 
 /// Replace `live_git_fields` in a cached status with the values from `live`
-/// (a `buildGitStatus` result of a readable repository). Versions keep the
-/// cached short form. Values are borrowed from `live`.
+/// (a `buildGitStatus` result of a readable repository). Values are borrowed
+/// from `live`.
 fn overlayLiveGit(alloc: std.mem.Allocator, status: *std.json.ObjectMap, live: std.json.ObjectMap) !void {
     for (live_git_fields) |field| {
-        var value = live.get(field) orelse continue;
-        if (std.mem.eql(u8, field, "version") or std.mem.eql(u8, field, "remote_version"))
-            value = .{ .string = shortGitVersion(value.string) };
-        try status.put(alloc, field, value);
+        try status.put(alloc, field, live.get(field) orelse continue);
     }
 }
 
@@ -1844,6 +1848,27 @@ test "status reports the live repository over a stale cached git record" {
     try testing.expectEqualStrings("1.0-0", git.get("rollback_version").?.string);
 }
 
+test "live versions use Moonraker's short form with and without a tag" {
+    var repo = try TestRepo.init();
+    defer repo.deinit();
+    try testing.expect(gitFetch(testing.io, testing.allocator, repo.path, null));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const src: Source = .{ .name = "fixture", .type = .git_repo, .repo_path = repo.path, .branch = "main" };
+    const untagged = (try buildGitStatus(testing.io, arena.allocator(), src, null)).object;
+    try testing.expectEqualStrings("v0.0.0-1", untagged.get("version").?.string);
+    try testing.expectEqualStrings("v0.0.0-1", untagged.get("remote_version").?.string);
+    try testing.expectEqual(@as(usize, 8), untagged.get("full_version_string").?.string.len);
+
+    // On the tagged commit itself both sides must read the same, or a client
+    // offers an update that does not exist.
+    try testing.expect(gitCheck(testing.io, testing.allocator, repo.path, &.{ "tag", "v1.0" }, null));
+    const tagged = (try buildGitStatus(testing.io, arena.allocator(), src, null)).object;
+    try testing.expectEqualStrings("v1.0-0", tagged.get("version").?.string);
+    try testing.expectEqualStrings("v1.0-0", tagged.get("remote_version").?.string);
+    try testing.expect(std.mem.startsWith(u8, tagged.get("full_version_string").?.string, "v1.0-0-g"));
+}
+
 test "commits behind keep every field, their tags and the full count" {
     var repo = try TestRepo.init();
     defer repo.deinit();
@@ -2004,7 +2029,7 @@ test "fuzz overlayLiveGit: live fields replace cached ones and the rest stay" {
             try status.put(a, "remote_hash", .{ .string = "cached" });
             try overlayLiveGit(a, &status, live);
             try testing.expectEqualStrings(&buf, status.get("current_hash").?.string);
-            try testing.expectEqualStrings(shortGitVersion(&buf), status.get("version").?.string);
+            try testing.expectEqualStrings(&buf, status.get("version").?.string);
             try testing.expectEqualStrings("cached", status.get("rollback_version").?.string);
             try testing.expectEqualStrings("cached", status.get("remote_hash").?.string);
         }
