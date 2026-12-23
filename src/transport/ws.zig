@@ -262,6 +262,17 @@ const FrameWriter = struct {
     }
 };
 
+/// RFC 6455 status 1000.
+const normal_closure = [2]u8{ 0x03, 0xe8 };
+
+/// Send a control frame. The write mutex keeps it from splitting a data frame.
+fn writeControl(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection, opcode: std.http.Server.WebSocket.Opcode, data: []const u8) !void {
+    conn.write_mutex.lockUncancelable(srv.io);
+    defer conn.write_mutex.unlock(srv.io);
+    if (srv.writer) |writer| writer.beginFrame();
+    try ws.writeMessage(data, opcode);
+}
+
 /// Read and answer messages until the client closes or a read or write fails.
 fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) void {
     var input = MessageBuffer.init(std.heap.smp_allocator, ws.input);
@@ -275,22 +286,19 @@ fn serveLoop(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) 
             // (oversize/unmasked frame, dropped socket) ends it too, but
             // silently -- with no line naming the connection, an operator
             // cannot tell a client bug or a network drop from a server fault.
-            if (err != error.EndOfStream and err != error.ConnectionClose) {
+            if (err == error.ConnectionClose) {
+                // The peer waits for this answer to report a clean close.
+                // It may already be gone, which ends the session all the same.
+                writeControl(srv, ws, conn, .connection_close, &normal_closure) catch return;
+            } else if (err != error.EndOfStream) {
                 std.log.warn("websocket read from connection {d} failed: {s}", .{ conn.id, @errorName(err) });
             }
             return;
         };
         switch (msg.opcode) {
-            .ping => {
-                // Pongs are control frames; they still go under the write
-                // mutex so they cannot split a data frame mid-flight.
-                conn.write_mutex.lockUncancelable(srv.io);
-                defer conn.write_mutex.unlock(srv.io);
-                if (srv.writer) |writer| writer.beginFrame();
-                ws.writeMessage(msg.data, .pong) catch |err| {
-                    std.log.warn("pong write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-                    return;
-                };
+            .ping => writeControl(srv, ws, conn, .pong, msg.data) catch |err| {
+                std.log.warn("pong write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
+                return;
             },
             .text, .binary => {
                 var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
@@ -408,6 +416,24 @@ fn initFixture(f: *Fixture, alloc: std.mem.Allocator) !void {
 
 fn wsOnlyStub(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
     return error.NotFound;
+}
+
+test "a client Close is answered with a Close" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    const client = try @import("../testutil/ws_client.zig").connect(ts, alloc);
+    defer client.close();
+    client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(2), .clock = .awake });
+    try client.sendFrame(.close, &normal_closure);
+    const reply = while (true) {
+        const frame = try client.readFrame();
+        if (frame.opcode == .close) break frame;
+        alloc.free(frame.data);
+    };
+    defer alloc.free(reply.data);
+    try std.testing.expectEqualSlices(u8, &normal_closure, reply.data);
+    try std.testing.expectError(error.EndOfStream, client.readFrame());
 }
 
 test "a connection that failed upgrade auth runs only auth-free methods" {
