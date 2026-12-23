@@ -56,7 +56,8 @@ const backoff_ms_initial: i64 = 500;
 const backoff_ms_max: i64 = 30_000;
 /// Moonraker keeps the last 20 API request timestamps (`timestamp_deque`).
 const max_timestamp_history = 20;
-/// Concurrent `server.mqtt.subscribe` waits; more return 503.
+/// Concurrent `server.mqtt.subscribe` waits; more return 503. Requests of the
+/// configured power devices do not count.
 const max_subscribe_waiters = 16;
 /// Bounded keyed-publish replay ledger (128 logical operations, same
 /// retention ceiling as job_queue/power/file ledgers): a replay after
@@ -167,6 +168,8 @@ pub const MqttCtx = struct {
     /// Pending subscribe requests, guarded by `waiters_mutex`.
     waiters: std.DoublyLinkedList = .{},
     waiter_count: usize = 0,
+    /// The waiters without a filter: `server.mqtt.subscribe` requests.
+    subscribe_count: usize = 0,
     waiters_closed: bool = false,
     waiters_mutex: Io.Mutex = .init,
     waiters_idle: Io.Condition = .init,
@@ -708,7 +711,7 @@ pub const MqttCtx = struct {
 
     fn addWaiter(self: *MqttCtx, io: Io, waiter: *Waiter) !void {
         self.waiters_mutex.lockUncancelable(io);
-        if (self.waiters_closed or self.waiter_count == max_subscribe_waiters) {
+        if (self.waiters_closed or (waiter.filter == null and self.subscribe_count == max_subscribe_waiters)) {
             self.waiters_mutex.unlock(io);
             return error.ServiceUnavailable;
         }
@@ -716,6 +719,7 @@ pub const MqttCtx = struct {
         const subscribed = if (self.permanent_topics.get(waiter.topic)) |qos| waiter.filter != null and qos >= waiter.qos else false;
         self.waiters.append(&waiter.node);
         self.waiter_count += 1;
+        if (waiter.filter == null) self.subscribe_count += 1;
         self.waiters_mutex.unlock(io);
         if (subscribed) return;
         // The waiter is linked; a failed subscribe surfaces as no message
@@ -735,6 +739,7 @@ pub const MqttCtx = struct {
         self.waiters_mutex.lockUncancelable(io);
         defer self.waiters_mutex.unlock(io);
         self.waiter_count -= 1;
+        if (waiter.filter == null) self.subscribe_count -= 1;
         if (self.waiter_count == 0) self.waiters_idle.broadcast(io);
         return waiter.payload;
     }
@@ -1380,6 +1385,15 @@ test "subscribe waiters are bounded and released by shutdown" {
         try ctx.addWaiter(testing.io, w);
     }
     var extra: Waiter = .{ .topic = "t", .qos = 0 };
+    try testing.expectError(error.ServiceUnavailable, ctx.addWaiter(testing.io, &extra));
+    // A power device still gets its state while clients wait.
+    var power: Waiter = .{ .topic = "power", .qos = 0, .filter = .{ .ptr = &ctx, .accept = struct {
+        fn accept(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+    }.accept } };
+    try ctx.addWaiter(testing.io, &power);
+    try testing.expectEqual(@as(?[]u8, null), ctx.removeWaiter(testing.io, &power));
     try testing.expectError(error.ServiceUnavailable, ctx.addWaiter(testing.io, &extra));
     ctx.wakeWaiters("t", "msg");
     for (&waiters) |*w| {
