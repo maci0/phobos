@@ -175,7 +175,16 @@ pub const Sensor = struct {
     /// Replace the readings with the finite numbers in `values`. At most
     /// `max_parameters` names are kept, the first in byte order, and none that
     /// would need a new ring beyond that bound. A failure changes nothing.
+    /// Values for exactly the names held are updated without allocating.
     fn replaceMeasurements(self: *Sensor, alloc: std.mem.Allocator, values: std.json.ObjectMap) !void {
+        if (values.count() == self.last_measurements.count()) {
+            for (values.keys(), values.values()) |name, value| {
+                if (!self.last_measurements.contains(name) or finiteNumber(value) == null) break;
+            } else {
+                for (values.keys(), values.values()) |name, value| self.last_measurements.getPtr(name).?.* = finiteNumber(value).?;
+                return;
+            }
+        }
         const names = try alloc.dupe([]const u8, values.keys());
         defer alloc.free(names);
         sort_strings.sort(names);
@@ -184,12 +193,7 @@ pub const Sensor = struct {
         try fresh.ensureTotalCapacity(@intCast(@min(names.len, max_parameters)));
         for (names) |name| {
             if (fresh.count() >= max_parameters) break;
-            const value: f64 = switch (values.get(name).?) {
-                .float => |v| v,
-                .integer => |v| @floatFromInt(v),
-                else => continue,
-            };
-            if (!std.math.isFinite(value)) continue;
+            const value = finiteNumber(values.get(name).?) orelse continue;
             if (!self.history.contains(name) and self.history.count() >= max_parameters) continue;
             fresh.putAssumeCapacity(try alloc.dupe(u8, name), value);
         }
@@ -503,6 +507,15 @@ pub const SensorCtx = struct {
         for (ids.items) |id| try self.sensors.getPtr(id).?.snapshotValues(self.gpa);
     }
 };
+
+fn finiteNumber(value: std.json.Value) ?f64 {
+    const number: f64 = switch (value) {
+        .float => |v| v,
+        .integer => |v| @floatFromInt(v),
+        else => return null,
+    };
+    return if (std.math.isFinite(number)) number else null;
+}
 
 /// Keys of a string map in byte order, so that a response does not depend on
 /// the map's insertion history. The caller frees the slice, not the keys.
@@ -1074,6 +1087,28 @@ test "replaceMeasurements: a failure at any allocation keeps the previous measur
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(@as(f64, 51), sensor.last_measurements.get("humidity").?);
     try testing.expectEqual(@as(f64, 20), sensor.last_measurements.get("temperature").?);
+}
+
+test "replaceMeasurements reuses key allocations across repeated MQTT messages" {
+    const alloc = std.testing.allocator;
+    var ctx = testCtx(alloc);
+    defer ctx.deinit();
+    _ = try ctx.addSensor("env", .{ .type = "mqtt", .state_topic = "env" });
+    const sensor = ctx.findSensor("env").?;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    ctx.ingestMqttMessage("env", "{\"temperature\":20,\"humidity\":50}", a);
+    const temp_key = sensor.last_measurements.getKey("temperature").?;
+    const hum_key = sensor.last_measurements.getKey("humidity").?;
+    ctx.ingestMqttMessage("env", "{\"temperature\":21,\"humidity\":51}", a);
+    try testing.expectEqual(temp_key.ptr, sensor.last_measurements.getKey("temperature").?.ptr);
+    try testing.expectEqual(hum_key.ptr, sensor.last_measurements.getKey("humidity").?.ptr);
+    try testing.expectEqual(@as(f64, 21), sensor.last_measurements.get("temperature").?);
+    // One unusable value: that name goes, the other is still updated.
+    ctx.ingestMqttMessage("env", "{\"temperature\":22,\"humidity\":1e999}", a);
+    try testing.expectEqual(@as(usize, 1), sensor.last_measurements.count());
+    try testing.expectEqual(@as(f64, 22), sensor.last_measurements.get("temperature").?);
 }
 
 test "replaceMeasurements: cap keeps lexicographically-first names (DST)" {
