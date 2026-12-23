@@ -26,15 +26,6 @@ const dir_sync = @import("../util/dir_sync.zig");
 const jv = @import("../json/value.zig");
 const Error = ds.Error;
 
-/// Row cap for the debug `get_table` read (see `ds.max_table_rows`):
-/// a debug dump of a large history table must not materialize unbounded
-/// rows into one response.
-pub const max_table_rows = ds.max_table_rows;
-
-/// Selection-query bound for one history page. `getHistoryPage` with a
-/// positive limit returns at most `limit` rows; a descriptor query needs
-/// only `start + limit` candidate ids (skipped ids are walked past, never
-/// decoded).
 pub const SqliteStore = struct {
     io: std.Io,
     db: *c.sqlite3,

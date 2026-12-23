@@ -239,9 +239,7 @@ fn listNamespaces(c: *DbCtx, _: std.json.Value, alloc: std.mem.Allocator, is_deb
         }
     }
 
-    // Sorted namespaces: listNamespaces order is backend-defined (unsorted
-    // SQL without ORDER BY, or readdir order for the file backend), so an
-    // unsorted response leaks storage layout into replayed bytes.
+    // The registered names follow the sorted stored ones.
     sort_strings.sort(visible.keys());
     return buildListResponse(alloc, visible.keys(), try listBackups(c, alloc));
 }

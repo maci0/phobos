@@ -55,8 +55,7 @@ pub const Error = error{
 
 /// Maximum number of dotted segments in a key. Moonraker imposes no hard
 /// limit, but a bound keeps stack walking simple and guards pathological
-/// fuzz inputs. 16 is far beyond any real Moonraker key (typically 2-4); the
-/// previous 64 cost ~1 KiB of stack per parseKey on every get/insert/update.
+/// fuzz inputs. 16 is far beyond any real Moonraker key (typically 2-4).
 pub const max_key_segments = 16;
 
 /// Array segments preserve literal dots, unlike a dotted string path.
@@ -229,9 +228,6 @@ pub fn deletePath(
 
 // --- DataStore interface (vtable) ---
 
-/// A DataStore is a backend-agnostic handle to a namespaced JSON store. Each
-/// backend (SQLite / file) provides one via `dataStore()`. All ops allocate
-/// results in the supplied `arena`.
 pub const HistoryJob = struct { key: []const u8, val: json.Value };
 pub const HistoryPage = struct { limit: i64, start: i64, ascending: bool };
 
@@ -249,6 +245,7 @@ pub const VTable = struct {
     getItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!?json.Value,
     insertItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key, value: json.Value) Error!void,
     deleteItem: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8, key: Key) Error!json.Value,
+    /// Sorted.
     listNamespaces: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error![][]const u8,
     getNamespace: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value,
     /// Optional unfiltered history page. Null selects the namespace fallback.
@@ -274,7 +271,7 @@ pub const VTable = struct {
     /// selects the namespace fallback in `DataStore.getTable`, which
     /// serves `namespace_store` only and reports other names absent.
     /// `row_cap` bounds the materialized rows across every backend
-    /// (0 = unbounded, used before the debug route was capped).
+    /// (0 = unbounded).
     getTable: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value = null,
 };
 
@@ -323,6 +320,9 @@ fn erased(comptime Backend: type, comptime name: []const u8) Operation(name) {
     };
 }
 
+/// A DataStore is a backend-agnostic handle to a namespaced JSON store. Each
+/// backend (SQLite / file) provides one via `dataStore()`. All ops allocate
+/// results in the supplied `arena`.
 pub const DataStore = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -384,13 +384,12 @@ pub const DataStore = struct {
     /// namespaces and report any other name as `TableNotFound`.
     /// `row_cap` bounds the materialized rows: once the cap is hit the
     /// read fails with `BackendError` instead of returning a partial
-    /// dump, matching the SQLite backend's `max_table_rows` refusal.
+    /// dump, as the SQLite backend does.
     /// 0 means unbounded.
     pub fn getTable(self: DataStore, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value {
         if (self.vtable.getTable) |op| return op(self.ctx, arena, table_name, row_cap);
         if (!std.mem.eql(u8, table_name, "namespace_store")) return Error.TableNotFound;
         const namespaces = try self.listNamespaces(arena);
-        sort_strings.sort(namespaces);
         var rows: std.ArrayList(json.Value) = .empty;
         for (namespaces) |ns| {
             const records = try self.getNamespace(arena, try arena.dupeSentinel(u8, ns, 0));

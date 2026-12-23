@@ -539,8 +539,9 @@ fn stripInlineComment(line: []u8) []u8 {
 }
 
 /// Paths matching `pattern` below `dir`, in the order Python sorts `Path`s: by
-/// name, one component at a time. `*` and `?` match within a component; `**`
-/// is `*`. Unreadable directories hold no match. Caller frees paths and list.
+/// name, one component at a time. `*` and `?` match within a component; `**/`
+/// matches any number of directories. Unreadable directories hold no match.
+/// Caller frees paths and list.
 fn globExpandIo(
     alloc: std.mem.Allocator,
     io: std.Io,
