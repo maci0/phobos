@@ -1329,10 +1329,7 @@ pub const App = struct {
             if (try optional(cfg.getBoolean("octoprint_compat", "flip_v"))) |v| self.octoprint_ctx.flip_v = v;
             if (try optional(cfg.getBoolean("octoprint_compat", "rotate_90"))) |v| self.octoprint_ctx.rotate_90 = v;
             if (try optional(cfg.getBoolean("octoprint_compat", "webcam_enabled"))) |v| self.octoprint_ctx.webcam_enabled = v;
-            if (cfg.get("octoprint_compat", "stream_url")) |url| {
-                self.octoprint_ctx.stream_url = try self.alloc.dupe(u8, url);
-                self.octoprint_ctx.stream_url_owned = true;
-            }
+            if (cfg.get("octoprint_compat", "stream_url")) |url| self.octoprint_ctx.stream_url = url;
         }
 
         if (cfg.hasSection("feather_updates")) {
@@ -1572,7 +1569,6 @@ pub const App = struct {
         self.alloc.destroy(self.printer_ctx);
         self.klippy_ctx.deinit();
         self.alloc.destroy(self.klippy_ctx);
-        self.octoprint_ctx.deinit(self.alloc);
         self.alloc.destroy(self.octoprint_ctx);
         self.alloc.destroy(self.zeroconf_ctx);
         self.alloc.destroy(self.analysis_ctx);

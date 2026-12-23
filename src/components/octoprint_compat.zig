@@ -57,14 +57,9 @@ pub const OctoPrintCtx = struct {
     flip_h: bool = false,
     flip_v: bool = false,
     rotate_90: bool = false,
+    /// Borrows the config parser, which the App keeps until it closes.
     stream_url: []const u8 = "/webcam/?action=stream",
     webcam_enabled: bool = true,
-    /// True when `stream_url` was duped from config and must be freed.
-    stream_url_owned: bool = false,
-
-    pub fn deinit(self: *OctoPrintCtx, alloc: std.mem.Allocator) void {
-        if (self.stream_url_owned) alloc.free(self.stream_url);
-    }
 
     /// Fed by the App from Klippy status updates (via on_status) when a
     /// status update contains print_stats. Extracts the state field for
