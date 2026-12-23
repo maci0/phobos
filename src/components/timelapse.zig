@@ -584,9 +584,9 @@ pub const Timelapse = struct {
             for (duplicates.items) |name| {
                 dir.deleteFile(self.io, name) catch |err| std.log.warn("timelapse duplicate cleanup: {}", .{err});
             }
-            // Fsync the duplicate deletions so a power loss cannot
-            // resurrect them into the next render's frame list.
-            dir_sync.syncHandle(dir, self.io) catch |err|
+            // Sync the deletions so a power loss cannot resurrect duplicates
+            // into the next render's frame list.
+            if (duplicates.items.len != 0) dir_sync.syncHandle(dir, self.io) catch |err|
                 std.log.warn("timelapse duplicate cleanup directory sync failed: {}", .{err});
         }
         for (0..@intCast(s.duplicatelastframe)) |index| {
@@ -677,6 +677,8 @@ pub const Timelapse = struct {
         if (stat.kind != .file or stat.size == 0 or stat.inode != (try candidate.file.stat(self.io)).inode) return error.InvalidOutput;
         try file.sync(self.io);
     }
+    /// The file is synced because a crash can leave it in the frame list; its
+    /// directory entry is temporary and is not.
     fn copyFrame(self: *Timelapse, source_dir: Io.Dir, source: []const u8, dest_dir: Io.Dir, dest: []const u8) !void {
         const input = try source_dir.openFile(self.io, source, .{ .allow_directory = false, .follow_symlinks = false });
         defer input.close(self.io);
@@ -685,10 +687,6 @@ pub const Timelapse = struct {
         try copyContents(self.io, input, output.file);
         try output.file.sync(self.io);
         try output.link(self.io);
-        // Fsync the destination directory so the duplicate frame entry
-        // survives power loss (source and destination share it here).
-        dir_sync.syncHandle(dest_dir, self.io) catch |err|
-            std.log.warn("timelapse duplicate frame directory sync failed: {}", .{err});
     }
     fn runCancelable(self: *Timelapse, a: Allocator, argv: []const []const u8) !std.process.RunResult {
         const Task = union(enum) { child: anyerror!std.process.RunResult, canceled: Io.Cancelable!void };
