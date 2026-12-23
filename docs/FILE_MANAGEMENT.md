@@ -2,6 +2,8 @@
 
 File operations open registered roots through `Resolved` checked directory
 handles. Root escapes, including symlinked thumbnail directories, are rejected.
+Requests into a `.git` directory answer 403; listings show it with empty
+permissions and the flat file list omits its contents.
 Uploads and generated files use atomic replacement after syncing the data.
 
 With `--compat forge-x`, uploads to `gcodes` ending in `.gcode.3mf` extract

@@ -623,6 +623,7 @@ pub const Resolved = struct {
                             target[canonical_root.len + 1 ..]
                         else
                             return error.Forbidden;
+                        if (insideGit(relative)) return error.Forbidden;
                         pending = try std.Io.Dir.path.join(a, &.{ relative, tail });
                         if (pending.len > Dir.max_path_bytes) return error.Forbidden;
                         const restarted = try root_dir.openDir(io, ".", .{});
@@ -811,6 +812,7 @@ const RootWalker = struct {
             // filename/path type. Skip it in listings (list mode); copy
             // mode still moves names byte-for-byte.
             if (self.mode == .list and !std.unicode.utf8ValidateSlice(entry.name)) continue;
+            if (self.mode == .list and std.mem.eql(u8, entry.name, ".git")) continue;
             const path = try std.Io.Dir.path.join(self.alloc, &.{ top.prefix, entry.name });
             errdefer self.alloc.free(path);
             const parent_dir = top.dir;
@@ -917,9 +919,18 @@ pub fn normalizeRel(alloc: std.mem.Allocator, rel: []const u8) ResolveError![]co
     return std.mem.join(alloc, "/", stack.items);
 }
 
+/// True when a component is `.git`. Requests never reach repository internals,
+/// whose config can hold remote credentials.
+fn insideGit(rel: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, rel, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, ".git")) return true;
+    return false;
+}
+
 /// Parse a request path of the form "<root>" or "<root>/<relative...>" into the
 /// root, normalized relative path, and absolute on-disk path. Rejects unknown
-/// roots and lexical escapes; `Resolved` checks symlinks when opening the path.
+/// roots, lexical escapes and `.git`; `Resolved` checks symlinks when opening
+/// the path.
 pub fn resolveRequestPath(
     ctx: *const FileCtx,
     alloc: std.mem.Allocator,
@@ -937,6 +948,7 @@ pub fn resolveRequestPath(
     const root = ctx.findRoot(root_name) orelse return error.InvalidParams;
 
     const rel = try normalizeRel(alloc, remainder);
+    if (insideGit(rel)) return error.Forbidden;
 
     const abs = if (rel.len == 0)
         try alloc.dupe(u8, root.path)
@@ -1136,7 +1148,8 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
         if (pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
         const child: Resolved = .{ .root = resolved.root, .rel = child_rel, .abs = "" };
         const stat = try entryStat(io, alloc, dir, entry.name, kind, child) orelse continue;
-        var info = try buildPathInfo(alloc, stat, if (kind == .sym_link and stat.kind == .file) "r" else resolved.root.permissions());
+        const permissions = if (std.mem.eql(u8, entry.name, ".git")) "" else if (kind == .sym_link and stat.kind == .file) "r" else resolved.root.permissions();
+        var info = try buildPathInfo(alloc, stat, permissions);
         switch (stat.kind) {
             .directory => {
                 try info.object.put(alloc, "dirname", .{ .string = try alloc.dupe(u8, entry.name) });
@@ -1782,10 +1795,7 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
 }
 
 fn archiveReserved(excludes: []const []const u8, path: Resolved) bool {
-    if (pathExcluded(excludes, path.root.name, path.rel)) return true;
-    var parts = std.mem.splitScalar(u8, path.rel, '/');
-    while (parts.next()) |part| if (std.mem.eql(u8, part, ".git")) return true;
-    return false;
+    return pathExcluded(excludes, path.root.name, path.rel) or insideGit(path.rel);
 }
 
 const ArchiveSources = struct {
@@ -2173,6 +2183,35 @@ test "resolveRequestPath: escape attempt → Forbidden" {
     var c = tr.ctx();
     try testing.expectError(error.Forbidden, resolveRequestPath(&c, a, "gcodes/../../etc/passwd"));
     try testing.expectError(error.Forbidden, resolveRequestPath(&c, a, "gcodes/../config/secret"));
+}
+
+test ".git is listed without permissions and never opened, changed or linked into" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var c = tr.ctx();
+    defer c.deinit();
+    try tr.writeFile("config/.git/config", "url = https://token@host\n");
+    try tr.writeFile("config/printer.cfg", "[mcu]\n");
+    try tr.writeFile("config/.gitignore", "*.bak\n");
+    try tr.tmp.dir.symLink(tr.io, ".git/config", "config/remote.cfg", .{});
+    for ([_][]const u8{ "config/.git", "config/.git/config", "config/x/../.git/config", "config/sub/.git/HEAD" }) |path| {
+        try testing.expectError(error.Forbidden, resolveRequestPath(&c, a, path));
+    }
+    const linked = try resolveRequestPath(&c, a, "config/remote.cfg");
+    try testing.expectError(error.Forbidden, linked.openFile(tr.io, a));
+    const ignore = try resolveRequestPath(&c, a, "config/.gitignore");
+    (try ignore.openFile(tr.io, a)).close(tr.io);
+
+    const files = try handleList(@ptrCast(&c), try objParams(a, "{\"root\":\"config\"}"), a);
+    try testing.expectEqual(@as(usize, 2), files.array.items.len);
+    const listing = try handleGetDirectory(@ptrCast(&c), try objParams(a, "{\"path\":\"config\"}"), a);
+    const dirs = listing.object.get("dirs").?.array.items;
+    try testing.expectEqual(@as(usize, 1), dirs.len);
+    try testing.expectEqualStrings(".git", dirs[0].object.get("dirname").?.string);
+    try testing.expectEqualStrings("", dirs[0].object.get("permissions").?.string);
 }
 
 test "fileExists checks regular file metadata without opening its data" {
