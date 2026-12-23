@@ -522,9 +522,13 @@ const mkParams = jv.parseParams;
 
 /// Track the sensors in the JSON object `status`, hiding those in `monitors`.
 fn track(ctx: *DataStoreCtx, monitors: []const []const u8, status: []const u8) !void {
+    return trackAt(ctx, testing.io, monitors, status);
+}
+
+fn trackAt(ctx: *DataStoreCtx, io: std.Io, monitors: []const []const u8, status: []const u8) !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, status, .{});
     defer parsed.deinit();
-    try ctx.reconcileTemperatures(testing.io, parsed.value.object.keys(), monitors, parsed.value.object);
+    try ctx.reconcileTemperatures(io, parsed.value.object.keys(), monitors, parsed.value.object);
 }
 
 fn cache(ctx: *DataStoreCtx, name: []const u8, update: []const u8) !void {
@@ -541,9 +545,10 @@ test "handleGcodeStore: empty store returns empty array" {
     var ctx = try DataStoreCtx.init(a);
     defer ctx.deinit();
 
-    const result = try handleGcodeStore(@ptrCast(&ctx), .null, a);
-    const arr = result.object.get("gcode_store").?.array;
-    try testing.expectEqual(@as(usize, 0), arr.items.len);
+    for ([_][]const u8{ "null", "{\"count\":0}", "{\"count\":3}", "{\"count\":-3}" }) |params| {
+        const result = try handleGcodeStore(@ptrCast(&ctx), try mkParams(a, params), a);
+        try testing.expectEqual(@as(usize, 0), result.object.get("gcode_store").?.array.items.len);
+    }
 }
 
 test "setGcodeStoreSize: keeps only the newest entries that fit" {
@@ -885,34 +890,104 @@ test "temperature store bounds tracked sensor and monitor names" {
     try testing.expectEqual(@as(f64, 26), ctx.sensors.get("sensor 0").?.last(.temperature));
 }
 
-test "samples due since the last update have the readings of that time" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
+/// Monotonic and wall time set by the test; every other operation fails.
+const FakeClock = struct {
+    awake: i96 = 0,
+    wall: i96 = 0,
+    vtable: std.Io.VTable = std.Io.failing.vtable.*,
+
+    fn now(raw: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        const self: *FakeClock = @ptrCast(@alignCast(raw.?));
+        return .{ .nanoseconds = if (clock == .awake) self.awake else self.wall };
+    }
+
+    fn io(self: *FakeClock) std.Io {
+        self.vtable.now = now;
+        return .{ .userdata = self, .vtable = &self.vtable };
+    }
+};
+
+// Klippy leaves after 1002.5 s without the store being told. The expected
+// readings are the output of Moonraker's data_store.py for the same events.
+test "temperature store reads as Moonraker's after idle time, a reconnect and a clock jump" {
+    var clock: FakeClock = .{};
+    const io = clock.io();
     var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
-    ctx.setIo(testing.io);
+    ctx.setIo(io);
     try ctx.setTemperatureStoreSize(6);
-    try track(&ctx, &.{}, "{\"extruder\":{\"temperature\":1}}");
-    const second = sample_interval;
-    // `now` in half seconds, the reading after it, the samples stored by then.
-    ctx.next_sample = second;
-    for ([_]i96{ 1, 2, 3, 7, 7 }, [_]f64{ 2, 3, 4, 5, 6 }, [_]usize{ 1, 2, 2, 4, 4 }) |now, value, stored| {
-        ctx.addDueSamples(@divExact(now * second, 2));
-        const series = &ctx.sensors.getPtr("extruder").?.series.values[0].?;
-        try testing.expectEqual(stored, series.samples.len);
-        series.last = value;
+    ctx.startSampling(io);
+    const Step = struct { ms: i96, ready: ?[]const u8 = null, update: ?[]const u8 = null, wall: ?i96 = null, read: ?[]const u8 = null };
+    for ([_]Step{
+        .{ .ms = 0, .ready = "{\"extruder\":{\"temperature\":20,\"target\":0}}" },
+        .{ .ms = 400, .update = "{\"extruder\":{\"temperature\":21}}" },
+        .{ .ms = 1600, .update = "{\"extruder\":{\"temperature\":22}}" },
+        .{ .ms = 2500, .read = "{\"extruder\":{\"temperatures\":[20,21,22],\"targets\":[0,0,0]}}" },
+        .{ .ms = 1000500, .read = "{\"extruder\":{\"temperatures\":[22,22,22,22,22,22],\"targets\":[0,0,0,0,0,0]}}" },
+        .{ .ms = 1000600, .update = "{\"extruder\":{\"temperature\":23}}" },
+        .{ .ms = 1002500, .read = "{\"extruder\":{\"temperatures\":[22,22,22,22,23,23],\"targets\":[0,0,0,0,0,0]}}" },
+        .{ .ms = 1005500, .read = "{\"extruder\":{\"temperatures\":[22,23,23,23,23,23],\"targets\":[0,0,0,0,0,0]}}" },
+        .{ .ms = 1010300, .ready = "{\"extruder\":{\"temperature\":40,\"target\":0}}" },
+        .{ .ms = 1010400, .read = "{\"extruder\":{\"temperatures\":[23,23,23,23,23,40],\"targets\":[0,0,0,0,0,0]}}" },
+        .{ .ms = 1012500, .read = "{\"extruder\":{\"temperatures\":[23,23,23,40,40,40],\"targets\":[0,0,0,0,0,0]}}" },
+        .{ .ms = 1012600, .wall = 4000000000 },
+        .{ .ms = 1013500, .read = "{\"extruder\":{\"temperatures\":[23,23,40,40,40,40],\"targets\":[0,0,0,0,0,0]}}" },
+        .{ .ms = 1013600, .wall = 1000000000 },
+        .{ .ms = 1014500, .read = "{\"extruder\":{\"temperatures\":[23,40,40,40,40,40],\"targets\":[0,0,0,0,0,0]}}" },
+        .{ .ms = 1016400, .ready = "{\"extruder\":{\"temperature\":41},\"bed\":{\"temperature\":60}}" },
+        .{ .ms = 1017500, .read = "{\"bed\":{\"temperatures\":[60,60]},\"extruder\":{\"temperatures\":[40,40,40,40,41,41]}}" },
+        .{ .ms = 1020200, .ready = "{}" },
+        .{ .ms = 1025500, .read = "{}" },
+        .{ .ms = 1030700, .ready = "{\"extruder\":{\"temperature\":10}}" },
+        .{ .ms = 1031600, .read = "{\"extruder\":{\"temperatures\":[10]}}" },
+        .{ .ms = 1031800, .read = "{\"extruder\":{\"temperatures\":[10,10]}}" },
+    }) |step| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        clock.awake = step.ms * std.time.ns_per_ms;
+        if (step.wall) |seconds| clock.wall = seconds * std.time.ns_per_s;
+        if (step.ready) |text| {
+            const status = (try mkParams(a, text)).object;
+            try ctx.reconcileTemperatures(io, status.keys(), &.{}, status);
+        }
+        if (step.update) |text| ctx.cacheReadings(io, "extruder", (try mkParams(a, text)).object.get("extruder").?.object);
+        if (step.read) |expected|
+            try testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(a, try handleTempStore(&ctx, .null, a), .{}));
     }
-    try testing.expectEqual(4 * second, ctx.next_sample.?);
-    // Far more seconds than samples fit: the store ends up full of the last reading.
-    ctx.next_sample = null;
-    const before = try handleTempStore(&ctx, .null, arena.allocator());
-    ctx.next_sample = 4 * second;
-    ctx.addDueSamples(std.math.maxInt(i64));
-    ctx.next_sample = null;
-    const after = try handleTempStore(&ctx, .null, arena.allocator());
-    for ([_]std.json.Value{ before, after }, [_][]const u8{ "[1,2,4,4]", "[6,6,6,6,6,6]" }) |store, expected| {
-        const samples = store.object.get("extruder").?.object.get("temperatures").?;
-        try testing.expectEqualStrings(expected, try std.json.Stringify.valueAlloc(arena.allocator(), samples, .{}));
+}
+
+test "addDueSamples: random update times give the series of a one-second timer" {
+    var prng = std.Random.DefaultPrng.init(0x5A3);
+    const random = prng.random();
+    for (0..200) |_| {
+        var clock: FakeClock = .{};
+        const io = clock.io();
+        var ctx = try DataStoreCtx.init(testing.allocator);
+        defer ctx.deinit();
+        const capacity = random.intRangeAtMost(usize, 1, 8);
+        try ctx.setTemperatureStoreSize(capacity);
+        ctx.startSampling(io);
+        try trackAt(&ctx, io, &.{}, "{\"s\":{\"temperature\":0,\"target\":0}}");
+        // Every reading the timer would have stored.
+        var expected: [1 + 16 * 4]f64 = @splat(0);
+        var len: usize = 1;
+        for (1..17) |i| {
+            const before = @divFloor(clock.awake, sample_interval);
+            clock.awake += random.intRangeAtMost(i96, 0, 3999) * std.time.ns_per_ms;
+            const due: usize = @intCast(@divFloor(clock.awake, sample_interval) - before);
+            @memset(expected[len..][0..due], @floatFromInt(i - 1));
+            len += due;
+            var update: std.json.ObjectMap = .empty;
+            defer update.deinit(testing.allocator);
+            try update.put(testing.allocator, "temperature", .{ .integer = @intCast(i) });
+            ctx.cacheReadings(io, "s", update);
+            const stored = ctx.sensors.get("s").?.series;
+            const samples = stored.get(.temperature).?.samples;
+            try testing.expectEqual(@min(len, capacity), samples.len);
+            try testing.expectEqual(samples.len, stored.get(.target).?.samples.len);
+            for (expected[len - samples.len .. len], 0..) |value, at| try testing.expectEqual(value, samples.at(at));
+        }
     }
 }
 

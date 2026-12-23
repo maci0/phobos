@@ -1958,6 +1958,26 @@ test "SqliteStore: concurrent dotted write does not lose a committed update" {
     try testing.expectEqual(@as(i64, 3), rec.get("z").?.integer);
 }
 
+test "SqliteStore: job_totals without a key may repeat rows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.Io.Dir.path.joinZ(a, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", a), "db.sqlite" });
+    for (0..2) |opened| {
+        var s = try SqliteStore.open(testing.io, path);
+        defer s.deinit();
+        if (opened == 0) try s.execSql(
+            \\CREATE TABLE job_totals (provider TEXT, field TEXT, maximum REAL, total REAL);
+            \\INSERT INTO job_totals VALUES ('history','total_jobs',NULL,9), ('history','total_jobs',NULL,9), ('other','reading',NULL,99);
+        );
+        const totals = (try s.totalsFromTable(a)).object.get("totals").?.object;
+        try testing.expectEqual(@as(f64, 9), totals.get("total_jobs").?.float);
+        try testing.expect(totals.get("reading") == null);
+    }
+}
+
 test "SqliteStore: migrated totals stay visible and mutations preserve other fields" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2619,13 +2639,15 @@ test "SqliteStore restore copies reordered job_history columns by name" {
     // Same column names/count as live, but filename/user swapped: a
     // positional SELECT * restore would land each value in the wrong column,
     // so restore copies by name and the values stay in their own columns.
+    // Quoted names and a table constraint are valid in a foreign schema.
     {
         var src = try SqliteStore.open(io, try a.dupeSentinel(u8, src_path, 0));
         try src.execSql(
-            \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, filename TEXT, user TEXT NOT NULL,
-            \\ status TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
+            \\CREATE TABLE job_history (job_id INTEGER PRIMARY KEY ASC, "filename" TEXT, [user] TEXT NOT NULL,
+            \\ `status` TEXT NOT NULL, start_time REAL NOT NULL, end_time REAL,
             \\ print_duration REAL NOT NULL, total_duration REAL NOT NULL, filament_used REAL NOT NULL,
-            \\ metadata pyjson, auxiliary_data pyjson NOT NULL, instance_id TEXT NOT NULL);
+            \\ metadata pyjson, auxiliary_data pyjson NOT NULL, instance_id TEXT NOT NULL,
+            \\ CONSTRAINT used CHECK (filament_used >= 0));
             \\INSERT INTO job_history VALUES (1,'evil.gcode','mallory','completed',1.0,2.0,1.0,1.0,0.0,NULL,'[]','default');
         );
         src.deinit();

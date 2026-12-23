@@ -1315,6 +1315,7 @@ test "stripInlineComment: cuts comments and unescapes comment characters" {
         .{ "hello \\# not comment", "hello # not comment" },
         .{ "a \\; b \\# c ; d", "a ; b # c" },
         .{ "a#b \\", "a#b \\" },
+        .{ "abcd\u{20ac}xyz # \u{20ac}", "abcd\u{20ac}xyz" },
         .{ " #", "" },
         .{ "plain text", "plain text" },
     }) |case| {
