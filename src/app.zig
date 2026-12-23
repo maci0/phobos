@@ -620,7 +620,7 @@ pub const App = struct {
 
     /// Assemble the App with an explicit DataStore backend. `data_path` is
     /// the file_manager datadir (Moonraker's `-d`); when null, a per-instance
-    /// `/tmp/phobos-data-<addr>` is used and `deinit` deletes it. `db_path`
+    /// `/tmp/phobos-data-<n>` is used and `deinit` deletes it. `db_path`
     /// defaults to `<datadir>/database/moonraker-sql.db` (sqlite) or
     /// `<datadir>/database` (file). Never keep real data under /tmp, which is
     /// tmpfs on embedded targets.
@@ -673,27 +673,16 @@ pub const App = struct {
         } else dd: {
             // Fixed scratch name, not the core pointer: an address-derived
             // path appears in logs/responses and cannot replay byte-for-byte.
-            // Probe upward from 0 so concurrent instances still get distinct
-            // dirs and a crashed run's stale dir is skipped, not reused.
-            // TMPDIR override: a relative or missing value falls back to
-            // /tmp (the historical default) rather than failing startup.
-            // Join with the platform separator (Dir.path.sep) instead of a
-            // hardcoded '/': TMPDIR on Windows uses '\\', and the fallback
-            // root is built from sep too so the scratch path stays native.
-            const default_tmp = comptime blk: {
-                var buf: [64]u8 = undefined;
-                buf[0] = std.Io.Dir.path.sep;
-                buf[1] = 't';
-                buf[2] = 'm';
-                buf[3] = 'p';
-                break :blk buf[0..4].*;
-            };
-            const fallback_tmp: []const u8 = &default_tmp;
-            const base = if (tmpdir) |td| (if (td.len > 0 and std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/\\") else fallback_tmp) else fallback_tmp;
-            var suffix: u32 = 0;
-            while (suffix < 1000) : (suffix += 1) {
+            // Probe upward from 0: creating the directory claims it, so
+            // concurrent instances get distinct dirs and a crashed run's stale
+            // dir is skipped, not reused.
+            // A relative or missing TMPDIR falls back to /tmp.
+            const fallback_tmp = std.Io.Dir.path.sep_str ++ "tmp";
+            const base = if (tmpdir) |td| (if (std.Io.Dir.path.isAbsolute(td)) std.mem.trimEnd(u8, td, "/\\") else fallback_tmp) else fallback_tmp;
+            if (base.len > 0) try std.Io.Dir.cwd().createDirPath(aio, base);
+            for (0..1000) |suffix| {
                 const dd_tmp = try std.mem.print(&dd_buf, "{s}{c}phobos-data-{d}", .{ base, std.Io.Dir.path.sep, suffix });
-                std.Io.Dir.cwd().createDirPath(aio, dd_tmp) catch |err| switch (err) {
+                std.Io.Dir.cwd().createDir(aio, dd_tmp, .default_dir) catch |err| switch (err) {
                     error.PathAlreadyExists => continue,
                     else => return err,
                 };
@@ -3946,6 +3935,26 @@ test "initWithStoreTmp: null data_path uses TMPDIR override for scratch datadir"
     defer app.deinit(std.testing.io);
     try std.testing.expect(std.mem.startsWith(u8, app.datadir, root));
     try std.testing.expect(std.mem.find(u8, app.datadir, "phobos-data-") != null);
+}
+
+test "initWithStoreTmp: instances sharing a TMPDIR get their own scratch datadir" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    // A crashed run left this one behind.
+    try tmp.dir.createDirPath(io, "phobos-data-0");
+    var first = try App.initWithStoreTmp(alloc, .sqlite, io, ":memory:", null, root);
+    defer first.deinit(io);
+    {
+        var second = try App.initWithStoreTmp(alloc, .sqlite, io, ":memory:", null, root);
+        defer second.deinit(io);
+        try std.testing.expect(!std.mem.eql(u8, first.datadir, second.datadir));
+    }
+    try std.Io.Dir.cwd().access(io, first.datadir, .{});
+    try tmp.dir.access(io, "phobos-data-0", .{});
 }
 
 test "initWithStoreTmp: relative TMPDIR falls back to /tmp scratch datadir" {
