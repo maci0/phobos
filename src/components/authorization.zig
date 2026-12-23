@@ -519,7 +519,7 @@ pub const User = struct {
 pub const TrustedConfig = struct {
     /// Exact IPs (v4/v6) that are trusted. Defaults to loopback v4,
     /// matching Moonraker's `trusted_clients` default and the value
-    /// `buildConfigDefaults` reports in `server.config`; a configured
+    /// `methods.config_defaults` reports in `server.config`; a configured
     /// `[authorization] trusted_clients` replaces this table wholesale.
     ips: []const IpAddress = &.{.{ .ip4 = .loopback(1) }},
     /// CIDR ranges: (network address, prefix bits).

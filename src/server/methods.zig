@@ -217,11 +217,7 @@ fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) 
 /// Mirror of Moonraker's `_handle_config_request` which returns every
 /// component's config section with per-component defaults.
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
-    // Moonraker's exact component config defaults, extracted from the golden
-    // capture of a stock Moonraker (commit 73e8d79) started without Klippy.
-    // Each known section gets these defaults unless overridden by the parsed
-    // config file.  Sorted alphabetically to match Moonraker serialization.
-    var config_obj = try buildConfigDefaults(alloc);
+    var config_obj = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, config_defaults, .{})).object;
 
     // `orig`: raw config-file values as strings (pre-coercion).
     var orig_obj: std.json.ObjectMap = .empty;
@@ -257,114 +253,39 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
     return .{ .object = obj };
 }
 
-/// Build the component config section defaults matching stock Moonraker.
-fn buildConfigDefaults(alloc: std.mem.Allocator) !std.json.ObjectMap {
-    var obj: std.json.ObjectMap = .empty;
-
-    {
-        var sec: std.json.ObjectMap = .empty;
-        try sec.put(alloc, "dev_mode", .{ .bool = false });
-        try sec.put(alloc, "enable_moonlight", .{ .bool = true });
-        const subs: std.json.Array = .init(alloc);
-        try sec.put(alloc, "subscriptions", .{ .array = subs });
-        try obj.put(alloc, "announcements", .{ .object = sec });
-    }
-    {
-        var sec: std.json.ObjectMap = .empty;
-        const cd: std.json.Array = .init(alloc);
-        try sec.put(alloc, "cors_domains", .{ .array = cd });
-        try sec.put(alloc, "default_source", .{ .string = "moonraker" });
-        try sec.put(alloc, "enable_api_key", .{ .bool = true });
-        try sec.put(alloc, "force_logins", .{ .bool = false });
-        try sec.put(alloc, "login_timeout", .{ .integer = 90 });
-        try sec.put(alloc, "max_login_attempts", .null);
-        var tc: std.json.Array = .init(alloc);
-        try tc.append(.{ .string = "127.0.0.1" });
-        try sec.put(alloc, "trusted_clients", .{ .array = tc });
-        try obj.put(alloc, "authorization", .{ .object = sec });
-    }
-    {
-        var sec: std.json.ObjectMap = .empty;
-        // Moonraker's data_store.py defaults. UIs read these as the history
-        // window length. Reporting 0 makes Mainsail's tempHistory size 0, which
-        // empties its chart series and crashes its init (Object.keys on it).
-        try sec.put(alloc, "gcode_store_size", .{ .integer = 1000 });
-        try sec.put(alloc, "temperature_store_size", .{ .integer = 1200 });
-        try obj.put(alloc, "data_store", .{ .object = sec });
-    }
-    {
-        var sec: std.json.ObjectMap = .empty;
-        try sec.put(alloc, "database_path", .null);
-        try sec.put(alloc, "enable_database_debug", .{ .bool = false });
-        try obj.put(alloc, "database", .{ .object = sec });
-    }
-    try obj.put(alloc, "dbus_manager", .{ .object = .empty });
-    try obj.put(alloc, "extensions", .{ .object = .empty });
-    {
-        var sec: std.json.ObjectMap = .empty;
-        try sec.put(alloc, "check_klipper_config_path", .{ .bool = true });
-        try sec.put(alloc, "config_path", .null);
-        try sec.put(alloc, "default_metadata_parser_timeout", .{ .float = 20.0 });
-        try sec.put(alloc, "enable_config_write_access", .{ .bool = true });
-        try sec.put(alloc, "enable_inotify_warnings", .{ .bool = true });
-        try sec.put(alloc, "enable_object_processing", .{ .bool = false });
-        try sec.put(alloc, "enable_observer_warnings", .{ .bool = true });
-        try sec.put(alloc, "file_system_observer", .{ .string = "inotify" });
-        try sec.put(alloc, "log_path", .null);
-        try sec.put(alloc, "queue_gcode_uploads", .{ .bool = false });
-        try obj.put(alloc, "file_manager", .{ .object = sec });
-    }
-    try obj.put(alloc, "history", .{ .object = .empty });
-    try obj.put(alloc, "http_client", .{ .object = .empty });
-    {
-        var sec: std.json.ObjectMap = .empty;
-        try sec.put(alloc, "automatic_transition", .{ .bool = false });
-        try sec.put(alloc, "job_transition_delay", .{ .float = 0.01 });
-        try sec.put(alloc, "job_transition_gcode", .{ .string = "" });
-        try sec.put(alloc, "load_on_startup", .{ .bool = false });
-        try obj.put(alloc, "job_queue", .{ .object = sec });
-    }
-    try obj.put(alloc, "job_state", .{ .object = .empty });
-    try obj.put(alloc, "klippy_apis", .{ .object = .empty });
-    {
-        var sec: std.json.ObjectMap = .empty;
-        try sec.put(alloc, "force_validation", .{ .bool = false });
-        // Moonraker default; the golden capture's "none" is its configured
-        // value, not the default. Must match MachineCtx.provider_name.
-        try sec.put(alloc, "provider", .{ .string = "systemd_dbus" });
-        try sec.put(alloc, "shutdown_action", .{ .string = "poweroff" });
-        try sec.put(alloc, "sudo_password", .null);
-        try sec.put(alloc, "validate_config", .{ .bool = true });
-        try sec.put(alloc, "validate_service", .{ .bool = true });
-        try obj.put(alloc, "machine", .{ .object = sec });
-    }
-    try obj.put(alloc, "proc_stats", .{ .object = .empty });
-    {
-        var sec: std.json.ObjectMap = .empty;
-        try sec.put(alloc, "secrets_path", .null);
-        try obj.put(alloc, "secrets", .{ .object = sec });
-    }
-    {
-        var sec: std.json.ObjectMap = .empty;
-        try sec.put(alloc, "enable_debug_logging", .{ .bool = false });
-        try sec.put(alloc, "host", .{ .string = "127.0.0.1" });
-        try sec.put(alloc, "klippy_uds_address", .{ .string = "/tmp/klippy_uds" });
-        try sec.put(alloc, "max_upload_size", .{ .integer = 1024 });
-        try sec.put(alloc, "max_websocket_connections", .{ .integer = 50 });
-        try sec.put(alloc, "port", .{ .integer = 7125 });
-        try sec.put(alloc, "route_prefix", .null);
-        try sec.put(alloc, "ssl_certificate_path", .null);
-        try sec.put(alloc, "ssl_key_path", .null);
-        try sec.put(alloc, "ssl_port", .{ .integer = 7130 });
-        try sec.put(alloc, "use_xheaders", .{ .bool = true });
-        try obj.put(alloc, "server", .{ .object = sec });
-    }
-    try obj.put(alloc, "shell_command", .{ .object = .empty });
-    try obj.put(alloc, "template", .{ .object = .empty });
-    try obj.put(alloc, "webcam", .{ .object = .empty });
-
-    return obj;
-}
+/// Component config defaults from the golden capture of a stock Moonraker (commit
+/// 73e8d79) started without Klippy, sorted as it serializes them.
+///
+/// `data_store` sizes are the history windows UIs read: 0 would make Mainsail's
+/// tempHistory empty and crash its init. `machine.provider` must match
+/// `MachineCtx.provider_name`.
+const config_defaults =
+    \\{"announcements":{"dev_mode":false,"enable_moonlight":true,"subscriptions":[]},
+    \\"authorization":{"cors_domains":[],"default_source":"moonraker","enable_api_key":true,"force_logins":false,
+    \\  "login_timeout":90,"max_login_attempts":null,"trusted_clients":["127.0.0.1"]},
+    \\"data_store":{"gcode_store_size":1000,"temperature_store_size":1200},
+    \\"database":{"database_path":null,"enable_database_debug":false},
+    \\"dbus_manager":{},
+    \\"extensions":{},
+    \\"file_manager":{"check_klipper_config_path":true,"config_path":null,"default_metadata_parser_timeout":20.0,
+    \\  "enable_config_write_access":true,"enable_inotify_warnings":true,"enable_object_processing":false,
+    \\  "enable_observer_warnings":true,"file_system_observer":"inotify","log_path":null,"queue_gcode_uploads":false},
+    \\"history":{},
+    \\"http_client":{},
+    \\"job_queue":{"automatic_transition":false,"job_transition_delay":0.01,"job_transition_gcode":"","load_on_startup":false},
+    \\"job_state":{},
+    \\"klippy_apis":{},
+    \\"machine":{"force_validation":false,"provider":"systemd_dbus","shutdown_action":"poweroff","sudo_password":null,
+    \\  "validate_config":true,"validate_service":true},
+    \\"proc_stats":{},
+    \\"secrets":{"secrets_path":null},
+    \\"server":{"enable_debug_logging":false,"host":"127.0.0.1","klippy_uds_address":"/tmp/klippy_uds",
+    \\  "max_upload_size":1024,"max_websocket_connections":50,"port":7125,"route_prefix":null,
+    \\  "ssl_certificate_path":null,"ssl_key_path":null,"ssl_port":7130,"use_xheaders":true},
+    \\"shell_command":{},
+    \\"template":{},
+    \\"webcam":{}}
+;
 
 /// Coerce a string (parsed from config) to a JSON value matching the type of
 /// `default_val`. Mirrors Moonraker's per-component config coercion rules.
