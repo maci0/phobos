@@ -429,11 +429,73 @@ fn gitIsAncestor(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, an
     };
 }
 
-/// Run `git reset --hard <ref>` in a repo. Destructive: overwrites local
-/// changes. Returns true on success, false on failure.
-fn gitReset(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ref: []const u8, ctx: ?*const UpdateCtx) bool {
-    if (repo_path.len == 0 or !gitRefSafe(ref)) return false;
-    return gitCheck(io, alloc, repo_path, &.{ "reset", "--hard", ref }, ctx);
+/// Whether `channel` offers the release tagged `tag` (Moonraker GitVersion):
+/// `stable` takes final releases, `beta` everything but alphas.
+fn channelAccepts(channel: []const u8, tag: []const u8) bool {
+    const digits = "0123456789";
+    var rest = if (std.ascii.startsWithIgnoreCase(tag, "v")) tag[1..] else tag;
+    while (true) {
+        const end = std.mem.findNone(u8, rest, digits) orelse rest.len;
+        if (end == 0) return false;
+        rest = rest[end..];
+        if (rest.len < 2 or rest[0] != '.' or !std.ascii.isDigit(rest[1])) break;
+        rest = rest[1..];
+    }
+    var alpha = false;
+    var pre_release = false;
+    const separators = "-_.";
+    const word = if (rest.len > 0 and std.mem.findScalar(u8, separators, rest[0]) != null) rest[1..] else rest;
+    for ([_][]const u8{ "alpha", "beta", "preview", "pre", "rc", "a", "b", "c" }) |name| {
+        if (!std.ascii.startsWithIgnoreCase(word, name)) continue;
+        pre_release = true;
+        alpha = name[0] == 'a';
+        rest = word[name.len..];
+        if (rest.len > 0 and std.mem.findScalar(u8, separators, rest[0]) != null) rest = rest[1..];
+        rest = std.mem.trimStart(u8, rest, digits);
+        break;
+    }
+    var commits_past_tag = false;
+    if (rest.len > 1 and rest[0] == '-') {
+        if (std.mem.findNone(u8, rest[1..], digits) != null) return false;
+        commits_past_tag = std.mem.findNone(u8, rest[1..], "0") != null;
+    } else if (rest.len != 0) return false;
+    return if (std.mem.eql(u8, channel, "stable")) !pre_release and !commits_past_tag else !alpha;
+}
+
+const Upstream = struct {
+    commit: []const u8,
+    /// The configured `pinned_commit` is not in the repository.
+    pin_missing: bool = false,
+};
+
+/// The commit an update moves `head` to (GitRepo._get_upstream_version): the
+/// pinned commit, the newest release tag of a stable or beta channel, or the
+/// tip of `remote_ref`. A pin or channel that offers nothing newer yields
+/// `head`. Null when `remote_ref` is unknown. `alloc` is a request arena.
+fn upstreamCommit(io: std.Io, alloc: std.mem.Allocator, src: Source, head: []const u8, remote_ref: []const u8, ctx: ?*const UpdateCtx) !?Upstream {
+    if (src.pinned_commit.len > 0) {
+        const spec = try alloc.print("{s}^{{commit}}", .{src.pinned_commit});
+        const pin = gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "--verify", spec }, ctx) orelse
+            return .{ .commit = head, .pin_missing = true };
+        return .{ .commit = if (gitIsAncestor(io, alloc, src.repo_path, head, pin, ctx) == true) pin else head };
+    }
+    const tip = gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "--verify", remote_ref }, ctx) orelse return null;
+    if (!src.tracksTags()) return .{ .commit = tip };
+    const contains = try alloc.print("--contains={s}", .{head});
+    const merged = try alloc.print("--merged={s}", .{remote_ref});
+    const tags = gitOutput(io, alloc, src.repo_path, &.{
+        "for-each-ref",                                                                                                        "--count=100", "--sort=-creatordate", contains, merged,
+        "--format=%(if)%(*objecttype)%(then)%(*objecttype) %(*objectname)%(else)%(objecttype) %(objectname)%(end) %(refname)", "refs/tags",
+    }, ctx) orelse return .{ .commit = head };
+    var lines = std.mem.splitScalar(u8, tags, '\n');
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        if (!std.mem.eql(u8, words.next() orelse continue, "commit")) continue;
+        const commit = words.next() orelse continue;
+        const ref = words.next() orelse continue;
+        if (channelAccepts(src.channel, std.Io.Dir.path.basename(ref))) return .{ .commit = commit };
+    }
+    return .{ .commit = head };
 }
 
 // --- Per-source status shape (get_update_status) ---
@@ -444,12 +506,6 @@ fn gitReset(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, ref: []
 /// populate version, hash, branch, and dirty/detached state. Falls back to
 /// honest "?" defaults when the repo is absent (unit tests, dev workstation).
 fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*const UpdateCtx) !std.json.Value {
-    return buildGitStatusHead(io, alloc, src, ctx, null);
-}
-
-/// Same as `buildGitStatus`, reusing a known-good `rev-parse HEAD` output
-/// for `current_hash` instead of spawning git again for it. Null probes.
-fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*const UpdateCtx, known_head: ?[]const u8) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
 
     // --- AppDeploy.get_update_status base keys ---
@@ -478,6 +534,7 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
     try obj.put(alloc, "repo_name", .{ .string = src.repo_name });
 
     var branch: []const u8 = src.branch;
+    var full_version: []const u8 = "?";
     var version: []const u8 = if (src.pinned_version.len > 0) src.pinned_version else "?";
     var remote_version: []const u8 = if (src.pinned_remote_version.len > 0) src.pinned_remote_version else "?";
     var current_hash: []const u8 = if (src.pinned_hash.len > 0) src.pinned_hash else "?";
@@ -493,123 +550,87 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
     var commits_behind_count: i64 = src.pinned_behind;
     var commits_behind: std.json.Array = .init(alloc);
 
-    if (io) |live_io| {
-        if (src.repo_path.len > 0) {
-            // Read the full ref because a release tag can share the branch name.
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "symbolic-ref", "-q", "HEAD" }, ctx)) |ref| {
-                if (std.mem.startsWith(u8, ref, "refs/heads/")) branch = ref["refs/heads/".len..];
+    if (io) |live_io| if (src.repo_path.len > 0) {
+        // Moonraker detects a repo only by the `.git` entry at the configured
+        // path itself: an empty prefix means the path is a work tree top. Git
+        // is not asked anything else without one, so a parent repository
+        // never answers for the path.
+        const prefix = gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "--show-prefix" }, ctx);
+        repo_detected = false;
+        var modified: std.ArrayList(u8) = .empty;
+        var untracked: std.ArrayList(u8) = .empty;
+        var pin_missing = false;
+        if (prefix != null and prefix.?.len == 0) {
+            if (gitRun(live_io, alloc, src.repo_path, &.{ "status", "--porcelain", "-z" }, git_local_timeout_s, ctx)) |porcelain| {
+                defer alloc.free(porcelain.stdout);
+                defer alloc.free(porcelain.stderr);
+                repo_detected = porcelain.term == .exited and porcelain.term.exited == 0;
+                if (repo_detected) try listChangedFiles(alloc, porcelain.stdout, &modified, &untracked);
+            } else |err| {
+                repo_detected = err == error.StreamTooLong;
+                untracked_src_known_empty = !repo_detected;
+            }
+        }
+        if (untracked.items.len > 0) untracked_src_known_empty = false;
+
+        if (repo_detected) {
+            if (currentBranch(live_io, alloc, src.repo_path, ctx)) |name| {
+                branch = name;
             } else detached = true;
 
-            const remote_ref = try alloc.print("origin/{s}", .{branch});
-            var full_version: []const u8 = version;
             if (gitOutput(live_io, alloc, src.repo_path, &describe_head, ctx)) |described| {
                 full_version = described;
                 version = try liveGitVersion(live_io, alloc, src.repo_path, described, "HEAD", ctx);
             }
-            try obj.put(alloc, "full_version_string", .{ .string = full_version });
-            if (gitRefSafe(remote_ref)) if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--always", "--tags", "--long", "--abbrev=8", remote_ref }, ctx)) |described| {
-                remote_version = try liveGitVersion(live_io, alloc, src.repo_path, described, remote_ref, ctx);
-            };
-
-            // current_hash: git rev-parse HEAD (probed output reused when known)
-            if (known_head) |ch| {
-                current_hash = ch;
-            } else if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx)) |ch| {
-                current_hash = ch;
-            }
-
-            // remote_hash: git rev-parse origin/<branch>
-            if (gitRefSafe(remote_ref)) if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", remote_ref }, ctx)) |rh| {
-                remote_hash = rh;
-            };
-
-            // Moonraker detects a repo only by the `.git` entry at the
-            // configured path itself: an empty prefix means it is the work
-            // tree top, not a directory inside some parent repository.
-            const prefix = gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "--show-prefix" }, ctx);
-            const at_top = prefix != null and prefix.?.len == 0;
-            repo_detected = false;
-
             // Moonraker's is_dirty is the `--dirty` suffix of git describe:
             // tracked changes only, untracked files never count.
             is_dirty = std.mem.endsWith(u8, full_version, "-dirty");
-            var modified: std.ArrayList(u8) = .empty;
-            var untracked: std.ArrayList(u8) = .empty;
-            if (at_top) {
-                if (gitRun(live_io, alloc, src.repo_path, &.{ "status", "--porcelain", "-z" }, git_local_timeout_s, ctx)) |porcelain| {
-                    defer alloc.free(porcelain.stdout);
-                    defer alloc.free(porcelain.stderr);
-                    repo_detected = porcelain.term == .exited and porcelain.term.exited == 0;
-                    if (repo_detected) {
-                        // -z: NUL-terminated fields with raw (unquoted) names.
-                        // Plain porcelain C-quotes non-ASCII/control names
-                        // ("caf\303\251.py"), which mangled the reported
-                        // names and hid untracked café.py source files from
-                        // isSourceFile (extension ".py\"" != ".py").
-                        var fields = std.mem.splitScalar(u8, porcelain.stdout, 0);
-                        var rename_src_pending = false;
-                        while (fields.next()) |field| {
-                            if (field.len == 0) continue;
-                            // A rename/copy entry's source path follows as
-                            // its own NUL field; it carries no XY prefix.
-                            if (rename_src_pending) {
-                                rename_src_pending = false;
-                                continue;
-                            }
-                            const entry = porcelainEntry(field) orelse continue;
-                            if (std.mem.findScalar(u8, entry.prefix, 'R') != null or
-                                std.mem.findScalar(u8, entry.prefix, 'C') != null) rename_src_pending = true;
-                            if (std.mem.eql(u8, entry.prefix, "M")) {
-                                try appendPyListItem(alloc, &modified, entry.name);
-                            } else if (std.mem.eql(u8, entry.prefix, "??") and isSourceFile(entry.name)) {
-                                try appendPyListItem(alloc, &untracked, entry.name);
-                            }
-                        }
-                    }
-                } else |err| {
-                    repo_detected = err == error.StreamTooLong;
-                    untracked_src_known_empty = !repo_detected;
+
+            const remote_ref = try alloc.print("{s}{s}", .{ remotes_prefix, branch });
+            if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx)) |head| {
+                current_hash = head;
+                if (try upstreamCommit(live_io, alloc, src, head, remote_ref, ctx)) |upstream| {
+                    remote_hash = upstream.commit;
+                    pin_missing = upstream.pin_missing;
+                }
+                const behind = !std.mem.eql(u8, remote_hash, "?") and !std.mem.eql(u8, remote_hash, head);
+                // check_diverged compares with the remote branch itself and is
+                // skipped while detached. HEAD at that branch cannot diverge.
+                if (!detached and (behind or src.pinned_commit.len > 0 or src.tracksTags()))
+                    diverged = gitIsAncestor(live_io, alloc, src.repo_path, head, remote_ref, ctx) == false;
+                if (behind) {
+                    const range = try alloc.print("{s}..{s}", .{ head, remote_hash });
+                    const listed = if (gitOutput(live_io, alloc, src.repo_path, &.{ "log", range, "--decorate-refs=refs/tags/*", commit_log_format, max_commits_arg }, ctx)) |log|
+                        try parseCommits(alloc, log, &commits_behind)
+                    else
+                        0;
+                    commits_behind_count = @intCast(listed);
+                    // A full or unreadable list does not say how many there are.
+                    if (listed == 0 or listed == max_listed_commits)
+                        if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-list", "--count", range }, ctx)) |count| {
+                            commits_behind_count = std.fmt.parseInt(i64, count, 10) catch commits_behind_count;
+                        };
                 }
             }
-            if (untracked.items.len > 0) untracked_src_known_empty = false;
-
-            // check_diverged: HEAD is not an ancestor of the tracked remote
-            // branch. Skipped while detached, as in Moonraker.
-            if (repo_detected and !detached and !std.mem.eql(u8, remote_hash, "?")) {
-                if (gitRun(live_io, alloc, src.repo_path, &.{ "merge-base", "--is-ancestor", "HEAD", remote_ref }, git_local_timeout_s, ctx)) |ancestor| {
-                    defer alloc.free(ancestor.stdout);
-                    defer alloc.free(ancestor.stderr);
-                    diverged = ancestor.term == .exited and ancestor.term.exited == 1;
-                } else |_| {}
+            if (!std.mem.eql(u8, remote_hash, "?")) {
+                if (gitOutput(live_io, alloc, src.repo_path, &.{ "describe", "--always", "--tags", "--long", "--abbrev=8", remote_hash }, ctx)) |described|
+                    remote_version = try liveGitVersion(live_io, alloc, src.repo_path, described, remote_hash, ctx);
             }
-
-            // GitRepo._check_warnings order; debug mode is never on in
-            // phobos, so a detached HEAD is a warning, not an anomaly.
-            if (!repo_detected) try warnings.append(.{ .string = "No git repo detected at configured path" });
-            if (untracked.items.len > 0)
-                try anomalies.append(.{ .string = try alloc.print("Repo has untracked source files: [{s}]", .{untracked.items}) });
-            if (diverged) try anomalies.append(.{ .string = "Repo has diverged from remote" });
-            if (detached) try warnings.append(.{ .string = "Detached HEAD detected" });
-            if (is_dirty)
-                try warnings.append(.{ .string = try alloc.print("Repo is dirty.  Detected the following modified files: [{s}]", .{modified.items}) });
-
-            const behind_range = try alloc.print("HEAD..{s}", .{remote_ref});
-            if (gitOutput(live_io, alloc, src.repo_path, &.{ "log", behind_range, "--decorate-refs=refs/tags/*", commit_log_format, max_commits_arg }, ctx)) |log| {
-                const listed = try parseCommits(alloc, log, &commits_behind);
-                commits_behind_count = @intCast(listed);
-                // A full list does not say how many commits there are.
-                if (listed == max_listed_commits)
-                    if (gitOutput(live_io, alloc, src.repo_path, &.{ "rev-list", "--count", behind_range }, ctx)) |count| {
-                        commits_behind_count = std.fmt.parseInt(i64, count, 10) catch commits_behind_count;
-                    };
-            }
-        } else {
-            try obj.put(alloc, "full_version_string", .{ .string = "?" });
         }
-    } else {
-        try obj.put(alloc, "full_version_string", .{ .string = "?" });
-    }
 
+        // GitRepo._check_warnings order; debug mode is never on in
+        // phobos, so a detached HEAD is a warning, not an anomaly.
+        if (pin_missing) try anomalies.append(.{ .string = try alloc.print("Pinned Commit {s} does not exist", .{src.pinned_commit}) });
+        if (!repo_detected) try warnings.append(.{ .string = "No git repo detected at configured path" });
+        if (untracked.items.len > 0)
+            try anomalies.append(.{ .string = try alloc.print("Repo has untracked source files: [{s}]", .{untracked.items}) });
+        if (diverged) try anomalies.append(.{ .string = "Repo has diverged from remote" });
+        if (detached) try warnings.append(.{ .string = "Detached HEAD detected" });
+        if (is_dirty)
+            try warnings.append(.{ .string = try alloc.print("Repo is dirty.  Detected the following modified files: [{s}]", .{modified.items}) });
+    };
+
+    try obj.put(alloc, "full_version_string", .{ .string = full_version });
     try obj.put(alloc, "branch", .{ .string = try alloc.dupe(u8, branch) });
     try obj.put(alloc, "version", .{ .string = try alloc.dupe(u8, version) });
     try obj.put(alloc, "remote_version", .{ .string = try alloc.dupe(u8, remote_version) });
@@ -637,8 +658,6 @@ fn buildGitStatusHead(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?
     return .{ .object = obj };
 }
 
-const describe_head = [_][]const u8{ "describe", "--always", "--tags", "--long", "--dirty", "--abbrev=8" };
-
 /// The version Moonraker shows for `ref`: `<tag>-<commits since>`, or
 /// `v0.0.0-<commit count>` when no tag reaches it. `alloc` is a request arena.
 fn liveGitVersion(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, described: []const u8, ref: []const u8, ctx: ?*const UpdateCtx) ![]const u8 {
@@ -648,6 +667,25 @@ fn liveGitVersion(io: std.Io, alloc: std.mem.Allocator, repo_path: []const u8, d
     return alloc.print("v0.0.0-{s}", .{count});
 }
 
+/// Append the modified and the untracked source files of a `git status
+/// --porcelain -z` listing to two Python list bodies. -z keeps raw names:
+/// plain porcelain C-quotes non-ASCII ones, which hides their extension.
+fn listChangedFiles(alloc: std.mem.Allocator, porcelain: []const u8, modified: *std.ArrayList(u8), untracked: *std.ArrayList(u8)) !void {
+    var fields = std.mem.splitScalar(u8, porcelain, 0);
+    while (fields.next()) |field| {
+        const entry = porcelainEntry(field) orelse continue;
+        // The source path of a rename or copy follows as its own field.
+        if (std.mem.findAny(u8, entry.prefix, "RC") != null) _ = fields.next();
+        if (std.mem.eql(u8, entry.prefix, "M")) {
+            try appendPyListItem(alloc, modified, entry.name);
+        } else if (std.mem.eql(u8, entry.prefix, "??") and isSourceFile(entry.name)) {
+            try appendPyListItem(alloc, untracked, entry.name);
+        }
+    }
+}
+
+const remotes_prefix = "refs/remotes/origin/";
+const describe_head = [_][]const u8{ "describe", "--always", "--tags", "--long", "--dirty", "--abbrev=8" };
 /// Moonraker GIT_MAX_LOG_CNT.
 const max_listed_commits = 100;
 const max_commits_arg = std.fmt.comptimePrint("--max-count={d}", .{max_listed_commits});
@@ -869,13 +907,13 @@ const live_git_fields = [_][]const u8{
     "is_valid", "warnings",            "anomalies",
 };
 
-/// Replace `live_git_fields` in a cached status with the values from `live`
-/// (a `buildGitStatus` result of a readable repository). Values are borrowed
-/// from `live`.
+/// Replace the fields of a cached status that `live` (a `buildGitStatus`
+/// result) knows better. Without a repository that is only its absence: the
+/// cached versions and hashes stay. Values are borrowed from `live`.
 fn overlayLiveGit(alloc: std.mem.Allocator, status: *std.json.ObjectMap, live: std.json.ObjectMap) !void {
-    for (live_git_fields) |field| {
-        try status.put(alloc, field, live.get(field) orelse continue);
-    }
+    const detected = live.get("repo_detected") orelse return;
+    const fields: []const []const u8 = if (detected == .bool and detected.bool) &live_git_fields else &.{ "repo_detected", "is_valid", "warnings" };
+    for (fields) |field| try status.put(alloc, field, live.get(field) orelse continue);
 }
 
 fn rateValue(value: ?i64) std.json.Value {
@@ -924,13 +962,8 @@ fn buildStatusPayload(ctx: *UpdateCtx, alloc: std.mem.Allocator) !std.json.Value
             std.json.Value{ .object = .empty }
         else
             try buildSourceStatus(ctx.io, alloc, src, ctx);
-        if (entry != null and src.type == .git_repo) if (ctx.io) |io| {
-            // Probe HEAD once: dead repos stop at this single subprocess
-            // instead of the full live probe, and its output is reused as
-            // current_hash by buildGitStatusHead (no second rev-parse).
-            if (gitOutput(io, alloc, src.repo_path, &.{ "rev-parse", "HEAD" }, ctx)) |head|
-                try overlayLiveGit(alloc, &status.object, (try buildGitStatusHead(io, alloc, src, ctx, head)).object);
-        };
+        if (entry != null and src.type == .git_repo and ctx.io != null and src.repo_path.len > 0)
+            try overlayLiveGit(alloc, &status.object, (try buildGitStatus(ctx.io, alloc, src, ctx)).object);
         if (src.type == .git_repo and status.object.contains("rollback_version")) {
             if (try rollbackState(alloc, src.name, own_cached, cached)) |state|
                 try status.object.put(alloc, "rollback_version", .{ .string = shortGitVersion(state.version) });
@@ -1069,19 +1102,10 @@ pub fn handleRefresh(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
     return refreshSources(ctx, params, alloc, false);
 }
 
-fn skipAutomaticRefresh(ctx: *const UpdateCtx, alloc: std.mem.Allocator, name: []const u8) !bool {
-    if (ctx.compatibility != .forge_x) return false;
-    const store = ctx.store orelse return false;
-    const cached = (try store.getItem(alloc, "update_manager", name)) orelse return false;
-    if (cached != .object) return false;
-    const marker = cached.object.get("last_cfg_hash") orelse return false;
-    return marker == .string and std.mem.eql(u8, marker.string, "***skip***");
-}
-
-fn skipAutomaticRefreshCached(ctx: *const UpdateCtx, name: []const u8, namespace: std.json.Value) !bool {
-    if (ctx.compatibility != .forge_x) return false;
-    if (ctx.store == null) return false;
-    if (namespace != .object) return false;
+/// Whether Forge-X marked `name` in Moonraker's `update_manager` namespace as
+/// not to be refreshed automatically.
+fn skipAutomaticRefresh(ctx: *const UpdateCtx, name: []const u8, namespace: std.json.Value) bool {
+    if (ctx.compatibility != .forge_x or namespace != .object) return false;
     const cached = namespace.object.get(name) orelse return false;
     if (cached != .object) return false;
     const marker = cached.object.get("last_cfg_hash") orelse return false;
@@ -1123,10 +1147,12 @@ test "Forge-X skip markers affect automatic refresh only" {
     var ctx = testCtx();
     defer ctx.deinit();
     ctx.store = db.dataStore();
-    try testing.expect(!try skipAutomaticRefresh(&ctx, a, "moonraker"));
+    const cached = try db.dataStore().getNamespace(a, "update_manager");
+    try testing.expect(!skipAutomaticRefresh(&ctx, "moonraker", cached));
     ctx.compatibility = .forge_x;
-    try testing.expect(try skipAutomaticRefresh(&ctx, a, "moonraker"));
-    try testing.expect(!try skipAutomaticRefresh(&ctx, a, "klipper"));
+    try testing.expect(skipAutomaticRefresh(&ctx, "moonraker", cached));
+    try testing.expect(!skipAutomaticRefresh(&ctx, "klipper", cached));
+    try testing.expect(!skipAutomaticRefresh(&ctx, "moonraker", .null));
     _ = try handleRefresh(&ctx, .null, a);
 }
 
@@ -1161,9 +1187,6 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
         if (ctx.findSource(n) == null) return error.InvalidParams;
     }
     if (ctx.busy.load(.acquire) or ctx.isPrinting()) return error.UpdateBusy;
-    // Automatic refresh reads the cache namespace once for the whole loop;
-    // skipAutomaticRefresh previously re-scanned it per source. The
-    // per-request arena owns the value (as everywhere else in this file).
     const cached_own = if (automatic and ctx.store != null) try ctx.store.?.getNamespace(alloc, "update_manager") else .null;
     const payload = blk: {
         try ctx.commands.lock(ctx.clock_io);
@@ -1171,7 +1194,7 @@ fn refreshSources(ctx: *UpdateCtx, params: std.json.Value, alloc: std.mem.Alloca
         if (ctx.busy.load(.acquire) or ctx.isPrinting()) return error.UpdateBusy;
         for (ctx.sources) |src| {
             if (name) |n| if (!std.mem.eql(u8, src.name, n)) continue;
-            if (automatic and try skipAutomaticRefreshCached(ctx, src.name, cached_own)) continue;
+            if (automatic and skipAutomaticRefresh(ctx, src.name, cached_own)) continue;
             try refreshSource(ctx, alloc, src);
         }
         ctx.last_status_refresh = .now(ctx.clock_io, .awake);
@@ -1262,27 +1285,27 @@ const invalid_repo = "Update aborted, repo not valid";
 
 /// GitDeploy.update: refuse a detached, diverged or modified repository, fetch,
 /// then move the checked-out branch to its upstream commit. A remote whose
-/// history was rewritten is followed with a hard reset. The replaced
-/// commit is recorded for rollback. Returns whether HEAD moved. `alloc` is a
-/// request arena.
+/// history was rewritten is followed with a hard reset. The replaced commit is
+/// recorded for rollback. Returns whether HEAD moved. `alloc` is a request
+/// arena.
 fn updateRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, io: std.Io, src: Source) !bool {
     const path = src.repo_path;
     const branch = currentBranch(io, alloc, path, ctx) orelse return gitFailed(ctx, invalid_repo);
-    const remote_ref = try alloc.print("refs/remotes/origin/{s}", .{branch});
+    const remote_ref = try alloc.print("{s}{s}", .{ remotes_prefix, branch });
     const previous = gitOutput(io, alloc, path, &.{ "rev-parse", "HEAD" }, ctx) orelse return error.GitFailed;
     const version = gitOutput(io, alloc, path, &describe_head, ctx) orelse return error.GitFailed;
     if (gitIsAncestor(io, alloc, path, previous, remote_ref, ctx) == false) return gitFailed(ctx, invalid_repo);
     if (std.mem.endsWith(u8, version, "-dirty")) return gitFailed(ctx, "Update aborted, repo has been modified");
     notifyLine(ctx, alloc, src.name, 0, false, "Fetching {s}...", .{src.name});
     try updateGit(ctx, alloc, path, &.{ "fetch", "origin", "--prune" });
-    const upstream = gitOutput(io, alloc, path, &.{ "rev-parse", "--verify", remote_ref }, ctx) orelse
+    const upstream = (try upstreamCommit(io, alloc, src, previous, remote_ref, ctx)) orelse
         return gitFailed(ctx, try alloc.print("origin has no branch {s}", .{branch}));
-    if (std.mem.eql(u8, upstream, previous)) return false;
-    if (gitIsAncestor(io, alloc, path, previous, upstream, ctx) orelse return error.GitFailed) {
-        try updateGit(ctx, alloc, path, &.{ "merge", "--ff-only", upstream });
+    if (std.mem.eql(u8, upstream.commit, previous)) return false;
+    if (gitIsAncestor(io, alloc, path, previous, upstream.commit, ctx) orelse return error.GitFailed) {
+        try updateGit(ctx, alloc, path, &.{ "merge", "--ff-only", upstream.commit });
     } else {
         notifyLine(ctx, alloc, src.name, 0, false, "Repo has diverged, attempting git reset", .{});
-        try updateGit(ctx, alloc, path, &.{ "reset", "--hard", upstream });
+        try updateGit(ctx, alloc, path, &.{ "reset", "--hard", upstream.commit });
     }
     saveRollback(ctx, alloc, src.name, .{ .commit = previous, .branch = branch, .version = version });
     return true;
@@ -1677,7 +1700,7 @@ fn recoverRepo(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, hard: boo
             try updateGit(ctx, alloc, path, &.{ "clean", "-fd" });
         } else {
             if (!gitRefSafe(src.branch)) return gitFailed(ctx, "Invalid primary_branch");
-            const remote_ref = try alloc.print("refs/remotes/origin/{s}", .{src.branch});
+            const remote_ref = try alloc.print("{s}{s}", .{ remotes_prefix, src.branch });
             // Restoring fails without tracked files; the reset still applies.
             _ = gitCheck(io, alloc, path, &.{ "checkout", "--", "." }, ctx);
             try updateGit(ctx, alloc, path, &.{ "checkout", src.branch, "--" });
@@ -1931,11 +1954,9 @@ test "status reports the live repository over a stale cached git record" {
     const a = arena.allocator();
     try testing.expect(gitCheck(io, a, repo.path, &.{ "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "upstream" }, null));
     try testing.expect(gitFetch(io, a, repo.path, null));
-    // gitReset refuses ancestor syntax (HEAD~1) as an option-injection
-    // guard; reset by the parent hash instead, same resulting HEAD.
     const parent = gitOutput(io, a, repo.path, &.{ "rev-parse", "HEAD~1" }, null).?;
     defer a.free(parent);
-    try testing.expect(gitReset(io, a, repo.path, parent, null));
+    try testing.expect(gitCheck(io, a, repo.path, &.{ "reset", "-q", "--hard", parent }, null));
     const head = gitOutput(io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
     const remote = gitOutput(io, a, repo.path, &.{ "rev-parse", "origin/main" }, null).?;
     try testing.expect(gitCheck(io, a, repo.path, &.{ "tag", "main", "HEAD" }, null));
@@ -2013,6 +2034,159 @@ test "commits behind keep every field, their tags and the full count" {
     try testing.expectEqualStrings("first", first.get("subject").?.string);
     try testing.expectEqualStrings("body: with a colon", first.get("message").?.string);
     try testing.expectEqualStrings("", tagged.items[1].object.get("message").?.string);
+}
+
+test "channelAccepts agrees with Moonraker's GitVersion" {
+    const Case = struct { tag: []const u8, stable: bool, beta: bool };
+    for ([_]Case{
+        .{ .tag = "v1", .stable = true, .beta = true },
+        .{ .tag = "1.0.0", .stable = true, .beta = true },
+        .{ .tag = "V2.3.4", .stable = true, .beta = true },
+        .{ .tag = "v1.2.3-0", .stable = true, .beta = true },
+        .{ .tag = "v1.2.3-5", .stable = false, .beta = true },
+        .{ .tag = "v1.0-beta.1", .stable = false, .beta = true },
+        .{ .tag = "v1.0-beta-3", .stable = false, .beta = true },
+        .{ .tag = "v1.0rc2", .stable = false, .beta = true },
+        .{ .tag = "v1.0_rc1", .stable = false, .beta = true },
+        .{ .tag = "v1.0c1", .stable = false, .beta = true },
+        .{ .tag = "v1.0.0b3-2", .stable = false, .beta = true },
+        .{ .tag = "v1.0-pre", .stable = false, .beta = true },
+        .{ .tag = "v1.0.0-preview2", .stable = false, .beta = true },
+        .{ .tag = "v1.0-alpha", .stable = false, .beta = false },
+        .{ .tag = "v1.0a1", .stable = false, .beta = false },
+        .{ .tag = "nightly", .stable = false, .beta = false },
+        .{ .tag = "v", .stable = false, .beta = false },
+        .{ .tag = "v1.", .stable = false, .beta = false },
+        .{ .tag = "v1.0-foo", .stable = false, .beta = false },
+        .{ .tag = "v1.0.post1", .stable = false, .beta = false },
+        .{ .tag = "release-1.0", .stable = false, .beta = false },
+        .{ .tag = "", .stable = false, .beta = false },
+    }) |case| {
+        errdefer std.debug.print("tag '{s}'\n", .{case.tag});
+        try testing.expectEqual(case.stable, channelAccepts("stable", case.tag));
+        try testing.expectEqual(case.beta, channelAccepts("beta", case.tag));
+    }
+}
+
+test "fuzz channelAccepts: stable releases are a subset of beta ones" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const parts = [_][]const u8{ "v", "1", "0", ".", "-", "_", "alpha", "beta", "rc", "a", "b", "x" };
+            var buffer: [64]u8 = undefined;
+            var tag: std.Io.Writer = .fixed(&buffer);
+            for (0..smith.valueRangeAtMostWithHash(u8, 0, 10, 0)) |_|
+                try tag.writeAll(parts[smith.valueRangeAtMostWithHash(u8, 0, parts.len - 1, 1)]);
+            const text = tag.buffered();
+            if (channelAccepts("stable", text)) {
+                try testing.expect(channelAccepts("beta", text));
+                try testing.expect(std.mem.findAny(u8, text, "abx_") == null);
+            }
+        }
+    }.run, .{});
+}
+
+test "listChangedFiles separates modified, untracked source and renamed files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var modified: std.ArrayList(u8) = .empty;
+    var untracked: std.ArrayList(u8) = .empty;
+    try listChangedFiles(arena.allocator(), " M a.py\x00R  new.py\x00?? old.py\x00?? caf\u{e9}.py\x00?? notes.txt\x00", &modified, &untracked);
+    try testing.expectEqualStrings("'a.py'", modified.items);
+    try testing.expectEqualStrings("'caf\u{e9}.py'", untracked.items);
+}
+
+test "fuzz listChangedFiles: arbitrary listings only add names they contain" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            const alphabet = "\x00 MRC?a.py";
+            var listing: [64]u8 = undefined;
+            smith.bytesWithHash(&listing, 0);
+            for (&listing) |*c| c.* = alphabet[c.* % alphabet.len];
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var modified: std.ArrayList(u8) = .empty;
+            var untracked: std.ArrayList(u8) = .empty;
+            try listChangedFiles(arena.allocator(), &listing, &modified, &untracked);
+            if (std.mem.findScalar(u8, &listing, 'M') == null) try testing.expectEqual(@as(usize, 0), modified.items.len);
+            if (std.mem.find(u8, &listing, "??") == null) try testing.expectEqual(@as(usize, 0), untracked.items.len);
+        }
+    }.run, .{});
+}
+
+test "a git source follows its channel's release tags or stops at its pinned commit" {
+    var origin = try TestRepo.init();
+    defer origin.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = [_][]const u8{ "rev-parse", "HEAD" };
+    const base = gitOutput(testing.io, a, origin.path, &head, null).?;
+    // Commits of the same second sort by tag name, so the beta's sorts first.
+    var commits: [4][]const u8 = undefined;
+    for (&commits, [_][]const u8{ "v1.0", "1.1-beta.1", "v1.2-alpha.1", "" }) |*commit, tag| {
+        try testCommit(origin.path, "release");
+        commit.* = gitOutput(testing.io, a, origin.path, &head, null).?;
+        if (tag.len > 0) try testing.expect(gitCheck(testing.io, a, origin.path, &.{ "tag", tag }, null));
+    }
+    const Case = struct { channel: []const u8 = "dev", pinned_commit: []const u8 = "", expected: []const u8, behind: i64 };
+    for ([_]Case{
+        .{ .channel = "stable", .expected = commits[0], .behind = 1 },
+        .{ .channel = "beta", .expected = commits[1], .behind = 2 },
+        .{ .expected = commits[3], .behind = 4 },
+        .{ .pinned_commit = commits[2][0..10], .expected = commits[2], .behind = 3 },
+        .{ .channel = "stable", .pinned_commit = base, .expected = base, .behind = 0 },
+    }) |case| {
+        var repo = try TestRepo.cloneAt(&origin, base);
+        defer repo.deinit();
+        const sources = [_]Source{.{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main", .channel = case.channel, .pinned_commit = case.pinned_commit }};
+        const status = (try buildGitStatus(testing.io, a, sources[0], null)).object;
+        try testing.expectEqualStrings(case.expected, status.get("remote_hash").?.string);
+        try testing.expectEqual(case.behind, status.get("commits_behind_count").?.integer);
+        try testing.expect(status.get("is_valid").?.bool);
+        var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io };
+        defer ctx.deinit();
+        _ = try handleUpdateMoonraker(&ctx, .null, a);
+        try testing.expectEqualStrings(case.expected, gitOutput(testing.io, a, repo.path, &head, null).?);
+        // Already there: the next update has nothing to do.
+        _ = try handleUpdateMoonraker(&ctx, .null, a);
+        try testing.expectEqualStrings(case.expected, gitOutput(testing.io, a, repo.path, &head, null).?);
+        try testing.expectEqualStrings("main", currentBranch(testing.io, a, repo.path, null).?);
+    }
+}
+
+test "a pinned commit the repository lacks is an anomaly and stops updates" {
+    var origin = try TestRepo.init();
+    defer origin.deinit();
+    var repo = try TestRepo.cloneAt(&origin, "HEAD");
+    defer repo.deinit();
+    try testCommit(origin.path, "newer");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = gitOutput(testing.io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?;
+    const sources = [_]Source{.{ .name = "moonraker", .type = .git_repo, .repo_path = repo.path, .branch = "main", .pinned_commit = "0123456789" }};
+    const status = (try buildGitStatus(testing.io, a, sources[0], null)).object;
+    try expectOnlyString(status.get("anomalies").?, "Pinned Commit 0123456789 does not exist");
+    var ctx: UpdateCtx = .{ .clock_io = testing.io, .gpa = testing.allocator, .sources = &sources, .bus = null, .io = testing.io };
+    defer ctx.deinit();
+    _ = try handleUpdateMoonraker(&ctx, .null, a);
+    try testing.expectEqualStrings(before, gitOutput(testing.io, a, repo.path, &.{ "rev-parse", "HEAD" }, null).?);
+}
+
+test "overlayLiveGit keeps cached versions when the repository is gone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var status: std.json.ObjectMap = .empty;
+    try status.put(a, "version", .{ .string = "v1.0-0" });
+    try status.put(a, "repo_detected", .{ .bool = true });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src: Source = .{ .name = "gone", .type = .git_repo, .repo_path = try tmp.dir.realPathFileAlloc(testing.io, ".", a) };
+    try overlayLiveGit(a, &status, (try buildGitStatus(testing.io, a, src, null)).object);
+    try testing.expectEqualStrings("v1.0-0", status.get("version").?.string);
+    try testing.expect(!status.get("repo_detected").?.bool);
+    try expectOnlyString(status.get("warnings").?, "No git repo detected at configured path");
 }
 
 test "parseCommits keeps tagged commits past the thirtieth" {
@@ -2131,7 +2305,9 @@ test "fuzz overlayLiveGit: live fields replace cached ones and the rest stay" {
             const a = arena.allocator();
             var buf: [64]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
+            const detected = smith.valueWithHash(bool, 1);
             var live: std.json.ObjectMap = .empty;
+            try live.put(a, "repo_detected", .{ .bool = detected });
             try live.put(a, "version", .{ .string = &buf });
             try live.put(a, "current_hash", .{ .string = &buf });
             try live.put(a, "rollback_version", .{ .string = "live" });
@@ -2140,8 +2316,9 @@ test "fuzz overlayLiveGit: live fields replace cached ones and the rest stay" {
             try status.put(a, "rollback_version", .{ .string = "cached" });
             try status.put(a, "remote_hash", .{ .string = "cached" });
             try overlayLiveGit(a, &status, live);
-            try testing.expectEqualStrings(&buf, status.get("current_hash").?.string);
-            try testing.expectEqualStrings(&buf, status.get("version").?.string);
+            try testing.expectEqual(detected, status.get("repo_detected").?.bool);
+            try testing.expectEqualStrings(if (detected) &buf else "cached", status.get("current_hash").?.string);
+            try testing.expectEqual(detected, status.contains("version"));
             try testing.expectEqualStrings("cached", status.get("rollback_version").?.string);
             try testing.expectEqualStrings("cached", status.get("remote_hash").?.string);
         }
@@ -3544,10 +3721,6 @@ test "gitRefSafe rejects option-like and whitespace refs" {
     try testing.expect(gitRefSafe("origin/dev/feature_x-1.2"));
 }
 
-test "gitReset refuses an option-like ref without spawning git" {
-    try testing.expect(!gitReset(std.testing.io, testing.allocator, "/nonexistent/repo", "--upload-pack=x", null));
-}
-
 test "gitOutput: returns null for empty repo_path" {
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer threaded.deinit();
@@ -3730,37 +3903,6 @@ test "oversized status output keeps the repo detected and not pristine" {
     try testing.expect(status.object.get("repo_detected").?.bool);
     try testing.expect(!status.object.get("is_dirty").?.bool);
     try testing.expect(!status.object.get("pristine").?.bool);
-}
-
-test "gitReset: returns false for empty repo_path" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    try testing.expect(!gitReset(io, testing.allocator, "", "origin/master", null));
-}
-
-test "gitReset: returns false for nonexistent path" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    try testing.expect(!gitReset(io, testing.allocator, "/nonexistent/repo", "origin/master", null));
-}
-
-test "fuzz_gitReset: arbitrary ref strings never crash" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-            defer threaded.deinit();
-            const io = threaded.io();
-
-            var buf: [128]u8 = undefined;
-            smith.bytesWithHash(&buf, 0);
-            const n = @min(buf.len, @as(usize, @intCast(smith.valueRangeAtMostWithHash(u8, 0, 64, 1))));
-            const ref = buf[0..n];
-
-            _ = gitReset(io, std.heap.smp_allocator, "/nonexistent/repo", ref, null);
-        }
-    }.run, .{});
 }
 
 // --- Fuzz tests for internal builders ---

@@ -22,6 +22,13 @@ checks out that branch and hard-resets it to that commit. Without a Phobos recor
 it uses the rollback state in Moonraker's cached record, and with neither it
 reports "Rollback not performed".
 
+`channel` decides what a Git source follows. `dev`, the default, takes the branch
+tip. `stable` and `beta` take the newest release tag on the branch that contains
+the current commit: `stable` only final versions, `beta` everything but alphas.
+`pinned_commit` (8 or more hex digits) replaces the channel and stops updates at
+that commit; one that is not in the repository adds an anomaly to the status.
+Neither moves a checkout backwards.
+
 Git status starts from Moonraker's cached `update_manager` database record when
 one exists. Phobos never rewrites that record, so for a readable repository the
 branch, versions, hashes, dirty and detached state and the commits-behind list

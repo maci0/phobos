@@ -71,11 +71,19 @@ pub const Source = struct {
     pinned_remote_hash: []const u8 = "",
     pinned_behind: i64 = 0,
     pinned_repo_detected: bool = false,
+    /// Git commit (8 or more hex digits) updates do not go past. Empty follows
+    /// `channel`.
+    pinned_commit: []const u8 = "",
     managed_services: []const []const u8 = &.{},
     persistent_files: []const []const u8 = &.{},
     /// Whether this source is a git repository eligible for recover/rollback.
     pub fn isGit(self: Source) bool {
         return self.type == .git_repo;
+    }
+
+    /// Whether a git source follows release tags instead of its branch.
+    pub fn tracksTags(self: Source) bool {
+        return std.mem.eql(u8, self.channel, "stable") or std.mem.eql(u8, self.channel, "beta");
     }
 };
 
@@ -138,6 +146,11 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
         const branch = cfg.get(sect, "primary_branch") orelse if (stype == .git_repo) "master" else "";
         const channel = cfg.get(sect, "channel") orelse if (stype == .git_repo) "dev" else "stable";
         const path = cfg.get(sect, "path") orelse "";
+        const pinned_commit = cfg.get(sect, "pinned_commit") orelse "";
+        if (stype == .git_repo and pinned_commit.len > 0) {
+            if (pinned_commit.len < 8) return error.InvalidPinnedCommit;
+            for (pinned_commit) |c| if (!std.ascii.isHex(c)) return error.InvalidPinnedCommit;
+        }
         const requirements = cfg.get(sect, "requirements") orelse "";
         var services: std.ArrayList([]const u8) = .empty;
         var persistent: std.ArrayList([]const u8) = .empty;
@@ -168,6 +181,7 @@ pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.Con
             .repo_path = try arena.dupe(u8, path),
             .requirements = try arena.dupe(u8, requirements),
             .channel = try arena.dupe(u8, channel),
+            .pinned_commit = try arena.dupe(u8, pinned_commit),
             .origin = try arena.dupe(u8, origin),
             .managed_services = try services.toOwnedSlice(arena),
             .persistent_files = try persistent.toOwnedSlice(arena),
@@ -268,6 +282,31 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
         defer cfg.deinit();
         try cfg.parseString(body);
         try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg));
+    }
+}
+
+test "sourcesFromConfig reads channel and pinned_commit and rejects a malformed pin" {
+    for ([_]struct { pin: []const u8, valid: bool }{
+        .{ .pin = "0123abcdEF", .valid = true },
+        .{ .pin = "0123abc", .valid = false },
+        .{ .pin = "--upload-pack=x", .valid = false },
+        .{ .pin = "v1.2.3-rc1", .valid = false },
+    }) |case| {
+        var cfg = config_helper.ConfigParser.init(testing.allocator);
+        defer cfg.deinit();
+        var buffer: [160]u8 = undefined;
+        try cfg.parseString(try std.mem.print(&buffer, "[update_manager plugin]\ntype: git_repo\npath: /tmp/plugin\norigin: https://github.com/o/r\nchannel: beta\npinned_commit: {s}\n", .{case.pin}));
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const parsed = sourcesFromConfig(arena.allocator(), &cfg);
+        if (!case.valid) {
+            try testing.expectError(error.InvalidPinnedCommit, parsed);
+            continue;
+        }
+        const sources = try parsed;
+        const plugin = sources[sources.len - 1];
+        try testing.expectEqualStrings(case.pin, plugin.pinned_commit);
+        try testing.expect(plugin.tracksTags());
     }
 }
 
@@ -400,11 +439,11 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
                 "../escape",                         ".git/config",         ".version",                     "release_info.json", "settings/theme", "local.json",
                 "a/b",                               "a//b",                "./x",                          "/abs",              "a\\b",           "owner/repo",
                 "https://github.com/Owner/Repo.git", "https://github.com/", "https://github.com/OnlyOwner", "dev",               "stable",         "master",
-                "",                                  " ",                   ",",                            "x y",               "x\x00y",
+                "",                                  " ",                   ",",                            "x y",               "x\x00y",         "0123abcdEF",
             };
             var storage: [1024]u8 = undefined;
             var writer = std.Io.Writer.fixed(&storage);
-            try writer.print("[update_manager fuzzclient]\ntype: {s}\nrepo: {s}\norigin: {s}\npersistent_files: {s}\nmanaged_services: {s}\nchannel: {s}\nprimary_branch: {s}\n", .{
+            try writer.print("[update_manager fuzzclient]\ntype: {s}\nrepo: {s}\norigin: {s}\npersistent_files: {s}\nmanaged_services: {s}\nchannel: {s}\nprimary_branch: {s}\npinned_commit: {s}\n", .{
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 0)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 1)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 2)],
@@ -412,6 +451,7 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 4)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 5)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 6)],
+                fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 9)],
             });
             const body: []const u8 = if (smith.value(bool)) blk: {
                 smith.bytesWithHash(&storage, 7);
@@ -427,11 +467,12 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const sources = sourcesFromConfig(arena.allocator(), &cfg) catch |err| switch (err) {
-                error.InvalidPersistentFile, error.InvalidManagedService, error.InvalidSourceType, error.ParseError, error.NoSection, error.NoOption, error.InvalidValue => return,
+                error.InvalidPersistentFile, error.InvalidManagedService, error.InvalidSourceType, error.InvalidPinnedCommit, error.ParseError, error.NoSection, error.NoOption, error.InvalidValue => return,
                 error.OutOfMemory => return err,
             };
             try testing.expect(sources.len >= 2);
             for (sources) |source| {
+                if (source.isGit()) for (source.pinned_commit) |ch| try testing.expect(std.ascii.isHex(ch));
                 for (source.persistent_files) |file| {
                     try testing.expect(validRelative(file));
                     try testing.expect(!std.mem.eql(u8, file, ".version"));
