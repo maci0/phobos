@@ -64,6 +64,8 @@ const Token = struct {
     type: TokenType,
     /// Lowercased tag name; aliases the tokenizer scratch buffer until the next call.
     tag: []const u8 = "",
+    /// `<tag/>`: a start tag without an end tag.
+    self_closing: bool = false,
     text: []const u8 = "",
 };
 
@@ -111,7 +113,8 @@ const Tokenizer = struct {
             const end = std.mem.findAnyPos(u8, self.src, start, "/> \t\r\n") orelse self.src.len;
             const tag = std.ascii.lowerString(&self.buf, unicode_case.truncateUtf8(self.src[start..end], max_tag_len));
             self.skipPast(">", end - self.pos);
-            return .{ .type = if (is_end) .end_tag else .start_tag, .tag = tag };
+            if (is_end) return .{ .type = .end_tag, .tag = tag };
+            return .{ .type = .start_tag, .tag = tag, .self_closing = std.mem.endsWith(u8, self.src[start..self.pos], "/>") };
         }
         return .{ .type = .eof };
     }
@@ -149,6 +152,7 @@ pub fn parse(alloc: std.mem.Allocator, xml: []const u8) !Feed {
     var tok = Tokenizer.init(text);
 
     var depth: u8 = 0; // 0=root, 1=in channel, 2=in item
+    var nested: usize = 0; // open elements below the channel or item
     var items: std.ArrayList(RssItem) = .empty;
     errdefer {
         for (items.items) |it| it.deinit(alloc);
@@ -173,22 +177,30 @@ pub fn parse(alloc: std.mem.Allocator, xml: []const u8) !Feed {
                     if (depth == 0) depth = 1;
                 } else if (std.mem.eql(u8, t.tag, "item")) {
                     depth = 2;
+                    nested = 0;
                     for (&fields.values) |*list| list.clearRetainingCapacity();
                     seen = .empty;
-                } else if (depth == 2) {
-                    const field = item_fields.get(t.tag) orelse continue;
-                    if (seen.contains(field)) continue;
-                    seen.insert(field);
-                    capture = fields.getPtr(field);
-                } else if (depth == 1 and !channel_title_seen and std.mem.eql(u8, t.tag, "title")) {
-                    channel_title_seen = true;
-                    capture = &channel_title;
+                } else if (depth > 0) {
+                    // Only direct children of the channel or item are fields.
+                    const direct = nested == 0;
+                    if (!t.self_closing) nested += 1;
+                    if (!direct) continue;
+                    if (depth == 2) {
+                        const field = item_fields.get(t.tag) orelse continue;
+                        if (seen.contains(field)) continue;
+                        seen.insert(field);
+                        if (!t.self_closing) capture = fields.getPtr(field);
+                    } else if (!channel_title_seen and std.mem.eql(u8, t.tag, "title")) {
+                        channel_title_seen = true;
+                        if (!t.self_closing) capture = &channel_title;
+                    }
                 }
             },
             .end_tag => {
                 capture = null;
                 if (std.mem.eql(u8, t.tag, "item")) {
                     depth = 1;
+                    nested = 0;
                     if (fields.get(.guid).items.len > 0) {
                         const item = try finalize(alloc, &fields);
                         errdefer item.deinit(alloc);
@@ -196,7 +208,8 @@ pub fn parse(alloc: std.mem.Allocator, xml: []const u8) !Feed {
                     }
                 } else if (std.mem.eql(u8, t.tag, "rss") or std.mem.eql(u8, t.tag, "channel")) {
                     depth = 0;
-                }
+                    nested = 0;
+                } else nested -|= 1;
             },
             .text => if (capture) |list| try appendDecoded(alloc, list, t.text),
             .cdata => if (capture) |list| try list.appendSlice(alloc, t.text),
@@ -590,6 +603,35 @@ test "parse: nested elements end a field's text and do not redirect it" {
     try testing.expectEqualStrings("Use ", item.description);
     try testing.expectEqualStrings("a", item.title);
     try testing.expectEqual(@as(?f64, null), item.date);
+}
+
+test "parse: only direct children of the channel and item are fields" {
+    const xml =
+        \\<rss><channel><image><title>Logo</title><link>i</link></image><title>Moonraker</title>
+        \\<item><source><title>Other</title><guid>wrong</guid></source><guid>g</guid><title>Real</title></item></channel></rss>
+    ;
+    const feed = try parse(testing.allocator, xml);
+    defer feed.deinit(testing.allocator);
+    try testing.expectEqualStrings("Moonraker", feed.title);
+    try testing.expectEqual(@as(usize, 1), feed.items.len);
+    try testing.expectEqualStrings("g", feed.items[0].guid);
+    try testing.expectEqualStrings("Real", feed.items[0].title);
+}
+
+test "parse: an empty-element field holds no text and hides no later field" {
+    const xml =
+        \\<rss><channel><title/>
+        \\<item><guid>g</guid><category/>
+        \\  <description />
+        \\  <link>l</link></item></channel></rss>
+    ;
+    const feed = try parse(testing.allocator, xml);
+    defer feed.deinit(testing.allocator);
+    try testing.expectEqualStrings("", feed.title);
+    const item = feed.items[0];
+    try testing.expectEqualStrings("", item.category);
+    try testing.expectEqualStrings("", item.description);
+    try testing.expectEqualStrings("l", item.link);
 }
 
 test "parse: entities, comments, processing instructions and whitespace" {
