@@ -103,6 +103,10 @@ pub const JobQueueCtx = struct {
     /// Set by pause, cleared by start: jobs queued during a print do not make
     /// a paused queue "ready" (job_queue.py `pause_requested`).
     pause_requested: bool = false,
+    /// The print macro of the front job is being sent, or waits for its answer.
+    /// Klippy starts that print whatever happens here, so the worker must stay
+    /// to take the job off the queue: only teardown cancels it. Guarded by `mutex`.
+    start_pending: bool = false,
     /// Background thread for transition_delay timer (nil when delay is zero or
     /// no timer is active). Pattern follows proc_stat in machine.zig.
     delay_thread: ?std.Io.Future(void) = null,
@@ -195,14 +199,26 @@ pub const JobQueueCtx = struct {
             self.lockJobs();
             defer self.unlockJobs();
             if (!self.load_on_startup or self.jobs.items.len == 0 or !self.canDispatch()) return;
-            if (!std.mem.eql(u8, self.queue_state, "ready") and !std.mem.eql(u8, self.queue_state, "paused")) return;
+            if (self.start_pending or (!std.mem.eql(u8, self.queue_state, "ready") and !std.mem.eql(u8, self.queue_state, "paused"))) return;
         }
         self.setQueueState("loading");
         _ = self.scheduleNextJobDispatch(.startup);
     }
 
     pub fn onKlippyShutdown(self: *JobQueueCtx) void {
+        self.pauseLoad();
+    }
+
+    /// Pause the queue and stop a load that has not sent the print macro.
+    /// Callers must NOT hold `mutex`: this joins the worker.
+    fn pauseLoad(self: *JobQueueCtx) void {
+        // A paused worker cannot send the macro any more.
         self.setQueueState("paused");
+        {
+            self.lockJobs();
+            defer self.unlockJobs();
+            if (self.start_pending) return;
+        }
         self.cancelDelayTimer();
     }
 
@@ -252,7 +268,7 @@ pub const JobQueueCtx = struct {
                 {
                     self.lockJobs();
                     defer self.unlockJobs();
-                    if (!std.mem.eql(u8, self.queue_state, "ready") or self.jobs.items.len == 0) return;
+                    if (!std.mem.eql(u8, self.queue_state, "ready") or self.start_pending or self.jobs.items.len == 0) return;
                 }
                 self.setQueueState("loading");
                 // Outside the lock: scheduling joins the prior worker thread.
@@ -264,10 +280,7 @@ pub const JobQueueCtx = struct {
                     defer self.unlockJobs();
                     break :blk self.jobs.items.len > 0;
                 };
-                if (has_jobs) {
-                    self.setQueueState("paused");
-                    self.cancelDelayTimer(); // joins worker — never under the lock
-                }
+                if (has_jobs) self.pauseLoad();
             },
             else => {},
         }
@@ -327,13 +340,25 @@ pub const JobQueueCtx = struct {
             if (!self.queueStateEql("loading")) return error.QueueStateChanged;
         }
 
-        self.setQueueState("starting");
         // klippy_apis.py start_print: drop a leading '/', escape double quotes.
-        try self.runScript(a, try self.print_config.script(a, front.filename));
-
+        const script = try self.print_config.script(a, front.filename);
         {
             self.lockJobs();
             defer self.unlockJobs();
+            if (!std.mem.eql(u8, self.queue_state, "loading")) return error.QueueStateChanged;
+            self.queue_state = "starting";
+            self.start_pending = true;
+        }
+        emitQueueChanged(self, a, "state_changed", false);
+        const sent = self.runScript(a, script);
+        // The queue must be stored without the job even if a caller joins now.
+        const protection = self.clock_io.swapCancelProtection(.blocked);
+        defer _ = self.clock_io.swapCancelProtection(protection);
+        {
+            self.lockJobs();
+            defer self.unlockJobs();
+            self.start_pending = false;
+            try sent;
             // Remove the loaded job by id: handlers may have reordered or
             // deleted entries during the request.
             for (self.jobs.items, 0..) |*j, i| {
@@ -798,8 +823,7 @@ pub fn handleJobDispatch(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
 /// continues (job_queue.py pause_queue).
 pub fn handlePause(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
-    c.setQueueState("paused");
-    c.cancelDelayTimer(); // joins worker — never under the lock
+    c.pauseLoad();
     {
         c.lockJobs();
         defer c.unlockJobs();
@@ -810,33 +834,34 @@ pub fn handlePause(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator)
 
 /// POST /server/job_queue/start (job_queue.py start_queue). Loads the front
 /// job at once when Klippy is connected and idle; otherwise the queue waits
-/// "ready" with automatic transition, else stays "paused".
+/// "ready" with automatic transition, else stays "paused". A start that was
+/// paused while its print macro runs goes on instead of being sent again.
 pub fn handleStart(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
-    const next_state: ?[]const u8 = blk: {
-        c.lockJobs();
-        defer c.unlockJobs();
-        if (!std.mem.eql(u8, c.queue_state, "ready") and !std.mem.eql(u8, c.queue_state, "paused")) break :blk null;
-        if (c.jobs.items.len == 0) break :blk "paused";
-        if (c.canDispatch() and !c.isPrinting()) break :blk "loading";
-        break :blk if (c.automatic) "ready" else "paused";
-    };
     // Allocate the accepted response before committing state or starting work.
     var response = try buildResponse(c, alloc);
-    {
+    const previous, const state = blk: {
         c.lockJobs();
         defer c.unlockJobs();
         c.pause_requested = false;
-    }
-    if (next_state) |s| {
-        c.setQueueState(s);
-        const state_slot = response.object.getPtr("queue_state").?;
-        state_slot.* = .{ .string = s };
-        // Outside the lock: scheduling joins the prior worker thread.
-        if (std.mem.eql(u8, s, "loading") and !c.scheduleNextJobDispatch(.immediate)) {
-            state_slot.* = .{ .string = "paused" };
-        }
-    }
+        const old = c.queue_state;
+        if (std.mem.eql(u8, old, "ready") or std.mem.eql(u8, old, "paused"))
+            c.queue_state = if (c.jobs.items.len == 0)
+                "paused"
+            else if (c.start_pending)
+                "starting"
+            else if (c.canDispatch() and !c.isPrinting())
+                "loading"
+            else if (c.automatic) "ready" else "paused";
+        break :blk .{ old, c.queue_state };
+    };
+    const state_slot = response.object.getPtr("queue_state").?;
+    state_slot.* = .{ .string = state };
+    if (std.mem.eql(u8, previous, state)) return response;
+    emitQueueChanged(c, alloc, "state_changed", false);
+    // Outside the lock: scheduling joins the prior worker thread.
+    if (std.mem.eql(u8, state, "loading") and !c.scheduleNextJobDispatch(.immediate))
+        state_slot.* = .{ .string = "paused" };
     return response;
 }
 
@@ -2096,6 +2121,7 @@ const TestDispatchCapture = struct {
         if (cap.gate_io) |io| {
             cap.entered.set(io);
             if (!sleep.untilStopped(io, .fromSeconds(5), &cap.release)) return error.TestTimeout;
+            if (!cap.release.isSet()) return error.Canceled;
         }
         cap.called = true;
         cap.call_count += 1;
@@ -2289,6 +2315,46 @@ test "handlePause: pauses the queue without pausing the print" {
     const result = try handlePause(@ptrCast(&ctx), .null, a);
     try testing.expectEqualStrings("paused", result.object.get("queue_state").?.string);
     try testing.expect(!cap.called);
+}
+
+test "a pause, an abort or a shutdown while the print macro runs does not start the job twice" {
+    const JE = @import("job_state.zig").JobEvent;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]enum { pause, abort, shutdown, pause_and_start }{ .pause, .abort, .shutdown, .pause_and_start }) |event| {
+        var mem = MemStore.init(a);
+        defer mem.deinit();
+        var bus: NotifyBus = undefined;
+        var ctx = try JobQueueCtx.init(testing.allocator, testing.io, mem.dataStore(), &bus);
+        defer ctx.deinit();
+        var cap = TestDispatchCapture{ .gate_io = testing.io };
+        ctx.setKlippyDispatch(&cap, TestDispatchCapture.handler);
+        defer cap.release.set(testing.io);
+        ctx.setAutomaticTransition(true);
+        _ = try handlePostJob(&ctx, try mkParams(a, "{\"filenames\":[\"one.gcode\",\"two.gcode\"]}"), a);
+        _ = try handleStart(&ctx, .null, a);
+        try testing.expect(sleep.untilStopped(testing.io, .fromSeconds(5), &cap.entered));
+        switch (event) {
+            .pause, .pause_and_start => _ = try handlePause(&ctx, .null, a),
+            .abort => ctx.onJobStateChanged(JE.cancelled, .empty, .empty),
+            .shutdown => ctx.onKlippyShutdown(),
+        }
+        try testing.expect(ctx.queueStateEql("paused"));
+        if (event == .pause_and_start) {
+            const response = try handleStart(&ctx, .null, a);
+            try testing.expectEqualStrings("starting", response.object.get("queue_state").?.string);
+        }
+        cap.release.set(testing.io);
+        if (ctx.delay_thread) |*worker| worker.await(testing.io);
+        ctx.delay_thread = null;
+        try testing.expectEqual(1, cap.call_count);
+        try testing.expectEqual(1, ctx.jobs.items.len);
+        try testing.expectEqualStrings("two.gcode", ctx.jobs.items[0].filename);
+        try testing.expectEqualStrings(if (event == .pause_and_start) "ready" else "paused", ctx.queue_state);
+        const stored = (try mem.dataStore().getItem(a, ns_queue, queue_key)).?;
+        try testing.expectEqual(1, stored.object.get("queued_jobs").?.array.items.len);
+    }
 }
 
 test "handleStart: does not dispatch when not wired" {
