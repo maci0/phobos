@@ -462,11 +462,11 @@ pub const PanelDue = struct {
             };
             const estimate = number(get(md, "estimated_time"), 0);
             if (estimate > 10) {
-                try times.append(.{ .integer = secondsLeft(estimate * (1 - self.progress)) });
+                try times.append(.{ .integer = secondsLeft(estimate - estimate * self.progress) });
                 const filament = number(get(md, "filament_total"), 0);
-                if (filament > 0) try times.append(.{ .integer = secondsLeft(estimate * (1 - @min(1, self.filament_used / filament))) });
+                if (filament > 0) try times.append(.{ .integer = secondsLeft(estimate - estimate * @min(1, self.filament_used / filament)) });
                 const height = number(get(md, "object_height"), 0);
-                if (height > 0) try times.append(.{ .integer = secondsLeft(estimate * (1 - @min(1, self.gcode_z / height))) });
+                if (height > 0) try times.append(.{ .integer = secondsLeft(estimate - estimate * @min(1, self.gcode_z / height)) });
             } else try times.append(.{ .integer = secondsLeft(self.duration / self.progress - self.duration) });
             try response.put(a, "timesLeft", .{ .array = times });
         }
@@ -1242,6 +1242,11 @@ test "PanelDue file responses use the checked gcodes root and real metadata" {
     try testing.expectEqual(@as(i64, 90), get(md, "printTime").integer);
     try testing.expectEqual(@as(f64, 0.2), number(get(md, "layerHeight"), 0));
     try testing.expect(std.mem.startsWith(u8, get(md, "lastModified").string, "T"));
+    h.due.ready = true;
+    h.due.statusUpdate(try json(a, "{\"print_stats\":{\"state\":\"printing\",\"filename\":\"part.gcode\"},\"virtual_sdcard\":{\"progress\":0.9}}"));
+    try h.due.receiveLine("M408 S0");
+    // int(90 - 90 * 0.9) is 9; 90 * (1 - 0.9) rounds below it.
+    try testing.expectEqual(@as(i64, 9), get(try h.response(a), "timesLeft").array.items[0].integer);
     try h.due.receiveLine("M36 missing.gcode");
     try testing.expectEqual(@as(i64, 1), get(try h.response(a), "err").integer);
     try testing.expectError(error.InvalidParams, h.due.receiveLine("M30"));
