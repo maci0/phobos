@@ -64,8 +64,7 @@ test "RequestType: prefix, fromHttp, and declaration order" {
 test "fuzz RequestType.fromHttp: arbitrary method tags route only routed verbs" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
-            const tag = smith.valueRangeAtMostWithHash(u4, 0, 15, 0);
-            const method: std.http.Method = @fromBackingInt(tag);
+            const method = smith.valueWithHash(std.http.Method, 0);
             const routed: ?RequestType = switch (method) {
                 .GET => .GET,
                 .POST => .POST,
