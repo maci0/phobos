@@ -48,9 +48,9 @@ rollback state; the remaining fields stay as cached.
 While an update, rollback or refresh runs, a status request returns the last
 payload with the current `busy` flag instead of waiting for the end.
 
-Updates, recoveries and rollbacks run one at a time, in the order requested. A
-second update of an item that is being updated is refused with 503, and so is a
-refresh while any of them runs.
+Updates, recoveries and rollbacks run one at a time, in the order requested, and
+up to 8 wait. One more is refused with 503, and so are a second update of an item
+that is being updated and a refresh while any of them runs.
 
 An absolute path that is missing on the host is read from the same path under
 `/data/.mod/.forge-x`. Forge-X names `/root/www` and `/root/guppyscreen` from
@@ -97,7 +97,7 @@ limits output to 512 MiB and 16,384 entries. Absolute paths, traversal, backslas
 Git directories, duplicate files, links and special file types are rejected.
 Regular-file permission bits retain executability and discard special bits.
 `persistent_files` lists paths relative to the install, one per line or separated
-by commas; existing regular files and directories
+by commas; a space belongs to the path. Existing regular files and directories
 are copied without following links. Release metadata cannot be preserved over
 the new bundle. Missing persistent files keep the bundle's defaults.
 

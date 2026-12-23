@@ -267,6 +267,9 @@ pub const UpdateCtx = struct {
         self.clearFailure();
     }
 
+    /// Each one keeps a request task: a connection has 16.
+    const max_waiting = 8;
+
     const Waiter = struct {
         node: std.DoublyLinkedList.Node = .{},
         updating: []const u8,
@@ -274,8 +277,9 @@ pub const UpdateCtx = struct {
     };
 
     /// Like `beginMutation`, but wait for the running operation to end. The next
-    /// request of the connection starts once this one has its place. `updating`
-    /// must outlive the operation.
+    /// request of the connection starts once this one has its place.
+    /// `error.UpdateBusy` when the queue is full. `updating` must outlive the
+    /// operation.
     fn queueMutation(self: *UpdateCtx, updating: []const u8) !void {
         if (self.isPrinting()) return error.UpdateRefusedPrinting;
         const io = self.clock_io;
@@ -287,6 +291,7 @@ pub const UpdateCtx = struct {
                 self.updating = updating;
                 break :waits false;
             }
+            if (self.waiting.len() == max_waiting) return error.UpdateBusy;
             self.waiting.append(&waiter.node);
             break :waits true;
         };
@@ -3905,6 +3910,21 @@ test "updates wait for the running one in the order sent" {
     try testing.expectEqualStrings("abd", log.items);
     try testing.expect(!ctx.busy.load(.acquire));
     try testing.expect(!ctx.isUpdating("d"));
+}
+
+test "an update is refused when the queue is full" {
+    var ctx = testCtx();
+    defer ctx.deinit();
+    var waiters: [UpdateCtx.max_waiting]UpdateCtx.Waiter = @splat(.{ .updating = "" });
+    try ctx.queueMutation("a");
+    for (&waiters) |*waiter| ctx.waiting.append(&waiter.node);
+    try testing.expectError(error.UpdateBusy, ctx.queueMutation("b"));
+    try testing.expectEqual(waiters.len, ctx.waiting.len());
+    for (waiters) |_| ctx.endMutation();
+    try testing.expect(ctx.busy.load(.acquire));
+    ctx.endMutation();
+    try testing.expect(!ctx.busy.load(.acquire));
+    for (&waiters) |*waiter| try testing.expect(waiter.ready.isSet());
 }
 
 test "a queued update passes the turn and is refused once a print runs" {
