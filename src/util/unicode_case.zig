@@ -298,12 +298,12 @@ pub fn lastCodepointLen(text: []const u8) usize {
 
 /// True for code points Python `str.strip()`/`str.split()` (and `float()` /
 /// `int()` parsing) treat as whitespace: the Unicode White_Space property
-/// plus U+FEFF (which Python's `str.isspace` also accepts) and the C0
-/// separators U+001C..U+001F (Python's `str.isspace` includes them even
-/// though Unicode White_Space does not; `"\x1ctrue\x1c".strip()` is "true").
+/// plus the C0 separators U+001C..U+001F (Python's `str.isspace` includes
+/// them even though Unicode White_Space does not; `"\x1ctrue\x1c".strip()`
+/// is "true"). U+FEFF is not whitespace in either.
 pub fn isWhitespace(cp: u21) bool {
     return switch (cp) {
-        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C...0x1F, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C...0x1F, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
         else => false,
     };
 }
@@ -535,7 +535,7 @@ test "trim strips Unicode whitespace, not only ASCII" {
     try std.testing.expectEqualStrings("x", trim("\u{a0}x\u{a0}"));
     try std.testing.expectEqualStrings("x", trim("\u{2003}x\u{3000}"));
     try std.testing.expectEqualStrings("x", trim("\u{2028}x\u{2029}"));
-    try std.testing.expectEqualStrings("x", trim("\u{feff}x"));
+    try std.testing.expectEqualStrings("\u{feff}x", trim("\u{feff}x"));
     try std.testing.expectEqualStrings("a b", trim("  a b\t"));
     try std.testing.expectEqualStrings("", trim("\u{85}\u{a0}"));
     try std.testing.expectEqualStrings("x\u{a0}y", trim("x\u{a0}y"));
