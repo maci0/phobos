@@ -269,11 +269,6 @@ def _norm_files_compare(value: Any) -> Any:
     return sorted(result, key=lambda x: json.dumps(x, sort_keys=True))
 
 
-# Fields within structure_compare objects whose numeric values should be masked
-# (non-deterministic integers/floats like port numbers, PIDs, etc.).
-_STRUCT_MASKED_NUMERIC = {"port", "ssl_port"}
-
-
 def _norm_object_compare(value: Any) -> Any:
     """For object values: keep structure (keys + nesting), mask all leaf values.
 
@@ -387,6 +382,15 @@ def normalized_equal(golden: Any, phobos: Any, method: str) -> bool:
         return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
     except Exception:
         return False
+
+
+def responses_match(golden: dict, phobos: dict, method: str) -> bool:
+    """Compare two response envelopes. A `result` never matches an error, even
+    for a method whose whole result is masked."""
+    if ("result" in golden) != ("result" in phobos):
+        return False
+    return normalized_equal(
+        golden.get("result", golden), phobos.get("result", phobos), method)
 
 
 def _extract_method(req: dict) -> str:
@@ -550,9 +554,7 @@ class ReplayEngine:
                     self.failures.append(f"[{idx}] http_get {path}: {e}")
                     continue
 
-                gr = golden_resp.get("result", golden_resp)
-                pr = phobos_resp.get("result", phobos_resp)
-                if not normalized_equal(gr, pr, method):
+                if not responses_match(golden_resp, phobos_resp, method):
                     self.failures.append(
                         f"[{idx}] http_get {path}: not normalized-equal\n"
                         f"  method: {method}\n"
@@ -576,14 +578,11 @@ class ReplayEngine:
                     self.failures.append(f"[{idx}] http_jsonrpc {method}: {e}")
                     continue
 
-                # For JSON-RPC, compare the "result" field.
-                gr = golden_resp.get("result", golden_resp)
-                pr = phobos_resp.get("result", phobos_resp)
-                if not normalized_equal(gr, pr, method):
+                if not responses_match(golden_resp, phobos_resp, method):
                     self.failures.append(
                         f"[{idx}] http_jsonrpc {method}: not normalized-equal\n"
-                        f"  golden: {json.dumps(gr)[:200]}\n"
-                        f"  phobos: {json.dumps(pr)[:200]}"
+                        f"  golden: {json.dumps(golden_resp)[:200]}\n"
+                        f"  phobos: {json.dumps(phobos_resp)[:200]}"
                     )
                 elif self.verbose:
                     print(f"  ✓ [{idx}] http_jsonrpc {method}")
@@ -604,13 +603,11 @@ class ReplayEngine:
                     self.failures.append(f"[{idx}] ws_jsonrpc {method}: {e}")
                     continue
 
-                gr = golden_resp.get("result", golden_resp)
-                pr = phobos_resp.get("result", phobos_resp)
-                if not normalized_equal(gr, pr, method):
+                if not responses_match(golden_resp, phobos_resp, method):
                     self.failures.append(
                         f"[{idx}] ws_jsonrpc {method}: not normalized-equal\n"
-                        f"  golden: {json.dumps(gr)[:200]}\n"
-                        f"  phobos: {json.dumps(pr)[:200]}"
+                        f"  golden: {json.dumps(golden_resp)[:200]}\n"
+                        f"  phobos: {json.dumps(phobos_resp)[:200]}"
                     )
                 elif self.verbose:
                     print(f"  ✓ [{idx}] ws_jsonrpc {method}")
