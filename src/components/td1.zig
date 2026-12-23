@@ -422,6 +422,7 @@ pub const Td1Ctx = struct {
         self.poll_thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, pollLoop, .{self});
     }
 
+    /// Joins the scanner and every reader. Core must be free: they take it.
     pub fn stopPolling(self: *Td1Ctx) void {
         self.poll_stop.set(self.clock_io);
         if (self.poll_thread) |t| {

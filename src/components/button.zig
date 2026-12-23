@@ -238,6 +238,7 @@ pub const ButtonCtx = struct {
         button.reader = try io.concurrent(readEdges, .{button});
     }
 
+    /// Joins every worker; see `stopButton`.
     pub fn stop(self: *ButtonCtx) void {
         const io = self.io orelse return;
         self.stopped.set(io);

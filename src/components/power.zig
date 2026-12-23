@@ -480,6 +480,7 @@ pub const PowerCtx = struct {
         self.timer_worker = try io.concurrent(timerWorker, .{self});
     }
 
+    /// Joins the timer worker. Core must be free: the worker takes it.
     pub fn stopTimerWorker(self: *PowerCtx) void {
         const io = self.io orelse return;
         self.timer_stop.set(io);

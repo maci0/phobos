@@ -293,7 +293,8 @@ pub const MqttCtx = struct {
         };
     }
 
-    /// Wake subscribers, bound the offline write, then join all workers.
+    /// Wake subscribers, bound the offline write, then join all workers. Core must
+    /// be free: their callbacks take it.
     fn stop(self: *MqttCtx, io: Io) void {
         self.reader_stop.set(io);
         self.client_lock.lockSharedUncancelable(io);

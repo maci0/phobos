@@ -452,7 +452,8 @@ pub const WledCtx = struct {
         self.init_worker = try self.io.?.concurrent(initializationLoop, .{self});
     }
 
-    /// Joins the startup worker, interrupting a strip that does not answer.
+    /// Joins the startup worker, interrupting a strip that does not answer. Core
+    /// must be free: the worker takes it.
     pub fn stopInitialization(self: *WledCtx) void {
         const io = self.io orelse return;
         self.init_stop.set(io);

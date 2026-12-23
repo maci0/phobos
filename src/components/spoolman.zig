@@ -390,6 +390,7 @@ pub const SpoolmanCtx = struct {
         };
     }
 
+    /// Joins both workers. Core must be free: they take it.
     pub fn stopWs(self: *SpoolmanCtx) void {
         if (self.io) |stop_io| self.ws_stop.set(stop_io) else self.ws_stop = .is_set;
         self.wsLock();
