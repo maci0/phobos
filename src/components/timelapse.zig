@@ -1198,13 +1198,17 @@ pub fn handleSettings(raw: *anyopaque, args: Value, a: Allocator) anyerror!Value
             }
         }
         try validate(s);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        // Status callbacks take `mutex` under Core, so the database write
+        // stays outside it. `lifecycle` orders concurrent updates.
         if (self.store) |db| try db.insertItem(a, "timelapse", "config", try json(a, s));
-        if (self.settings_arena) |*previous| previous.deinit();
-        self.settings_arena = owned;
-        owned = std.heap.ArenaAllocator.init(self.gpa);
-        self.settings = s;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.settings_arena) |*previous| previous.deinit();
+            self.settings_arena = owned;
+            owned = std.heap.ArenaAllocator.init(self.gpa);
+            self.settings = s;
+        }
         self.enqueue("_timelapse_setup");
     }
     var result = try json(a, s);
@@ -1411,6 +1415,31 @@ test "timelapse settings validate, persist typed values and protect configured f
     try std.testing.expectError(error.InvalidParams, handleSettings(&f.ctx, try json(a, .{ ._method = "POST", .targetlength = 0 }), a));
     try std.testing.expectEqual(@as(i64, 10), f.ctx.settings.targetlength);
     try std.testing.expectError(error.InvalidParams, handleSettings(&f.ctx, try json(a, .{ ._method = "POST", .parkpos = "left\nM112" }), a));
+}
+
+test "timelapse settings write the database without holding the state mutex" {
+    const f = try Fixture.init();
+    defer f.deinit();
+    const Store = struct {
+        var ctx: *Timelapse = undefined;
+        var held = true;
+        fn insertItem(_: *anyopaque, _: Allocator, _: [:0]const u8, _: datastore.Key, _: Value) datastore.Error!void {
+            held = !ctx.mutex.tryLock();
+            if (!held) ctx.mutex.unlock(ctx.io);
+        }
+    };
+    var db = try @import("../store/sqlite_store.zig").SqliteStore.open(std.testing.io, ":memory:");
+    defer db.deinit();
+    var vtable = db.dataStore().vtable.*;
+    vtable.insertItem = Store.insertItem;
+    Store.ctx = &f.ctx;
+    f.ctx.store = .{ .ctx = db.dataStore().ctx, .vtable = &vtable };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    _ = try handleSettings(&f.ctx, try json(a, .{ ._method = "POST", .output_framerate = 24 }), a);
+    try std.testing.expect(!Store.held);
+    try std.testing.expectEqual(@as(i64, 24), f.ctx.settings.output_framerate);
 }
 
 test "timelapse session selection preserves frames until printing and finalization captures the last frame" {
