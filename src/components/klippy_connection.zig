@@ -365,11 +365,9 @@ pub const KlippyCtx = struct {
     connected: std.atomic.Value(bool) = .init(false),
 
     next_id: u64 = 0,
-    next_id_mutex: std.Io.Mutex = std.Io.Mutex.init,
-
     /// In-flight request waiters keyed by request id; the reader routes responses.
     pending: std.AutoHashMapUnmanaged(u64, *Waiter) = .empty,
-    /// Guards `pending` and transitions of `connected`.
+    /// Guards `pending`, `next_id` and transitions of `connected`.
     pending_mutex: std.Io.Mutex = std.Io.Mutex.init,
     /// Guards `stream` and serializes socket writes. Only the Klippy task reads.
     write_mutex: std.Io.Mutex = std.Io.Mutex.init,
@@ -748,8 +746,8 @@ pub const KlippyCtx = struct {
 
     /// `objects/query` `heaters`, then subscribe `available_sensors` and
     /// `available_monitors`. Moonraker does this on `klippy_ready` so
-    /// `server.temperature_store` has the same keys. A Klippy error result is
-    /// ignored (the frame was consumed).
+    /// `server.temperature_store` has the same keys, and like Moonraker carries on
+    /// without them when Klippy rejects either request.
     fn subscribeTemperatureSensors(self: *KlippyCtx, io: std.Io) !void {
         const qresp = try self.handshakeRequest(io, "objects/query", heaters_query_params);
         defer self.gpa.free(qresp);
@@ -788,16 +786,15 @@ pub const KlippyCtx = struct {
         const sresp = try self.handshakeRequest(io, "objects/subscribe", params);
         defer self.gpa.free(sresp);
 
-        if (self.temp_store) |ts| {
-            const sub = try parseKlippyResult(arena.allocator(), sresp);
-            if (sub != .object) return;
-            const status = sub.object.get("status") orelse return;
-            if (status != .object) return;
-            try ts.reconcileTemperatures(io, sensors.items, monitors.items, status.object);
-            self.bus.core.run(io, seedSubscribedStatusLocked, .{ self, io, sub });
+        const subscribed = parseKlippyResult(arena.allocator(), sresp) catch |err| {
+            std.log.warn("klippy temperature sensors not subscribed: {s}", .{@errorName(err)});
             return;
-        }
-        self.seedSubscribedStatus(io, sresp);
+        };
+        if (self.temp_store) |ts| if (subscribed == .object) {
+            const status = subscribed.object.get("status") orelse .null;
+            if (status == .object) try ts.reconcileTemperatures(io, sensors.items, monitors.items, status.object);
+        };
+        self.bus.core.run(io, seedSubscribedStatusLocked, .{ self, io, subscribed });
     }
 
     /// Seed job state and the temperature store from an
@@ -1043,8 +1040,8 @@ pub const KlippyCtx = struct {
     }
 
     fn nextId(self: *KlippyCtx, io: std.Io) u64 {
-        self.next_id_mutex.lockUncancelable(io);
-        defer self.next_id_mutex.unlock(io);
+        self.pending_mutex.lockUncancelable(io);
+        defer self.pending_mutex.unlock(io);
         self.next_id += 1;
         return self.next_id;
     }
@@ -2551,6 +2548,28 @@ test "pollInfo waits out a long startup and a reply without a state" {
     try task.await(io);
 }
 
+test "the handshake completes when Klippy rejects the temperature sensors" {
+    const io = std.testing.io;
+    const nb = try NullBus.init(std.testing.allocator);
+    defer nb.deinit(std.testing.allocator);
+    var store = try @import("data_store.zig").DataStoreCtx.init(std.testing.allocator);
+    defer store.deinit();
+    var ctx = try KlippyCtx.init(std.heap.smp_allocator, &nb.bus);
+    defer ctx.deinit();
+    ctx.setIo(io);
+    ctx.temp_store = &store;
+    var fake: FakeKlippy = .{ .server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{}), .state = "ready", .reject_sensors = true };
+    defer fake.server.deinit(io);
+    ctx.stream = try fake.server.socket.address.connect(io, .{ .mode = .stream });
+    var deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    ctx.reader = ctx.stream.?.reader(deadline.io(), &ctx.read_buffer);
+    var task = try io.concurrent(FakeKlippy.run, .{ &fake, io });
+    defer task.cancel(io) catch {};
+    try ctx.handshake(io);
+    try std.testing.expect(ctx.isConnected());
+    try std.testing.expectEqual(@as(u32, 2), fake.subscribes);
+}
+
 test "agent methods register during handshake and on the active Klippy connection" {
     const io = std.testing.io;
     const nb = try NullBus.init(std.testing.allocator);
@@ -2978,6 +2997,9 @@ const FakeKlippy = struct {
     seen: [16][32]u8 = undefined,
     seen_len: [16]usize = @splat(0),
     seen_count: usize = 0,
+    /// Report a heater sensor and reject the second `objects/subscribe`.
+    reject_sensors: bool = false,
+    subscribes: u32 = 0,
 
     fn saw(self: *const FakeKlippy, method: []const u8) bool {
         for (0..self.seen_count) |i| {
@@ -3009,8 +3031,14 @@ const FakeKlippy = struct {
             var out: [256]u8 = undefined;
             const resp = if (std.mem.eql(u8, method, "info"))
                 try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"state\":\"{s}\"}}}}", .{ id, self.state })
-            else if (std.mem.eql(u8, method, "objects/subscribe"))
-                try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"eventtime\":1,\"status\":{{}}}}}}", .{id})
+            else if (std.mem.eql(u8, method, "objects/subscribe")) subscribe: {
+                self.subscribes += 1;
+                break :subscribe if (self.reject_sensors and self.subscribes == 2)
+                    try std.mem.print(&out, "{{\"id\":\"{s}\",\"error\":{{\"message\":\"rejected\"}}}}", .{id})
+                else
+                    try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"eventtime\":1,\"status\":{{}}}}}}", .{id});
+            } else if (self.reject_sensors and std.mem.eql(u8, method, "objects/query"))
+                try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{\"status\":{{\"heaters\":{{\"available_sensors\":[\"extruder\"]}}}}}}}}", .{id})
             else
                 try std.mem.print(&out, "{{\"id\":\"{s}\",\"result\":{{}}}}", .{id});
             try framing.write(&writer.interface, resp);
