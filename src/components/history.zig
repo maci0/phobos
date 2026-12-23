@@ -616,7 +616,7 @@ pub const HistoryCtx = struct {
         try job_obj.put(a, "filename", .{ .string = filename });
         try job_obj.put(a, "status", .{ .string = "in_progress" });
         try job_obj.put(a, "start_time", .{ .float = start_time });
-        try job_obj.put(a, "end_time", .{ .float = 0.0 });
+        try job_obj.put(a, "end_time", .null);
         try job_obj.put(a, "print_duration", .{ .float = 0.0 });
         try job_obj.put(a, "total_duration", .{ .float = 0.0 });
         try job_obj.put(a, "filament_used", .{ .float = 0.0 });
@@ -2230,7 +2230,9 @@ test "onJobStateChanged started: creates job, sets current_job_id, emits added" 
     // handleList key off, and a swapped-field bug would pass a null check.
     try testing.expectEqualStrings("live_test.gcode", stored.?.object.get("filename").?.string);
     try testing.expectEqualStrings("in_progress", stored.?.object.get("status").?.string);
-    try testing.expectEqual(@as(f64, 0.0), stored.?.object.get("end_time").?.float);
+    // No end yet, so a `before` filter must not match it.
+    try testing.expect(stored.?.object.get("end_time").? == .null);
+    try testing.expect(!jobMatchesSinceBefore(stored.?, -1, 1e12));
 }
 
 test "onJobStateChanged complete: finishes job, clears current_job_id" {
