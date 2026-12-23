@@ -443,8 +443,6 @@ pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     if (isCredentialNamespace(table)) return error.Forbidden;
     const rows = c.store.getTable(alloc, table, ds.max_table_rows) catch |err| switch (err) {
         error.TableNotFound => return error.NotFound,
-        error.BackendError => return error.BackendError,
-        error.OutOfMemory => return error.OutOfMemory,
         else => return err,
     };
     var arr: std.json.Array = .init(alloc);
@@ -536,11 +534,7 @@ fn listBackups(c: *DbCtx, alloc: std.mem.Allocator) ![][]const u8 {
         if (std.mem.findScalar(u8, entry.name, '/') != null) continue;
         try out.append(alloc, try alloc.dupe(u8, entry.name));
     }
-    std.sort.pdq([]const u8, out.items, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
+    sort_strings.sort(out.items);
     return out.toOwnedSlice(alloc);
 }
 
@@ -571,11 +565,6 @@ fn requirePrivilegedForDestructive(params: std.json.Value) !void {
     if (authorization.currentUser(params)) |cur| {
         if (!authorization.isPrivilegedUser(cur)) return error.Forbidden;
     }
-}
-
-fn mayPruneBackups(params: std.json.Value) bool {
-    const cur = authorization.currentUser(params) orelse return true;
-    return authorization.isPrivilegedUser(cur);
 }
 
 pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -690,11 +679,7 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     const dest = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const dest_z = try alloc.dupeSentinel(u8, dest, 0);
     _ = (try c.store.backupDatabase(alloc, dest_z)) orelse return error.BackendError;
-    // Creation is privileged-only (see requirePrivilegedForDestructive),
-    // but keep the prune gated too: an internal caller with no injected
-    // identity may still create, and only a known-privileged (or absent)
-    // identity prunes — never a regular authenticated user.
-    const prune_outcome: PruneOutcome = if (mayPruneBackups(params)) pruneBackupsRetain(c, alloc, filename, null) else .{};
+    const prune_outcome = pruneBackupsRetain(c, alloc, filename, null);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "filename", .{ .string = try alloc.dupe(u8, filename) });
     try obj.put(alloc, "backup_path", .{ .string = try alloc.dupe(u8, dest) });
@@ -764,9 +749,8 @@ fn pruneBackupsRetain(c: *DbCtx, alloc: std.mem.Allocator, retain: ?[]const u8, 
             const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
             if (st.kind != .file) continue;
             const own_staging = if (retain) |keep| std.mem.eql(u8, entry.name[0 .. entry.name.len - ".tmp".len], keep) else false;
-            const now_ns: i96 = @intCast(@max(0, clock_util.wallSecondsInt(io)));
-            const idle_ns: i96 = @intCast((@as(i64, 3600) * std.time.ns_per_s));
-            if (!own_staging and now_ns * std.time.ns_per_s - st.mtime.nanoseconds <= idle_ns) continue;
+            const now = std.Io.Clock.real.now(io).nanoseconds;
+            if (!own_staging and now - st.mtime.nanoseconds <= std.time.ns_per_hour) continue;
             dir.deleteFile(io, entry.name) catch |err| {
                 std.log.warn("database backup prune failed to reclaim staging file {s}: {s}", .{ entry.name, @errorName(err) });
                 continue;
