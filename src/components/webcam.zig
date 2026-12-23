@@ -1951,9 +1951,8 @@ test "fuzz canonicalInstanceHex: accepted UUIDs round-trip to 32 lowercase hex" 
                 for (&h, 0..) |*c, i| c.* = hexdigits[bytes[i + 1] % 16];
                 if (len >= 36 and (bytes[1] & 2) != 0) {
                     const dashed = try std.mem.print(&buf, "{s}-{s}-{s}-{s}-{s}", .{ h[0..8], h[8..12], h[12..16], h[16..20], h[20..32] });
-                    @memcpy(buf[0..dashed.len], dashed);
                     if (dashed.len > 4) buf[4 + bytes[2] % 4] ^= @as(u8, 1) << @intCast(bytes[3] % 8);
-                    input = buf[0..dashed.len];
+                    input = dashed;
                 } else {
                     @memcpy(buf[0..32], &h);
                     if (bytes[2] % 4 != 0) buf[bytes[2] % 32] = hexdigits[bytes[3] % 16];
