@@ -1025,12 +1025,12 @@ pub const SqliteStore = struct {
         if (try self.hasTable("job_history")) {
             const stmt2 = try self.cachedStmt(&self.job_history_max_stmt, "SELECT MAX(job_id) FROM job_history");
             defer resetStmt(stmt2);
-            if (c.sqlite3_step(stmt2) == c.SQLITE_ROW) {
-                const v = c.sqlite3_column_int64(stmt2, 0);
-                if (v > 0) {
-                    any = true;
-                    if (@as(u64, @intCast(v)) > max_id) max_id = @intCast(v);
-                }
+            // An unread maximum would hand out an id that is already in use.
+            if (c.sqlite3_step(stmt2) != c.SQLITE_ROW) return Error.BackendError;
+            const v = c.sqlite3_column_int64(stmt2, 0);
+            if (v > 0) {
+                any = true;
+                if (@as(u64, @intCast(v)) > max_id) max_id = @intCast(v);
             }
         }
         return if (any) max_id else 0;
