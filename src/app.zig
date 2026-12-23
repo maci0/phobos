@@ -2337,6 +2337,24 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     try std.testing.expectEqual(@as(i64, 120), app.httpServer(aio).http_header_timeout.toSeconds());
 }
 
+test "setConfig accepts persistent_files with a trailing slash" {
+    const aio = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [64]u8 = undefined;
+    const path = try tmp_path.path(&path_buf, &tmp, "moonraker.conf");
+    try tmp.dir.writeFile(aio, .{ .sub_path = "moonraker.conf", .data = "[update_manager ui]\ntype: web\nrepo: owner/ui\npath: /srv/ui\npersistent_files:\n    themes/\n    config.json\n" });
+    var app = try testApp(std.testing.allocator, aio, &tmp);
+    defer app.deinit(aio);
+    try app.setConfig(aio, path);
+    for (app.update_ctx.sources) |source| {
+        if (!std.mem.eql(u8, source.name, "ui")) continue;
+        try std.testing.expectEqual(@as(usize, 2), source.persistent_files.len);
+        return std.testing.expectEqualStrings("themes", source.persistent_files[0]);
+    }
+    return error.TestExpectedSource;
+}
+
 test "http_header_timeout out of range fails startup instead of silently changing the bound" {
     const aio = std.testing.io;
     const alloc = std.testing.allocator;
