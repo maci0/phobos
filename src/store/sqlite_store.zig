@@ -940,9 +940,9 @@ pub const SqliteStore = struct {
             // Skip rows the KV side already shadows before decoding: mapJobRow
             // materializes the whole job object (many allocations) that
             // getOrPut would then discard.
-            const key_text = c.sqlite3_column_text(stmt, 0);
-            const key_len = c.sqlite3_column_bytes(stmt, 0);
-            const key = std.mem.span(@as([*:0]const u8, @ptrCast(key_text)))[0..@intCast(key_len)];
+            const id = std.math.cast(u64, c.sqlite3_column_int64(stmt, 0)) orelse continue;
+            var key_buf: [16]u8 = undefined;
+            const key = std.mem.print(&key_buf, "{X:0>6}", .{id}) catch unreachable;
             if (obj.contains(key)) continue;
             const row = (try mapJobRow(arena, stmt)) orelse continue;
             const gop = try obj.getOrPut(arena, row.key);
@@ -2368,6 +2368,21 @@ test "SqliteStore: migrated job_history stays visible beside new KV jobs" {
     try testing.expect((try s.getItem(a, "history", "000001")) == null);
     try testing.expectError(Error.KeyNotFound, s.deleteItem(a, "history", "000002"));
     try testing.expectEqual(@as(usize, 1), (try s.getNamespace(a, "history")).object.count());
+}
+
+test "SqliteStore: a KV job hides only the table row with the same id" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try SqliteStore.open(testing.io, ":memory:");
+    defer s.deinit();
+    try createJobHistory(&s);
+    // KV key 0x100000 spells the decimal id of an unrelated table row.
+    try s.execSql("UPDATE job_history SET job_id=100000 WHERE job_id=2;");
+    try s.insertItem(a, "history", "100000", .{ .object = .empty });
+    const jobs = (try s.getNamespace(a, "history")).object;
+    try testing.expectEqual(@as(usize, 3), jobs.count());
+    try testing.expectEqualStrings("b.gcode", jobs.get("0186A0").?.object.get("filename").?.string);
 }
 
 test "SqliteStore: deleteAllHistoryJobs clears KV and migrated rows in one call" {
