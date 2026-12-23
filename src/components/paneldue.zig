@@ -35,7 +35,6 @@ const reconnect_delay: Io.Duration = .fromSeconds(2);
 const serial_timeout: Io.Duration = .fromMilliseconds(100);
 const write_timeout: Io.Duration = .fromSeconds(2);
 const initialize_timeout = 10;
-const request_timeout: Io.Duration = .fromSeconds(20);
 const initialize_attempts = 10;
 const initialize_retry: Io.Duration = .fromSeconds(1);
 const emergency_word = std.mem.readInt(u32, "M112", .big);
@@ -74,6 +73,7 @@ pub const PanelDue = struct {
     macro_count: usize = 0,
     non_trivial_keys: []const u8 = "Klipper state",
     configured: bool = false,
+    request_timeout: Io.Duration = .fromSeconds(20),
     confirmed_gcode: []const u8 = "",
     mbox_sequence: i64 = 0,
     io: ?Io = null,
@@ -613,7 +613,8 @@ pub const PanelDue = struct {
                     defer arena.deinit();
                     var params: std.json.ObjectMap = .empty;
                     params.put(arena.allocator(), "script", .{ .string = script }) catch continue;
-                    _ = self.request("gcode/script", .{ .object = params }, arena.allocator()) catch |err| {
+                    // A script runs as long as its moves and heating take.
+                    _ = self.klippy.?.requestOffCore("gcode/script", .{ .object = params }, arena.allocator()) catch |err| {
                         if (err == error.Canceled) return;
                         if (err == error.KlippyConnectionLost and (std.mem.eql(u8, script, "RESTART") or std.mem.eql(u8, script, "FIRMWARE_RESTART"))) continue;
                         var buf: [max_line]u8 = undefined;
@@ -682,13 +683,14 @@ pub const PanelDue = struct {
         self.shutdown = false;
     }
 
+    /// For requests Klippy answers at once.
     fn request(self: *PanelDue, method: []const u8, params: Value, a: Allocator) !Value {
         const Outcome = union(enum) { result: anyerror!Value, expired: Io.Cancelable!void };
         var outcomes: [2]Outcome = undefined;
         var select: Io.Select(Outcome) = .init(self.io.?, &outcomes);
         defer select.cancelDiscard();
         try select.concurrent(.result, Klippy.KlippyCtx.requestOffCore, .{ self.klippy.?, method, params, a });
-        try select.concurrent(.expired, Io.sleep, .{ self.io.?, request_timeout, .awake });
+        try select.concurrent(.expired, Io.sleep, .{ self.io.?, self.request_timeout, .awake });
         return switch (try select.await()) {
             .result => |result| try result,
             .expired => |result| blk: {
@@ -1424,6 +1426,42 @@ test "PanelDue ready worker discovers heaters and preserves ordered gcode withou
     const started = Io.Clock.Timestamp.now(io, .awake);
     h.due.deinit();
     try testing.expect(started.untilNow(io).raw.toMilliseconds() < 1000);
+}
+
+test "PanelDue reports no error while a script outlasts the request timeout" {
+    const io = testing.io;
+    var server = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    const stream = try server.socket.address.connect(io, .{ .mode = .stream });
+    const peer = try server.accept(io);
+    defer peer.close(io);
+    var h: Harness = undefined;
+    try h.init(testing.allocator, &.{});
+    defer h.deinit();
+    h.klippy.stream = stream;
+    h.klippy.state = .ready;
+    h.klippy.connected.store(true, .release);
+    h.due.request_timeout = .fromMilliseconds(1);
+    for ([_][]const u8{ "M109 S200", "G28" }) |line| try h.core.run(io, PanelDue.receiveLine, .{ &h.due, line });
+    h.due.gcode_worker = try io.concurrent(PanelDue.gcodeLoop, .{&h.due});
+    var deadline: @import("../util/socket_deadline.zig").SocketDeadline = .{ .base_io = io, .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } } };
+    var buffer: [1024]u8 = undefined;
+    var reader = peer.reader(deadline.io(), &buffer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "M109 S200", "G28" }) |script| {
+        const wire = try reader.interface.takeDelimiterInclusive(0x03);
+        const request = try json(a, wire[0 .. wire.len - 1]);
+        try testing.expectEqualStrings(script, get(get(request, "params"), "script").string);
+        // Longer than the request timeout; the next script must wait for the reply.
+        try io.sleep(.fromMilliseconds(20), .awake);
+        try testing.expectEqual(@as(usize, 0), reader.interface.bufferedLen());
+        const id = try std.json.Stringify.valueAlloc(a, get(request, "id"), .{});
+        try h.klippy.dispatchFrame(io, try a.print("{{\"id\":{s},\"result\":\"ok\"}}", .{id}));
+    }
+    h.due.deinit();
+    try testing.expectEqual(@as(usize, 0), h.due.last_response.len);
 }
 
 test "PanelDue config rejects missing serial and bad baud and permits an empty macro list" {
