@@ -165,13 +165,15 @@ pub fn deviceRequestRateLimit(gpa: std.mem.Allocator, io: std.Io, url: []const u
 }
 
 /// The device's answer, kept also when its status makes the request an error.
-pub const Reply = struct { status: std.http.Status, body: []const u8 };
+/// Without an answer the status is 500, as in Moonraker.
+pub const Reply = struct { status: std.http.Status = .internal_server_error, body: []const u8 = "" };
 
 pub fn deviceRequestHeaders(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, reply_out: ?*Reply) ![]u8 {
     return deviceRequestHeadersRate(gpa, io, method, url, payload, headers, timeout, body, reply_out, null);
 }
 
 fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http.Method, url: []const u8, payload: ?[]const u8, headers: []const std.http.Header, timeout: std.Io.Duration, body: []u8, reply_out: ?*Reply, rate_out: ?*http_get.RateLimit) ![]u8 {
+    if (reply_out) |out| out.* = .{};
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     var writer: std.Io.Writer = .fixed(body);
@@ -1079,9 +1081,8 @@ const GenericRequest = struct {
     payload: ?Payload = null,
     headers: std.ArrayList(std.http.Header) = .empty,
     body: [max_response_bytes]u8 = undefined,
-    /// The last answer. Without one, `response_error` is set and the status is
-    /// 500, as in Moonraker.
-    response: Reply = .{ .status = .ok, .body = "" },
+    /// The last answer; `response_error` is set without one.
+    response: Reply = .{},
     response_url: []const u8 = "",
     response_error: ?anyerror = null,
     sent: bool = false,
@@ -1100,7 +1101,7 @@ const GenericRequest = struct {
         if (json) all.appendAssumeCapacity(.{ .name = "content-type", .value = "application/json" });
         if (self.authorization) |value| all.appendAssumeCapacity(.{ .name = "authorization", .value = value });
         self.response_url = try self.alloc.dupe(u8, url);
-        self.response = .{ .status = .internal_server_error, .body = "" };
+        self.response = .{};
         self.response_error = null;
         self.sent = true;
         if (self.ctx.core) |core| core.unlock(io);
@@ -3588,6 +3589,27 @@ test "a request template inspects failed answers and may try again" {
         try ctx.addDevice(.{ .name = "plug", .type_str = "http", .state = "off", .on_url = url, .off_url = try a.print("{s}b", .{url[0 .. url.len - 1]}), .request_template = case[0], .response_template = "{ http_request.last_response().text }" });
         if (case[1]) |expected| try testing.expectError(expected, ctx.genericRequest(a, "plug", "on")) else try testing.expectEqualStrings("on", try ctx.genericRequest(a, "plug", "on"));
     }
+}
+
+test "an attempt without an answer drops the answer of the attempt before" {
+    const io = testing.io;
+    var device = try DeviceDouble.bind(io, null);
+    defer device.server.deinit(io);
+    device.on_request = struct {
+        fn run(self: *DeviceDouble) void {
+            self.reply = if (self.requests == 1) "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy" else "no HTTP\r\n\r\n";
+        }
+    }.run;
+    var serving = try io.concurrent(DeviceDouble.serveAll, .{&device});
+    defer serving.cancel(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try device.url(&url_buf, "/");
+    var body: [64]u8 = undefined;
+    var reply: Reply = .{};
+    try testing.expectError(error.HttpStatus, deviceRequestHeaders(testing.allocator, io, .GET, url, null, &.{}, http_timeout, &body, &reply));
+    try testing.expectEqualDeep(Reply{ .status = .service_unavailable, .body = "busy" }, reply);
+    if (deviceRequestHeaders(testing.allocator, io, .GET, url, null, &.{}, http_timeout, &body, &reply)) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqualDeep(Reply{}, reply);
 }
 
 test "an answer stays as it was when another request follows" {
