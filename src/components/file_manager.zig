@@ -588,11 +588,11 @@ pub const FileCtx = struct {
         if (self.queue_gcode_uploads) if (self.job_queue) |queue| {
             // Uploads only: a retry of the same upload (lost response) must
             // not queue a second copy that prints again after the first.
-            // Pass a stable job_id so handlePostJob's applied-key ledger
-            // drops the replay (bounded FIFO, persisted). A retry arriving
-            // after the first attempt already started this file is likewise
-            // already done. OctoPrint select-to-print is explicit user
-            // intent and keeps Moonraker's queue-each-time behavior.
+            // Pass a stable job_id so handlePostJob drops the replay while
+            // the first copy waits. A retry arriving after the first attempt
+            // already started this file is likewise already done. OctoPrint
+            // select-to-print is explicit user intent and keeps Moonraker's
+            // queue-each-time behavior.
             if (dedupe_upload and active) if (self.job_state) |state| {
                 const loaded = state.getLastStats().get("filename") orelse .null;
                 if (loaded == .string and std.mem.eql(u8, std.mem.trimStart(u8, loaded.string, "/"), filename)) {
@@ -605,8 +605,11 @@ pub const FileCtx = struct {
             try params.put(alloc, "filenames", .{ .array = filenames });
             if (dedupe_upload) {
                 var job_ids: std.json.Array = .init(alloc);
-                try job_ids.append(.{ .string = try alloc.print("upload:{s}", .{filename}) });
+                const job_id = try alloc.print("upload:{s}", .{filename});
+                try job_ids.append(.{ .string = job_id });
                 try params.put(alloc, "job_ids", .{ .array = job_ids });
+                // A later upload of a file that left the queue is a new job.
+                queue.forgetPostKey(job_id);
             }
             _ = try job_queue_component.handlePostJob(@ptrCast(queue), .{ .object = params }, alloc);
             return .{ .queued = true };
@@ -3286,6 +3289,13 @@ test "startOrQueue: retried upload queues the file only once" {
     const other = try c.startOrQueue("b.gcode", false, a, true);
     try testing.expect(other.queued);
     try testing.expectEqual(@as(usize, 2), queue.jobs.items.len);
+
+    // Once the job has left the queue, a new upload of the file queues again.
+    _ = try job_queue_component.handleDeleteJob(&queue, try objParams(a, "{\"job_ids\":[\"upload:b.gcode\"]}"), a);
+    try testing.expectEqual(@as(usize, 1), queue.jobs.items.len);
+    try testing.expect((try c.startOrQueue("b.gcode", false, a, true)).queued);
+    try testing.expectEqual(@as(usize, 2), queue.jobs.items.len);
+    try testing.expectEqualStrings("b.gcode", queue.jobs.items[1].filename);
 }
 
 test "handlePostDirectory: read-only root → Forbidden" {

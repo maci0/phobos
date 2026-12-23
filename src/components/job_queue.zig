@@ -411,6 +411,16 @@ pub const JobQueueCtx = struct {
         return true;
     }
 
+    /// Let `key` be queued again once no waiting job has it as its id.
+    pub fn forgetPostKey(self: *JobQueueCtx, key: []const u8) void {
+        self.lockJobs();
+        defer self.unlockJobs();
+        for (self.post_keys.items, 0..) |used, i| if (std.mem.eql(u8, used, key)) {
+            self.gpa.free(self.post_keys.orderedRemove(i));
+            return;
+        };
+    }
+
     /// Set `queue_state` and announce a change (job_queue.py
     /// `_set_queue_state`). Callers must NOT hold `mutex`.
     fn setQueueState(self: *JobQueueCtx, s: []const u8) void {
@@ -2974,7 +2984,7 @@ test "handlePostJob: a retried keyed reset queues nothing again" {
     try testing.expectEqual(@as(usize, max_post_keys + 1), (try handlePostJob(&ctx, many, a)).object.get("queued_jobs").?.array.items.len);
 }
 
-test "fuzz hasPostKeys: agrees with a search of the ledger" {
+test "fuzz hasPostKeys and forgetPostKey: agree with a search of the ledger" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
             var bus: NotifyBus = undefined;
@@ -2996,6 +3006,11 @@ test "fuzz hasPostKeys: agrees with a search of the ledger" {
                 }
             }
             try testing.expectEqual(asked & ~used == 0, ctx.hasPostKeys(keys[0..len]));
+            for (keys[0..len]) |key| {
+                ctx.forgetPostKey(key);
+                try testing.expect(!ctx.hasPostKeys(&.{key}));
+            }
+            try testing.expectEqual(@as(usize, @popCount(used & ~asked)), ctx.post_keys.items.len);
         }
     }.run, .{});
 }
