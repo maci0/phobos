@@ -2158,9 +2158,10 @@ pub fn handleSudoPassword(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
     const pwd = try webreq.required([]const u8, params, "password");
 
-    // Persist (replace) the password under the ctx allocator.
+    // Copy first: a failed allocation must leave the stored password valid.
+    const copy = try ctx.gpa.dupe(u8, pwd);
     if (ctx.sudo_password) |old| ctx.gpa.free(old);
-    ctx.sudo_password = try ctx.gpa.dupe(u8, pwd);
+    ctx.sudo_password = copy;
     ctx.sudo_validated = null;
 
     // Validate the password via sudo -S -l when host processes may run.
@@ -4729,6 +4730,19 @@ test "handleSudoPassword: non-privileged user is refused before storing" {
     try testing.expect(c.sudo_password == null);
     _ = try handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"hunter2\",\"_current_user\":\"_TRUSTED_USER_\"}"), a);
     try testing.expectEqualStrings("hunter2", c.sudo_password.?);
+}
+
+test "handleSudoPassword: a failed copy keeps the stored password valid" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var c = MachineCtx{ .gpa = failing.allocator(), .clock_io = testing.io };
+    defer c.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"first\"}"), a);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, handleSudoPassword(@ptrCast(&c), try objParams(a, "{\"password\":\"second\"}"), a));
+    try testing.expectEqualStrings("first", c.sudo_password.?);
 }
 
 test "handleSudoPassword: missing param errors" {
