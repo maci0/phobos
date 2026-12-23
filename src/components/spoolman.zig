@@ -1037,15 +1037,6 @@ fn proxyRoundTrip(
     return .{ .status = @backingInt(response.head.status), .reason = reason, .headers = headers_out, .body = body };
 }
 
-// --- Registration ---
-//
-// spoolman.py registers spool_id with RequestType.GET | RequestType.POST
-// which in the baseline scanner produces multi_verb names:
-//   server.spoolman.get_spool_id, server.spoolman.post_spool_id
-//
-// Strategy: register GET+POST together (multi=true) for spool_id,
-// single-verb for proxy and status.
-
 /// Extract Spoolman's error `message` from a JSON error body (Moonraker reads
 /// `{"message": ...}`). Returns null when the body isn't JSON or has no string
 /// message. The result is duped into `alloc`.
@@ -1057,6 +1048,15 @@ fn extractSpoolmanMessage(alloc: std.mem.Allocator, body: []const u8) ?[]const u
     if (m != .string) return null;
     return alloc.dupe(u8, m.string) catch null;
 }
+
+// --- Registration ---
+//
+// spoolman.py registers spool_id with RequestType.GET | RequestType.POST
+// which in the baseline scanner produces multi_verb names:
+//   server.spoolman.get_spool_id, server.spoolman.post_spool_id
+//
+// Strategy: register GET+POST together (multi=true) for spool_id,
+// single-verb for proxy and status.
 
 pub fn registerSpoolman(reg: *Registry, ctx: *SpoolmanCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
