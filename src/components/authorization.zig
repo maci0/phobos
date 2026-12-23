@@ -1127,9 +1127,25 @@ fn dropFailureBucket(c: *AuthCtx, key: []const u8) void {
     list.deinit(c.gpa);
 }
 
+fn appendLoginFailure(c: *AuthCtx, key: []const u8, now: i64) !void {
+    if (c.login_failures.getPtr(key)) |bucket| {
+        try bucket.append(c.gpa, now);
+    } else {
+        // A bucket is only stored holding a timestamp: an empty one has no
+        // age, so expiry would never remove it.
+        var bucket: std.ArrayList(i64) = .empty;
+        errdefer bucket.deinit(c.gpa);
+        try bucket.append(c.gpa, now);
+        const key_owned = try c.gpa.dupe(u8, key);
+        errdefer c.gpa.free(key_owned);
+        try c.login_failures.putNoClobber(c.gpa, key_owned, bucket);
+    }
+    c.login_failure_count += 1;
+}
+
 /// Record one failed login in both buckets. At capacity, shed the bucket
 /// holding the oldest timestamp so the table stays bounded. Caller holds
-/// `mutex`. Best-effort: OOM simply skips recording.
+/// `mutex`. Best-effort: on OOM the failure is logged and not recorded.
 fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now: i64) void {
     // One operator-visible line per failed authentication, in Moonraker's
     // access-log spirit: attempted username and source IP, never a secret.
@@ -1169,24 +1185,8 @@ fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8,
             }
             if (victim) |v| dropFailureBucket(c, v);
         }
-        const key_owned = c.gpa.dupe(u8, probe) catch continue;
-        errdefer c.gpa.free(key_owned);
-        const gop = c.login_failures.getOrPut(c.gpa, key_owned) catch {
-            c.gpa.free(key_owned);
-            continue;
-        };
-        if (gop.found_existing) {
-            c.gpa.free(key_owned);
-        } else {
-            gop.value_ptr.* = .empty;
-        }
-        // OOM is best-effort by design (see doc comment): log and stop
-        // instead of silently losing the throttle record.
-        gop.value_ptr.append(c.gpa, now) catch |err| {
+        appendLoginFailure(c, probe, now) catch |err|
             std.log.warn("login failure recording failed ({c}): {s}", .{ tag, @errorName(err) });
-            return;
-        };
-        c.login_failure_count += 1;
     }
 }
 
@@ -3136,6 +3136,19 @@ test "createOneshot frees the username when storing the token fails" {
     failing.fail_index = failing.alloc_index + 1;
     try testing.expectError(error.OutOfMemory, ctx.createOneshot(try parseIp("127.0.0.1"), "alice", 1000));
     try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+}
+
+test "a login failure that cannot be stored leaves no empty bucket" {
+    for (0..4) |step| {
+        var mem = MemStore.init(testing.allocator);
+        defer mem.deinit();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+        var ctx = try mkCtx(failing.allocator(), &mem);
+        defer ctx.deinit();
+        failing.fail_index = failing.alloc_index + step;
+        appendLoginFailure(&ctx, "u:alice", 1000) catch |err| try testing.expectEqual(error.OutOfMemory, err);
+        try testing.expectEqual(ctx.login_failure_count, ctx.login_failures.count());
+    }
 }
 
 test "default trusted_clients is loopback only and a configured list replaces it" {
