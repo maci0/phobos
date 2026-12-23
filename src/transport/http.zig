@@ -262,68 +262,30 @@ fn errorResponse(alloc: std.mem.Allocator, status: std.http.Status, message: []c
     return .{ .status = status, .body = try errorBody(alloc, @backingInt(status), message) };
 }
 
-/// Verbs served for a path as a value (never a slice of a local: callers dupe
-/// out of their own copy). `len == 0` means no HTTP route serves the path.
-const AllowList = struct {
-    buf: [32]u8 = undefined,
-    len: usize = 0,
-
-    fn slice(self: *const AllowList) []const u8 {
-        return self.buf[0..self.len];
-    }
-};
-
-fn verbName(v: RequestType) []const u8 {
-    return switch (v) {
-        .GET => "GET",
-        .POST => "POST",
-        .DELETE => "DELETE",
-    };
-}
-
-/// Verbs the path actually serves over HTTP, in GET/POST/DELETE order, as a
-/// ready-made `Allow` value. HTTP-transport only: a WebSocket-only route must
-/// not advertise methods the client cannot use (it 404s over HTTP). File-serve
-/// paths (GET/DELETE download/delete) fold in as a literal route, since they
-/// are matched by prefix and never enter the registry. OPTIONS is appended
-/// because the transport answers preflight on every path.
-fn allowedMethodsForPath(srv: *Server, path: []const u8) AllowList {
-    var out: AllowList = .{};
-    var len: usize = 0;
-    for ([_]RequestType{ .GET, .POST, .DELETE }) |v| {
+/// `Allow` value for the verbs the path serves over HTTP, in `alloc`; null when
+/// no HTTP route serves it. File downloads and deletes are matched by prefix and
+/// never enter the registry. OPTIONS is answered on every path.
+fn allowedMethodsForPath(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (std.enums.values(RequestType)) |v| {
         const served = blk: {
             if (srv.reg.lookup(v, path)) |r| if (routeHasTransport(r, .HTTP)) break :blk true;
             if (srv.reg.lookupPattern(v, path)) |m| if (routeHasTransport(m.route, .HTTP)) break :blk true;
-            // File-serve prefix: GET (download) / DELETE only, never POST.
-            if (srv.file_ctx != null and isFileServePath(path) and v != .POST) break :blk true;
-            break :blk false;
+            break :blk srv.file_ctx != null and isFileServePath(path) and v != .POST;
         };
-        if (!served) continue;
-        if (len > 0) {
-            out.buf[len] = ',';
-            len += 1;
-            out.buf[len] = ' ';
-            len += 1;
-        }
-        const name = verbName(v);
-        @memcpy(out.buf[len .. len + name.len], name);
-        len += name.len;
+        if (served) try out.print(alloc, "{t}, ", .{v});
     }
-    if (len == 0) return .{};
-    const sep = ", OPTIONS";
-    @memcpy(out.buf[len .. len + sep.len], sep);
-    len += sep.len;
-    out.len = len;
-    return out;
+    if (out.items.len == 0) return null;
+    try out.appendSlice(alloc, "OPTIONS");
+    return out.items;
 }
 
 /// The response when no route serves this verb at `path`: 405 with the `Allow`
 /// header RFC 9110 §15.5.6 requires when other verbs do, else 404.
 fn noRouteResponse(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !Response {
-    const allow = allowedMethodsForPath(srv, path);
-    if (allow.len == 0) return errorResponse(alloc, .not_found, "Not Found");
+    const allow = try allowedMethodsForPath(srv, path, alloc) orelse return errorResponse(alloc, .not_found, "Not Found");
     var resp = try errorResponse(alloc, .method_not_allowed, "Method Not Allowed");
-    resp.allow = try alloc.dupe(u8, allow.slice());
+    resp.allow = allow;
     return resp;
 }
 
@@ -2407,8 +2369,11 @@ test "allowedMethodsForPath: HTTP verbs only, WS-only route is empty, multi-verb
     var srv = try buildTestServer(alloc, io, &core, &d, &reg, &info);
     defer d.deinit();
     defer reg.deinit();
-    try std.testing.expectEqualStrings("GET, OPTIONS", allowedMethodsForPath(&srv, "/server/info").slice());
-    try std.testing.expectEqualStrings("", allowedMethodsForPath(&srv, "/does/not/exist").slice());
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("GET, OPTIONS", (try allowedMethodsForPath(&srv, "/server/info", a)).?);
+    try std.testing.expectEqual(null, try allowedMethodsForPath(&srv, "/does/not/exist", a));
     const wsOnly = struct {
         fn f(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
             return .null;
@@ -2419,13 +2384,13 @@ test "allowedMethodsForPath: HTTP verbs only, WS-only route is empty, multi-verb
         @ptrCast(&info),
         wsOnly,
     );
-    try std.testing.expectEqualStrings("", allowedMethodsForPath(&srv, "/server/websocket/id").slice());
+    try std.testing.expectEqual(null, try allowedMethodsForPath(&srv, "/server/websocket/id", a));
     try srv.reg.registerEndpoint(
         .{ .path = "/server/multi", .methods = &.{ .DELETE, .POST, .GET } },
         @ptrCast(&info),
         wsOnly,
     );
-    try std.testing.expectEqualStrings("GET, POST, DELETE, OPTIONS", allowedMethodsForPath(&srv, "/server/multi").slice());
+    try std.testing.expectEqualStrings("GET, POST, DELETE, OPTIONS", (try allowedMethodsForPath(&srv, "/server/multi", a)).?);
 }
 
 test "corsOriginAllowed: wildcard, exact, subdomain, host" {
