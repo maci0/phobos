@@ -807,16 +807,8 @@ pub const SqliteStore = struct {
 
     // --- database.py maintenance: compact / backup / restore -------------
 
-    fn scalarPragmaInt(self: *SqliteStore, comptime name: []const u8) Error!i64 {
-        const stmt = try self.prepare("PRAGMA " ++ name);
-        defer _ = c.sqlite3_finalize(stmt);
-        const rc = c.sqlite3_step(stmt);
-        if (rc != c.SQLITE_ROW) return Error.BackendError;
-        return c.sqlite3_column_int64(stmt, 0);
-    }
-
     fn fileSizeLocked(self: *SqliteStore) Error!i64 {
-        return (try self.scalarPragmaInt("page_count")) * (try self.scalarPragmaInt("page_size"));
+        return self.queryInt("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", &.{});
     }
 
     /// VACUUM the database (Moonraker `compact_database`).
@@ -825,16 +817,9 @@ pub const SqliteStore = struct {
         self.lockRmw();
         defer self.unlockRmw();
         self.finalizeAllStmts();
-        // A failed size probe must not masquerade as a real size: reporting
-        // previous=0/new=previous tells the operator compaction shrank
-        // nothing (or everything) when the probe itself failed. Propagate
-        // before VACUUM so a broken store is reported, not papered over;
-        // after VACUUM, propagate so a successful shrink is not hidden
-        // behind stale numbers.
         const previous = try self.fileSizeLocked();
         try self.execSql("VACUUM;");
-        const new_size = try self.fileSizeLocked();
-        return .{ .previous_size = previous, .new_size = new_size };
+        return .{ .previous_size = previous, .new_size = try self.fileSizeLocked() };
     }
 
     /// Online backup to `dest_path` (Moonraker `backup_database`).
@@ -847,164 +832,92 @@ pub const SqliteStore = struct {
     pub fn backupDatabase(self: *SqliteStore, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
         self.lockRmw();
         defer self.unlockRmw();
-        const dest_slice: []const u8 = std.mem.sliceTo(dest_path, 0);
-        const tmp_path = try arena.print("{s}.tmp", .{dest_slice});
-        const tmp_z = try arena.dupeSentinel(u8, tmp_path, 0);
-        std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
+        const tmp_path = try arena.printSentinel("{s}.tmp", .{dest_path}, 0);
+        const cwd = std.Io.Dir.cwd();
+        cwd.deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => std.log.warn("sqlite backup staging {s} removal failed: {s}", .{ tmp_path, @errorName(err) }),
         };
-        errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch |err| switch (err) {
+        errdefer cwd.deleteFile(self.io, tmp_path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => std.log.warn("sqlite backup staging {s} cleanup failed: {s}", .{ tmp_path, @errorName(err) }),
         };
         {
-            var dest_db: ?*c.sqlite3 = null;
-            const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
-            if (c.sqlite3_open_v2(tmp_z.ptr, &dest_db, flags, null) != c.SQLITE_OK) {
-                if (dest_db) |d| _ = c.sqlite3_close_v2(d);
-                return Error.BackendError;
-            }
-            const dest = dest_db.?;
-            // Backups contain API keys/JWT seeds (docs/BACKUP_RESTORE.md):
-            // restrict the staging file to 0600 immediately, before the
-            // backup API writes any secrets into it. sqlite3_open_v2
-            // creates the file with umask-derived permissions (typically
-            // 0644); chmod-ing only after close (below) would leave the
-            // full secret window world-readable for the whole copy.
-            {
-                var staging = std.Io.Dir.cwd().openFile(self.io, tmp_path, .{ .mode = .write_only }) catch return Error.BackendError;
-                defer staging.close(self.io);
-                staging.setPermissions(self.io, .fromMode(0o600)) catch return Error.BackendError;
-            }
-            // Close on every error path below (destOk/verifyIntegrity `try`s);
-            // the success path closes explicitly and clears this guard.
-            var dest_closed = false;
-            defer {
-                if (!dest_closed) _ = c.sqlite3_close_v2(dest);
-            }
-            try destOk(dest, "PRAGMA journal_mode=DELETE;");
+            const dest = try openDb(tmp_path);
+            defer _ = c.sqlite3_close(dest);
+            // Before the backup API writes any secret into the file.
+            try restrictToOwner(self.io, tmp_path);
             const backup = c.sqlite3_backup_init(dest, "main", self.db, "main") orelse return Error.BackendError;
-            var rc = c.sqlite3_backup_step(backup, -1);
-            if (rc != c.SQLITE_DONE) {
-                var tries: usize = 0;
-                while ((rc == 5 or rc == 6) and tries < 20) : (tries += 1) {
-                    rc = c.sqlite3_backup_step(backup, -1);
-                    if (rc == c.SQLITE_DONE) break;
-                }
-            }
-            const finish_rc = c.sqlite3_backup_finish(backup);
-            if (rc != c.SQLITE_DONE or finish_rc != c.SQLITE_OK or c.sqlite3_errcode(dest) != c.SQLITE_OK) {
-                return Error.BackendError;
-            }
-            // Remove any stale WAL/sidecars left by an earlier aborted temp
-            // file; the publish below is a single database file.
-            try destOk(dest, "PRAGMA wal_checkpoint(TRUNCATE);");
-            try verifyIntegrity(dest);
-            if (c.sqlite3_close_v2(dest) != c.SQLITE_OK) {
-                dest_closed = true;
-                return Error.BackendError;
-            }
-            dest_closed = true;
-            // fsync the closed file through a fresh std.Io handle: closing
-            // flushed SQLite's caches; this sync makes the bytes durable
-            // before the atomic rename publishes them.
-            var synced = std.Io.Dir.cwd().openFile(self.io, tmp_path, .{ .mode = .write_only }) catch return Error.BackendError;
-            defer synced.close(self.io);
-            // Re-assert 0600 before the rename (staging was already
-            // restricted above; this covers any umask/path quirk).
-            synced.setPermissions(self.io, .fromMode(0o600)) catch return Error.BackendError;
-            synced.sync(self.io) catch return Error.BackendError;
+            const rc = c.sqlite3_backup_step(backup, -1);
+            const finished = c.sqlite3_backup_finish(backup);
+            if (rc != c.SQLITE_DONE or finished != c.SQLITE_OK) return Error.BackendError;
+            // The copy carries the source's WAL flag; publish one plain file.
+            if (c.sqlite3_exec(dest, "PRAGMA journal_mode=DELETE;", null, null, null) != c.SQLITE_OK) return Error.BackendError;
+            try verifyIntegrity(dest, "main");
         }
-        const parent_path = std.Io.Dir.path.dirname(tmp_path) orelse ".";
-        var parent_dir = std.Io.Dir.cwd().openDir(self.io, parent_path, .{}) catch return Error.BackendError;
-        defer parent_dir.close(self.io);
-        parent_dir.rename(std.Io.Dir.path.basename(tmp_path), parent_dir, std.Io.Dir.path.basename(dest_slice), self.io) catch return Error.BackendError;
-        dir_sync.syncDir(parent_path, self.io) catch return Error.BackendError;
+        {
+            var file = cwd.openFile(self.io, tmp_path, .{ .mode = .write_only }) catch return Error.BackendError;
+            defer file.close(self.io);
+            file.sync(self.io) catch return Error.BackendError;
+        }
+        cwd.rename(tmp_path, cwd, dest_path, self.io) catch return Error.BackendError;
+        dir_sync.syncDir(std.Io.Dir.path.dirname(dest_path) orelse ".", self.io) catch return Error.BackendError;
     }
 
-    fn destOk(db: *c.sqlite3, sql: [:0]const u8) Error!void {
-        if (c.sqlite3_exec(db, sql.ptr, null, null, null) != c.SQLITE_OK) return Error.BackendError;
-        if (c.sqlite3_errcode(db) != c.SQLITE_OK) return Error.BackendError;
-    }
-
-    fn verifyIntegrityIn(self: *SqliteStore, schema: []const u8) Error!void {
-        var buf: [128]u8 = undefined;
-        const sql = std.mem.print(&buf, "PRAGMA {s}.integrity_check", .{schema}) catch return Error.BackendError;
-        const stmt = try self.prepare(sql);
-        defer _ = c.sqlite3_finalize(stmt);
-        const rc = c.sqlite3_step(stmt);
-        if (rc != c.SQLITE_ROW) return Error.BackendError;
-        const text = colTextRaw(stmt, 0) orelse return Error.BackendError;
-        if (!std.mem.eql(u8, text, "ok")) return Error.BackendError;
-        if (c.sqlite3_step(stmt) == c.SQLITE_ROW) return Error.BackendError;
-        // integrity_check proves B-tree shape only, never FKs: a backup
-        // written with foreign_keys=OFF can hold orphans that fail only
-        // when the live connection (foreign_keys=ON) copies them. Refuse
-        // before any mutation.
-        var fk_buf: [128]u8 = undefined;
-        const fk_sql = std.mem.print(&fk_buf, "PRAGMA {s}.foreign_key_check", .{schema}) catch return Error.BackendError;
-        const fk_stmt = try self.prepare(fk_sql);
-        defer _ = c.sqlite3_finalize(fk_stmt);
-        if (c.sqlite3_step(fk_stmt) == c.SQLITE_ROW) return Error.BackendError;
-    }
-
-    fn verifyIntegrity(db: *c.sqlite3) Error!void {
-        var stmt: ?*c.sqlite3_stmt = null;
-        const sql: [*:0]const u8 = "PRAGMA integrity_check";
-        if (c.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != c.SQLITE_OK) return Error.BackendError;
-        const st = stmt.?;
-        defer _ = c.sqlite3_finalize(st);
-        const rc = c.sqlite3_step(st);
-        if (rc != c.SQLITE_ROW) return Error.BackendError;
-        const text = colTextRaw(st, 0) orelse return Error.BackendError;
-        if (!std.mem.eql(u8, text, "ok")) return Error.BackendError;
-        // Any second row means further problems were reported.
-        if (c.sqlite3_step(st) == c.SQLITE_ROW) return Error.BackendError;
-        // Backup destination is published as authoritative but never
-        // re-opened by this process; an FK orphan inside it must not be
-        // published as "verified" (see verifyIntegrityIn).
-        const fk_sql: [*:0]const u8 = "PRAGMA foreign_key_check";
-        var fk_stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(db, fk_sql, -1, &fk_stmt, null) != c.SQLITE_OK) return Error.BackendError;
-        const fk_st = fk_stmt.?;
-        defer _ = c.sqlite3_finalize(fk_st);
-        if (c.sqlite3_step(fk_st) == c.SQLITE_ROW) return Error.BackendError;
+    /// Fail unless `schema` passes both the B-tree and the foreign key check.
+    /// integrity_check alone accepts orphans written with foreign_keys=OFF.
+    fn verifyIntegrity(db: *c.sqlite3, comptime schema: []const u8) Error!void {
+        const check = try prepareOn(db, "PRAGMA " ++ schema ++ ".integrity_check(1)");
+        defer _ = c.sqlite3_finalize(check);
+        if (c.sqlite3_step(check) != c.SQLITE_ROW) return Error.BackendError;
+        if (!std.mem.eql(u8, colBytes(check, 0), "ok")) return Error.BackendError;
+        const orphans = try prepareOn(db, "PRAGMA " ++ schema ++ ".foreign_key_check");
+        defer _ = c.sqlite3_finalize(orphans);
+        if (c.sqlite3_step(orphans) != c.SQLITE_DONE) return Error.BackendError;
     }
 
     /// Moonraker tables that hold data outside `namespace_store`.
-    const legacy_tables = [_]struct { name: []const u8, create: [:0]const u8 }{
-        .{ .name = "job_history", .create =
-        \\CREATE TABLE job_history (
-        \\    job_id INTEGER PRIMARY KEY ASC,
-        \\    user TEXT NOT NULL,
-        \\    filename TEXT,
-        \\    status TEXT NOT NULL,
-        \\    start_time REAL NOT NULL,
-        \\    end_time REAL,
-        \\    print_duration REAL NOT NULL,
-        \\    total_duration REAL NOT NULL,
-        \\    filament_used REAL NOT NULL,
-        \\    metadata pyjson,
-        \\    auxiliary_data pyjson NOT NULL,
-        \\    instance_id TEXT NOT NULL
-        \\)
+    const legacy_tables = [_]struct { name: [:0]const u8, create: [:0]const u8, read_columns: []const u8 }{
+        .{
+            .name = "job_history",
+            .create =
+            \\CREATE TABLE job_history (
+            \\    job_id INTEGER PRIMARY KEY ASC,
+            \\    user TEXT NOT NULL,
+            \\    filename TEXT,
+            \\    status TEXT NOT NULL,
+            \\    start_time REAL NOT NULL,
+            \\    end_time REAL,
+            \\    print_duration REAL NOT NULL,
+            \\    total_duration REAL NOT NULL,
+            \\    filament_used REAL NOT NULL,
+            \\    metadata pyjson,
+            \\    auxiliary_data pyjson NOT NULL,
+            \\    instance_id TEXT NOT NULL
+            \\)
+            ,
+            .read_columns = "('job_id'),('user'),('filename'),('status'),('start_time'),('end_time'),('print_duration')," ++
+                "('total_duration'),('filament_used'),('metadata'),('auxiliary_data')",
         },
-        .{ .name = "job_totals", .create =
-        \\CREATE TABLE job_totals (
-        \\    provider TEXT NOT NULL,
-        \\    field TEXT NOT NULL,
-        \\    maximum REAL,
-        \\    total REAL,
-        \\    instance_id TEXT NOT NULL,
-        \\    PRIMARY KEY (provider, field, instance_id)
-        \\)
+        .{
+            .name = "job_totals",
+            .create =
+            \\CREATE TABLE job_totals (
+            \\    provider TEXT NOT NULL,
+            \\    field TEXT NOT NULL,
+            \\    maximum REAL,
+            \\    total REAL,
+            \\    instance_id TEXT NOT NULL,
+            \\    PRIMARY KEY (provider, field, instance_id)
+            \\)
+            ,
+            .read_columns = "('provider'),('field'),('maximum'),('total')",
         },
     };
 
-    /// Restore `src_path` over this database (Moonraker `restore_database`):
-    /// attach the backup, swap namespace_store rows in one transaction.
-    /// Caller removes the attached file after DETACH (deferred here).
+    /// Replace this database's contents with `src_path` (Moonraker
+    /// `restore_database`) in one transaction: a refused or failed restore
+    /// changes nothing.
     pub fn restoreDatabase(self: *SqliteStore, arena: std.mem.Allocator, src_path: [:0]const u8) Error!ds.RestoreInfo {
         self.lockRmw();
         defer self.unlockRmw();
@@ -1012,356 +925,75 @@ pub const SqliteStore = struct {
         {
             const attach = try self.prepare("ATTACH DATABASE ?1 AS backup");
             defer _ = c.sqlite3_finalize(attach);
-            if (c.sqlite3_bind_text(attach, 1, src_path.ptr, @intCast(src_path.len), c.SQLITE_STATIC) != c.SQLITE_OK) return Error.BackendError;
-            const rc = c.sqlite3_step(attach);
-            if (rc != c.SQLITE_DONE) return Error.BackendError;
+            try bindText(attach, 1, src_path);
+            if (c.sqlite3_step(attach) != c.SQLITE_DONE) return Error.BackendError;
         }
         defer self.execSql("DETACH DATABASE backup;") catch |err|
             std.log.warn("database restore: DETACH DATABASE backup failed: {s}", .{@errorName(err)});
-        // Refuse a corrupt backup before mutating anything; the backup
-        // path is operator/API input that may name any file in the
-        // backup directory (see docs/BACKUP_RESTORE.md).
-        try self.verifyIntegrityIn("backup");
-        if (!try self.hasTableIn("backup", "namespace_store")) return Error.BackendError;
-        if (!try self.tableHasColumns("backup", "namespace_store", &.{ "namespace", "key", "value" })) return Error.BackendError;
-        try self.execSql("BEGIN IMMEDIATE;");
-        errdefer self.execSql("ROLLBACK;") catch |err|
-            std.log.warn("database restore: ROLLBACK failed after error: {s}", .{@errorName(err)});
-        // A database phobos created has neither table, but a backup taken from
-        // a migrated Moonraker database does.
-        for (legacy_tables) |table| {
-            if (!try self.hasTable(table.name) and try self.hasTableIn("backup", table.name)) try self.execSql(table.create);
-        }
-        // job_history/job_totals restore by column name (copyTableByName),
-        // so a schema-version drift (gained/dropped/reordered columns) is
-        // safe — newer live columns take their defaults. Refuse a backup
-        // missing a column the live read path names: copying without it
-        // would silently default every row for a column the app reads.
-        // Also refuse when a live NOT NULL column without a default is
-        // absent from the backup (including generated columns, which no
-        // INSERT column list may name) — the copy would otherwise fail
-        // mid-transaction, after namespace rows were already swapped.
-        if (try self.hasTable("job_history") and try self.hasTableIn("backup", "job_history") and
-            !try self.tableHasColumns("backup", "job_history", &.{ "job_id", "user", "filename", "status", "start_time", "end_time", "print_duration", "total_duration", "filament_used", "metadata", "auxiliary_data" }))
-            return Error.BackendError;
-        if (try self.hasTable("job_totals") and try self.hasTableIn("backup", "job_totals") and
-            !try self.tableHasColumns("backup", "job_totals", &.{ "provider", "field", "maximum", "total" }))
-            return Error.BackendError;
-        if (try self.hasTable("job_history") and try self.hasTableIn("backup", "job_history") and
-            !try self.tableCanCopyByName("job_history"))
-            return Error.BackendError;
-        if (try self.hasTable("job_totals") and try self.hasTableIn("backup", "job_totals") and
-            !try self.tableCanCopyByName("job_totals"))
-            return Error.BackendError;
-        var restored: std.ArrayList([]const u8) = .empty;
-        defer restored.deinit(arena);
-        {
-            const stmt = try self.prepare("SELECT DISTINCT namespace FROM backup.namespace_store ORDER BY namespace");
-            defer _ = c.sqlite3_finalize(stmt);
-            var rc = c.sqlite3_step(stmt);
-            while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
-                const name = colTextRaw(stmt, 0) orelse return Error.BackendError;
-                try restored.append(arena, try arena.dupe(u8, name));
-            }
-            if (rc != c.SQLITE_DONE) return Error.BackendError;
-        }
-        // Live schema (foreign_keys=ON) may declare CHECK/NOT NULL the
-        // backup predates (cf. open()'s guarded rebuild). Copy only rows
-        // satisfying every live CHECK, never abort the whole restore on
-        // one legacy empty or duplicate row (OR IGNORE skips a duplicate
-        // (namespace,key) from a PK-less legacy backup; first row wins);
-        // count first so the drop stays visible.
-        const ns_total_stmt = try self.prepare("SELECT count(*) FROM backup.namespace_store");
-        if (c.sqlite3_step(ns_total_stmt) != c.SQLITE_ROW) {
-            _ = c.sqlite3_finalize(ns_total_stmt);
-            return Error.BackendError;
-        }
-        const ns_total = c.sqlite3_column_int64(ns_total_stmt, 0);
-        _ = c.sqlite3_finalize(ns_total_stmt);
-        try self.execSql("DELETE FROM namespace_store;");
-        try self.execSql(
-            \\INSERT OR IGNORE INTO namespace_store(namespace,key,value)
-            \\SELECT namespace,key,value FROM backup.namespace_store
-            \\WHERE length(namespace) > 0 AND length(key) > 0 AND length(value) > 0;
-        );
-        const ns_kept_stmt = try self.prepare("SELECT count(*) FROM namespace_store");
-        if (c.sqlite3_step(ns_kept_stmt) != c.SQLITE_ROW) {
-            _ = c.sqlite3_finalize(ns_kept_stmt);
-            return Error.BackendError;
-        }
-        const ns_kept = c.sqlite3_column_int64(ns_kept_stmt, 0);
-        _ = c.sqlite3_finalize(ns_kept_stmt);
-        if (ns_kept != ns_total)
-            std.log.warn("database restore skipped {d} empty/invalid/duplicate namespace_store row(s) of {d}; remaining rows kept", .{ ns_total - ns_kept, ns_total });
-        // Whole-database restore must also revert Moonraker's migrated
-        // job_history/job_totals tables; leaving them would resurrect
-        // post-backup jobs the restore was taken to undo (see
-        // docs/BACKUP_RESTORE.md). Absent tables stay absent.
-        if (try self.hasTable("job_history")) {
-            if (try self.hasTableIn("backup", "job_history")) {
-                // Copy by column name, not position: restoreDatabase has
-                // already refused a backup missing a read-path or
-                // required NOT NULL column (see above), so the common
-                // set covers every column the live read path names.
-                // Backup-only columns are dropped and live-only columns
-                // with defaults take them; reordered columns cannot
-                // swap values the way a positional SELECT * would.
-                try self.execSql("DELETE FROM job_history;");
-                try copyTableByName(self, "job_history");
-            } else {
-                try self.execSql("DELETE FROM job_history;");
-            }
-        }
-        if (try self.hasTable("job_totals")) {
-            if (try self.hasTableIn("backup", "job_totals")) {
-                try self.execSql("DELETE FROM job_totals;");
-                try copyTableByName(self, "job_totals");
-            } else {
-                try self.execSql("DELETE FROM job_totals;");
-            }
-        }
+        try verifyIntegrity(self.db, "backup");
+        if (!try self.backupHasColumns("namespace_store", "('namespace'),('key'),('value')")) return Error.BackendError;
         var tables: std.ArrayList([]const u8) = .empty;
+        try self.beginWriteTx();
+        errdefer self.rollbackWriteTx();
+        try self.execSql("DELETE FROM namespace_store;");
+        try self.copyNamespaceRows("namespace_store", "backup.namespace_store");
         try tables.append(arena, "namespace_store");
-        for (legacy_tables) |table| {
-            if (try self.hasTableIn("backup", table.name)) try tables.append(arena, table.name);
+        inline for (legacy_tables) |table| {
+            if (try self.queryInt("SELECT count(*) FROM backup.sqlite_schema WHERE type='table' AND name=?1", &.{table.name}) != 0) {
+                if (!try self.backupHasColumns(table.name, table.read_columns)) return Error.BackendError;
+                if (!try self.hasTable(table.name)) try self.execSql(table.create);
+                try self.execSql("DELETE FROM " ++ table.name);
+                try self.copyTableByName(arena, table.name);
+                try tables.append(arena, table.name);
+            } else if (try self.hasTable(table.name)) {
+                // Rows kept here would resurrect jobs the restore undoes.
+                try self.execSql("DELETE FROM " ++ table.name);
+            }
         }
-        const namespaces = try restored.toOwnedSlice(arena);
-        try self.execSql("COMMIT;");
+        const names = try self.prepare("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace");
+        const namespaces = blk: {
+            defer _ = c.sqlite3_finalize(names);
+            break :blk try textRows(arena, names);
+        };
+        try self.execSql("COMMIT");
         return .{ .restored_tables = try tables.toOwnedSlice(arena), .restored_namespaces = namespaces };
     }
 
-    /// `INSERT INTO <table>(common...) SELECT common... FROM backup.<table>`,
-    /// where the common set is every column present in BOTH schemas (in the
-    /// live table's order). Callers must first pass restoreDatabase's
-    /// guards, which refuse a backup missing a read-path column or a live
-    /// NOT NULL column without a default; this helper then copies by name
-    /// instead of by position, so gained/dropped/reordered backup columns
-    /// cannot land values in the wrong live columns (backup-only columns
-    /// drop, live-only columns with defaults take them). Deriving the set
-    /// from both schemas (instead of a fixed known list) also carries
-    /// NOT NULL columns such as job_history.instance_id that a hard-coded
-    /// list would miss.
-    /// Caller has already cleared the live table and holds the restore
-    /// transaction. Table/column names come from the SQLite schema itself,
-    /// quoted as identifiers, never from request input.
-    fn copyTableByName(self: *SqliteStore, table: []const u8) Error!void {
-        const live_cols = try tableColumnsIn(self, "main", table);
-        defer freeColumnNames(live_cols);
-        const backup_cols = try tableColumnsIn(self, "backup", table);
-        defer freeColumnNames(backup_cols);
-        var buf: [2048]u8 = undefined;
-        var stmt: std.Io.Writer = .fixed(&buf);
-        stmt.writeAll("INSERT INTO ") catch return Error.BackendError;
-        writeQuotedIdent(&stmt, table) catch return Error.BackendError;
-        stmt.writeAll("(") catch return Error.BackendError;
-        var n: usize = 0;
-        for (live_cols) |col| {
-            if (!containsStr(backup_cols, col)) continue;
-            if (n > 0) stmt.writeAll(",") catch return Error.BackendError;
-            writeQuotedIdent(&stmt, col) catch return Error.BackendError;
-            n += 1;
-        }
-        if (n == 0) return;
-        stmt.writeAll(") SELECT ") catch return Error.BackendError;
-        var m: usize = 0;
-        for (live_cols) |col| {
-            if (!containsStr(backup_cols, col)) continue;
-            if (m > 0) stmt.writeAll(",") catch return Error.BackendError;
-            writeQuotedIdent(&stmt, col) catch return Error.BackendError;
-            m += 1;
-        }
-        stmt.writeAll(" FROM backup.") catch return Error.BackendError;
-        writeQuotedIdent(&stmt, table) catch return Error.BackendError;
-        stmt.writeAll(";") catch return Error.BackendError;
-        const sql = std.heap.smp_allocator.dupeSentinel(u8, buf[0..stmt.end], 0) catch return Error.OutOfMemory;
-        defer std.heap.smp_allocator.free(sql);
-        try self.execSql(sql);
+    /// True when `backup.<table>` exists with every column in the VALUES list
+    /// `columns`.
+    fn backupHasColumns(self: *SqliteStore, table: []const u8, comptime columns: []const u8) Error!bool {
+        return try self.queryInt("SELECT count(*) FROM (VALUES " ++ columns ++ ") " ++
+            "WHERE column1 COLLATE NOCASE NOT IN (SELECT name FROM pragma_table_info(?1, 'backup'))", &.{table}) == 0;
     }
 
-    fn containsStr(items: []const []const u8, needle: []const u8) bool {
-        for (items) |it| if (std.mem.eql(u8, it, needle)) return true;
-        return false;
-    }
-
-    fn freeColumnNames(names: []const []const u8) void {
-        for (names) |name| std.heap.smp_allocator.free(name);
-        std.heap.smp_allocator.free(names);
+    /// Copy `backup.<table>` into the empty live table by column name, so a
+    /// schema that gained, dropped or reordered columns cannot shift values.
+    /// Backup-only columns are dropped and live-only columns take their
+    /// default; a live NOT NULL column without one fails the insert, or is
+    /// refused here when the backup has no rows. Generated columns are absent
+    /// from pragma_table_info and never named.
+    fn copyTableByName(self: *SqliteStore, arena: std.mem.Allocator, table: [:0]const u8) Error!void {
+        const uncopyable = try self.queryInt("SELECT count(*) FROM pragma_table_info(?1, 'main') WHERE \"notnull\" AND dflt_value IS NULL " ++
+            "AND NOT (pk AND upper(type)='INTEGER') AND name COLLATE NOCASE NOT IN (SELECT name FROM pragma_table_info(?1, 'backup'))", &.{table});
+        if (uncopyable != 0) return Error.BackendError;
+        const columns = blk: {
+            const stmt = try self.prepare("SELECT group_concat('\"' || replace(name,'\"','\"\"') || '\"') FROM pragma_table_info(?1, 'main') " ++
+                "WHERE name COLLATE NOCASE IN (SELECT name FROM pragma_table_info(?1, 'backup'))");
+            defer _ = c.sqlite3_finalize(stmt);
+            try bindText(stmt, 1, table);
+            if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return Error.BackendError;
+            break :blk try colText(arena, stmt, 0);
+        };
+        try self.execSql(try arena.printSentinel("INSERT INTO \"{s}\" ({s}) SELECT {s} FROM backup.\"{s}\"", .{ table, columns, columns, table }, 0));
     }
 
     fn writeQuotedIdent(w: *std.Io.Writer, name: []const u8) !void {
-        try w.writeAll("\"");
+        try w.writeByte('"');
         for (name) |ch| {
-            if (ch == '"') try w.writeAll("\"\"") else try w.writeAll(&.{ch});
+            if (ch == '"') try w.writeByte('"');
+            try w.writeByte(ch);
         }
-        try w.writeAll("\"");
-    }
-
-    fn hasTableIn(self: *SqliteStore, schema: []const u8, table: []const u8) Error!bool {
-        var buf: [256]u8 = undefined;
-        const sql = std.mem.print(&buf, "SELECT 1 FROM {s}.sqlite_master WHERE type='table' AND name=?1 LIMIT 1", .{schema}) catch return Error.BackendError;
-        const stmt = try self.prepare(sql);
-        defer _ = c.sqlite3_finalize(stmt);
-        try bindText(stmt, 1, table);
-        const rc = c.sqlite3_step(stmt);
-        if (rc == c.SQLITE_ROW) return true;
-        if (rc == c.SQLITE_DONE) return false;
-        return Error.BackendError;
-    }
-
-    fn tableHasColumns(self: *SqliteStore, schema: []const u8, table: []const u8, cols: []const []const u8) Error!bool {
-        // NOTE: `SELECT name FROM <schema>.pragma_table_info(...)` does NOT
-        // honor the schema qualifier — SQLite table-valued PRAGMAs always
-        // read `main` (verified against vendored SQLite; the dotted
-        // `PRAGMA <schema>.table_info` form returns no rows for attached
-        // databases either). Column checks against the attached backup must
-        // therefore read that schema's own sqlite_master. Columns are
-        // derived from its CREATE TABLE (see tableColumnsIn).
-        const have = try tableColumnsIn(self, schema, table);
-        defer freeColumnNames(have);
-        for (cols) |col| {
-            if (!containsStr(have, col)) return false;
-        }
-        return true;
-    }
-
-    /// Column names of `<schema>.<table>` in declaration order, parsed from
-    /// that schema's `sqlite_master.sql` (see tableHasColumns for why
-    /// pragma_table_info cannot be used for attached databases). Owned by
-    /// the caller. Names are taken from <table>.sql only — no request input
-    /// reaches the SQL (schema/table are code-internal constants).
-    fn tableColumnsIn(self: *SqliteStore, schema: []const u8, table: []const u8) Error![][]const u8 {
-        var buf: [256]u8 = undefined;
-        const sql = std.mem.print(&buf, "SELECT sql FROM {s}.sqlite_master WHERE type='table' AND name=?1", .{schema}) catch return Error.BackendError;
-        const stmt = try self.prepare(sql);
-        defer _ = c.sqlite3_finalize(stmt);
-        try bindText(stmt, 1, table);
-        const rc = c.sqlite3_step(stmt);
-        if (rc == c.SQLITE_DONE) return &.{};
-        if (rc != c.SQLITE_ROW) return Error.BackendError;
-        const create_sql = colTextRaw(stmt, 0) orelse return &.{};
-        return parseCreateTableColumns(create_sql);
-    }
-
-    /// First parenthesized column list of a CREATE TABLE statement: split the
-    /// body on top-level commas and take each entry's leading identifier,
-    /// skipping table constraints (PRIMARY KEY/FOREIGN KEY/UNIQUE/CHECK/
-    /// CONSTRAINT). Quoted identifiers ("...", `...`, [...]) are unquoted.
-    /// Best-effort by design: a parse miss yields fewer names, which makes
-    /// the caller's column check fail closed (restore refused) rather than
-    /// accept a wrongly-shaped backup.
-    fn parseCreateTableColumns(create_sql: []const u8) Error![][]const u8 {
-        const open_paren = std.mem.findScalar(u8, create_sql, '(') orelse return &.{};
-        var depth: usize = 0;
-        var close: usize = create_sql.len;
-        var i: usize = open_paren;
-        while (i < create_sql.len) : (i += 1) {
-            switch (create_sql[i]) {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if (depth == 0) {
-                        close = i;
-                        break;
-                    }
-                },
-                else => {},
-            }
-        }
-        const body = create_sql[open_paren + 1 .. close];
-        var out: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (out.items) |name| std.heap.smp_allocator.free(name);
-            out.deinit(std.heap.smp_allocator);
-        }
-        var start: usize = 0;
-        var d: usize = 0;
-        var j: usize = 0;
-        while (j <= body.len) : (j += 1) {
-            if (j == body.len or (body[j] == ',' and d == 0)) {
-                const entry = std.mem.trim(u8, body[start..j], " \t\r\n");
-                start = j + 1;
-                if (entry.len == 0) continue;
-                const name = leadingIdent(entry) orelse continue;
-                if (isTableConstraintKeyword(name)) continue;
-                try out.append(std.heap.smp_allocator, std.heap.smp_allocator.dupe(u8, name) catch return Error.OutOfMemory);
-                continue;
-            }
-            switch (body[j]) {
-                '(' => d += 1,
-                ')' => d -= 1,
-                else => {},
-            }
-        }
-        return out.toOwnedSlice(std.heap.smp_allocator) catch Error.OutOfMemory;
-    }
-
-    fn leadingIdent(entry: []const u8) ?[]const u8 {
-        if (entry.len == 0) return null;
-        switch (entry[0]) {
-            '"', '`' => {
-                const end_quote = std.mem.findScalarPos(u8, entry, 1, entry[0]) orelse return null;
-                return entry[1..end_quote];
-            },
-            '[' => {
-                const end_bracket = std.mem.findScalar(u8, entry, ']') orelse return null;
-                return entry[1..end_bracket];
-            },
-            else => {
-                var n: usize = 0;
-                while (n < entry.len and (std.ascii.isAlphanumeric(entry[n]) or entry[n] == '_')) n += 1;
-                if (n == 0) return null;
-                return entry[0..n];
-            },
-        }
-    }
-
-    fn isTableConstraintKeyword(name: []const u8) bool {
-        // SQLite table-constraint starters only. ("key"/"index" are not
-        // SQLite constraint keywords — and `key` is a real column name in
-        // namespace_store, so listing it here would drop that column.)
-        const keywords = [_][]const u8{ "primary", "foreign", "unique", "check", "constraint" };
-        for (keywords) |kw| {
-            if (std.mem.eql(u8, name, kw)) return true;
-            // Case-insensitive compare for the common upper-case spellings.
-            var folded: [16]u8 = undefined;
-            if (name.len == kw.len and name.len <= folded.len) {
-                for (name, 0..) |ch, idx| folded[idx] = std.ascii.toLower(ch);
-                if (std.mem.eql(u8, folded[0..name.len], kw)) return true;
-            }
-        }
-        return false;
-    }
-
-    /// True when `backup.<table>` can restore into `main.<table>` by name:
-    /// every live column that is NOT NULL, has no default, and is not
-    /// autogenerated (INTEGER PRIMARY KEY, or a generated column the
-    /// INSERT list cannot name) must exist in the backup. The live-column
-    /// probe reads `main` by design (attached table-valued pragmas ignore
-    /// the qualifier); backup columns come from backup's sqlite_master,
-    /// so both sides still name their own schema.
-    fn tableCanCopyByName(self: *SqliteStore, table: []const u8) Error!bool {
-        const backup_cols = try tableColumnsIn(self, "backup", table);
-        defer freeColumnNames(backup_cols);
-        var buf: [256]u8 = undefined;
-        // `table` is an internal literal, never user input.
-        const sql = std.mem.print(&buf, "SELECT name, \"notnull\", dflt_value, type, hidden FROM pragma_table_xinfo(?)", .{}) catch return Error.BackendError;
-        const stmt = try self.prepare(sql);
-        defer _ = c.sqlite3_finalize(stmt);
-        try bindText(stmt, 1, table);
-        var rc = c.sqlite3_step(stmt);
-        while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(stmt)) {
-            const name = colTextRaw(stmt, 0) orelse return Error.BackendError;
-            const required = c.sqlite3_column_int64(stmt, 1) != 0 and c.sqlite3_column_type(stmt, 2) == c.SQLITE_NULL;
-            // hidden: 2=virtual-generated, 3=stored-generated — an INSERT
-            // column list may never name them; a copy naming one fails.
-            const generated = c.sqlite3_column_int64(stmt, 4) >= 2;
-            const col_type = colTextRaw(stmt, 3) orelse "";
-            const ipk = std.mem.eql(u8, col_type, "INTEGER");
-            if (required and !generated and !ipk and !containsStr(backup_cols, name)) return false;
-            if (generated and required and !containsStr(backup_cols, name)) return false;
-        }
-        if (rc != c.SQLITE_DONE) return Error.BackendError;
-        return true;
+        try w.writeByte('"');
     }
 
     // --- DataStore vtable adapter -----------------------------------------
@@ -3286,47 +2918,6 @@ test "fuzz SqliteStore record decode: arbitrary bytes never crash" {
             const n = smith.valueRangeAtMostWithHash(u32, 0, 64, 0);
             smith.bytesWithHash(buf[0..n], 1);
             _ = SqliteStore.decodeRecord(a, buf[0..n]) catch {};
-        }
-    }.run, .{});
-}
-
-test "fuzz parseCreateTableColumns: backup CREATE TABLE text yields only owned in-body names" {
-    // restoreDatabase parses the attached backup's sqlite_master.sql with
-    // this helper; the only prior coverage reached it indirectly through
-    // byte-mutated database files, which rarely keep a valid schema row.
-    // Assert the contract callers rely on (fail-closed column checks):
-    // every returned name is non-empty, occurs verbatim in the input,
-    // is not a table-constraint keyword, and is caller-owned. A
-    // well-formed statement must decode to exactly its declared columns.
-    try testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var buf: [512]u8 = undefined;
-            smith.bytesWithHash(&buf, 0);
-            const alphabet = "abcXYZ_09 ()[],\"`'PRIMARYKEYFORIGNUCHECKCONSTRAINTx";
-            for (&buf) |*byte| byte.* = alphabet[byte.* % alphabet.len];
-            const len = smith.valueRangeAtMostWithHash(u16, 0, buf.len, 1);
-            const cols = SqliteStore.parseCreateTableColumns(buf[0..len]) catch |err| {
-                try testing.expectEqual(Error.OutOfMemory, err);
-                return;
-            };
-            defer SqliteStore.freeColumnNames(cols);
-            for (cols) |name| {
-                try testing.expect(name.len > 0);
-                try testing.expect(!SqliteStore.isTableConstraintKeyword(name));
-                try testing.expect(std.mem.find(u8, buf[0..len], name) != null);
-            }
-            if (smith.value(bool)) {
-                var sql_buf: [256]u8 = undefined;
-                var w = std.Io.Writer.fixed(&sql_buf);
-                try w.print("CREATE TABLE t (alpha INTEGER, \"beta\" TEXT, [gamma] REAL, PRIMARY KEY(alpha), delta)", .{});
-                const exact = try SqliteStore.parseCreateTableColumns(w.buffered());
-                defer SqliteStore.freeColumnNames(exact);
-                try testing.expectEqual(@as(usize, 4), exact.len);
-                try testing.expectEqualStrings("alpha", exact[0]);
-                try testing.expectEqualStrings("beta", exact[1]);
-                try testing.expectEqualStrings("gamma", exact[2]);
-                try testing.expectEqualStrings("delta", exact[3]);
-            }
         }
     }.run, .{});
 }
