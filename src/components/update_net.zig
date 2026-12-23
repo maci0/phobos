@@ -812,6 +812,22 @@ test "client handlers refresh cached releases install restart and roll back thro
     _ = try manager.handleRollback(&ctx, params, alloc);
     const final = try manager.handleStatus(&ctx, .null, alloc);
     try testing.expectEqualStrings("1.0", final.object.get("version_info").?.object.get("client").?.object.get("version").?.string);
+
+    // The files are live once installed: a store that rejects the record must
+    // not keep the service on the old version.
+    const datastore = @import("../store/datastore.zig");
+    var failing = db.dataStore().vtable.*;
+    failing.insertItem = struct {
+        fn run(_: *anyopaque, _: Allocator, _: [:0]const u8, _: datastore.Key, _: std.json.Value) datastore.Error!void {
+            return error.BackendError;
+        }
+    }.run;
+    ctx.store = .{ .ctx = db.dataStore().ctx, .vtable = &failing };
+    const calls = restart.calls;
+    serving = try io.concurrent(FixtureHttp.serve, .{&server});
+    try testing.expectEqualStrings("ok", (try manager.handleUpdateClient(&ctx, params, alloc)).string);
+    serving.await(io);
+    try testing.expectEqual(calls + 1, restart.calls);
 }
 
 test "a persistent parent symlink aborts installation without changing either tree" {

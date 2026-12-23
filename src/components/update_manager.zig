@@ -1250,7 +1250,7 @@ fn updateSource(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
             const release = net_update.cachedRelease(cache) orelse
                 try net_update.refreshRate(alloc, io, src, current, ctx.github_api_base, &rate);
             changed = try net_update.install(alloc, io, target, src, release, false);
-            try saveNetCache(ctx, alloc, src, release, (try target.read(alloc, io, src)).version);
+            saveInstalled(ctx, alloc, src, release);
         }
         try updatePackages(ctx, alloc, src);
     }
@@ -1335,6 +1335,13 @@ fn saveNetCache(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, release:
     try info.append(.{ .integer = @intCast(release.size) });
     try cache.put(alloc, "dl_info", .{ .array = info });
     try store.insertItem(alloc, net_cache_namespace, try netCacheKey(alloc, src.name), .{ .object = cache });
+}
+
+/// Record a finished install. The new files are already live, so a store
+/// failure must not stop the service restart.
+fn saveInstalled(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source, release: net_update.Release) void {
+    saveNetCache(ctx, alloc, src, release, release.version) catch |err|
+        std.log.warn("installed release of '{s}' not recorded: {}", .{ src.name, err });
 }
 
 /// A single DataStore segment, including for dotted or empty source names.
@@ -1651,7 +1658,7 @@ fn recoverNet(ctx: *UpdateCtx, alloc: std.mem.Allocator, src: Source) !void {
         const target = try net_update.Target.open(alloc, io, src.repo_path, ctx.gitEnvironment());
         defer target.close(io);
         _ = try net_update.install(alloc, io, target, src, release, true);
-        try saveNetCache(ctx, alloc, src, release, (try target.read(alloc, io, src)).version);
+        saveInstalled(ctx, alloc, src, release);
     }
     try restartServices(ctx, alloc, src);
 }
