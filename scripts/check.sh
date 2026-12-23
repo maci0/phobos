@@ -696,6 +696,10 @@ for _name, _payload in (("nan-backup", b'{"k": NaN}'),
                         ("duplicate-key-backup", b'{"k": 1, "k": 2}')):
     with open(os.path.join(out, _name), "wb") as fh:
         fh.write(b"phobos-db-backup-v1\n9 %d\nmoonraker%s" % (len(_payload), _payload))
+# A record of exactly FileStore.max_file (64 MiB), the first size it refuses.
+with open(os.path.join(out, "record-at-limit-backup"), "wb") as fh:
+    _payload = b'{"k":"' + b"a" * (64 * 1024 * 1024 - 8) + b'"}'
+    fh.write(b"phobos-db-backup-v1\n9 %d\nmoonraker%s" % (len(_payload), _payload))
 # SQLite backup whose job_history lacks columns the live read path
 # names: the daemon refuses this restore, so the verifier must too.
 con = sqlite3.connect(os.path.join(out, "bad-history-backup"))
@@ -725,6 +729,23 @@ con.execute(
 con.execute(
     "INSERT INTO job_history VALUES (1, 'me', 'a.gcode', 'completed', 100.0,"
     " 200.0, 90.0, 100.0, 42.5, '{\"layers\":3}', '[]')")
+con.commit()
+con.close()
+# A NULL status, which the table the daemon creates for a database without
+# history (SqliteStore.legacy_tables) rejects.
+con = sqlite3.connect(os.path.join(out, "null-status-backup"))
+con.execute(
+    "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
+    " value record NOT NULL, PRIMARY KEY (namespace, key))")
+con.execute("INSERT INTO namespace_store VALUES ('moonraker', 'instance_id', ?)",
+            (b"\x71\x01\x00value-not-decoded-by-verifier",))
+con.execute(
+    "CREATE TABLE job_history (job_id INTEGER PRIMARY KEY, user, filename, status,"
+    " start_time, end_time, print_duration, total_duration, filament_used, metadata,"
+    " auxiliary_data, instance_id)")
+con.execute(
+    "INSERT INTO job_history VALUES (1, 'me', 'a.gcode', NULL, 100.0,"
+    " 200.0, 90.0, 100.0, 42.5, '{}', '[]', 'default')")
 con.commit()
 con.close()
 # Well-formed SQLite backup with full history tables: the verifier's
@@ -813,6 +834,8 @@ backslash-backup|a file-backend archive with a backslash namespace
 generated-instance-backup|a backup with a generated instance_id column
 nan-backup|a NaN value, which the daemon refuses
 duplicate-key-backup|a duplicate key, which the daemon refuses
+record-at-limit-backup|a record at the daemon's size limit
+null-status-backup|a history row the daemon could not insert
 REFUSED
 if scripts/verify-backup-restore.sh "$PWD/.scratch/ci-backup-verify/sqlite-backup" nosuchns >/dev/null 2>&1; then
     fail "verify-backup-restore accepted a missing expected namespace"

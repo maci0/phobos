@@ -91,17 +91,43 @@ if [[ -n "$perms" ]]; then
 fi
 
 BACKUP_FILE="$backup" EXPECTED_NS="${expected[*]:-}" PHOBOS_VERIFY_ALLOW_EMPTY="${PHOBOS_VERIFY_ALLOW_EMPTY:-}" python3 - <<'PY'
-import json, os, sqlite3, sys, tempfile, urllib.parse
+import contextlib, json, os, sqlite3, sys, tempfile, urllib.parse
 
 path = os.environ["BACKUP_FILE"]
 expected = os.environ.get("EXPECTED_NS", "").split()
 allow_empty = os.environ.get("PHOBOS_VERIFY_ALLOW_EMPTY", "") not in ("", "0")
 
 # Mirror FileStore.max_file / max_backup (src/store/file_store.zig):
-# 64 MiB per namespace record, 64 records' worth per archive.
+# 64 MiB per namespace record, 64 records' worth per archive. The daemon
+# refuses a size that reaches its limit, not only one that exceeds it.
 MAX_FILE = 64 * 1024 * 1024
 MAX_BACKUP = MAX_FILE * 64
 MAGIC = b"phobos-db-backup-v1\n"
+
+# Mirror SqliteStore.legacy_tables: the history tables of a migrated
+# Moonraker database, which the daemon creates when the live database has none.
+HISTORY_TABLES = {
+    "job_history": """CREATE TABLE job_history (
+        job_id INTEGER PRIMARY KEY ASC,
+        user TEXT NOT NULL,
+        filename TEXT,
+        status TEXT NOT NULL,
+        start_time REAL NOT NULL,
+        end_time REAL,
+        print_duration REAL NOT NULL,
+        total_duration REAL NOT NULL,
+        filament_used REAL NOT NULL,
+        metadata pyjson,
+        auxiliary_data pyjson NOT NULL,
+        instance_id TEXT NOT NULL)""",
+    "job_totals": """CREATE TABLE job_totals (
+        provider TEXT NOT NULL,
+        field TEXT NOT NULL,
+        maximum REAL,
+        total REAL,
+        instance_id TEXT NOT NULL,
+        PRIMARY KEY (provider, field, instance_id))""",
+}
 
 def refuse_constant(name):
     raise ValueError(f"{name} is not JSON")
@@ -125,8 +151,8 @@ with open(path, "rb") as fh:
 
 if head == MAGIC:
     kind = "file-backend archive"
-    if size > MAX_BACKUP:
-        fail(f"file-backend archive is {size} bytes, over the daemon cap of {MAX_BACKUP}; current phobos would refuse this restore")
+    if size >= MAX_BACKUP:
+        fail(f"file-backend archive is {size} bytes, and the daemon reads less than {MAX_BACKUP}; current phobos would refuse this restore")
     # Stream records one at a time (bounded header + per-record
     # payload), mirroring FileStore.restoreDatabase validation
     # without loading the whole archive into memory.
@@ -144,7 +170,7 @@ if head == MAGIC:
             if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
                 fail("file-backend archive: malformed record header")
             ns_len, byt_len = int(parts[0]), int(parts[1])
-            if ns_len == 0 or ns_len > 4096 or byt_len > MAX_FILE:
+            if ns_len == 0 or ns_len > 4096 or byt_len >= MAX_FILE:
                 fail("file-backend archive: record length out of bounds")
             ns_raw = fh.read(ns_len)
             if len(ns_raw) < ns_len:
@@ -208,47 +234,27 @@ else:
     cols = [r[1] for r in src.execute("PRAGMA table_info(namespace_store)")]
     if cols != ["namespace", "key", "value"]:
         fail(f"namespace_store shape mismatch (columns {cols!r}); current phobos would refuse this restore")
-    # Mirror SqliteStore.restoreDatabase's column guards: if the backup
-    # carries the migrated history tables, it must carry every column
-    # the live read path names, or the daemon refuses the restore;
-    # a verifier that passes such a backup gives false confidence.
-    # The daemon then copies by column NAME into the LIVE table and
-    # refuses when a live required column cannot be supplied by the
-    # copy: absent from the backup and NOT NULL with no default
-    # (tableCanCopyByName; integer-PK columns count as supplied),
-    # or a required generated column the backup does not carry.
-    # The verifier has no live schema to probe (the live schema is a
-    # Moonraker database this verifier does not open), so it names
-    # the known-required columns directly with their migrated
-    # NOT NULL / no-default shape (job_history.instance_id,
-    # job_totals.instance_id; see sqlite_store.zig fixtures): a
-    # backup the daemon would refuse must not verify clean. If a
-    # future live schema adds another, extend these sets. A backup
-    # supplying instance_id as a GENERATED column is refused: the
-    # daemon's INSERT names it and SQLite rejects writes to generated
-    # columns. Presence is still required here even where a migrated
-    # live table carries a backfilled DEFAULT that would let the
-    # daemon restore without it: verifying the stricter shape keeps
-    # the backup portable to a live schema without that default.
-    for table, required in (
-        ("job_history", {"job_id", "user", "filename", "status", "start_time",
-                         "end_time", "print_duration", "total_duration",
-                         "filament_used", "metadata", "auxiliary_data",
-                         "instance_id"}),
-        ("job_totals", {"provider", "field", "maximum", "total", "instance_id"}),
-    ):
-        present = src.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (table,)).fetchone()
-        if present:
-            have = {r[1] for r in src.execute(f"PRAGMA table_xinfo({table})")}
-            missing_cols = sorted(required - have)
+    # Mirror SqliteStore.restoreDatabase's column guards. A backup that
+    # carries a history table must carry every column the daemon reads, and
+    # must supply each NOT NULL column without a default. instance_id is
+    # required even though some migrated live tables default it, so that a
+    # verified backup also restores into a database without that default. A
+    # generated instance_id is refused: the daemon's INSERT names the column
+    # and SQLite rejects writes to generated columns.
+    history = {}
+    with contextlib.closing(sqlite3.connect(":memory:")) as schema_db:
+        for table, create in HISTORY_TABLES.items():
+            if not src.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                               (table,)).fetchone():
+                continue
+            schema_db.execute(create)
+            history[table] = [r[1] for r in schema_db.execute(f"PRAGMA table_info({table})")]
+            have = {r[1]: r[6] for r in src.execute(f"PRAGMA table_xinfo({table})")}
+            missing_cols = sorted(set(history[table]) - set(have))
             if missing_cols:
                 fail(f"{table} in backup is missing column(s) {missing_cols}; "
                      "current phobos would refuse this restore")
-            generated = {r[1] for r in src.execute(f"PRAGMA table_xinfo({table})")
-                         if r[6] != 0}
-            if "instance_id" in generated:
+            if have["instance_id"] != 0:
                 fail(f"{table}.instance_id in backup is a generated column; "
                      "the daemon's by-name INSERT would be rejected and it "
                      "would refuse this restore")
@@ -266,7 +272,7 @@ else:
     # whole database in RAM at once.
     try:
         with tempfile.TemporaryDirectory(prefix="phobos-verify-") as td:
-            # isolation_level=None: autocommit, so the INSERTs above do
+            # isolation_level=None: autocommit, so the INSERTs below do
             # not leave an implicit transaction open that the explicit
             # BEGIN for the namespace swap would collide with. uri=True:
             # ATTACH of the file: URI below only parses it as a URI when
@@ -280,34 +286,11 @@ else:
                     "CREATE TABLE namespace_store (namespace TEXT NOT NULL, key TEXT NOT NULL,"
                     " value record NOT NULL, PRIMARY KEY (namespace, key))")
                 scratch.execute("ATTACH DATABASE ? AS backup", (uri,))
-                # Mirror the daemon's history-table guards + by-name copy
-                # (restoreDatabase), not just the namespace swap: a backup
-                # whose job tables the daemon would refuse (or whose
-                # by-name copy fails) must fail here, during verification,
-                # not during the incident. The scratch live tables carry
-                # the migrated NOT NULL / no-default shape for
-                # instance_id, so the copy names every column the live
-                # daemon would, including NOT NULL primary-key parts of
-                # job_totals, whose absence SQLite rejects at INSERT
-                # time even when every column is nullable.
-                for table, required, pk_cols in (
-                    ("job_history", ("job_id", "user", "filename", "status",
-                                     "start_time", "end_time", "print_duration",
-                                     "total_duration", "filament_used", "metadata",
-                                     "auxiliary_data", "instance_id"), ()),
-                    ("job_totals", ("provider", "field", "maximum", "total",
-                                     "instance_id"), ("provider", "field", "instance_id")),
-                ):
-                    in_backup = src.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                        (table,)).fetchone()
-                    if not in_backup:
-                        continue
-                    cols = ", ".join(f'"{c}"' for c in required)
-                    col_defs = ", ".join(
-                        f'"{c}" TEXT NOT NULL' if c in pk_cols or c == "instance_id"
-                        else f'"{c}" BLOB' for c in required)
-                    scratch.execute(f'CREATE TABLE "{table}" ({col_defs})')
+                # Copy the history tables by column name, as the daemon does,
+                # so rows it could not insert fail here and not in the incident.
+                for table, columns in history.items():
+                    scratch.execute(HISTORY_TABLES[table])
+                    cols = ", ".join(f'"{c}"' for c in columns)
                     scratch.execute(
                         f'INSERT INTO "{table}" ({cols})'
                         f' SELECT {cols} FROM backup."{table}"')
