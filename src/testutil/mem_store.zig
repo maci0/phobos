@@ -2,18 +2,15 @@
 //!
 //! One implementation for every component test, so the copies cannot
 //! drift: keys and values are deep-copied into the store's allocator
-//! (callers pass per-request arena memory), and reads return a deep copy (matching the backends'
-//! per-get decode). The `writes` counter and `fail_reads`/`fail_writes`
+//! (callers pass per-request arena memory), and reads return a deep copy,
+//! as the real backends decode a new value for each read. The `writes` counter and `fail_reads`/`fail_writes`
 //! switches let tests assert write counts and inject backend errors.
 //! `read_error`/`write_error`/`delete_error` inject a specific `ds.Error`;
 //! `namespace_override` replaces the `getNamespace` result.
 const std = @import("std");
 const ds = @import("../store/datastore.zig");
 const jv = @import("../json/value.zig");
-
-fn lessThanStr(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
+const sort_strings = @import("../util/sort_strings.zig");
 
 pub const MemNamespace = struct {
     name: []const u8,
@@ -143,7 +140,7 @@ pub const MemStore = struct {
         for (self.namespaces.items) |*n| out.append(arena, n.name) catch return ds.Error.OutOfMemory;
         // Sorted to match both real backends (sqlite ORDER BY, file sort):
         // insertion order here would otherwise drift test expectations.
-        std.mem.sort([]const u8, out.items, {}, lessThanStr);
+        sort_strings.sort(out.items);
         return out.toOwnedSlice(arena) catch return ds.Error.OutOfMemory;
     }
 
