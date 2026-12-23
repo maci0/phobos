@@ -41,6 +41,7 @@ def _run(
     timelapse_output: Path | None = None,
     timelapse_output_missing: bool = False,
     allow_db_only: bool = True,
+    tmpdir: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str | None]:
     captured: dict[str, str | None] = {}
     backup = tmp_path / "backup.db"
@@ -136,6 +137,8 @@ def _run(
         env.pop("PHOBOS_ALLOW_DB_ONLY", None)
     if datadir is not None:
         env["PHOBOS_DATADIR"] = str(datadir)
+    if tmpdir is not None:
+        env["TMPDIR"] = str(tmpdir)
     env.pop(KEY_ENV, None)
     env.pop(KEY_FILE_ENV, None)
     if use_file:
@@ -333,6 +336,15 @@ def test_early_failure_removes_key_bearing_curl_config(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "verifier not executable" in result.stderr
+    assert list(tmpdir.iterdir()) == []
+
+
+def test_successful_run_leaves_no_temporary_copies(tmp_path: Path) -> None:
+    # The pulled-back database and bundle hold every store secret.
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    result, _ = _run(tmp_path, datadir=tmp_path / "datadir", tmpdir=tmpdir)
+    assert result.returncode == 0, result.stderr
     assert list(tmpdir.iterdir()) == []
 
 

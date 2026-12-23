@@ -425,8 +425,8 @@ if [[ -n "${PHOBOS_DATADIR:-}" ]]; then
   # pull it back (or checksum it remotely) and require it to list as a
   # readable tar holding a config/ member. A truncated transfer that
   # lands as a short tar must fail the schedule, not read as success.
-  bundle_copy="$(mktemp)" || fail "cannot create temp bundle verification copy"
-  remote_copy="$bundle_copy"
+  # Reuse the database copy's temp file: the trap removes only that one.
+  bundle_copy="$remote_copy"
   bundle_name="files-$stamp.tar"
   if [[ -z "${PHOBOS_NO_PULLBACK:-}" ]]; then
     case "$PHOBOS_BACKUP_DEST" in
