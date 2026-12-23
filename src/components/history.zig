@@ -269,15 +269,17 @@ pub const HistoryCtx = struct {
     aux_paused: bool = false,
     /// Allocator for aux-field registrations and the current job's filename.
     gpa: std.mem.Allocator = std.heap.smp_allocator,
-    /// Does "gcodes/<filename>" exist (file_manager.gcodeExistsErased)? Sets a
-    /// job's `exists` (history.py `_prep_requested_job`); unset reports false.
-    file_check: ?*const fn (*anyopaque, []const u8) bool = null,
-    file_check_ctx: ?*anyopaque = null,
+    /// Files under the gcodes root; unset in tests that need none.
+    files: ?Files = null,
 
-    fn fileExists(self: *const HistoryCtx, filename: []const u8) bool {
-        const f = self.file_check orelse return false;
-        return f(self.file_check_ctx orelse return false, filename);
-    }
+    /// File lookups that history needs from the file manager.
+    pub const Files = struct {
+        ctx: *anyopaque,
+        /// Modification time of a gcode file; null when there is no such file.
+        modified: *const fn (ctx: *anyopaque, filename: []const u8) ?f64,
+        /// Metadata of a gcode file, allocated in the arena; null without any.
+        metadata: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, filename: []const u8) ?json.Value,
+    };
 
     pub fn setIo(self: *HistoryCtx, io: std.Io) void {
         self.io = io;
@@ -569,11 +571,45 @@ pub const HistoryCtx = struct {
         try obj.put(a, "print_duration", .{ .float = job.print_duration });
         try obj.put(a, "total_duration", .{ .float = job.total_duration });
         try obj.put(a, "filament_used", .{ .float = job.filament_used });
-        try obj.put(a, "metadata", .{ .object = .empty });
+        try obj.put(a, "metadata", try self.jobMetadata(a, job, id));
         try obj.put(a, "auxiliary_data", .{ .array = try self.buildAuxData(a) });
         try obj.put(a, "user", .{ .string = self.job_user });
         try self.store.insertItem(a, ns_history, id, .{ .object = obj });
         return prepJob(self, a, .{ .object = obj }, id);
+    }
+
+    /// The file's metadata as stored with the job. Also remembers the job in
+    /// the file's own metadata record for `fileJob`.
+    fn jobMetadata(self: *HistoryCtx, a: std.mem.Allocator, job: CurrentJob, id: []const u8) !std.json.Value {
+        const files = self.files orelse return .{ .object = .empty };
+        const found = files.metadata(files.ctx, a, job.filename) orelse return .{ .object = .empty };
+        if (found != .object) return .{ .object = .empty };
+        var metadata = found.object;
+        for ([_][]const u8{ "filename", "print_start_time", "job_id" }) |redundant| _ = metadata.orderedRemove(redundant);
+        if (statNumber(metadata, "modified")) |modified| {
+            const last = self.fileJob(a, job.filename, modified) catch null;
+            if (last == null or !std.mem.eql(u8, last.?.job_id, id)) {
+                var record = try metadata.clone(a);
+                try record.put(a, "print_start_time", .{ .float = job.start_time });
+                try record.put(a, "job_id", .{ .string = id });
+                self.store.insertItem(a, ns_file_metadata, ds.Key{ .segments = &.{job.filename} }, .{ .object = record }) catch |err|
+                    std.log.warn("could not record the last job of a gcode file: {}", .{err});
+            }
+        }
+        return .{ .object = metadata };
+    }
+
+    pub const FileJob = struct { start_time: f64, job_id: []const u8 };
+
+    /// The last job that printed the gcode file while it had the modification
+    /// time `modified`. The id is allocated in the arena.
+    pub fn fileJob(self: *const HistoryCtx, arena: std.mem.Allocator, filename: []const u8, modified: f64) !?FileJob {
+        if (filename.len == 0) return null;
+        const record = (try self.store.getItem(arena, ns_file_metadata, ds.Key{ .segments = &.{filename} })) orelse return null;
+        if (record != .object or statNumber(record.object, "modified") != modified) return null;
+        const start_time = statNumber(record.object, "print_start_time") orelse return null;
+        const id = record.object.get("job_id") orelse return null;
+        return if (id == .string) .{ .start_time = start_time, .job_id = id.string } else null;
     }
 
     /// Find the next available job ID (max existing + 1, or 1 if none).
@@ -642,6 +678,8 @@ pub const HistoryCtx = struct {
 pub const ns_history: [:0]const u8 = "history";
 pub const ns_totals: [:0]const u8 = "history_totals";
 pub const totals_key = "totals";
+/// Moonraker's metadata namespace. Holds the last job of each printed file.
+const ns_file_metadata: [:0]const u8 = "gcode_metadata";
 
 // --- Helpers ---
 
@@ -752,34 +790,16 @@ fn loadAllJobs(c: *HistoryCtx, alloc: std.mem.Allocator) ![]JobEntry {
 
 /// Prep a stored job object for the API response (history.py
 /// `_prep_requested_job`): drop instance_id, add job_id and whether the gcode
-/// file still exists. Moonraker also compares `metadata.modified` with the
-/// file's mtime; phobos jobs store empty metadata, so only presence is checked.
+/// file the job printed still exists.
 fn prepJob(c: *const HistoryCtx, alloc: std.mem.Allocator, job_val: std.json.Value, job_id: []const u8) !std.json.Value {
-    var obj: std.json.ObjectMap = .empty;
-    // Copy existing fields
-    switch (job_val) {
-        .object => |src| {
-            try obj.ensureTotalCapacity(alloc, src.count() + 2);
-            var it = src.iterator();
-            while (it.next()) |kv| {
-                if (std.mem.eql(u8, kv.key_ptr.*, "instance_id")) continue;
-                obj.putAssumeCapacity(kv.key_ptr.*, kv.value_ptr.*);
-            }
-        },
-        else => {},
-    }
-    const filename: []const u8 = switch (obj.get("filename") orelse .null) {
-        .string => |s| s,
-        else => "",
-    };
+    var obj: std.json.ObjectMap = if (job_val == .object) try job_val.object.clone(alloc) else .empty;
+    _ = obj.orderedRemove("instance_id");
+    const filename = statFilename(obj);
+    const metadata: std.json.Value = obj.get("metadata") orelse .null;
+    const printed: ?f64 = if (metadata == .object) statNumber(metadata.object, "modified") else null;
+    const modified: ?f64 = if (c.files) |files| files.modified(files.ctx, filename) else null;
     try obj.put(alloc, "job_id", .{ .string = job_id });
-    // putAssumeCapacity is safe here: capacity was count()+2 (or 0 when the
-    // source was not an object — then insert into empty via put).
-    if (obj.getPtr("exists") == null and job_val == .object) {
-        obj.putAssumeCapacity("exists", .{ .bool = filename.len > 0 and c.fileExists(filename) });
-    } else {
-        try obj.put(alloc, "exists", .{ .bool = filename.len > 0 and c.fileExists(filename) });
-    }
+    try obj.put(alloc, "exists", .{ .bool = if (modified) |now| std.math.approxEqRel(f64, now, printed orelse now, 1e-9) else false });
     return .{ .object = obj };
 }
 
@@ -2476,17 +2496,86 @@ test "prepJob: exists reports whether the gcode file is present" {
     defer mem.deinit();
     try insertJob(&mem, a, "000001", "{\"filename\":\"here.gcode\"}");
     try insertJob(&mem, a, "000002", "{\"filename\":\"gone.gcode\"}");
-    const files = struct {
-        fn exists(_: *anyopaque, name: []const u8) bool {
-            return std.mem.eql(u8, name, "here.gcode");
-        }
-    };
+    try insertJob(&mem, a, "000003", "{\"filename\":\"here.gcode\",\"metadata\":{\"modified\":7.5}}");
+    try insertJob(&mem, a, "000004", "{\"filename\":\"here.gcode\",\"metadata\":{\"modified\":8}}");
     var bus: NotifyBus = undefined;
-    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .file_check = files.exists, .file_check_ctx = &mem };
+    var ctx = HistoryCtx{ .clock_io = std.testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "", .files = TestFiles.files(&mem) };
     const result = try handleList(@ptrCast(&ctx), try mkParams(a, "{\"order\":\"asc\"}"), a);
     const jobs = result.object.get("jobs").?.array.items;
     try testing.expect(jobs[0].object.get("exists").?.bool);
     try testing.expect(!jobs[1].object.get("exists").?.bool);
+    // The job printed another version of the file.
+    try testing.expect(jobs[2].object.get("exists").?.bool);
+    try testing.expect(!jobs[3].object.get("exists").?.bool);
+}
+
+/// One gcode file, `here.gcode`, modified at 7.5.
+const TestFiles = struct {
+    fn files(ctx: *anyopaque) HistoryCtx.Files {
+        return .{ .ctx = ctx, .modified = modified, .metadata = metadata };
+    }
+    fn modified(_: *anyopaque, name: []const u8) ?f64 {
+        return if (std.mem.eql(u8, name, "here.gcode")) 7.5 else null;
+    }
+    fn metadata(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) ?std.json.Value {
+        if (modified(ctx, name) == null) return null;
+        return mkParams(a, "{\"filename\":\"here.gcode\",\"modified\":7.5,\"size\":3,\"print_start_time\":null,\"job_id\":null,\"slicer\":\"S\"}") catch null;
+    }
+};
+
+test "a job stores its file's metadata and the file remembers its last job" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try sqlite_store.SqliteStore.open(testing.io, ":memory:");
+    defer db.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = db.dataStore(), .bus = &bus, .io = null, .job_user = "", .gpa = testing.allocator, .files = TestFiles.files(&db) };
+    defer ctx.deinit();
+    const here = (try mkParams(a, "{\"filename\":\"here.gcode\"}")).object;
+    try testing.expect(try ctx.fileJob(a, "here.gcode", 7.5) == null);
+    for ([_][]const u8{ "000001", "000002" }) |id| {
+        ctx.onJobStateChanged(JobEvent.started, .empty, here);
+        const last = (try ctx.fileJob(a, "here.gcode", 7.5)).?;
+        try testing.expectEqualStrings(id, last.job_id);
+        try testing.expectEqual(ctx.current_job.?.start_time, last.start_time);
+        ctx.onJobStateChanged(JobEvent.complete, here, here);
+        const job = (try db.getItem(a, ns_history, id)).?.object;
+        try testing.expectEqualStrings("{\"modified\":7.5,\"size\":3,\"slicer\":\"S\"}", try std.json.Stringify.valueAlloc(a, job.get("metadata").?, .{}));
+    }
+    // A changed file has not been printed yet.
+    try testing.expect(try ctx.fileJob(a, "here.gcode", 8) == null);
+    try testing.expect(try ctx.fileJob(a, "", 7.5) == null);
+    ctx.onJobStateChanged(JobEvent.started, .empty, (try mkParams(a, "{\"filename\":\"gone.gcode\"}")).object);
+    try testing.expectEqual(@as(usize, 0), (try db.getItem(a, ns_history, "000003")).?.object.get("metadata").?.object.count());
+}
+
+test "fuzz fileJob: arbitrary stored metadata never panics" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var mem = MemStore.init(a);
+            defer mem.deinit();
+            var bus: NotifyBus = undefined;
+            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .job_user = "" };
+            const values = [_]std.json.Value{ .null, .{ .integer = 7 }, .{ .float = 7.5 }, .{ .string = "000001" }, .{ .bool = true } };
+            var record: std.json.ObjectMap = .empty;
+            var expected = true;
+            for ([_][]const u8{ "modified", "print_start_time", "job_id" }, 0..) |name, i| {
+                const pick = smith.valueRangeAtMostWithHash(u8, 0, values.len, @intCast(i));
+                if (pick < values.len) try record.put(a, name, values[pick]);
+                expected = expected and switch (i) {
+                    0 => pick == 2,
+                    1 => pick == 1 or pick == 2,
+                    else => pick == 3,
+                };
+            }
+            try mem.dataStore().insertItem(a, ns_file_metadata, ds.Key{ .segments = &.{"x.gcode"} }, .{ .object = record });
+            try testing.expectEqual(expected, (try ctx.fileJob(a, "x.gcode", 7.5)) != null);
+        }
+    }.run, .{});
 }
 
 test "prepJob preserves arbitrary fields and leaves its source unchanged" {

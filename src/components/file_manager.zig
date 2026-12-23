@@ -143,6 +143,8 @@ pub const FileCtx = struct {
     excludes_owned: bool = false,
     /// print_stats source for `checkInUse`. Borrowed; set by the App.
     job_state: ?*job_state_component.JobStateCtx = null,
+    /// Names the last job that printed a file in its metadata.
+    history: ?*const @import("history.zig").HistoryCtx = null,
     /// Klippy readiness for the loaded-file lock. Borrowed; set by the App.
     server_info: ?*ServerInfo = null,
     queue_gcode_uploads: bool = false,
@@ -410,27 +412,40 @@ pub const FileCtx = struct {
     /// job_queue to reject enqueuing/printing a missing file (Moonraker
     /// `check_file_exists`). False if io is absent or the path is invalid.
     pub fn fileExists(self: *const FileCtx, root_name: []const u8, rel: []const u8) bool {
-        const io = self.io orelse return false;
+        return self.fileModified(root_name, rel) != null;
+    }
+
+    /// Modification time of the regular file `rel` under the named root.
+    fn fileModified(self: *const FileCtx, root_name: []const u8, rel: []const u8) ?f64 {
+        const io = self.io orelse return null;
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        // Direct root lookup + normalize the bare relative path: the old
-        // print()+resolveRequestPath() round-trip re-split the joined
-        // string and re-joined root/rel per call. history's prepJob calls
-        // this once per listed job, so it sits on the history-list path.
-        const root = self.findRoot(root_name) orelse return false;
-        const norm = normalizeRel(a, rel) catch return false;
-        if (norm.len == 0) return false;
-        const abs = std.Io.Dir.path.join(a, &.{ root.path, norm }) catch return false;
+        // Looked up once per listed history job, so skip resolveRequestPath's
+        // join and split of the whole path.
+        const root = self.findRoot(root_name) orelse return null;
+        const norm = normalizeRel(a, rel) catch return null;
+        if (norm.len == 0) return null;
+        const abs = std.Io.Dir.path.join(a, &.{ root.path, norm }) catch return null;
         const resolved: Resolved = .{ .root = root, .rel = norm, .abs = abs };
-        const info = resolved.stat(io, a) catch return false;
-        return info.kind == .file;
+        const info = resolved.stat(io, a) catch return null;
+        return if (info.kind == .file) mtimeSecs(info) else null;
     }
 
     /// Type-erased adapter: does "gcodes/<filename>" exist as a file?
     pub fn gcodeExistsErased(ctx: *anyopaque, filename: []const u8) bool {
+        return gcodeModifiedErased(ctx, filename) != null;
+    }
+
+    /// `HistoryCtx.Files.modified`.
+    pub fn gcodeModifiedErased(ctx: *anyopaque, filename: []const u8) ?f64 {
         const self: *const FileCtx = @ptrCast(@alignCast(ctx));
-        return self.fileExists("gcodes", filename);
+        return self.fileModified("gcodes", filename);
+    }
+
+    /// `HistoryCtx.Files.metadata`.
+    pub fn gcodeMetadataErased(ctx: *anyopaque, arena: std.mem.Allocator, filename: []const u8) ?std.json.Value {
+        return fileMetadata(@ptrCast(@alignCast(ctx)), arena, filename) catch null;
     }
 
     /// Moonraker `_handle_operation_check`: while a print is active (printing
@@ -1591,11 +1606,26 @@ fn metadataOf(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved) !std.
 
     // Return the cached record if the file is unchanged (size + mtime). Avoids
     // re-reading and re-parsing up to 512 KiB on every request.
-    if (ctx.cachedMetadata(alloc, resolved.abs, st.size, mtime)) |cached| return cached;
+    if (ctx.cachedMetadata(alloc, resolved.abs, st.size, mtime)) |cached| return withLastJob(ctx, alloc, cached);
 
     const value = try buildMetadata(io, ctx.gpa, alloc, file, st, resolved);
     ctx.cacheMetadata(resolved.abs, st.size, mtime, value);
-    return value;
+    return withLastJob(ctx, alloc, value);
+}
+
+/// Add the job that last printed this version of the file. The cache keeps
+/// the record without it, since a job may finish at any time.
+fn withLastJob(ctx: *const FileCtx, alloc: std.mem.Allocator, value: std.json.Value) std.json.Value {
+    const history = ctx.history orelse return value;
+    var metadata = value.object;
+    const last = history.fileJob(alloc, metadata.get("filename").?.string, metadata.get("modified").?.float) catch |err| {
+        std.log.warn("could not read the last job of a gcode file: {}", .{err});
+        return value;
+    } orelse return value;
+    // Both keys are already present, so neither put allocates.
+    metadata.putAssumeCapacity("print_start_time", .{ .float = last.start_time });
+    metadata.putAssumeCapacity("job_id", .{ .string = last.job_id });
+    return .{ .object = metadata };
 }
 
 /// Build the metadata record: file stat, then the fields `gcode_metadata` finds
@@ -3654,6 +3684,35 @@ test "handleMetadata: cache hit returns same record; file change invalidates" {
     try tr.writeFile("gcodes/c.gcode", "G28\nG1 X10\nG1 Y10\nG1 Z5\n");
     const r3 = try handleMetadata(@ptrCast(&c), p, a);
     try testing.expect(r3.object.get("size").?.integer != size1);
+}
+
+test "handleMetadata: names the last job that printed this version of the file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    try tr.writeFile("gcodes/c.gcode", "G28\n");
+    var c = tr.ctx();
+    defer c.deinit();
+    var mem = @import("../testutil/mem_store.zig").MemStore.init(a);
+    defer mem.deinit();
+    const history: @import("history.zig").HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = undefined, .io = null, .job_user = "" };
+    c.history = &history;
+
+    const params = try objParams(a, "{\"filename\":\"c.gcode\"}");
+    const unprinted = (try handleMetadata(@ptrCast(&c), params, a)).object;
+    try testing.expect(unprinted.get("job_id").? == .null);
+    const modified = unprinted.get("modified").?.float;
+    for ([_]f64{ modified, modified - 1 }) |printed| {
+        const record = try objParams(a, try a.print("{{\"modified\":{d},\"print_start_time\":12.5,\"job_id\":\"00000A\"}}", .{printed}));
+        try mem.dataStore().insertItem(a, "gcode_metadata", "c.gcode", record);
+        const metadata = (try handleMetadata(@ptrCast(&c), params, a)).object;
+        if (printed == modified) {
+            try testing.expectEqual(@as(f64, 12.5), metadata.get("print_start_time").?.float);
+            try testing.expectEqualStrings("00000A", metadata.get("job_id").?.string);
+        } else try testing.expect(metadata.get("job_id").? == .null);
+    }
 }
 
 test "extended directory metadata releases per-file parsing buffers" {
