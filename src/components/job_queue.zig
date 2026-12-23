@@ -574,73 +574,45 @@ fn buildQueueObj(alloc: std.mem.Allocator, jobs_arr: std.json.Value, state: []co
     return .{ .object = obj };
 }
 
-/// Build current queue response object (queued_jobs array + queue_state).
-fn buildResponse(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Value {
-    const cur_time = nowSecs(c.clock_io);
-    var arr: std.json.Array = .init(alloc);
-    c.lockJobs();
-    defer c.unlockJobs();
-    for (c.jobs.items) |*j| {
-        const v = try j.asJson(alloc, cur_time);
-        try arr.append(v);
-    }
-    return buildQueueObj(alloc, .{ .array = arr }, c.queue_state);
+/// The queued jobs as clients see them. Caller holds the jobs lock.
+fn queueJson(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Array {
+    const now = clock.wallSeconds(c.clock_io);
+    var jobs: std.json.Array = try .initCapacity(alloc, c.jobs.items.len);
+    for (c.jobs.items) |*job| jobs.appendAssumeCapacity(try job.asJson(alloc, now));
+    return jobs;
 }
 
-/// Emit notify_job_queue_changed with the given action.
-fn emitQueueChanged(c: *JobQueueCtx, alloc: std.mem.Allocator, action: []const u8, include_queue: bool) void {
-    var inner: std.json.ObjectMap = .empty;
-    inner.put(alloc, "action", .{ .string = action }) catch |err| {
-        std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-        return;
-    };
-
-    // Snapshot jobs + state under the lock (the dispatch worker mutates them
-    // concurrently). emitLocked below uses conns, not the mutex, so it's fine to
-    // hold the lock across it. An allocation failure drops the event rather
-    // than announcing a truncated queue.
+/// Build current queue response object (queued_jobs array + queue_state).
+fn buildResponse(c: *JobQueueCtx, alloc: std.mem.Allocator) !std.json.Value {
     c.lockJobs();
     defer c.unlockJobs();
-    if (include_queue) {
-        const cur_time = nowSecs(c.clock_io);
-        var arr: std.json.Array = .init(alloc);
-        for (c.jobs.items) |*j| arr.append(j.asJson(alloc, cur_time) catch |err| {
-            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-            return;
-        }) catch |err| {
-            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-            return;
-        };
-        inner.put(alloc, "updated_queue", .{ .array = arr }) catch |err| {
-            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-            return;
-        };
-    } else {
-        inner.put(alloc, "updated_queue", .null) catch |err| {
-            std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-            return;
-        };
-    }
-    inner.put(alloc, "queue_state", .{ .string = c.queue_state }) catch |err| {
-        std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-        return;
-    };
+    return buildQueueObj(alloc, .{ .array = try queueJson(c, alloc) }, c.queue_state);
+}
 
-    // Build params array (Moonraker wraps event data in a 1-element array).
-    var params: std.json.Array = .init(alloc);
-    params.append(.{ .object = inner }) catch |err| {
-        std.log.warn("job_queue_changed ({s}) payload assembly failed: {s}", .{ action, @errorName(err) });
-        return;
-    };
-
-    // Emit via emitLocked (which does NOT acquire Core): handlers and job-state
-    // events already hold Core, so plain emit would deadlock; the dispatch
-    // worker must NOT acquire Core either, because a Core holder may be joining
-    // it (cancelDelayTimer). emitLocked broadcasts under per-connection write
-    // locks, so it's safe from both. No-op without io.
+/// Send `notify_job_queue_changed`. No-op without io.
+fn emitQueueChanged(c: *JobQueueCtx, alloc: std.mem.Allocator, action: []const u8, include_queue: bool) void {
     const io = c.io orelse return;
-    c.bus.emitLocked(io, notify.names.job_queue_changed, .{ .array = params }) catch |err|
-        std.log.warn("job_queue_changed notification failed: {s}", .{@errorName(err)});
+    tryEmitQueueChanged(c, io, alloc, action, include_queue) catch |err|
+        std.log.warn("job_queue_changed ({s}) notification failed: {s}", .{ action, @errorName(err) });
+}
+
+/// The jobs lock is held until the event is sent, because the dispatch worker
+/// changes jobs and state meanwhile. An allocation failure drops the event
+/// instead of announcing a truncated queue.
+fn tryEmitQueueChanged(c: *JobQueueCtx, io: std.Io, alloc: std.mem.Allocator, action: []const u8, include_queue: bool) !void {
+    c.lockJobs();
+    defer c.unlockJobs();
+    var inner: std.json.ObjectMap = .empty;
+    try inner.put(alloc, "action", .{ .string = action });
+    try inner.put(alloc, "updated_queue", if (include_queue) .{ .array = try queueJson(c, alloc) } else .null);
+    try inner.put(alloc, "queue_state", .{ .string = c.queue_state });
+    // Moonraker sends the event's one argument as a one-element array.
+    var params: std.json.Array = .init(alloc);
+    try params.append(.{ .object = inner });
+    // emitLocked does not take Core: handlers and job-state events already
+    // hold it, and the dispatch worker must not wait for it, because a Core
+    // holder may be joining that worker (cancelDelayTimer).
+    try c.bus.emitLocked(io, notify.names.job_queue_changed, .{ .array = params });
 }
 
 // --- Handlers ---
