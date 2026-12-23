@@ -332,18 +332,13 @@ fn remoteMethodRequest(alloc: std.mem.Allocator, method: []const u8, params: std
         const device = kwargs.object.get("device") orelse return null;
         if (device != .string) return null;
     }
-    const target: []const u8 = if (std.mem.eql(u8, method, "publish_mqtt_topic"))
-        "server.mqtt.publish_mqtt_topic"
-    else for (klippy_remote_methods ++ timelapse_component.internal_methods) |name| {
-        if (std.mem.eql(u8, method, name)) break name;
-    } else return null;
+    if (!contains(&(klippy_remote_methods ++ timelapse_component.internal_methods), method)) return null;
+    const target = if (std.mem.eql(u8, method, "publish_mqtt_topic")) "server.mqtt.publish_mqtt_topic" else method;
     return try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = target, .params = kwargs }, .{});
 }
 
-fn featherMethod(method: []const u8) bool {
-    for (feather_updates_component.remote_methods) |name| {
-        if (std.mem.eql(u8, method, name)) return true;
-    }
+fn contains(names: []const []const u8, name: []const u8) bool {
+    for (names) |entry| if (std.mem.eql(u8, entry, name)) return true;
     return false;
 }
 
@@ -408,14 +403,12 @@ fn runRemoteCall(app: *App, req: []u8) void {
         return;
     };
     const method = root.object.get("method").?.string;
-    for (timelapse_component.remote_methods ++ timelapse_component.internal_methods) |name| {
-        if (std.mem.eql(u8, method, name)) {
-            app.timelapse_ctx.remote(a, method, root.object.get("params").?) catch |err|
-                std.log.warn("timelapse method {s}: {}", .{ method, err });
-            return;
-        }
+    if (contains(&(timelapse_component.remote_methods ++ timelapse_component.internal_methods), method)) {
+        app.timelapse_ctx.remote(a, method, root.object.get("params").?) catch |err|
+            std.log.warn("timelapse method {s}: {}", .{ method, err });
+        return;
     }
-    if (featherMethod(method)) {
+    if (contains(&feather_updates_component.remote_methods, method)) {
         feather_updates_component.onKlippyMethod(&app.feather, app.alloc, method, root.object.get("params").?) catch |err|
             std.log.warn("Klipper remote method {s} failed: {}", .{ method, err });
         return;
@@ -512,8 +505,6 @@ const StoreHolder = union(StoreBackend) {
     }
 };
 
-/// The fully-assembled server application. All fields are heap-allocated and
-/// owned by this struct; call `deinit` to release them.
 /// Null when the option is absent. A present but invalid value stays an error.
 fn optional(value: anytype) !?@typeInfo(@TypeOf(value)).error_union.payload {
     return value catch |err| if (err == error.NoOption) return null else return err;
@@ -549,6 +540,8 @@ const Section = struct {
     }
 };
 
+/// The fully-assembled server application. All fields are heap-allocated and
+/// owned by this struct; call `deinit` to release them.
 pub const App = struct {
     alloc: std.mem.Allocator,
 
@@ -645,14 +638,6 @@ pub const App = struct {
         return initWithStore(alloc, .sqlite, aio, ":memory:", data_path);
     }
 
-    /// As initWithStore, but the null-data_path scratch datadir is
-    /// created under tmpdir (absolute) instead of /tmp. Pass the
-    /// process TMPDIR so hosts that move temp storage off /tmp
-    /// still get a usable scratch dir.
-    pub fn initWithStoreTmp(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8, tmpdir: ?[]const u8) !App {
-        return initWithStoreInner(alloc, db_backend, aio, db_path, data_path, tmpdir);
-    }
-
     /// Assemble the App with an explicit DataStore backend. `data_path` is
     /// the file_manager datadir (Moonraker's `-d`); when null, a per-instance
     /// `/tmp/phobos-data-<n>` is used and `deinit` deletes it. `db_path`
@@ -660,10 +645,12 @@ pub const App = struct {
     /// `<datadir>/database` (file). Never keep real data under /tmp, which is
     /// tmpfs on embedded targets.
     pub fn initWithStore(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8) !App {
-        return initWithStoreInner(alloc, db_backend, aio, db_path, data_path, null);
+        return initWithStoreTmp(alloc, db_backend, aio, db_path, data_path, null);
     }
 
-    fn initWithStoreInner(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8, tmpdir: ?[]const u8) !App {
+    /// As `initWithStore`, but the scratch datadir for a null `data_path` is
+    /// created under `tmpdir` when that is absolute. Pass the process TMPDIR.
+    pub fn initWithStoreTmp(alloc: std.mem.Allocator, db_backend: StoreBackend, aio: std.Io, db_path: ?[]const u8, data_path: ?[]const u8, tmpdir: ?[]const u8) !App {
         // Validate an explicitly configured datadir up front (before any
         // allocation) so a rejection doesn't leak partially-built state. A
         // relative `-d` would resolve against an unpredictable cwd.
@@ -1179,18 +1166,12 @@ pub const App = struct {
         // systemctl vs supervisorctl vs in-memory. Default stays systemd_dbus.
         if (cfg.get("machine", "provider")) |p| {
             if (machine_component.parseProvider(p) == null) return error.InvalidValue;
-            self.machine_ctx.setProvider(p) catch |err| {
-                std.log.warn("failed to set machine provider '{s}': {}", .{ p, err });
-            };
+            try self.machine_ctx.setProvider(p);
         }
         if (cfg.get("machine", "supervisord_config_path")) |path| try self.machine_ctx.setSupervisordConfigPath(path);
         // Forge-X `[machine] script_path` is the directory SimpleProvider runs.
         // reboot and shutdown stay no-ops; this path is only a service script.
-        if (cfg.get("machine", "script_path")) |p| {
-            self.machine_ctx.setScriptPath(p) catch |err| {
-                std.log.warn("failed to set machine script_path: {}", .{err});
-            };
-        }
+        if (cfg.get("machine", "script_path")) |p| try self.machine_ctx.setScriptPath(p);
         if (try optional(cfg.getFloat("machine", "script_timeout"))) |t| {
             // `t <= 0` is false for NaN, so finiteness needs its own gate:
             // NaN would become a 0ns deadline (instant kill) and +inf
@@ -1278,17 +1259,13 @@ pub const App = struct {
             // use it); a negative present value is a startup error.
             if (try optional(cfg.getInt("data_store", "gcode_store_size"))) |n| {
                 if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
-                    if (err == error.InvalidCapacity) return error.InvalidValue;
-                    std.log.warn("gcode_store_size not applied: {}", .{err});
-                };
+                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err|
+                    return if (err == error.InvalidCapacity) error.InvalidValue else err;
             }
             if (try optional(cfg.getInt("data_store", "temperature_store_size"))) |n| {
                 if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err| {
-                    if (err == error.InvalidCapacity) return error.InvalidValue;
-                    std.log.warn("temperature_store_size not applied: {}", .{err});
-                };
+                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err|
+                    return if (err == error.InvalidCapacity) error.InvalidValue else err;
             }
         }
 
@@ -1951,10 +1928,11 @@ pub const App = struct {
 
     fn applyAnalysisConfig(self: *App, cfg: *const config_helper.ConfigParser) !void {
         const configured = cfg.get("analysis", "platform") orelse "auto";
-        if (!std.mem.eql(u8, configured, "auto") and !std.mem.eql(u8, configured, "linux") and !std.mem.eql(u8, configured, "rpi") and !std.mem.eql(u8, configured, "osx")) return error.InvalidValue;
         const builtin = @import("builtin");
-        const plat: []const u8 = if (std.mem.eql(u8, configured, "linux") or std.mem.eql(u8, configured, "rpi") or std.mem.eql(u8, configured, "osx"))
+        const plat: []const u8 = if (contains(&.{ "linux", "rpi", "osx" }, configured))
             configured
+        else if (!std.mem.eql(u8, configured, "auto"))
+            return error.InvalidValue
         else if (builtin.os.tag == .macos)
             "osx"
         else if (builtin.cpu.arch == .arm or builtin.cpu.arch == .aarch64)
