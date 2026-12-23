@@ -343,23 +343,16 @@ pub const AnnouncementsCtx = struct {
         return arr;
     }
 
-    /// Add a configured subscription. Built-in and existing names are left as they are.
-    /// Does not fetch the feed.
+    /// Add a configured subscription, without fetching it. Built-in and
+    /// existing names are left as they are.
     pub fn addSubscription(self: *AnnouncementsCtx, name: []const u8) !void {
-        if (name.len == 0 or !validFeedName(name)) return;
-        // Full Unicode lower (as in handlePostFeed): ASCII-only folding left
-        // "CAFÉ" configured but "café" stored, so hasFeed/dedup missed.
-        const owned = try unicode_case.lower(self.gpa, name);
-        errdefer self.gpa.free(owned);
-        if (contains(self.configured.items, owned)) {
-            self.gpa.free(owned);
-            return;
-        }
-        if (self.configured.items.len + self.stored.items.len >= max_feeds) {
-            self.gpa.free(owned);
-            return error.ServiceUnavailable;
-        }
-        try self.configured.append(self.gpa, owned);
+        if (!validFeedName(name)) return;
+        // The Unicode mapping of `handlePostFeed`, so both compare equal.
+        const lowered = try unicode_case.lower(self.gpa, name);
+        defer self.gpa.free(lowered);
+        if (contains(self.configured.items, lowered)) return;
+        if (self.configured.items.len + self.stored.items.len >= max_feeds) return error.ServiceUnavailable;
+        try appendOwned(self.gpa, &self.configured, lowered);
     }
 
     fn fetchEnabled(self: *const AnnouncementsCtx) bool {
@@ -1273,6 +1266,22 @@ test "addSubscription: configured feed is listed and a missing development path 
     try testing.expect(found);
     try testing.expectEqual(@as(usize, 3), result.object.get("feeds").?.array.items.len);
     try testing.expect(!(try ctx.refreshFeeds(a, &.{"fluidd"})));
+}
+
+test "addSubscription: a feed beyond the limit is refused and leaves the list" {
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var core = NullCore.init();
+    var conns = NullConns.init(testing.allocator, &core);
+    defer conns.deinit(testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try AnnouncementsCtx.init(testing.allocator, testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    var buf: [16]u8 = undefined;
+    while (ctx.configured.items.len < max_feeds) try ctx.addSubscription(try std.mem.print(&buf, "feed{d}", .{ctx.configured.items.len}));
+    try testing.expectError(error.ServiceUnavailable, ctx.addSubscription("one-more"));
+    try ctx.addSubscription("KLIPPER");
+    try testing.expectEqual(max_feeds, ctx.configured.items.len);
 }
 
 test "handleList: empty store returns empty entries and built-in feeds" {
