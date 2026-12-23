@@ -53,6 +53,7 @@ const jv = @import("../json/value.zig");
 const confighelper = @import("../config/confighelper.zig");
 const NotifyBus = @import("../server/notify.zig").NotifyBus;
 const gcode_metadata = @import("gcode_metadata.zig");
+const HistoryCtx = @import("history.zig").HistoryCtx;
 const job_state_component = @import("job_state.zig");
 const ServerInfo = @import("../server/methods.zig").ServerInfo;
 const zip_writer = @import("../util/zip_writer.zig");
@@ -144,7 +145,7 @@ pub const FileCtx = struct {
     /// print_stats source for `checkInUse`. Borrowed; set by the App.
     job_state: ?*job_state_component.JobStateCtx = null,
     /// Names the last job that printed a file in its metadata.
-    history: ?*const @import("history.zig").HistoryCtx = null,
+    history: ?*const HistoryCtx = null,
     /// Klippy readiness for the loaded-file lock. Borrowed; set by the App.
     server_info: ?*ServerInfo = null,
     queue_gcode_uploads: bool = false,
@@ -1196,6 +1197,9 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: Resolved, extended: bool) !std.json.Value {
     var dirs: std.json.Array = .init(alloc);
     var files: std.json.Array = .init(alloc);
+    // Files with metadata, and their places in `files`.
+    var printed: std.ArrayList(HistoryCtx.PrintedFile) = .empty;
+    var printed_at: std.ArrayList(usize) = .empty;
 
     var dir = resolved.openDirectory(io, alloc) catch |err| return accessError(err);
     defer dir.close(io);
@@ -1219,9 +1223,11 @@ fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: 
                 if (extended and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(entry.name)) {
                     child.abs = try std.Io.Dir.path.join(alloc, &.{ resolved.abs, entry.name });
                     // A file without metadata is still listed (`gcode_metadata.get(rel, {})`).
-                    if (metadataOf(ctx, alloc, child)) |metadata| {
+                    if (fileRecord(ctx, alloc, child, .parse)) |metadata| {
                         var fields = metadata.object.iterator();
                         while (fields.next()) |field| try info.object.put(alloc, field.key_ptr.*, field.value_ptr.*);
+                        try printed.append(alloc, .{ .filename = metadata.object.get("filename").?.string, .modified = metadata.object.get("modified").?.float });
+                        try printed_at.append(alloc, files.items.len);
                     } else |err| switch (err) {
                         error.MetadataNotAvailable => {},
                         error.OutOfMemory, error.Canceled => return err,
@@ -1233,6 +1239,12 @@ fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: 
             },
             else => {},
         }
+    }
+
+    if (ctx.history) |history| {
+        history.findFileJobs(alloc, printed.items) catch |err|
+            std.log.warn("could not read the last jobs of listed files: {}", .{err});
+        for (printed.items, printed_at.items) |file, at| if (file.job) |job| setLastJob(&files.items[at].object, job);
     }
 
     // Readdir order is filesystem-dependent; sort by name (as get_file_list
@@ -1645,10 +1657,14 @@ fn withLastJob(ctx: *const FileCtx, alloc: std.mem.Allocator, value: std.json.Va
         std.log.warn("could not read the last job of a gcode file: {}", .{err});
         return value;
     } orelse return value;
-    // Both keys are already present, so neither put allocates.
-    metadata.putAssumeCapacity("print_start_time", .{ .float = last.start_time });
-    metadata.putAssumeCapacity("job_id", .{ .string = last.job_id });
+    setLastJob(&metadata, last);
     return .{ .object = metadata };
+}
+
+/// Both keys are already present, so neither put allocates.
+fn setLastJob(metadata: *std.json.ObjectMap, job: HistoryCtx.FileJob) void {
+    metadata.putAssumeCapacity("print_start_time", .{ .float = job.start_time });
+    metadata.putAssumeCapacity("job_id", .{ .string = job.job_id });
 }
 
 /// Build the metadata record: file stat, then the fields `gcode_metadata` finds
@@ -3746,7 +3762,7 @@ test "handleMetadata: names the last job that printed this version of the file" 
     defer c.deinit();
     var mem = @import("../testutil/mem_store.zig").MemStore.init(a);
     defer mem.deinit();
-    const history: @import("history.zig").HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = undefined, .io = null, .job_user = "" };
+    const history: HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = undefined, .io = null, .job_user = "" };
     c.history = &history;
 
     const params = try objParams(a, "{\"filename\":\"c.gcode\"}");
@@ -3762,6 +3778,51 @@ test "handleMetadata: names the last job that printed this version of the file" 
             try testing.expectEqualStrings("00000A", metadata.get("job_id").?.string);
         } else try testing.expect(metadata.get("job_id").? == .null);
         try testing.expectEqual(@as(f64, 1), metadata.get("layer_height").?.float);
+    }
+}
+
+test "a directory listing reads the stored metadata records once and keeps only the last jobs" {
+    const FileStore = @import("../store/file_store.zig").FileStore;
+    const SqliteStore = @import("../store/sqlite_store.zig").SqliteStore;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    var files = try FileStore.open(tr.io, try std.Io.Dir.path.join(a, &.{ tr.base_path, "db" }));
+    defer files.deinit();
+    var sqlite = try SqliteStore.open(tr.io, ":memory:");
+    defer sqlite.deinit();
+    var ctx = tr.ctx();
+    defer ctx.deinit();
+    const count = 100;
+    var records: std.json.ObjectMap = .empty;
+    for (0..count) |i| {
+        const name = try a.print("m{d:0>3}.gcode", .{i});
+        try tr.writeFile(try a.print("gcodes/{s}", .{name}), "; generated by PrusaSlicer 2.7.4 on 2026-10-20 at 12:00:00 UTC\nG28\n; layer_height = 0.2\n");
+        var record = (try handleMetadata(@ptrCast(&ctx), try objParams(a, try a.print("{{\"filename\":\"{s}\"}}", .{name})), a)).object;
+        try record.put(a, "print_start_time", .{ .float = @floatFromInt(i) });
+        try record.put(a, "job_id", .{ .string = try a.print("{X:0>6}", .{i}) });
+        if (i > 0) try records.put(a, name, .{ .object = record });
+    }
+    for ([_]@import("../store/datastore.zig").DataStore{ files.dataStore(), sqlite.dataStore() }) |store| {
+        try store.insertItems(a, "gcode_metadata", records);
+        var scratch = testing.FailingAllocator.init(testing.allocator, .{});
+        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .job_user = "", .gpa = scratch.allocator() };
+        ctx.history = &history;
+        var kept = testing.FailingAllocator.init(testing.allocator, .{});
+        var response = std.heap.ArenaAllocator.init(kept.allocator());
+        defer response.deinit();
+        const output = try handleGetDirectory(@ptrCast(&ctx), try objParams(a, "{\"path\":\"gcodes\",\"extended\":true}"), response.allocator());
+        const listed = output.object.get("files").?.array.items;
+        try testing.expectEqual(count, listed.len);
+        try testing.expect(listed[0].object.get("job_id").? == .null);
+        for (listed[1..], 1..) |file, i| {
+            try testing.expectEqualStrings(try a.print("{X:0>6}", .{i}), file.object.get("job_id").?.string);
+            try testing.expectEqual(@as(f64, @floatFromInt(i)), file.object.get("print_start_time").?.float);
+        }
+        try testing.expect(kept.allocated_bytes <= 4 * 1024 * 1024);
+        try testing.expect(scratch.allocated_bytes <= 4 * 1024 * 1024);
     }
 }
 

@@ -250,6 +250,8 @@ pub const VTable = struct {
     /// Sorted.
     listNamespaces: *const fn (ctx: *anyopaque, arena: std.mem.Allocator) Error![][]const u8,
     getNamespace: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value,
+    /// Optional; for a backend that reads the whole namespace on every `getItem`.
+    readWhole: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value = null,
     /// Optional unfiltered history page. Null selects the namespace fallback.
     getHistoryPage: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob = null,
     /// Optional largest numeric job id in `history`. Null selects the
@@ -350,6 +352,12 @@ pub const DataStore = struct {
     }
     pub fn getNamespace(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value {
         return self.vtable.getNamespace(self.ctx, arena, namespace);
+    }
+    /// The whole namespace when reading single records of it costs as much each,
+    /// else null.
+    pub fn readWhole(self: DataStore, arena: std.mem.Allocator, namespace: [:0]const u8) Error!?json.Value {
+        const op = self.vtable.readWhole orelse return null;
+        return try op(self.ctx, arena, namespace);
     }
     pub fn getHistoryPage(self: DataStore, arena: std.mem.Allocator, page: HistoryPage) Error!?[]HistoryJob {
         const get_page = self.vtable.getHistoryPage orelse return null;

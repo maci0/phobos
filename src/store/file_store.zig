@@ -192,6 +192,8 @@ pub const FileStore = struct {
         return .{ .object = obj };
     }
 
+    pub const readWhole = getNamespace;
+
     /// History page over the `history` namespace file. The file still loads
     /// whole (one namespace file — no per-row store exists here), but callers
     /// get page semantics instead of a full namespace copy on each list

@@ -616,15 +616,34 @@ pub const HistoryCtx = struct {
 
     pub const FileJob = struct { start_time: f64, job_id: []const u8 };
 
-    /// The last job that printed the gcode file while it had the modification
-    /// time `modified`. The id is allocated in the arena.
-    pub fn fileJob(self: *const HistoryCtx, arena: std.mem.Allocator, filename: []const u8, modified: f64) !?FileJob {
-        if (filename.len == 0) return null;
-        const record = (try self.store.getItem(arena, ns_file_metadata, ds.Key{ .segments = &.{filename} })) orelse return null;
-        if (record != .object or statNumber(record.object, "modified") != modified) return null;
-        const start_time = statNumber(record.object, "print_start_time") orelse return null;
-        const id = record.object.get("job_id") orelse return null;
-        return if (id == .string) .{ .start_time = start_time, .job_id = id.string } else null;
+    /// A gcode file with the modification time `modified`, and the last job that
+    /// printed it like that.
+    pub const PrintedFile = struct { filename: []const u8, modified: f64, job: ?FileJob = null };
+
+    /// Look up the job of each file. Only the ids are allocated in `alloc`, which
+    /// may be a small buffer.
+    pub fn findFileJobs(self: *const HistoryCtx, alloc: std.mem.Allocator, files: []PrintedFile) !void {
+        if (files.len == 0) return;
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const all = try self.store.readWhole(scratch.allocator(), ns_file_metadata);
+        for (files) |*file| {
+            if (file.filename.len == 0) continue;
+            const record = (if (all) |records| records.object.get(file.filename) else blk: {
+                _ = scratch.reset(.retain_capacity);
+                break :blk try self.store.getItem(scratch.allocator(), ns_file_metadata, ds.Key{ .segments = &.{file.filename} });
+            }) orelse continue;
+            if (record != .object or statNumber(record.object, "modified") != file.modified) continue;
+            const start_time = statNumber(record.object, "print_start_time") orelse continue;
+            const id = record.object.get("job_id") orelse continue;
+            if (id == .string) file.job = .{ .start_time = start_time, .job_id = try alloc.dupe(u8, id.string) };
+        }
+    }
+
+    pub fn fileJob(self: *const HistoryCtx, alloc: std.mem.Allocator, filename: []const u8, modified: f64) !?FileJob {
+        var file = [_]PrintedFile{.{ .filename = filename, .modified = modified }};
+        try self.findFileJobs(alloc, &file);
+        return file[0].job;
     }
 
     /// The largest stored job id plus one. The store answers from its keys;
