@@ -252,7 +252,7 @@ pub const WebcamCtx = struct {
             .cams = .{},
         };
         ctx.loadFromStore() catch |err| {
-            std.log.warn("failed to load webcams from store: {} — saved webcams unavailable", .{err});
+            std.log.warn("failed to load webcams from store: {}, saved webcams unavailable", .{err});
         };
         return ctx;
     }
@@ -389,11 +389,11 @@ pub const WebcamCtx = struct {
         const a = arena.allocator();
 
         const db_val = toDbValue(a, cam) catch |err| {
-            std.log.warn("failed to persist webcam '{s}': {} — change will be lost on restart", .{ cam.uid, err });
+            std.log.warn("failed to persist webcam '{s}': {}, change will be lost on restart", .{ cam.uid, err });
             return;
         };
         self.store.insertItem(a, ns, cam.uid, db_val) catch |err| {
-            std.log.warn("failed to persist webcam '{s}': {} — change will be lost on restart", .{ cam.uid, err });
+            std.log.warn("failed to persist webcam '{s}': {}, change will be lost on restart", .{ cam.uid, err });
         };
     }
 
@@ -404,7 +404,7 @@ pub const WebcamCtx = struct {
         const a = arena.allocator();
         _ = self.store.deleteItem(a, ns, uid) catch |err| switch (err) {
             error.KeyNotFound => {}, // idempotent delete — nothing persisted
-            else => std.log.warn("failed to delete webcam '{s}' from store: {} — may reappear on restart", .{ uid, err }),
+            else => std.log.warn("failed to delete webcam '{s}' from store: {}, may reappear on restart", .{ uid, err }),
         };
     }
 
@@ -478,7 +478,7 @@ pub const WebcamCtx = struct {
         self.config_count += 1;
     }
 
-    /// Find cam by name (caller must hold mutex).
+    /// Find cam by name (caller must hold Core).
     pub fn findByName(self: *WebcamCtx, name: []const u8) ?*Webcam {
         var it = self.cams.iterator();
         while (it.next()) |e| {
@@ -487,7 +487,7 @@ pub const WebcamCtx = struct {
         return null;
     }
 
-    /// Find cam by uid (caller must hold mutex).
+    /// Find cam by uid (caller must hold Core).
     pub fn findByUid(self: *WebcamCtx, uid: []const u8) ?*Webcam {
         return self.cams.getPtr(uid);
     }
@@ -1022,7 +1022,6 @@ pub fn registerWebcam(reg: *Registry, ctx: *WebcamCtx) !void {
 // --- Tests ---
 
 const testing = std.testing;
-const ds_mod = @import("../store/datastore.zig");
 
 const mkParams = jv.parseParams;
 
@@ -1042,21 +1041,21 @@ const NullBus = struct {
 
 // Minimal NullStore for tests
 const NullDS = struct {
-    fn vtGetItem(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds_mod.Error!?std.json.Value {
+    fn vtGetItem(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds.Error!?std.json.Value {
         return null;
     }
-    fn vtInsert(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds_mod.Error!void {}
-    fn vtUpdate(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds_mod.Error!void {}
-    fn vtDelete(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds_mod.Error!std.json.Value {
-        return ds_mod.Error.KeyNotFound;
+    fn vtInsert(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {}
+    fn vtUpdate(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key, _: std.json.Value) ds.Error!void {}
+    fn vtDelete(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8, _: ds.Key) ds.Error!std.json.Value {
+        return ds.Error.KeyNotFound;
     }
-    fn vtList(_: *anyopaque, arena: std.mem.Allocator) ds_mod.Error![][]const u8 {
+    fn vtList(_: *anyopaque, arena: std.mem.Allocator) ds.Error![][]const u8 {
         return arena.alloc([]const u8, 0);
     }
-    fn vtGetNs(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8) ds_mod.Error!std.json.Value {
+    fn vtGetNs(_: *anyopaque, _: std.mem.Allocator, _: [:0]const u8) ds.Error!std.json.Value {
         return .{ .object = .empty };
     }
-    const vtable: ds_mod.VTable = .{
+    const vtable: ds.VTable = .{
         .getItem = vtGetItem,
         .insertItem = vtInsert,
         .updateItem = vtUpdate,
