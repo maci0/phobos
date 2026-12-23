@@ -164,16 +164,6 @@ pub fn buildServerInfo(info: *const ServerInfo, websocket_count: u64, raw: bool,
     return .{ .object = obj };
 }
 
-/// Build the `server.config` payload. Returns the full set of Moonraker
-/// component config sections (with defaults matching stock Moonraker),
-/// overlayed with the parsed `ConfigParser` data when available.
-/// `orig` reflects the raw config-file values (strings, pre-coercion).
-/// `files` lists config files and their sections when known.
-/// When `cfg` is null (tests/dump-api), returns defaults only.
-///
-/// Mirror of Moonraker's `_handle_config_request` which returns every
-/// component's config section with per-component defaults.
-///
 /// Credential-bearing option values are replaced with `********`: unlike
 /// upstream, phobos must not echo plaintext credentials (mqtt bases,
 /// tasmota device passwords, custom-section tokens, key files) to any
@@ -318,6 +308,15 @@ fn redactedValue(alloc: std.mem.Allocator, option: []const u8, val: []const u8) 
     return scrubUrlCredential(alloc, val);
 }
 
+/// Build the `server.config` payload. Returns the full set of Moonraker
+/// component config sections (with defaults matching stock Moonraker),
+/// overlayed with the parsed `ConfigParser` data when available.
+/// `orig` reflects the raw config-file values (strings, pre-coercion).
+/// `files` lists config files and their sections when known.
+/// When `cfg` is null (tests/dump-api), returns defaults only.
+///
+/// Mirror of Moonraker's `_handle_config_request` which returns every
+/// component's config section with per-component defaults.
 pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.ConfigParser, config_file_path: ?[]const u8) !std.json.Value {
     // Moonraker's exact component config defaults, extracted from the golden
     // capture of a stock Moonraker (commit 73e8d79) started without Klippy.

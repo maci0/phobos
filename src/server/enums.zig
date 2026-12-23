@@ -59,7 +59,6 @@ test "RequestType: prefix, fromHttp, and declaration order" {
     try testing.expectEqual(@as(usize, 0), @backingInt(RequestType.GET));
     try testing.expectEqual(@as(usize, 1), @backingInt(RequestType.POST));
     try testing.expectEqual(@as(usize, 2), @backingInt(RequestType.DELETE));
-    // (declaration order is pinned above)
 }
 
 test "fuzz RequestType.fromHttp: arbitrary method tags route only routed verbs" {

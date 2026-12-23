@@ -106,10 +106,8 @@ pub fn buildFrame(
     return std.json.Stringify.valueAlloc(alloc, frame, .{ .emit_null_optional_fields = false });
 }
 
-/// Mirror Moonraker's `if data:` truthiness: omit `params` for null / empty
-/// array (an empty object is still a payload, matching Python where `{}` is
-/// falsy too — but Moonraker only ever passes list/tuple `data`, so we gate on
-/// null and empty array).
+/// Moonraker's `if data:` on a list or tuple: `params` is omitted for null and
+/// for an empty array.
 fn hasPayload(params: std.json.Value) bool {
     return switch (params) {
         .null => false,
