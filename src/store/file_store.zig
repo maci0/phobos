@@ -1,11 +1,11 @@
-//! FileStore — an atomic-rename JSON DataStore backend.
+//! FileStore: an atomic-rename JSON DataStore backend.
 //!
 //! One file per namespace: `<dir>/<namespace>.json` holds a JSON object mapping
 //! each top-level record key to its record value. `std.Io.File.Atomic` publishes
 //! each complete namespace. Data is synced before replacement; failed writes
 //! leave the previous namespace in place and clean up the temporary file.
 //!
-//! Pure Zig, no C dependency — the lean alternative to the SQLite backend for
+//! Pure Zig, no C dependency: the lean alternative to the SQLite backend for
 //! deployments that don't need Moonraker `moonraker-sql.db` compatibility. The
 //! dotted-key path semantics are shared with the other backends via
 //! `datastore.zig` (`parseKey`/`getPath`/`insertPath`/`updatePath`/`deletePath`).
@@ -21,22 +21,17 @@ const Error = ds.Error;
 pub const FileStore = struct {
     io: std.Io,
     dir: std.Io.Dir,
-    /// Absolute path of `dir`, owned (smp_allocator); used to fsync the
-    /// directory after an atomic rename publishes a namespace file.
-    path: []const u8 = "",
+    /// Absolute path of `dir`, owned (smp_allocator), for syncing it after a
+    /// namespace file is replaced or deleted.
+    path: []const u8,
     /// Serializes read-modify-write so concurrent inserts to one namespace can't
     /// lose updates. Required: `GET /server/database/item` and background
     /// workers reach the store outside the Core lock.
     mutex: std.Io.Mutex = .init,
 
-    /// Per-namespace file size cap — bounds memory on a hostile/corrupt file.
+    /// Per-namespace file size cap: bounds memory on a hostile/corrupt file.
     const max_file: usize = 64 * 1024 * 1024;
-    /// Whole-backup cap: 64 records x max_file. On 32-bit targets
-    /// `max_file * 64` overflows usize (2^32) at comptime, so express
-    /// the product in u64 and clamp to the addressable maximum. The
-    /// backup format bounds record count by EOF checks below, so a
-    /// clamped cap on 32-bit still rejects oversized hostile files
-    /// (they cannot address a >4 GiB buffer anyway).
+    /// Whole-backup cap, clamped to what a 32-bit target can address.
     const max_backup: usize = @intCast(@min(@as(u64, max_file) * 64, @as(u64, std.math.maxInt(usize))));
 
     /// Open (creating if absent) the database directory.
@@ -44,14 +39,12 @@ pub const FileStore = struct {
         const cwd = std.Io.Dir.cwd();
         const dir = try cwd.createDirPathOpen(io, dir_path, .{ .open_options = .{ .iterate = true } });
         errdefer dir.close(io);
-        const abs = dir.realPathFileAlloc(io, ".", std.heap.smp_allocator) catch
-            (std.heap.smp_allocator.dupe(u8, dir_path) catch return error.OutOfMemory);
-        return .{ .io = io, .dir = dir, .path = abs };
+        return .{ .io = io, .dir = dir, .path = try dir.realPathFileAlloc(io, ".", std.heap.smp_allocator) };
     }
 
     pub fn deinit(self: *FileStore) void {
         self.dir.close(self.io);
-        if (self.path.len > 0) std.heap.smp_allocator.free(self.path);
+        std.heap.smp_allocator.free(self.path);
     }
 
     // --- namespace file load/save -----------------------------------------
@@ -80,43 +73,56 @@ pub const FileStore = struct {
         };
     }
 
-    /// Serialize `obj` and write it to `<namespace>.json` atomically (temp+rename).
+    /// Store `obj` as the namespace's contents. An empty object deletes the
+    /// file: a namespace without keys does not exist, as in the SQLite store.
     fn save(self: *FileStore, arena: std.mem.Allocator, namespace: []const u8, obj: json.ObjectMap) Error!void {
-        const fname = try fileName(arena, namespace);
-        // A namespace without keys does not exist, as in the SQLite store.
-        if (obj.count() == 0) {
-            self.dir.deleteFile(self.io, fname) catch |err| switch (err) {
-                error.FileNotFound => return,
-                else => return Error.BackendError,
-            };
-            if (self.path.len > 0) dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
-            return;
-        }
+        if (obj.count() == 0) return self.remove(arena, namespace);
         var aw: std.Io.Writer.Allocating = .init(arena);
         var jw: json.Stringify = .{ .writer = &aw.writer };
-        // Same SIMD plain-ASCII fast path as the SQLite backend: this save
-        // serializes the whole namespace file on every write.
-        jw.write(jv.StringifyValue{ .value = .{ .object = obj } }) catch return Error.BackendError;
-        const bytes = aw.written();
-        // Never publish a namespace this backend could not load back:
-        // load rejects max_file bytes and up, so such a file would brick every
-        // later op on the namespace with BackendError. Refuse here,
-        // before any temp file is created, leaving the old file intact.
-        if (bytes.len >= max_file) return Error.BackendError;
+        jw.write(jv.StringifyValue{ .value = .{ .object = obj } }) catch return Error.OutOfMemory;
+        try self.publish(arena, namespace, aw.written());
+        try self.syncDir();
+    }
 
-        // Namespace files hold the same secrets as a backup (API key,
-        // JWT seeds, password hashes), so publish owner-only regardless
-        // of umask — mirroring backupDatabase. Without this a daemon
-        // started under a permissive umask leaves every namespace
-        // world-readable while the backup of the same data is 0600.
+    /// Replace `<namespace>.json` atomically. The caller syncs the directory.
+    fn publish(self: *FileStore, arena: std.mem.Allocator, namespace: []const u8, bytes: []const u8) Error!void {
+        // `load` rejects a file of max_file bytes or more, so publishing one
+        // would lock the namespace.
+        if (bytes.len >= max_file) return Error.BackendError;
+        const fname = try fileName(arena, namespace);
+        // Owner-only regardless of umask: namespaces hold API keys, JWT seeds
+        // and password hashes.
         var pending = self.dir.createFileAtomic(self.io, fname, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return Error.BackendError;
         defer pending.deinit(self.io);
         pending.file.writeStreamingAll(self.io, bytes) catch return Error.BackendError;
         pending.file.sync(self.io) catch return Error.BackendError;
         pending.replace(self.io) catch return Error.BackendError;
-        // fsync the directory so the rename itself survives power loss;
-        // without it the new namespace file can vanish on reboot.
-        if (self.path.len > 0) dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
+    }
+
+    fn remove(self: *FileStore, arena: std.mem.Allocator, namespace: []const u8) Error!void {
+        self.dir.deleteFile(self.io, try fileName(arena, namespace)) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return Error.BackendError,
+        };
+        try self.syncDir();
+    }
+
+    /// Without this a rename or deletion can be undone by a power loss.
+    fn syncDir(self: *FileStore) Error!void {
+        dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
+    }
+
+    /// Sorted, so both backends list the same sequence.
+    fn namespaces(self: *FileStore, arena: std.mem.Allocator) Error![][]const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        var it = self.dir.iterate();
+        while (it.next(self.io) catch return Error.BackendError) |entry| {
+            // Temporaries of an atomic write have no extension.
+            const ns = std.mem.cutSuffix(u8, entry.name, ".json") orelse continue;
+            try out.append(arena, try arena.dupe(u8, ns));
+        }
+        sort_strings.sort(out.items);
+        return out.toOwnedSlice(arena);
     }
 
     // --- DataStore API (shared dotted-key path helpers) -------------------
@@ -143,7 +149,7 @@ pub const FileStore = struct {
         var record: json.Value = .null;
         if (segs.len > 1) record = obj.get(segs[0]) orelse .{ .object = .empty };
         const new_record = try ds.insertPath(arena, record, segs[1..], value);
-        obj.put(arena, try arena.dupe(u8, segs[0]), new_record) catch return Error.BackendError;
+        try obj.put(arena, segs[0], new_record);
         try self.save(arena, namespace, obj);
     }
 
@@ -155,7 +161,7 @@ pub const FileStore = struct {
         var obj = try self.load(arena, namespace);
         const record = obj.get(segs[0]) orelse return Error.KeyNotFound;
         const new_record = try ds.updatePath(arena, record, segs[1..], value);
-        obj.put(arena, try arena.dupe(u8, segs[0]), new_record) catch return Error.BackendError;
+        try obj.put(arena, segs[0], new_record);
         try self.save(arena, namespace, obj);
     }
 
@@ -168,7 +174,7 @@ pub const FileStore = struct {
         const record = obj.get(segs[0]) orelse return Error.KeyNotFound;
         const res = try ds.deletePath(record, segs[1..]);
         if (res.record) |new_record| {
-            obj.put(arena, try arena.dupe(u8, segs[0]), new_record) catch return Error.BackendError;
+            try obj.put(arena, segs[0], new_record);
         } else {
             _ = obj.swapRemove(segs[0]);
         }
@@ -176,13 +182,11 @@ pub const FileStore = struct {
         return res.removed;
     }
 
-    /// Bulk form of deleteItem for the whole `history` namespace: one
-    /// deletion instead of load/save per job (the per-item
-    /// loop in history delete-all rewrote the entire file N times).
+    /// Bulk form of deleteItem for the whole `history` namespace.
     pub fn deleteAllHistoryJobs(self: *FileStore, arena: std.mem.Allocator) Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.save(arena, "history", .empty);
+        try self.remove(arena, "history");
     }
 
     pub fn getNamespace(self: *FileStore, arena: std.mem.Allocator, namespace: [:0]const u8) Error!json.Value {
@@ -253,35 +257,13 @@ pub const FileStore = struct {
     pub fn listNamespaces(self: *FileStore, arena: std.mem.Allocator) Error![][]const u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var out: std.ArrayList([]const u8) = .empty;
-        var it = self.dir.iterate();
-        while (it.next(self.io) catch return Error.BackendError) |entry| {
-            const name = entry.name;
-            // A namespace file is "<name>.json"; atomic-write temporaries have
-            // no extension.
-            if (!std.mem.endsWith(u8, name, ".json")) continue;
-            const ns = name[0 .. name.len - ".json".len];
-            try out.append(arena, try arena.dupe(u8, ns));
-        }
-        // Sorted: readdir order is filesystem-defined. Mirrors the SQLite
-        // backend's ORDER BY so both backends return the same sequence
-        // for the same logical contents.
-        sort_strings.sort(out.items);
-        return out.toOwnedSlice(arena);
+        return self.namespaces(arena);
     }
 
     // --- database.py maintenance: compact / backup / restore -------------
-    // File backend has no pages to reclaim: compact sums live file sizes.
-    // Backup writes one JSON manifest {"<ns>": <file bytes as string>} style
-    // is avoided; instead dest is a directory-less archive file holding
-    // concatenated namespace JSON objects separated by markers is fragile.
-    // Simpler contract kept symmetric: backup/restore operate on a single
-    // archive file whose format is:
-    //   line 1: "phobos-db-backup-v1\n"
-    //   then records: "<ns_len> <byte_len>\n<ns><bytes>" where bytes are the
-    //   raw <ns>.json contents. Restore validates all records first, then
-    //   atomically replaces each namespace file (save()), deleting live
-    //   namespaces absent from the archive.
+    // A backup is one archive file: `backup_magic`, then one record
+    // "<ns_len> <byte_len>\n<ns><bytes>" per namespace, where bytes are the raw
+    // contents of `<ns>.json`.
 
     const backup_magic = "phobos-db-backup-v1\n";
 
@@ -307,33 +289,17 @@ pub const FileStore = struct {
     pub fn backupDatabase(self: *FileStore, arena: std.mem.Allocator, dest_path: [:0]const u8) Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        // Collect namespace names first (iterate copy under lock).
-        var names: std.ArrayList([]const u8) = .empty;
-        defer names.deinit(arena);
-        var it = self.dir.iterate();
-        while (it.next(self.io) catch return Error.BackendError) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-            try names.append(arena, try arena.dupe(u8, entry.name[0 .. entry.name.len - ".json".len]));
-        }
-        std.sort.pdq([]const u8, names.items, {}, struct {
-            fn lt(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lt);
         var cwd = std.Io.Dir.cwd();
         var out = cwd.createFileAtomic(self.io, dest_path, .{ .replace = true, .permissions = .fromMode(0o600) }) catch return Error.BackendError;
         defer out.deinit(self.io);
         var buf: [8192]u8 = undefined;
         var w = out.file.writer(self.io, &buf);
         w.interface.writeAll(backup_magic) catch return Error.BackendError;
-        for (names.items) |ns| {
+        for (try self.namespaces(arena)) |ns| {
             const fname = try fileName(arena, ns);
             const bytes = self.dir.readFileAlloc(self.io, fname, arena, .limited(max_file)) catch return Error.BackendError;
-            // Refuse to publish a backup the daemon itself would reject
-            // at restore: a torn/corrupt live namespace (non-object JSON)
-            // must fail here, not be archived and reported as a good
-            // backup that leaves the previous, restorable one as the
-            // only fallback. Mirrors restoreDatabase validation.
+            // A corrupt namespace must fail here: restore would refuse the
+            // archive after it had been reported as good.
             const v = json.parseFromSliceLeaky(json.Value, arena, bytes, .{}) catch return Error.BackendError;
             if (v != .object) return Error.BackendError;
             var hdr: [64]u8 = undefined;
@@ -359,11 +325,9 @@ pub const FileStore = struct {
         const data = cwd.readFileAlloc(self.io, src_path, arena, .limited(max_backup)) catch return Error.BackendError;
         if (!std.mem.startsWith(u8, data, backup_magic)) return Error.BackendError;
         var rest = data[backup_magic.len..];
-        const Rec = struct { ns: []const u8, bytes: []const u8 };
-        var recs: std.ArrayList(Rec) = .empty;
-        defer recs.deinit(arena);
-        var restored_names: std.ArrayList([]const u8) = .empty;
-        defer restored_names.deinit(arena);
+        // Values borrow `data`, all validated before any mutation. An empty
+        // value is a namespace without keys, which has no file.
+        var records: std.array_hash_map.String([]const u8) = .empty;
         while (rest.len > 0) {
             const nl = std.mem.findScalar(u8, rest, '\n') orelse return Error.BackendError;
             const hdr = rest[0..nl];
@@ -378,49 +342,27 @@ pub const FileStore = struct {
             if (rest.len < ns_len + byt_len) return Error.BackendError;
             const ns = rest[0..ns_len];
             const bytes = rest[ns_len .. ns_len + byt_len];
-            // Validate namespace + JSON object before any mutation.
             _ = fileName(arena, ns) catch |err| return if (err == Error.InvalidKey) Error.BackendError else err;
             const v = json.parseFromSliceLeaky(json.Value, arena, bytes, .{}) catch return Error.BackendError;
             if (v != .object) return Error.BackendError;
-            // A repeated namespace would apply twice and report twice;
-            // reject the archive before any mutation.
-            for (recs.items) |r| {
-                if (std.mem.eql(u8, r.ns, ns)) return Error.BackendError;
-            }
-            try recs.append(arena, .{ .ns = try arena.dupe(u8, ns), .bytes = bytes });
-            try restored_names.append(arena, try arena.dupe(u8, ns));
+            const entry = try records.getOrPut(arena, ns);
+            if (entry.found_existing) return Error.BackendError;
+            entry.value_ptr.* = if (v.object.count() == 0) "" else bytes;
             rest = rest[ns_len + byt_len ..];
         }
-        var existing: std.ArrayList([]const u8) = .empty;
-        defer existing.deinit(arena);
-        var it = self.dir.iterate();
-        while (it.next(self.io) catch return Error.BackendError) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
-            try existing.append(arena, try arena.dupe(u8, entry.name[0 .. entry.name.len - ".json".len]));
+        const existing = try self.namespaces(arena);
+        // Replace first, delete last: a failed write must not leave the store
+        // without data the archive never replaced.
+        for (records.keys(), records.values()) |ns, bytes| {
+            if (bytes.len > 0) try self.publish(arena, ns, bytes);
         }
-        // Replace archived namespaces first (each save is atomic), then
-        // delete live namespaces absent from the archive: a failed save
-        // must not leave the store missing data the archive never replaced.
-        for (recs.items) |r| {
-            const v2 = json.parseFromSliceLeaky(json.Value, arena, r.bytes, .{}) catch return Error.BackendError;
-            try self.save(arena, r.ns, v2.object);
+        for (existing) |ns| {
+            const archived = records.get(ns);
+            if (archived == null or archived.?.len == 0) self.dir.deleteFile(self.io, try fileName(arena, ns)) catch return Error.BackendError;
         }
-        for (existing.items) |ns| {
-            var present = false;
-            for (recs.items) |r| if (std.mem.eql(u8, r.ns, ns)) {
-                present = true;
-                break;
-            };
-            if (!present) {
-                const fname = try fileName(arena, ns);
-                self.dir.deleteFile(self.io, fname) catch return Error.BackendError;
-            }
-        }
-        // Deletions above must survive power loss too.
-        if (self.path.len > 0) dir_sync.syncDir(self.path, self.io) catch return Error.BackendError;
-        // The file backend's namespaces stand for the one SQL table.
+        try self.syncDir();
         const tables = try arena.dupe([]const u8, &.{"namespace_store"});
-        return .{ .restored_tables = tables, .restored_namespaces = try restored_names.toOwnedSlice(arena) };
+        return .{ .restored_tables = tables, .restored_namespaces = records.keys() };
     }
 
     // --- DataStore vtable adapter -----------------------------------------
@@ -617,7 +559,7 @@ test "FileStore restore: round-trips, replaces, drops, rejects duplicates" {
     // with existing data untouched.
     var dup: std.ArrayList(u8) = .empty;
     try dup.appendSlice(a, FileStore.backup_magic);
-    const rec = "4 8\nkeep{\"k\":1}";
+    const rec = "4 7\nkeep{\"k\":1}";
     try dup.appendSlice(a, rec);
     try dup.appendSlice(a, rec);
     const dup_path = try std.Io.Dir.path.join(a, &.{ root, "dup" });
@@ -764,6 +706,23 @@ test "FileStore: empty and backslash namespaces rejected; over-cap save refused 
     @memset(huge, 'x');
     try testing.expectError(Error.BackendError, fs.insertItem(a, "big", "k", .{ .string = huge }));
     try testing.expectEqualStrings("before", (try fs.getItem(a, "big", "k")).?.string);
+}
+
+test "FileStore restore: a namespace without keys gets no file" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    var fs = try FileStore.open(testing.io, try std.Io.Dir.path.join(a, &.{ root, "db" }));
+    defer fs.deinit();
+    try fs.insertItem(a, "live", "k", .{ .integer = 1 });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "snap", .data = FileStore.backup_magic ++ "4 2\nlive{}3 2\nnew{}4 7\nkeep{\"k\":1}" });
+    _ = try fs.restoreDatabase(a, try std.Io.Dir.path.joinZ(a, &.{ root, "snap" }));
+    const names = try fs.listNamespaces(a);
+    try testing.expectEqual(@as(usize, 1), names.len);
+    try testing.expectEqualStrings("keep", names[0]);
 }
 
 test "FileStore restore: a namespace naming a path is a bad archive, not a bad request" {
