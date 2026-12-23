@@ -12,6 +12,7 @@
 //! Physical UART and USB-CDC timing still requires target hardware.
 
 const std = @import("std");
+const bounded = @import("../util/bounded.zig");
 const Dir = std.Io.Dir;
 const Io = std.Io;
 
@@ -85,19 +86,7 @@ pub const Serial = struct {
 
     /// Cancel and join a stalled write at `timeout`; `bytes` stays borrowed.
     pub fn writeTimeout(self: *Serial, bytes: []const u8, timeout: Io.Timeout) !void {
-        const Outcome = union(enum) { wrote: anyerror!void, expired: Io.Cancelable!void };
-        var outcomes: [2]Outcome = undefined;
-        var select: Io.Select(Outcome) = .init(self.io, &outcomes);
-        defer select.cancelDiscard();
-        try select.concurrent(.wrote, write, .{ self, bytes });
-        try select.concurrent(.expired, Io.Timeout.sleep, .{ timeout, self.io });
-        switch (try select.await()) {
-            .wrote => |result| try result,
-            .expired => |result| {
-                try result;
-                return error.Timeout;
-            },
-        }
+        return bounded.run(self.io, timeout, write, .{ self, bytes });
     }
 
     /// Read up to `buf.len` bytes; returns the count actually read, 0 when the

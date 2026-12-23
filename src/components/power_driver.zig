@@ -1,6 +1,7 @@
 //! Native power adapters. Configuration strings borrow the immutable startup
 //! parser. Calls run off Core and all transient data belongs to the caller.
 const std = @import("std");
+const bounded = @import("../util/bounded.zig");
 const Config = @import("../config/confighelper.zig").ConfigParser;
 const gpio = @import("gpio_sysfs.zig");
 const process = @import("../util/process.zig");
@@ -392,19 +393,7 @@ pub const Driver = struct {
     }
 
     fn plug(d: Driver, io: Io, a: Alloc, on: ?bool) !bool {
-        const Result = union(enum) { done: anyerror!bool, expired: Io.Cancelable!void };
-        var queue: [2]Result = undefined;
-        var tasks = Io.Select(Result).init(io, &queue);
-        defer tasks.cancelDiscard();
-        try tasks.concurrent(.done, plugCommand, .{ d, io, a, on });
-        try tasks.concurrent(.expired, Io.sleep, .{ io, Io.Duration.fromSeconds(10), .awake });
-        switch (try tasks.await()) {
-            .done => |v| return v,
-            .expired => |v| {
-                try v;
-                return error.Timeout;
-            },
-        }
+        return bounded.run(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }, plugCommand, .{ d, io, a, on });
     }
     fn plugCommand(d: Driver, io: Io, a: Alloc, on: ?bool) !bool {
         if (on == false) if (d.timer) |timer| {
@@ -435,7 +424,7 @@ pub const Driver = struct {
         const address = try d.req("address");
         const host = address[0 .. std.mem.findScalar(u8, address, '/') orelse address.len];
         const port = d.port orelse 9999;
-        const stream = if (Io.net.IpAddress.parse(host, port)) |ip| try ip.connect(io, .{ .mode = .stream }) else |_| try (try Io.net.HostName.init(host)).connect(io, port, .{ .mode = .stream });
+        const stream = try bounded.connectTcp(io, .none, host, port);
         defer stream.close(io);
         var buf: [4096]u8 = undefined;
         if (command.len > buf.len - 4) return error.InvalidValue;

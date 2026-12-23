@@ -34,6 +34,7 @@
 
 const native = @import("power_driver.zig");
 const std = @import("std");
+const bounded = @import("../util/bounded.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const unicode_case = @import("../util/unicode_case.zig");
@@ -143,10 +144,7 @@ fn genericRequestRetryable(method: std.http.Method, err: anyerror) bool {
 /// Send one HTTP request to a power or WLED device and return the 2xx response
 /// body, a slice of `body`. A longer body, a non-2xx status or an expired
 /// `timeout` is an error: 4xx yields `error.HttpStatusBeforeEffect`, other
-/// non-2xx yields `error.HttpStatus` (see `genericRequestRetryable`). The request
-/// runs as a concurrent task canceled at the deadline: the installed
-/// `std.Io.Threaded` backend panics on a socket connect timeout, so cancelation
-/// bounds the connect.
+/// non-2xx yields `error.HttpStatus` (see `genericRequestRetryable`).
 pub fn deviceRequest(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -177,35 +175,16 @@ fn deviceRequestHeadersRate(gpa: std.mem.Allocator, io: std.Io, method: std.http
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     var writer: std.Io.Writer = .fixed(body);
-    const Outcome = union(enum) {
-        fetched: @typeInfo(@TypeOf(http_get.requestToWriterRate)).@"fn".return_type.?,
-        expired: std.Io.Cancelable!void,
+    const status = try bounded.run(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }, http_get.requestToWriterRate, .{ &client, method, url, payload, headers, &writer, rate_out });
+    if (reply_out) |out| out.* = .{ .status = status, .body = writer.buffered() };
+    return switch (status.class()) {
+        .success => writer.buffered(),
+        // A final verdict given before the effect (bad request, auth, not
+        // found): sending again cannot apply the request twice.
+        .client_error => error.HttpStatusBeforeEffect,
+        // A 5xx may follow the effect.
+        else => error.HttpStatus,
     };
-    var outcomes: [2]Outcome = undefined;
-    var select: std.Io.Select(Outcome) = .init(io, &outcomes);
-    defer select.cancelDiscard();
-    try select.concurrent(.fetched, http_get.requestToWriterRate, .{ &client, method, url, payload, headers, &writer, rate_out });
-    try select.concurrent(.expired, std.Io.sleep, .{ io, timeout, .awake });
-    switch (try select.await()) {
-        .expired => |result| {
-            try result;
-            return error.Timeout;
-        },
-        .fetched => |result| {
-            const status = try result;
-            if (reply_out) |out| out.* = .{ .status = status, .body = writer.buffered() };
-            if (status.class() != .success) {
-                // 4xx is a final verdict rendered before the effect (bad
-                // request / auth / not found): re-sending cannot double-apply.
-                // 5xx may be raised after the device applied the request and
-                // then failed, so it stays ambiguous for non-idempotent
-                // methods: `error.HttpStatus` (not `HttpStatusBeforeEffect`).
-                if (status.class() == .client_error) return error.HttpStatusBeforeEffect;
-                return error.HttpStatus;
-            }
-            return writer.buffered();
-        },
-    }
 }
 
 /// Up to three attempts of `http_timeout` each, one second apart. A request

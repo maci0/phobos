@@ -14,6 +14,7 @@ const net = std.Io.net;
 const Io = std.Io;
 
 const socket_deadline = @import("../util/socket_deadline.zig");
+const connectTcp = @import("../util/bounded.zig").connectTcp;
 const deadline_writer = @import("../util/deadline_writer.zig");
 const tls_transport = @import("../util/tls.zig");
 const turn = @import("../server/turn.zig");
@@ -32,38 +33,6 @@ pub const max_pending = proto.receive_maximum;
 /// Receive storage above this size is released before the next read, so one
 /// large message does not hold its memory for the life of the connection.
 const max_retained_body = 64 * 1024;
-
-/// TCP connect to `host:port` bounded by `deadline`. The connect runs as a
-/// concurrent task raced against the deadline; on expiry it is canceled and
-/// a stream it still produced is closed. `.none` connects unbounded.
-/// Zig 0.17.1 Io.Threaded panics on a non-.none `ConnectOptions.timeout`,
-/// hence the race.
-fn connectTcp(io: Io, deadline: Io.Timeout, host: []const u8, port: u16) !net.Stream {
-    if (deadline == .none) return connectTcpUnbounded(io, host, port);
-    const Outcome = union(enum) { connected: anyerror!net.Stream, expired: Io.Cancelable!void };
-    var outcomes: [2]Outcome = undefined;
-    var select: Io.Select(Outcome) = .init(io, &outcomes);
-    defer while (select.cancel()) |outcome| switch (outcome) {
-        .connected => |result| if (result) |stream| stream.close(io) else |_| {},
-        .expired => {},
-    };
-    try select.concurrent(.connected, connectTcpUnbounded, .{ io, host, port });
-    try select.concurrent(.expired, Io.Timeout.sleep, .{ deadline, io });
-    return switch (try select.await()) {
-        .connected => |result| result,
-        .expired => |result| blk: {
-            try result;
-            break :blk error.ConnectTimeout;
-        },
-    };
-}
-
-fn connectTcpUnbounded(io: Io, host: []const u8, port: u16) !net.Stream {
-    return if (net.IpAddress.parse(host, port)) |ip|
-        ip.connect(io, .{ .mode = .stream })
-    else |_|
-        (try net.HostName.init(host)).connect(io, port, .{ .mode = .stream });
-}
 
 pub const MqttClient = struct {
     gpa: std.mem.Allocator,

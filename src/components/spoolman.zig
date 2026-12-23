@@ -43,6 +43,7 @@
 //! Core.
 
 const std = @import("std");
+const bounded = @import("../util/bounded.zig");
 const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
@@ -957,22 +958,7 @@ fn proxyRequest(
 ) !ProxyResponse {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const Outcome = union(enum) {
-        response: anyerror!ProxyResponse,
-        expired: std.Io.Cancelable!void,
-    };
-    var outcomes: [2]Outcome = undefined;
-    var select: std.Io.Select(Outcome) = .init(io, &outcomes);
-    defer select.cancelDiscard();
-    try select.concurrent(.response, proxyRoundTrip, .{ arena.allocator(), io, method, url, payload, sent });
-    try select.concurrent(.expired, std.Io.sleep, .{ io, timeout, .awake });
-    const response = switch (try select.await()) {
-        .expired => |result| {
-            try result;
-            return error.Timeout;
-        },
-        .response => |result| try result,
-    };
+    const response = try bounded.run(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }, proxyRoundTrip, .{ arena.allocator(), io, method, url, payload, sent });
     var headers: std.json.ObjectMap = .empty;
     var it = response.headers.iterator();
     while (it.next()) |h| try headers.put(out, try out.dupe(u8, h.key_ptr.*), .{ .string = try out.dupe(u8, h.value_ptr.string) });

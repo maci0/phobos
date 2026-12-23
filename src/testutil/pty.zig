@@ -5,6 +5,7 @@
 //! need bounded reads and writes. Init puts the line discipline in raw mode
 //! (no echo, no canonical line buffering) so bytes pass through unchanged.
 const std = @import("std");
+const bounded = @import("../util/bounded.zig");
 
 pub const Pty = struct {
     io: std.Io,
@@ -42,28 +43,16 @@ pub const Pty = struct {
 
     /// Bounded peer write; cancels and joins at `timeout`.
     pub fn writeTimeout(self: *Pty, bytes: []const u8, timeout: std.Io.Timeout) !void {
-        _ = try self.bounded(writeAll, bytes, timeout);
+        _ = try self.race(writeAll, bytes, timeout);
     }
 
     /// Bounded peer read; cancels and joins at `timeout`.
     pub fn readSomeTimeout(self: *Pty, buf: []u8, timeout: std.Io.Timeout) !usize {
-        return self.bounded(readSome, buf, timeout);
+        return self.race(readSome, buf, timeout);
     }
 
-    fn bounded(self: *Pty, comptime operation: anytype, bytes: anytype, timeout: std.Io.Timeout) !usize {
-        const Outcome = union(enum) { done: anyerror!usize, expired: std.Io.Cancelable!void };
-        var outcomes: [2]Outcome = undefined;
-        var select: std.Io.Select(Outcome) = .init(self.io, &outcomes);
-        defer select.cancelDiscard();
-        try select.concurrent(.done, operation, .{ self, bytes });
-        try select.concurrent(.expired, std.Io.Timeout.sleep, .{ timeout, self.io });
-        switch (try select.await()) {
-            .done => |result| return result,
-            .expired => |result| {
-                try result;
-                return error.Timeout;
-            },
-        }
+    fn race(self: *Pty, comptime operation: anytype, bytes: anytype, timeout: std.Io.Timeout) !usize {
+        return bounded.run(self.io, timeout, operation, .{ self, bytes });
     }
 
     fn writeAll(self: *Pty, bytes: []const u8) anyerror!usize {

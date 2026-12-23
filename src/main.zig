@@ -134,6 +134,7 @@ pub const python_float = @import("util/python_float.zig");
 pub const rounding = @import("util/rounding.zig");
 pub const tls = @import("util/tls.zig");
 pub const process = @import("util/process.zig");
+pub const bounded = @import("util/bounded.zig");
 pub const deadline_writer = @import("util/deadline_writer.zig");
 pub const socket_deadline = @import("util/socket_deadline.zig");
 pub const ws_message = @import("util/ws_message.zig");

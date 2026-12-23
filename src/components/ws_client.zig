@@ -12,6 +12,7 @@ const tls_transport = @import("../util/tls.zig");
 
 const WebSocket = std.http.Server.WebSocket;
 const socket_deadline = @import("../util/socket_deadline.zig");
+const connectTcp = @import("../util/bounded.zig").connectTcp;
 pub const Opcode = WebSocket.Opcode;
 
 pub const Message = struct { opcode: Opcode, data: []u8 };
@@ -92,9 +93,6 @@ pub const WsClient = struct {
     /// Heap-allocated (stable address; reader/writer hold pointers into it).
     /// `timeout` covers the whole connect + TLS + upgrade exchange.
     pub fn connectBounded(gpa: std.mem.Allocator, io: Io, timeout: Io.Timeout, host: []const u8, port: u16, path: []const u8, tls_opts: ?tls_transport.Options) !*WsClient {
-        // One deadline covers the TCP connect, TLS, and WS upgrade. The
-        // connect itself races a concurrent task (threaded Io panics on a
-        // non-.none ConnectOptions.timeout, same as mqtt_client.connectTcp).
         const stream = try connectTcp(io, timeout, host, port);
         errdefer stream.close(io);
 
@@ -129,34 +127,6 @@ pub const WsClient = struct {
         self.writer.io = io;
         if (self.tls) |t| tls_transport.rebindIo(t, io);
         return self;
-    }
-
-    fn connectTcp(io: Io, timeout: Io.Timeout, host: []const u8, port: u16) !net.Stream {
-        const connectOnce = struct {
-            fn run(aio: Io, h: []const u8, p: u16) !net.Stream {
-                return if (net.IpAddress.parse(h, p)) |ip|
-                    ip.connect(aio, .{ .mode = .stream })
-                else |_|
-                    (try net.HostName.init(h)).connect(aio, p, .{ .mode = .stream });
-            }
-        }.run;
-        if (timeout == .none) return connectOnce(io, host, port);
-        const Outcome = union(enum) { connected: anyerror!net.Stream, expired: Io.Cancelable!void };
-        var outcomes: [2]Outcome = undefined;
-        var select: Io.Select(Outcome) = .init(io, &outcomes);
-        defer while (select.cancel()) |outcome| switch (outcome) {
-            .connected => |result| if (result) |stream| stream.close(io) else |_| {},
-            .expired => {},
-        };
-        try select.concurrent(.connected, connectOnce, .{ io, host, port });
-        try select.concurrent(.expired, Io.Timeout.sleep, .{ timeout, io });
-        return switch (try select.await()) {
-            .connected => |result| result,
-            .expired => |result| blk: {
-                try result;
-                break :blk error.ConnectTimeout;
-            },
-        };
     }
 
     fn input(self: *WsClient) *Io.Reader {

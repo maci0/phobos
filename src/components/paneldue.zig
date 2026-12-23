@@ -1,6 +1,7 @@
 //! PanelDue serial protocol, command queues and Repetier-compatible responses.
 //! Reference: vendor/moonraker/moonraker/components/paneldue.py.
 const std = @import("std");
+const bounded = @import("../util/bounded.zig");
 
 pub const ParseError = error{InvalidChecksum};
 
@@ -704,19 +705,7 @@ pub const PanelDue = struct {
 
     /// For requests Klippy answers at once.
     fn request(self: *PanelDue, method: []const u8, params: Value, a: Allocator) !Value {
-        const Outcome = union(enum) { result: anyerror!Value, expired: Io.Cancelable!void };
-        var outcomes: [2]Outcome = undefined;
-        var select: Io.Select(Outcome) = .init(self.io.?, &outcomes);
-        defer select.cancelDiscard();
-        try select.concurrent(.result, Klippy.KlippyCtx.requestOffCore, .{ self.klippy.?, method, params, a });
-        try select.concurrent(.expired, Io.sleep, .{ self.io.?, self.request_timeout, .awake });
-        return switch (try select.await()) {
-            .result => |result| try result,
-            .expired => |result| blk: {
-                try result;
-                break :blk error.Timeout;
-            },
-        };
+        return bounded.run(self.io.?, .{ .duration = .{ .raw = self.request_timeout, .clock = .awake } }, Klippy.KlippyCtx.requestOffCore, .{ self.klippy.?, method, params, a });
     }
 
     fn applyConfig(self: *PanelDue, a: Allocator, info: Value, config: Value) !void {
