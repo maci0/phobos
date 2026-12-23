@@ -2220,15 +2220,15 @@ pub fn handleUsb(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocato
 /// `_do_usb_detect`. Returns null when `base` is not a device folder or a
 /// required attribute is missing or malformed. The caller supplies a request arena.
 fn buildUsbDevice(io: std.Io, alloc: std.mem.Allocator, base: []const u8, ids_path: ?[]const u8) !?std.json.Value {
-    const class_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "bDeviceClass" })) orelse return null;
-    const subclass_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "bDeviceSubClass" })) orelse return null;
-    const protocol_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "bDeviceProtocol" })) orelse return null;
-    const devnum_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "devnum" })) orelse return null;
-    const busnum_text = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "busnum" })) orelse return null;
+    const class_text = sysAttr(io, alloc, base, "bDeviceClass") orelse return null;
+    const subclass_text = sysAttr(io, alloc, base, "bDeviceSubClass") orelse return null;
+    const protocol_text = sysAttr(io, alloc, base, "bDeviceProtocol") orelse return null;
+    const devnum_text = sysAttr(io, alloc, base, "devnum") orelse return null;
+    const busnum_text = sysAttr(io, alloc, base, "busnum") orelse return null;
     const devnum = std.fmt.parseInt(i64, devnum_text, 10) catch return null;
     const busnum = std.fmt.parseInt(i64, busnum_text, 10) catch return null;
-    const vid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "idVendor" })) orelse return null);
-    const pid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ base, "idProduct" })) orelse return null);
+    const vid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, base, "idVendor") orelse return null);
+    const pid = try std.ascii.allocLowerString(alloc, sysAttr(io, alloc, base, "idProduct") orelse return null);
 
     const ids: usb_ids.Ids = .{
         .vendor = std.fmt.parseInt(u16, vid, 16) catch return null,
@@ -2287,13 +2287,13 @@ fn sortedEntries(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ![]cons
 
 /// The sysfs attribute `base/name` as a string, else `default` or null.
 fn attrOrDefault(io: std.Io, alloc: std.mem.Allocator, base: []const u8, name: []const u8, default: ?[]const u8) std.json.Value {
-    const p = std.Io.Dir.path.join(alloc, &.{ base, name }) catch return .null;
-    const v = sysAttr(io, alloc, p) orelse default orelse return .null;
+    const v = sysAttr(io, alloc, base, name) orelse default orelse return .null;
     return .{ .string = v };
 }
 
-/// Read a single sysfs attribute (one line), trimmed. null on any error.
-fn sysAttr(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]const u8 {
+/// Read the sysfs attribute `base/name` (one line), trimmed. null on any error.
+fn sysAttr(io: std.Io, alloc: std.mem.Allocator, base: []const u8, name: []const u8) ?[]const u8 {
+    const path = std.Io.Dir.path.join(alloc, &.{ base, name }) catch return null;
     return std.mem.trim(u8, readFile(io, alloc, path) orelse return null, " \t\r\n");
 }
 
@@ -2302,8 +2302,8 @@ fn sysAttr(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]const u8 {
 fn findUsbLocation(io: std.Io, alloc: std.mem.Allocator, device_dir: []const u8) ?[]const u8 {
     var path: []const u8 = Dir.cwd().realPathFileAlloc(io, device_dir, alloc) catch return null;
     while (std.Io.Dir.path.dirname(path)) |parent| : (path = parent) {
-        const devnum = sysAttr(io, alloc, std.Io.Dir.path.join(alloc, &.{ path, "devnum" }) catch return null) orelse continue;
-        const busnum = sysAttr(io, alloc, std.Io.Dir.path.join(alloc, &.{ path, "busnum" }) catch return null) orelse continue;
+        const devnum = sysAttr(io, alloc, path, "devnum") orelse continue;
+        const busnum = sysAttr(io, alloc, path, "busnum") orelse continue;
         const d = std.fmt.parseInt(u32, devnum, 10) catch return null;
         const b = std.fmt.parseInt(u32, busnum, 10) catch return null;
         return alloc.print("{d}:{d}", .{ b, d }) catch null;
@@ -2382,7 +2382,7 @@ fn buildSerialDevice(
     var device_type: []const u8 = "unknown";
     var usb_location: std.json.Value = .null;
     const has_uartclk = if (Dir.cwd().access(io, try std.Io.Dir.path.join(alloc, &.{ tty_dir, "uartclk" }), .{})) true else |_| false;
-    const port = sysAttr(io, alloc, try std.Io.Dir.path.join(alloc, &.{ tty_dir, "port" }));
+    const port = sysAttr(io, alloc, tty_dir, "port");
     if (has_uartclk and port != null) {
         if (std.mem.eql(u8, driver, "serial8250")) {
             const digits = std.mem.cutPrefix(u8, port.?, "0x") orelse port.?;
