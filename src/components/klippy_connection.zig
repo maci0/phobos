@@ -1962,13 +1962,12 @@ test "gcode scripts and responses enter the gcode store like data_store.py" {
     try resp.put(a, "response", .{ .string = "ok" });
     try ctx.emitGcodeResponse(io, .{ .object = resp });
 
-    var out: [4]@import("data_store.zig").GcodeEntry = undefined;
-    const n = store.gcode_ring.copyAll(&out);
-    try std.testing.expectEqual(@as(usize, 2), n);
-    try std.testing.expectEqualStrings("G28", out[0].message);
-    try std.testing.expectEqual(.command, out[0].type);
-    try std.testing.expectEqualStrings("ok", out[1].message);
-    try std.testing.expectEqual(.response, out[1].type);
+    const stored = &store.gcode_ring.entries;
+    try std.testing.expectEqual(@as(usize, 2), stored.len);
+    try std.testing.expectEqualStrings("G28", stored.at(0).message);
+    try std.testing.expectEqual(.command, stored.at(0).type);
+    try std.testing.expectEqualStrings("ok", stored.at(1).message);
+    try std.testing.expectEqual(.response, stored.at(1).type);
 }
 
 test "processStatusUpdate: malformed params return early" {

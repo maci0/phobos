@@ -213,9 +213,9 @@ pub fn handlePrinter(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
                     break :blk try alloc.print("tool{d}", .{tool});
                 } else continue;
                 var data: std.json.ObjectMap = .empty;
-                try data.put(alloc, "actual", if (std.math.isFinite(entry_ptr.temperature)) .{ .float = entry_ptr.temperature } else .null);
+                try data.put(alloc, "actual", if (std.math.isFinite(entry_ptr.last(.temperature))) .{ .float = entry_ptr.last(.temperature) } else .null);
                 try data.put(alloc, "offset", .{ .integer = 0 });
-                try data.put(alloc, "target", if (std.math.isFinite(entry_ptr.target)) .{ .float = entry_ptr.target } else .null);
+                try data.put(alloc, "target", if (std.math.isFinite(entry_ptr.last(.target))) .{ .float = entry_ptr.last(.target) } else .null);
                 try temperatures.put(alloc, name, .{ .object = data });
             }
         }
@@ -341,6 +341,7 @@ pub fn registerOctoPrint(reg: *Registry, ctx: *OctoPrintCtx) !void {
 // --- Tests ---
 
 const testing = std.testing;
+const jv = @import("../json/value.zig");
 
 test "handleVersion returns server/api/text" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -379,10 +380,11 @@ test "OctoPrint reads live connection state and cached heater temperatures" {
     var temps = try @import("data_store.zig").DataStoreCtx.init(testing.allocator);
     defer temps.deinit();
     temps.setIo(io);
-    temps.pushTemp(io, "heater_bed", 30.567, 0, 0, null);
-    temps.pushTemp(io, "extruder", 31.123, 0, 0, null);
-    temps.pushTemp(io, "extruder1", 32, 0, 0, null);
-    temps.pushTemp(io, "temperature_sensor chamber", 25, null, null, null);
+    const status = try jv.parseParams(a,
+        \\{"heater_bed":{"temperature":30.567,"target":0},"extruder":{"temperature":31.123,"target":0},
+        \\ "extruder1":{"temperature":32,"target":0},"temperature_sensor chamber":{"temperature":25}}
+    );
+    try temps.reconcileTemperatures(io, status.object.keys(), &.{}, status.object);
     var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
     var ctx = OctoPrintCtx{ .server_info = &info, .temp_store = &temps };
     const server = try handleServer(&ctx, .null, a);
@@ -542,7 +544,7 @@ test "handlePrinterProfiles reports a heated bed only when Klippy has one" {
     temps.setIo(testing.io);
     var ctx = OctoPrintCtx{ .temp_store = &temps };
     for ([_]bool{ false, true }) |heated| {
-        if (heated) temps.pushTemp(testing.io, "heater_bed", 60, 60, null, null);
+        if (heated) try temps.reconcileTemperatures(testing.io, &.{"heater_bed"}, &.{}, (try jv.parseParams(a, "{\"heater_bed\":{\"temperature\":60}}")).object);
         const r = try handlePrinterProfiles(@ptrCast(&ctx), .null, a);
         const def = r.object.get("profiles").?.object.get("_default").?.object;
         try testing.expectEqual(heated, def.get("heatedBed").?.bool);
@@ -715,7 +717,10 @@ test "fuzz octoprint handlers: arbitrary params never crash, always serializable
             temps.setIo(threaded.io());
             try temps.setTemperatureStoreSize(1);
             const names = [_][]const u8{ "extruder", "extruder1", "extruder_invalid", "heater_bed", "temperature_sensor chamber" };
-            temps.pushTemp(threaded.io(), names[buf[4] % names.len], @floatFromInt(buf[5]), 0, null, null);
+            const name = names[buf[4] % names.len];
+            var status: std.json.ObjectMap = .empty;
+            try status.put(a, name, try jv.parseParams(a, "{\"temperature\":25,\"target\":0}"));
+            try temps.reconcileTemperatures(threaded.io(), &.{name}, &.{}, status);
             ctx.temp_store = &temps;
             _ = ctx.connectionState();
             _ = try handlePrinter(&ctx, .null, a);

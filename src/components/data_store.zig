@@ -99,21 +99,6 @@ pub const GcodeRingBuffer = struct {
         if (self.entries.len == self.entries.buffer.len) self.alloc.free(self.entries.popFront().?.message);
         self.entries.pushBackAssumeCapacity(.{ .message = owned, .time = time, .type = entry_type });
     }
-
-    /// Copy borrowed entries in FIFO order, bounded by the caller's output slice.
-    pub fn copyAll(self: *const GcodeRingBuffer, out_slice: []GcodeEntry) usize {
-        const n = @min(self.entries.len, out_slice.len);
-        for (out_slice[0..n], 0..) |*entry, i| entry.* = self.entries.at(i);
-        return n;
-    }
-
-    /// Copy the newest entries that fit, preserving their chronological order.
-    pub fn copyLast(self: *const GcodeRingBuffer, count: usize, out_slice: []GcodeEntry) usize {
-        const n = @min(count, self.entries.len, out_slice.len);
-        const skip = self.entries.len - n;
-        for (out_slice[0..n], 0..) |*entry, i| entry.* = self.entries.at(skip + i);
-        return n;
-    }
 };
 
 // --- Context ---
@@ -121,44 +106,38 @@ pub const GcodeRingBuffer = struct {
 /// Capacity of each per-field temperature store (about 20 minutes at 1 Hz).
 pub const temp_store_size = 1200;
 
-/// A bounded deque of samples, allocated lazily at its exact configured capacity.
-pub const FieldRing = struct {
-    values: std.Deque(f64) = .empty,
+/// Readings a sensor can report, in response order. Heaters report a target
+/// and power, fans a target and speed, plain sensors only a temperature.
+pub const TempField = enum { temperature, target, power, speed };
 
-    pub fn ensure(self: *FieldRing, alloc: std.mem.Allocator, capacity: usize) !void {
-        if (capacity == 0) return error.InvalidCapacity;
-        if (self.values.buffer.len == capacity) return;
-        const next = try std.Deque(f64).initCapacity(alloc, capacity);
-        self.values.deinit(alloc);
-        self.values = next;
-    }
+/// Newest reading and stored samples of one reported field. NaN stands for
+/// a reading Klippy reports as null.
+pub const Series = struct {
+    last: f64,
+    samples: std.Deque(f64),
 
-    pub fn deinit(self: *FieldRing, alloc: std.mem.Allocator) void {
-        self.values.deinit(alloc);
-        self.* = .{};
-    }
-
-    pub fn push(self: *FieldRing, value: f64) void {
-        if (self.values.buffer.len == 0) return;
-        if (self.values.len == self.values.buffer.len) _ = self.values.popFront();
-        self.values.pushBackAssumeCapacity(value);
-    }
-
-    /// Copy samples chronologically, bounded by the caller's output slice.
-    pub fn snapshot(self: *const FieldRing, out: []f64) usize {
-        const n = @min(out.len, self.values.len);
-        for (out[0..n], 0..) |*value, i| value.* = self.values.at(i);
-        return n;
+    fn sample(self: *Series) void {
+        if (self.samples.len == self.samples.buffer.len) _ = self.samples.popFront();
+        self.samples.pushBackAssumeCapacity(self.last);
     }
 };
 
-/// One tracked sensor/heater. Heaters report target+power, fans report
-/// target+speed, plain sensors report only temperature.
-const temp_fields = .{ "temperature", "target", "power", "speed" };
+pub const SensorStore = struct {
+    /// Null for a field the sensor does not report.
+    series: std.EnumArray(TempField, ?Series) = .initFill(null),
 
-fn reading(obj: std.json.ObjectMap, key: []const u8) ?f64 {
-    const value = obj.get(key) orelse return null;
-    const number: f64 = switch (value) {
+    /// Newest reading, 0 for a field the sensor does not report.
+    pub fn last(self: *const SensorStore, field: TempField) f64 {
+        return if (self.series.get(field)) |series| series.last else 0;
+    }
+
+    fn deinit(self: *SensorStore, alloc: std.mem.Allocator) void {
+        for (&self.series.values) |*slot| if (slot.*) |*series| series.samples.deinit(alloc);
+    }
+};
+
+fn reading(obj: std.json.ObjectMap, field: TempField) ?f64 {
+    const number: f64 = switch (obj.get(@tagName(field)) orelse return null) {
         .null => return std.math.nan(f64),
         .integer => |v| @floatFromInt(v),
         .float => |v| v,
@@ -167,20 +146,20 @@ fn reading(obj: std.json.ObjectMap, key: []const u8) ?f64 {
     return if (std.math.isFinite(number)) round2(number) else null;
 }
 
-pub const SensorStore = struct {
-    temperatures: FieldRing = .{},
-    targets: FieldRing = .{},
-    powers: FieldRing = .{},
-    speeds: FieldRing = .{},
-    has_temperature: bool = false,
-    has_target: bool = false,
-    has_power: bool = false,
-    has_speed: bool = false,
-    temperature: f64 = 0,
-    target: f64 = 0,
-    power: f64 = 0,
-    speed: f64 = 0,
-};
+fn freeSensors(alloc: std.mem.Allocator, sensors: *std.StringHashMapUnmanaged(SensorStore)) void {
+    var it = sensors.iterator();
+    while (it.next()) |entry| {
+        entry.value_ptr.deinit(alloc);
+        alloc.free(entry.key_ptr.*);
+    }
+    sensors.deinit(alloc);
+}
+
+fn freeNames(alloc: std.mem.Allocator, names: *std.StringHashMapUnmanaged(void)) void {
+    var it = names.keyIterator();
+    while (it.next()) |name| alloc.free(name.*);
+    names.deinit(alloc);
+}
 
 pub const DataStoreCtx = struct {
     gcode_ring: GcodeRingBuffer,
@@ -225,113 +204,50 @@ pub const DataStoreCtx = struct {
         defer if (self.io) |io| self.gcode_mutex.unlock(io);
         if (capacity == 0 or capacity == self.gcode_ring.entries.buffer.len) return;
         var next = try GcodeRingBuffer.init(self.gpa, capacity);
-        errdefer next.deinit();
-        const tmp = try self.gpa.alloc(GcodeEntry, self.gcode_ring.entries.len);
-        defer self.gpa.free(tmp);
-        const n = self.gcode_ring.copyLast(capacity, tmp);
-        for (tmp[0..n]) |entry| try next.push(entry.message, entry.time, entry.type);
+        const old = &self.gcode_ring.entries;
+        while (old.popFront()) |entry| {
+            if (old.len < capacity) next.entries.pushBackAssumeCapacity(entry) else self.gpa.free(entry.message);
+        }
         self.gcode_ring.deinit();
         self.gcode_ring = next;
     }
 
-    /// `[data_store] temperature_store_size`. Drops samples already stored.
+    /// `[data_store] temperature_store_size`. Sensors already tracked change
+    /// size, and lose their samples, at the next `reconcileTemperatures`.
     pub fn setTemperatureStoreSize(self: *DataStoreCtx, capacity: usize) !void {
         if (capacity == 0 or capacity > max_store_capacity) return error.InvalidCapacity;
         // See setGcodeStoreSize: config applies before setIo.
         if (self.io) |io| self.temp_mutex.lockUncancelable(io);
         defer if (self.io) |io| self.temp_mutex.unlock(io);
-        if (capacity == self.temp_capacity) return;
-        var it = self.sensors.valueIterator();
-        while (it.next()) |sensor| {
-            sensor.temperatures.deinit(self.gpa);
-            sensor.targets.deinit(self.gpa);
-            sensor.powers.deinit(self.gpa);
-            sensor.speeds.deinit(self.gpa);
-        }
         self.temp_capacity = capacity;
-    }
-
-    fn ensureSensor(self: *DataStoreCtx, sensor: *SensorStore, target: ?f64, power: ?f64, speed: ?f64) !void {
-        try sensor.temperatures.ensure(self.gpa, self.temp_capacity);
-        if (sensor.has_target or target != null) try sensor.targets.ensure(self.gpa, self.temp_capacity);
-        if (sensor.has_power or power != null) try sensor.powers.ensure(self.gpa, self.temp_capacity);
-        if (sensor.has_speed or speed != null) try sensor.speeds.ensure(self.gpa, self.temp_capacity);
     }
 
     pub fn deinit(self: *DataStoreCtx) void {
         self.stopSampler();
         self.gcode_ring.deinit();
-        var it = self.sensors.iterator();
-        while (it.next()) |e| {
-            e.value_ptr.temperatures.deinit(self.gpa);
-            e.value_ptr.targets.deinit(self.gpa);
-            e.value_ptr.powers.deinit(self.gpa);
-            e.value_ptr.speeds.deinit(self.gpa);
-            self.gpa.free(e.key_ptr.*);
-        }
-        self.sensors.deinit(self.gpa);
-        var mit = self.monitors.keyIterator();
-        while (mit.next()) |k| self.gpa.free(k.*);
-        self.monitors.deinit(self.gpa);
+        freeSensors(self.gpa, &self.sensors);
+        freeNames(self.gpa, &self.monitors);
     }
 
-    /// Record a heater monitor name. `server.temperature_store` omits it
-    /// unless the request sets `include_monitors`.
-    pub fn markTempMonitor(self: *DataStoreCtx, io: std.Io, name: []const u8) void {
-        self.temp_mutex.lockUncancelable(io);
-        defer self.temp_mutex.unlock(io);
-        if (self.monitors.contains(name)) return;
-        if (self.monitors.count() >= max_tracked_sensors) return;
-        const key = self.gpa.dupe(u8, name) catch |err| {
-            std.log.warn("temperature monitor '{s}' recording failed: {s}", .{ name, @errorName(err) });
-            return;
-        };
-        self.monitors.put(self.gpa, key, {}) catch |err| {
-            self.gpa.free(key);
-            std.log.warn("temperature monitor '{s}' recording failed: {s}", .{ name, @errorName(err) });
-        };
-    }
-
-    /// Rebuild membership on a successful ready handshake. Move retained
-    /// rings only after all new allocations succeed, preserving old history
-    /// on failure. NaN inside a ring encodes an explicit JSON null.
+    /// Track the sensors Klippy reports after a ready handshake. A field that
+    /// was already tracked keeps its samples. A failure leaves the store as it was.
     pub fn reconcileTemperatures(self: *DataStoreCtx, io: std.Io, names: []const []const u8, monitors: []const []const u8, status: std.json.ObjectMap) !void {
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);
         var next: std.StringHashMapUnmanaged(SensorStore) = .empty;
+        defer freeSensors(self.gpa, &next);
         var hidden: std.StringHashMapUnmanaged(void) = .empty;
-        defer {
-            var it = next.iterator();
-            while (it.next()) |e| {
-                inline for (temp_fields) |field| @field(e.value_ptr.*, field ++ "s").deinit(self.gpa);
-                self.gpa.free(e.key_ptr.*);
-            }
-            next.deinit(self.gpa);
-            var keys = hidden.keyIterator();
-            while (keys.next()) |key| self.gpa.free(key.*);
-            hidden.deinit(self.gpa);
-        }
+        defer freeNames(self.gpa, &hidden);
         for ([_][]const []const u8{ names, monitors }, 0..) |list, index| {
             for (list) |name| {
                 const value = status.get(name) orelse continue;
                 if (value != .object) continue;
                 if (!next.contains(name)) {
                     if (next.count() >= max_tracked_sensors) continue;
-                    var reported = false;
-                    inline for (temp_fields) |field| reported = reported or reading(value.object, field) != null;
-                    if (!reported) continue;
+                    var sensor = try self.newSensor(name, value.object) orelse continue;
+                    errdefer sensor.deinit(self.gpa);
                     try next.ensureUnusedCapacity(self.gpa, 1);
-                    next.putAssumeCapacity(try self.gpa.dupe(u8, name), .{});
-                    const sensor = next.getPtr(name).?;
-                    const prev = self.sensors.getPtr(name);
-                    inline for (temp_fields) |field| {
-                        if (reading(value.object, field)) |v| {
-                            @field(sensor.*, field) = v;
-                            @field(sensor.*, "has_" ++ field) = true;
-                            if (prev == null or @field(prev.?.*, field ++ "s").values.buffer.len != self.temp_capacity)
-                                try @field(sensor.*, field ++ "s").ensure(self.gpa, self.temp_capacity);
-                        }
-                    }
+                    next.putAssumeCapacity(try self.gpa.dupe(u8, name), sensor);
                 }
                 if (index == 1 and !hidden.contains(name)) {
                     try hidden.ensureUnusedCapacity(self.gpa, 1);
@@ -339,75 +255,45 @@ pub const DataStoreCtx = struct {
                 }
             }
         }
+        // Nothing can fail from here on, so retained samples can move.
         var it = next.iterator();
         while (it.next()) |entry| {
-            const sensor = entry.value_ptr;
-            inline for (temp_fields) |field| {
-                if (@field(sensor.*, "has_" ++ field)) {
-                    const ring = &@field(sensor.*, field ++ "s");
-                    if (ring.values.buffer.len == 0) std.mem.swap(FieldRing, ring, &@field(self.sensors.getPtr(entry.key_ptr.*).?.*, field ++ "s"));
-                    ring.push(@field(sensor.*, field));
-                }
+            for (&entry.value_ptr.series.values, 0..) |*slot, i| {
+                const series = if (slot.*) |*series| series else continue;
+                if (series.samples.buffer.len == 0)
+                    std.mem.swap(std.Deque(f64), &series.samples, &self.sensors.getPtr(entry.key_ptr.*).?.series.values[i].?.samples);
+                series.sample();
             }
         }
         std.mem.swap(@TypeOf(next), &next, &self.sensors);
         std.mem.swap(@TypeOf(hidden), &hidden, &self.monitors);
     }
 
-    // Omitted fields retain the previous reading. Only fields in the
-    // current heater subscription are eligible for subsequent updates.
+    /// The fields `obj` reports, or null when it reports none. A field whose
+    /// samples are kept from `self.sensors` gets no buffer.
+    fn newSensor(self: *DataStoreCtx, name: []const u8, obj: std.json.ObjectMap) !?SensorStore {
+        const previous = self.sensors.getPtr(name);
+        var sensor: SensorStore = .{};
+        errdefer sensor.deinit(self.gpa);
+        var reported = false;
+        for (std.enums.values(TempField)) |field| {
+            const value = reading(obj, field) orelse continue;
+            reported = true;
+            const kept = if (previous) |p| if (p.series.get(field)) |series| series.samples.buffer.len == self.temp_capacity else false else false;
+            sensor.series.set(field, .{ .last = value, .samples = if (kept) .empty else try .initCapacity(self.gpa, self.temp_capacity) });
+        }
+        return if (reported) sensor else null;
+    }
+
+    /// Replace the newest readings with those in a status update. Omitted
+    /// fields keep theirs, and fields the sensor did not report at the
+    /// handshake are ignored.
     pub fn cacheReadings(self: *DataStoreCtx, io: std.Io, name: []const u8, obj: std.json.ObjectMap) void {
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);
         const sensor = self.sensors.getPtr(name) orelse return;
-        inline for (temp_fields) |field| {
-            if (@field(sensor.*, "has_" ++ field)) {
-                if (reading(obj, field)) |v| @field(sensor.*, field) = v;
-            }
-        }
-    }
-
-    /// Cache partial status updates, seeding each field with its first sample.
-    pub fn pushTemp(self: *DataStoreCtx, io: std.Io, name: []const u8, temperature: ?f64, target: ?f64, power: ?f64, speed: ?f64) void {
-        self.temp_mutex.lockUncancelable(io);
-        defer self.temp_mutex.unlock(io);
-        if (temperature == null and !self.sensors.contains(name)) return;
-        if (!self.sensors.contains(name) and self.sensors.count() >= max_tracked_sensors) return;
-        const gop = self.sensors.getOrPut(self.gpa, name) catch |err| {
-            std.log.warn("temperature sample for '{s}' could not be tracked: {s}", .{ name, @errorName(err) });
-            return;
-        };
-        if (!gop.found_existing) {
-            const key = self.gpa.dupe(u8, name) catch |err| {
-                _ = self.sensors.remove(name);
-                std.log.warn("temperature sample for '{s}' could not be tracked: {s}", .{ name, @errorName(err) });
-                return;
-            };
-            gop.key_ptr.* = key;
-            gop.value_ptr.* = .{};
-        }
-        const s = gop.value_ptr;
-        self.ensureSensor(s, target, power, speed) catch |err| {
-            std.log.warn("temperature sample for '{s}' failed to initialise sensor state: {s}", .{ name, @errorName(err) });
-            return;
-        };
-        s.has_temperature = true;
-        if (temperature) |t| s.temperature = round2(t);
-        if (s.temperatures.values.len == 0) s.temperatures.push(s.temperature);
-        if (target) |t| {
-            s.target = round2(t);
-            if (!s.has_target) s.targets.push(s.target);
-            s.has_target = true;
-        }
-        if (power) |p| {
-            s.power = round2(p);
-            if (!s.has_power) s.powers.push(s.power);
-            s.has_power = true;
-        }
-        if (speed) |sp| {
-            s.speed = round2(sp);
-            if (!s.has_speed) s.speeds.push(s.speed);
-            s.has_speed = true;
+        for (&sensor.series.values, std.enums.values(TempField)) |*slot, field| {
+            if (slot.*) |*series| series.last = reading(obj, field) orelse series.last;
         }
     }
 
@@ -415,11 +301,8 @@ pub const DataStoreCtx = struct {
         self.temp_mutex.lockUncancelable(io);
         defer self.temp_mutex.unlock(io);
         var it = self.sensors.valueIterator();
-        while (it.next()) |s| {
-            s.temperatures.push(s.temperature);
-            if (s.has_target) s.targets.push(s.target);
-            if (s.has_power) s.powers.push(s.power);
-            if (s.has_speed) s.speeds.push(s.speed);
+        while (it.next()) |sensor| {
+            for (&sensor.series.values) |*slot| if (slot.*) |*series| series.sample();
         }
     }
 
@@ -528,19 +411,19 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
         if (!include_monitors and c.monitors.contains(name)) continue;
         const s = c.sensors.getPtr(name).?;
         var obj: std.json.ObjectMap = .empty;
-        if (s.has_temperature) try putRing(alloc, &obj, "temperatures", &s.temperatures);
-        if (s.has_target) try putRing(alloc, &obj, "targets", &s.targets);
-        if (s.has_power) try putRing(alloc, &obj, "powers", &s.powers);
-        if (s.has_speed) try putRing(alloc, &obj, "speeds", &s.speeds);
+        inline for (comptime std.enums.values(TempField)) |field| {
+            if (s.series.get(field)) |series| {
+                var samples = try std.json.Array.initCapacity(alloc, series.samples.len);
+                for (0..series.samples.len) |i| {
+                    const value = series.samples.at(i);
+                    samples.appendAssumeCapacity(if (std.math.isNan(value)) .null else .{ .float = value });
+                }
+                try obj.put(alloc, @tagName(field) ++ "s", .{ .array = samples });
+            }
+        }
         try result.put(alloc, try alloc.dupe(u8, name), .{ .object = obj });
     }
     return .{ .object = result };
-}
-
-fn putRing(alloc: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, ring: *const FieldRing) !void {
-    var arr = try std.json.Array.initCapacity(alloc, ring.values.len);
-    for (0..ring.values.len) |i| arr.appendAssumeCapacity(if (std.math.isNan(ring.values.at(i))) .null else .{ .float = ring.values.at(i) });
-    try obj.put(alloc, key, .{ .array = arr });
 }
 
 // --- Registration ---
@@ -566,170 +449,83 @@ const testing = std.testing;
 
 // --- Ring buffer unit tests ---
 
-test "GcodeRingBuffer: empty ring returns no entries" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ring = try GcodeRingBuffer.init(arena.allocator(), 5);
-    defer ring.deinit();
-
-    var out: [5]GcodeEntry = undefined;
-    try testing.expectEqual(@as(usize, 0), ring.copyAll(&out));
-    try testing.expectEqual(@as(usize, 0), ring.copyLast(3, &out));
+test "GcodeRingBuffer rejects a capacity outside its bounds" {
+    try testing.expectError(error.InvalidCapacity, GcodeRingBuffer.init(testing.allocator, 0));
+    try testing.expectError(error.InvalidCapacity, GcodeRingBuffer.init(testing.allocator, max_store_capacity + 1));
 }
 
-test "GcodeRingBuffer rejects zero capacity and bounds a short output slice" {
-    const alloc = testing.allocator;
-    try testing.expectError(error.InvalidCapacity, GcodeRingBuffer.init(alloc, 0));
-    var ring = try GcodeRingBuffer.init(alloc, 3);
-    defer ring.deinit();
-    try ring.push("first", 1, .command);
-    try ring.push("second", 2, .response);
-    var out: [1]GcodeEntry = undefined;
-    try testing.expectEqual(@as(usize, 1), ring.copyLast(2, &out));
-    try testing.expectEqualStrings("second", out[0].message);
-}
-
-test "bounded stores preserve ownership across allocation failures" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
-        fn run(alloc: std.mem.Allocator) !void {
-            var ring = try GcodeRingBuffer.init(alloc, 3);
-            defer ring.deinit();
-            for (0..9) |i| try ring.push("entry", @floatFromInt(i), .response);
-            var entries: [3]GcodeEntry = undefined;
-            try testing.expectEqual(@as(usize, 3), ring.copyAll(&entries));
-            try testing.expectEqual(@as(f64, 6), entries[0].time);
-            try testing.expectEqual(@as(f64, 8), entries[2].time);
-            var field: FieldRing = .{};
-            defer field.deinit(alloc);
-            try field.ensure(alloc, 3);
-            for ([_]f64{ 1, 2, 3, 4, 5 }) |value| field.push(value);
-            var samples: [3]f64 = undefined;
-            try testing.expectEqual(@as(usize, 3), field.snapshot(&samples));
-            try testing.expectEqualSlices(f64, &.{ 3, 4, 5 }, &samples);
-            try field.ensure(alloc, 1200);
-            try testing.expectEqual(@as(usize, 1200), field.values.buffer.len);
-            try testing.expectEqual(@as(usize, 0), field.snapshot(&samples));
-        }
-    }.run, .{});
-}
-
-test "fuzz bounded sample deque returns the newest window in order" {
+test "fuzz GcodeRingBuffer: keeps the newest entries in order, also after a resize" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
-            var bytes: [64]u8 = undefined;
-            smith.bytesWithHash(&bytes, 0);
-            const capacity = smith.valueRangeAtMostWithHash(u8, 1, 32, 1);
-            var field: FieldRing = .{};
-            defer field.deinit(testing.allocator);
-            try field.ensure(testing.allocator, capacity);
-            for (bytes) |byte| field.push(@floatFromInt(byte));
-            var samples: [32]f64 = undefined;
-            const count = field.snapshot(&samples);
-            try testing.expectEqual(capacity, count);
-            for (bytes[bytes.len - count ..], samples[0..count]) |byte, sample|
-                try testing.expectEqual(@as(f64, @floatFromInt(byte)), sample);
-            try testing.expectEqual(@as(usize, 1), field.snapshot(samples[0..1]));
+            var ctx = try DataStoreCtx.init(testing.allocator);
+            defer ctx.deinit();
+            const capacity = smith.valueRangeAtMostWithHash(u8, 1, 8, 0);
+            try ctx.setGcodeStoreSize(capacity);
+            const pushes = smith.valueRangeAtMostWithHash(u8, 0, 20, 1);
+            var buf: [8]u8 = undefined;
+            for (0..pushes) |i| {
+                const message = try std.mem.print(&buf, "line {d}", .{i});
+                if (i % 2 == 0) try ctx.pushGcodeResponse(message, @floatFromInt(i)) else try ctx.pushGcodeCommand(message, @floatFromInt(i));
+            }
+            const resized = smith.valueRangeAtMostWithHash(u8, 1, 8, 2);
+            try ctx.setGcodeStoreSize(resized);
+            const entries = &ctx.gcode_ring.entries;
+            try testing.expectEqual(resized, entries.buffer.len);
+            try testing.expectEqual(@min(pushes, capacity, resized), entries.len);
+            for (0..entries.len) |i| {
+                const n = pushes - entries.len + i;
+                const entry = entries.at(i);
+                try testing.expectEqualStrings(try std.mem.print(&buf, "line {d}", .{n}), entry.message);
+                try testing.expectEqual(@as(f64, @floatFromInt(n)), entry.time);
+                try testing.expectEqual(if (n % 2 == 0) GcodeEntryType.response else .command, entry.type);
+            }
         }
     }.run, .{});
 }
 
-test "GcodeRingBuffer: push and retrieve all" {
+test "bounded stores stay whole when an allocation fails" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var ring = try GcodeRingBuffer.init(arena.allocator(), 5);
-    defer ring.deinit();
-
-    try ring.push("a", 1.0, .response);
-    try ring.push("b", 2.0, .command);
-    try ring.push("c", 3.0, .response);
-
-    var out: [5]GcodeEntry = undefined;
-    const n = ring.copyAll(&out);
-    try testing.expectEqual(@as(usize, 3), n);
-    try testing.expectEqualStrings("a", out[0].message);
-    try testing.expectEqualStrings("b", out[1].message);
-    try testing.expectEqualStrings("c", out[2].message);
-    try testing.expectEqual(GcodeEntryType.response, out[0].type);
-    try testing.expectEqual(GcodeEntryType.command, out[1].type);
-}
-
-test "GcodeRingBuffer: bounded eviction evicts oldest" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ring = try GcodeRingBuffer.init(arena.allocator(), 3);
-    defer ring.deinit();
-
-    try ring.push("a", 1.0, .response);
-    try ring.push("b", 2.0, .response);
-    try ring.push("c", 3.0, .response);
-    // Ring is full; next push evicts "a"
-    try ring.push("d", 4.0, .response);
-
-    var out: [4]GcodeEntry = undefined;
-    const n = ring.copyAll(&out);
-    try testing.expectEqual(@as(usize, 3), n);
-    try testing.expectEqualStrings("b", out[0].message);
-    try testing.expectEqualStrings("c", out[1].message);
-    try testing.expectEqualStrings("d", out[2].message);
-}
-
-test "GcodeRingBuffer: evicts multiple times correctly" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ring = try GcodeRingBuffer.init(arena.allocator(), 3);
-    defer ring.deinit();
-
-    try ring.push("a", 1.0, .response);
-    try ring.push("b", 2.0, .response);
-    try ring.push("c", 3.0, .response);
-    try ring.push("d", 4.0, .response);
-    try ring.push("e", 5.0, .response);
-    try ring.push("f", 6.0, .response);
-
-    var out: [3]GcodeEntry = undefined;
-    const n = ring.copyAll(&out);
-    try testing.expectEqual(@as(usize, 3), n);
-    try testing.expectEqualStrings("d", out[0].message);
-    try testing.expectEqualStrings("e", out[1].message);
-    try testing.expectEqualStrings("f", out[2].message);
-}
-
-test "GcodeRingBuffer: copyLast(N) returns last N entries" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ring = try GcodeRingBuffer.init(arena.allocator(), 10);
-    defer ring.deinit();
-
-    try ring.push("a", 1.0, .response);
-    try ring.push("b", 2.0, .response);
-    try ring.push("c", 3.0, .response);
-    try ring.push("d", 4.0, .response);
-    try ring.push("e", 5.0, .response);
-
-    var out: [10]GcodeEntry = undefined;
-    const n = ring.copyLast(2, &out);
-    try testing.expectEqual(@as(usize, 2), n);
-    try testing.expectEqualStrings("d", out[0].message);
-    try testing.expectEqualStrings("e", out[1].message);
-}
-
-test "GcodeRingBuffer: copyLast count > actual returns all" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ring = try GcodeRingBuffer.init(arena.allocator(), 10);
-    defer ring.deinit();
-
-    try ring.push("x", 1.0, .response);
-
-    var out: [10]GcodeEntry = undefined;
-    const n = ring.copyLast(100, &out);
-    try testing.expectEqual(@as(usize, 1), n);
-    try testing.expectEqualStrings("x", out[0].message);
+    const first = try mkParams(arena.allocator(), "{\"bed\":{\"temperature\":1,\"target\":2},\"fan\":{\"temperature\":3}}");
+    const second = try mkParams(arena.allocator(), "{\"bed\":{\"temperature\":4,\"power\":1},\"new\":{\"temperature\":5}}");
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator, before: std.json.ObjectMap, after: std.json.ObjectMap) !void {
+            var ctx = try DataStoreCtx.init(alloc);
+            defer ctx.deinit();
+            ctx.setIo(testing.io);
+            try ctx.setTemperatureStoreSize(3);
+            for (0..3) |i| try ctx.pushGcodeResponse("entry", @floatFromInt(i));
+            try ctx.setGcodeStoreSize(2);
+            try testing.expectEqual(@as(f64, 1), ctx.gcode_ring.entries.at(0).time);
+            try ctx.reconcileTemperatures(testing.io, &.{ "bed", "fan" }, &.{"fan"}, before);
+            ctx.reconcileTemperatures(testing.io, &.{ "bed", "new" }, &.{"new"}, after) catch |err| {
+                try testing.expectEqual(@as(f64, 2), ctx.sensors.get("bed").?.last(.target));
+                try testing.expectEqual(@as(usize, 1), ctx.sensors.get("bed").?.series.get(.temperature).?.samples.len);
+                try testing.expect(ctx.monitors.contains("fan"));
+                return err;
+            };
+            try testing.expectEqual(@as(usize, 2), ctx.sensors.get("bed").?.series.get(.temperature).?.samples.len);
+            try testing.expect(ctx.monitors.contains("new") and !ctx.sensors.contains("fan"));
+        }
+    }.run, .{ first.object, second.object });
 }
 
 // --- Handler tests ---
 
 const mkParams = jv.parseParams;
+
+/// Track the sensors in the JSON object `status`, hiding those in `monitors`.
+fn track(ctx: *DataStoreCtx, monitors: []const []const u8, status: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, status, .{});
+    defer parsed.deinit();
+    try ctx.reconcileTemperatures(testing.io, parsed.value.object.keys(), monitors, parsed.value.object);
+}
+
+fn cache(ctx: *DataStoreCtx, name: []const u8, update: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, update, .{});
+    defer parsed.deinit();
+    ctx.cacheReadings(testing.io, name, parsed.value.object);
+}
 
 test "handleGcodeStore: empty store returns empty array" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -892,9 +688,9 @@ test "handleTempStore: include_monitors param accepted without error" {
     var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
     ctx.setIo(std.testing.io);
-    ctx.markTempMonitor(std.testing.io, "temperature_fan exhaust");
-    ctx.pushTemp(std.testing.io, "temperature_fan exhaust", 40.0, null, null, null);
-    ctx.pushTemp(std.testing.io, "heater_bed", 60.0, 60.0, 0.5, null);
+    try track(&ctx, &.{"temperature_fan exhaust"},
+        \\{"temperature_fan exhaust":{"temperature":40},"heater_bed":{"temperature":60,"target":60,"power":0.5}}
+    );
 
     // Default and explicit false hide monitors but keep plain sensors;
     // only include_monitors=true reveals them. Asserting just ".object"
@@ -921,9 +717,9 @@ test "handleTempStore: sensor keys serialize sorted for byte-for-byte replay (DS
     defer ctx.deinit();
     ctx.setIo(std.testing.io);
     // Insert in reverse-sorted order; serialized keys must still be sorted.
-    ctx.pushTemp(std.testing.io, "z-extruder", 200.0, null, null, null);
-    ctx.pushTemp(std.testing.io, "a-bed", 60.0, null, null, null);
-    ctx.pushTemp(std.testing.io, "m-chamber", 40.0, null, null, null);
+    try track(&ctx, &.{},
+        \\{"z-extruder":{"temperature":200},"a-bed":{"temperature":60},"m-chamber":{"temperature":40}}
+    );
     const result = try handleTempStore(@ptrCast(&ctx), .null, a);
     const keys = result.object.keys();
     try testing.expectEqual(@as(usize, 3), keys.len);
@@ -969,36 +765,6 @@ test "registerDataStore: wires routes and JSON-RPC methods" {
 
 // --- Fuzz tests ---
 
-test "fuzz GcodeRingBuffer: arbitrary push/copyAll/copyLast never crash" {
-    try testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var arena = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-
-            var buf: [32]u8 = undefined;
-            smith.bytesWithHash(&buf, 0);
-
-            const cap = 1 + (@as(usize, buf[0]) % 8);
-            var ring = GcodeRingBuffer.init(a, cap) catch return;
-            defer ring.deinit();
-
-            const n_ops = @as(usize, buf[1]) % 20;
-            for (0..n_ops) |i| {
-                const msg_choices = [_][]const u8{ "ok", "G28", "M104 S200", "", "echo:busy" };
-                const msg = msg_choices[buf[i % buf.len] % msg_choices.len];
-                const t: f64 = @floatFromInt(i);
-                const et: GcodeEntryType = if (buf[i % buf.len] & 1 == 0) .response else .command;
-                ring.push(msg, t, et) catch {};
-            }
-
-            var out: [16]GcodeEntry = undefined;
-            _ = ring.copyAll(&out);
-            _ = ring.copyLast(3, &out);
-        }
-    }.run, .{});
-}
-
 test "fuzz handleGcodeStore: arbitrary params never crash" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -1035,91 +801,54 @@ test "fuzz handleGcodeStore: arbitrary params never crash" {
     }.run, .{});
 }
 
-test "setTemperatureStoreSize: keeps only the newest samples" {
+test "temperature updates replace the reading, the sampler stores it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    var ctx = try DataStoreCtx.init(a);
-    defer ctx.deinit();
-    ctx.setIo(io);
-    try ctx.setTemperatureStoreSize(2);
-    ctx.pushTemp(io, "heater_bed", 10.0, null, null, null);
-    ctx.pushTemp(io, "heater_bed", 11.0, null, null, null);
-    ctx.sampleTemperatures(io);
-    ctx.pushTemp(io, "heater_bed", 12.0, null, null, null);
-    ctx.sampleTemperatures(io);
-    const result = try handleTempStore(@ptrCast(&ctx), .null, a);
-    const temps = result.object.get("heater_bed").?.object.get("temperatures").?.array;
-    try testing.expectEqual(@as(usize, 2), temps.items.len);
-    try testing.expectEqual(@as(f64, 11.0), temps.items[0].float);
-    try testing.expectEqual(@as(f64, 12.0), temps.items[1].float);
-}
-
-test "temperature updates cache readings without appending another sample" {
-    var req_arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer req_arena.deinit();
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
     var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
-    ctx.setIo(io);
-    ctx.pushTemp(io, "extruder", 30, 0, 0, null);
-    ctx.pushTemp(io, "extruder", 31.234, null, null, null);
-    const result = try handleTempStore(&ctx, .null, req_arena.allocator());
-    const heater = result.object.get("extruder").?.object;
-    try testing.expectEqual(@as(usize, 1), heater.get("temperatures").?.array.items.len);
-    try testing.expectEqual(@as(usize, 1), heater.get("targets").?.array.items.len);
-    ctx.pushTemp(io, "extruder", null, 20, 0.1234, null);
-    ctx.sampleTemperatures(io);
-    ctx.sampleTemperatures(io);
-    const sampled = (try handleTempStore(&ctx, .null, req_arena.allocator())).object.get("extruder").?.object;
-    try testing.expectEqual(@as(usize, 3), sampled.get("temperatures").?.array.items.len);
-    try testing.expectEqual(@as(f64, 31.23), sampled.get("temperatures").?.array.items[2].float);
-    try testing.expectEqual(@as(f64, 20), sampled.get("targets").?.array.items[2].float);
-    try testing.expectEqual(@as(f64, 0.12), sampled.get("powers").?.array.items[2].float);
-    try testing.expect(ctx.sampler_thread == null);
+    ctx.setIo(testing.io);
+    try ctx.setTemperatureStoreSize(3);
+    try track(&ctx, &.{},
+        \\{"extruder":{"temperature":30,"target":0,"power":0},"plain":{"temperature":25,"humidity":4}}
+    );
+    try cache(&ctx, "extruder", "{\"temperature\":31.234}");
+    try cache(&ctx, "extruder", "{\"target\":20,\"power\":0.1234,\"speed\":1}");
+    try cache(&ctx, "unknown", "{\"temperature\":1}");
+    for (0..3) |_| ctx.sampleTemperatures(testing.io);
+    const store = (try handleTempStore(&ctx, .null, arena.allocator())).object;
+    try testing.expectEqualStrings(
+        \\{"extruder":{"temperatures":[31.23,31.23,31.23],"targets":[20,20,20],"powers":[0.12,0.12,0.12]},"plain":{"temperatures":[25,25,25]}}
+    , try std.json.Stringify.valueAlloc(arena.allocator(), std.json.Value{ .object = store }, .{}));
+    // Readings JSON cannot represent, or of another type, are not stored.
+    try cache(&ctx, "extruder", "{\"temperature\":1e999,\"target\":\"hot\",\"power\":1e308}");
+    const extruder = ctx.sensors.get("extruder").?;
+    try testing.expectEqual(@as(f64, 31.23), extruder.last(.temperature));
+    try testing.expectEqual(@as(f64, 20), extruder.last(.target));
+    try testing.expectEqual(@as(f64, 1e308), extruder.last(.power));
+    try testing.expectEqual(@as(f64, 0), extruder.last(.speed));
 }
 
 test "plain temperature sensors allocate only their reported field" {
     var tracked = testing.FailingAllocator.init(testing.allocator, .{});
     var ctx = try DataStoreCtx.init(tracked.allocator());
     defer ctx.deinit();
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    ctx.setIo(io);
+    ctx.setIo(testing.io);
     const before = tracked.allocated_bytes;
-    ctx.pushTemp(io, "plain", 25, null, null, null);
-    const allocated = tracked.allocated_bytes - before;
-    try testing.expect(allocated < 2 * temp_store_size * @sizeOf(f64));
-    ctx.sampleTemperatures(io);
-    ctx.pushTemp(io, "plain", null, 40, null, null);
-    ctx.sampleTemperatures(io);
-    var req_arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer req_arena.deinit();
-    const response = try handleTempStore(&ctx, .null, req_arena.allocator());
-    const sensor = response.object.get("plain").?.object;
-    try testing.expectEqual(@as(usize, 3), sensor.get("temperatures").?.array.items.len);
-    try testing.expectEqual(@as(usize, 2), sensor.get("targets").?.array.items.len);
-    try testing.expectEqual(@as(f64, 40), sensor.get("targets").?.array.items[1].float);
-    try testing.expect(sensor.get("powers") == null and sensor.get("speeds") == null);
+    try track(&ctx, &.{}, "{\"plain\":{\"temperature\":25}}");
+    try testing.expect(tracked.allocated_bytes - before < 2 * temp_store_size * @sizeOf(f64));
 }
 
 test "temperature response retains less than two full JSON windows" {
     var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    ctx.setIo(io);
-    ctx.pushTemp(io, "plain", 0, null, null, null);
+    ctx.setIo(testing.io);
+    try track(&ctx, &.{}, "{\"plain\":{\"temperature\":0}}");
+    var update: std.json.ObjectMap = .empty;
+    defer update.deinit(testing.allocator);
     for (1..temp_store_size + 50) |value| {
-        ctx.pushTemp(io, "plain", @floatFromInt(value), null, null, null);
-        ctx.sampleTemperatures(io);
+        try update.put(testing.allocator, "temperature", .{ .integer = @intCast(value) });
+        ctx.cacheReadings(testing.io, "plain", update);
+        ctx.sampleTemperatures(testing.io);
     }
     var tracked = testing.FailingAllocator.init(testing.allocator, .{});
     var req_arena = std.heap.ArenaAllocator.init(tracked.allocator());
@@ -1133,108 +862,33 @@ test "temperature response retains less than two full JSON windows" {
     try testing.expect(retained < 2 * temp_store_size * @sizeOf(std.json.Value));
 }
 
-test "temperature store: buffers heater and sensor at sampler cadence" {
+test "temperature store bounds tracked sensor and monitor names" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var ctx = try DataStoreCtx.init(a);
-    defer ctx.deinit();
-    ctx.setIo(io);
-
-    ctx.pushTemp(io, "heater_bed", 30.0, 60.0, 0.5, null);
-    ctx.pushTemp(io, "heater_bed", 31.0, 60.0, 0.6, null);
-    ctx.pushTemp(io, "heater_bed", 32.0, 60.0, 0.7, null);
-    ctx.sampleTemperatures(io);
-    // Plain sensor: temperature only.
-    ctx.pushTemp(io, "temperature_sensor chamber", 25.0, null, null, null);
-
-    const r = try handleTempStore(@ptrCast(&ctx), .null, a);
-    const obj = r.object;
-    const bed = obj.get("heater_bed").?.object;
-    try testing.expectEqual(@as(usize, 2), bed.get("temperatures").?.array.items.len);
-    try testing.expectEqual(@as(f64, 30.0), bed.get("temperatures").?.array.items[0].float);
-    try testing.expectEqual(@as(f64, 32.0), bed.get("temperatures").?.array.items[1].float);
-    try testing.expect(bed.get("targets") != null);
-    try testing.expect(bed.get("powers") != null);
-    try testing.expect(bed.get("speeds") == null); // heater has no speed
-    const cham = obj.get("temperature_sensor chamber").?.object;
-    try testing.expectEqual(@as(usize, 1), cham.get("temperatures").?.array.items.len);
-    try testing.expect(cham.get("targets") == null); // plain sensor: temperature only
-
-    ctx.markTempMonitor(io, "temperature_fan exhaust");
-    ctx.pushTemp(io, "temperature_fan exhaust", 40.0, null, null, null);
-    const hidden = try handleTempStore(@ptrCast(&ctx), .null, a);
-    try testing.expect(hidden.object.get("temperature_fan exhaust") == null);
-    // Non-finite / huge readings must not enter the store as inf/NaN:
-    // JSON cannot represent them and `* 100` would overflow to inf.
-    ctx.pushTemp(io, "heater_bed", std.math.nan(f64), std.math.inf(f64), 1e308, null);
-    const held = ctx.sensors.get("heater_bed").?;
-    try testing.expect(std.math.isFinite(held.temperature));
-    try testing.expect(std.math.isFinite(held.target));
-    try testing.expectEqual(@as(f64, 1e308), held.power);
-    const shown_params = try mkParams(a, "{\"include_monitors\":true}");
-    const shown = try handleTempStore(@ptrCast(&ctx), shown_params, a);
-    try testing.expect(shown.object.get("temperature_fan exhaust") != null);
-}
-
-test "temperature store bounds tracked sensor and monitor names" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
     var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
-    ctx.setIo(io);
-    var buf: [32]u8 = undefined;
-    for (0..max_tracked_sensors + 32) |i| {
-        const name = try std.mem.print(&buf, "sensor {d}", .{i});
-        ctx.pushTemp(io, name, 25.0, null, null, null);
-        ctx.markTempMonitor(io, name);
-    }
+    const reported = try mkParams(a, "{\"temperature\":25}");
+    var status: std.json.ObjectMap = .empty;
+    for (0..max_tracked_sensors + 32) |i| try status.put(a, try a.print("sensor {d}", .{i}), reported);
+    try ctx.setTemperatureStoreSize(1);
+    try ctx.reconcileTemperatures(testing.io, status.keys(), status.keys(), status);
     try testing.expectEqual(max_tracked_sensors, ctx.sensors.count());
     try testing.expectEqual(max_tracked_sensors, ctx.monitors.count());
-    // Existing names still update at the bound.
-    ctx.pushTemp(io, "sensor 0", 26.0, null, null, null);
-    try testing.expectEqual(@as(f64, 26.0), ctx.sensors.get("sensor 0").?.temperature);
+    try cache(&ctx, "sensor 0", "{\"temperature\":26}");
+    try testing.expectEqual(@as(f64, 26), ctx.sensors.get("sensor 0").?.last(.temperature));
 }
 
-test "fuzz temperature sampling: bounded rings retain cached fields" {
-    try testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-            defer threaded.deinit();
-            const io = threaded.io();
-            var ctx = try DataStoreCtx.init(testing.allocator);
-            defer ctx.deinit();
-            const capacity = smith.valueRangeAtMostWithHash(u8, 1, 8, 0);
-            ctx.setIo(io);
-            try ctx.setTemperatureStoreSize(capacity);
-            ctx.pushTemp(io, "sensor", 25, 0, 0, null);
-            const ticks = smith.valueRangeAtMostWithHash(u8, 0, 20, 1);
-            for (0..ticks) |i| {
-                ctx.pushTemp(io, "sensor", null, @floatFromInt(i), null, null);
-                ctx.sampleTemperatures(io);
-            }
-            const s = ctx.sensors.get("sensor").?;
-            try testing.expectEqual(@min(@as(usize, ticks) + 1, capacity), s.temperatures.values.len);
-            try testing.expectEqual(s.temperatures.values.len, s.targets.values.len);
-            try testing.expectEqual(s.temperatures.values.len, s.powers.values.len);
-            try testing.expectEqual(@as(usize, 0), s.speeds.values.buffer.len);
-            try testing.expect(ctx.sampler_thread == null);
-            // io was set above, so startSampler spawns; stop it again so
-            // deinit stays clean and the fuzz context owns no live thread.
-            try ctx.startSampler();
-            try testing.expect(ctx.sampler_thread != null);
-            ctx.stopSampler();
-            try testing.expect(ctx.sampler_thread == null);
-            var fresh = try DataStoreCtx.init(testing.allocator);
-            defer fresh.deinit();
-            try testing.expectError(error.IoNotSet, fresh.startSampler());
-        }
-    }.run, .{});
+test "sampler starts once an io is set and stops on request" {
+    var ctx = try DataStoreCtx.init(testing.allocator);
+    defer ctx.deinit();
+    try testing.expectError(error.IoNotSet, ctx.startSampler());
+    ctx.setIo(testing.io);
+    try ctx.startSampler();
+    try ctx.startSampler();
+    try testing.expect(ctx.sampler_thread != null);
+    ctx.stopSampler();
+    try testing.expect(ctx.sampler_thread == null);
 }
 
 test "fuzz handleTempStore: arbitrary params never crash" {
@@ -1287,9 +941,7 @@ test "temperature reconciliation retains shared fields and records null" {
     var ctx = try DataStoreCtx.init(testing.allocator);
     defer ctx.deinit();
     ctx.setIo(io);
-    ctx.pushTemp(io, "old", 22, null, null, null);
-    ctx.pushTemp(io, "bed", 25, 50, null, null);
-    ctx.markTempMonitor(io, "bed");
+    try track(&ctx, &.{"bed"}, "{\"old\":{\"temperature\":22},\"bed\":{\"temperature\":25,\"target\":50}}");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1304,9 +956,14 @@ test "temperature reconciliation retains shared fields and records null" {
     try testing.expectEqual(@as(usize, 3), temps.len);
     try testing.expectEqual(@as(f64, 25), temps[0].float);
     try testing.expect(temps[1] == .null and temps[2] == .null);
+    // A new size drops the samples.
+    try ctx.setTemperatureStoreSize(2);
+    try ctx.reconcileTemperatures(io, &.{"bed"}, &.{}, status.object);
+    try testing.expectEqual(@as(usize, 1), ctx.sensors.get("bed").?.series.get(.temperature).?.samples.len);
     try ctx.reconcileTemperatures(io, &.{}, &.{}, .empty);
     try testing.expectEqual(@as(usize, 0), ctx.sensors.count());
 }
+
 test "fuzz reconcile temperature snapshots and cache partial updates" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
