@@ -146,9 +146,6 @@ pub const Timelapse = struct {
     blocked: [@typeInfo(Settings).@"struct".field_names.len]bool = @splat(false),
     frame_path: [:0]const u8 = "",
     output_path: [:0]const u8 = "",
-    // Bare name resolves via PATH (default exec search); `configure`
-    // falls back to well-known install locations only when `ffmpeg`
-    // is not resolvable on PATH.
     ffmpeg: []const u8 = "ffmpeg",
     ffmpeg_owned: bool = false,
     render_timeout: f64 = 3600,
@@ -202,33 +199,13 @@ pub const Timelapse = struct {
         if (std.mem.find(u8, s.snapshoturl, "://") == null)
             s.snapshoturl = try a.print("http://localhost{s}{s}", .{ if (std.mem.startsWith(u8, s.snapshoturl, "/")) "" else "/", s.snapshoturl });
         try validate(s);
-        // configure can re-run (config reload / tests): free the previous
-        // owned dupe before replacing it, else each call leaks one path.
-        const ffmpeg_owned = try self.gpa.dupe(u8, cfg.get("timelapse", "ffmpeg_binary_path") orelse blk: {
-            // No configured path: prefer PATH-resolved bare `ffmpeg`
-            // (honours a custom PATH prefix, e.g. /usr/local/bin).
-            // Only when PATH lookup fails fall back to well-known
-            // locations — the chroot case with a stripped PATH, as in
-            // machine.zig's ip fallback. Probing /usr/bin first would
-            // silently shadow a PATH ffmpeg on split-usr hosts where
-            // /usr/bin holds a stale/system build.
-            // Zig 0.17 has no find-in-PATH helper; std.process.run
-            // resolves bare names via the Threaded default_PATH
-            // (/usr/local/bin:/bin:/usr/bin) when environ PATH is
-            // empty. Probe in that order so a PATH ffmpeg wins over
-            // a stale /usr/bin one; only then fall back further.
-            const path_candidates = [_][]const u8{ "/usr/local/bin/ffmpeg", "/bin/ffmpeg", "/usr/bin/ffmpeg" };
-            for (path_candidates) |candidate| {
-                Io.Dir.cwd().access(self.io, candidate, .{}) catch continue;
-                break :blk self.ffmpeg;
-            }
-            const fallbacks = [_][]const u8{ "/usr/sbin/ffmpeg", "/sbin/ffmpeg" };
-            for (fallbacks) |candidate| {
-                Io.Dir.cwd().access(self.io, candidate, .{}) catch continue;
-                break :blk candidate;
-            }
-            break :blk self.ffmpeg;
-        });
+        const configured = cfg.get("timelapse", "ffmpeg_binary_path") orelse "ffmpeg";
+        const bare = std.mem.eql(u8, configured, "ffmpeg");
+        const located = if (bare) findFfmpeg(self.io) else configured;
+        // The bare name honors a custom PATH, so an absolute path replaces it
+        // only for a binary outside the default PATH.
+        const outside_path = bare and located != null and std.mem.find(u8, located.?, "/sbin/") != null;
+        const ffmpeg_owned = try self.gpa.dupe(u8, if (outside_path) located.? else configured);
         if (self.ffmpeg_owned) self.gpa.free(self.ffmpeg);
         self.ffmpeg = ffmpeg_owned;
         self.ffmpeg_owned = true;
@@ -262,9 +239,8 @@ pub const Timelapse = struct {
             self.output_path = "";
         }
         if (std.mem.eql(u8, self.frame_path, self.output_path)) return error.InvalidConfig;
-        Io.Dir.cwd().access(self.io, self.ffmpeg, .{}) catch {
-            s.autorender = false;
-        };
+        const installed = if (located) |path| if (Io.Dir.cwd().access(self.io, path, .{})) true else |_| false else false;
+        if (!installed) s.autorender = false;
         var dir = try self.frameDir();
         defer dir.close(self.io);
         var iterator = dir.iterate();
@@ -966,6 +942,15 @@ pub const Timelapse = struct {
     }
 };
 
+/// Installed ffmpeg, searched in std.process's default PATH order and then in
+/// the sbin directories a stripped chroot can use.
+fn findFfmpeg(io: Io) ?[]const u8 {
+    for ([_][]const u8{ "/usr/local/bin/ffmpeg", "/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/sbin/ffmpeg", "/sbin/ffmpeg" }) |candidate| {
+        Io.Dir.cwd().access(io, candidate, .{}) catch continue;
+        return candidate;
+    }
+    return null;
+}
 fn boolWord(value: bool) []const u8 {
     return if (value) "True" else "False";
 }
@@ -1503,6 +1488,35 @@ test "timelapse configuration frees every partial allocation" {
     }.run, .{ root, &cfg });
 }
 
+test "timelapse keeps automatic rendering exactly when ffmpeg is installed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "encoder", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const installed = findFfmpeg(io) != null;
+    const cases = [_]struct { path: []const u8, autorender: bool }{
+        .{ .path = "", .autorender = installed },
+        .{ .path = "ffmpeg_binary_path: ffmpeg\n", .autorender = installed },
+        .{ .path = "ffmpeg_binary_path: {s}/encoder\n", .autorender = true },
+        .{ .path = "ffmpeg_binary_path: {s}/missing\n", .autorender = false },
+    };
+    for (cases) |case| {
+        const line = try std.mem.replaceOwned(u8, std.testing.allocator, case.path, "{s}", root);
+        defer std.testing.allocator.free(line);
+        const text = try std.testing.allocator.print("[timelapse]\nframe_path: frames\noutput_path: output\n{s}", .{line});
+        defer std.testing.allocator.free(text);
+        var cfg = config.ConfigParser.init(std.testing.allocator);
+        defer cfg.deinit();
+        try cfg.parseString(text);
+        var ctx: Timelapse = .{ .gpa = std.testing.allocator, .io = io };
+        defer ctx.deinit();
+        try ctx.configure(&cfg, root, root);
+        try std.testing.expectEqual(case.autorender, ctx.settings.autorender);
+    }
+}
+
 test "canceling a parked capture cannot publish or acknowledge a later generation" {
     const f = try Fixture.init();
     defer f.deinit();
@@ -1652,20 +1666,8 @@ test "fuzz timelapse handlers: arbitrary params never crash or publish invalid s
     }.run, .{});
 }
 
-fn ffmpegPathForTest(io: Io) ?[]const u8 {
-    // Bare `ffmpeg` resolves via PATH (Threaded default_PATH:
-    // /usr/local/bin:/bin:/usr/bin). Probe those, then well-known
-    // fallbacks — never hard-require /usr/bin (Alpine/BusyBox hosts
-    // put ffmpeg in /usr/bin via apk but dev hosts may use /usr/local).
-    for ([_][]const u8{ "/usr/local/bin/ffmpeg", "/bin/ffmpeg", "/usr/bin/ffmpeg", "/usr/sbin/ffmpeg", "/sbin/ffmpeg" }) |candidate| {
-        Io.Dir.cwd().access(io, candidate, .{}) catch continue;
-        return candidate;
-    }
-    return null;
-}
-
 test "native FFmpeg renders a decodable video and transformed preview" {
-    const ffmpeg_bin = ffmpegPathForTest(std.testing.io) orelse {
+    const ffmpeg_bin = findFfmpeg(std.testing.io) orelse {
         std.debug.print("SKIP native FFmpeg test: ffmpeg not found in PATH locations\n", .{});
         return error.SkipZigTest;
     };

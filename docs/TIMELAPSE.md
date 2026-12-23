@@ -13,10 +13,10 @@ ffmpeg_binary_path: ffmpeg
 render_timeout: 3600
 ```
 
-These are the defaults. Unset `ffmpeg_binary_path` resolves `ffmpeg` via
-`PATH` (the runtime's default search path `/usr/local/bin:/bin:/usr/bin`
-when `PATH` is empty), falling back to well-known locations when it is
-not resolvable there. Relative paths resolve under the data directory; `~/`
+These are the defaults. The bare name `ffmpeg` runs through `PATH`, or from
+`/usr/sbin` or `/sbin` when it is installed only there. Automatic rendering
+needs it in `/usr/local/bin`, `/bin`, `/usr/bin`, `/usr/sbin` or `/sbin`; for
+any other location set the absolute path. Relative paths resolve under the data directory; `~/`
 uses the startup home directory. On a printer where `/tmp` is RAM-backed,
 choose a persistent frame directory if snapshots would consume too much RAM.
 The output and frame directories must differ. The file manager exposes
