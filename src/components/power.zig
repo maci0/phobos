@@ -51,15 +51,52 @@ const Config = @import("../config/confighelper.zig").ConfigParser;
 const Registry = registry.Registry;
 
 /// Bounded replay ledger for `toggle` under an HTTP `Idempotency-Key`
-/// (transport-injected `_idempotency_key`). A lost-response retry must not
-/// flip the device back. Keys older than the newest 128 logical operations
-/// may be forgotten; a replay after that window toggles again (documented
-/// retention ceiling, same as job_queue/api_key ledgers).
-const max_toggle_replays: usize = 128;
-const ToggleReplay = struct {
-    key: []const u8,
-    device: []const u8,
-    result: []const u8,
+/// (transport-injected `_idempotency_key`): a lost-response retry must not
+/// flip the device back. Only the newest `capacity` operations are kept; a
+/// replay after that toggles again (same ceiling as the job_queue and api_key
+/// ledgers). Used under Core. Also serves WLED strips.
+pub const ToggleLedger = struct {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const Id = [Sha256.digest_length]u8;
+    const capacity = 128;
+
+    entries: std.ArrayList(struct { id: Id, result: [:0]const u8 }) = .empty,
+
+    pub fn deinit(self: *ToggleLedger, gpa: std.mem.Allocator) void {
+        self.entries.deinit(gpa);
+    }
+
+    /// One client key applied to one device or strip.
+    pub fn id(key: []const u8, target: []const u8) Id {
+        var hash = Sha256.init(.{});
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, key.len, .big);
+        hash.update(&len);
+        hash.update(key);
+        hash.update(target);
+        return hash.finalResult();
+    }
+
+    fn index(self: *const ToggleLedger, wanted: Id) ?usize {
+        for (self.entries.items, 0..) |*entry, i| if (std.mem.eql(u8, &entry.id, &wanted)) return i;
+        return null;
+    }
+
+    pub fn find(self: *const ToggleLedger, wanted: Id) ?[:0]const u8 {
+        return self.entries.items[self.index(wanted) orelse return null].result;
+    }
+
+    /// `result` must be static. Without memory the operation loses its replay
+    /// protection but does not fail.
+    pub fn record(self: *ToggleLedger, gpa: std.mem.Allocator, fresh: Id, result: [:0]const u8) void {
+        if (self.entries.items.len == capacity) _ = self.entries.orderedRemove(0);
+        self.entries.append(gpa, .{ .id = fresh, .result = result }) catch |err|
+            std.log.warn("toggle replay record dropped: {}", .{err});
+    }
+
+    pub fn forget(self: *ToggleLedger, failed: Id) void {
+        if (self.index(failed)) |i| _ = self.entries.orderedRemove(i);
+    }
 };
 
 /// Request timeout of Moonraker's HTTP power devices (power.py `_send_http_command`).
@@ -178,13 +215,16 @@ pub fn requestWithRetry(gpa: std.mem.Allocator, io: std.Io, method: std.http.Met
 
 // --- Device types (matches power.py dev_types) ---
 
-/// The only states a power device may report (see Device.state).
-fn validState(state: []const u8) bool {
-    return isDriven(state) or std.mem.eql(u8, state, "init") or std.mem.eql(u8, state, "error");
+/// The static text for `state`, or null when no power device may report it.
+fn canonicalState(state: []const u8) ?[:0]const u8 {
+    for ([_][:0]const u8{ "on", "off", "init", "error" }) |known| if (std.mem.eql(u8, state, known)) return known;
+    return null;
 }
 
 /// A configured power device. State is tracked in memory and, for HTTP and
 /// `type: gpio` devices, mirrored to real hardware on on/off (see setPower).
+/// `[]const u8` fields are owned; `[:0]const u8` fields hold static text, which
+/// stays valid while Core is released.
 pub const Device = struct {
     driver: ?native.Driver = null,
     disabled: bool = false,
@@ -198,7 +238,7 @@ pub const Device = struct {
 
     name: []const u8,
     type_str: []const u8,
-    state: []const u8, // "on" | "off" | "init" | "error"
+    state: [:0]const u8, // "on" | "off" | "init" | "error"
     locked_while_printing: bool = false,
     /// KlipperDevice-specific field; always false for other types.
     is_shutdown: bool = false,
@@ -212,7 +252,7 @@ pub const Device = struct {
     /// The worker does not wake for this device earlier; set when an action fails.
     retry_at: f64 = 0,
     /// Desired initial state on startup ("on" | "off" | null).
-    initial_state: ?[]const u8 = null,
+    initial_state: ?[:0]const u8 = null,
     /// HTTP device URLs. When non-null and io is wired, real HTTP GET
     /// requests are sent. on_url / off_url are used for power state changes;
     /// status_url is used for status-refresh queries.
@@ -246,8 +286,8 @@ pub const Device = struct {
     restart_at: ?f64 = null,
     need_scheduled_restart: bool = false,
     queued_on: bool = false,
-    request_error: ?[]const u8 = null,
-    requested_state: ?[]const u8 = null,
+    request_error: ?[:0]const u8 = null,
+    requested_state: ?[:0]const u8 = null,
 
     fn dupe(self: Device, alloc: std.mem.Allocator) !Device {
         var owned = self;
@@ -298,8 +338,7 @@ pub const PowerCtx = struct {
     gpio_root: []const u8 = "/sys/class/gpio",
     /// Signaled under Core when a device's request ends.
     idle: std.Io.Condition = .init,
-    /// Applied `toggle` idempotency keys (FIFO, bounded, gpa-owned).
-    toggle_replays: std.ArrayList(ToggleReplay) = .empty,
+    toggles: ToggleLedger = .{},
     timer_stop: std.Io.Event = .unset,
     /// Set under Core whenever scheduled work may have moved earlier.
     timer_wake: std.Io.Event = .unset,
@@ -325,12 +364,7 @@ pub const PowerCtx = struct {
 
     pub fn deinit(self: *PowerCtx) void {
         self.stopTimerWorker();
-        for (self.toggle_replays.items) |r| {
-            self.gpa.free(r.key);
-            self.gpa.free(r.device);
-            self.gpa.free(r.result);
-        }
-        self.toggle_replays.deinit(self.gpa);
+        self.toggles.deinit(self.gpa);
         var it = self.devices.iterator();
         while (it.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -727,7 +761,7 @@ pub const PowerCtx = struct {
     }
 
     /// Trusted callers may force a request past the printing lock.
-    pub fn processDevice(self: *PowerCtx, name: []const u8, action: []const u8, force: bool, alloc: std.mem.Allocator) ![]const u8 {
+    pub fn processDevice(self: *PowerCtx, name: []const u8, action: []const u8, force: bool, alloc: std.mem.Allocator) ![:0]const u8 {
         return self.processDeviceKeyed(name, action, force, alloc, null);
     }
 
@@ -737,55 +771,16 @@ pub const PowerCtx = struct {
     /// the check to the record, so concurrent duplicates cannot both proceed.
     /// Keyless calls are unguarded. Only successful toggles are recorded; a
     /// failed request may be retried.
-    pub fn processDeviceKeyed(self: *PowerCtx, name: []const u8, action: []const u8, force: bool, alloc: std.mem.Allocator, idem_key: ?[]const u8) ![]const u8 {
+    pub fn processDeviceKeyed(self: *PowerCtx, name: []const u8, action: []const u8, force: bool, alloc: std.mem.Allocator, idem_key: ?[]const u8) ![:0]const u8 {
         const dev_name = try alloc.dupe(u8, name);
         defer alloc.free(dev_name);
         const target = try self.acquire(dev_name);
         defer self.release(dev_name);
-        if (idem_key) |k| {
-            for (self.toggle_replays.items) |r| {
-                if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.device, dev_name)) return r.result;
-            }
-        }
-        const result_state = try processRequest(self, target, action, alloc, force);
-        if (idem_key) |k| {
-            // errdefer does not fire on plain `return`; free explicitly on
-            // each non-error exit so a later dupe/append failure cannot leak.
-            const key_copy = self.gpa.dupe(u8, k) catch |err| {
-                std.log.warn("power toggle replay record dropped (key dupe failed: {s})", .{@errorName(err)});
-                return result_state;
-            };
-            const dev_copy = self.gpa.dupe(u8, dev_name) catch |err| {
-                std.log.warn("power toggle replay record dropped (device dupe failed: {s})", .{@errorName(err)});
-                self.gpa.free(key_copy);
-                return result_state;
-            };
-            // processRequest may return ctx-owned state (device string).
-            const res_copy = self.gpa.dupe(u8, result_state) catch |err| {
-                std.log.warn("power toggle replay record dropped (result dupe failed: {s})", .{@errorName(err)});
-                self.gpa.free(key_copy);
-                self.gpa.free(dev_copy);
-                return result_state;
-            };
-            self.toggle_replays.append(self.gpa, .{ .key = key_copy, .device = dev_copy, .result = res_copy }) catch |err| {
-                std.log.warn("power toggle replay record dropped (append failed: {s})", .{@errorName(err)});
-                self.gpa.free(key_copy);
-                self.gpa.free(dev_copy);
-                self.gpa.free(res_copy);
-                return result_state;
-            };
-            if (self.toggle_replays.items.len > max_toggle_replays) {
-                const excess = self.toggle_replays.items.len - max_toggle_replays;
-                for (self.toggle_replays.items[0..excess]) |old| {
-                    self.gpa.free(old.key);
-                    self.gpa.free(old.device);
-                    self.gpa.free(old.result);
-                }
-                std.mem.copyForwards(ToggleReplay, self.toggle_replays.items[0..max_toggle_replays], self.toggle_replays.items[excess..]);
-                self.toggle_replays.shrinkRetainingCapacity(max_toggle_replays);
-            }
-        }
-        return result_state;
+        const id = if (idem_key) |key| ToggleLedger.id(key, dev_name) else null;
+        if (id) |repeat| if (self.toggles.find(repeat)) |state| return state;
+        const state = try processRequest(self, target, action, alloc, force);
+        if (id) |fresh| self.toggles.record(self.gpa, fresh, state);
+        return state;
     }
 
     /// Set the boot baseline (Moonraker `_set_initial_state`). Runtime callers
@@ -876,12 +871,10 @@ pub const PowerCtx = struct {
     fn setPower(self: *PowerCtx, alloc: std.mem.Allocator, name: []const u8, on: bool) !void {
         const dev = self.findDevice(name) orelse return error.NotFound;
         if (dev.disabled) return error.DeviceRequestFailed;
-        const requested = try self.gpa.dupe(u8, if (on) "on" else "off");
-        if (dev.requested_state) |old| self.gpa.free(old);
-        dev.requested_state = requested;
+        dev.requested_state = if (on) "on" else "off";
         if (dev.driver) |driver| {
             const actual = self.runDriver(name, driver, alloc, on) catch |err| {
-                try self.recordError(name, err);
+                self.recordError(name, err);
                 try self.setStateForced(name, "error", true);
                 return error.DeviceRequestFailed;
             };
@@ -897,18 +890,18 @@ pub const PowerCtx = struct {
         const ok = blk: {
             self.driveGpio(dev, on) catch |err| {
                 std.log.warn("power device '{s}' gpio drive failed: {}", .{ name, err });
-                try self.recordError(name, err);
+                self.recordError(name, err);
                 break :blk false;
             };
             if (dev.response_template != null and self.io != null) {
                 const result = self.genericRequest(alloc, name, if (on) "on" else "off") catch |err| {
-                    try self.recordError(name, err);
+                    self.recordError(name, err);
                     break :blk false;
                 };
                 actual = std.mem.eql(u8, result, "on");
             } else if (owned_url) |u| _ = self.deviceGet(alloc, u, dev.authorization, false) catch |err| {
                 std.log.warn("power device '{s}' http request failed: {}", .{ name, err });
-                try self.recordError(name, err);
+                self.recordError(name, err);
                 break :blk false;
             };
             break :blk true;
@@ -939,11 +932,8 @@ pub const PowerCtx = struct {
         try self.setStateForced(name, state, true);
     }
 
-    fn recordError(self: *PowerCtx, name: []const u8, err: anyerror) !void {
-        const dev = self.findDevice(name) orelse return error.NotFound;
-        const message = try self.gpa.dupe(u8, @errorName(err));
-        if (dev.request_error) |old| self.gpa.free(old);
-        dev.request_error = message;
+    fn recordError(self: *PowerCtx, name: []const u8, err: anyerror) void {
+        if (self.findDevice(name)) |dev| dev.request_error = @errorName(err);
     }
 
     fn genericRequest(self: *PowerCtx, alloc: std.mem.Allocator, name: []const u8, command: []const u8) ![]const u8 {
@@ -984,13 +974,11 @@ pub const PowerCtx = struct {
     /// pass true; the public `setState` below never does.
     fn setStateForced(self: *PowerCtx, name: []const u8, new_state: []const u8, force: bool) !void {
         const dev = self.devices.getPtr(name) orelse return error.NotFound;
-        if (!validState(new_state)) return error.InvalidParams;
+        const state = canonicalState(new_state) orelse return error.InvalidParams;
         const drives = isDriven(new_state);
         if (!force and drives and isDriven(dev.state) and !std.mem.eql(u8, dev.state, new_state))
             try self.checkPrintingLock(dev);
-        const owned = try self.gpa.dupe(u8, new_state);
-        self.gpa.free(dev.state);
-        dev.state = owned;
+        dev.state = state;
         if (drives) dev.awaiting_status = false;
     }
 
@@ -1023,7 +1011,7 @@ pub const PowerCtx = struct {
     /// >= 0, restart delay and timer > 0. Otherwise scheduled
     /// off/restart deadlines fire at once, never, or never compare.
     pub fn addDevice(self: *PowerCtx, opts: Device) !void {
-        if (!validState(opts.state)) return error.InvalidParams;
+        if (canonicalState(opts.state) == null) return error.InvalidParams;
         if (opts.initial_state) |initial| if (!isDriven(initial)) return error.InvalidParams;
         if (!std.math.isFinite(opts.off_when_shutdown_delay) or opts.off_when_shutdown_delay < 0) return error.InvalidParams;
         if (!std.math.isFinite(opts.restart_delay) or opts.restart_delay <= 0) return error.InvalidParams;
@@ -1327,13 +1315,13 @@ pub fn parseStatus(alloc: std.mem.Allocator, type_str: []const u8, body: []const
 // --- State machine ---
 
 /// Apply a power request ("on" | "off" | "toggle" | "status") to a device and
-/// return the resulting state (ctx-owned or a literal; caller must not free).
+/// return the resulting state, which is static.
 /// A status request with a `status_url` refreshes the state from the device; a
 /// failed or unrecognised reply sets "error" (Moonraker `refresh_status`).
-fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.Allocator, force: bool) ![]const u8 {
+fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.Allocator, force: bool) ![:0]const u8 {
     // Device HTTP releases Core, which may replace `dev`; work by name.
     const name = try alloc.dupe(u8, dev.name);
-    const before = try alloc.dupe(u8, dev.state);
+    const before = dev.state;
     if (dev.disabled) {
         if (std.mem.eql(u8, req, "status")) return "error";
         return error.DeviceRequestFailed;
@@ -1347,7 +1335,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
             (try driver.flag("query_after_command") or !isDriven(before)));
         if (driver.kind != .rf and refresh) {
             const actual: ?bool = ctx.runDriver(name, driver, alloc, null) catch |err| blk: {
-                try ctx.recordError(name, err);
+                ctx.recordError(name, err);
                 break :blk null;
             };
             try ctx.recordStatus(name, before, actual);
@@ -1355,7 +1343,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
     } else if (dev.status_url != null) {
         if (ctx.io != null) {
             const actual: ?bool = queryUrl(ctx, dev, name, alloc) catch |err| blk: {
-                try ctx.recordError(name, err);
+                ctx.recordError(name, err);
                 break :blk null;
             };
             try ctx.recordStatus(name, before, actual);
@@ -1454,8 +1442,8 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 
     // `toggle` is relative, not absolute: a lost-response retry with the
     // same HTTP Idempotency-Key would flip the device back. The key is
-    // checked/recorded inside processDeviceKeyed under `requests` (held
-    // across the device round-trip, so concurrent duplicates serialize).
+    // checked and recorded inside processDeviceKeyed while the device stays
+    // claimed, so concurrent duplicates serialize.
     // Keyless calls keep Moonraker toggle-each-time behavior. `on`/`off`
     // are absolute and need no ledger.
     const idem: ?[]const u8 = if (std.mem.eql(u8, action, "toggle"))
@@ -1496,7 +1484,7 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
                 device_count += 1;
                 if (ctx.findDevice(name) != null) {
                     const state = ctx.processDevice(name, action, false, alloc) catch "error";
-                    try out.put(alloc, name, .{ .string = try alloc.dupe(u8, state) });
+                    try out.put(alloc, name, .{ .string = state });
                 } else {
                     try out.put(alloc, name, .{ .string = "device_not_found" });
                 }
@@ -1577,6 +1565,8 @@ pub const DeviceDouble = struct {
     reply: ?[]const u8,
     stall_after_reply: bool = false,
     core: ?*Core = null,
+    /// Runs before the reply, while the client waits.
+    on_request: ?*const fn (*DeviceDouble) void = null,
     request_line: [128]u8 = undefined,
     request_len: usize = 0,
     requests: usize = 0,
@@ -1614,6 +1604,7 @@ pub const DeviceDouble = struct {
         if (self.core) |core| core.run(self.io, struct {
             fn noop() void {}
         }.noop, .{});
+        if (self.on_request) |run| run(self);
         const reply = self.reply orelse {
             // Hold the connection open until the client gives up.
             _ = r.interface.takeDelimiterInclusive('\n') catch {};
@@ -1902,6 +1893,49 @@ test "handleSingleDevice: toggle replay with same Idempotency-Key does not flip 
     try testing.expectEqualStrings("on", v5.object.get("led").?.string);
 }
 
+test "ToggleLedger keeps the newest operations and separates key from target" {
+    var ledger: ToggleLedger = .{};
+    defer ledger.deinit(testing.allocator);
+    const split = ToggleLedger.id("ab", "c");
+    try testing.expect(!std.mem.eql(u8, &split, &ToggleLedger.id("a", "bc")));
+    ledger.record(testing.allocator, split, "on");
+    try testing.expectEqualStrings("on", ledger.find(split).?);
+    ledger.forget(split);
+    ledger.forget(split);
+    try testing.expect(ledger.find(split) == null);
+    var name: [8]u8 = undefined;
+    for (0..ToggleLedger.capacity + 1) |i|
+        ledger.record(testing.allocator, ToggleLedger.id(try std.mem.print(&name, "{d}", .{i}), "psu"), "off");
+    try testing.expect(ledger.find(ToggleLedger.id("0", "psu")) == null);
+    try testing.expect(ledger.find(ToggleLedger.id("1", "psu")) != null);
+    try testing.expectEqual(@as(usize, ToggleLedger.capacity), ledger.entries.items.len);
+    var broke: ToggleLedger = .{};
+    broke.record(testing.failing_allocator, split, "on");
+    try testing.expect(broke.find(split) == null);
+}
+
+test "fuzz ToggleLedger: arbitrary operations stay bounded and findable" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var ledger: ToggleLedger = .{};
+            defer ledger.deinit(testing.allocator);
+            for (0..200) |_| {
+                var text: [3]u8 = undefined;
+                smith.bytesWithHash(&text, 0);
+                const id = ToggleLedger.id(text[0..1], text[1..]);
+                if (text[0] & 1 == 0) {
+                    if (ledger.find(id) == null) ledger.record(testing.allocator, id, "on");
+                    try testing.expect(ledger.find(id) != null);
+                } else {
+                    ledger.forget(id);
+                    try testing.expect(ledger.find(id) == null);
+                }
+                try testing.expect(ledger.entries.items.len <= ToggleLedger.capacity);
+            }
+        }
+    }.run, .{});
+}
+
 test "handleSingleDevice: POST action=invalid returns InvalidParams" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2017,7 +2051,6 @@ test "power batch results own state before another device releases Core" {
     try ctx.addDevice(.{ .name = "psu", .type_str = "gpio", .state = "off", .locked_while_printing = false });
     const value = try handleStatus(@ptrCast(&ctx), try objParams(a, "{\"psu\":null}"), a);
     const state = value.object.get("psu").?.string;
-    try testing.expect(state.ptr != ctx.findDevice("psu").?.state.ptr);
     try ctx.setState("psu", "on");
     try testing.expectEqualStrings("off", state);
 }
@@ -2139,9 +2172,8 @@ test "fuzz_batch: arbitrary batch params never crash handleOn/Off/Status" {
             _ = handleOn(@ptrCast(&ctx), pv.value, a) catch {};
             _ = handleOff(@ptrCast(&ctx), pv.value, a) catch {};
             const snapshot = handleStatus(@ptrCast(&ctx), pv.value, a) catch return;
-            if (ctx.findDevice(nm)) |device| {
+            if (ctx.findDevice(nm) != null) {
                 const state = snapshot.object.get(nm).?.string;
-                try testing.expect(state.ptr != device.state.ptr);
                 const saved = try a.dupe(u8, state);
                 try ctx.setState(nm, if (std.mem.eql(u8, state, "on")) "off" else "on");
                 try testing.expectEqualStrings(saved, state);
@@ -2444,7 +2476,7 @@ test "addDevice: rejects state outside on|off|init|error, leaves prior device un
     var ctx = PowerCtx.init(testing.allocator, null);
     defer ctx.deinit();
     try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .locked_while_printing = false });
-    for ([_][]const u8{ "changed", "", "ON", "on ", "ready" }) |bad| {
+    for ([_][:0]const u8{ "changed", "", "ON", "on ", "ready" }) |bad| {
         try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = bad, .locked_while_printing = true }));
         const dev = ctx.findDevice("d").?;
         try testing.expectEqualStrings("off", dev.state);
@@ -2452,7 +2484,7 @@ test "addDevice: rejects state outside on|off|init|error, leaves prior device un
         try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "new", .type_str = "gpio", .state = bad }));
         try testing.expectEqual(@as(?*Device, null), ctx.findDevice("new"));
     }
-    for ([_][]const u8{ "on", "off", "init", "error" }) |good| {
+    for ([_][:0]const u8{ "on", "off", "init", "error" }) |good| {
         try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = good });
         try testing.expectEqualStrings(good, ctx.findDevice("d").?.state);
     }
@@ -2462,7 +2494,7 @@ test "addDevice: rejects initial_state outside on|off, leaves prior device uncha
     var ctx = PowerCtx.init(testing.allocator, null);
     defer ctx.deinit();
     try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .initial_state = "on" });
-    for ([_][]const u8{ "changed", "", "ON", "on ", "init", "error" }) |bad| {
+    for ([_][:0]const u8{ "changed", "", "ON", "on ", "init", "error" }) |bad| {
         try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .initial_state = bad, .locked_while_printing = true }));
         const dev = ctx.findDevice("d").?;
         try testing.expectEqualStrings("on", dev.initial_state.?);
@@ -2470,7 +2502,7 @@ test "addDevice: rejects initial_state outside on|off, leaves prior device uncha
         try testing.expectError(error.InvalidParams, ctx.addDevice(.{ .name = "new", .type_str = "gpio", .state = "off", .initial_state = bad }));
         try testing.expectEqual(@as(?*Device, null), ctx.findDevice("new"));
     }
-    for ([_][]const u8{ "on", "off" }) |good| {
+    for ([_][:0]const u8{ "on", "off" }) |good| {
         try ctx.addDevice(.{ .name = "d", .type_str = "gpio", .state = "off", .initial_state = good });
         try testing.expectEqualStrings(good, ctx.findDevice("d").?.initial_state.?);
     }

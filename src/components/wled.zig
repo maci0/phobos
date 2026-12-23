@@ -41,16 +41,6 @@ const jsonrpc = @import("../jsonrpc.zig");
 
 const Registry = registry.Registry;
 
-/// Bounded replay ledger for `toggle` under an HTTP `Idempotency-Key`
-/// (transport-injected `_idempotency_key`): a lost-response retry must not
-/// flip the strip back. Keys older than the newest 128 logical operations
-/// may be forgotten; a replay after that window toggles again (documented
-/// retention ceiling, same as job_queue/api_key/power ledgers). Guarded by
-/// Core, which handlers hold across the decision (device sends release it,
-/// but no other handler runs then).
-const max_toggle_replays: usize = 128;
-const ToggleReplay = struct { key: []const u8, strip: []const u8 };
-
 /// Moonraker StripHttp `timeout` default (wled.py).
 pub const default_timeout: std.Io.Duration = .fromSeconds(2);
 /// Moonraker StripSerial default `baud` (wled.py `from_config(config, 115200)`).
@@ -335,7 +325,7 @@ pub const WledCtx = struct {
     init_thread: ?std.Thread = null,
     init_stop: std.Io.Event = .unset,
     /// Applied `toggle` idempotency keys (FIFO, bounded, gpa-owned).
-    toggle_replays: std.ArrayList(ToggleReplay) = .empty,
+    toggles: power.ToggleLedger = .{},
 
     pub fn init(alloc: std.mem.Allocator) WledCtx {
         return .{
@@ -346,11 +336,7 @@ pub const WledCtx = struct {
 
     pub fn deinit(self: *WledCtx) void {
         self.stopInitialization();
-        for (self.toggle_replays.items) |r| {
-            self.gpa.free(r.key);
-            self.gpa.free(r.strip);
-        }
-        self.toggle_replays.deinit(self.gpa);
+        self.toggles.deinit(self.gpa);
         var it = self.strips.iterator();
         while (it.next()) |entry| {
             self.gpa.free(entry.key_ptr.*);
@@ -670,52 +656,28 @@ fn processRequest(
     if (brightness != -1 or intensity != -1 or speed != -1) try ctx.wledControl(alloc, name, brightness, intensity, speed);
 }
 
-/// HTTP `toggle` idempotency: returns true when `(key, strip)` was already
-/// applied (caller must not toggle again). Records a fresh key after a
-/// successful toggle. Best-effort on OOM: a failed record simply loses
-/// replay protection, never fails the operation. Core-held by handlers.
-fn toggleSeen(ctx: *WledCtx, idem_key: ?[]const u8, strip: []const u8) bool {
-    const k = idem_key orelse return false;
-    if (k.len == 0) return false;
-    for (ctx.toggle_replays.items) |r| {
-        if (std.mem.eql(u8, r.key, k) and std.mem.eql(u8, r.strip, strip)) return true;
+/// `processRequest`, except that a `toggle` repeated under one HTTP
+/// `Idempotency-Key` is not applied again. The key is recorded before the send,
+/// which releases Core, and forgotten when the toggle fails.
+fn processKeyed(
+    ctx: *WledCtx,
+    alloc: std.mem.Allocator,
+    params: std.json.Value,
+    name: []const u8,
+    action: []const u8,
+    preset: i64,
+    brightness: i64,
+    intensity: i64,
+    speed: i64,
+) !void {
+    const key = (webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null) orelse "";
+    const id = if (key.len != 0 and std.mem.eql(u8, action, "toggle")) power.ToggleLedger.id(key, name) else null;
+    if (id) |fresh| {
+        if (ctx.toggles.find(fresh) != null) return;
+        ctx.toggles.record(ctx.gpa, fresh, "");
     }
-    return false;
-}
-
-fn recordToggle(ctx: *WledCtx, idem_key: ?[]const u8, strip: []const u8) void {
-    const k = idem_key orelse return;
-    if (k.len == 0) return;
-    // errdefer does not fire on plain `return`; free explicitly on each
-    // non-error exit so a later dupe/append failure cannot leak copies.
-    const key_copy = ctx.gpa.dupe(u8, k) catch |err| {
-        std.log.warn("wled toggle replay record dropped (key dupe failed: {s})", .{@errorName(err)});
-        return;
-    };
-    const strip_copy = ctx.gpa.dupe(u8, strip) catch |err| {
-        std.log.warn("wled toggle replay record dropped (strip dupe failed: {s})", .{@errorName(err)});
-        ctx.gpa.free(key_copy);
-        return;
-    };
-    ctx.toggle_replays.append(ctx.gpa, .{ .key = key_copy, .strip = strip_copy }) catch |err| {
-        std.log.warn("wled toggle replay record dropped (append failed: {s})", .{@errorName(err)});
-        ctx.gpa.free(key_copy);
-        ctx.gpa.free(strip_copy);
-        return;
-    };
-    if (ctx.toggle_replays.items.len > max_toggle_replays) {
-        const excess = ctx.toggle_replays.items.len - max_toggle_replays;
-        for (ctx.toggle_replays.items[0..excess]) |old| {
-            ctx.gpa.free(old.key);
-            ctx.gpa.free(old.strip);
-        }
-        std.mem.copyForwards(ToggleReplay, ctx.toggle_replays.items[0..max_toggle_replays], ctx.toggle_replays.items[excess..]);
-        ctx.toggle_replays.shrinkRetainingCapacity(max_toggle_replays);
-    }
-}
-
-fn idemKey(params: std.json.Value) ?[]const u8 {
-    return webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
+    errdefer if (id) |failed| ctx.toggles.forget(failed);
+    return processRequest(ctx, alloc, name, action, preset, brightness, intensity, speed);
 }
 
 // --- GET /machine/wled/strips → machine.wled.strips ---
@@ -779,22 +741,17 @@ pub fn handleSingleStrip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std
         {
             return error.InvalidParams;
         }
-        // Toggle replay (same Idempotency-Key): return current info without
-        // flipping again. Keyless keeps Moonraker toggle-each-time.
-        const is_toggle = std.mem.eql(u8, action, "toggle");
-        if (!(is_toggle and toggleSeen(ctx, idemKey(params), strip_name))) {
-            processRequest(
-                ctx,
-                alloc,
-                strip_name,
-                action,
-                ((try webreq.optional(i64, params, "preset")) orelse -1),
-                ((try webreq.optional(i64, params, "brightness")) orelse -1),
-                ((try webreq.optional(i64, params, "intensity")) orelse -1),
-                ((try webreq.optional(i64, params, "speed")) orelse -1),
-            ) catch |err| return ctx.requestError(alloc, params, strip_name, err);
-            if (is_toggle) recordToggle(ctx, idemKey(params), strip_name);
-        }
+        processKeyed(
+            ctx,
+            alloc,
+            params,
+            strip_name,
+            action,
+            ((try webreq.optional(i64, params, "preset")) orelse -1),
+            ((try webreq.optional(i64, params, "brightness")) orelse -1),
+            ((try webreq.optional(i64, params, "intensity")) orelse -1),
+            ((try webreq.optional(i64, params, "speed")) orelse -1),
+        ) catch |err| return ctx.requestError(alloc, params, strip_name, err);
     }
     const strip = ctx.findStrip(strip_name) orelse return error.NotFound;
     var out: std.json.ObjectMap = .empty;
@@ -815,21 +772,8 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
                 // HTTP injects `_method` into every route. It is not a strip.
                 if (std.mem.startsWith(u8, name, "_")) continue;
                 if (ctx.findStrip(name) != null) {
-                    const is_toggle = std.mem.eql(u8, action, "toggle");
-                    // Per-strip scoped key: one HTTP key governs the whole
-                    // batch, so scope each entry by strip name (job_queue
-                    // derives per-file keys the same way).
-                    const scoped_key: ?[]const u8 = if (is_toggle) blk: {
-                        const k = idemKey(params) orelse break :blk null;
-                        if (k.len == 0) break :blk null;
-                        break :blk alloc.print("{s}:{s}", .{ k, name }) catch null;
-                    } else null;
-                    defer if (scoped_key) |sk| alloc.free(sk);
-                    if (!(is_toggle and toggleSeen(ctx, scoped_key, name))) {
-                        processRequest(ctx, alloc, name, action, -1, -1, -1, -1) catch |err|
-                            return ctx.requestError(alloc, params, name, err);
-                        if (is_toggle) recordToggle(ctx, scoped_key, name);
-                    }
+                    processKeyed(ctx, alloc, params, name, action, -1, -1, -1, -1) catch |err|
+                        return ctx.requestError(alloc, params, name, err);
                     const strip = ctx.findStrip(name) orelse return error.NotFound;
                     try out.put(alloc, name, try buildStripInfo(alloc, strip));
                 } else {
@@ -1280,6 +1224,66 @@ test "http strip: POSTs JSON with Core released" {
     _ = try core.run(io, handleSingleStrip, .{ @as(*anyopaque, @ptrCast(&ctx)), params, a });
     try testing.expectEqualStrings("POST /json HTTP/1.1\r\n", device.request_line[0..device.request_len]);
     try testing.expect(ctx.findStrip("s").?.error_state == null);
+}
+
+test "a toggle repeated under its key during the send is not applied again" {
+    const DeviceDouble = power.DeviceDouble;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const Repeat = struct {
+        device: DeviceDouble,
+        core: Core = .init(),
+        ctx: WledCtx,
+        params: std.json.Value,
+        alloc: std.mem.Allocator,
+        reply: anyerror!std.json.Value = error.NotSent,
+
+        fn send(device: *DeviceDouble) void {
+            const self: *@This() = @fieldParentPtr("device", device);
+            self.reply = self.core.run(device.io, handleSingleStrip, .{ @as(*anyopaque, @ptrCast(&self.ctx)), self.params, self.alloc });
+        }
+    };
+    var repeat: Repeat = .{
+        .device = try DeviceDouble.bind(io, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
+        .ctx = WledCtx.init(testing.allocator),
+        .params = try objParams(arena.allocator(), "{\"strip\":\"s\",\"action\":\"toggle\",\"_method\":\"POST\",\"_idempotency_key\":\"k\"}"),
+        .alloc = arena.allocator(),
+    };
+    defer repeat.device.server.deinit(io);
+    defer repeat.ctx.deinit();
+    repeat.device.on_request = Repeat.send;
+    repeat.ctx.setIo(io);
+    repeat.ctx.core = &repeat.core;
+    var url_buf: [64]u8 = undefined;
+    try repeat.ctx.addStrip(.{ .name = "s", .transport = .{ .http = try repeat.device.url(&url_buf, "/json") } });
+    var serving = try io.concurrent(DeviceDouble.serveOne, .{&repeat.device});
+    defer serving.cancel(io);
+    // The first request uses its own arena: both run at once.
+    var first = std.heap.ArenaAllocator.init(testing.allocator);
+    defer first.deinit();
+    _ = try repeat.core.run(io, handleSingleStrip, .{ @as(*anyopaque, @ptrCast(&repeat.ctx)), repeat.params, first.allocator() });
+    serving.await(io);
+    try testing.expectEqualStrings("on", (try repeat.reply).object.get("s").?.object.get("status").?.string);
+    try testing.expect(repeat.ctx.findStrip("s").?.on);
+    try testing.expectEqual(@as(usize, 1), repeat.device.requests);
+}
+
+test "a failed keyed toggle may be repeated" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    var ctx = WledCtx.init(testing.allocator);
+    defer ctx.deinit();
+    ctx.setIo(testing.io);
+    try ctx.addStrip(.{ .name = "s", .transport = .{ .serial = .{ .path = try tmp_path.path(&path_buf, &tmp, "missing"), .baud = default_baud } } });
+    for (0..2) |_| {
+        const params = try objParams(a, "{\"strip\":\"s\",\"action\":\"toggle\",\"_method\":\"POST\",\"_idempotency_key\":\"k\"}");
+        try testing.expectError(error.UpstreamRequestFailed, handleSingleStrip(@ptrCast(&ctx), params, a));
+    }
 }
 
 test "setInitialState: initial preset or colours, strip lit" {
