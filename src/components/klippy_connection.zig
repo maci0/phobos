@@ -565,8 +565,12 @@ pub const KlippyCtx = struct {
 
     fn klippyTask(self: *KlippyCtx) void {
         const io = self.io.?;
+        // A printer that is off leaves the socket absent for hours: log a
+        // connect error once, not on every retry.
+        var logged: ?anyerror = null;
         while (!self.stopping.isSet()) {
             if (self.openStream(io)) |_| {
+                logged = null;
                 if (self.handshake(io)) |_| {
                     // Any error here means the connection ended.
                     self.readerLoop(io) catch |err|
@@ -578,7 +582,8 @@ pub const KlippyCtx = struct {
                 self.closeStream(io);
                 self.bus.core.run(io, disconnectedLocked, .{ self, io });
             } else |err| {
-                std.log.warn("klippy connect to {s} failed ({s}); retrying", .{ self.uds_path, @errorName(err) });
+                if (logged == null or logged.? != err) std.log.warn("klippy connect to {s} failed ({s}); retrying", .{ self.uds_path, @errorName(err) });
+                logged = err;
             }
             if (sleep.untilStopped(io, reconnect_delay, &self.stopping)) break;
         }
