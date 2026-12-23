@@ -872,7 +872,7 @@ test "fuzz readPacket: arbitrary bytes never crash the decoders" {
             var buf: [64]u8 = undefined;
             smith.bytesWithHash(&buf, 0);
             const n = @as(usize, buf[0]) % buf.len;
-            var reader: std.Io.Reader = .fixed(buf[1 .. 1 + @min(n, buf.len - 1)]);
+            var reader: std.Io.Reader = .fixed(buf[1..][0..n]);
             var body: std.ArrayList(u8) = .empty;
             defer body.deinit(testing.allocator);
             const pkt = readPacket(&reader, testing.allocator, &body, 64) catch return;
@@ -965,7 +965,7 @@ test "fuzz topic validators: accepted names never contain wildcards or NUL and s
                 var body: std.ArrayList(u8) = .empty;
                 defer body.deinit(testing.allocator);
                 const dec = try decodeAll(pkt, &body);
-                try testing.expectEqualSlices(u8, topic, (try readStr(dec.body, 2)).s);
+                try testing.expectEqualSlices(u8, topic, (try readStr(dec.body, 0)).s);
                 try testing.expect(filter_ok != null);
             }
             if (filter_ok != null) {
