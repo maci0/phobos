@@ -322,6 +322,7 @@ pub const SensorCtx = struct {
         self.sampler_thread = try io.concurrent(samplerThread, .{self});
     }
 
+    /// Core must be free: this joins the sampler, which takes Core.
     pub fn stopSampler(self: *SensorCtx) void {
         const io = self.io orelse return;
         self.sampler_stop.set(io);

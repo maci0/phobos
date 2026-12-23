@@ -240,6 +240,8 @@ pub const JobQueueCtx = struct {
     }
 
     /// Cancel a running transition_delay timer (no-op when no timer is active).
+    /// The caller may hold Core: the worker takes it only to send a script, and
+    /// that wait ends on cancellation.
     pub fn cancelDelayTimer(self: *JobQueueCtx) void {
         self.delay_cancel.set(self.clock_io);
         if (self.delay_thread) |*th| {

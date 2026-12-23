@@ -174,6 +174,7 @@ pub const FileCtx = struct {
         self.observer = try file_observer.Observer.start(self.observerHost());
     }
 
+    /// Core must be free: this takes Core, then joins the observer, which takes Core.
     pub fn stopObserver(self: *FileCtx) void {
         const io = self.io orelse return;
         if (self.bus) |bus| bus.core.lock(io);
