@@ -7,9 +7,8 @@ captures the ordered response+notification stream, and writes the result as
 JSON golden files under ``conformance/golden/``.
 
 Usage:
-  cd vendor/moonraker
-  uv run --locked \
-    python ../../conformance/capture.py --config ../../conformance/golden/moonraker.conf
+  (cd vendor/moonraker && uv sync --locked)
+  uv run --locked python conformance/capture.py
 
 The script starts Moonraker as a subprocess, waits for it to become ready, then
 runs the request sequence.  It does NOT import any Moonraker code — it is a
@@ -130,6 +129,8 @@ class OracleCapture:
             [
                 moonraker_python,
                 "-m", "moonraker",
+                # Without -d Moonraker would open the operator's ~/printer_data.
+                "-d", str(self.workdir / "data"),
                 "-c", str(cfg_path),
                 "-l", str(log_path),
             ],
@@ -155,7 +156,12 @@ class OracleCapture:
         """Poll /server/info until Moonraker responds."""
         deadline = time.monotonic() + timeout
         httpx, _ws = _require_deps()
+        assert self.proc is not None
         while time.monotonic() < deadline:
+            # Another process may own the port and answer in its place.
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"Moonraker exited with status {self.proc.returncode}")
             try:
                 async with httpx.AsyncClient() as cli:
                     resp = await cli.get(
@@ -397,7 +403,7 @@ async def main() -> None:
                         help="Path to vendored Moonraker checkout")
     parser.add_argument("--port", type=int, default=7020,
                         help="Port for Moonraker to listen on")
-    parser.add_argument("--outdir", default="conformance/golden",
+    parser.add_argument("--outdir", default=pathlib.Path(__file__).resolve().parent / "golden",
                         help="Output directory for golden files")
     args = parser.parse_args()
 
@@ -409,18 +415,15 @@ async def main() -> None:
         sys.exit(1)
 
     outdir = pathlib.Path(args.outdir).resolve()
-    if not outdir.is_absolute():
-        outdir = pathlib.Path(__file__).resolve().parent.parent / args.outdir
 
     with tempfile.TemporaryDirectory(prefix="phobos-oracle-") as tmpdir:
         workdir = pathlib.Path(tmpdir)
         cap = OracleCapture(args.port, workdir, moonraker_dir)
 
         print(f"Starting Moonraker on port {args.port}...")
-        await cap.start()
-        print("Moonraker ready. Running request sequence...")
-
         try:
+            await cap.start()
+            print("Moonraker ready. Running request sequence...")
             await run_sequence(cap)
         finally:
             print("Stopping Moonraker...")

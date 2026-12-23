@@ -437,7 +437,7 @@ class PhobosRunner:
             f"provider: none\n"
         )
 
-        self.proc = subprocess.Popen(
+        proc = self.proc = subprocess.Popen(
             [str(self.binary), "-c", str(cfg_path), "-d", str(data_path)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -446,6 +446,10 @@ class PhobosRunner:
         # Wait for phobos to accept connections.
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
+            # Another process may own the port, so a connection alone does not
+            # prove that this phobos is the one answering.
+            if proc.poll() is not None:
+                raise RuntimeError(f"phobos exited with status {proc.returncode}")
             try:
                 import socket
                 s = socket.create_connection(("127.0.0.1", self.port), timeout=1)
@@ -503,17 +507,17 @@ class ReplayEngine:
         ws_conn = None
         ws_notifications: list[dict] = []
 
-        async def ws_recv_response(ws):
-            """Recv from ws until we get a JSON-RPC response (has "id").
+        async def ws_recv_response(ws, req_id):
+            """Recv from ws until the JSON-RPC response to `req_id` arrives.
             Notifications (has "method", no "id") are accumulated."""
             nonlocal ws_notifications
             while True:
                 raw = await asyncio.wait_for(ws.recv(), timeout=5)
                 assert isinstance(raw, str)
                 msg = json.loads(raw)
-                if "id" in msg:
+                if msg.get("id") == req_id:
                     return msg
-                if "method" in msg:
+                if "method" in msg and "id" not in msg:
                     ws_notifications.append(msg)
 
         async def ws_drain_notifications(ws, timeout: float = 0.5):
@@ -529,7 +533,7 @@ class ReplayEngine:
                     msg = json.loads(raw)
                     if "method" in msg and "id" not in msg:
                         ws_notifications.append(msg)
-                except (TimeoutError, Exception):
+                except Exception:
                     break
 
         idx = 0
@@ -598,7 +602,7 @@ class ReplayEngine:
 
                 try:
                     await ws_conn.send(json.dumps(req))
-                    phobos_resp = await ws_recv_response(ws_conn)
+                    phobos_resp = await ws_recv_response(ws_conn, req["id"])
                 except Exception as e:
                     self.failures.append(f"[{idx}] ws_jsonrpc {method}: {e}")
                     continue
@@ -681,10 +685,9 @@ async def main() -> None:
         runner = PhobosRunner(phobos_bin, args.port, workdir)
 
         print(f"Starting phobos on port {args.port}...")
-        runner.start()
-        print("phobos ready. Replaying...")
-
         try:
+            runner.start()
+            print("phobos ready. Replaying...")
             engine = ReplayEngine(args.port, golden_stream, verbose=args.verbose)
             await engine.replay()
         finally:
