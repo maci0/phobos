@@ -311,14 +311,24 @@ pub fn handlePrintCancel(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
     return klippyRequest(ctx, params, alloc, "pause_resume/cancel", null);
 }
 
+/// Klippy often closes its socket before it answers a restart. A connection
+/// lost during the request therefore means the restart began (klippy_apis.py
+/// do_restart).
+fn restart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, script: []const u8) anyerror!std.json.Value {
+    return klippyRequest(ctx, params, alloc, "gcode/script", script) catch |err| switch (err) {
+        error.KlippyConnectionLost => return .{ .string = "ok" },
+        else => |e| return e,
+    };
+}
+
 /// POST /printer/restart → printer.restart (gcode/script RESTART).
 pub fn handleRestart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return klippyRequest(ctx, params, alloc, "gcode/script", "RESTART");
+    return restart(ctx, params, alloc, "RESTART");
 }
 
 /// POST /printer/firmware_restart → printer.firmware_restart (gcode/script FIRMWARE_RESTART).
 pub fn handleFirmwareRestart(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    return klippyRequest(ctx, params, alloc, "gcode/script", "FIRMWARE_RESTART");
+    return restart(ctx, params, alloc, "FIRMWARE_RESTART");
 }
 
 /// POST /printer/emergency_stop → printer.emergency_stop.

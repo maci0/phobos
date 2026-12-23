@@ -615,7 +615,7 @@ pub const PanelDue = struct {
                     params.put(arena.allocator(), "script", .{ .string = script }) catch continue;
                     _ = self.request("gcode/script", .{ .object = params }, arena.allocator()) catch |err| {
                         if (err == error.Canceled) return;
-                        if (err == error.KlippyDisconnected and (std.mem.eql(u8, script, "RESTART") or std.mem.eql(u8, script, "FIRMWARE_RESTART"))) continue;
+                        if (err == error.KlippyConnectionLost and (std.mem.eql(u8, script, "RESTART") or std.mem.eql(u8, script, "FIRMWARE_RESTART"))) continue;
                         var buf: [max_line]u8 = undefined;
                         const message = std.mem.print(&buf, "!! Error executing script {s}", .{script}) catch "!! Error executing script";
                         self.core.?.run(io, handleGcodeResponse, .{ self, message });
@@ -635,7 +635,7 @@ pub const PanelDue = struct {
     fn initializeWithRetries(self: *PanelDue) !void {
         for (0..initialize_attempts) |attempt| {
             self.initialize() catch |err| {
-                if (err == error.Canceled or err == error.KlippyDisconnected or attempt + 1 == initialize_attempts) return err;
+                if (err == error.Canceled or err == error.KlippyDisconnected or err == error.KlippyConnectionLost or attempt + 1 == initialize_attempts) return err;
                 try self.io.?.sleep(initialize_retry, .awake);
                 continue;
             };

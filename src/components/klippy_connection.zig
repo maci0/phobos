@@ -1019,7 +1019,7 @@ pub const KlippyCtx = struct {
             }
             return if (isFalsy(result.?)) .{ .string = "ok" } else jv.deepCopy(alloc, result.?);
         }
-        return if (waiter.failed) error.KlippyDisconnected else error.OutOfMemory;
+        return if (waiter.failed) error.KlippyConnectionLost else error.OutOfMemory;
     }
 
     /// Slow-only latency note for one Klippy round-trip: a request that
@@ -2287,6 +2287,56 @@ test "a failed write ends the connection and reports Klippy as disconnected" {
     try peer.shutdown(io, .recv);
     try std.testing.expectError(error.KlippyDisconnected, ctx.requestOffCore("info", .null, std.testing.allocator));
     try std.testing.expectError(error.EndOfStream, ctx.readFrame());
+}
+
+fn underCore(core: *server_core.Core, io: std.Io, handler: @import("../server/registry.zig").HandlerFn, ctx: *anyopaque, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    core.lock(io);
+    defer core.unlock(io);
+    return handler(ctx, .null, alloc);
+}
+
+test "a restart succeeds when Klippy disconnects before answering, other requests fail" {
+    const printer = @import("printer.zig");
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Disconnect = struct {
+        fn run(k: *KlippyCtx, stream: net.Stream) void {
+            const aio = k.io.?;
+            var deadline: SocketDeadline = .{ .base_io = aio, .timeout = .{ .deadline = .fromNow(aio, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+            var buffer: [256]u8 = undefined;
+            var reader = stream.reader(deadline.io(), &buffer);
+            if (framing.read(std.heap.smp_allocator, &reader.interface)) |frame| std.heap.smp_allocator.free(frame) else |_| {}
+            k.failAllWaiters(aio);
+        }
+    };
+    const Case = struct { handler: @import("../server/registry.zig").HandlerFn, ok: bool };
+    for ([_]Case{
+        .{ .handler = printer.handleRestart, .ok = true },
+        .{ .handler = printer.handleFirmwareRestart, .ok = true },
+        .{ .handler = printer.handlePrintPause, .ok = false },
+    }) |case| {
+        const nb = try NullBus.init(std.testing.allocator);
+        defer nb.deinit(std.testing.allocator);
+        var ctx = try KlippyCtx.init(std.heap.smp_allocator, &nb.bus);
+        defer ctx.deinit();
+        ctx.setIo(io);
+        var listener = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+        defer listener.deinit(io);
+        ctx.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const peer = try listener.accept(io);
+        defer peer.close(io);
+        ctx.connected.store(true, .release);
+        var printer_ctx: printer.PrinterCtx = .{ .klippy = &ctx };
+        var task = try io.concurrent(Disconnect.run, .{ &ctx, peer });
+        defer task.cancel(io);
+        const result = underCore(&nb.core, io, case.handler, &printer_ctx, arena.allocator());
+        if (case.ok) {
+            try std.testing.expectEqualStrings("ok", (try result).string);
+        } else try std.testing.expectError(error.KlippyConnectionLost, result);
+        // The connection is gone now, so the same request is refused up front.
+        try std.testing.expectError(error.KlippyDisconnected, underCore(&nb.core, io, case.handler, &printer_ctx, arena.allocator()));
+    }
 }
 
 test "an oversized request is refused and leaves the connection usable" {

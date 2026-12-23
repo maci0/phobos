@@ -134,6 +134,8 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.NotAnObject => .{ .bad_request, "Key path segment is not an object" },
         // Moonraker ServerError("Klippy Host not connected", 503).
         error.KlippyDisconnected => .{ .service_unavailable, "Klippy Host not connected" },
+        // The connection closed while the request was waiting for its reply.
+        error.KlippyConnectionLost => .{ .service_unavailable, "Klippy Disconnected" },
         error.MqttNotConfigured => .{ .service_unavailable, "MQTT not configured" },
         error.MqttTimeout => .{ .gateway_timeout, "MQTT Subscribe Timed Out" },
         error.MqttPublishTimeout => .{ .gateway_timeout, "MQTT Publish Timed Out" },
@@ -1280,6 +1282,9 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(@as(i64, 429), (try errorReply(error.TooManyJobs, .null, a)).rpc_code);
     try std.testing.expectEqual(@as(i64, 400), (try errorReply(error.InvalidParams, .null, a)).rpc_code);
     try std.testing.expectEqual(@as(i64, 503), (try errorReply(error.KlippyDisconnected, .null, a)).rpc_code);
+    const lost = try errorReply(error.KlippyConnectionLost, .null, a);
+    try std.testing.expectEqual(@as(i64, 503), lost.rpc_code);
+    try std.testing.expectEqualStrings("Klippy Disconnected", lost.message);
     const mqtt_timeout = try errorReply(error.MqttTimeout, .null, a);
     try std.testing.expectEqual(@as(i64, 504), mqtt_timeout.rpc_code);
     try std.testing.expectEqualStrings("MQTT Subscribe Timed Out", mqtt_timeout.message);
