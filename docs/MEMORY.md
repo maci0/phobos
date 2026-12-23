@@ -123,7 +123,9 @@ regression test checks correct content and less than 64 KiB request allocation.
 Mixed KV/table histories collect ids up to the end of the page and decode only
 the page. Filtered lists with a limit read 64 jobs at a time until the page is
 full; unlimited reads decode the full history. Temperature rings remain
-bounded. The file backend still links SQLite and is not measured.
+bounded. The file backend still links SQLite and is not measured. It parses a
+namespace whole for each read and rewrites it for each change, so listing or
+finishing a job takes memory and time in proportion to the stored history.
 
 ReleaseFast produces larger executables than ReleaseSmall and may increase
 resident code pages. Earlier-build comparisons do not show a universal RAM

@@ -43,8 +43,11 @@ the start is extended to 1 MiB when a thumbnail block would be cut. Moonraker
 reads 1 MiB at each end. Lists over 100 entries and strings over 10 KiB omit
 their field and add `{field, message}` to `parsing_errors`. The estimated time
 must be a comment at the start of its line, which skips the unresolved templates
-in OrcaSlicer's embedded settings. `print_start_time` and `job_id` are null, and
-`file_processors` is empty because phobos runs no processors.
+in OrcaSlicer's embedded settings. `print_start_time` and `job_id` name the last
+job that printed this version of the file. They come from the `gcode_metadata`
+namespace, whose records move with their file or directory and are deleted with
+it, except when that happens while phobos is stopped. `file_processors` is empty
+because phobos runs no processors.
 
 Parsing and image decoding use a per-file scratch arena backed by the stable
 file-manager allocator. Only result fields reach the request arena and metadata
