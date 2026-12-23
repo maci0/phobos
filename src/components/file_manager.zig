@@ -444,9 +444,23 @@ pub const FileCtx = struct {
         return self.fileModified("gcodes", filename);
     }
 
-    /// `HistoryCtx.Files.metadata`.
+    /// `HistoryCtx.Files.metadata`. Runs under Core, so it never parses a file.
     pub fn gcodeMetadataErased(ctx: *anyopaque, arena: std.mem.Allocator, filename: []const u8) ?std.json.Value {
-        return fileMetadata(@ptrCast(@alignCast(ctx)), arena, filename) catch null;
+        const self: *FileCtx = @ptrCast(@alignCast(ctx));
+        return fileRecord(self, arena, resolveGcode(self, arena, filename) catch return null, .cached) catch null;
+    }
+
+    /// Cache the metadata of a gcode file for `gcodeMetadataErased`. Call off Core.
+    pub fn warmMetadata(self: *FileCtx, filename: []const u8) void {
+        const io = self.io orelse return;
+        const bus = self.bus orelse return;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const resolved = bus.core.run(io, resolveGcode, .{ self, arena.allocator(), filename }) catch return;
+        _ = fileRecord(self, arena.allocator(), resolved, .parse) catch |err| switch (err) {
+            error.MetadataNotAvailable => {},
+            else => std.log.warn("no metadata for the print of {s}: {}", .{ resolved.rel, err }),
+        };
     }
 
     /// Moonraker `_handle_operation_check`: while a print is active (printing
@@ -1594,8 +1608,14 @@ fn resolveGcode(ctx: *const FileCtx, alloc: std.mem.Allocator, filename: []const
     return resolveRequestPath(ctx, alloc, req);
 }
 
-/// The cached or newly parsed metadata of a gcode file. Needs no Core.
+/// The metadata of a gcode file with the last job that printed it. Needs no Core.
 fn metadataOf(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved) !std.json.Value {
+    return withLastJob(ctx, alloc, try fileRecord(ctx, alloc, resolved, .parse));
+}
+
+/// The metadata of a gcode file from the cache. An uncached file is parsed, or
+/// has no metadata with `.cached`.
+fn fileRecord(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, uncached: enum { cached, parse }) !std.json.Value {
     const io = try ctx.requireIo();
     const file = resolved.openFile(io, alloc) catch |err| return switch (accessError(err)) {
         error.NotFound => error.MetadataNotAvailable,
@@ -1607,11 +1627,12 @@ fn metadataOf(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved) !std.
 
     // Return the cached record if the file is unchanged (size + mtime). Avoids
     // re-reading and re-parsing up to 512 KiB on every request.
-    if (ctx.cachedMetadata(alloc, resolved.abs, st.size, mtime)) |cached| return withLastJob(ctx, alloc, cached);
+    if (ctx.cachedMetadata(alloc, resolved.abs, st.size, mtime)) |cached| return cached;
+    if (uncached == .cached) return error.MetadataNotAvailable;
 
     const value = try buildMetadata(io, ctx.gpa, alloc, file, st, resolved);
     ctx.cacheMetadata(resolved.abs, st.size, mtime, value);
-    return withLastJob(ctx, alloc, value);
+    return value;
 }
 
 /// Add the job that last printed this version of the file. The cache keeps

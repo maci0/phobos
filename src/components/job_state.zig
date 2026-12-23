@@ -220,10 +220,20 @@ pub const JobStateCtx = struct {
     pub fn getLoadedFilename(self: *JobStateCtx, alloc: std.mem.Allocator) ?[]u8 {
         self.lock();
         defer self.unlock();
-        if (!self.active.load(.acquire)) return null;
-        const v = self.last_print_stats.get("filename") orelse return null;
-        if (v != .string or v.string.len == 0) return null;
-        return alloc.dupe(u8, v.string) catch null;
+        return if (self.active.load(.acquire)) self.dupeFilename(alloc) else null;
+    }
+
+    /// Owned copy of the last reported filename, also when no print is active.
+    pub fn getFilename(self: *JobStateCtx, alloc: std.mem.Allocator) ?[]u8 {
+        self.lock();
+        defer self.unlock();
+        return self.dupeFilename(alloc);
+    }
+
+    fn dupeFilename(self: *const JobStateCtx, alloc: std.mem.Allocator) ?[]u8 {
+        const name = self.last_print_stats.get("filename") orelse return null;
+        if (name != .string or name.string.len == 0) return null;
+        return alloc.dupe(u8, name.string) catch null;
     }
 };
 

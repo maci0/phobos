@@ -396,8 +396,11 @@ pub const KlippyCtx = struct {
     /// The slice is borrowed; the handler must copy it before returning.
     on_klipper_path: ?*const fn (*anyopaque, []const u8) void = null,
     on_klipper_path_ctx: ?*anyopaque = null,
-    /// Borrowed callbacks run under Core. They copy or queue work; no round trips.
     event_ctx: ?*anyopaque = null,
+    /// Called with a status before Core is taken to process it, for file reads
+    /// that the callbacks below must not do. The status is borrowed.
+    before_status: ?*const fn (*anyopaque, std.json.Value) void = null,
+    /// Borrowed callbacks run under Core. They copy or queue work; no round trips.
     on_state: ?*const fn (*anyopaque, std.Io, State) void = null,
     on_status: ?*const fn (*anyopaque, std.Io, std.json.Value, std.json.Value) void = null,
     on_gcode: ?*const fn (*anyopaque, std.Io, std.json.Value) void = null,
@@ -845,6 +848,7 @@ pub const KlippyCtx = struct {
         if (frame != .object or jv.exceedsDepth(frame, jv.max_value_depth)) return error.InvalidFrame;
         if (frame.object.get("method")) |method| {
             if (method != .string) return error.InvalidFrame;
+            self.prepareStatus(frame.object.get("params"));
             return self.bus.core.run(io, dispatchRemoteMethod, .{ self, io, method.string, frame });
         }
         const id = frame.object.get("id") orelse return;
@@ -857,8 +861,11 @@ pub const KlippyCtx = struct {
         };
         // Before the response is handed over and before the next push. Core is
         // never taken under `pending_mutex`.
-        if (subscriber) |from| self.bus.core.run(io, publishSubscribeResult, .{ self, io, frame.object.get("result") orelse .null, from }) catch |err|
-            std.log.warn("klippy subscription status not published: {s}", .{@errorName(err)});
+        if (subscriber) |from| {
+            self.prepareStatus(frame.object.get("result"));
+            self.bus.core.run(io, publishSubscribeResult, .{ self, io, frame.object.get("result") orelse .null, from }) catch |err|
+                std.log.warn("klippy subscription status not published: {s}", .{@errorName(err)});
+        }
         self.pending_mutex.lockUncancelable(io);
         defer self.pending_mutex.unlock(io);
         const waiter = self.pending.get(id_num) orelse return;
@@ -866,6 +873,14 @@ pub const KlippyCtx = struct {
         waiter.response = parsed;
         retained = true;
         waiter.sem.post(io);
+    }
+
+    /// Announce the status in `container`, if any, to `before_status`.
+    fn prepareStatus(self: *const KlippyCtx, container: ?std.json.Value) void {
+        const object = container orelse return;
+        if (object != .object) return;
+        const status = object.object.get("status") orelse return;
+        if (self.before_status) |callback| if (self.event_ctx) |ctx| callback(ctx, status);
     }
 
     /// Record a status value under Core. False when it equals the last one seen.

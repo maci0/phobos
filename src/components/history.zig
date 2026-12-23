@@ -277,7 +277,8 @@ pub const HistoryCtx = struct {
         ctx: *anyopaque,
         /// Modification time of a gcode file; null when there is no such file.
         modified: *const fn (ctx: *anyopaque, filename: []const u8) ?f64,
-        /// Metadata of a gcode file, allocated in the arena; null without any.
+        /// Metadata of a gcode file, allocated in the arena; null when the file
+        /// has none or it has not been read yet. Called under Core.
         metadata: *const fn (ctx: *anyopaque, arena: std.mem.Allocator, filename: []const u8) ?json.Value,
     };
 
@@ -592,7 +593,11 @@ pub const HistoryCtx = struct {
     /// the file's own metadata record for `fileJob`.
     fn jobMetadata(self: *HistoryCtx, a: std.mem.Allocator, job: CurrentJob, id: []const u8) !std.json.Value {
         const files = self.files orelse return .{ .object = .empty };
-        const found = files.metadata(files.ctx, a, job.filename) orelse return .{ .object = .empty };
+        const found = files.metadata(files.ctx, a, job.filename) orelse {
+            if (files.modified(files.ctx, job.filename) == null) return .{ .object = .empty };
+            // Keep what was stored when the job started.
+            return try self.store.getItem(a, ns_history, ds.Key{ .segments = &.{ id, "metadata" } }) orelse .{ .object = .empty };
+        };
         if (found != .object) return .{ .object = .empty };
         var metadata = found.object;
         for ([_][]const u8{ "filename", "print_start_time", "job_id" }) |redundant| _ = metadata.orderedRemove(redundant);
@@ -2422,6 +2427,8 @@ test "prepJob: exists reports whether the gcode file is present" {
 
 /// One gcode file, `here.gcode`, modified at 7.5.
 const TestFiles = struct {
+    var unread = false;
+
     fn files(ctx: *anyopaque) HistoryCtx.Files {
         return .{ .ctx = ctx, .modified = modified, .metadata = metadata };
     }
@@ -2429,7 +2436,7 @@ const TestFiles = struct {
         return if (std.mem.eql(u8, name, "here.gcode")) 7.5 else null;
     }
     fn metadata(ctx: *anyopaque, a: std.mem.Allocator, name: []const u8) ?std.json.Value {
-        if (modified(ctx, name) == null) return null;
+        if (unread or modified(ctx, name) == null) return null;
         return mkParams(a, "{\"filename\":\"here.gcode\",\"modified\":7.5,\"size\":3,\"print_start_time\":null,\"job_id\":null,\"slicer\":\"S\"}") catch null;
     }
 };
@@ -2450,6 +2457,9 @@ test "a job stores its file's metadata and the file remembers its last job" {
         const last = (try ctx.fileJob(a, "here.gcode", 7.5)).?;
         try testing.expectEqualStrings(id, last.job_id);
         try testing.expectEqual(ctx.current_job.?.start_time, last.start_time);
+        // The second job ends while the file's metadata cannot be looked up.
+        TestFiles.unread = std.mem.eql(u8, id, "000002");
+        defer TestFiles.unread = false;
         ctx.onJobStateChanged(JobEvent.complete, here, here);
         const job = (try db.getItem(a, ns_history, id)).?.object;
         try testing.expectEqualStrings("{\"modified\":7.5,\"size\":3,\"slicer\":\"S\"}", try std.json.Stringify.valueAlloc(a, job.get("metadata").?, .{}));
