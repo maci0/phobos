@@ -601,16 +601,6 @@ pub const SqliteStore = struct {
         if (try self.hasTable("job_history")) {
             try self.execSql("DELETE FROM job_history");
         }
-        // The migrated totals rows are the table half of the same
-        // logical history: left behind, totalsFromTable resurrects the
-        // pre-delete totals as `history_totals.totals` on every later
-        // read (getRecord/getNamespace fall back to the table), the
-        // same resurrection deleteRecord guards against when the last
-        // `totals` field is removed. Clearing every job must clear
-        // their aggregate too; other providers' rows stay untouched.
-        if (try self.hasTable("job_totals")) {
-            try self.execSql("DELETE FROM job_totals WHERE provider='history'");
-        }
         try self.execSql("COMMIT");
     }
 
@@ -2403,7 +2393,7 @@ test "SqliteStore: deleteAllHistoryJobs clears KV and migrated rows in one call"
     _ = try s.getNamespace(a, "history_totals");
 }
 
-test "SqliteStore: deleteAllHistoryJobs clears migrated totals with the jobs" {
+test "SqliteStore: deleteAllHistoryJobs keeps migrated totals" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2418,19 +2408,12 @@ test "SqliteStore: deleteAllHistoryJobs clears migrated totals with the jobs" {
         \\ ('history','total_time',NULL,10,'default'),
         \\ ('other','reading',NULL,99,'default');
     );
-    // Sanity: the table half is what a totals read falls back to.
-    try testing.expectEqual(@as(f64, 10), (try s.totalsFromTable(a)).object.get("totals").?.object.get("total_time").?.float);
     try s.dataStore().deleteAllHistoryJobs(a);
-    // No resurrection: neither the table aggregate nor the namespace
-    // fallback may serve the deleted jobs' totals afterwards.
-    try testing.expectEqual(@as(usize, 0), (try s.totalsFromTable(a)).object.count());
-    try testing.expect((try s.getItem(a, "history_totals", "totals")) == null);
-    try testing.expect((try s.getNamespace(a, "history_totals")).object.get("totals") == null);
-    // Other providers' migrated totals are not this operation's data.
-    const stmt = try s.prepare("SELECT total FROM job_totals WHERE provider='other'");
-    defer _ = c.sqlite3_finalize(stmt);
-    try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
-    try testing.expectEqual(@as(f64, 99), c.sqlite3_column_double(stmt, 0));
+    try testing.expectEqual(@as(usize, 0), (try s.getNamespace(a, "history")).object.count());
+    // Moonraker clears totals only through reset_totals.
+    const totals = (try s.getItem(a, "history_totals", "totals")).?.object;
+    try testing.expectEqual(@as(f64, 9), totals.get("total_jobs").?.float);
+    try testing.expectEqual(@as(f64, 10), totals.get("total_time").?.float);
 }
 
 test "SqliteStore: deleteAllHistoryJobs on a fresh db without job_history succeeds" {
