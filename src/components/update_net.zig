@@ -395,7 +395,12 @@ pub fn install(alloc: Allocator, io: Io, target: Target, src: Source, release: R
     }
     const has_backup = if (target.parent.openDir(io, target.backup, .{ .follow_symlinks = false })) |backup| blk: {
         defer backup.close(io);
-        _ = try installed(alloc, io, backup, src);
+        // Recovery leaves the broken install here. Rollback validates it again,
+        // so it must not stop a newer install from replacing it.
+        _ = installed(alloc, io, backup, src) catch |err| switch (err) {
+            error.GitDirectory, error.OutOfMemory, error.Canceled => return err,
+            else => {},
+        };
         break :blk true;
     } else |err| switch (err) {
         error.FileNotFound => false,
@@ -632,7 +637,19 @@ test "recover reinstalls over an invalid install but refuses a git checkout" {
     defer recovered.close(io);
     try testing.expectEqualStrings("new client", try readText(alloc, io, recovered, "index.html"));
 
-    try recovered.createDir(io, ".git", .default_dir);
+    // The broken tree is now the rollback copy. It cannot be rolled back to,
+    // and the next install replaces it.
+    try testing.expectError(error.InvalidRelease, rollback(alloc, io, target, fixture_source));
+    try recovered.writeFile(io, .{ .sub_path = "release_info.json", .data = fixture_v1 });
+    serving = try io.concurrent(FixtureHttp.serve, .{&server});
+    try testing.expect(try install(alloc, io, target, fixture_source, served, false));
+    serving.await(io);
+    try rollback(alloc, io, target, fixture_source);
+    try testing.expectEqualStrings("1.0", (try target.read(alloc, io, fixture_source)).version);
+
+    const current = try target.parent.openDir(io, target.name, .{});
+    defer current.close(io);
+    try current.createDir(io, ".git", .default_dir);
     try testing.expectError(error.GitDirectory, install(alloc, io, target, fixture_source, release, true));
 }
 
