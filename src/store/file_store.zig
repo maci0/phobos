@@ -90,10 +90,10 @@ pub const FileStore = struct {
         jw.write(jv.StringifyValue{ .value = .{ .object = obj } }) catch return Error.BackendError;
         const bytes = aw.written();
         // Never publish a namespace this backend could not load back:
-        // load caps at max_file, so an over-cap file would brick every
+        // load rejects max_file bytes and up, so such a file would brick every
         // later op on the namespace with BackendError. Refuse here,
         // before any temp file is created, leaving the old file intact.
-        if (bytes.len > max_file) return Error.BackendError;
+        if (bytes.len >= max_file) return Error.BackendError;
 
         // Namespace files hold the same secrets as a backup (API key,
         // JWT seeds, password hashes), so publish owner-only regardless
@@ -368,7 +368,7 @@ pub const FileStore = struct {
             if (parts.next() != null) return Error.BackendError;
             const ns_len = std.fmt.parseInt(usize, ns_len_s, 10) catch return Error.BackendError;
             const byt_len = std.fmt.parseInt(usize, byt_len_s, 10) catch return Error.BackendError;
-            if (ns_len == 0 or ns_len > 4096 or byt_len > max_file) return Error.BackendError;
+            if (ns_len == 0 or ns_len > 4096 or byt_len >= max_file) return Error.BackendError;
             rest = rest[nl + 1 ..];
             if (rest.len < ns_len + byt_len) return Error.BackendError;
             const ns = rest[0..ns_len];
@@ -736,7 +736,8 @@ test "FileStore: empty and backslash namespaces rejected; over-cap save refused 
     // must be refused at save time, not published unloadable: the prior
     // value stays readable.
     try fs.insertItem(a, "big", "k", .{ .string = "before" });
-    const huge = try a.alloc(u8, FileStore.max_file + 1024);
+    // {"k":"..."} around the string brings the file to exactly max_file.
+    const huge = try a.alloc(u8, FileStore.max_file - "{\"k\":\"\"}".len);
     @memset(huge, 'x');
     try testing.expectError(Error.BackendError, fs.insertItem(a, "big", "k", .{ .string = huge }));
     try testing.expectEqualStrings("before", (try fs.getItem(a, "big", "k")).?.string);
