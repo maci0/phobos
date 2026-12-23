@@ -379,7 +379,7 @@ pub const FileStore = struct {
             const ns = rest[0..ns_len];
             const bytes = rest[ns_len .. ns_len + byt_len];
             // Validate namespace + JSON object before any mutation.
-            _ = try fileName(arena, ns);
+            _ = fileName(arena, ns) catch |err| return if (err == Error.InvalidKey) Error.BackendError else err;
             const v = json.parseFromSliceLeaky(json.Value, arena, bytes, .{}) catch return Error.BackendError;
             if (v != .object) return Error.BackendError;
             // A repeated namespace would apply twice and report twice;
@@ -764,6 +764,22 @@ test "FileStore: empty and backslash namespaces rejected; over-cap save refused 
     @memset(huge, 'x');
     try testing.expectError(Error.BackendError, fs.insertItem(a, "big", "k", .{ .string = huge }));
     try testing.expectEqualStrings("before", (try fs.getItem(a, "big", "k")).?.string);
+}
+
+test "FileStore restore: a namespace naming a path is a bad archive, not a bad request" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    var fs = try FileStore.open(testing.io, try std.Io.Dir.path.join(a, &.{ root, "db" }));
+    defer fs.deinit();
+    try fs.insertItem(a, "keep", "k", .{ .integer = 1 });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crafted", .data = FileStore.backup_magic ++ "9 2\n../escape{}" });
+    const src = try a.dupeSentinel(u8, try std.Io.Dir.path.join(a, &.{ root, "crafted" }), 0);
+    try testing.expectError(Error.BackendError, fs.restoreDatabase(a, src));
+    try testing.expectEqual(@as(i64, 1), (try fs.getItem(a, "keep", "k")).?.integer);
 }
 
 test "fuzz FileStore restore: mutated archives never crash or mutate on error" {
