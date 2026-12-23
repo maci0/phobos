@@ -525,7 +525,7 @@ const Parser = struct {
         }
         // cond false: discard true branch (already skip-parsed), take else.
         if (self.match("else")) return self.parseExpr();
-        return .null;
+        return missing_value;
     }
 
     fn parseOr(self: *Parser) RenderError!Value {
@@ -625,7 +625,11 @@ const Parser = struct {
         var v = try self.parseMul();
         while (true) {
             if (self.match("+")) {
-                v = try self.binop('+', v, try self.parseMul());
+                const r = try self.parseMul();
+                v = if (self.skip == 0 and v == .string and r == .string)
+                    .{ .string = try std.mem.concat(self.ctx.arena, u8, &.{ v.string, r.string }) }
+                else
+                    try self.binop('+', v, r);
             } else if (self.match("-")) {
                 v = try self.binop('-', v, try self.parseMul());
             } else break;
@@ -1066,23 +1070,23 @@ fn applyNamedFilter(arena: std.mem.Allocator, name: []const u8, v: Value, arg: ?
         };
     } else if (std.mem.eql(u8, name, "first")) {
         return switch (v) {
-            .array => |a| if (a.items.len > 0) a.items[0] else .null,
-            .string, .number_string => |s| if (s.len > 0) .{ .string = s[0..unicode_case.firstCodepointLen(s)] } else .null,
+            .array => |a| if (a.items.len > 0) a.items[0] else missing_value,
+            .string, .number_string => |s| if (s.len > 0) .{ .string = s[0..unicode_case.firstCodepointLen(s)] } else missing_value,
             .object => |o| blk: {
                 var it = o.iterator();
-                break :blk if (it.next()) |kv| .{ .string = kv.key_ptr.* } else .null;
+                break :blk if (it.next()) |kv| .{ .string = kv.key_ptr.* } else missing_value;
             },
             else => error.EvalError,
         };
     } else if (std.mem.eql(u8, name, "last")) {
         return switch (v) {
-            .array => |a| if (a.items.len > 0) a.items[a.items.len - 1] else .null,
-            .string, .number_string => |s| if (s.len > 0) .{ .string = s[s.len - unicode_case.lastCodepointLen(s) ..] } else .null,
+            .array => |a| if (a.items.len > 0) a.items[a.items.len - 1] else missing_value,
+            .string, .number_string => |s| if (s.len > 0) .{ .string = s[s.len - unicode_case.lastCodepointLen(s) ..] } else missing_value,
             .object => |o| blk: {
                 var it = o.iterator();
                 var key: ?[]const u8 = null;
                 while (it.next()) |kv| key = kv.key_ptr.*;
-                break :blk if (key) |k| .{ .string = k } else .null;
+                break :blk if (key) |k| .{ .string = k } else missing_value;
             },
             else => error.EvalError,
         };
@@ -1221,35 +1225,24 @@ fn numericCmp(l: Value, r: Value) ?std.math.Order {
 
 fn compare(op: []const u8, l: Value, r: Value) RenderError!bool {
     if (std.mem.eql(u8, op, "in")) return try contains(r, l);
-    // Numeric comparison when both coerce to numbers. NaN (unordered)
-    // falls through to structural equality, where it equals nothing.
-    if (numericCmp(l, r)) |ord| {
-        if (std.mem.eql(u8, op, "==")) return ord == .eq;
-        if (std.mem.eql(u8, op, "!=")) return ord != .eq;
-        if (std.mem.eql(u8, op, "<")) return ord == .lt;
-        if (std.mem.eql(u8, op, "<=")) return ord != .gt;
-        if (std.mem.eql(u8, op, ">")) return ord == .gt;
-        if (std.mem.eql(u8, op, ">=")) return ord != .lt;
-    }
-    // String/structural equality.
-    const eq = valueEql(l, r);
-    if (std.mem.eql(u8, op, "==")) return eq;
-    if (std.mem.eql(u8, op, "!=")) return !eq;
-    return error.EvalError;
-}
-
-/// Python `in` equality for array membership: numeric pairs compare by
-/// value across int/float (`1.0 in [1]` is true, `2**53+1 in [float(2**53)]`
-/// is false), everything else structurally.
-fn memberEql(item: Value, needle: Value) bool {
-    if (numericCmp(item, needle)) |ord| return ord == .eq;
-    return valueEql(item, needle);
+    if (std.mem.eql(u8, op, "==")) return valueEql(l, r);
+    if (std.mem.eql(u8, op, "!=")) return !valueEql(l, r);
+    // Two strings order by code point. A string against a number is an error
+    // in Python; here the string is read as a number.
+    const ord = if (l == .string and r == .string)
+        std.mem.order(u8, l.string, r.string)
+    else
+        numericCmp(l, r) orelse return error.EvalError;
+    if (std.mem.eql(u8, op, "<")) return ord == .lt;
+    if (std.mem.eql(u8, op, "<=")) return ord != .gt;
+    if (std.mem.eql(u8, op, ">")) return ord == .gt;
+    return ord != .lt;
 }
 
 fn contains(haystack: Value, needle: Value) RenderError!bool {
     return switch (haystack) {
         .array => |a| {
-            for (a.items) |it| if (memberEql(it, needle)) return true;
+            for (a.items) |it| if (valueEql(it, needle)) return true;
             return false;
         },
         .object => |o| switch (needle) {
@@ -1264,14 +1257,20 @@ fn contains(haystack: Value, needle: Value) RenderError!bool {
     };
 }
 
+/// Python `==`: numbers and booleans compare by value across types, a string
+/// never equals a number, containers compare item by item.
 fn valueEql(l: Value, r: Value) bool {
     return switch (l) {
         .string => |a| r == .string and std.mem.eql(u8, a, r.string),
-        .bool => |a| r == .bool and a == r.bool,
+        .number_string => |a| r == .number_string and std.mem.eql(u8, a, r.number_string),
         .null => r == .null,
-        .integer => |a| r == .integer and a == r.integer,
-        .float => |a| r == .float and a == r.float,
-        else => false,
+        .integer, .float, .bool => r != .string and (numericCmp(l, r) orelse return false) == .eq,
+        .array => |a| r == .array and a.items.len == r.array.items.len and for (a.items, r.array.items) |x, y| {
+            if (!valueEql(x, y)) break false;
+        } else true,
+        .object => |a| r == .object and a.count() == r.object.count() and for (a.keys(), a.values()) |key, value| {
+            if (!valueEql(value, r.object.get(key) orelse break false)) break false;
+        } else true,
     };
 }
 
@@ -1396,9 +1395,53 @@ fn toString(arena: std.mem.Allocator, v: Value) RenderError![]const u8 {
             break :blk arena.print("{s}.0", .{s}) catch error.OutOfMemory;
         },
         .bool => |b| if (b) "True" else "False",
-        .null => "",
-        else => error.EvalError,
+        .null => "None",
+        .array, .object => blk: {
+            var out: std.ArrayList(u8) = .empty;
+            try appendRepr(&out, arena, v);
+            break :blk out.items;
+        },
     };
+}
+
+/// Python `repr`, which `str` uses for the items of a container.
+fn appendRepr(out: *std.ArrayList(u8), arena: std.mem.Allocator, v: Value) RenderError!void {
+    switch (v) {
+        .string => |s| {
+            const quote: u8 = if (std.mem.findScalar(u8, s, '\'') != null and std.mem.findScalar(u8, s, '"') == null) '"' else '\'';
+            try out.append(arena, quote);
+            for (s) |byte| switch (byte) {
+                '\n' => try out.appendSlice(arena, "\\n"),
+                '\r' => try out.appendSlice(arena, "\\r"),
+                '\t' => try out.appendSlice(arena, "\\t"),
+                else => if (byte == quote or byte == '\\') {
+                    try out.appendSlice(arena, &.{ '\\', byte });
+                } else if (std.ascii.isControl(byte)) {
+                    try out.print(arena, "\\x{x:0>2}", .{byte});
+                } else try out.append(arena, byte),
+            };
+            try out.append(arena, quote);
+        },
+        .array => |a| {
+            try out.append(arena, '[');
+            for (a.items, 0..) |item, i| {
+                if (i != 0) try out.appendSlice(arena, ", ");
+                try appendRepr(out, arena, item);
+            }
+            try out.append(arena, ']');
+        },
+        .object => |o| {
+            try out.append(arena, '{');
+            for (o.keys(), o.values(), 0..) |key, value, i| {
+                if (i != 0) try out.appendSlice(arena, ", ");
+                try appendRepr(out, arena, .{ .string = key });
+                try out.appendSlice(arena, ": ");
+                try appendRepr(out, arena, value);
+            }
+            try out.append(arena, '}');
+        },
+        else => try out.appendSlice(arena, try toString(arena, v)),
+    }
 }
 
 /// Python `str.strip(chars)`: strip leading/trailing code points in chars.
@@ -1704,6 +1747,23 @@ test "nested parentheses cost no exponential number of steps" {
     const open: [20]u8 = @splat('(');
     const close: [20]u8 = @splat(')');
     try testing.expectEqualStrings("2", try renderTextForTest(a, try a.print("{{ {s}1 + 1{s} }}", .{ &open, &close }), &.{}));
+}
+
+test "equality, string operators and container output match Jinja" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = try std.json.parseFromSliceLeaky(Value, a, "{\"a\":1,\"b\":[1,\"it's\",null,true,2.0,\"x\\\"y\\n\"]}", .{});
+    const same = try std.json.parseFromSliceLeaky(Value, a, "{\"b\":[1,\"it's\",null,true,2.0,\"x\\\"y\\n\"],\"a\":1.0}", .{});
+    for ([_][2][]const u8{
+        .{ "{ \"1\" + \"2\" }", "12" },
+        .{ "{ \"1.0\" == \"1\" }{ \"1\" == 1 }{ 1 == 1.0 }{ true == 1 }{ 1 in [\"1\"] }", "FalseFalseTrueTrueFalse" },
+        .{ "{ \"10\" < \"9\" }{ \"a\" < \"b\" }{ \"b\" <= \"a\" }", "TrueTrueFalse" },
+        .{ "{ [1, 2] == [1, 2] }{ [1, 2] == [2, 1] }{ d == same }{ d != same }", "TrueFalseTrueFalse" },
+        .{ "{ none }{ none ~ \"a\" }", "NoneNonea" },
+        .{ "{ d }", "{'a': 1, 'b': [1, \"it's\", None, True, 2.0, 'x\"y\\n']}" },
+        .{ "{ []|first }{ 1 if false }", "" },
+    }) |case| try testing.expectEqualStrings(case[1], try renderTextForTest(a, case[0], &.{ .{ "d", d }, .{ "same", same } }));
 }
 
 test "sensor template: chained comparisons match Jinja" {
