@@ -471,6 +471,39 @@ test "button templates dispatch methods, persist user data and debounce GPIO edg
     try std.testing.expectEqual(@as(i64, 2), button.user_data.object.get("count").?.integer);
 }
 
+test "user data cannot hold itself" {
+    // Printing, comparing or encoding such a value would never end.
+    for ([_][]const u8{
+        "{% do user_data.__setitem__('a', user_data) %}{ user_data }",
+        "{% do user_data.__setitem__('a', user_data) %}{ user_data == user_data }",
+        "{% do user_data.__setitem__('a', user_data) %}{ user_data|tojson }",
+        "{% do user_data.__setitem__('a', [user_data]) %}{ user_data == user_data }",
+        "{% set held = {'b': {'c': user_data}} %}{% do user_data.__setitem__('a', held) %}{ held == held }",
+    }) |template| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var cfg = Config.init(a);
+        try cfg.parseString(try a.print("[button test]\npin: gpiochip0/gpio23\non_press: {{% do user_data.__setitem__('a', 1) %}}{s}{{% do user_data.__setitem__('a', 2) %}}\n", .{template}));
+        var ctx = ButtonCtx.init(std.testing.allocator, null);
+        defer ctx.deinit();
+        try ctx.configure(&cfg);
+        const button = ctx.buttons.get("test").?;
+        ctx.initialize(button, false, 1);
+        try ctx.edge("test", true, 1);
+        // The stack of a server task.
+        const press = struct {
+            fn run(owner: *ButtonCtx, alloc: std.mem.Allocator, result: *anyerror!void) void {
+                result.* = owner.tick(2, alloc);
+            }
+        }.run;
+        var result: anyerror!void = {};
+        (try std.Thread.spawn(.{ .stack_size = @import("../transport/listener.zig").Listener.handler_stack_size }, press, .{ &ctx, a, &result })).join();
+        try result;
+        try std.testing.expectEqual(1, button.user_data.object.get("a").?.integer);
+    }
+}
+
 test "user data fills its limit, and a value above it changes nothing" {
     var ctx = ButtonCtx.init(std.testing.allocator, null);
     defer ctx.deinit();

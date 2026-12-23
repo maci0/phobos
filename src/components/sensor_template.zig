@@ -701,7 +701,7 @@ const Parser = struct {
         if (self.match("not")) {
             if (!self.match("in")) return error.ParseError;
             const r = try self.parseConcat();
-            return .{ .bool = self.skip == 0 and !try contains(r, l) };
+            return .{ .bool = self.skip == 0 and !try compare("in", l, r) };
         }
         const ops = [_][]const u8{ "==", "!=", "<=", ">=", "<", ">", "in" };
         // Chained comparisons (Python/Jinja): `a < b < c` is
@@ -1054,12 +1054,11 @@ const Parser = struct {
         }
         if (std.mem.eql(u8, name, "range")) return self.makeRange(args[0..n]);
         if (self.ctx.native) |native| {
-            for (args[0..n]) |*arg| if (missing(arg.*)) {
-                arg.* = .null;
+            for ([_][]Value{ args[0..n], kwargs.values() }) |group| for (group) |*arg| {
+                if (missing(arg.*)) arg.* = .null;
+                try checkWalk(arg.*);
             };
-            for (kwargs.values()) |*arg| if (missing(arg.*)) {
-                arg.* = .null;
-            };
+            if (std.mem.endsWith(u8, name, ".__setitem__")) for (args[0..n]) |arg| if (holdsNative(arg)) return error.EvalError;
             const result = try native.call(native.ctx, name, args[0..n], kwargs, self.ctx.arena);
             if (std.mem.endsWith(u8, name, ".__setitem__") and n == 2 and args[0] == .string) {
                 const root = name[0 .. name.len - ".__setitem__".len];
@@ -1187,6 +1186,7 @@ fn applyFilter(arena: std.mem.Allocator, filter: Filter, v: Value, args: FilterA
     switch (filter) {
         .tojson => {
             if (missing(v)) return error.EvalError;
+            try checkWalk(v);
             return .{ .string = std.json.Stringify.valueAlloc(arena, v, .{}) catch return error.OutOfMemory };
         },
         .fromjson => {
@@ -1661,6 +1661,7 @@ fn numericCmp(l: Value, r: Value) ?std.math.Order {
 }
 
 fn compare(op: []const u8, l: Value, r: Value) RenderError!bool {
+    try checkWalk(l);
     if (std.mem.eql(u8, op, "in")) return try contains(r, l);
     if (std.mem.eql(u8, op, "==")) return valueEql(l, r);
     if (std.mem.eql(u8, op, "!=")) return !valueEql(l, r);
@@ -1695,7 +1696,8 @@ fn contains(haystack: Value, needle: Value) RenderError!bool {
 }
 
 /// Python `==`: numbers and booleans compare by value across types, a string
-/// never equals a number, containers compare item by item.
+/// never equals a number, containers compare item by item. One side has passed
+/// `checkWalk`.
 fn valueEql(l: Value, r: Value) bool {
     return switch (l) {
         .string => |a| r == .string and std.mem.eql(u8, a, r.string),
@@ -1816,11 +1818,45 @@ fn toString(arena: std.mem.Allocator, v: Value) RenderError![]const u8 {
         .bool => |b| if (b) "True" else "False",
         .null => "None",
         .array, .object => blk: {
+            try checkWalk(v);
             var out: std.ArrayList(u8) = .empty;
             try appendRepr(&out, arena, v);
             break :blk out.items;
         },
     };
+}
+
+/// Every walk over a value (print, compare, `tojson`, a native method) recurses,
+/// and visits a part again wherever it occurs. Call this before one: a value too
+/// deep or too large to walk is an error.
+fn checkWalk(v: Value) RenderError!void {
+    var nodes: usize = max_render_steps;
+    return countNodes(v, jv.max_value_depth, &nodes);
+}
+
+fn countNodes(v: Value, depth: usize, nodes: *usize) RenderError!void {
+    if (nodes.* == 0) return error.EvalError;
+    nodes.* -= 1;
+    const parts = children(v) orelse return;
+    if (depth == 0) return error.EvalError;
+    for (parts) |part| try countNodes(part, depth - 1, nodes);
+}
+
+fn children(v: Value) ?[]const Value {
+    return switch (v) {
+        .array => |a| a.items,
+        .object => |o| o.values(),
+        else => null,
+    };
+}
+
+/// Whether `v` is or holds an object that a native `__setitem__` changes. Stored
+/// in that object, it would contain itself.
+fn holdsNative(v: Value) bool {
+    if (v == .object and v.object.contains("__native")) return true;
+    return for (children(v) orelse return false) |part| {
+        if (holdsNative(part)) break true;
+    } else false;
 }
 
 /// Python `repr`, which `str` uses for the items of a container.
@@ -1938,6 +1974,55 @@ test "renderText calls native methods with positional and keyword arguments" {
     defer template.deinit();
     try testing.expectEqualStrings("off", try template.renderText(a, vars, .{ .ctx = &calls, .call = Calls.call }));
     try testing.expectEqual(@as(usize, 1), calls.count);
+}
+
+test "a value too deep or too large to walk is an error" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The shared list of 40 levels has 2^40 parts.
+    for ([_]struct { []const u8, usize }{ .{ "{% set x = [x] %}", 200 }, .{ "{% set x = {'k': x} %}", 200 }, .{ "{% set x = [x, x] %}", 40 } }) |case| {
+        for ([_][]const u8{ "{ x }", "{ x == x }", "{ x in [x] }", "{ x not in [x] }", "{ x|tojson }", "{ [x]|join }", "{ {'q': x}|urlencode }", "{% do call(x) %}", "{% do call(k=x) %}" }) |use| {
+            var source: std.ArrayList(u8) = .empty;
+            try source.appendSlice(a, "{% set x = 1 %}");
+            for (0..case[1]) |_| try source.appendSlice(a, case[0]);
+            try source.appendSlice(a, use);
+            var template = try Template.init(testing.allocator, source.items);
+            defer template.deinit();
+            var called = false;
+            const native: Native = .{ .ctx = &called, .call = struct {
+                fn call(ctx: *anyopaque, _: []const u8, _: []const Value, _: std.json.ObjectMap, _: std.mem.Allocator) RenderError!Value {
+                    @as(*bool, @ptrCast(ctx)).* = true;
+                    return .null;
+                }
+            }.call };
+            try testing.expectError(error.EvalError, template.renderText(a, .empty, native));
+            try testing.expect(!called);
+        }
+    }
+}
+
+test "fuzz checkWalk accepts exactly the values that a full walk can visit" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var v: Value = .{ .integer = 1 };
+            var nodes: usize = 1;
+            const levels = smith.valueRangeAtMostWithHash(u8, 0, 110, 0);
+            for (0..levels) |_| {
+                const width = smith.valueRangeAtMostWithHash(u8, 1, 2, 1);
+                const items = try a.alloc(Value, width);
+                @memset(items, v);
+                v = newArray(a, items);
+                nodes = nodes *| width +| 1;
+            }
+            const fits = levels <= jv.max_value_depth and nodes <= max_render_steps;
+            try testing.expectEqual(fits, if (checkWalk(v)) |_| true else |_| false);
+            try testing.expect(!holdsNative(.{ .integer = 1 }));
+        }
+    }.run, .{});
 }
 
 test "a native __setitem__ inside a loop is visible after it" {
