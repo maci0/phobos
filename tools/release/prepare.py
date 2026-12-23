@@ -65,11 +65,20 @@ def package_version(root: Path) -> str:
     return match[1]
 
 
-def release_notes(root: Path, version: str, repository: str) -> str:
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def require_repository(repository: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or any(
         part in (".", "..") for part in repository.split("/")
     ):
         raise ValueError("invalid repository name")
+
+
+def release_notes(root: Path, version: str, repository: str) -> str:
+    require_repository(repository)
     notes = root / f"docs/releases/v{version}.md"
 
     def absolute_link(match: re.Match[str]) -> str:
@@ -92,10 +101,7 @@ def package_zip(
     """Wrap an already verified source-build artifact for Moonraker's ZIP updater."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("invalid package version")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or any(
-        part in (".", "..") for part in repository.split("/")
-    ):
-        raise ValueError("invalid repository name")
+    require_repository(repository)
     if not re.fullmatch(rf"phobos-v{re.escape(version)}-[A-Za-z0-9_.+-]+", binary.name):
         raise ValueError("invalid binary asset name")
     owner, project = repository.split("/")
@@ -187,8 +193,7 @@ def sqlite_version_and_hash(root: Path) -> tuple[str, str]:
     for name, want in expected.items():
         if name not in ("sqlite3.c", "sqlite3.h"):
             raise ValueError(f"unexpected entry in SHA256SUMS: {name}")
-        with (root / "vendor/sqlite" / name).open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        actual = sha256_file(root / "vendor/sqlite" / name)
         if actual != want:
             raise ValueError(
                 f"vendored sqlite checksum mismatch: {name} "
@@ -223,10 +228,7 @@ def sbom_document(
     One file entry per release asset lets scanners match SBOM entries
     to release files by hash.
     """
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or any(
-        part in (".", "..") for part in repository.split("/")
-    ):
-        raise ValueError("invalid repository name")
+    require_repository(repository)
     sqlite_ver, sqlite_hash = sqlite_version_and_hash(root)
     app = {
         "type": "application",
@@ -327,8 +329,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
             r"([0-9a-f]{64})  " + re.escape(asset) + r"\n?",
             (directory / "SHA256SUMS").read_text(encoding="utf-8"),
         )
-        with (directory / asset).open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        actual = sha256_file(directory / asset)
         if match is None or match[1] != actual:
             raise ValueError(f"asset checksum mismatch: {profile}")
         buildinfo_path = directory / "buildinfo.txt"
@@ -343,8 +344,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
         checksums.append(f"{actual}  {asset}\n")
         asset_hashes[asset] = actual
         zipped = package_zip(root, output / asset, output, version, repository)
-        with zipped.open("rb") as stream:
-            zipped_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        zipped_hash = sha256_file(zipped)
         checksums.append(f"{zipped_hash}  {zipped.name}\n")
         asset_hashes[zipped.name] = zipped_hash
         metadata.append(entry)
@@ -355,8 +355,7 @@ def assemble(root: Path, source: Path, output: Path, repository: str) -> None:
     notice.write_bytes(sqlite_notice(root))
     notice.chmod(0o644)
     _normalize_mtime(notice, epoch)
-    with notice.open("rb") as stream:
-        notice_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    notice_hash = sha256_file(notice)
     checksums.append(f"{notice_hash}  {notice.name}\n")
     asset_hashes[notice.name] = notice_hash
     # newline="": text mode would translate LF to CRLF on Windows,
