@@ -1146,6 +1146,8 @@ test "refresh worker wakes an entry dismissed while it waits for the next refres
         if (env.ctx.wake_at.load(.monotonic) == no_wake) break;
         try io.sleep(.fromMilliseconds(10), .awake);
     } else return error.TestUnexpectedResult;
+    env.core.lock(io);
+    defer env.core.unlock(io);
     const stored = (try env.mem.dataStore().getItem(a, ns_entries, "000001")).?.object;
     try testing.expect(!stored.get("dismissed").?.bool);
 }

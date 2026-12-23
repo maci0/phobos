@@ -1922,9 +1922,9 @@ test "SqliteStore: open adds the history-order index to a plain namespace_store"
         try legacy.execSql("DROP INDEX IF EXISTS idx_namespace_store_ns_lenkey;");
         legacy.deinit();
     }
-    var s = try SqliteStore.open(io, path);
-    defer s.deinit();
     {
+        var s = try SqliteStore.open(io, path);
+        defer s.deinit();
         const stmt = try s.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name='idx_namespace_store_ns_lenkey'");
         defer _ = c.sqlite3_finalize(stmt);
         try testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt));
@@ -1932,7 +1932,6 @@ test "SqliteStore: open adds the history-order index to a plain namespace_store"
         try testing.expect(std.mem.find(u8, sql, "length(key)") != null);
     }
     // Reopen stays idempotent (IF NOT EXISTS): no duplicate-index error.
-    s.deinit();
     var s2 = try SqliteStore.open(io, path);
     defer s2.deinit();
 }
