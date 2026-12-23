@@ -91,11 +91,12 @@ pub const default_sources = [_]Source{
 fn githubOwnerRepo(origin: []const u8) struct { owner: []const u8, repo: []const u8 } {
     const marker = "github.com/";
     const at = std.mem.find(u8, origin, marker) orelse return .{ .owner = "?", .repo = "?" };
-    var rest = origin[at + marker.len ..];
-    if (std.mem.endsWith(u8, rest, ".git")) rest = rest[0 .. rest.len - 4];
-    const slash = std.mem.findScalar(u8, rest, '/') orelse return .{ .owner = "?", .repo = "?" };
-    if (slash + 1 >= rest.len) return .{ .owner = "?", .repo = "?" };
-    return .{ .owner = rest[0..slash], .repo = rest[slash + 1 ..] };
+    var segments = std.mem.splitScalar(u8, origin[at + marker.len ..], '/');
+    const owner = segments.first();
+    var repo = segments.next() orelse "";
+    if (std.mem.endsWith(u8, repo, ".git")) repo = repo[0 .. repo.len - 4];
+    if (owner.len == 0 or repo.len == 0) return .{ .owner = "?", .repo = "?" };
+    return .{ .owner = owner, .repo = repo };
 }
 
 /// Moonraker's updater set: `system` only when `enable_system_updates` is true
@@ -270,10 +271,44 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
     }
 }
 
+test "githubOwnerRepo takes only the owner and repository segments" {
+    const cases = [_][3][]const u8{
+        .{ "https://github.com/Arksine/moonraker.git", "Arksine", "moonraker" },
+        .{ "https://github.com/Arksine/moonraker/", "Arksine", "moonraker" },
+        .{ "https://github.com/Arksine/moonraker.git/", "Arksine", "moonraker" },
+        .{ "https://github.com/Arksine/moonraker/tree/master", "Arksine", "moonraker" },
+        .{ "https://github.com//moonraker", "?", "?" },
+        .{ "https://github.com/Arksine/.git", "?", "?" },
+        .{ "https://github.com/Arksine", "?", "?" },
+        .{ "https://example.com/Arksine/moonraker", "?", "?" },
+    };
+    for (cases) |case| {
+        const parsed = githubOwnerRepo(case[0]);
+        try testing.expectEqualStrings(case[1], parsed.owner);
+        try testing.expectEqualStrings(case[2], parsed.repo);
+    }
+}
+
+test "fuzz githubOwnerRepo returns non-empty segments without a separator" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var buffer: [64]u8 = undefined;
+            const marker = "https://github.com/";
+            @memcpy(buffer[0..marker.len], marker);
+            smith.bytesWithHash(buffer[marker.len..], 0);
+            const parsed = githubOwnerRepo(&buffer);
+            inline for (.{ parsed.owner, parsed.repo }) |segment| {
+                try testing.expect(segment.len != 0);
+                try testing.expect(std.mem.findScalar(u8, segment, '/') == null);
+            }
+        }
+    }.run, .{});
+}
+
 test "SourceType parse/name round-trip covers every variant" {
     inline for (std.meta.tags(SourceType)) |tag| {
         try testing.expectEqual(tag, SourceType.parse(tag.name()).?);
-        try testing.expectEqualStrings(tag.name(), tag.name());
+        try testing.expectEqualStrings(@tagName(tag), tag.name());
     }
     try testing.expectEqual(null, SourceType.parse("bogus"));
     try testing.expectEqual(null, SourceType.parse(""));
