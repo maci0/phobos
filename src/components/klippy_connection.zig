@@ -300,7 +300,7 @@ pub const KlippyCtx = struct {
     /// Path to the Klippy Unix socket. Default: /tmp/klippy_uds.
     uds_path: []const u8,
 
-    /// Touched only by the Klippy task (status pushes run there under Core).
+    /// Written only by the Klippy task, under Core.
     state: State = .disconnected,
     /// True from handshake completion until the reader fails, in any Klippy
     /// state. Changed under `pending_mutex`, so a waiter can never register
@@ -527,7 +527,6 @@ pub const KlippyCtx = struct {
                     std.log.warn("klippy handshake failed ({s}); will reconnect", .{@errorName(err)});
                 }
                 self.failAllWaiters(io);
-                _ = self.setState(.disconnected);
                 self.closeStream(io);
                 self.bus.core.run(io, disconnectedLocked, .{ self, io });
             } else |err| {
@@ -653,7 +652,7 @@ pub const KlippyCtx = struct {
                 if (parseKlippyState(result)) |state| {
                     params = "{}";
                     self.reportKlipperPath(result);
-                    _ = self.setState(state);
+                    _ = self.bus.core.run(io, setState, .{ self, state });
                     if (state != .startup) return;
                 }
             } else |err| switch (err) {
@@ -1187,7 +1186,8 @@ pub const KlippyCtx = struct {
 
     /// Publish ready only after the RPC gate opens; initial subscribers still
     /// see the internal ready state. `klippy_connected` includes startup and
-    /// shutdown, matching Moonraker's open-socket semantics.
+    /// shutdown, matching Moonraker's open-socket semantics. Caller holds Core:
+    /// handlers read `state` and `server_info` under it.
     fn setState(self: *KlippyCtx, new_state: State) bool {
         const changed = self.state != new_state;
         // State transitions are the Klippy lifecycle signal operators watch
@@ -1213,6 +1213,7 @@ pub const KlippyCtx = struct {
     /// `server:klippy_disconnect`: notify clients, mark the active job errored
     /// and finish it as `klippy_disconnect`.
     fn disconnectedLocked(self: *KlippyCtx, io: std.Io) void {
+        _ = self.setState(.disconnected);
         if (self.on_state) |callback| if (self.event_ctx) |ctx| callback(ctx, io, .disconnected);
         self.bus.emitLocked(io, notify.names.klippy_disconnected, .null) catch |err|
             std.log.warn("klippy_disconnected notification failed: {s}", .{@errorName(err)});
@@ -1785,6 +1786,7 @@ test "Klippy component hooks see initial status, pushes, state and gcode" {
     try ctx.processStatusUpdate(std.testing.io, params);
     try ctx.dispatchRemoteMethod(std.testing.io, "process_gcode_response", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"params\":{\"response\":\"ok\"}}", .{}));
     ctx.disconnectedLocked(std.testing.io);
+    try std.testing.expectEqual(State.disconnected, ctx.state);
     try std.testing.expectEqual(@as(usize, 3), capture.status_count);
     try std.testing.expectEqual(@as(usize, 1), capture.startup_count);
     try std.testing.expectEqual(@as(usize, 1), capture.shutdown_count);
