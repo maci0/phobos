@@ -32,6 +32,12 @@ pub const Driver = struct {
     pub fn opt(d: Driver, k: Str) ?Str {
         return d.cfg.get(d.section, k);
     }
+    /// The delay after which the device switches itself off. As in Moonraker,
+    /// a blank option means none.
+    fn timerText(d: Driver) ?Str {
+        const value = d.opt("timer") orelse return null;
+        return if (value.len == 0) null else value;
+    }
     fn req(d: Driver, k: Str) !Str {
         const value = d.opt(k) orelse return error.InvalidValue;
         if (value.len == 0) return error.InvalidValue;
@@ -87,7 +93,7 @@ pub const Driver = struct {
                     if (d.opt("output_id")) |v| d.output = try std.fmt.parseInt(u16, v, 10);
                     if (kind == .tplink_smartplug) {
                         if (std.mem.findScalar(u8, addr, '/')) |i| d.output = try std.fmt.parseInt(u16, addr[i + 1 ..], 10);
-                        if (d.opt("timer")) |t| d.timer = try std.fmt.parseInt(u32, t, 10);
+                        if (d.timerText()) |t| d.timer = try std.fmt.parseInt(u32, t, 10);
                     }
                 }
             },
@@ -180,7 +186,7 @@ pub const Driver = struct {
             .shelly => {
                 var query: Str = if (on != null) try a.print("?turn={s}", .{action}) else "";
                 if (on == false) {
-                    if (d.opt("timer")) |t| query = try a.print("?turn=on&timer={f}", .{escape(t)});
+                    if (d.timerText()) |t| query = try a.print("?turn=on&timer={f}", .{escape(t)});
                 }
                 request.url = try a.print("{s}/relay/{d}{s}", .{ base, d.output orelse 0, query });
             },
@@ -188,7 +194,7 @@ pub const Driver = struct {
                 const relay = try a.print("Power{d}", .{d.output orelse 1});
                 var command = if (on != null) try a.print("{s} {s}", .{ relay, action }) else relay;
                 if (on == false) {
-                    if (d.opt("timer")) |t| command = try a.print("Backlog Delay {s}0; {s}", .{ t, command });
+                    if (d.timerText()) |t| command = try a.print("Backlog Delay {s}0; {s}", .{ t, command });
                 }
                 request.url = try a.print("{s}/cm?user={f}&password={f}&cmnd={f}", .{ base, escape(user), escape(pass), escape(command) });
             },
@@ -241,7 +247,7 @@ pub const Driver = struct {
             },
             .shelly => {
                 const active = try state(try field(v, "ison"));
-                if (d.opt("timer") != null) {
+                if (d.timerText() != null) {
                     const t = try field(v, "timer_remaining");
                     return active and switch (t) {
                         .integer => t.integer == 0,
@@ -252,7 +258,7 @@ pub const Driver = struct {
                 return active;
             },
             .tasmota => {
-                if (on == false and d.opt("timer") != null) return false;
+                if (on == false and d.timerText() != null) return false;
                 const id = d.output orelse 1;
                 const key = try a.print("POWER{d}", .{id});
                 const power = field(v, key) catch if (id == 1) try field(v, "POWER") else return error.InvalidResponse;
@@ -599,12 +605,28 @@ test "Tasmota and Shelly requests name the relay, state, timer and escaped passw
         .{ .shelly, "[power d]\noutput_id: 1\ntimer: 5\n", true, "http://host:80/relay/1?turn=on" },
         .{ .shelly, "[power d]\noutput_id: 1\ntimer: 5\n", false, "http://host:80/relay/1?turn=on&timer=5" },
         .{ .shelly, "[power d]\ntimer: 5\n", null, "http://host:80/relay/0" },
+        .{ .shelly, "[power d]\ntimer:\n", false, "http://host:80/relay/0?turn=off" },
+        .{ .tasmota, "[power d]\ntimer:\n", false, "http://host:80/cm?user=admin&password=&cmnd=Power1%20off" },
     }) |case| {
         const request = try testRequest(a, case[0], case[1], case[2]);
         try testing.expectEqualStrings(case[3], request.url);
         try testing.expectEqual(std.http.Method.GET, request.method);
         try testing.expectEqual(@as(usize, 0), request.header_count);
     }
+}
+
+test "a blank timer is no timer in responses and TP-Link setup" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = Config.init(a);
+    defer cfg.deinit();
+    try cfg.parseString("[power d]\naddress: host\ntimer:\n");
+    const shelly = try Driver.init(&cfg, "power d", .shelly);
+    try testing.expect(try shelly.response(a, try std.json.parseFromSliceLeaky(V, a, "{\"ison\":true}", .{}), null));
+    const tasmota = try Driver.init(&cfg, "power d", .tasmota);
+    try testing.expect(try tasmota.response(a, try std.json.parseFromSliceLeaky(V, a, "{\"POWER1\":\"ON\"}", .{}), false));
+    try testing.expectEqual(@as(?u32, null), (try Driver.init(&cfg, "power d", .tplink_smartplug)).timer);
 }
 
 test "device requests release partial allocations" {
