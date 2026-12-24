@@ -1350,6 +1350,8 @@ test "a running estimator holds up no other upload, copy or move" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const client = try @import("../testutil/ws_client.zig").connect(ts, testing.allocator);
+    defer client.close();
     const Upload = struct {
         fn run(server: *@import("../testutil/server.zig").TestServer) ![]u8 {
             return server.uploadFile(std.heap.smp_allocator, "gcodes\r\n------phobostestboundary\r\nContent-Disposition: form-data; name=\"print\"\r\n\r\ntrue", null, "first.gcode", "G1 X1\n");
@@ -1371,6 +1373,19 @@ test "a running estimator holds up no other upload, copy or move" {
     try testing.expect(!reply.get("print_queued").?.bool);
     try testing.expectEqualStrings("G1 X1\n", try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/moved.gcode", a, .limited(64)));
     try testing.expectError(error.FileNotFound, ts.tmp.dir.access(ts.io, "gcodes/first.gcode", .{}));
+    // The change before this upload is the move: nothing announces the old name after it.
+    _ = try ts.uploadFile(a, "config", null, "last.cfg", "x");
+    client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    var moved = false;
+    while (true) {
+        const frame = try client.readFrame();
+        defer testing.allocator.free(frame.data);
+        if (std.mem.find(u8, frame.data, "notify_filelist_changed") == null) continue;
+        if (std.mem.find(u8, frame.data, "last.cfg") != null) break;
+        try testing.expect(!moved);
+        moved = std.mem.find(u8, frame.data, "move_file") != null;
+    }
+    try testing.expect(moved);
 }
 
 test "fuzz analysis opt-in requires complete version and checksum" {

@@ -2130,9 +2130,10 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
 pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, start_print: bool) !std.json.Value {
     const io = try ctx.requireIo();
     const info = try buildNotifyInfo(io, alloc, "create_file", resolved.root, resolved.rel, resolved.abs, null);
-    emitFilelistChanged(ctx, io, alloc, info);
     // A move may have taken the file away since it was published.
-    const printing = if (start_print and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel) and ctx.fileExists("gcodes", resolved.rel)) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
+    const present = ctx.fileExists(resolved.root.name, resolved.rel);
+    if (present) emitFilelistChanged(ctx, io, alloc, info);
+    const printing = if (start_print and present and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
 
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "item", info.object.get("item").?);
