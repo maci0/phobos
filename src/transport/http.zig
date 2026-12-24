@@ -1007,7 +1007,7 @@ fn prepareBridge(srv: *Server, conns: *connections.Connections, creds: HttpCreds
     resolvePeers(srv, creds);
     srv.core.lock(srv.io);
     defer srv.core.unlock(srv.io);
-    if (conns.count(srv.io) >= srv.max_websocket_connections) return error.TooManyConnections;
+    if (conns.sockets(srv.io) >= srv.max_websocket_connections) return error.TooManyConnections;
     try conns.addBridge(srv.io, bridge, switch (authenticateCached(srv, .HTTP, creds, alloc, true)) {
         .unauthorized => return error.Unauthorized,
         .anonymous => null,
@@ -1020,7 +1020,7 @@ fn prepareWebSocket(srv: *Server, conns: *connections.Connections, creds: HttpCr
     resolvePeers(srv, creds);
     srv.core.lock(srv.io);
     defer srv.core.unlock(srv.io);
-    if (conns.count(srv.io) >= srv.max_websocket_connections) return error.TooManyConnections;
+    if (conns.sockets(srv.io) >= srv.max_websocket_connections) return error.TooManyConnections;
     const outcome = authenticateCached(srv, .HTTP, creds, alloc, true);
     const conn = try conns.addLocked(srv.io, outcome == .unauthorized);
     errdefer conns.remove(srv.io, conn);
@@ -1049,6 +1049,31 @@ test "WebSocket preparation enforces capacity before publishing a connection" {
     try std.testing.expect(replacement.id > original_id);
 }
 
+test "bridges and WebSockets share one connection limit" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var core = Core.init();
+    var dispatcher = jsonrpc.Dispatcher.init(alloc);
+    defer dispatcher.deinit();
+    var reg = Registry.init(alloc, &dispatcher);
+    defer reg.deinit();
+    var conns = connections.Connections.init(alloc, &core);
+    defer conns.deinit(io);
+    var srv: Server = .{ .io = io, .core = &core, .reg = &reg, .dispatcher = &dispatcher, .max_websocket_connections = 2 };
+    var bridges: [2]connections.Bridge = @splat(.{ .client = undefined });
+    try prepareBridge(&srv, &conns, .{}, &bridges[0], alloc);
+    const conn = try prepareWebSocket(&srv, &conns, .{}, alloc);
+    try std.testing.expectEqual(@as(usize, 2), conns.sockets(io));
+    try std.testing.expectEqual(@as(usize, 1), conns.count(io));
+    try std.testing.expectError(error.TooManyConnections, prepareWebSocket(&srv, &conns, .{}, alloc));
+    try std.testing.expectError(error.TooManyConnections, prepareBridge(&srv, &conns, .{}, &bridges[1], alloc));
+    conns.removeBridge(io, &bridges[0]);
+    try prepareBridge(&srv, &conns, .{}, &bridges[1], alloc);
+    conns.remove(io, conn);
+    conns.removeBridge(io, &bridges[1]);
+    try std.testing.expectEqual(@as(usize, 0), conns.sockets(io));
+}
+
 test "fuzz WebSocket preparation respects capacity across removals" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
@@ -1064,21 +1089,35 @@ test "fuzz WebSocket preparation respects capacity across removals" {
             const limit = smith.valueRangeAtMostWithHash(u8, 0, 3, 0);
             var srv: Server = .{ .io = io, .core = &core, .reg = &reg, .dispatcher = &dispatcher, .max_websocket_connections = limit };
             var live: [4]?*connections.Connection = @splat(null);
+            var bridges: [2]connections.Bridge = undefined;
+            var open: [bridges.len]bool = @splat(false);
+            defer for (&bridges, open) |*bridge, is_open| if (is_open) conns.removeBridge(io, bridge);
             for (0..16) |i| {
-                const slot = smith.valueRangeAtMostWithHash(u8, 0, live.len - 1, @intCast(i + 1));
-                if (live[slot]) |conn| {
+                const slot = smith.valueRangeAtMostWithHash(u8, 0, live.len + bridges.len - 1, @intCast(i + 1));
+                if (slot >= live.len) {
+                    const k = slot - live.len;
+                    if (open[k]) conns.removeBridge(io, &bridges[k]) else {
+                        bridges[k] = .{ .client = undefined };
+                        prepareBridge(&srv, &conns, .{}, &bridges[k], alloc) catch |err| {
+                            if (err != error.TooManyConnections) return err;
+                            try std.testing.expectEqual(@as(usize, limit), conns.sockets(io));
+                            continue;
+                        };
+                    }
+                    open[k] = !open[k];
+                } else if (live[slot]) |conn| {
                     conns.remove(io, conn);
                     live[slot] = null;
                 } else {
                     live[slot] = prepareWebSocket(&srv, &conns, .{}, alloc) catch |err| switch (err) {
                         error.TooManyConnections => blk: {
-                            try std.testing.expectEqual(@as(usize, limit), conns.count(io));
+                            try std.testing.expectEqual(@as(usize, limit), conns.sockets(io));
                             break :blk null;
                         },
                         else => return err,
                     };
                 }
-                try std.testing.expect(conns.count(io) <= limit);
+                try std.testing.expect(conns.sockets(io) <= limit);
             }
         }
     }.run, .{});

@@ -367,6 +367,14 @@ pub const Connections = struct {
         return self.list.items.len;
     }
 
+    /// WebSockets that count towards `max_websocket_connections`: the active
+    /// connections and the bridges. `server.info` reports `count`, as Moonraker does.
+    pub fn sockets(self: *Connections, io: Io) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.list.items.len + self.bridges.len();
+    }
+
     /// True if a connection with `id` is currently registered. Thread-safe.
     pub fn has(self: *Connections, io: Io, id: u64) bool {
         self.mutex.lockUncancelable(io);
