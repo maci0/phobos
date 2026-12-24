@@ -1325,25 +1325,27 @@ test "daemon estimator runner probes and automatically processes metadata" {
     try testing.expect(result.object.get("bypassed").?.bool);
 }
 
+/// An estimator that runs until `release` is set.
+const HeldEstimator = struct {
+    entered: Io.Event = .unset,
+    release: Io.Event = .unset,
+    gave_up: std.atomic.Value(bool) = .init(false),
+    fn run(ptr: *anyopaque, io: Io, alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (argv.len > 3 and std.mem.eql(u8, argv[3], "post-process")) {
+            self.entered.set(io);
+            // Ends a test whose requests wait for this call.
+            self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch self.gave_up.store(true, .release);
+        }
+        return NativeFixture.run(ptr, io, alloc, argv);
+    }
+};
+
 test "a running estimator holds up no other upload, copy or move" {
     const ts = try fixtureServer();
     defer ts.stop();
-    const Backend = struct {
-        entered: Io.Event = .unset,
-        release: Io.Event = .unset,
-        gave_up: std.atomic.Value(bool) = .init(false),
-        fn run(ptr: *anyopaque, io: Io, alloc: std.mem.Allocator, argv: []const []const u8) ![]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (argv.len > 3 and std.mem.eql(u8, argv[3], "post-process")) {
-                self.entered.set(io);
-                // Ends a test whose requests wait for this call.
-                self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch self.gave_up.store(true, .release);
-            }
-            return NativeFixture.run(ptr, io, alloc, argv);
-        }
-    };
-    var backend: Backend = .{};
-    ts.app.setAnalysisRunner(.{ .context = &backend, .run = Backend.run });
+    var backend: HeldEstimator = .{};
+    ts.app.setAnalysisRunner(.{ .context = &backend, .run = HeldEstimator.run });
     ts.app.analysis_ctx.timeout = .fromSeconds(30);
     ts.app.file_ctx.auto_analysis = ts.app.analysis_ctx;
     ts.app.file_ctx.queue_gcode_uploads = true;
@@ -1386,6 +1388,31 @@ test "a running estimator holds up no other upload, copy or move" {
         moved = std.mem.find(u8, frame.data, "move_file") != null;
     }
     try testing.expect(moved);
+}
+
+test "a rescan whose estimator runs holds up no other change" {
+    const ts = try fixtureServer();
+    defer ts.stop();
+    try ts.tmp.dir.writeFile(ts.io, .{ .sub_path = "gcodes/part.gcode", .data = "G1 X1\n" });
+    var backend: HeldEstimator = .{};
+    ts.app.setAnalysisRunner(.{ .context = &backend, .run = HeldEstimator.run });
+    ts.app.analysis_ctx.timeout = .fromSeconds(30);
+    ts.app.file_ctx.auto_analysis = ts.app.analysis_ctx;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Rescan = struct {
+        fn run(server: *@import("../testutil/server.zig").TestServer) ![]u8 {
+            return server.postJson(std.heap.smp_allocator, "/server/files/metascan", "{\"filename\":\"part.gcode\"}");
+        }
+    };
+    var scan = try ts.io.concurrent(Rescan.run, .{ts});
+    defer if (scan.cancel(ts.io)) |reply| std.heap.smp_allocator.free(reply) else |_| {};
+    try backend.entered.waitTimeout(ts.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try testing.expect(std.mem.find(u8, try ts.uploadFile(a, "config", null, "second.cfg", "x"), "\"create_file\"") != null);
+    try testing.expect(!backend.gave_up.load(.acquire));
+    backend.release.set(ts.io);
+    try testing.expect(std.mem.find(u8, try scan.await(ts.io), "\"filename\":\"part.gcode\"") != null);
 }
 
 test "fuzz analysis opt-in requires complete version and checksum" {

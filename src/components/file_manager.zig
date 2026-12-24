@@ -2030,7 +2030,9 @@ pub fn handleMetascan(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const resolved = try resolveRequestPath(ctx, alloc, req);
     if (!isGcodeExt(filename)) return error.InvalidParams;
     ctx.lockChanges(io);
-    defer ctx.changes.leave(io);
+    // The estimator may run for minutes and replaces only an unchanged file, so
+    // it holds up no other change.
+    ctx.changes.leave(io);
     if (ctx.auto_analysis) |analysis| @import("analysis.zig").autoProcess(analysis, alloc, filename);
     return ctx.outsideCore(io, rescan, .{ ctx, io, alloc, resolved });
 }
