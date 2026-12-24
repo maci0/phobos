@@ -64,7 +64,8 @@ Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.8.0](docs/releases/v0.8.0.md),
 [v0.9.0](docs/releases/v0.9.0.md),
 [v0.10.0](docs/releases/v0.10.0.md), and
-[v0.11.0](docs/releases/v0.11.0.md).
+[v0.11.0](docs/releases/v0.11.0.md). Changes after it are listed in the
+[unreleased notes](docs/releases/unreleased.md).
 
 Versioned host and printer footprint/load measurements live
 in [MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -105,6 +106,22 @@ code and fixture coverage, not a new physical-printer conformance run.
   [analysis](docs/ANALYSIS.md) for installation and file handling.
 - The template engine implements a bounded subset. See [MQTT](docs/MQTT.md) and
   [power and buttons](docs/POWER_BUTTONS.md) for the supported contexts and limits.
+
+## Open work
+
+- **Stops behind a slow client.** A broadcast holds Core while it writes to each
+  client, so a client that stops reading delays an emergency stop from a GPIO button
+  or PanelDue until the write deadline. Planned: a non-blocking send with a small
+  queue per client.
+- Whether `server.restart` should restart phobos, and refuse during a print, is the
+  owner's decision.
+- A move between filesystems deletes its source with Core held. The time for a folder
+  of thousands of files has not been measured.
+- Differences left as they are: an expired JWT or an untrusted proxy gets 401 on
+  login, refresh and info; PNG and JPEG downloads need authentication; uploads answer
+  200, not 201 with `Location`; `.ufp` files are refused; metadata records of files
+  deleted while phobos was stopped stay stored.
+- The changes since v0.11.0 have not run on a printer.
 
 Hardware-specific behavior still needs verification on the configured devices.
 Unit, loopback, pseudo-terminal and temporary-filesystem fixtures do not replace
