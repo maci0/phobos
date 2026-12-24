@@ -3337,7 +3337,7 @@ nothing. Later: finish, document and push the work, and bring the branches back
 together. All builds and tests ran on virtual machines, none on the workstation.
 
 The range is the 461 commits after `706a6bf`, this entry included. Each commit message holds the fault, the reason and
-the reference behavior (Moonraker `73e8d797660c`). The [unreleased notes](releases/unreleased.md)
+the reference behavior (Moonraker `73e8d797660c`). The [release notes](releases/v0.12.0.md)
 list what changes for users. Changes were written on separate branches, read by a
 second reviewer, combined on one branch, and pushed as a fast-forward after the gates
 passed on that commit.
@@ -3418,3 +3418,20 @@ instance.
   simulated devices for the component list. KlipperScreen was read from source.
 - The review did not end with a round that found nothing: the last complete round
   found one fault (`84dea3c`). The remaining work is in [TODO.md](../TODO.md).
+
+## 2026-12-24: server.restart and release 0.12.0
+
+Decided by the owner: `server.restart` restarts phobos and is refused during a print,
+and the work since v0.11.0 is released. It is a minor version because the
+[notes](releases/v0.12.0.md) name changes of behavior.
+
+`server.restart` runs through the SIGTERM path and then replaces the process image. An
+exit was rejected because the documented Forge-X installation has no service manager to
+start phobos again. The refusal while an update runs was added by the implementer: a
+restart would leave the Git or install step running beside the new process.
+
+`tools/release/restart_smoke.py` restarted a ReleaseSafe and a Debug x86-64 build twice
+each: the process id stayed the same, only the standard streams passed the exec, and a
+SIGTERM sent right after a third request ended the process with status 0. Commands that
+phobos started, such as a timelapse render, are not ended by a restart. Neither the
+restart nor the release was tried on a printer.
