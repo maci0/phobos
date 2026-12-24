@@ -3531,3 +3531,28 @@ than 19 ms.
 
 Heating, motion, a print, an emergency stop, Feather updates and an installation in place
 of v0.6.2 were not tested. The trial directory was removed from the printer afterwards.
+
+## 2026-12-24: v0.13.0 installed on the printer, heat, motion and a print
+
+The owner asked for the installation in place of v0.6.2 and for the physical tests, with
+someone next to the printer and the bed clear. The program and the database were copied
+first. The API was down for about 2 s, and no component failed.
+
+- The 305 history jobs, the totals, the namespaces and the web interface settings
+  equaled the answers of v0.6.2 before the installation.
+- Heating to 60 °C and 38 °C, homing and small moves worked. A move out of range
+  returned 400 with Klipper's message.
+- A job of cold moves started with its upload. During the job `server.restart` returned
+  409 and the deletion of its file 403. Pause and cancel worked.
+- A PETG frame (30 x 30 x 2.4 mm, 12 layers, 240 °C) printed to the end with a pause and
+  a resume. History kept the file's metadata, which v0.6.2 did not store. The longest
+  gap between two status updates was 0.67 s.
+- `printer.emergency_stop` during a move, with a client that did not read, stopped both
+  controllers. The reply came after 194 ms and the other clients had
+  `notify_klippy_shutdown` after 246 ms. Idle, a stop took 47 ms over the network, and
+  28 ms on Klipper's own socket on the printer. One run each.
+- After `printer.firmware_restart` the printer was ready in 8.1 to 8.4 s, three times.
+- `server.restart` kept the process id. RSS was 5,960 KiB after it.
+
+Not tested: a reboot of the printer, Feather updates, and a print longer than seven
+minutes. The test jobs and files were deleted; the history totals still count both jobs.
