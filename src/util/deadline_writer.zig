@@ -22,6 +22,17 @@ pub const DeadlineWriter = struct {
         self.deadline = .fromNow(self.io, .{ .raw = self.timeout, .clock = .awake });
     }
 
+    /// Send what the socket takes of `bytes` without waiting, and return the
+    /// count: 0 when the socket is full. Nothing may be left in the buffer. A
+    /// caller that stops inside a frame must finish it before the next one.
+    pub fn writeAvailable(self: *DeadlineWriter, bytes: []const u8) error{WriteFailed}!usize {
+        std.debug.assert(self.interface.end == 0);
+        return socket_deadline.sendAvailable(.{ .socket_handle = self.stream.socket.handle, .data = &.{bytes} }) catch |err| switch (err) {
+            error.WouldBlock => 0,
+            else => self.fail(),
+        };
+    }
+
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *DeadlineWriter = @alignCast(@fieldParentPtr("interface", w));
         if (self.deadline == null) self.beginFrame();
@@ -194,6 +205,60 @@ test "DeadlineWriter shuts down a cancelled write and leaves the task cancelled"
     var buf: [4096]u8 = undefined;
     var reader = pair.client.reader(read_deadline.io(), &buf);
     _ = try reader.interface.discardRemaining();
+}
+
+test "writeAvailable takes what fits, returns 0 when full and fails on a closed peer" {
+    const io = std.testing.io;
+    var pair = try LoopbackPair.init(io);
+    defer pair.deinit(io);
+    try LoopbackPair.setBuffer(pair.server, std.c.SO.SNDBUF);
+    var frame: [256 * 1024]u8 = undefined;
+    for (&frame, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% i / 256);
+    var out = DeadlineWriter.init(io, pair.server, &.{});
+    try std.testing.expectEqual(@as(usize, 0), try out.writeAvailable(""));
+    var sent: usize = 0;
+    var full = false;
+    var read_deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    var buf: [4096]u8 = undefined;
+    var reader = pair.client.reader(read_deadline.io(), &buf);
+    var got: usize = 0;
+    while (got < frame.len) {
+        while (sent < frame.len) {
+            const count = try out.writeAvailable(frame[sent..]);
+            if (count == 0) {
+                full = true;
+                break;
+            }
+            sent += count;
+        }
+        const bytes = try reader.interface.peekGreedy(1);
+        try std.testing.expectEqualSlices(u8, frame[got..][0..bytes.len], bytes);
+        got += bytes.len;
+        reader.interface.toss(bytes.len);
+    }
+    try std.testing.expect(full);
+    try pair.server.shutdown(io, .send);
+    try std.testing.expectError(error.WriteFailed, out.writeAvailable("late"));
+}
+
+test "fuzz writeAvailable: counts match the bytes that arrive" {
+    const io = std.testing.io;
+    var pair = try LoopbackPair.init(io);
+    defer pair.deinit(io);
+    try std.testing.fuzz(&pair, struct {
+        fn run(p: *LoopbackPair, smith: *std.testing.Smith) !void {
+            var bytes: [64]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const len = smith.valueRangeAtMostWithHash(u8, 0, bytes.len, 1);
+            var out = DeadlineWriter.init(std.testing.io, p.server, &.{});
+            const count = try out.writeAvailable(bytes[0..len]);
+            var read_deadline: SocketDeadline = .{ .base_io = std.testing.io, .timeout = .{ .deadline = .fromNow(std.testing.io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
+            var reader = p.client.reader(read_deadline.io(), &.{});
+            var got: [64]u8 = undefined;
+            try reader.interface.readSliceAll(got[0..count]);
+            try std.testing.expectEqualSlices(u8, bytes[0..count], got[0..count]);
+        }
+    }.run, .{});
 }
 
 test "DeadlineWriter keeps the first deadline across successful partial frame writes" {

@@ -65,8 +65,9 @@ pub fn write(io: Io, o: Io.Operation.NetWrite, timeout: Io.Timeout) (Io.Cancelab
     }
 }
 
-/// `std.Io` has no stream send that returns instead of blocking.
-fn sendAvailable(o: Io.Operation.NetWrite) (error{WouldBlock} || Io.Operation.NetWrite.Error)!usize {
+/// Send what the socket takes at once. `std.Io` has no stream send that
+/// returns instead of blocking.
+pub fn sendAvailable(o: Io.Operation.NetWrite) (error{WouldBlock} || Io.Operation.NetWrite.Error)!usize {
     std.debug.assert(o.control.len == 0);
     var parts: [16]std.posix.iovec_const = undefined;
     var count: usize = 0;
