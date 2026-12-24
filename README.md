@@ -29,9 +29,9 @@ parity. The per-call API table records implemented, partial and missing behavior
 The live paths include the Klippy bridge, SQLite persistence, HTTP and WebSocket
 transports, MQTT 3.1/3.1.1/5, Spoolman accounting, RSS feeds, GPIO buttons,
 PanelDue, extension agents, all 14 upstream power types, WLED and TD-1. Git and
-Web/ZIP updates can replace configured installations. Host reboot, host
-shutdown and `server.restart` answer `ok` and do nothing. Some notifications are
-never sent; the table names them. Package execution requires an injected runner.
+Web/ZIP updates can replace configured installations. Host reboot and
+host shutdown answer `ok` and do nothing. Some notifications are never sent; the
+table names them. Package execution requires an injected runner.
 Full Jinja2, LDAP and Apprise are out of scope.
 
 Use `--compat forge-x` to enable Forge-X upload conversion, stock print macros

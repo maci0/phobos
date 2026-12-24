@@ -113,8 +113,8 @@ DELTAS: dict[str, tuple[str, str]] = {
         "Host shutdown is deliberately disabled; the remote call executes no host action.",
     ),
     "server.restart": (
-        S_NOOP,
-        "Returns ok without restarting phobos. Restart its service instead.",
+        S_PARTIAL,
+        "Refused with 409 during a print, also a paused one, and with 503 while an update runs; Moonraker restarts then. The process id stays the same.",
     ),
     "server.logs.rollover": (
         S_PARTIAL,

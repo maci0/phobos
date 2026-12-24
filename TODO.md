@@ -31,7 +31,7 @@ socket is absent. Test totals belong with the verified commit in
 
 - `machine.reboot` and `machine.shutdown` remain no-ops. The daemon does not
   execute apt or pip.
-- `server.restart` answers `ok` without a restart. `server.logs.rollover` always
+- `server.restart` is refused during a print. `server.logs.rollover` always
   reports a failure and the SSDP description is always 404.
 - `notify_sudo_alert` and `notify_cpu_throttled` are never sent: phobos has no
   systemd installation check and does not read the Raspberry Pi firmware flags.
@@ -113,8 +113,6 @@ code and fixture coverage, not a new physical-printer conformance run.
   client, so a client that stops reading delays an emergency stop from a GPIO button
   or PanelDue until the write deadline. Planned: a non-blocking send with a small
   queue per client.
-- Whether `server.restart` should restart phobos, and refuse during a print, is the
-  owner's decision.
 - A move between filesystems deletes its source with Core held. The time for a folder
   of thousands of files has not been measured.
 - Differences left as they are: an expired JWT or an untrusted proxy gets 401 on

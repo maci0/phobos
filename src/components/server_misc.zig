@@ -5,8 +5,8 @@
 //!
 //! server.restart (server.py _handle_server_restart):
 //!   Response: "ok" (a bare string, matching the Python `-> str` return type).
-//!   Moonraker schedules an actual restart; in phobos this is a no-op stub
-//!   noted here. The response shape is faithful.
+//!   The restart follows 100 ms later, as in Moonraker. Unlike Moonraker,
+//!   phobos refuses it during a print and while an update runs.
 //!
 //! server.logs.rollover (loghelper.py _handle_log_rollover):
 //!   Optional param: application (str): "moonraker" or "klipper"
@@ -20,16 +20,45 @@ const jv = @import("../json/value.zig");
 
 const Registry = registry.Registry;
 
-// --- Context (stateless: both handlers are stubs) ---
+// --- Context ---
 
-pub const ServerMiscCtx = struct {};
+/// Time for the answer to reach the client (server.py `_stop_server`).
+const restart_delay: std.Io.Duration = .fromMilliseconds(100);
+
+pub const ServerMiscCtx = struct {
+    io: std.Io,
+    printing_check: ?*const fn (*anyopaque) bool = null,
+    printing_ctx: ?*anyopaque = null,
+    /// True while the update manager works.
+    update_busy: ?*const std.atomic.Value(bool) = null,
+    /// Ends the serving loop and starts phobos again. Only the daemon sets it.
+    on_restart: ?*const fn () void = null,
+    restart_task: ?std.Io.Future(void) = null,
+
+    /// Core must be free or the task ended: this joins the restart task.
+    pub fn deinit(self: *ServerMiscCtx) void {
+        if (self.restart_task) |*task| task.cancel(self.io);
+        self.restart_task = null;
+    }
+
+    fn restartTask(self: *ServerMiscCtx) void {
+        self.io.sleep(restart_delay, .awake) catch return;
+        self.on_restart.?();
+    }
+};
 
 // --- Handlers ---
 
 /// POST /server/restart → "ok"
 /// Moonraker returns the bare string "ok" (not an object), matching Python
 /// `async def _handle_server_restart(...) -> str: return "ok"`.
-pub fn handleRestart(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+/// A second request before the restart starts no other one.
+pub fn handleRestart(ctx: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+    const c: *ServerMiscCtx = @ptrCast(@alignCast(ctx));
+    if (c.printing_check) |isPrinting| if (isPrinting(c.printing_ctx.?)) return error.PrinterBusy;
+    if (c.update_busy) |busy| if (busy.load(.acquire)) return error.UpdateBusy;
+    if (c.on_restart == null) return error.ServiceUnavailable;
+    if (c.restart_task == null) c.restart_task = try c.io.concurrent(ServerMiscCtx.restartTask, .{c});
     return .{ .string = "ok" };
 }
 
@@ -89,19 +118,55 @@ const testing = std.testing;
 
 const mkParams = jv.parseParams;
 
-test "handleRestart: returns string 'ok'" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var ctx = ServerMiscCtx{};
-    const result = try handleRestart(@ptrCast(&ctx), .null, arena.allocator());
-    try testing.expectEqualStrings("ok", result.string);
+const RestartProbe = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+    var restarted: std.Io.Event = .unset;
+
+    fn restart() void {
+        _ = count.fetchAdd(1, .monotonic);
+        restarted.set(testing.io);
+    }
+
+    fn reset() void {
+        count.store(0, .monotonic);
+        restarted.reset();
+    }
+
+    fn isPrinting(raw: *anyopaque) bool {
+        const printing: *const bool = @ptrCast(raw);
+        return printing.*;
+    }
+};
+
+test "handleRestart: answers 'ok' and restarts once" {
+    RestartProbe.reset();
+    var ctx: ServerMiscCtx = .{ .io = testing.io, .on_restart = RestartProbe.restart };
+    defer ctx.deinit();
+    for (0..2) |_| try testing.expectEqualStrings("ok", (try handleRestart(&ctx, .null, testing.allocator)).string);
+    try RestartProbe.restarted.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    ctx.restart_task.?.await(testing.io);
+    try testing.expectEqual(@as(u32, 1), RestartProbe.count.load(.monotonic));
+}
+
+test "handleRestart: refused during a print, during an update and without a daemon" {
+    RestartProbe.reset();
+    var printing = true;
+    var busy: std.atomic.Value(bool) = .init(true);
+    var ctx: ServerMiscCtx = .{ .io = testing.io, .printing_check = RestartProbe.isPrinting, .printing_ctx = &printing, .update_busy = &busy };
+    defer ctx.deinit();
+    try testing.expectError(error.PrinterBusy, handleRestart(&ctx, .null, testing.allocator));
+    printing = false;
+    try testing.expectError(error.UpdateBusy, handleRestart(&ctx, .null, testing.allocator));
+    busy.store(false, .release);
+    try testing.expectError(error.ServiceUnavailable, handleRestart(&ctx, .null, testing.allocator));
+    try testing.expect(ctx.restart_task == null);
 }
 
 test "handleLogsRollover: no param → both apps in failed, none rolled_over" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = ServerMiscCtx{};
+    var ctx: ServerMiscCtx = .{ .io = testing.io };
 
     const result = try handleLogsRollover(@ptrCast(&ctx), .null, a);
     const rolled = result.object.get("rolled_over").?.array;
@@ -116,7 +181,7 @@ test "handleLogsRollover: application=moonraker → only moonraker in failed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = ServerMiscCtx{};
+    var ctx: ServerMiscCtx = .{ .io = testing.io };
 
     const params = try mkParams(a, "{\"application\":\"moonraker\"}");
     const result = try handleLogsRollover(@ptrCast(&ctx), params, a);
@@ -131,7 +196,7 @@ test "handleLogsRollover: application=klipper → only klipper in failed" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = ServerMiscCtx{};
+    var ctx: ServerMiscCtx = .{ .io = testing.io };
 
     const params = try mkParams(a, "{\"application\":\"klipper\"}");
     const result = try handleLogsRollover(@ptrCast(&ctx), params, a);
@@ -146,7 +211,7 @@ test "handleLogsRollover: unknown application is refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = ServerMiscCtx{};
+    var ctx: ServerMiscCtx = .{ .io = testing.io };
 
     try testing.expectError(error.UnknownApplication, handleLogsRollover(@ptrCast(&ctx), try mkParams(a, "{\"application\":\"unknown_app\"}"), a));
     for ([_][]const u8{ "{\"application\":null}", "{\"application\":5}" }) |body| {
@@ -158,7 +223,7 @@ test "handleLogsRollover: response has both rolled_over and failed keys" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var ctx = ServerMiscCtx{};
+    var ctx: ServerMiscCtx = .{ .io = testing.io };
 
     const result = try handleLogsRollover(@ptrCast(&ctx), .null, a);
     // Values, not just keys: swapped/missing error text must fail here.
@@ -177,7 +242,7 @@ test "registerServerMisc: wires routes and JSON-RPC methods" {
     var reg = Registry.init(alloc, &d);
     defer reg.deinit();
 
-    var ctx = ServerMiscCtx{};
+    var ctx: ServerMiscCtx = .{ .io = testing.io };
     try registerServerMisc(&reg, &ctx);
 
     try testing.expect(reg.lookup(.POST, "/server/restart") != null);
@@ -188,15 +253,23 @@ test "registerServerMisc: wires routes and JSON-RPC methods" {
 
 // --- Fuzz tests ---
 
-test "fuzz handleRestart: never crashes" {
+test "fuzz handleRestart: a restart starts only when nothing forbids it" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var arena = std.heap.ArenaAllocator.init(testing.allocator);
-            defer arena.deinit();
-            var ctx = ServerMiscCtx{};
-            var buf: [4]u8 = undefined;
-            smith.bytesWithHash(&buf, 0);
-            _ = handleRestart(@ptrCast(&ctx), .null, arena.allocator()) catch {};
+            var printing = smith.valueRangeAtMostWithHash(u8, 0, 1, 0) == 1;
+            var busy: std.atomic.Value(bool) = .init(smith.valueRangeAtMostWithHash(u8, 0, 1, 1) == 1);
+            const daemon = smith.valueRangeAtMostWithHash(u8, 0, 1, 2) == 1;
+            var ctx: ServerMiscCtx = .{
+                .io = testing.io,
+                .printing_check = RestartProbe.isPrinting,
+                .printing_ctx = &printing,
+                .update_busy = &busy,
+                .on_restart = if (daemon) RestartProbe.restart else null,
+            };
+            defer ctx.deinit();
+            const accepted = if (handleRestart(&ctx, .null, testing.allocator)) |_| true else |_| false;
+            try testing.expectEqual(!printing and !busy.load(.acquire) and daemon, accepted);
+            try testing.expectEqual(accepted, ctx.restart_task != null);
         }
     }.run, .{});
 }
@@ -207,7 +280,7 @@ test "fuzz handleLogsRollover: arbitrary params never crash" {
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            var ctx = ServerMiscCtx{};
+            var ctx: ServerMiscCtx = .{ .io = testing.io };
 
             var buf: [8]u8 = undefined;
             smith.bytesWithHash(&buf, 0);

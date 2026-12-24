@@ -811,7 +811,7 @@ pub const App = struct {
         // --- Server misc context (restart + logs/rollover) ---
         const server_misc_ctx = try alloc.create(ServerMiscCtx);
         errdefer alloc.destroy(server_misc_ctx);
-        server_misc_ctx.* = .{};
+        server_misc_ctx.* = .{ .io = aio };
 
         // --- Notifier context (notifiers/list) ---
         const notifier_ctx = try alloc.create(NotifierCtx);
@@ -983,6 +983,9 @@ pub const App = struct {
         job_queue_ctx.file_check_ctx = file_ctx;
         job_queue_ctx.printing_check = JobStateCtx.isActiveErased;
         job_queue_ctx.printing_ctx = job_state_ctx;
+        server_misc_ctx.printing_check = JobStateCtx.isActiveErased;
+        server_misc_ctx.printing_ctx = job_state_ctx;
+        server_misc_ctx.update_busy = &update_ctx.busy;
         // Jobs store their file's metadata and report whether it still exists;
         // the file's metadata names the last job that printed it.
         history_ctx.files = .{ .ctx = file_ctx, .modified = FileCtx.gcodeModifiedErased, .metadata = FileCtx.gcodeMetadataErased };
@@ -1570,6 +1573,7 @@ pub const App = struct {
 
     /// Stop and join workers before freeing their dependencies.
     pub fn deinit(self: *App, io: std.Io) void {
+        self.server_misc_ctx.deinit();
         // Stop the callback producer while every consumer is still alive.
         self.klippy_ctx.stop(io);
         self.analysis_ctx.stop(io);

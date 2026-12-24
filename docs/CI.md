@@ -35,6 +35,7 @@ printer credentials and does not deploy to a printer.
   checks ELF class/machine, static linkage, ARM and MIPS ABI/FPU attributes and checksums.
 - The exact x86-64 and AArch64 release assets execute natively, check their
   C/Zig floating-point ABI probes and dump the API for the coverage gate.
+  `tools/release/restart_smoke.py` restarts each through `server.restart`.
   ARM32 and MIPS execution remain separate hardware checks; CI does not use QEMU.
 - Per-profile artifacts are assembled into one `release-bundle`, checked again
   for all required profiles and checksums. Missing, corrupt, duplicated or

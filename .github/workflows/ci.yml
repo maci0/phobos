@@ -370,6 +370,7 @@ jobs:
           "${binary[0]}" -o json --version
           "${binary[0]}" -d "$PWD/.scratch/native-data" --dump-api > .scratch/native-api.json
           uv run --locked python -m api_scanner coverage --baseline api/api_surface.json --phobos .scratch/native-api.json
+          timeout 90 python3 tools/release/restart_smoke.py "${binary[0]}"
 
   package:
     # `checks` joins the needs here (not on tests/build) so publication

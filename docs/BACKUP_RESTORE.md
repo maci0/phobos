@@ -247,8 +247,8 @@ copy cannot supply; a backup that would fail those guards fails the
 whole restore before anything is mutated. It does not touch
 configuration files or uploaded files.
 
-Restart the phobos service after a restore. Moonraker restarts itself
-here; phobos does not, and `/server/restart` only returns `ok`. Users,
+Restart phobos after a restore, with its service or `POST /server/restart`.
+Moonraker restarts itself here; phobos does not. Users,
 webcams, the job queue and stored announcement feeds are read at
 startup, so until the restart the API serves the old ones, and the next
 change to any of them writes the old set over the restored records.

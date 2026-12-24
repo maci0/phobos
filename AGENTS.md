@@ -63,6 +63,7 @@ Absent in 0.17.1 (compiler-verified): `std.fs.cwd`, `std.posix.access`, `std.Thr
 ## Process spawning
 
 - Prefer `util/process.zig` `run` for subprocesses in shipped paths (bounds output; deadline includes pipe-close; raw `std.process.run` waits unbounded after pipes close). Direct `std.process.run`/`spawn` in shipped code: none; remaining direct uses are `util/process.zig` internals (`spawn`), `NativeFixture.run` in `analysis.zig` (test-only), and test-only openssl/socat fixtures (`ws_client.zig`/`mqtt_client.zig`). Timelapse render goes through injected `RunFn` (`runProcess` → `process.run`) raced via `runCancelable`; tests may use `process.run`. One shipped exception: `machine.zig` `runPasswordCheck` (piped stdin/stdout, own process group, stdout drain raced via `Io.Select`). Keep that pattern; don't copy raw spawn elsewhere.
+- `server.restart` replaces the process image with `std.process.replace` (`exitAfterStop` in `src/main.zig`), refused during a print or an update. Open every descriptor close-on-exec; `tools/release/restart_smoke.py` checks it.
 - Mockable command runner (`machine.zig` `RunCmdFn`) for unit testing; tests must install it (see `src/testutil/server.zig`) so no real `systemctl` runs.
 - `/machine/reboot` and `/machine/shutdown` are deliberate no-ops returning `ok` (`machine.zig`); never wire `systemctl reboot/poweroff`, `shutdown` or `reboot` behind a flag. `apt-get`/`pip` run only through an installed `update_ctx.shell` runner (null by default → `NoPackageProvider`); never invoke them directly.
 

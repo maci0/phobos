@@ -121,7 +121,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `/server/mqtt/publish` | POST | <dynamic> | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `/server/mqtt/subscribe` | POST | <dynamic> | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `/server/notifiers/list` | GET | HTTP, WEBSOCKET, INTERNAL | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
-| `/server/restart` | POST | HTTP, WEBSOCKET, INTERNAL | server | 🚫 No-op | Returns ok without restarting phobos. Restart its service instead. |
+| `/server/restart` | POST | HTTP, WEBSOCKET, INTERNAL | server | ⚠️ Partial | Refused with 409 during a print, also a paused one, and with 503 while an update runs; Moonraker restarts then. The process id stays the same. |
 | `/server/sensors/info` | GET | HTTP, WEBSOCKET, INTERNAL | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `/server/sensors/list` | GET | HTTP, WEBSOCKET, INTERNAL | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `/server/sensors/measurements` | GET | HTTP, WEBSOCKET, INTERNAL | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
@@ -137,7 +137,7 @@ Status: ✅ Full (no recorded delta) · ⚠️ Partial (known behavior differenc
 | `<dynamic>` | <dynamic> | <dynamic> | application | ✅ Full | Dynamic endpoint registration: Klipper-registered endpoints are proxied via the is_remote path, not a fixed route. |
 | `<dynamic>` | GET, POST | HTTP, WEBSOCKET, INTERNAL | klippy_connection | ✅ Full | Dynamic endpoint registration: Klipper-registered endpoints are proxied via the is_remote path, not a fixed route. |
 
-_Endpoints: 80 full, 42 partial, 3 no-op, 0 missing._
+_Endpoints: 80 full, 43 partial, 2 no-op, 0 missing._
 
 ## JSON-RPC methods
 
@@ -258,7 +258,7 @@ _Endpoints: 80 full, 42 partial, 3 no-op, 0 missing._
 | `server.mqtt.publish` | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `server.mqtt.subscribe` | mqtt | ⚠️ Partial | Supports MQTT 3.1/3.1.1/5, TLS, reconnect, QoS acknowledgements, temporary subscription cleanup and Klippy status publishing. Credential templates use a bounded subset rather than full Jinja2. See docs/MQTT.md. |
 | `server.notifiers.list` | notifier | ⚠️ Partial | Lists configured notifier records. Sending fails with AppriseNotAvailable; Apprise and full Jinja2 are outside scope. |
-| `server.restart` | server | 🚫 No-op | Returns ok without restarting phobos. Restart its service instead. |
+| `server.restart` | server | ⚠️ Partial | Refused with 409 during a print, also a paused one, and with 503 while an update runs; Moonraker restarts then. The process id stays the same. |
 | `server.sensors.info` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `server.sensors.list` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |
 | `server.sensors.measurements` | sensor | ⚠️ Partial | Loads parameter/history metadata, replaces readings per message, samples and notifies every second, and records MQTT disconnect errors. Templates implement a bounded subset rather than full Jinja2. |

@@ -781,6 +781,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const parsed = parseArgs(args[@min(args.len, 1)..]);
     if (parsed.failure) |f| fail(parsed.cli.output, f);
+    restart_argv = args;
     run(init, &parsed.cli) catch |err| {
         // Writing requested output (`--help`/`--version`/`schema`/`--dump-api`)
         // to a pipe whose reader has gone away is not a server failure: exit 0
@@ -937,6 +938,7 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     tcp_listener.reserve_handler = http_transport.reserveHandler;
     tcp_listener.on_stop = http_transport.onStop;
     term_app = &server_app;
+    server_app.core.run(aio, setRestart, .{&server_app});
     tcp_listener.on_overdue = exitOverdue;
     tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler) catch |err| {
         std.log.err("http listener on {s}:{d} serving failed: {s}", .{ startup.host, startup.port, @errorName(err) });
@@ -948,26 +950,55 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
             .hint = "check the log above for the accept-loop fault; see journalctl/syslog for the daemon's previous lines",
         });
     };
-    exitOnTerm();
+    exitAfterStop();
 }
 
-/// The App whose running job `exitOnTerm` records.
+/// The App whose running job `exitAfterStop` records.
 var term_app: *app.App = undefined;
 
 /// Record the running job and exit without joining the component workers: they
 /// could wait on a network timeout, and a restart needs the port. Core stays
 /// held, so a second caller cannot record the job again.
-fn exitOnTerm() noreturn {
-    term_app.core.lock(term_app.machine_ctx.clock_io);
-    std.log.info("exiting on SIGTERM", .{});
+///
+/// `server.restart` replaces the process image, so the process id stays the
+/// same and no service manager is needed. Every descriptor but the standard
+/// streams closes on exec. A SIGTERM received meanwhile wins.
+fn exitAfterStop() noreturn {
+    const io = term_app.machine_ctx.clock_io;
+    term_app.core.lock(io);
     term_app.recordExitLocked();
-    std.process.exit(0);
+    // A SIGTERM from here on ends the process.
+    std.posix.sigaction(.TERM, &.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+    if (term_received.load(.acquire) or !restart_requested.load(.acquire)) {
+        std.log.info("exiting on SIGTERM", .{});
+        std.process.exit(0);
+    }
+    std.log.info("restarting", .{});
+    const err = std.process.replace(io, .{ .argv = @ptrCast(restart_argv) });
+    std.log.err("restart failed, cannot run '{s}': {t}", .{ restart_argv[0], err });
+    std.process.exit(1);
+}
+
+/// The arguments of this process, for `server.restart`.
+var restart_argv: []const [:0]const u8 = &.{};
+var restart_requested: std.atomic.Value(bool) = .init(false);
+var term_received: std.atomic.Value(bool) = .init(false);
+
+/// Runs under Core, like `server.restart`.
+fn setRestart(server_app: *app.App) void {
+    server_app.server_misc_ctx.on_restart = requestRestart;
+}
+
+/// End the accept loop like SIGTERM; `exitAfterStop` then restarts.
+fn requestRestart() void {
+    restart_requested.store(true, .release);
+    _ = std.c.shutdown(term_socket, std.c.SHUT.RDWR);
 }
 
 /// `Listener.on_overdue`.
 fn exitOverdue() void {
-    std.log.warn("connections are still open after SIGTERM", .{});
-    exitOnTerm();
+    std.log.warn("connections are still open, exiting without them", .{});
+    exitAfterStop();
 }
 
 /// Listening socket of the accept loop SIGTERM ends.
@@ -980,6 +1011,7 @@ fn stopAcceptingOnTerm(socket: std.posix.fd_t) void {
     std.posix.sigaction(.TERM, &.{
         .handler = .{ .handler = struct {
             fn handle(_: std.posix.SIG) callconv(.c) void {
+                term_received.store(true, .release);
                 _ = std.c.shutdown(term_socket, std.c.SHUT.RDWR);
             }
         }.handle },

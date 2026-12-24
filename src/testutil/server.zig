@@ -1132,10 +1132,20 @@ test "REST and JSON-RPC preserve public missing-argument and namespace messages"
 
 // --- Server misc integration tests ---
 
-test "server_misc: POST /server/restart returns ok" {
+test "server_misc: POST /server/restart returns ok and is refused during a print" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);
     defer ts.stop();
+    ts.app.server_misc_ctx.on_restart = struct {
+        fn ignore() void {}
+    }.ignore;
+    for ([_][]const u8{ "printing", "paused" }) |state| {
+        ts.app.job_state_ctx.active.store(@import("../components/job_state.zig").isActiveState(state), .release);
+        const refused = try ts.postJson(alloc, "/server/restart", "{}");
+        defer alloc.free(refused);
+        try std.testing.expect(std.mem.find(u8, refused, "\"code\":409") != null);
+    }
+    ts.app.job_state_ctx.active.store(false, .release);
 
     const body = try ts.postJson(alloc, "/server/restart", "{}");
     defer alloc.free(body);

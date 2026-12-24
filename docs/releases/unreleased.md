@@ -39,6 +39,10 @@ devices and Klippy fixtures on virtual machines, not on a printer.
 - Clients get `notify_user_created`, `notify_user_deleted` and
   `notify_user_logged_out`, which were never sent before.
 - `/klippysocket` connections count towards `max_websocket_connections`.
+- `server.restart` restarts phobos under the same process id. Before, it answered `ok`
+  and did nothing. During a print, also a paused one, it answers 409, and while an
+  update runs 503. It starts the file that phobos was started from, so a binary
+  replaced at that path takes effect.
 
 ## Security
 
