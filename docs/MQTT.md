@@ -1,15 +1,18 @@
 # MQTT
 
 `[mqtt]` connects to `address`, using `mqtt_protocol: v3.1.1` by default.
-`v3.1` and `v5` select those wire protocols. Invalid versions disable the
-component with a startup warning. MQTT 3.1 requires an alphanumeric client ID
+`v3.1` and `v5` select those wire protocols. An invalid option disables
+the component with a warning in the log and in `server.info`, and leaves out
+MQTT sensors and power devices, which need `[mqtt]`. MQTT 3.1 requires an alphanumeric client ID
 of 1 to 23 bytes; an omitted or empty `client_id` gets a generated 22-byte ID.
 The ID remains stable across reconnects in that process. TLS uses the system
 certificate bundle and verifies the broker host name. One 5-second deadline
 covers the TCP connect, the TLS handshake and CONNACK; an expired connect
 retries like any other connection failure. Retries start after 500 ms and
 double to 30 seconds; a connection that lasts 30 seconds resets the delay.
-Repeats of the same connect error are not logged.
+Repeats of the same connect error are not logged. When the broker refuses the
+connection, `server.info` lists `mqtt` in `failed_components` until a restart,
+as Moonraker does; the retries go on.
 
 `server.mqtt.publish` waits for PUBACK at QoS 1 and PUBCOMP at QoS 2. An omitted
 `timeout` waits until completion or disconnect. A nonpositive timeout expires

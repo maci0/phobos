@@ -49,7 +49,10 @@ rollback state; the remaining fields stay as cached.
 As in Moonraker for an installation it cannot identify, their status is `{}`, an
 update answers `ok` without doing anything, a full update leaves them out, and
 recover and rollback are refused. An `[update_manager <name>]` section without
-`path` is left out with a warning in the log.
+`path` or with a bad option, such as a malformed `pinned_commit`, is left out with
+a warning in the log and in `server.info`. No source of that name remains, not even
+a built-in one, so nothing is updated past a pin that was refused. A bad option in
+`[update_manager]` turns off all updates.
 
 While an update, rollback or refresh runs, a status request returns the last
 payload with the current `busy` flag instead of waiting for the end.
@@ -91,7 +94,8 @@ web installs can instead use `.version` with their manifest. The configured repo
 must match the bundle identity. Refresh selects a GitHub release ZIP, respecting
 the installed `asset_name` when present; `remote_version` is the release
 `tag_name`, or its `name` when the tag field is absent. `channel: beta` also
-takes prereleases; any other value follows the latest stable release. Updates first use Moonraker's cached
+takes prereleases; `stable`, the default, and `dev` follow the latest stable
+release. Updates first use Moonraker's cached
 `remote_version` and `dl_info`, so an existing cached asset needs no API refresh.
 New client records use the `phobos_update_cache` database namespace with hex
 source-name keys. This keeps `foo.bar` separate from `foo` despite the database's

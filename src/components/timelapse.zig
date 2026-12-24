@@ -82,31 +82,49 @@ pub const Settings = struct {
     saveframes: bool = false,
 };
 
-fn validate(s: Settings) !void {
+fn validate(s: Settings) error{InvalidParams}!void {
+    if (invalidSetting(s) != null) return error.InvalidParams;
+}
+
+/// Name of the first setting out of range, or null.
+fn invalidSetting(s: Settings) ?[]const u8 {
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {
         const T = @FieldType(Settings, name);
         const v = @field(s, name);
         if (T == []const u8) {
-            if (v.len > max_setting_bytes or !std.unicode.utf8ValidateSlice(v) or std.mem.findScalar(u8, v, 0) != null) return error.InvalidParams;
+            if (v.len > max_setting_bytes or !std.unicode.utf8ValidateSlice(v) or std.mem.findScalar(u8, v, 0) != null) return name;
         } else if (T == f64) {
-            if (!std.math.isFinite(v)) return error.InvalidParams;
+            if (!std.math.isFinite(v)) return name;
         }
     }
-    if (!std.mem.eql(u8, s.mode, "layermacro") and !std.mem.eql(u8, s.mode, "hyperlapse")) return error.InvalidParams;
-    if (!safeWord(s.parkpos) or !safeWord(s.pixelformat)) return error.InvalidParams;
-    if (s.targetlength <= 0 or s.output_framerate <= 0 or s.output_framerate > max_fps or s.variable_fps_min <= 0 or s.variable_fps_max < s.variable_fps_min or s.variable_fps_max > max_fps) return error.InvalidParams;
-    if (s.stream_delay_compensation < 0 or s.stream_delay_compensation > max_stream_delay_seconds or s.park_time < 0 or s.park_time > max_park_seconds or s.hyperlapse_cycle <= 0) return error.InvalidParams;
-    if (s.park_travel_speed <= 0 or s.park_retract_speed <= 0 or s.park_extrude_speed <= 0 or s.park_retract_distance < 0 or s.park_extrude_distance < 0) return error.InvalidParams;
-    if (s.constant_rate_factor < 0 or s.constant_rate_factor > max_crf or s.rotation < 0 or s.rotation > max_rotation or s.duplicatelastframe < 0 or s.duplicatelastframe > max_frames) return error.InvalidParams;
-    const uri = std.Uri.parse(s.snapshoturl) catch return error.InvalidParams;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.InvalidParams;
-    if (uri.host == null) return error.InvalidParams;
-    if (std.mem.findAny(u8, s.time_format_code, "/\\\r\n") != null) return error.InvalidParams;
     // `pixelformat` is passed as `-pix_fmt <value>`; keep it a bare ffmpeg
     // pixel-format name, never an option or path.
-    for ([_][]const u8{ "yuv420p", "yuvj420p", "yuv422p", "yuv444p", "nv12", "nv21", "rgb24", "bgr24", "rgba", "argb", "gray", "gray16le", "p010le" }) |fmt| {
-        if (std.mem.eql(u8, s.pixelformat, fmt)) break;
-    } else return error.InvalidParams;
+    const pixel_formats = std.StaticStringMap(void).initComptime(.{ .{"yuv420p"}, .{"yuvj420p"}, .{"yuv422p"}, .{"yuv444p"}, .{"nv12"}, .{"nv21"}, .{"rgb24"}, .{"bgr24"}, .{"rgba"}, .{"argb"}, .{"gray"}, .{"gray16le"}, .{"p010le"} });
+    const failures = [_]struct { []const u8, bool }{
+        .{ "mode", !std.mem.eql(u8, s.mode, "layermacro") and !std.mem.eql(u8, s.mode, "hyperlapse") },
+        .{ "parkpos", !safeWord(s.parkpos) },
+        .{ "pixelformat", !pixel_formats.has(s.pixelformat) },
+        .{ "targetlength", s.targetlength <= 0 },
+        .{ "output_framerate", s.output_framerate <= 0 or s.output_framerate > max_fps },
+        .{ "variable_fps_min", s.variable_fps_min <= 0 },
+        .{ "variable_fps_max", s.variable_fps_max < s.variable_fps_min or s.variable_fps_max > max_fps },
+        .{ "stream_delay_compensation", s.stream_delay_compensation < 0 or s.stream_delay_compensation > max_stream_delay_seconds },
+        .{ "park_time", s.park_time < 0 or s.park_time > max_park_seconds },
+        .{ "hyperlapse_cycle", s.hyperlapse_cycle <= 0 },
+        .{ "park_travel_speed", s.park_travel_speed <= 0 },
+        .{ "park_retract_speed", s.park_retract_speed <= 0 },
+        .{ "park_extrude_speed", s.park_extrude_speed <= 0 },
+        .{ "park_retract_distance", s.park_retract_distance < 0 },
+        .{ "park_extrude_distance", s.park_extrude_distance < 0 },
+        .{ "constant_rate_factor", s.constant_rate_factor < 0 or s.constant_rate_factor > max_crf },
+        .{ "rotation", s.rotation < 0 or s.rotation > max_rotation },
+        .{ "duplicatelastframe", s.duplicatelastframe < 0 or s.duplicatelastframe > max_frames },
+        .{ "time_format_code", std.mem.findAny(u8, s.time_format_code, "/\\\r\n") != null },
+    };
+    for (failures) |entry| if (entry[1]) return entry[0];
+    const uri = std.Uri.parse(s.snapshoturl) catch return "snapshoturl";
+    const http = std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    return if (http and uri.host != null) null else "snapshoturl";
 }
 
 fn safeWord(word: []const u8) bool {
@@ -188,6 +206,7 @@ pub const Timelapse = struct {
         errdefer scratch.deinit();
         const a = scratch.allocator();
         var s: Settings = .{};
+        var blocked: @TypeOf(self.blocked) = @splat(false);
         if (self.store) |db| {
             const saved = (try db.getItem(a, "timelapse", "config")) orelse .null;
             if (saved == .object) inline for (@typeInfo(Settings).@"struct".field_names) |name| {
@@ -198,11 +217,11 @@ pub const Timelapse = struct {
             const T = @FieldType(Settings, name);
             if (cfg.get("timelapse", name)) |text| {
                 @field(s, name) = if (T == []const u8) try a.dupe(u8, text) else if (T == bool) try cfg.getBoolean("timelapse", name) else if (T == i64) try cfg.getInt("timelapse", name) else try cfg.getFloat("timelapse", name);
-                self.blocked[index] = true;
+                blocked[index] = true;
             }
         }
         s.snapshoturl = try absoluteUrl(a, s.snapshoturl);
-        try validate(s);
+        if (invalidSetting(s)) |name| return cfg.reject(name, error.InvalidParams);
         const configured = cfg.get("timelapse", "ffmpeg_binary_path") orelse "ffmpeg";
         const bare = std.mem.eql(u8, configured, "ffmpeg");
         const located = if (bare) findFfmpeg(self.io) else configured;
@@ -219,16 +238,16 @@ pub const Timelapse = struct {
             self.ffmpeg_owned = false;
         }
         if (cfg.get("timelapse", "render_timeout") != null) self.render_timeout = try cfg.getFloat("timelapse", "render_timeout");
-        if (!std.math.isFinite(self.render_timeout) or self.render_timeout <= 0 or self.render_timeout > max_render_seconds) return error.InvalidConfig;
-        const frame = try expandedPath(a, cfg.get("timelapse", "frame_path") orelse "/tmp/timelapse/", datadir, home);
-        const output = try expandedPath(a, cfg.get("timelapse", "output_path") orelse "~/timelapse/", datadir, home);
-        try Io.Dir.cwd().createDirPath(self.io, frame);
+        if (!std.math.isFinite(self.render_timeout) or self.render_timeout <= 0 or self.render_timeout > max_render_seconds) return cfg.reject("render_timeout", error.InvalidConfig);
+        const frame = expandedPath(a, cfg.get("timelapse", "frame_path") orelse "/tmp/timelapse/", datadir, home) catch |err| return cfg.reject("frame_path", err);
+        const output = expandedPath(a, cfg.get("timelapse", "output_path") orelse "~/timelapse/", datadir, home) catch |err| return cfg.reject("output_path", err);
+        Io.Dir.cwd().createDirPath(self.io, frame) catch |err| return cfg.reject("frame_path", err);
         // Fsync the new frame/output entries into their parents so a
         // power loss cannot orphan directories created minutes earlier.
         if (Io.Dir.path.dirname(frame)) |parent|
             dir_sync.syncDir(parent, self.io) catch |err|
                 std.log.warn("timelapse frame directory create sync failed: {}", .{err});
-        try Io.Dir.cwd().createDirPath(self.io, output);
+        Io.Dir.cwd().createDirPath(self.io, output) catch |err| return cfg.reject("output_path", err);
         if (Io.Dir.path.dirname(output)) |parent|
             dir_sync.syncDir(parent, self.io) catch |err|
                 std.log.warn("timelapse output directory create sync failed: {}", .{err});
@@ -242,17 +261,22 @@ pub const Timelapse = struct {
             self.gpa.free(self.output_path);
             self.output_path = "";
         }
-        if (std.mem.eql(u8, self.frame_path, self.output_path)) return error.InvalidConfig;
+        if (std.mem.eql(u8, self.frame_path, self.output_path)) return cfg.reject("frame_path", error.InvalidConfig);
         const installed = if (located) |path| if (Io.Dir.cwd().access(self.io, path, .{})) true else |_| false else false;
         if (!installed) s.autorender = false;
         var dir = try self.frameDir();
         defer dir.close(self.io);
+        var framecount: u32 = 0;
+        var lastframe: u32 = 0;
         var iterator = dir.iterate();
         while (try iterator.next(self.io)) |entry| if (frameNumber(entry.name)) |number| {
-            if (entry.kind != .file or self.framecount == max_frames) return error.InvalidFrameDirectory;
-            self.framecount += 1;
-            self.lastframe = @max(self.lastframe, number);
+            if (entry.kind != .file or framecount == max_frames) return cfg.reject("frame_path", error.InvalidFrameDirectory);
+            framecount += 1;
+            lastframe = @max(lastframe, number);
         };
+        self.framecount = framecount;
+        self.lastframe = lastframe;
+        self.blocked = blocked;
         self.settings = s;
         self.settings_arena = scratch;
         self.enabled = true;

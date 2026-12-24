@@ -97,7 +97,10 @@ pub const Sensor = struct {
         if (cfg.store_size == 0 or cfg.store_size > max_store_size) return error.InvalidConfig;
         const metadata = if (cfg.config) |parser| try sensor_config.Metadata.create(alloc, parser, cfg.section orelse return error.InvalidConfig) else null;
         errdefer if (metadata) |m| m.destroy(alloc);
-        var tmpl: ?sensor_template.Template = if (cfg.state_response_template) |src| try .init(alloc, src) else null;
+        var tmpl: ?sensor_template.Template = if (cfg.state_response_template) |src|
+            sensor_template.Template.init(alloc, src) catch |err| return if (cfg.config) |parser| parser.reject("state_response_template", err) else err
+        else
+            null;
         errdefer if (tmpl) |*t| t.deinit();
         const id = try alloc.dupe(u8, sensor_id);
         errdefer alloc.free(id);

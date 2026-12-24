@@ -9,8 +9,9 @@ cannot perform a switch. GPIO, generic HTTP, Tasmota and Shelly keep their
 existing activation behavior.
 
 An invalid `[power]` or `[button]` section is skipped, with a warning in the log
-and in `server.info`; the server and the other sections keep working. An
-unsupported power `type` also stops the `[power]` sections after it from loading.
+and in `server.info` that names the option; the server and the other sections
+keep working. As in Moonraker, a `[power]` section with a missing or unsupported
+`type` turns off all power devices, and `type: mqtt` needs an `[mqtt]` section.
 
 **Review the target, initial state, timers, bound services and queue hooks
 before activating a driver.** Initial states can switch real equipment at

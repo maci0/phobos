@@ -391,16 +391,23 @@ pub const PowerCtx = struct {
     pub fn configure(self: *PowerCtx, io: std.Io, cfg: *const Config) !void {
         const names = try cfg.sectionNames(self.gpa);
         defer self.gpa.free(names);
+        for (names) |section| {
+            if (!std.mem.startsWith(u8, section, "power ")) continue;
+            const kind = cfg.get(section, "type") orelse "";
+            if (std.meta.stringToEnum(native.Kind, kind) != null) continue;
+            ServerInfo.skipSection(self.server_info, cfg, section, cfg.reject("type", error.UnsupportedType));
+            return error.UnsupportedType;
+        }
         var secrets_loaded = false;
         for (names) |section| {
             if (!std.mem.startsWith(u8, section, "power ")) continue;
-            const kind = cfg.get(section, "type") orelse "gpio";
-            const adapter = std.meta.stringToEnum(native.Kind, kind) orelse return error.InvalidValue;
+            const kind = cfg.get(section, "type").?;
+            const adapter = std.meta.stringToEnum(native.Kind, kind).?;
             if (!secrets_loaded and self.links.datadir.len != 0) {
                 secrets_loaded = true;
                 const a = self.secrets.allocator();
                 const value = credentials.loadSecrets(a, io, self.links.datadir, self.links.home, cfg.get("secrets", "secrets_path")) catch |err| blk: {
-                    if (err == error.OutOfMemory) return err;
+                    if (err == error.OutOfMemory or err == error.Canceled) return err;
                     std.log.warn("power device secrets unavailable: {}", .{err});
                     break :blk std.json.Value{ .object = .empty };
                 };
@@ -408,7 +415,7 @@ pub const PowerCtx = struct {
             }
             self.configureDevice(cfg, section, kind, adapter) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                ServerInfo.warn(self.server_info, "[{s}] not loaded: {s}", .{ section, @errorName(err) });
+                ServerInfo.skipSection(self.server_info, cfg, section, err);
             };
         }
     }
@@ -416,13 +423,18 @@ pub const PowerCtx = struct {
     fn configureDevice(self: *PowerCtx, cfg: *const Config, section: []const u8, kind: []const u8, adapter: native.Kind) !void {
         const name = section["power ".len..];
         if (name.len == 0) return error.InvalidValue;
+        if (adapter == .mqtt) if (self.links.mqtt) |mqtt| if (mqtt.config == null) {
+            // As in Moonraker, the device needs [mqtt].
+            if (self.server_info) |info| info.failComponent(.mqtt);
+            return cfg.reject("type", error.MqttNotConfigured);
+        };
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         var urls: [3]?[]const u8 = undefined;
         var explicit = false;
         for (&urls, [_][]const u8{ "on_url", "off_url", "status_url" }) |*url, option| {
-            url.* = if (cfg.get(section, option)) |source| try credentials.render(a, source, self.links.globals) else null;
+            url.* = if (cfg.get(section, option)) |source| credentials.render(a, source, self.links.globals) catch |err| return cfg.reject(option, err) else null;
             if (url.* != null) explicit = true;
         }
         const needs_opt_in = switch (adapter) {
@@ -432,20 +444,27 @@ pub const PowerCtx = struct {
         const disabled = needs_opt_in and !explicit and !try configBool(cfg, section, "enable_native_driver", false);
         if (disabled) std.log.warn("power device '{s}' unavailable until enable_native_driver is set", .{name});
         const driver = if (!disabled and !explicit and adapter != .gpio and adapter != .http) try native.Driver.init(cfg, section, adapter) else null;
-        const pin = if (adapter != .gpio) null else if (cfg.get(section, "pin")) |spec| gpio_sysfs.parsePin(spec) orelse return error.InvalidPin else null;
+        const pin = if (adapter != .gpio) null else if (cfg.get(section, "pin")) |spec| gpio_sysfs.parsePin(spec) orelse return cfg.reject("pin", error.InvalidPin) else null;
         const restart_delay = try configFloat(cfg, section, "restart_delay", 1, 0.000001);
-        if (restart_delay <= 0.000001) return error.InvalidValue;
+        if (restart_delay <= 0.000001) return cfg.reject("restart_delay", error.InvalidValue);
         const off_when_shutdown = try configBool(cfg, section, "off_when_shutdown", false);
         const restart_klipper = try configBool(cfg, section, "restart_klipper_when_powered", false);
-        if (adapter == .klipper_device and (off_when_shutdown or restart_klipper)) return error.InvalidValue;
+        if (adapter == .klipper_device and (off_when_shutdown or restart_klipper)) return cfg.reject(if (off_when_shutdown) "off_when_shutdown" else "restart_klipper_when_powered", error.InvalidValue);
         // The network drivers check their own timer.
         const own_timer = adapter == .gpio or adapter == .klipper_device or adapter == .rf;
         const timer: ?f64 = if (own_timer and cfg.get(section, "timer") != null) try configFloat(cfg, section, "timer", 0, 0.000001) else null;
         const queries = if (driver != null) adapter != .rf and adapter != .klipper_device and adapter != .mqtt else urls[2] != null;
         const basic = if (adapter == .http and cfg.get(section, "user") != null and cfg.get(section, "password") != null)
-            try native.basicAuthorization(a, try credentials.render(a, cfg.get(section, "user").?, self.links.globals), try credentials.render(a, cfg.get(section, "password").?, self.links.globals))
+            try native.basicAuthorization(
+                a,
+                credentials.render(a, cfg.get(section, "user").?, self.links.globals) catch |err| return cfg.reject("user", err),
+                credentials.render(a, cfg.get(section, "password").?, self.links.globals) catch |err| return cfg.reject("password", err),
+            )
         else
             null;
+        for ([_][]const u8{ "request_template", "response_template" }) |option| if (cfg.get(section, option)) |source| {
+            _ = templates.Template.init(a, source) catch |err| return cfg.reject(option, err);
+        };
         try self.addDevice(.{
             .name = name,
             .type_str = kind,
@@ -1320,7 +1339,7 @@ fn configBool(cfg: *const Config, section: []const u8, option: []const u8, defau
 
 fn configFloat(cfg: *const Config, section: []const u8, option: []const u8, default: f64, minimum: f64) !f64 {
     const value = cfg.getFloat(section, option) catch |err| if (err == error.NoOption) default else return err;
-    if (!std.math.isFinite(value) or value < minimum) return error.InvalidValue;
+    if (value < minimum) return cfg.reject(option, error.InvalidValue);
     return value;
 }
 
@@ -1796,7 +1815,7 @@ test "a GPIO timer must be a positive number" {
         var ctx = PowerCtx.init(testing.allocator, null);
         defer ctx.deinit();
         var cfg = Config.init(arena.allocator());
-        try cfg.parseString(try arena.allocator().print("[power relay]\npin: gpio4\ntimer: {s}\n", .{timer}));
+        try cfg.parseString(try arena.allocator().print("[power relay]\ntype: gpio\npin: gpio4\ntimer: {s}\n", .{timer}));
         try ctx.configure(testing.io, &cfg);
         try testing.expect(ctx.findDevice("relay") == null);
     }
@@ -3152,7 +3171,7 @@ test "addDevice parses templates once and rejects malformed ones" {
 test "power config validates timers and reads action options" {
     var cfg = Config.init(testing.allocator);
     defer cfg.deinit();
-    try cfg.parseString("[power psu]\npin: !gpio23\noff_when_shutdown: true\noff_when_shutdown_delay: 2\non_when_job_queued: true\nbound_services: klipper.service\nrestart_klipper_when_powered: true\nrestart_delay: 3\nrestrict_action_processing: false\ntimer: 5\n[power plug]\ntype: shelly\naddress: localhost\ntimer: 4\n");
+    try cfg.parseString("[power psu]\ntype: gpio\npin: !gpio23\noff_when_shutdown: true\noff_when_shutdown_delay: 2\non_when_job_queued: true\nbound_services: klipper.service\nrestart_klipper_when_powered: true\nrestart_delay: 3\nrestrict_action_processing: false\ntimer: 5\n[power plug]\ntype: shelly\naddress: localhost\ntimer: 4\n");
     var ctx = PowerCtx.init(testing.allocator, null);
     defer ctx.deinit();
     try ctx.configure(testing.io, &cfg);
@@ -3167,16 +3186,23 @@ test "power config validates timers and reads action options" {
     try testing.expectEqualStrings("4", plug.driver.?.opt("timer").?);
     var bad = Config.init(testing.allocator);
     defer bad.deinit();
-    try bad.parseString("[power bad]\npin: gpio2\ntimer: -1\n");
+    try bad.parseString("[power bad]\ntype: gpio\npin: gpio2\ntimer: -1\n");
     // An invalid device is skipped; the others and the component still load.
-    try bad.parseString("[power good]\npin: gpio3\n");
+    try bad.parseString("[power good]\ntype: gpio\npin: gpio3\n");
     try ctx.configure(testing.io, &bad);
     try testing.expect(ctx.findDevice("bad") == null);
     try testing.expect(ctx.findDevice("good") != null);
-    var unsupported = Config.init(testing.allocator);
-    defer unsupported.deinit();
-    try unsupported.parseString("[power odd]\ntype: unknown\n");
-    try testing.expectError(error.InvalidValue, ctx.configure(testing.io, &unsupported));
+    // As in Moonraker, a section of missing or unknown type fails the component.
+    for ([_][]const u8{ "type: unknown", "pin: gpio5" }) |line| {
+        var unsupported = Config.init(testing.allocator);
+        defer unsupported.deinit();
+        var text: [128]u8 = undefined;
+        try unsupported.parseString(try std.mem.print(&text, "[power first]\ntype: gpio\npin: gpio4\n[power odd]\n{s}\n", .{line}));
+        var failed = PowerCtx.init(testing.allocator, null);
+        defer failed.deinit();
+        try testing.expectError(error.UnsupportedType, failed.configure(testing.io, &unsupported));
+        try testing.expectEqual(@as(usize, 0), failed.devices.count());
+    }
 }
 
 test "power config renders URL secrets, basic credentials and both service options" {
@@ -3501,7 +3527,7 @@ test "GPIO lines without initial_state are driven off at startup" {
     const a = arena.allocator();
     var cfg = Config.init(a);
     defer cfg.deinit();
-    try cfg.parseString("[power relay]\npin: gpio23\n");
+    try cfg.parseString("[power relay]\ntype: gpio\npin: gpio23\n");
     var ctx = PowerCtx.init(testing.allocator, null);
     defer ctx.deinit();
     ctx.setIo(io);
@@ -3831,7 +3857,7 @@ test "fuzz power config validates numeric and template fields without leaking" {
             defer arena.deinit();
             var cfg = Config.init(testing.allocator);
             defer cfg.deinit();
-            const source = try arena.allocator().print("[power test]\npin: gpio2\ntimer: {s}\nresponse_template: {s}\n", .{ bytes[0..16], bytes[16..] });
+            const source = try arena.allocator().print("[power test]\ntype: gpio\npin: gpio2\ntimer: {s}\nresponse_template: {s}\n", .{ bytes[0..16], bytes[16..] });
             cfg.parseString(source) catch return;
             var ctx = PowerCtx.init(testing.allocator, null);
             defer ctx.deinit();

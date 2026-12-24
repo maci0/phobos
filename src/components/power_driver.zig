@@ -34,17 +34,20 @@ pub const Driver = struct {
     pub fn opt(d: Driver, k: Str) ?Str {
         return d.cfg.get(d.section, k);
     }
+    fn bad(d: Driver, k: Str) error{InvalidValue} {
+        return d.cfg.reject(k, error.InvalidValue);
+    }
     /// Null when `timer` is blank or zero. Only plain decimals are accepted: a
     /// relay that ignores a value it cannot read would stay on after an "off".
     fn delayedOff(d: Driver) !?Str {
         const value = d.opt("timer") orelse return null;
         if (value.len == 0) return null;
-        if (std.mem.findNone(u8, value, "0123456789.") != null) return error.InvalidValue;
-        return if (try std.fmt.parseFloat(f64, value) == 0) null else value;
+        if (std.mem.findNone(u8, value, "0123456789.") != null) return d.bad("timer");
+        return if ((std.fmt.parseFloat(f64, value) catch return d.bad("timer")) == 0) null else value;
     }
     fn req(d: Driver, k: Str) !Str {
-        const value = d.opt(k) orelse return error.InvalidValue;
-        if (value.len == 0) return error.InvalidValue;
+        const value = d.opt(k) orelse return d.bad(k);
+        if (value.len == 0) return d.bad(k);
         return value;
     }
     pub fn flag(d: Driver, k: Str) !bool {
@@ -54,36 +57,36 @@ pub const Driver = struct {
     pub fn init(cfg: *const Config, section: Str, kind: Kind) !Driver {
         var d = Driver{ .kind = kind, .cfg = cfg, .section = section };
         if (d.opt("port")) |v| {
-            d.port = try std.fmt.parseInt(u16, v, 10);
-            if (d.port == 0) return error.InvalidValue;
+            d.port = std.fmt.parseInt(u16, v, 10) catch return d.bad("port");
+            if (d.port == 0) return d.bad("port");
         }
         switch (kind) {
             .http, .gpio => return error.InvalidValue,
             .uhubctl => {
                 const loc = try d.req("location");
-                for (loc) |c| if (!std.ascii.isDigit(c) and c != '-' and c != '.' and c != ':') return error.InvalidValue;
+                for (loc) |c| if (!std.ascii.isDigit(c) and c != '-' and c != '.' and c != ':') return d.bad("location");
             },
             .klipper_device => {
                 const name = try d.req("object_name");
-                const id = if (std.mem.startsWith(u8, name, "output_pin ")) name[11..] else if (std.mem.startsWith(u8, name, "gcode_macro ")) name[12..] else return error.InvalidValue;
-                if (id.len == 0) return error.InvalidValue;
-                for (id) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidValue;
+                const id = if (std.mem.startsWith(u8, name, "output_pin ")) name[11..] else if (std.mem.startsWith(u8, name, "gcode_macro ")) name[12..] else return d.bad("object_name");
+                if (id.len == 0) return d.bad("object_name");
+                for (id) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return d.bad("object_name");
             },
             .rf => {
-                _ = gpio.parsePin(try d.req("pin")) orelse return error.InvalidValue;
+                _ = gpio.parsePin(try d.req("pin")) orelse return d.bad("pin");
                 for ([_]Str{ "on_code", "off_code" }) |key| {
                     const code = try d.req(key);
-                    if (code.len > 24 or std.mem.findNone(u8, code, "01") != null) return error.InvalidValue;
+                    if (code.len > 24 or std.mem.findNone(u8, code, "01") != null) return d.bad(key);
                 }
             },
             .mqtt => {
                 for ([_]Str{ "state_topic", "command_topic", "command_payload" }) |key| _ = try d.req(key);
-                if (d.opt("qos")) |q| if (try std.fmt.parseInt(u8, q, 10) > 2) return error.InvalidValue;
+                if (d.opt("qos")) |q| if ((std.fmt.parseInt(u8, q, 10) catch 3) > 2) return d.bad("qos");
                 d.delay = if (d.opt("state_timeout") != null) try cfg.getFloat(section, "state_timeout") else 2;
             },
             .tplink_smartplug, .tasmota, .shelly, .homeseer, .homeassistant, .loxonev1, .smartthings, .hue => {
                 const addr = try d.req("address");
-                if (d.opt("protocol")) |scheme| if (!eql(u8, scheme, "http") and !eql(u8, scheme, "https")) return error.InvalidValue;
+                if (d.opt("protocol")) |scheme| if (!eql(u8, scheme, "http") and !eql(u8, scheme, "https")) return d.bad("protocol");
                 if (kind == .homeassistant or kind == .smartthings or kind == .homeseer) _ = try d.req("device");
                 if (kind == .homeassistant or kind == .smartthings) _ = try d.req("token");
                 if (kind == .homeassistant and d.opt("status_delay") != null) d.delay = try cfg.getFloat(section, "status_delay");
@@ -91,19 +94,19 @@ pub const Driver = struct {
                 if (kind == .hue) {
                     _ = try d.req("device_id");
                     _ = try d.req("user");
-                    if (d.opt("device_type")) |v| if (!eql(u8, v, "light") and !eql(u8, v, "group")) return error.InvalidValue;
+                    if (d.opt("device_type")) |v| if (!eql(u8, v, "light") and !eql(u8, v, "group")) return d.bad("device_type");
                 }
                 if (kind == .tplink_smartplug or kind == .shelly or kind == .tasmota) {
                     d.timer = try d.delayedOff();
-                    if (d.opt("output_id")) |v| d.output = try std.fmt.parseInt(u16, v, 10);
+                    if (d.opt("output_id")) |v| d.output = std.fmt.parseInt(u16, v, 10) catch return d.bad("output_id");
                     if (kind == .tplink_smartplug) {
-                        if (std.mem.findScalar(u8, addr, '/')) |i| d.output = try std.fmt.parseInt(u16, addr[i + 1 ..], 10);
-                        if (d.timer) |t| _ = try std.fmt.parseInt(u32, t, 10);
+                        if (std.mem.findScalar(u8, addr, '/')) |i| d.output = std.fmt.parseInt(u16, addr[i + 1 ..], 10) catch return d.bad("address");
+                        if (d.timer) |t| _ = std.fmt.parseInt(u32, t, 10) catch return d.bad("timer");
                     }
                 }
             },
         }
-        if (!std.math.isFinite(d.delay) or d.delay < 0 or d.delay > 300) return error.InvalidValue;
+        if (!std.math.isFinite(d.delay) or d.delay < 0 or d.delay > 300) return d.bad(if (kind == .mqtt) "state_timeout" else "status_delay");
         return d;
     }
 

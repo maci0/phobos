@@ -26,16 +26,16 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, datadir: []const u8, home: ?[]co
     const a = arena.allocator();
     var globals: std.json.ObjectMap = .empty;
     try globals.put(a, "secrets", try loadSecrets(a, io, datadir, home, cfg.get("secrets", "secrets_path")));
-    const username = if (cfg.get("mqtt", "username")) |text| try render(a, text, globals) else null;
+    const username = if (cfg.get("mqtt", "username")) |text| render(a, text, globals) catch |err| return cfg.reject("username", err) else null;
     var password: ?[]const u8 = null;
     if (cfg.get("mqtt", "password_file")) |path| {
-        const expanded = try expandPath(a, path, home);
+        const expanded = expandPath(a, path, home) catch |err| return cfg.reject("password_file", err);
         warnIfWorldReadable(io, expanded);
-        const contents = try std.Io.Dir.cwd().readFileAlloc(io, expanded, a, .limited(max_credential_file));
-        if (!std.unicode.utf8ValidateSlice(contents)) return error.InvalidUtf8;
+        const contents = std.Io.Dir.cwd().readFileAlloc(io, expanded, a, .limited(max_credential_file)) catch |err| return cfg.reject("password_file", err);
+        if (!std.unicode.utf8ValidateSlice(contents)) return cfg.reject("password_file", error.InvalidUtf8);
         password = std.mem.trim(u8, contents, &std.ascii.whitespace);
     }
-    if (cfg.get("mqtt", "password")) |text| password = try render(a, text, globals);
+    if (cfg.get("mqtt", "password")) |text| password = render(a, text, globals) catch |err| return cfg.reject("password", err);
     return .{ .arena = arena, .username = username, .password = password };
 }
 

@@ -97,6 +97,9 @@ pub const ConfigParser = struct {
     inline_comments: bool = true,
     /// Secrets INI treats include-named sections as ordinary data.
     process_includes: bool = true,
+    /// Receives the option that `getInt`, `getFloat`, `getBoolean` or `reject`
+    /// refused, so a loader can name it. The name is borrowed from that call.
+    rejected: ?*?[]const u8 = null,
 
     pub fn init(alloc: std.mem.Allocator) ConfigParser {
         return .{
@@ -425,28 +428,30 @@ pub const ConfigParser = struct {
 
     pub fn getInt(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!i64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        const t = unicode_case.trim(raw);
-        if (!validSeparators(t)) return ConfigError.InvalidValue;
-        var buf: [256]u8 = undefined;
-        const ascii = if (t.len <= buf.len) (unicode_case.asciiDigits(t, &buf) orelse t) else t;
-        return std.fmt.parseInt(i64, ascii, 10) catch ConfigError.InvalidValue;
+        return parseInt(raw) catch |err| self.reject(option, err);
     }
 
     pub fn getFloat(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!f64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        const t = unicode_case.trim(raw);
-        if (!validSeparators(t)) return ConfigError.InvalidValue;
-        if (isHexFloat(t)) return ConfigError.InvalidValue;
-        var buf: [512]u8 = undefined;
-        const ascii = if (t.len <= buf.len) (unicode_case.asciiDigits(t, &buf) orelse t) else t;
-        const value = std.fmt.parseFloat(f64, ascii) catch return ConfigError.InvalidValue;
-        if (!std.math.isFinite(value)) return ConfigError.InvalidValue;
-        return value;
+        return parseFloat(raw) catch |err| self.reject(option, err);
     }
 
     pub fn getBoolean(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!bool {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        return parseBool(raw) orelse ConfigError.InvalidValue;
+        return parseBool(raw) orelse self.reject(option, ConfigError.InvalidValue);
+    }
+
+    /// `err`, after recording `option` as its cause.
+    pub fn reject(self: *const ConfigParser, option: []const u8, err: anytype) @TypeOf(err) {
+        if (self.rejected) |slot| slot.* = option;
+        return err;
+    }
+
+    /// The option refused since the last call.
+    pub fn takeRejected(self: *const ConfigParser) ?[]const u8 {
+        const slot = self.rejected orelse return null;
+        defer slot.* = null;
+        return slot.*;
     }
 
     /// Caller owns the returned slice but NOT the strings (parser-owned).
@@ -486,6 +491,23 @@ pub fn freeLines(alloc: std.mem.Allocator, lines: [][]const u8) void {
 }
 
 // --- Private helpers ---
+
+fn parseInt(raw: []const u8) error{InvalidValue}!i64 {
+    const t = unicode_case.trim(raw);
+    if (!validSeparators(t)) return error.InvalidValue;
+    var buf: [256]u8 = undefined;
+    const ascii = if (t.len <= buf.len) (unicode_case.asciiDigits(t, &buf) orelse t) else t;
+    return std.fmt.parseInt(i64, ascii, 10) catch error.InvalidValue;
+}
+
+fn parseFloat(raw: []const u8) error{InvalidValue}!f64 {
+    const t = unicode_case.trim(raw);
+    if (!validSeparators(t) or isHexFloat(t)) return error.InvalidValue;
+    var buf: [512]u8 = undefined;
+    const ascii = if (t.len <= buf.len) (unicode_case.asciiDigits(t, &buf) orelse t) else t;
+    const value = std.fmt.parseFloat(f64, ascii) catch return error.InvalidValue;
+    return if (std.math.isFinite(value)) value else error.InvalidValue;
+}
 
 fn freeKeys(alloc: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) void {
     var it = set.keyIterator();
@@ -1485,6 +1507,28 @@ test "float options reject non-finite values" {
         try parser.parseString(try std.mem.print(&buf, "[s]\nv: {s}\n", .{raw}));
         try std.testing.expectError(ConfigError.InvalidValue, parser.getFloat("s", "v"));
     }
+}
+
+test "a refused option is recorded once, a missing or valid one is not" {
+    var cfg = ConfigParser.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[a]\nint: x\nfloat: inf\nbool: maybe\ngood: 1\n");
+    try std.testing.expectError(error.InvalidValue, cfg.getInt("a", "int"));
+    try std.testing.expectEqual(null, cfg.takeRejected());
+    var slot: ?[]const u8 = null;
+    cfg.rejected = &slot;
+    _ = try cfg.getInt("a", "good");
+    try std.testing.expectError(error.NoOption, cfg.getInt("a", "missing"));
+    try std.testing.expectEqual(null, cfg.takeRejected());
+    try std.testing.expectError(error.InvalidValue, cfg.getInt("a", "int"));
+    try std.testing.expectEqualStrings("int", cfg.takeRejected().?);
+    try std.testing.expectError(error.InvalidValue, cfg.getFloat("a", "float"));
+    try std.testing.expectEqualStrings("float", cfg.takeRejected().?);
+    try std.testing.expectError(error.InvalidValue, cfg.getBoolean("a", "bool"));
+    try std.testing.expectEqualStrings("bool", cfg.takeRejected().?);
+    try std.testing.expectEqual(error.InvalidPin, cfg.reject("pin", error.InvalidPin));
+    try std.testing.expectEqualStrings("pin", cfg.takeRejected().?);
+    try std.testing.expectEqual(null, cfg.takeRejected());
 }
 
 test "dupeLines: trimmed non-empty lines, freed on allocation failure" {

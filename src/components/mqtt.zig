@@ -36,6 +36,7 @@ const sleep = @import("../util/sleep.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const turn = @import("../server/turn.zig");
+const ServerInfo = @import("../server/methods.zig").ServerInfo;
 const mqtt_client = @import("mqtt_client.zig");
 const mqtt_proto = @import("mqtt_proto.zig");
 const mqtt_status = @import("mqtt_status.zig");
@@ -156,6 +157,8 @@ pub const MqttCtx = struct {
     keepalive_s: u16 = default_keepalive_s,
     /// Live Io handle; null in `--dump-api` and unit tests without a broker.
     io: ?Io = null,
+    /// Shows a broker that refuses the connection to clients.
+    server_info: ?*ServerInfo = null,
     /// Live broker client. Users pin it with a shared `client_lock` across a
     /// write; the supervisor shuts the socket down first, so a pinned writer
     /// fails fast, then takes the lock exclusively to free it.
@@ -367,6 +370,7 @@ pub const MqttCtx = struct {
             } else |err| {
                 defer last_error = err;
                 // An unreachable broker logs once, not on every retry.
+                if (err == error.ConnectionRejected) if (self.server_info) |info| info.failRunning(io, .mqtt, "[mqtt] the broker refused the connection");
                 if (!self.reader_stop.isSet() and (last_error == null or last_error.? != err)) std.log.warn("mqtt connect to {s}:{d} failed ({s}); retrying", .{ cfg.address, cfg.port, @errorName(err) });
             }
             if (sleep.untilStopped(io, .fromMilliseconds(backoff_ms), &self.reader_stop)) break;
@@ -1903,9 +1907,20 @@ test "refused connects retry and free each attempt" {
     defer ctx.deinit();
     try ctx.setConfig(.{ .address = "127.0.0.1", .port = server.socket.address.getPort(), .instance_name = "phobos" });
     ctx.io = io;
+    var warnings = std.heap.ArenaAllocator.init(testing.allocator);
+    defer warnings.deinit();
+    var info: ServerInfo = .{ .io = io, .arena = warnings.allocator() };
+    try info.loadSections(&.{"mqtt"});
+    ctx.server_info = &info;
     ctx.start();
     try waitConnected(&ctx, io);
     try testing.expectEqual(@as(u32, 2), attempts.load(.acquire));
+    // As in Moonraker, a refusal is reported and stays reported.
+    info.state_mutex.lockUncancelable(io);
+    defer info.state_mutex.unlock(io);
+    try testing.expect(info.loaded.contains(.mqtt) and info.failed.contains(.mqtt));
+    try testing.expectEqual(@as(usize, 1), info.warnings.len);
+    try testing.expectEqualStrings("[mqtt] the broker refused the connection", info.warnings[0]);
 }
 
 test "a broker that drops accepted connections is dialed ever more slowly" {

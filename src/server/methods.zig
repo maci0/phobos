@@ -173,6 +173,26 @@ pub const ServerInfo = struct {
         info.addWarning(arena, writer.buffered()) catch |err| std.log.warn("warning not shown to clients: {}", .{err});
     }
 
+    /// `warn` that `section` is not loaded, with the option `cfg` refused.
+    pub fn skipSection(self: ?*ServerInfo, cfg: *const config_mod.ConfigParser, section: []const u8, err: anyerror) void {
+        if (cfg.takeRejected()) |option|
+            warn(self, "[{s}] not loaded: option '{s}': {s}", .{ section, option, @errorName(err) })
+        else
+            warn(self, "[{s}] not loaded: {s}", .{ section, @errorName(err) });
+    }
+
+    /// Report once that a loaded component cannot work. As in Moonraker it is
+    /// then listed as loaded and as failed. Callable while requests are served.
+    pub fn failRunning(self: *ServerInfo, io: std.Io, component: OptionalComponent, warning: []const u8) void {
+        self.state_mutex.lockUncancelable(io);
+        defer self.state_mutex.unlock(io);
+        if (self.failed.contains(component)) return;
+        self.failed.insert(component);
+        const arena = self.arena orelse return;
+        if (self.warnings.len == max_warnings) return;
+        self.addWarning(arena, warning) catch |err| std.log.warn("warning not shown to clients: {}", .{err});
+    }
+
     fn addWarning(self: *ServerInfo, arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
         const list = try arena.alloc([]const u8, self.warnings.len + 1);
         @memcpy(list[0..self.warnings.len], self.warnings);
@@ -559,6 +579,23 @@ test "server.info reports the component of every configured section once" {
         var buf: [64]u8 = undefined;
         try std.testing.expectEqualStrings(try std.mem.print(&buf, "[{s}] is not supported", .{section}), w.string);
     }
+}
+
+test "skipSection names the refused option, failRunning reports a component once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = config_mod.ConfigParser.init(std.testing.allocator);
+    defer cfg.deinit();
+    var slot: ?[]const u8 = null;
+    cfg.rejected = &slot;
+    var info = ServerInfo{ .arena = arena.allocator() };
+    try info.loadSections(&.{"mqtt"});
+    info.skipSection(&cfg, "power a", cfg.reject("pin", error.InvalidPin));
+    info.skipSection(&cfg, "power b", error.InvalidName);
+    for (0..2) |_| info.failRunning(std.testing.io, .mqtt, "[mqtt] refused");
+    try std.testing.expect(info.loaded.contains(.mqtt) and info.failed.contains(.mqtt));
+    const all = try std.mem.join(arena.allocator(), "\n", info.warnings);
+    try std.testing.expectEqualStrings("[power a] not loaded: option 'pin': InvalidPin\n[power b] not loaded: InvalidName\n[mqtt] refused", all);
 }
 
 test "ServerInfo.warn keeps a bounded number of warnings of bounded length" {

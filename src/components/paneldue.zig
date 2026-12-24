@@ -129,23 +129,28 @@ pub const PanelDue = struct {
     last_response: Text(max_line) = .{},
 
     /// Config strings borrow cfg, which must outlive this component.
+    /// Read `[paneldue]`. After an error `start` does nothing.
     pub fn configure(self: *PanelDue, cfg: *const ConfigParser) !void {
+        errdefer {
+            self.serial_path = null;
+            self.macro_count = 0;
+        }
         self.enable_checksum = cfg.getBoolean("paneldue", "enable_checksum") catch |err| if (err == @import("../config/confighelper.zig").ConfigError.NoOption) true else return err;
-        self.serial_path = cfg.get("paneldue", "serial") orelse return error.InvalidParams;
-        if (self.serial_path) |path| if (path.len == 0 or path.len > max_line) return error.InvalidParams;
+        self.serial_path = cfg.get("paneldue", "serial") orelse return cfg.reject("serial", error.NoOption);
+        if (self.serial_path) |path| if (path.len == 0 or path.len > max_line) return cfg.reject("serial", error.InvalidParams);
         self.baud = 57600;
         if (cfg.get("paneldue", "baud") != null) {
             const baud = try cfg.getInt("paneldue", "baud");
-            if (baud <= 0 or baud > std.math.maxInt(u32)) return error.InvalidParams;
+            if (baud <= 0 or baud > std.math.maxInt(u32)) return cfg.reject("baud", error.InvalidParams);
             self.baud = @intCast(baud);
         }
-        _ = try Serial.baudToSpeed(self.baud);
+        _ = Serial.baudToSpeed(self.baud) catch |err| return cfg.reject("baud", err);
         self.machine_name = cfg.get("paneldue", "machine_name") orelse "Klipper";
-        if (self.machine_name.len > max_line) return error.InvalidParams;
+        if (self.machine_name.len > max_line) return cfg.reject("machine_name", error.InvalidParams);
         self.non_trivial_keys = cfg.get("paneldue", "non_trivial_keys") orelse "Klipper state";
         self.macro_count = 0;
-        try self.addMacros(cfg.get("paneldue", "macros") orelse "", false);
-        try self.addMacros(cfg.get("paneldue", "confirmed_macros") orelse default_confirmed_macros, true);
+        self.addMacros(cfg.get("paneldue", "macros") orelse "", false) catch |err| return cfg.reject("macros", err);
+        self.addMacros(cfg.get("paneldue", "confirmed_macros") orelse default_confirmed_macros, true) catch |err| return cfg.reject("confirmed_macros", err);
         self.configured = true;
     }
 
@@ -1853,7 +1858,7 @@ test "PanelDue config rejects missing serial and bad baud and permits an empty m
     var cfg: ConfigParser = .init(testing.allocator);
     defer cfg.deinit();
     try cfg.parseString("[paneldue]\n");
-    try testing.expectError(error.InvalidParams, due.configure(&cfg));
+    try testing.expectError(error.NoOption, due.configure(&cfg));
     try cfg.parseString("[paneldue]\nserial: fixture\nbaud: 123456\n");
     try testing.expectError(error.UnsupportedBaud, due.configure(&cfg));
     try cfg.parseString("[paneldue]\nserial: fixture\nenable_checksum: maybe\n");

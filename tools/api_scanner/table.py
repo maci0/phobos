@@ -179,7 +179,7 @@ DELTAS: dict[str, tuple[str, str]] = {
     ),
     "server.info": (
         S_FULL,
-        "Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. A section for `ldap`, `simplyprint` or `zeroconf`, which phobos does not implement, or of an unknown type is listed in `failed_components` and `warnings`. `warnings` holds the first 32 problems of the configuration and no others.",
+        "Reports compatibility API 1.5.0 and phobos software identity by default. These are implementation identity fields, rather than Forge-X's older API/version values. A section for `ldap`, `simplyprint` or `zeroconf`, which phobos does not implement, or of an unknown type is listed in `failed_components` and `warnings`. So is an optional component with a bad option; its endpoints then answer 404. `warnings` holds the first 32 problems of the configuration and a broker that refuses the MQTT connection, and no others.",
     ),
     "machine.system_info": (
         S_PARTIAL,

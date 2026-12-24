@@ -93,4 +93,4 @@ queue_gcode_uploads: false
 #   [octoprint_compat] enable_ufp / flip_h / flip_v / rotate_90 / webcam_enabled
 #   [timelapse]     render settings (docs/TIMELAPSE.md)
 #   [feather_updates] update_key (names the [update_manager <name>] client;
-#                   default forge-x; empty or >64 chars fails startup)
+#                   default forge-x; empty or >64 chars turns it off)

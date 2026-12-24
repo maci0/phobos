@@ -18,7 +18,12 @@ pub const Metadata = struct {
         self.parameters = .init(a);
         self.fields = .init(a);
         const provider = try a.dupe(u8, section);
-        for (try cfg.optionNames(section, a)) |option| {
+        const options = try cfg.optionNames(section, alloc);
+        defer alloc.free(options);
+        for (options) |option| {
+            errdefer if (cfg.rejected) |slot| {
+                slot.* = option;
+            };
             if (std.mem.startsWith(u8, option, "parameter_")) {
                 if (self.parameters.items.len >= max_metadata_fields) return error.InvalidConfig;
                 var info = try parseDictionary(a, cfg.get(section, option).?);

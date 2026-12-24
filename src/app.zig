@@ -333,6 +333,7 @@ fn buttonCallMethod(ctx: *anyopaque, method: []const u8, args: std.json.Value, a
 
 fn paneldueBeep(ctx: *anyopaque, params: std.json.Value, _: std.mem.Allocator) !std.json.Value {
     const app: *App = @ptrCast(@alignCast(ctx));
+    if (app.info.failed.contains(.paneldue)) return error.NotFound;
     try app.paneldue.beep(params);
     return .null;
 }
@@ -524,30 +525,22 @@ fn optional(value: anytype) !?@typeInfo(@TypeOf(value)).error_union.payload {
 const Section = struct {
     cfg: *const config_helper.ConfigParser,
     name: []const u8,
-    /// Set to the option that `required` or `value` rejects.
-    rejected: *?[]const u8,
 
     fn text(self: Section, key: []const u8) ?[]const u8 {
         return self.cfg.get(self.name, key);
     }
 
     fn required(self: Section, key: []const u8) ![]const u8 {
-        return self.text(key) orelse {
-            self.rejected.* = key;
-            return error.NoOption;
-        };
+        return self.text(key) orelse self.cfg.reject(key, error.NoOption);
     }
 
     fn value(self: Section, comptime T: type, key: []const u8, default: T) !T {
-        const found = optional(switch (T) {
+        const found = try optional(switch (T) {
             bool => self.cfg.getBoolean(self.name, key),
             i64, ?i64 => self.cfg.getInt(self.name, key),
             f64 => self.cfg.getFloat(self.name, key),
             else => comptime unreachable,
-        }) catch |err| {
-            self.rejected.* = key;
-            return err;
-        };
+        });
         return found orelse default;
     }
 };
@@ -1099,8 +1092,10 @@ pub const App = struct {
         try self.setParsedConfig(aio, config_path, cfg);
     }
 
-    /// Consumes cfg, including on error. It must use self.alloc. A component
-    /// error retains its borrowed config until App teardown; discard the App.
+    /// Consumes cfg, including on error. It must use self.alloc. After an error
+    /// the App keeps the config until teardown; discard the App. A bad option
+    /// is an error only in the sections of components Moonraker always loads;
+    /// see `loadOptional` for the others.
     pub fn setParsedConfig(self: *App, aio: std.Io, config_path: []const u8, cfg: *config_helper.ConfigParser) !void {
         var published = false;
         errdefer if (!published) {
@@ -1108,6 +1103,9 @@ pub const App = struct {
             self.alloc.destroy(cfg);
         };
         if (self.cfg != null) return error.ConfigAlreadyLoaded;
+        var rejected: ?[]const u8 = null;
+        cfg.rejected = &rejected;
+        defer cfg.rejected = null;
         const queue_gcode_uploads = try optional(cfg.getBoolean("file_manager", "queue_gcode_uploads")) orelse false;
         const owned_path = try self.alloc.dupe(u8, config_path);
         self.cfg = cfg;
@@ -1159,26 +1157,12 @@ pub const App = struct {
             if (uds.len > 0) self.klippy_ctx.uds_path = uds;
         }
 
-        if (cfg.hasSection("td1")) {
-            const baud = std.math.cast(u32, try optional(cfg.getInt("td1", "baudrate")) orelse 115200) orelse return error.InvalidConfig;
-            _ = try serial_component.Serial.baudToSpeed(baud);
-            self.td1_ctx.baud = baud;
-        }
-
-        if (cfg.hasSection("paneldue")) {
-            try self.paneldue.configure(cfg);
-        }
-
+        try self.loadOptional(aio, .td1, loadTd1);
+        try self.loadOptional(aio, .paneldue, loadPanelDue);
         // Analysis never downloads an executable or installs a process runner.
         self.analysis_ctx.io = aio;
-        if (cfg.hasSection("analysis")) try self.applyAnalysisConfig(cfg);
-
-        // [spoolman] requires a server and a positive reporting interval.
-        if (cfg.hasSection("spoolman")) {
-            const url = cfg.get("spoolman", "server") orelse return error.NoOption;
-            try self.spoolman_ctx.setServerUrl(url);
-            try self.spoolman_ctx.setSyncRate(try optional(cfg.getInt("spoolman", "sync_rate")) orelse spoolman_component.default_sync_rate_seconds);
-        }
+        try self.loadOptional(aio, .analysis, loadAnalysis);
+        try self.loadOptional(aio, .spoolman, loadSpoolman);
 
         // System provider for machine.services.* ([machine] provider): selects
         // systemctl vs supervisorctl vs in-memory. Default stays systemd_dbus.
@@ -1242,21 +1226,8 @@ pub const App = struct {
             }
         }
 
-        // [update_manager] and [update_manager <name>] clients. System is
-        // omitted when enable_system_updates is false. Paths are recorded
-        // only; status does not fetch unless a later refresh asks it to.
-        var sources_arena = std.heap.ArenaAllocator.init(self.alloc);
-        // Fail fast like other validated sections: sourcesFromConfig already
-        // rejects unknown types and bad booleans, but swallowing that here
-        // kept the default source set while the operator's invalid client
-        // section was dropped with only a stdout warning.
-        const srcs = update_manager_component.sourcesFromConfig(sources_arena.allocator(), cfg, self.info) catch |err| {
-            sources_arena.deinit();
-            return err;
-        };
-        if (self.update_sources_arena) |*old| old.deinit();
-        self.update_sources_arena = sources_arena;
-        self.update_ctx.sources = srcs;
+        // Also without its section: Moonraker and Klipper have built-in sources.
+        try self.loadComponent(aio, .update_manager, loadUpdateManager);
 
         self.bindFeather();
         if (cfg.hasSection("announcements")) {
@@ -1287,36 +1258,6 @@ pub const App = struct {
             }
         }
 
-        if (cfg.hasSection("update_manager")) {
-            if (try optional(cfg.getBoolean("update_manager", "enable_auto_refresh"))) |v| self.update_ctx.auto_refresh = v;
-            if (try optional(cfg.getInt("update_manager", "refresh_interval"))) |hours| {
-                if (hours <= 0) return error.InvalidValue;
-                self.update_ctx.refresh_interval_hours = hours;
-            }
-            if (cfg.get("update_manager", "refresh_window")) |raw| {
-                var nums: [2]i64 = .{ 0, 0 };
-                var n: usize = 0;
-                var it = std.mem.tokenizeAny(u8, raw, "-,\n\t ");
-                while (it.next()) |tok| {
-                    if (n >= 2) {
-                        // A third token means the present value is malformed;
-                        // silently truncating it keeps a different window
-                        // than the operator wrote.
-                        return error.InvalidValue;
-                    }
-                    if (!config_helper.validSeparators(tok)) return error.InvalidValue;
-                    nums[n] = std.fmt.parseInt(i64, tok, 10) catch return error.InvalidValue;
-                    n += 1;
-                }
-                if (n != 2) return error.InvalidValue;
-                // Require two distinct hours in [0,23]; an equal pair would
-                // make inRefreshWindow's wrap branch match every hour.
-                if (nums[0] == nums[1] or nums[0] < 0 or nums[0] > 23 or nums[1] < 0 or nums[1] > 23) return error.InvalidValue;
-                self.update_ctx.refresh_window_start = nums[0];
-                self.update_ctx.refresh_window_end = nums[1];
-            }
-        }
-
         self.file_ctx.queue_gcode_uploads = queue_gcode_uploads;
 
         if (cfg.get("file_manager", "file_system_observer")) |raw| {
@@ -1340,22 +1281,8 @@ pub const App = struct {
             try self.printer_ctx.setHiddenObjects(self.alloc, raw);
         }
 
-        if (cfg.hasSection("octoprint_compat")) {
-            if (try optional(cfg.getBoolean("octoprint_compat", "enable_ufp"))) |v| self.octoprint_ctx.enable_ufp = v;
-            if (try optional(cfg.getBoolean("octoprint_compat", "flip_h"))) |v| self.octoprint_ctx.flip_h = v;
-            if (try optional(cfg.getBoolean("octoprint_compat", "flip_v"))) |v| self.octoprint_ctx.flip_v = v;
-            if (try optional(cfg.getBoolean("octoprint_compat", "rotate_90"))) |v| self.octoprint_ctx.rotate_90 = v;
-            if (try optional(cfg.getBoolean("octoprint_compat", "webcam_enabled"))) |v| self.octoprint_ctx.webcam_enabled = v;
-            if (cfg.get("octoprint_compat", "stream_url")) |url| self.octoprint_ctx.stream_url = url;
-        }
-
-        if (cfg.hasSection("feather_updates")) {
-            self.feather.enabled = true;
-            if (cfg.get("feather_updates", "update_key")) |key| {
-                if (key.len == 0 or key.len > 64) return error.InvalidValue;
-                self.feather.update_key = key;
-            }
-        }
+        try self.loadOptional(aio, .octoprint_compat, loadOctoPrint);
+        try self.loadOptional(aio, .feather_updates, loadFeather);
 
         // Wire job_queue transition gcode/delay + behaviour flags from the
         // [job_queue] section.
@@ -1374,39 +1301,131 @@ pub const App = struct {
             self.job_queue_ctx.load_on_startup = try optional(cfg.getBoolean("job_queue", "load_on_startup")) orelse false;
         }
 
-        // [mqtt] (mqtt.py MQTTClient). Moonraker fails the component on a bad
-        // option; phobos warns and leaves MQTT unconfigured.
-        if (cfg.hasSection("mqtt")) self.applyMqttConfig(aio, cfg) catch |err| {
-            self.info.warn("[mqtt] not loaded: {s}", .{@errorName(err)});
-            self.info.failComponent(.mqtt);
-        };
+        self.mqtt_ctx.server_info = self.info;
+        try self.loadOptional(aio, .mqtt, loadMqtt);
 
         self.power_ctx.server_info = self.info;
         self.button_ctx.server_info = self.info;
         self.power_ctx.links = .{ .klippy = self.klippy_ctx, .mqtt = self.mqtt_ctx, .datadir = self.datadir, .home = self.mqtt_ctx.home_directory };
-        // Moonraker serves without a component whose configuration is rejected.
         self.power_ctx.configure(aio, cfg) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                self.info.warn("[power] has a section of unknown type, it and the sections after it are not loaded: {s}", .{@errorName(err)});
-                self.info.failComponent(.power);
-            },
+            error.UnsupportedType => self.disable(.power),
+            else => return err,
         };
-        self.button_ctx.configure(cfg) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => self.info.warn("[button] sections not loaded: {s}", .{@errorName(err)}),
-        };
+        try self.button_ctx.configure(cfg);
 
         self.notifier_ctx.deinit(self.alloc);
         try self.applyNamedSections(cfg);
         self.history_ctx.restoreAuxTotals() catch |err|
             std.log.warn("history auxiliary totals not read yet: {}", .{err});
 
-        if (cfg.hasSection("timelapse")) {
-            self.timelapse_ctx.webcams = self.webcam_ctx;
-            try self.timelapse_ctx.configure(cfg, self.datadir, self.mqtt_ctx.home_directory orelse self.datadir);
-            try self.addTimelapseRoots();
+        try self.loadOptional(aio, .timelapse, loadTimelapse);
+    }
+
+    const Loader = fn (*App, std.Io, *const config_helper.ConfigParser) anyerror!void;
+
+    /// Load the component of section `component`, if there is one.
+    fn loadOptional(self: *App, aio: std.Io, component: methods.OptionalComponent, load: *const Loader) !void {
+        if (self.cfg.?.hasSection(@tagName(component))) try self.loadComponent(aio, component, load);
+    }
+
+    /// As in Moonraker, a bad option disables its component, with a warning,
+    /// and not the server. `load` must leave the component unconfigured on error.
+    fn loadComponent(self: *App, aio: std.Io, component: methods.OptionalComponent, load: *const Loader) !void {
+        const cfg = self.cfg.?;
+        load(self, aio, cfg) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => {
+                self.info.skipSection(cfg, @tagName(component), err);
+                self.disable(component);
+            },
+        };
+    }
+
+    /// Report `component` as failed and answer its endpoints with Not Found.
+    /// Before the server accepts requests.
+    fn disable(self: *App, component: methods.OptionalComponent) void {
+        self.info.failComponent(component);
+        self.reg.replaceHandlers(switch (component) {
+            .analysis => self.analysis_ctx,
+            .mqtt => self.mqtt_ctx,
+            .octoprint_compat => self.octoprint_ctx,
+            .power => self.power_ctx,
+            .spoolman => self.spoolman_ctx,
+            .td1 => self.td1_ctx,
+            .timelapse => self.timelapse_ctx,
+            .update_manager => self.update_ctx,
+            else => return,
+        }, componentNotLoaded);
+    }
+
+    fn loadTd1(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        const baud = std.math.cast(u32, try optional(cfg.getInt("td1", "baudrate")) orelse 115200) orelse return cfg.reject("baudrate", error.InvalidValue);
+        _ = serial_component.Serial.baudToSpeed(baud) catch |err| return cfg.reject("baudrate", err);
+        self.td1_ctx.baud = baud;
+    }
+
+    fn loadPanelDue(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        try self.paneldue.configure(cfg);
+    }
+
+    /// `[spoolman]` requires a server and a positive reporting interval.
+    fn loadSpoolman(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        const server = cfg.get("spoolman", "server") orelse return cfg.reject("server", error.NoOption);
+        const sync_rate = try optional(cfg.getInt("spoolman", "sync_rate")) orelse spoolman_component.default_sync_rate_seconds;
+        self.spoolman_ctx.setSyncRate(sync_rate) catch |err| return cfg.reject("sync_rate", err);
+        // Last: a server starts the workers.
+        self.spoolman_ctx.setServerUrl(server) catch |err| return cfg.reject("server", err);
+    }
+
+    /// `[update_manager]` and its `[update_manager <name>]` sections. Paths are
+    /// recorded only; status does not fetch unless a later refresh asks it to.
+    fn loadUpdateManager(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        // Not the built-in sources: they would ignore what the section forbids.
+        errdefer self.update_ctx.sources = &.{};
+        const section = "update_manager";
+        const auto_refresh = try optional(cfg.getBoolean(section, "enable_auto_refresh"));
+        const interval = try optional(cfg.getInt(section, "refresh_interval"));
+        if (interval) |hours| if (hours <= 0) return cfg.reject("refresh_interval", error.InvalidValue);
+        const window = if (cfg.get(section, "refresh_window")) |text|
+            parseRefreshWindow(text) catch |err| return cfg.reject("refresh_window", err)
+        else
+            null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        errdefer arena.deinit();
+        const sources = try update_manager_component.sourcesFromConfig(arena.allocator(), cfg, self.info);
+        if (self.update_sources_arena) |*old| old.deinit();
+        self.update_sources_arena = arena;
+        self.update_ctx.sources = sources;
+        if (auto_refresh) |enabled| self.update_ctx.auto_refresh = enabled;
+        if (interval) |hours| self.update_ctx.refresh_interval_hours = hours;
+        if (window) |hours| {
+            self.update_ctx.refresh_window_start = hours[0];
+            self.update_ctx.refresh_window_end = hours[1];
         }
+    }
+
+    fn loadOctoPrint(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        const section: Section = .{ .cfg = cfg, .name = "octoprint_compat" };
+        var next = self.octoprint_ctx.*;
+        inline for (.{ "enable_ufp", "flip_h", "flip_v", "rotate_90", "webcam_enabled" }) |name|
+            @field(next, name) = try section.value(bool, name, @field(next, name));
+        next.stream_url = section.text("stream_url") orelse next.stream_url;
+        self.octoprint_ctx.* = next;
+    }
+
+    fn loadFeather(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        if (cfg.get("feather_updates", "update_key")) |key| {
+            if (key.len == 0 or key.len > 64) return cfg.reject("update_key", error.InvalidValue);
+            self.feather.update_key = key;
+        }
+        self.feather.enabled = true;
+    }
+
+    fn loadTimelapse(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        if (self.file_roots.len + 2 > max_file_roots) return error.TooManyFileRoots;
+        self.timelapse_ctx.webcams = self.webcam_ctx;
+        try self.timelapse_ctx.configure(cfg, self.datadir, self.mqtt_ctx.home_directory orelse self.datadir);
+        try self.addTimelapseRoots();
     }
 
     /// Load every `[<kind> <name>]` section in file order. Moonraker serves
@@ -1425,31 +1444,30 @@ pub const App = struct {
             const kind, const name = std.mem.cutScalar(u8, section, ' ') orelse continue;
             if (name.len == 0) continue;
             const load = loaders.get(kind) orelse continue;
-            var rejected: ?[]const u8 = null;
-            load(self, .{ .cfg = cfg, .name = section, .rejected = &rejected }, name) catch |err| switch (err) {
+            load(self, .{ .cfg = cfg, .name = section }, name) catch |err| switch (err) {
                 error.OutOfMemory => return err,
-                error.InvalidStoreSize => return error.InvalidValue,
-                else => if (rejected) |option|
-                    self.info.warn("[{s}] not loaded: option '{s}': {s}", .{ section, option, @errorName(err) })
-                else
-                    self.info.warn("[{s}] not loaded: {s}", .{ section, @errorName(err) }),
+                else => self.info.skipSection(cfg, section, err),
             };
         }
     }
 
     fn addNotifierSection(self: *App, section: Section, name: []const u8) !void {
-        try self.notifier_ctx.addNotifier(self.alloc, .{
+        self.notifier_ctx.addNotifier(self.alloc, .{
             .name = name,
             .url = try section.required("url"),
             .title = section.text("title"),
             .body = section.text("body"),
             .body_format = section.text("body_format"),
             .events = try section.required("events"),
-        });
+        }) catch |err| return switch (err) {
+            error.InvalidNotifierUrl => section.cfg.reject("url", err),
+            error.InvalidBodyFormat => section.cfg.reject("body_format", err),
+            else => err,
+        };
     }
 
     fn addWebcamSection(self: *App, section: Section, name: []const u8) !void {
-        try self.webcam_ctx.addFromConfig(.{
+        self.webcam_ctx.addFromConfig(.{
             .name = name,
             .enabled = try section.value(bool, "enabled", true),
             .icon = section.text("icon") orelse "mdiWebcam",
@@ -1463,7 +1481,7 @@ pub const App = struct {
             .flip_horizontal = try section.value(bool, "flip_horizontal", false),
             .flip_vertical = try section.value(bool, "flip_vertical", false),
             .rotation = try section.value(i64, "rotation", 0),
-        });
+        }) catch |err| return if (err == error.InvalidParams) section.cfg.reject("stream_url", err) else err;
     }
 
     /// Moonraker wled.py: `type` http (address/port/protocol) or serial
@@ -1474,18 +1492,23 @@ pub const App = struct {
         const transport: wled_component.Transport = if (std.ascii.eqlIgnoreCase(strip_type, "http")) http: {
             const address = try section.required("address");
             const port = try section.value(i64, "port", 80);
-            if (port < 1 or port > 65535) return error.InvalidPort;
-            break :http .{ .http = try std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ section.text("protocol") orelse "http", address, port }) };
+            if (port < 1 or port > 65535) return section.cfg.reject("port", error.InvalidPort);
+            break :http .{ .http = std.mem.print(&url_buf, "{s}://{s}:{d}/json", .{ section.text("protocol") orelse "http", address, port }) catch |err| return section.cfg.reject("address", err) };
         } else if (std.ascii.eqlIgnoreCase(strip_type, "serial")) .{ .serial = .{
             .path = try section.required("serial"),
-            .baud = std.math.cast(u32, try section.value(i64, "baud", wled_component.default_baud)) orelse return error.InvalidBaud,
-        } } else return error.UnsupportedType;
+            .baud = std.math.cast(u32, try section.value(i64, "baud", wled_component.default_baud)) orelse return section.cfg.reject("baud", error.InvalidBaud),
+        } } else return section.cfg.reject("type", error.UnsupportedType);
         const timeout_s = try section.value(f64, "timeout", 2.0);
-        if (!std.math.isFinite(timeout_s)) return error.InvalidTimeout;
+        if (timeout_s <= 0) return section.cfg.reject("timeout", error.InvalidTimeout);
+        const chain_count = std.math.cast(usize, try section.value(i64, "chain_count", 1)) orelse 0;
+        if (chain_count == 0) return section.cfg.reject("chain_count", error.InvalidChainCount);
+        const initial_preset = try section.value(i64, "initial_preset", -1);
+        if (initial_preset < -1) return section.cfg.reject("initial_preset", error.InvalidPreset);
+        if (transport == .serial) _ = serial_component.Serial.baudToSpeed(transport.serial.baud) catch |err| return section.cfg.reject("baud", err);
         try self.wled_ctx.addStrip(.{
             .name = name,
-            .chain_count = std.math.cast(usize, try section.value(i64, "chain_count", 1)) orelse return error.InvalidChainCount,
-            .initial_preset = try section.value(i64, "initial_preset", -1),
+            .chain_count = chain_count,
+            .initial_preset = initial_preset,
             .initial_color = .{
                 try section.value(f64, "initial_red", 0.5),
                 try section.value(f64, "initial_green", 0.5),
@@ -1498,7 +1521,7 @@ pub const App = struct {
     }
 
     fn addHistoryFieldSection(self: *App, section: Section, name: []const u8) !void {
-        const strategy = try history_component.AuxStrategy.parse(section.text("strategy") orelse "basic");
+        const strategy = history_component.AuxStrategy.parse(section.text("strategy") orelse "basic") catch |err| return section.cfg.reject("strategy", err);
         try self.history_ctx.registerAuxFieldOptions(try section.required("provider"), name, try section.required("parameter"), section.text("units"), strategy, .{
             .description = section.text("description"),
             .init_tracker = try section.value(bool, "init_tracker", false),
@@ -1511,14 +1534,19 @@ pub const App = struct {
 
     /// The state topic is subscribed when the broker connects.
     fn addSensorSection(self: *App, section: Section, name: []const u8) !void {
-        // Fails startup like the `[data_store]` sizes: a default would hide
-        // the mistyped value.
-        const store_size = section.value(i64, "sensor_store_size", sensor_component.default_store_size) catch return error.InvalidStoreSize;
-        if (store_size <= 0 or store_size > sensor_component.max_store_size) return error.InvalidStoreSize;
+        const sensor_type = section.text("type") orelse "mqtt";
+        if (!std.ascii.eqlIgnoreCase(sensor_type, "mqtt")) return section.cfg.reject("type", error.UnsupportedType);
+        if (self.mqtt_ctx.config == null) {
+            // As in Moonraker, the sensor needs [mqtt].
+            self.info.failComponent(.mqtt);
+            return section.cfg.reject("type", error.MqttNotConfigured);
+        }
+        const store_size = try section.value(i64, "sensor_store_size", sensor_component.default_store_size);
+        if (store_size <= 0 or store_size > sensor_component.max_store_size) return section.cfg.reject("sensor_store_size", error.InvalidStoreSize);
         const qos = try section.value(i64, "qos", 0);
-        if (qos < 0 or qos > 2) return error.InvalidQos;
+        if (qos < 0 or qos > 2) return section.cfg.reject("qos", error.InvalidQos);
         _ = try self.sensor_ctx.addSensor(name, .{
-            .type = section.text("type") orelse "mqtt",
+            .type = sensor_type,
             .name = section.text("name"),
             .store_size = @intCast(store_size),
             .state_topic = section.text("state_topic"),
@@ -1858,23 +1886,25 @@ pub const App = struct {
 
     /// Read `[mqtt]` like mqtt.py: `address` is required, `instance_name`
     /// defaults to the host name and `api_qos` to `default_qos`.
-    fn applyMqttConfig(self: *App, aio: std.Io, cfg: *const config_helper.ConfigParser) !void {
-        const address = cfg.get("mqtt", "address") orelse return error.MissingAddress;
-        const port = try optional(cfg.getInt("mqtt", "port")) orelse 1883;
+    fn loadMqtt(self: *App, aio: std.Io, cfg: *const config_helper.ConfigParser) !void {
+        const address = cfg.get("mqtt", "address") orelse return cfg.reject("address", error.NoOption);
+        const port = std.math.cast(u16, try optional(cfg.getInt("mqtt", "port")) orelse 1883) orelse return cfg.reject("port", error.InvalidPort);
         const default_qos = try optional(cfg.getInt("mqtt", "default_qos")) orelse 0;
         const api_qos: ?i64 = try optional(cfg.getInt("mqtt", "api_qos"));
+        if (default_qos < 0 or default_qos > 2) return cfg.reject("default_qos", error.InvalidQos);
+        if (api_qos) |qos| if (qos < 0 or qos > 2) return cfg.reject("api_qos", error.InvalidQos);
         const enable_api = try optional(cfg.getBoolean("mqtt", "enable_moonraker_api")) orelse true;
         const enable_tls = try optional(cfg.getBoolean("mqtt", "enable_tls")) orelse false;
-        const protocol = try mqtt_proto.Protocol.parse(cfg.get("mqtt", "mqtt_protocol") orelse "v3.1.1");
+        const protocol = mqtt_proto.Protocol.parse(cfg.get("mqtt", "mqtt_protocol") orelse "v3.1.1") catch |err| return cfg.reject("mqtt_protocol", err);
         const status_interval = if (cfg.hasOption("mqtt", "status_interval")) blk: {
             const value = try cfg.getFloat("mqtt", "status_interval");
-            if (!std.math.isFinite(value) or value <= 0.25) return error.InvalidStatusInterval;
+            if (value <= 0.25) return cfg.reject("status_interval", error.InvalidStatusInterval);
             break :blk value;
         } else 0;
         const split_status = try optional(cfg.getBoolean("mqtt", "publish_split_status")) orelse false;
         var config_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer config_arena.deinit();
-        const objects = try mqtt_component.parseStatusObjects(config_arena.allocator(), cfg.get("mqtt", "status_objects") orelse "");
+        const objects = mqtt_component.parseStatusObjects(config_arena.allocator(), cfg.get("mqtt", "status_objects") orelse "") catch |err| return cfg.reject("status_objects", err);
         var generated_id: [23]u8 = undefined;
         const requested_id = cfg.get("mqtt", "client_id") orelse "";
         const client_id = if (protocol == .v31 and requested_id.len == 0) blk: {
@@ -1892,14 +1922,14 @@ pub const App = struct {
             const trimmed = std.mem.trim(u8, host, &std.ascii.whitespace);
             break :blk if (trimmed.len == 0) "phobos" else trimmed;
         };
-        try self.mqtt_ctx.setConfig(.{
+        self.mqtt_ctx.setConfig(.{
             .address = address,
             .protocol = protocol,
             .clock_io = aio,
             .status_objects = objects,
             .status_interval = status_interval,
             .publish_split_status = split_status,
-            .port = std.math.cast(u16, port) orelse return error.InvalidPort,
+            .port = port,
             .username = credentials.username,
             .password = credentials.password,
             .client_id = client_id,
@@ -1908,7 +1938,7 @@ pub const App = struct {
             .api_qos = api_qos,
             .enable_moonraker_api = enable_api,
             .enable_tls = enable_tls,
-        });
+        }) catch |err| return if (err == error.InvalidInstanceName) cfg.reject("instance_name", err) else err;
     }
 
     /// Inject before requests are served. The embedding owns backend authentication.
@@ -1916,13 +1946,13 @@ pub const App = struct {
         self.analysis_ctx.setRunner(runner);
     }
 
-    fn applyAnalysisConfig(self: *App, cfg: *const config_helper.ConfigParser) !void {
+    fn loadAnalysis(self: *App, _: std.Io, cfg: *const config_helper.ConfigParser) !void {
         const configured = cfg.get("analysis", "platform") orelse "auto";
         const builtin = @import("builtin");
         const plat: []const u8 = if (contains(&.{ "linux", "rpi", "osx" }, configured))
             configured
         else if (!std.mem.eql(u8, configured, "auto"))
-            return error.InvalidValue
+            return cfg.reject("platform", error.InvalidValue)
         else if (builtin.os.tag == .macos)
             "osx"
         else if (builtin.cpu.arch == .arm or builtin.cpu.arch == .aarch64)
@@ -1930,7 +1960,7 @@ pub const App = struct {
         else
             "linux";
         const seconds = try optional(cfg.getInt("analysis", "estimator_timeout")) orelse 600;
-        if (seconds <= 0) return error.InvalidValue;
+        if (seconds <= 0) return cfg.reject("estimator_timeout", error.InvalidValue);
         const bin_name = try self.alloc.print("klipper_estimator_{s}", .{plat});
         defer self.alloc.free(bin_name);
         const bin = try std.Io.Dir.path.join(self.alloc, &.{ self.datadir, "tools", "klipper_estimator", bin_name });
@@ -1940,11 +1970,11 @@ pub const App = struct {
         if (cfg.get("analysis", "estimator_config")) |rel| {
             const trimmed = std.mem.trim(u8, rel, " \t/");
             var segments = std.mem.splitScalar(u8, trimmed, '/');
-            while (segments.next()) |segment| if (std.mem.eql(u8, segment, "..")) return error.InvalidValue;
+            while (segments.next()) |segment| if (std.mem.eql(u8, segment, "..")) return cfg.reject("estimator_config", error.InvalidValue);
             var local = std.heap.ArenaAllocator.init(self.alloc);
             defer local.deinit();
-            const path = try file_manager_component.resolveRequestPath(self.file_ctx, local.allocator(), try local.allocator().print("config/{s}", .{trimmed}));
-            const file = try path.openFile(self.analysis_ctx.io.?, local.allocator());
+            const path = file_manager_component.resolveRequestPath(self.file_ctx, local.allocator(), try local.allocator().print("config/{s}", .{trimmed})) catch |err| return cfg.reject("estimator_config", err);
+            const file = path.openFile(self.analysis_ctx.io.?, local.allocator()) catch |err| return cfg.reject("estimator_config", err);
             file.close(self.analysis_ctx.io.?);
             const custom = try self.alloc.dupe(u8, path.abs);
             self.alloc.free(cfg_path);
@@ -1997,7 +2027,7 @@ pub const App = struct {
         // TD-1 filament sensor: background USB discovery + serial polling.
         self.td1_ctx.setIo(io);
         self.td1_ctx.setCore(self.core);
-        if (self.cfg != null and self.cfg.?.hasSection("td1")) self.td1_ctx.startPolling() catch |err|
+        if (self.cfg != null and self.cfg.?.hasSection("td1") and !self.info.failed.contains(.td1)) self.td1_ctx.startPolling() catch |err|
             std.log.warn("TD1 discovery disabled: {}", .{err});
         // Wire io into the file manager so it can emit notify_filelist_changed.
         self.file_ctx.setIo(io);
@@ -2088,6 +2118,7 @@ pub const App = struct {
             .max_websocket_connections = self.max_websocket_connections,
             .http_header_timeout = self.http_header_timeout,
             .http_body_timeout = self.http_body_timeout,
+            .octoprint_upload = !self.info.failed.contains(.octoprint_compat),
         };
     }
 };
@@ -2095,6 +2126,27 @@ pub const App = struct {
 fn onUserLogout(ctx: *anyopaque, user: []const u8) void {
     const instance: *App = @ptrCast(@alignCast(ctx));
     instance.conns.invalidateUser(instance.auth_ctx.io, user);
+}
+
+/// Answers the endpoints of a component `App.disable` turned off. Moonraker
+/// registers none for it.
+fn componentNotLoaded(_: *anyopaque, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+    return error.NotFound;
+}
+
+/// `[update_manager] refresh_window`: two distinct hours from 0 to 23. An equal
+/// pair would match every hour.
+fn parseRefreshWindow(text: []const u8) error{InvalidValue}![2]i64 {
+    var hours: [2]i64 = undefined;
+    var count: usize = 0;
+    var tokens = std.mem.tokenizeAny(u8, text, "-,\n\t ");
+    while (tokens.next()) |token| : (count += 1) {
+        if (count == hours.len or !config_helper.validSeparators(token)) return error.InvalidValue;
+        hours[count] = std.fmt.parseInt(i64, token, 10) catch return error.InvalidValue;
+        if (hours[count] < 0 or hours[count] > 23) return error.InvalidValue;
+    }
+    if (count != hours.len or hours[0] == hours[1]) return error.InvalidValue;
+    return hours;
 }
 
 /// Placeholder handler for WS-only methods registered in the dispatcher for
@@ -2316,23 +2368,8 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[machine]\nscript_timeout: inf\n",
         "[data_store]\ngcode_store_size: -1\n",
         "[data_store]\ntemperature_store_size: -1\n",
-        "[update_manager]\nrefresh_interval: 0\n",
-        "[update_manager]\nrefresh_interval: -3\n",
-        "[update_manager]\nrefresh_window: soon\n",
-        "[update_manager]\nrefresh_window: 0-0\n",
-        "[update_manager]\nrefresh_window: 0-24\n",
-        "[update_manager]\nrefresh_window: 1-2-3\n",
-        "[update_manager]\nrefresh_window: 5\n",
         "[server]\nhttp_header_timeout: soon\n",
-        "[update_manager]\nrefresh_window: 1__0-5\n",
-        "[update_manager]\nrefresh_window: 0-5_\n",
-        "[update_manager]\nenable_system_updates: maybe\n",
-        "[update_manager pkg]\ntype: bogus\n",
         "[job_queue]\njob_transition_delay: -1\n",
-        "[sensor s]\nsensor_store_size: -5\n",
-        "[sensor s]\nsensor_store_size: 0\n",
-        "[sensor s]\nsensor_store_size: soon\n",
-        "[sensor s]\nsensor_store_size: 1000001\n",
     };
     for (bad_configs) |data| {
         var tmp = std.testing.tmpDir(.{});
@@ -2342,10 +2379,7 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         defer alloc.free(path);
         var app = try testApp(alloc, aio, &tmp);
         defer app.deinit(aio);
-        app.setConfig(aio, path) catch |err| switch (err) {
-            error.InvalidValue, error.InvalidSourceType, error.InvalidPersistentFile, error.InvalidManagedService => {},
-            else => return err,
-        };
+        try std.testing.expectError(error.InvalidValue, app.setConfig(aio, path));
         try std.testing.expect(!app.auth_ctx.force_logins);
         try std.testing.expect(app.auth_ctx.enable_api_key);
         try std.testing.expectEqual(@as(i64, 90), app.auth_ctx.login_timeout_days);
@@ -3147,8 +3181,9 @@ test "setConfig keeps serving with an unsupported power type or an invalid butto
     var app = try testApp(alloc, io, &tmp);
     defer app.deinit(io);
     try app.setConfig(io, cfg_path);
-    try std.testing.expect(app.power_ctx.findDevice("psu") != null);
-    try std.testing.expect(app.power_ctx.findDevice("odd") == null);
+    // One unknown type fails the whole power component.
+    try std.testing.expectEqual(@as(usize, 0), app.power_ctx.devices.count());
+    try std.testing.expect(app.info.failed.contains(.power) and !app.info.loaded.contains(.power));
     try std.testing.expectEqual(@as(usize, 0), app.button_ctx.buttons.count());
     // Sections read after the rejected ones still load.
     try std.testing.expectEqual(@as(usize, 1), app.notifier_ctx.notifiers.len);
@@ -3239,10 +3274,10 @@ test "httpServer does not start TD1 discovery without its configuration section"
     try std.testing.expect(app.td1_ctx.poll_thread == null);
 }
 
-test "setConfig validates TD1 baudrate and preserves rejected configuration until teardown" {
+test "setConfig validates TD1 baudrate" {
     const alloc = std.testing.allocator;
     const aio = std.testing.io;
-    for ([_][]const u8{ "9600", "-1", "123456", "bad" }) |baud| {
+    for ([_][]const u8{ "9600", "-1", "123456", "4294967296", "bad" }) |baud| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var cfg_buf: [96]u8 = undefined;
@@ -3251,14 +3286,10 @@ test "setConfig validates TD1 baudrate and preserves rejected configuration unti
         try std.Io.Dir.cwd().writeFile(aio, .{ .sub_path = cfg_path, .data = try std.mem.print(&body, "[td1]\nbaudrate: {s}\n", .{baud}) });
         var app = try testApp(alloc, aio, &tmp);
         defer app.deinit(aio);
-        if (std.mem.eql(u8, baud, "9600")) {
-            try app.setConfig(aio, cfg_path);
-            try std.testing.expectEqual(@as(u32, 9600), app.td1_ctx.baud);
-        } else {
-            if (app.setConfig(aio, cfg_path)) |_| return error.AcceptedInvalidBaud else |_| {}
-            try std.testing.expect(app.cfg != null);
-            try std.testing.expect(app.info.cfg == app.cfg);
-        }
+        try app.setConfig(aio, cfg_path);
+        const valid = std.mem.eql(u8, baud, "9600");
+        if (valid) try std.testing.expectEqual(@as(u32, 9600), app.td1_ctx.baud);
+        try std.testing.expectEqual(!valid, app.info.failed.contains(.td1));
     }
 }
 
@@ -3301,36 +3332,6 @@ test "setConfig [paneldue] processPanelDueLine strips checksummed file commands"
     try std.testing.expectEqualStrings("", app.paneldue.parts[1]);
 
     try std.testing.expectError(error.InvalidChecksum, app.paneldue.processLine("N1 M30 my file.gco*0"));
-}
-
-test "setConfig [paneldue] rejects a malformed enable_checksum instead of defaulting on" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nenable_checksum: maybe\n" });
-    var app = try testApp(alloc, io, &tmp);
-    defer app.deinit(io);
-    try std.testing.expectError(error.InvalidValue, app.setConfig(io, cfg_path));
-}
-
-test "setConfig preserves a rejected PanelDue config until teardown" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var cfg_buf: [64]u8 = undefined;
-    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[paneldue]\nserial: paneldue-fixture\nbaud: 123456\n" });
-    var app = try testApp(alloc, io, &tmp);
-    defer app.deinit(io);
-    try std.testing.expectError(error.UnsupportedBaud, app.setConfig(io, cfg_path));
-    const cfg = app.cfg.?;
-    try std.testing.expect(app.info.cfg.? == cfg);
-    try std.testing.expectEqualStrings("123456", cfg.get("paneldue", "baud").?);
-    try std.testing.expectEqualStrings(cfg_path, app.info.config_file_path.?);
 }
 
 test "setConfig loads an analysis platform and a notifier record" {
@@ -3407,12 +3408,12 @@ test "analysis config validates timeout platform and checked custom paths" {
         var cfg = config_helper.ConfigParser.init(alloc);
         defer cfg.deinit();
         try cfg.parseString(text);
-        try std.testing.expectError(error.InvalidValue, app.applyAnalysisConfig(&cfg));
+        try std.testing.expectError(error.InvalidValue, app.loadAnalysis(aio, &cfg));
     }
     var cfg = config_helper.ConfigParser.init(alloc);
     defer cfg.deinit();
     try cfg.parseString("[analysis]\nestimator_timeout: 7\nestimator_config: my..settings.json\n");
-    try app.applyAnalysisConfig(&cfg);
+    try app.loadAnalysis(aio, &cfg);
     try std.testing.expectEqual(@as(i64, 7), app.analysis_ctx.timeout.toSeconds());
     try std.testing.expect(std.mem.endsWith(u8, app.analysis_ctx.estimator_config, "/config/my..settings.json"));
     try std.testing.expect(app.analysis_ctx.core == null);
@@ -3421,7 +3422,7 @@ test "analysis config validates timeout platform and checked custom paths" {
     var longest = config_helper.ConfigParser.init(alloc);
     defer longest.deinit();
     try longest.parseString("[analysis]\nestimator_timeout: 9223372036854775807\n");
-    try app.applyAnalysisConfig(&longest);
+    try app.loadAnalysis(aio, &longest);
     try std.testing.expectEqual(machine_component.max_timeout_s, app.analysis_ctx.timeout.toSeconds());
 }
 
@@ -3438,9 +3439,9 @@ test "fuzz analysis config accepts positive estimator timeouts without changing 
             defer cfg.deinit();
             try cfg.parseString(try std.mem.print(&body, "[analysis]\nestimator_timeout: {d}\nplatform: rpi\n", .{seconds}));
             if (seconds <= 0) {
-                try std.testing.expectError(error.InvalidValue, app.applyAnalysisConfig(&cfg));
+                try std.testing.expectError(error.InvalidValue, app.loadAnalysis(std.testing.io, &cfg));
             } else {
-                try app.applyAnalysisConfig(&cfg);
+                try app.loadAnalysis(std.testing.io, &cfg);
                 try std.testing.expectEqual(seconds, app.analysis_ctx.timeout.toSeconds());
                 try std.testing.expect(std.mem.endsWith(u8, app.analysis_ctx.estimator_path, "klipper_estimator_rpi"));
             }
@@ -3485,6 +3486,294 @@ test "setConfig reads Moonraker's [mqtt] address and defaults" {
     try std.testing.expect(app2.mqtt_ctx.config == null);
 }
 
+test "a bad option fails its optional component and nothing else" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Case = struct { component: methods.OptionalComponent, options: []const u8, warning: []const u8 };
+    const cases = [_]Case{
+        .{ .component = .analysis, .options = "platform: secret", .warning = "option 'platform': InvalidValue" },
+        .{ .component = .analysis, .options = "estimator_timeout: 0", .warning = "option 'estimator_timeout': InvalidValue" },
+        .{ .component = .analysis, .options = "estimator_config: ../secret.json", .warning = "option 'estimator_config': InvalidValue" },
+        .{ .component = .analysis, .options = "enable_auto_analysis: secret", .warning = "option 'enable_auto_analysis': InvalidValue" },
+        .{ .component = .feather_updates, .options = "update_key:", .warning = "option 'update_key': InvalidValue" },
+        .{ .component = .mqtt, .options = "address: 127.0.0.1\nport: 65536", .warning = "option 'port': InvalidPort" },
+        .{ .component = .mqtt, .options = "address: 127.0.0.1\napi_qos: 3", .warning = "option 'api_qos': InvalidQos" },
+        .{ .component = .mqtt, .options = "address: 127.0.0.1\nenable_moonraker_api: secret", .warning = "option 'enable_moonraker_api': InvalidValue" },
+        .{ .component = .mqtt, .options = "address: 127.0.0.1\nenable_tls: secret", .warning = "option 'enable_tls': InvalidValue" },
+        .{ .component = .mqtt, .options = "address: 127.0.0.1\nusername: u\npassword_file: /secret/none", .warning = "option 'password_file': FileNotFound" },
+        .{ .component = .mqtt, .options = "address: 127.0.0.1\ninstance_name: secret/#", .warning = "option 'instance_name': InvalidInstanceName" },
+        .{ .component = .octoprint_compat, .options = "enable_ufp: false\nflip_h: secret", .warning = "option 'flip_h': InvalidValue" },
+        .{ .component = .paneldue, .options = "baud: 57600", .warning = "option 'serial': NoOption" },
+        .{ .component = .paneldue, .options = "serial: fixture\nbaud: 123456", .warning = "option 'baud': UnsupportedBaud" },
+        .{ .component = .paneldue, .options = "serial: fixture\nenable_checksum: secret", .warning = "option 'enable_checksum': InvalidValue" },
+        .{ .component = .spoolman, .options = "sync_rate: 1", .warning = "option 'server': NoOption" },
+        .{ .component = .spoolman, .options = "server: http://", .warning = "option 'server': InvalidUrl" },
+        .{ .component = .spoolman, .options = "server: 127.0.0.1:1\nsync_rate: 0", .warning = "option 'sync_rate': InvalidSyncRate" },
+        .{ .component = .spoolman, .options = "server: 127.0.0.1:1\nsync_rate: secret", .warning = "option 'sync_rate': InvalidValue" },
+        .{ .component = .td1, .options = "baudrate: 123456", .warning = "option 'baudrate': UnsupportedBaud" },
+        .{ .component = .timelapse, .options = "enabled: secret", .warning = "option 'enabled': InvalidValue" },
+        .{ .component = .timelapse, .options = "output_framerate: 0", .warning = "option 'output_framerate': InvalidParams" },
+        .{ .component = .timelapse, .options = "frame_path: frames\noutput_path: video\nrender_timeout: 0", .warning = "option 'render_timeout': InvalidConfig" },
+        .{ .component = .timelapse, .options = "frame_path: same\noutput_path: same", .warning = "option 'frame_path': InvalidConfig" },
+        .{ .component = .update_manager, .options = "enable_system_updates: secret", .warning = "option 'enable_system_updates': InvalidValue" },
+        .{ .component = .update_manager, .options = "enable_auto_refresh: secret", .warning = "option 'enable_auto_refresh': InvalidValue" },
+        .{ .component = .update_manager, .options = "enable_auto_refresh: true\nrefresh_interval: 0", .warning = "option 'refresh_interval': InvalidValue" },
+        .{ .component = .update_manager, .options = "enable_auto_refresh: true\nrefresh_window: 0-24", .warning = "option 'refresh_window': InvalidValue" },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var cfg_buf: [64]u8 = undefined;
+        const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const name = @tagName(case.component);
+        try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = try a.print("[{s}]\n{s}\n[notifier next]\nurl: json://127.0.0.1\nevents: started\n[power psu]\ntype: gpio\npin: gpio4\n", .{ name, case.options }) });
+        var app = try testApp(alloc, io, &tmp);
+        defer app.deinit(io);
+        const roots = app.file_roots.len;
+        try app.setConfig(io, cfg_path);
+
+        errdefer std.debug.print("[{s}] {s}\n", .{ name, case.options });
+        const info = (try methods.serverInfoHandler(app.info, .null, a)).object;
+        const failed = info.get("failed_components").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), failed.len);
+        try std.testing.expectEqualStrings(name, failed[0].string);
+        for (info.get("components").?.array.items) |loaded| try std.testing.expect(!std.mem.eql(u8, name, loaded.string));
+        const warnings = info.get("warnings").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), warnings.len);
+        try std.testing.expectEqualStrings(try a.print("[{s}] not loaded: {s}", .{ name, case.warning }), warnings[0].string);
+        // The sections after it work.
+        try std.testing.expectEqual(@as(usize, 1), app.notifier_ctx.notifiers.len);
+        try std.testing.expect(app.power_ctx.findDevice("psu") != null);
+
+        // The component keeps nothing that a worker or a client could use.
+        const srv = app.httpServer(io);
+        try app.analysis_ctx.start(io, "127.0.0.1", 0);
+        try app.update_ctx.startWorkers();
+        try std.testing.expect(app.spoolman_ctx.ws_thread == null and app.spoolman_ctx.report_thread == null and app.spoolman_ctx.api_url == null);
+        try std.testing.expect(app.mqtt_ctx.connect_thread == null and app.mqtt_ctx.config == null);
+        try std.testing.expect(app.td1_ctx.poll_thread == null);
+        try std.testing.expect(app.paneldue.serial_worker == null and app.paneldue.gcode_worker == null);
+        try std.testing.expect(app.update_ctx.refresh_thread == null);
+        try std.testing.expect(!app.timelapse_ctx.enabled and app.timelapse_ctx.frame_path.len == 0 and !app.feather.enabled);
+        try std.testing.expect(app.octoprint_ctx.enable_ufp);
+        try std.testing.expectEqual(roots, app.file_roots.len);
+        try std.testing.expectEqual(case.component != .octoprint_compat, srv.octoprint_upload);
+        if (case.component == .update_manager) try std.testing.expectEqual(@as(usize, 0), app.update_ctx.sources.len);
+    }
+}
+
+test "endpoints of a failed component answer Not Found and keep their authentication" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_buf: [64]u8 = undefined;
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[analysis]\nplatform: x\n[mqtt]\n[octoprint_compat]\nflip_h: x\n[power p]\n[spoolman]\n[td1]\nbaudrate: x\n[timelapse]\nenabled: x\n[update_manager]\nrefresh_interval: x\n[paneldue]\n" });
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    var reference_tmp = std.testing.tmpDir(.{});
+    defer reference_tmp.cleanup();
+    var reference = try testApp(alloc, io, &reference_tmp);
+    defer reference.deinit(io);
+    try app.setConfig(io, cfg_path);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const prefixes = [_][]const u8{ "/server/analysis/", "/server/mqtt/", "/api/", "/machine/device_power/", "/server/spoolman/", "/machine/td1/", "/machine/timelapse/", "/machine/update/" };
+    var seen: [prefixes.len]usize = @splat(0);
+    for (app.reg.routes.items, reference.reg.routes.items) |route, before| {
+        const index = for (prefixes, 0..) |prefix, i| {
+            if (std.mem.startsWith(u8, route.path, prefix)) break i;
+        } else null;
+        // An optimized build may give functions with the same body one address, so
+        // the other routes are compared with the handler they had before.
+        const expected: registry.HandlerFn = if (index != null) &componentNotLoaded else before.handler;
+        try std.testing.expectEqual(expected, route.handler);
+        if (index) |i| seen[i] += 1;
+        try std.testing.expectEqual(before.auth_required, route.auth_required);
+        try std.testing.expectEqualSlices(registry.TransportType, before.transports, route.transports);
+        try std.testing.expectEqual(before.wrap_result, route.wrap_result);
+        try std.testing.expectEqual(before.off_core, route.off_core);
+    }
+    for (seen) |count| try std.testing.expect(count != 0);
+
+    for ([_][]const u8{ "server.analysis.status", "server.mqtt.publish", "server.mqtt.publish_mqtt_topic", "machine.device_power.on", "server.spoolman.status", "machine.td1.data", "machine.timelapse.render", "machine.update.status", "machine.update.full", "paneldue_beep" }) |method| {
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{{\"topic\":\"t\",\"frequency\":1,\"duration\":1}},\"id\":1}}", .{method}), .{});
+        const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, try app.dispatcher.handleParsedRoot(.{}, request, a), .{});
+        errdefer std.debug.print("{s}\n", .{method});
+        try std.testing.expectEqual(@as(i64, -32601), reply.object.get("error").?.object.get("code").?.integer);
+        if (std.mem.eql(u8, method, "paneldue_beep")) continue; // Internal only.
+        const refused = try std.json.parseFromSliceLeaky(std.json.Value, a, try app.dispatcher.handleParsedRoot(.{ .transport = .WEBSOCKET, .need_auth = true }, request, a), .{});
+        try std.testing.expectEqualStrings("Unauthorized", refused.object.get("error").?.object.get("message").?.string);
+    }
+}
+
+test "HTTP answers 404 for a failed octoprint_compat, uploads included, after authentication" {
+    const alloc = std.testing.allocator;
+    const TestServer = @import("testutil/server.zig").TestServer;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_buf: [64]u8 = undefined;
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    for ([_]struct { []const u8, []const u8 }{ .{ "127.0.0.1", "404" }, .{ "10.0.0.1", "401" } }) |case| {
+        var text: [128]u8 = undefined;
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "moonraker.conf", .data = try std.mem.print(&text, "[authorization]\ntrusted_clients: {s}\n[octoprint_compat]\nflip_h: x\n", .{case[0]}) });
+        const ts = try TestServer.initWithConfig(alloc, cfg_path);
+        defer ts.stop();
+        for ([_][]u8{
+            try ts.get(alloc, "/api/version"),
+            try ts.postJson(alloc, "/api/files/local", "------phobostestboundary--\r\n"),
+        }) |reply| {
+            defer alloc.free(reply);
+            errdefer std.debug.print("{s}\n", .{reply});
+            try std.testing.expect(std.mem.find(u8, reply, case[1]) != null);
+        }
+    }
+}
+
+test "a bad option skips its section, and the warning names it without its value" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_buf: [64]u8 = undefined;
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data =
+        \\[mqtt]
+        \\address: 127.0.0.1
+        \\[sensor type]
+        \\type: secret
+        \\[sensor size]
+        \\type: mqtt
+        \\sensor_store_size: 0
+        \\[sensor qos]
+        \\type: mqtt
+        \\qos: 3
+        \\[sensor template]
+        \\type: mqtt
+        \\state_response_template: {% if secret %}
+        \\[sensor field]
+        \\type: mqtt
+        \\history_field_x: secret
+        \\[sensor good]
+        \\type: mqtt
+        \\state_topic: t
+        \\[wled preset]
+        \\address: 127.0.0.1
+        \\initial_preset: -7
+        \\[wled good]
+        \\address: 127.0.0.1
+        \\[notifier format]
+        \\url: json://secret
+        \\events: started
+        \\body_format: secret
+        \\[notifier good]
+        \\url: json://127.0.0.1
+        \\events: started
+        \\[button estop]
+        \\pin: secret
+        \\on_press: G28
+        \\[button good]
+        \\pin: gpiochip0/gpio3
+        \\on_press: G28
+        \\[power token]
+        \\type: homeassistant
+        \\address: 127.0.0.1
+        \\device: switch.a
+        \\enable_native_driver: true
+        \\[power locked]
+        \\type: gpio
+        \\pin: gpio4
+        \\locked_while_printing: secret
+        \\[power restrict]
+        \\type: gpio
+        \\pin: gpio4
+        \\restrict_action_processing: secret
+        \\[power good]
+        \\type: gpio
+        \\pin: gpio4
+        \\[update_manager klipper]
+        \\pinned_commit: secret
+        \\
+    });
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    try app.setConfig(io, cfg_path);
+    try std.testing.expect(app.info.failed.eql(.empty));
+    const all = try std.mem.join(alloc, "\n", app.info.warnings);
+    defer alloc.free(all);
+    try std.testing.expectEqualStrings(
+        \\[update_manager klipper] not loaded: option 'pinned_commit': InvalidPinnedCommit
+        \\[power token] not loaded: option 'token': InvalidValue
+        \\[power locked] not loaded: option 'locked_while_printing': InvalidValue
+        \\[power restrict] not loaded: option 'restrict_action_processing': InvalidValue
+        \\[button estop] not loaded: option 'pin': InvalidPin
+        \\[sensor type] not loaded: option 'type': UnsupportedType
+        \\[sensor size] not loaded: option 'sensor_store_size': InvalidStoreSize
+        \\[sensor qos] not loaded: option 'qos': InvalidQos
+        \\[sensor template] not loaded: option 'state_response_template': ParseError
+        \\[sensor field] not loaded: option 'history_field_x': InvalidConfig
+        \\[wled preset] not loaded: option 'initial_preset': InvalidPreset
+        \\[notifier format] not loaded: option 'body_format': InvalidBodyFormat
+    , all);
+    try std.testing.expectEqual(@as(usize, 1), app.sensor_ctx.sensors.count());
+    try std.testing.expect(app.wled_ctx.findStrip("good") != null and app.wled_ctx.findStrip("preset") == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notifier_ctx.notifiers.len);
+    try std.testing.expectEqual(@as(usize, 1), app.button_ctx.buttons.count());
+    try std.testing.expectEqual(@as(usize, 1), app.power_ctx.devices.count());
+}
+
+test "a source with a refused pin cannot be updated, recovered or rolled back" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_buf: [64]u8 = undefined;
+    const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data = "[update_manager]\nenable_system_updates: false\n[update_manager klipper]\npinned_commit: main\n[update_manager moonraker]\ntype: bogus\n[update_manager plugin]\ntype: git_repo\npath: /no/such/plugin\npinned_commit: v1\n[update_manager ui]\ntype: bogus\npath: /no/such/ui\n" });
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    try app.setConfig(io, cfg_path);
+    try std.testing.expect(app.info.loaded.contains(.update_manager));
+    try std.testing.expectEqual(@as(usize, 4), app.info.warnings.len);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "klipper", "moonraker", "plugin", "ui" }) |name| {
+        for ([_][]const u8{ "machine.update.client", "machine.update.upgrade", "machine.update.recover", "machine.update.rollback" }) |method| {
+            try std.testing.expect(app.dispatcher.methods.contains(method));
+            const request = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{{\"name\":\"{s}\"}},\"id\":1}}", .{ method, name }), .{});
+            const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, try app.dispatcher.handleParsedRoot(.{}, request, a), .{});
+            errdefer std.debug.print("{s} {s}\n", .{ method, name });
+            try std.testing.expectEqual(@as(i64, -32601), reply.object.get("error").?.object.get("code").?.integer);
+        }
+    }
+    const status = try update_manager_component.handleStatus(app.update_ctx, .null, a);
+    try std.testing.expectEqual(@as(usize, 0), status.object.get("version_info").?.object.count());
+}
+
+test "fuzz parseRefreshWindow: an accepted window has two distinct hours" {
+    try std.testing.expectEqual([2]i64{ 22, 5 }, try parseRefreshWindow("22-5"));
+    for ([_][]const u8{ "", "5", "soon", "0-0", "0-24", "1-2-3", "1__0-5", "0-5_" }) |text|
+        try std.testing.expectError(error.InvalidValue, parseRefreshWindow(text));
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const alphabet = "0123456789-, x_";
+            var text: [8]u8 = undefined;
+            smith.bytesWithHash(&text, 0);
+            for (&text) |*byte| byte.* = alphabet[byte.* % alphabet.len];
+            const hours = parseRefreshWindow(&text) catch return;
+            try std.testing.expect(hours[0] != hours[1]);
+            for (hours) |hour| try std.testing.expect(hour >= 0 and hour <= 23);
+        }
+    }.run, .{});
+}
+
 test "setConfig reports the components of the configured sections" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -3509,14 +3798,14 @@ test "setConfig reports the components of the configured sections" {
     try std.testing.expectEqualStrings(
         \\[simplyprint] is not supported
         \\[pwer psu] is not supported
-        \\[update_manager ui] ignored: option 'path' is missing
+        \\[update_manager ui] not loaded: option 'path': NoOption
         \\[update_manager klipper] ignored: update source 'klipper' already added
-        \\[mqtt] not loaded: MissingAddress
-        \\[power old] not loaded: InvalidPin
-        \\[button b] not loaded: MissingButtonTemplate
+        \\[mqtt] not loaded: option 'address': NoOption
+        \\[power old] not loaded: option 'pin': InvalidPin
+        \\[button b] not loaded: option 'on_press': MissingButtonTemplate
         \\[wled desk] not loaded: option 'address': NoOption
         \\[notifier n] not loaded: option 'events': NoOption
-        \\[sensor room] not loaded: InvalidQos
+        \\[sensor room] not loaded: option 'type': MqttNotConfigured
     , all);
 }
 
@@ -3580,6 +3869,8 @@ test "MQTT subscriptions use the qos of their sensor and power sections" {
     var cfg_buf: [64]u8 = undefined;
     const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
     try tmp.dir.writeFile(io, .{ .sub_path = "moonraker.conf", .data =
+        \\[mqtt]
+        \\address: 127.0.0.1
         \\[sensor two]
         \\type: mqtt
         \\state_topic: s/2
@@ -3657,7 +3948,7 @@ test "setConfig parses [sensor <name>] and wires topic + state_response_template
     defer tmp.cleanup();
     var cfg_buf: [64]u8 = undefined;
     const cfg_path = try tmp_path.path(&cfg_buf, &tmp, "moonraker.conf");
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[sensor chamber]\n" ++
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cfg_path, .data = "[mqtt]\naddress: 127.0.0.1\n[sensor chamber]\n" ++
         "type: mqtt\n" ++
         "state_topic: test/chamber\n" ++
         "name: Chamber Air\n" ++
@@ -4641,27 +4932,22 @@ test "setConfig renders MQTT secrets and selects protocol and status configurati
     try std.testing.expect(invalid.mqtt_ctx.config == null);
 }
 
-test "setConfig loads Spoolman sync rate and rejects missing or invalid options" {
+test "setConfig loads Spoolman sync rate" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buf: [128]u8 = undefined;
     const path = try tmp_path.path(&path_buf, &tmp, "spoolman.conf");
     const cases = .{
-        .{ "[spoolman]\nserver: 127.0.0.1:1234\nsync_rate: 9\n", @as(?anyerror, null), @as(u32, 9) },
-        .{ "[spoolman]\nserver: 127.0.0.1:1234\n", @as(?anyerror, null), @as(u32, 5) },
-        .{ "[spoolman]\nsync_rate: 1\n", @as(?anyerror, error.NoOption), @as(u32, 5) },
-        .{ "[spoolman]\nserver: http://\n", @as(?anyerror, error.InvalidUrl), @as(u32, 5) },
-        .{ "[spoolman]\nserver: 127.0.0.1:1234\nsync_rate: 0\n", @as(?anyerror, error.InvalidSyncRate), @as(u32, 5) },
-        .{ "[spoolman]\nserver: 127.0.0.1:1234\nsync_rate: bad\n", @as(?anyerror, error.InvalidValue), @as(u32, 5) },
+        .{ "[spoolman]\nserver: 127.0.0.1:1234\nsync_rate: 9\n", @as(u32, 9) },
+        .{ "[spoolman]\nserver: 127.0.0.1:1234\n", @as(u32, 5) },
     };
     inline for (cases) |case| {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = case[0] });
         var instance = try testApp(std.testing.allocator, io, &tmp);
         defer instance.deinit(io);
-        const result = instance.setConfig(io, path);
-        if (case[1]) |err| try std.testing.expectError(err, result) else try result;
-        try std.testing.expectEqual(case[2], instance.spoolman_ctx.sync_rate_seconds);
+        try instance.setConfig(io, path);
+        try std.testing.expectEqual(case[1], instance.spoolman_ctx.sync_rate_seconds);
         try std.testing.expect(instance.spoolman_ctx.report_thread == null);
     }
 }

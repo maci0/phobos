@@ -53,14 +53,14 @@ pub fn parseOptions(cfg: *const @import("../config/confighelper.zig").ConfigPars
         if (cfg.get("analysis", pair[0]) != null) @field(opts, pair[1]) = try cfg.getBoolean("analysis", pair[0]);
     }
     if (cfg.get("analysis", "download_estimator") != null and try cfg.getBoolean("analysis", "download_estimator")) {
-        if (!opts.enabled) return error.InvalidValue;
-        const version = cfg.get("analysis", "estimator_version") orelse return error.InvalidValue;
-        const token = versionToken(version) orelse return error.InvalidValue;
-        if (token.len != version.len) return error.InvalidValue;
-        const hex = cfg.get("analysis", "estimator_sha256") orelse return error.InvalidValue;
-        if (hex.len != 64) return error.InvalidValue;
+        if (!opts.enabled) return cfg.reject("enable_estimator", error.InvalidValue);
+        const version = cfg.get("analysis", "estimator_version") orelse return cfg.reject("estimator_version", error.InvalidValue);
+        const token = versionToken(version) orelse return cfg.reject("estimator_version", error.InvalidValue);
+        if (token.len != version.len) return cfg.reject("estimator_version", error.InvalidValue);
+        const hex = cfg.get("analysis", "estimator_sha256") orelse return cfg.reject("estimator_sha256", error.InvalidValue);
+        if (hex.len != 64) return cfg.reject("estimator_sha256", error.InvalidValue);
         var digest: [32]u8 = undefined;
-        _ = std.fmt.hexToBytes(&digest, hex) catch return error.InvalidValue;
+        _ = std.fmt.hexToBytes(&digest, hex) catch return cfg.reject("estimator_sha256", error.InvalidValue);
         opts.pin = .{ .version = version, .digest = digest };
     }
     return opts;

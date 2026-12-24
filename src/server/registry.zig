@@ -187,6 +187,19 @@ pub const Registry = struct {
         }
     }
 
+    /// Answer every endpoint registered with `ctx` through `handler`. Routes,
+    /// method names, authentication and transports stay. Call before the server
+    /// accepts requests.
+    pub fn replaceHandlers(self: *Registry, ctx: *anyopaque, handler: HandlerFn) void {
+        for (self.routes.items) |*route| if (route.ctx == ctx) {
+            route.handler = handler;
+        };
+        var entries = self.dispatcher.methods.valueIterator();
+        while (entries.next()) |entry| if (entry.ctx == ctx) {
+            entry.handler = handler;
+        };
+    }
+
     /// A route whose path ends in one Moonraker regex group `(?P<name>.+)`,
     /// with the group name and the captured, non-empty path tail.
     pub const PatternMatch = struct { route: *const Route, name: []const u8, value: []const u8 };

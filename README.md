@@ -432,7 +432,9 @@ Precedence is file (including `[include ...]`, later writes win) over
 built-in defaults. A present-but-invalid value for a validated key (for
 example `[server] port`, `[authorization] force_logins`/`enable_api_key`/
 `login_timeout`, `[database] backend`) fails startup; an absent key keeps
-its documented default. Unknown keys are ignored (Moonraker parity), so
+its documented default. In the section of an optional component, for example
+`[mqtt]`, `[spoolman]` or `[power <name>]`, it turns off only that component or
+section, with a warning in the log and in `server.info`. Unknown keys are ignored (Moonraker parity), so
 check spelling. Defaults bind loopback `127.0.0.1:7125` with no CORS
 origins; see [`examples/moonraker.conf.example`](examples/moonraker.conf.example)
 for every common key and its default, and keep secrets in the separate

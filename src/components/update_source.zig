@@ -142,98 +142,113 @@ pub fn remoteOwnerRepo(remote: []const u8) struct { owner: []const u8, repo: []c
 
 /// Moonraker's updater set: `system` only when `enable_system_updates` is true
 /// (default true), plus moonraker, klipper, and each `[update_manager <name>]`.
+/// A section with a bad option is reported to `info`, and no source of its name
+/// is left: a built-in one would lack the refused pin or channel.
 /// `arena` owns the result and every config string in it; the caller frees
 /// them together by freeing the arena (nothing is freed individually, so an
 /// error part-way leaks nothing beyond the arena). Default sources keep their
 /// static strings.
 pub fn sourcesFromConfig(arena: std.mem.Allocator, cfg: *const config_helper.ConfigParser, info: ?*ServerInfo) ![]Source {
     var list: std.ArrayList(Source) = .empty;
-    const system_on = cfg.getBoolean("update_manager", "enable_system_updates") catch |err| if (err == config_helper.ConfigError.NoOption) true else return err;
+    const system_on = try booleanOption(cfg, "update_manager", "enable_system_updates", true);
     if (system_on) try list.append(arena, default_sources[0]);
     try list.appendSlice(arena, default_sources[1..]);
 
-    const names = try cfg.sectionNames(arena);
-    const prefix = "update_manager ";
-    sections: for (names) |sect| {
-        if (!std.mem.startsWith(u8, sect, prefix)) continue;
+    for (try cfg.sectionNames(arena)) |sect| {
+        const rest = std.mem.cutPrefix(u8, sect, "update_manager ") orelse continue;
         // Moonraker still accepts `[update_manager client <name>]`.
-        const name = std.mem.cutPrefix(u8, sect[prefix.len..], "client ") orelse sect[prefix.len..];
+        const name = std.mem.cutPrefix(u8, rest, "client ") orelse rest;
         if (name.len == 0) continue;
-        for (list.items) |known| if (std.mem.eql(u8, known.name, name)) {
-            ServerInfo.warn(info, "[{s}] ignored: update source '{s}' already added", .{ sect, name });
-            continue :sections;
+        const known = for (list.items, 0..) |source, index| {
+            if (std.mem.eql(u8, source.name, name)) break index;
+        } else null;
+        const source = clientSource(arena, cfg, sect, name, known != null) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (known) |index| _ = list.orderedRemove(index);
+            ServerInfo.skipSection(info, cfg, sect, err);
+            continue;
         };
-        const typ_raw = cfg.get(sect, "type") orelse "git_repo";
-        // An unknown type must fail loudly like InvalidPersistentFile /
-        // InvalidManagedService below, not silently drop the configured
-        // source (App.setConfig then keeps defaults with only a warning).
-        const stype: SourceType = SourceType.parse(typ_raw) orelse return error.InvalidSourceType;
-        const repo = std.mem.trim(u8, cfg.get(sect, "repo") orelse "", " \t\r\n/");
-        const origin = cfg.get(sect, "origin") orelse "";
-        var owner: []const u8 = "?";
-        var repo_name: []const u8 = "?";
-        if (std.mem.findScalar(u8, repo, '/')) |slash| {
-            owner = repo[0..slash];
-            repo_name = repo[slash + 1 ..];
-        } else if (stype == .git_repo) {
-            const parsed = remoteOwnerRepo(origin);
-            owner = parsed.owner;
-            repo_name = parsed.repo;
-        }
-        const branch = cfg.get(sect, "primary_branch") orelse if (stype == .git_repo) "master" else "";
-        const channel = cfg.get(sect, "channel") orelse if (stype == .git_repo) "dev" else "stable";
-        const path = cfg.get(sect, "path") orelse "";
-        const pinned_commit = cfg.get(sect, "pinned_commit") orelse "";
-        if (stype == .git_repo and pinned_commit.len > 0) {
-            if (pinned_commit.len < 8) return error.InvalidPinnedCommit;
-            for (pinned_commit) |c| if (!std.ascii.isHex(c)) return error.InvalidPinnedCommit;
-        }
-        const requirements = cfg.get(sect, "requirements") orelse "";
-        const report_anomalies = cfg.getBoolean(sect, "report_anomalies") catch |err| if (err == config_helper.ConfigError.NoOption) true else return err;
-        var services: std.ArrayList([]const u8) = .empty;
-        var persistent: std.ArrayList([]const u8) = .empty;
-        if (cfg.get(sect, "persistent_files")) |raw| {
-            // One path per line. Commas also separate; spaces belong to a path.
-            var paths = std.mem.tokenizeAny(u8, raw, ",\n");
-            while (paths.next()) |line| {
-                const file = std.mem.trim(u8, std.mem.trim(u8, line, " \t\r"), "/");
-                if (file.len == 0) continue;
-                if (!validRelative(file) or std.mem.eql(u8, file, ".version") or std.mem.eql(u8, file, "release_info.json")) return error.InvalidPersistentFile;
-                try persistent.append(arena, try arena.dupe(u8, file));
-            }
-        }
-        if (stype != .web) {
-            if (cfg.get(sect, "managed_services")) |raw| {
-                var names_iter = std.mem.tokenizeAny(u8, raw, ", \t\r\n");
-                while (names_iter.next()) |service| {
-                    if (!std.mem.eql(u8, service, name) and !std.mem.eql(u8, service, "klipper") and !std.mem.eql(u8, service, "moonraker")) return error.InvalidManagedService;
-                    try services.append(arena, try arena.dupe(u8, service));
-                }
-            } else if (((cfg.getBoolean(sect, "is_system_service") catch |err| if (err == config_helper.ConfigError.NoOption) true else return err)) and @import("machine.zig").isServiceAllowed(name)) {
-                try services.append(arena, try arena.dupe(u8, name));
-            }
-        }
-        if (path.len == 0 and stype != .system) {
-            ServerInfo.warn(info, "[{s}] ignored: option 'path' is missing", .{sect});
+        if (known != null) {
+            ServerInfo.warn(info, "[{s}] ignored: update source '{s}' already added", .{ sect, name });
             continue;
         }
-        try list.append(arena, .{
-            .name = try arena.dupe(u8, name),
-            .type = stype,
-            .owner = try arena.dupe(u8, owner),
-            .repo_name = try arena.dupe(u8, repo_name),
-            .branch = try arena.dupe(u8, branch),
-            .repo_path = try arena.dupe(u8, path),
-            .requirements = try arena.dupe(u8, requirements),
-            .channel = try arena.dupe(u8, channel),
-            .pinned_commit = try arena.dupe(u8, pinned_commit),
-            .origin = try arena.dupe(u8, origin),
-            .managed_services = try services.toOwnedSlice(arena),
-            .persistent_files = try persistent.toOwnedSlice(arena),
-            .report_anomalies = report_anomalies,
-        });
+        if ((source.type == .web or source.type == .zip) and std.mem.eql(u8, source.channel, "dev"))
+            ServerInfo.warn(info, "[{s}] option 'channel': this type has no dev channel, stable is used", .{sect});
+        try list.append(arena, source);
     }
     return list.items;
+}
+
+fn booleanOption(cfg: *const config_helper.ConfigParser, sect: []const u8, option: []const u8, default: bool) !bool {
+    return cfg.getBoolean(sect, option) catch |err| if (err == error.NoOption) default else return err;
+}
+
+/// The source of `[update_manager <name>]`, in `arena`. A section for a
+/// `known` source needs no path.
+fn clientSource(arena: std.mem.Allocator, cfg: *const config_helper.ConfigParser, sect: []const u8, name: []const u8, known: bool) !Source {
+    const stype = SourceType.parse(cfg.get(sect, "type") orelse "git_repo") orelse return cfg.reject("type", error.InvalidSourceType);
+    const repo = std.mem.trim(u8, cfg.get(sect, "repo") orelse "", " \t\r\n/");
+    const origin = cfg.get(sect, "origin") orelse "";
+    var owner: []const u8 = "?";
+    var repo_name: []const u8 = "?";
+    if (std.mem.findScalar(u8, repo, '/')) |slash| {
+        owner = repo[0..slash];
+        repo_name = repo[slash + 1 ..];
+    } else if (stype == .git_repo) {
+        const parsed = remoteOwnerRepo(origin);
+        owner = parsed.owner;
+        repo_name = parsed.repo;
+    }
+    const channel = if (cfg.get(sect, "channel")) |text| channel: {
+        for ([_][]const u8{ "stable", "beta", "dev" }) |word| if (std.mem.eql(u8, text, word)) break :channel word;
+        return cfg.reject("channel", error.InvalidChannel);
+    } else if (stype == .git_repo) "dev" else "stable";
+    const pinned_commit = cfg.get(sect, "pinned_commit") orelse "";
+    if (stype == .git_repo and pinned_commit.len > 0) {
+        if (pinned_commit.len < 8) return cfg.reject("pinned_commit", error.InvalidPinnedCommit);
+        for (pinned_commit) |c| if (!std.ascii.isHex(c)) return cfg.reject("pinned_commit", error.InvalidPinnedCommit);
+    }
+    const report_anomalies = try booleanOption(cfg, sect, "report_anomalies", true);
+    var services: std.ArrayList([]const u8) = .empty;
+    var persistent: std.ArrayList([]const u8) = .empty;
+    if (cfg.get(sect, "persistent_files")) |raw| {
+        // One path per line. Commas also separate; spaces belong to a path.
+        var paths = std.mem.tokenizeAny(u8, raw, ",\n");
+        while (paths.next()) |line| {
+            const file = std.mem.trim(u8, std.mem.trim(u8, line, " \t\r"), "/");
+            if (file.len == 0) continue;
+            if (!validRelative(file) or std.mem.eql(u8, file, ".version") or std.mem.eql(u8, file, "release_info.json")) return cfg.reject("persistent_files", error.InvalidPersistentFile);
+            try persistent.append(arena, try arena.dupe(u8, file));
+        }
+    }
+    if (stype != .web) {
+        if (cfg.get(sect, "managed_services")) |raw| {
+            var names_iter = std.mem.tokenizeAny(u8, raw, ", \t\r\n");
+            while (names_iter.next()) |service| {
+                if (!std.mem.eql(u8, service, name) and !std.mem.eql(u8, service, "klipper") and !std.mem.eql(u8, service, "moonraker")) return cfg.reject("managed_services", error.InvalidManagedService);
+                try services.append(arena, try arena.dupe(u8, service));
+            }
+        } else if (try booleanOption(cfg, sect, "is_system_service", true) and @import("machine.zig").isServiceAllowed(name)) {
+            try services.append(arena, try arena.dupe(u8, name));
+        }
+    }
+    const path = cfg.get(sect, "path") orelse "";
+    if (path.len == 0 and stype != .system and !known) return cfg.reject("path", error.NoOption);
+    return .{
+        .name = try arena.dupe(u8, name),
+        .type = stype,
+        .owner = try arena.dupe(u8, owner),
+        .repo_name = try arena.dupe(u8, repo_name),
+        .branch = try arena.dupe(u8, cfg.get(sect, "primary_branch") orelse if (stype == .git_repo) "master" else ""),
+        .repo_path = try arena.dupe(u8, path),
+        .requirements = try arena.dupe(u8, cfg.get(sect, "requirements") orelse ""),
+        .channel = channel,
+        .pinned_commit = try arena.dupe(u8, pinned_commit),
+        .origin = try arena.dupe(u8, origin),
+        .managed_services = try services.toOwnedSlice(arena),
+        .persistent_files = try persistent.toOwnedSlice(arena),
+        .report_anomalies = report_anomalies,
+    };
 }
 
 test "withoutCredentials drops http user info and keeps other URLs" {
@@ -350,9 +365,9 @@ test "source persistent files retain relative names and reject reserved paths" {
     for ([_][]const u8{ ".version", "release_info.json", "../escape", ".git/config" }) |path| {
         cfg.deinit();
         cfg = config_helper.ConfigParser.init(testing.allocator);
-        const body = try arena.allocator().print("[update_manager client]\ntype: zip\npersistent_files: {s}\n", .{path});
+        const body = try arena.allocator().print("[update_manager client]\ntype: zip\npath: /srv/client\npersistent_files: {s}\n", .{path});
         try cfg.parseString(body);
-        try testing.expectError(error.InvalidPersistentFile, sourcesFromConfig(arena.allocator(), &cfg, null));
+        try testing.expectError(error.InvalidPersistentFile, clientSource(arena.allocator(), &cfg, "update_manager client", "client", false));
     }
 }
 
@@ -360,15 +375,12 @@ test "sourcesFromConfig rejects malformed system-update booleans instead of defa
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    for ([_][]const u8{
-        "[update_manager]\nenable_system_updates: maybe\n",
-        "[update_manager client]\ntype: git_repo\nis_system_service: maybe\n",
-    }) |body| {
-        var cfg = config_helper.ConfigParser.init(testing.allocator);
-        defer cfg.deinit();
-        try cfg.parseString(body);
-        try testing.expectError(config_helper.ConfigError.InvalidValue, sourcesFromConfig(alloc, &cfg, null));
-    }
+    var cfg = config_helper.ConfigParser.init(testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[update_manager client]\ntype: git_repo\npath: /srv/client\nis_system_service: maybe\n");
+    try testing.expectError(error.InvalidValue, clientSource(alloc, &cfg, "update_manager client", "client", false));
+    try cfg.parseString("[update_manager]\nenable_system_updates: maybe\n");
+    try testing.expectError(error.InvalidValue, sourcesFromConfig(alloc, &cfg, null));
 }
 
 test "sourcesFromConfig accepts Moonraker's client section, repo and persistent file spellings" {
@@ -402,12 +414,12 @@ test "sourcesFromConfig reads channel and pinned_commit and rejects a malformed 
         try cfg.parseString(try std.mem.print(&buffer, "[update_manager plugin]\ntype: git_repo\npath: /tmp/plugin\norigin: https://github.com/o/r\nchannel: beta\npinned_commit: {s}\n", .{case.pin}));
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        const parsed = sourcesFromConfig(arena.allocator(), &cfg, null);
+        const sources = try sourcesFromConfig(arena.allocator(), &cfg, null);
         if (!case.valid) {
-            try testing.expectError(error.InvalidPinnedCommit, parsed);
+            try testing.expectError(error.InvalidPinnedCommit, clientSource(arena.allocator(), &cfg, "update_manager plugin", "plugin", false));
+            try testing.expectEqual(default_sources.len, sources.len);
             continue;
         }
-        const sources = try parsed;
         const plugin = sources[sources.len - 1];
         try testing.expectEqualStrings(case.pin, plugin.pinned_commit);
         try testing.expect(plugin.tracksTags());
@@ -467,13 +479,26 @@ test "SourceType parse/name round-trip covers every variant" {
     try testing.expectEqual(SourceType.system, SourceType.parse("system").?);
 }
 
-test "sourcesFromConfig rejects unknown source types instead of dropping the section" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var cfg = config_helper.ConfigParser.init(testing.allocator);
-    defer cfg.deinit();
-    try cfg.parseString("[update_manager pkg]\ntype: bogus\n");
-    try testing.expectError(error.InvalidSourceType, sourcesFromConfig(arena.allocator(), &cfg, null));
+test "a rejected section leaves no source of its name" {
+    for ([_][]const u8{ "system", "moonraker", "klipper", "ui" }) |name| {
+        for ([_][2][]const u8{ .{ "type", "bogus" }, .{ "pinned_commit", "main" }, .{ "channel", "nightly" }, .{ "report_anomalies", "maybe" } }) |bad| {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var cfg = config_helper.ConfigParser.init(a);
+            var slot: ?[]const u8 = null;
+            cfg.rejected = &slot;
+            try cfg.parseString(try a.print("[update_manager {s}]\npath: /srv/x\n{s}: {s}\n[update_manager last]\npath: /srv/last\n", .{ name, bad[0], bad[1] }));
+            var info: ServerInfo = .{ .arena = a };
+            const sources = try sourcesFromConfig(a, &cfg, &info);
+            for (sources) |source| try testing.expect(!std.mem.eql(u8, source.name, name));
+            try testing.expectEqualStrings("last", sources[sources.len - 1].name);
+            // The warning names the option, not its value.
+            try testing.expectEqual(@as(usize, 1), info.warnings.len);
+            try testing.expect(std.mem.startsWith(u8, info.warnings[0], try a.print("[update_manager {s}] not loaded: option '{s}': ", .{ name, bad[0] })));
+            try testing.expect(std.mem.find(u8, info.warnings[0], bad[1]) == null);
+        }
+    }
 }
 
 test "sourcesFromConfig leaves out a client without a path and keeps the next one" {
@@ -567,7 +592,9 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             };
             var storage: [1024]u8 = undefined;
             var writer = std.Io.Writer.fixed(&storage);
-            try writer.print("[update_manager fuzzclient]\npath: /srv/client\ntype: {s}\nrepo: {s}\norigin: {s}\npersistent_files: {s}\nmanaged_services: {s}\nchannel: {s}\nprimary_branch: {s}\npinned_commit: {s}\n", .{
+            const names = [_][]const u8{ "fuzzclient", "klipper", "client moonraker" };
+            try writer.print("[update_manager {s}]\npath: /srv/client\ntype: {s}\nrepo: {s}\norigin: {s}\npersistent_files: {s}\nmanaged_services: {s}\nchannel: {s}\nprimary_branch: {s}\npinned_commit: {s}\n", .{
+                names[smith.valueRangeAtMostWithHash(u8, 0, names.len - 1, 10)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 0)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 1)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 2)],
@@ -577,7 +604,8 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 6)],
                 fragments[smith.valueRangeAtMostWithHash(u8, 0, @intCast(fragments.len - 1), 9)],
             });
-            const body: []const u8 = if (smith.value(bool)) blk: {
+            const random = smith.value(bool);
+            const body: []const u8 = if (random) blk: {
                 smith.bytesWithHash(&storage, 7);
                 const len = smith.valueRangeAtMostWithHash(u16, 0, @intCast(storage.len), 8);
                 break :blk storage[0..len];
@@ -591,10 +619,11 @@ test "fuzz sourcesFromConfig: arbitrary sections never crash and keep invariants
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const sources = sourcesFromConfig(arena.allocator(), &cfg, null) catch |err| switch (err) {
-                error.InvalidPersistentFile, error.InvalidManagedService, error.InvalidSourceType, error.InvalidPinnedCommit, error.ParseError, error.NoSection, error.NoOption, error.InvalidValue => return,
-                error.OutOfMemory => return err,
+                error.InvalidValue => return, // enable_system_updates
+                else => return err,
             };
-            try testing.expect(sources.len >= 2);
+            // One section can remove one of the three built-in sources.
+            if (!random) try testing.expect(sources.len >= default_sources.len - 1);
             for (sources) |source| {
                 const built_in = for (default_sources) |known| {
                     if (std.mem.eql(u8, known.name, source.name)) break true;

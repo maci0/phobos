@@ -3913,8 +3913,8 @@ test "source services parse explicit choices and disabled defaults" {
     try testing.expectEqual(@as(usize, 0), ctx.findSource("disabled").?.managed_services.len);
     try testing.expectEqual(@as(usize, 2), ctx.findSource("client").?.managed_services.len);
     try testing.expectEqual(@as(usize, 0), ctx.findSource("web").?.managed_services.len);
-    try cfg.parseString("[update_manager invalid]\ntype: zip\nmanaged_services: shutdown\n");
-    try testing.expectError(error.InvalidManagedService, sourcesFromConfig(arena_state.allocator(), &cfg, null));
+    try cfg.parseString("[update_manager invalid]\ntype: zip\npath: /srv/invalid\nmanaged_services: shutdown\n");
+    try testing.expectEqual(sources.len, (try sourcesFromConfig(arena_state.allocator(), &cfg, null)).len);
 }
 
 test "fuzz service restart callbacks propagate failures without a command lock" {

@@ -193,7 +193,7 @@ pub const ButtonCtx = struct {
             if (!std.mem.startsWith(u8, section, "button ")) continue;
             self.configureButton(cfg, section) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                ServerInfo.warn(self.server_info, "[{s}] not loaded: {s}", .{ section, @errorName(err) });
+                ServerInfo.skipSection(self.server_info, cfg, section, err);
             };
         }
     }
@@ -205,17 +205,18 @@ pub const ButtonCtx = struct {
         if (self.buttons.count() >= max_buttons) return error.InvalidButton;
         const press = cfg.get(section, "on_press");
         const release = cfg.get(section, "on_release");
-        if (press == null and release == null) return error.MissingButtonTemplate;
+        if (press == null and release == null) return cfg.reject("on_press", error.MissingButtonTemplate);
         const minimum = cfg.getFloat(section, "minimum_event_time") catch |err| if (err == error.NoOption) @as(f64, 0) else return err;
         const debounce = cfg.getFloat(section, "debounce_period") catch |err| if (err == error.NoOption) @as(f64, 0.05) else return err;
-        if (minimum < 0 or debounce < 0.01) return error.InvalidButton;
-        const pin = try gpio.parsePin(cfg.get(section, "pin") orelse return error.InvalidPin);
+        if (minimum < 0) return cfg.reject("minimum_event_time", error.InvalidValue);
+        if (debounce < 0.01) return cfg.reject("debounce_period", error.InvalidValue);
+        const pin = gpio.parsePin(cfg.get(section, "pin") orelse return cfg.reject("pin", error.NoOption)) catch |err| return cfg.reject("pin", err);
         const button = try self.gpa.create(Button);
         errdefer self.gpa.destroy(button);
         button.* = .{ .name = try self.gpa.dupe(u8, name), .pin = pin, .minimum_event_time = minimum, .debounce_period = debounce, .owner = self };
         errdefer button.deinit(self.gpa);
-        if (press) |source| button.on_press = try .init(self.gpa, source);
-        if (release) |source| button.on_release = try .init(self.gpa, source);
+        if (press) |source| button.on_press = Action.init(self.gpa, source) catch |err| return cfg.reject("on_press", err);
+        if (release) |source| button.on_release = Action.init(self.gpa, source) catch |err| return cfg.reject("on_release", err);
         const key = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(key);
         try self.buttons.put(key, button);

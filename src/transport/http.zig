@@ -161,6 +161,9 @@ pub const Server = struct {
     /// How long a peer on a reserved connection may take to send its request,
     /// and after the answer the rest of its body.
     reserve_timeout: Io.Duration = .fromSeconds(2),
+    /// False when `[octoprint_compat]` failed to load: its upload path, which
+    /// has no route, answers Not Found.
+    octoprint_upload: bool = true,
 };
 
 /// Credentials and client headers carried by an HTTP request. All slices
@@ -640,6 +643,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
                 // without a 100 Continue, then close.
                 const outcome = authenticate(srv, .HTTP, creds, alloc, true);
                 if (outcome == .unauthorized) return refuseRequest(io, &req, alloc, headers, .unauthorized, "Unauthorized", target, creds, started_ns);
+                if (is_octo_upload and !srv.octoprint_upload) return refuseRequest(io, &req, alloc, headers, .not_found, "Not Found", target, creds, started_ns);
                 const reply = handleUploadStreaming(srv, fctx, &req, alloc, is_octo_upload) catch |err|
                     return std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
                 // The body may hold unread bytes past the closing boundary or
