@@ -3556,3 +3556,20 @@ first. The API was down for about 2 s, and no component failed.
 
 Not tested: a reboot of the printer, Feather updates, and a print longer than seven
 minutes. The test jobs and files were deleted; the history totals still count both jobs.
+
+## 2026-12-24: Status updates follow the subscribe reply
+
+Found during the tests above, from a test client that stopped while it subscribed. The
+cause of that stop was not proven, and 202 later subscriptions did not repeat it. The
+code did show a fault: a connection received updates from the moment it asked for a
+subscription. An update newer than the values in the reply could arrive before it. The
+client then kept the older value until the next change, because Klipper reports a change
+once. Moonraker adds the subscription after Klipper's answer.
+
+A connection now gets no status update until Klipper has answered. Later ones are held
+until the reply is sent. A client that misses 64 of them is disconnected.
+
+A new end-to-end test sends an update before and two after Klipper's answer. It fails
+without the change. 2,567 tests passed and one was skipped in Debug, ReleaseSafe and
+ReleaseFast, and `scripts/check.sh` passed, on virtual machines. The change is not in a
+release and does not run on the printer.

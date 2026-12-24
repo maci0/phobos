@@ -287,13 +287,18 @@ pub const KlippySim = struct {
             // Klipper answers an error object; Moonraker forwards its message.
             // The print macro embeds the filename, so match it anywhere.
             const busy = script != null and std.mem.find(u8, script.?, "SD_BUSY") != null;
+            const subscribed = if (std.mem.eql(u8, request.method, "objects/subscribe")) request.params.objects.?.object else null;
+            // A status that changes around the subscribe answer.
+            const changing = subscribed != null and subscribed.?.contains("sim_changing");
             const result = if (busy)
                 "\"error\":{\"code\":400,\"message\":\"SD busy\"}"
             else if (script != null or std.mem.eql(u8, request.method, "emergency_stop") or std.mem.startsWith(u8, request.method, "pause_resume/"))
                 "\"result\":\"ok\""
-            else if (std.mem.eql(u8, request.method, "objects/subscribe"))
-                if (request.params.objects.?.object.contains("sim_reject"))
+            else if (subscribed) |objects|
+                if (objects.contains("sim_reject"))
                     "\"error\":{\"error\":\"WebRequestError\",\"message\":\"Invalid argument\"}"
+                else if (changing)
+                    "\"result\":{\"eventtime\":2,\"status\":{\"sim_changing\":{\"value\":2}}}"
                 else
                     "\"result\":{\"eventtime\":1,\"status\":{}}"
             else if (std.mem.eql(u8, request.method, "objects/query") or std.mem.eql(u8, request.method, "register_remote_method"))
@@ -302,7 +307,9 @@ pub const KlippySim = struct {
                 continue;
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
+            if (changing) writeFrame(io, stream, comptime changingStatus("1")) catch return;
             reply(io, stream, request, result) catch return;
+            if (changing) for ([_][]const u8{ comptime changingStatus("3"), comptime changingStatus("4") }) |update| writeFrame(io, stream, update) catch return;
             if (busy or script == null) continue;
             writeFrame(io, stream, "{\"method\":\"process_gcode_response\",\"params\":{\"response\":\"ok\"}}") catch return;
             // Real Klippy restarts its connection after RESTART / FIRMWARE_RESTART.
@@ -312,6 +319,10 @@ pub const KlippySim = struct {
                 return;
             }
         } else |_| {}
+    }
+
+    fn changingStatus(comptime value: []const u8) []const u8 {
+        return "{\"method\":\"process_status_update\",\"params\":{\"eventtime\":" ++ value ++ ",\"status\":{\"sim_changing\":{\"value\":" ++ value ++ "}}}}";
     }
 
     // --- Wire helpers ---

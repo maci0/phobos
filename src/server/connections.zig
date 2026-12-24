@@ -63,11 +63,26 @@ pub const Connection = struct {
     /// array. Empty means unsubscribed. Keys and values use Connections.alloc
     /// and are guarded by the registry mutex.
     subs: std.json.ObjectMap = .empty,
+    /// Guarded by the registry mutex, like `held`.
+    updates: Updates = .sent,
+    /// Status frames for after the subscribe reply, owned by `Connections.alloc`.
+    held: std.ArrayList([]const u8) = .empty,
     /// `pin` calls without `unpin`. Guarded by the registry mutex.
     refs: u32 = 0,
     /// Set by `remove` when a connection is unlinked while `refs > 0`; the last
     /// `unpin` frees it.
     pending_free: bool = false,
+};
+
+/// What becomes of a connection's status updates around a subscribe request.
+/// Klippy reports a change once, so a client must not apply the values of the
+/// subscribe reply after an update that is newer.
+const Updates = enum {
+    sent,
+    /// Until Klippy answers. The answer has these values too.
+    dropped,
+    /// Until the reply is sent.
+    held,
 };
 
 /// An open `/klippysocket` session. Its task owns it and the sockets; the
@@ -135,6 +150,7 @@ pub const Connections = struct {
 
     fn freeConn(self: *Connections, c: *Connection) void {
         c.outbox.deinit();
+        self.dropHeld(c);
         self.alloc.free(c.client.name);
         self.alloc.free(c.client.version);
         self.alloc.free(c.client.type);
@@ -179,6 +195,7 @@ pub const Connections = struct {
             const frame = switch (message) {
                 .frame => |frame| frame,
                 .status => |s| frame: {
+                    if (conn.updates == .dropped) continue;
                     const selected = (try filterStatus(alloc, conn.subs, s.objects, false)).object;
                     if (selected.count() == 0) continue;
                     for (status_groups.items) |group| if (sameSelection(group.selected, selected)) break :frame group.frame;
@@ -191,6 +208,10 @@ pub const Connections = struct {
                     break :frame frame;
                 },
             };
+            if (message == .status and conn.updates == .held) {
+                self.holdFrame(conn, frame) catch |err| conn.outbox.abort(io, err);
+                continue;
+            }
             targets.appendAssumeCapacity(.{ .conn = conn, .frame = frame });
         }
         // A lost client is logged once by its outbox.
@@ -229,7 +250,54 @@ pub const Connections = struct {
         for (self.list.items) |c| if (conn == null or conn == c) {
             jv.free(self.alloc, .{ .object = c.subs });
             c.subs = .empty;
+            self.dropHeld(c);
+            c.updates = .sent;
         };
+    }
+
+    /// Updates one client may miss before its subscribe reply is sent.
+    const max_held = 64;
+
+    /// Caller holds the mutex.
+    fn holdFrame(self: *Connections, conn: *Connection, frame: []const u8) error{ OutOfMemory, TooFarBehind }!void {
+        if (conn.held.items.len == max_held) return error.TooFarBehind;
+        try conn.held.ensureUnusedCapacity(self.alloc, 1);
+        conn.held.appendAssumeCapacity(try self.alloc.dupe(u8, frame));
+    }
+
+    /// Caller holds the mutex.
+    fn dropHeld(self: *Connections, conn: *Connection) void {
+        for (conn.held.items) |frame| self.alloc.free(frame);
+        conn.held.clearAndFree(self.alloc);
+    }
+
+    /// Send `conn` no status update until `holdUpdates` and `releaseUpdates`.
+    pub fn dropUpdates(self: *Connections, io: Io, conn: *Connection) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.dropHeld(conn);
+        conn.updates = .dropped;
+    }
+
+    /// Klippy has answered the subscribe request of connection `id`: keep the
+    /// updates that follow.
+    pub fn holdUpdates(self: *Connections, io: Io, id: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.list.items) |conn| if (conn.id == id and conn.updates == .dropped) {
+            conn.updates = .held;
+        };
+    }
+
+    /// The reply is sent: send the updates kept for `conn`, and every later one.
+    /// Of overlapping subscribe requests the first reply after the last answer counts.
+    pub fn releaseUpdates(self: *Connections, io: Io, conn: *Connection) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (conn.updates != .held) return;
+        conn.updates = .sent;
+        for (conn.held.items) |frame| conn.outbox.send(io, .text, frame, .queue) catch break;
+        self.dropHeld(conn);
     }
 
     /// Append owned object names from all live connections to an aggregate.
@@ -847,6 +915,120 @@ const RecordWriter = struct {
         try self.frames.append(self.alloc, dup);
     }
 };
+
+/// Broadcast `n` as the status of an object that the test connection subscribed.
+fn testUpdate(conns: *Connections, a: std.mem.Allocator, n: i64) !void {
+    var status: std.json.ObjectMap = .empty;
+    var fields: std.json.ObjectMap = .empty;
+    try fields.put(a, "n", .{ .integer = n });
+    try status.put(a, "o", .{ .object = fields });
+    try conns.broadcast(std.testing.io, a, .{ .status = .{ .objects = .{ .object = status }, .eventtime = .{ .integer = n } } }, null);
+}
+
+test "status updates around a subscribe request are dropped, then held, then sent" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var core = Core.init();
+    var conns = Connections.init(alloc, &core);
+    defer conns.deinit(io);
+    const conn = try conns.add(io, false);
+    var rec: RecordWriter = .{ .alloc = alloc };
+    defer rec.deinit();
+    conns.attachWriter(io, conn, &rec, RecordWriter.write);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    conns.dropUpdates(io, conn);
+    try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"o\":null}", .{}));
+    try testUpdate(&conns, a, 1);
+    conns.releaseUpdates(io, conn); // The reply to an earlier request.
+    try testUpdate(&conns, a, 2);
+    conns.holdUpdates(io, conn.id + 1);
+    try testUpdate(&conns, a, 3);
+    conns.holdUpdates(io, conn.id);
+    try testUpdate(&conns, a, 4);
+    try testUpdate(&conns, a, 5);
+    try conns.broadcast(io, a, .{ .frame = "other" }, null);
+    try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
+    conns.releaseUpdates(io, conn);
+    try testUpdate(&conns, a, 6);
+    try std.testing.expectEqual(@as(usize, 4), rec.frames.items.len);
+    for (rec.frames.items[1..], 4..) |frame, n| {
+        var buffer: [32]u8 = undefined;
+        try std.testing.expect(std.mem.endsWith(u8, frame, try std.mem.print(&buffer, "{{\"n\":{d}}}}},{d}]}}", .{ n, n })));
+    }
+    // A failed request drops what was held.
+    conns.dropUpdates(io, conn);
+    conns.holdUpdates(io, conn.id);
+    try testUpdate(&conns, a, 7);
+    conns.clearSubscriptions(io, conn);
+    conns.releaseUpdates(io, conn);
+    try std.testing.expectEqual(@as(usize, 4), rec.frames.items.len);
+    // A reply that never leaves does not hold updates without end.
+    try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"o\":null}", .{}));
+    conns.dropUpdates(io, conn);
+    conns.holdUpdates(io, conn.id);
+    for (0..Connections.max_held) |_| try testUpdate(&conns, a, 8);
+    try std.testing.expect(!conn.outbox.dead);
+    try testUpdate(&conns, a, 9);
+    try std.testing.expect(conn.outbox.dead);
+}
+
+test "fuzz status updates around subscribe requests: none is lost, doubled or out of order" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const io = std.testing.io;
+            const alloc = std.testing.allocator;
+            var core = Core.init();
+            var conns = Connections.init(alloc, &core);
+            defer conns.deinit(io);
+            const conn = try conns.add(io, false);
+            var rec: RecordWriter = .{ .alloc = alloc };
+            defer rec.deinit();
+            conns.attachWriter(io, conn, &rec, RecordWriter.write);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const objects = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"o\":null}", .{});
+            try conns.replaceSubscriptions(io, conn, objects);
+            var expected: std.ArrayList(i64) = .empty;
+            var held: std.ArrayList(i64) = .empty;
+            var state: Updates = .sent;
+            for (0..48) |n| switch (smith.value(enum { update, drop, hold, release })) {
+                .update => {
+                    try testUpdate(&conns, a, @intCast(n));
+                    switch (state) {
+                        .sent => try expected.append(a, @intCast(n)),
+                        .dropped => {},
+                        .held => try held.append(a, @intCast(n)),
+                    }
+                },
+                .drop => {
+                    conns.dropUpdates(io, conn);
+                    held.clearRetainingCapacity();
+                    state = .dropped;
+                },
+                .hold => {
+                    conns.holdUpdates(io, conn.id);
+                    if (state == .dropped) state = .held;
+                },
+                .release => {
+                    conns.releaseUpdates(io, conn);
+                    if (state == .held) {
+                        try expected.appendSlice(a, held.items);
+                        held.clearRetainingCapacity();
+                        state = .sent;
+                    }
+                },
+            };
+            try std.testing.expectEqual(expected.items.len, rec.frames.items.len);
+            for (expected.items, rec.frames.items) |n, frame| {
+                const message = try std.json.parseFromSliceLeaky(std.json.Value, a, frame, .{});
+                try std.testing.expectEqual(n, message.object.get("params").?.array.items[1].integer);
+            }
+        }
+    }.run, .{});
+}
 
 test "a cancelled broadcast still reaches every connection" {
     const io = std.testing.io;

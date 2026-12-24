@@ -177,6 +177,18 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     return jv.successResponse(alloc, id, result);
 }
 
+/// Whether the message `root` has a subscribe request, alone or in a batch.
+fn subscribes(root: std.json.Value) bool {
+    switch (root) {
+        .array => |items| for (items.items) |item| {
+            if (item == .object and subscribes(item)) return true;
+        },
+        .object => |object| if (object.get("method")) |method| return method == .string and std.mem.eql(u8, method.string, subscribe_method),
+        else => {},
+    }
+    return false;
+}
+
 /// Service a connection-scoped `printer.objects.subscribe`: register the
 /// requested objects on `conn` (fan-out gating), add them to Klippy's aggregate
 /// subscription + resubscribe with the template, and return the live status.
@@ -486,6 +498,7 @@ const Requests = struct {
     fn answer(self: *Requests, message: *Message, refuse: bool, delivery: Outbox.Delivery) void {
         defer message.destroy();
         respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{ .stop = message.stop, .refuse = refuse }), delivery);
+        if (!refuse and subscribes(message.root)) self.srv.conns.releaseUpdates(self.srv.io, self.conn);
     }
 
     fn startStop(self: *Requests, message: *Message) void {
@@ -723,6 +736,30 @@ fn consumeResponses(extensions: *ExtensionsCtx, conn: *Connection, root: std.jso
 }
 
 // --- tests ---------------------------------------------------------------
+
+test "subscribes finds the request alone and in a batch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const request = "{\"jsonrpc\":\"2.0\",\"method\":\"printer.objects.subscribe\",\"id\":1}";
+    const other = "{\"jsonrpc\":\"2.0\",\"method\":\"server.info\",\"id\":2}";
+    inline for (.{ request, "[" ++ other ++ "," ++ request ++ "]" }) |text|
+        try std.testing.expect(subscribes(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{})));
+    inline for (.{ other, "[]", "[" ++ other ++ ",1]", "[[" ++ request ++ "]]", "{\"method\":1}", "{}", "null" }) |text|
+        try std.testing.expect(!subscribes(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{})));
+}
+
+test "fuzz subscribes: any JSON is accepted" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var buffer: [256]u8 = undefined;
+            const text = buffer[0..smith.slice(&buffer)];
+            const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{}) catch return;
+            if (subscribes(root)) try std.testing.expect(std.mem.find(u8, text, "subscribe") != null or std.mem.findScalar(u8, text, '\\') != null);
+        }
+    }.run, .{});
+}
 
 const methods = @import("../server/methods.zig");
 const registry = @import("../server/registry.zig");

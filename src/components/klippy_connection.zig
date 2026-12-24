@@ -943,6 +943,7 @@ pub const KlippyCtx = struct {
     /// Phobos takes every value of its own subscriptions. The two large
     /// configfile fields never change while Klippy runs.
     fn publishSubscribeResult(self: *KlippyCtx, io: std.Io, result: std.json.Value, from: Subscriber) !void {
+        if (from.connection_id) |id| self.bus.conns.holdUpdates(io, id);
         if (result != .object) return;
         const status = result.object.get("status") orelse return;
         if (status != .object) return;
@@ -1330,6 +1331,7 @@ pub const KlippyCtx = struct {
     /// Replace one client's subscription and resubscribe Klippy to the active
     /// aggregate. Return only its requested fields. Called off Core; serialized
     /// with other subscription requests and bounded to Moonraker's 20 seconds.
+    /// The client gets no update before `releaseUpdates`, which follows its reply.
     /// A client whose request fails is left without a subscription. `client` holds
     /// the params of its request (see `CallOptions`).
     pub fn subscribe(self: *KlippyCtx, client: std.json.Value, conn: *connections.Connection, objects: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -1337,8 +1339,9 @@ pub const KlippyCtx = struct {
         try self.subscribe_mutex.lock(io);
         defer self.subscribe_mutex.unlock(io);
         if (!self.isConnected()) return error.KlippyDisconnected;
-        try self.bus.conns.replaceSubscriptions(io, conn, objects);
         errdefer self.bus.conns.clearSubscriptions(io, conn);
+        self.bus.conns.dropUpdates(io, conn);
+        try self.bus.conns.replaceSubscriptions(io, conn, objects);
         const params_json = try self.buildSubscribeParams(io, alloc);
         defer alloc.free(params_json);
         return self.call("objects/subscribe", params_json, .{ .timeout = internal_timeout, .client = client, .subscriber = .{ .connection_id = conn.id, .objects = objects.object } }, alloc);

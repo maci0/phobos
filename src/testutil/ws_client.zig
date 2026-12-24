@@ -1266,6 +1266,36 @@ test "WS deadlines cover a stalled payload after a buffered header" {
     try std.testing.expectError(error.Timeout, nextDataFrame(client));
 }
 
+test "WS: the subscribe reply comes before the updates that are newer, and older ones are dropped" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const client = try connect(ts, alloc);
+    defer client.close();
+    client.read_deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The second request finds the client already subscribed.
+    for (0..2) |_| {
+        try client.sendFrame(.text, "{\"jsonrpc\":\"2.0\",\"method\":\"printer.objects.subscribe\",\"params\":{\"objects\":{\"sim_changing\":null}},\"id\":1}");
+        var values: [3]i64 = undefined;
+        for (&values, 0..) |*value, index| while (true) {
+            const frame = try nextDataFrame(client);
+            defer alloc.free(frame.data);
+            const message = (try std.json.parseFromSliceLeaky(std.json.Value, a, frame.data, .{ .allocate = .alloc_always })).object;
+            const method = message.get("method");
+            if (method) |name| if (!std.mem.eql(u8, name.string, notify.names.status_update)) continue;
+            try std.testing.expectEqual(index == 0, method == null);
+            const status = if (method == null) message.get("result").?.object.get("status").? else message.get("params").?.array.items[0];
+            value.* = status.object.get("sim_changing").?.object.get("value").?.integer;
+            break;
+        };
+        try std.testing.expectEqual([_]i64{ 2, 3, 4 }, values);
+    }
+}
+
 test "WS Fluidd startup subscribes 262 objects then loads and receives console output" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);
