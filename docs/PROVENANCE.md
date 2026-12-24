@@ -3328,3 +3328,93 @@ RSS was 4,840 versus 5,100 KiB. Median post-load RSS was 5,104 versus
 ranges of 231.2–268.0 and 224.3–236.3 respectively. All 12,000 requests
 succeeded. The memory increase persisted. The latency difference changed
 direction between runs, so these results do not establish a speedup.
+
+## 2026-12-24: review, correction and measurement of the code after v0.11.0
+
+Requested by the user: review the whole code base, fix every bug and smaller fault
+found, reduce code, improve speed and power use, and repeat until a review finds
+nothing. Later: finish, document and push the work, and bring the branches back
+together. All builds and tests ran on virtual machines, none on the workstation.
+
+The range is the 461 commits after `706a6bf`, this entry included. Each commit message holds the fault, the reason and
+the reference behavior (Moonraker `73e8d797660c`). The [unreleased notes](releases/unreleased.md)
+list what changes for users. Changes were written on separate branches, read by a
+second reviewer, combined on one branch, and pushed as a fast-forward after the gates
+passed on that commit.
+
+### Corrections to earlier statements
+
+- The message of `5146b4a` says that a blank `timer` switched relays. It did not: the
+  power device was skipped at start.
+- `ff05f43`, on `main` as `184e582`, held the lock for file transfers while an
+  upload was scanned and estimated, up to 600 s. The wrong one of two commits had been
+  approved. `d98ecd2` corrects it. No release contains the fault.
+- Two faults in unpublished commits were found by the second reviewer after a first
+  approval: a use after free when a request task was started, and a listing that
+  overtook the creation of its directory. Both have a test.
+
+### Results
+
+Benchmark of v0.11.0 against `aad9d60`, both ReleaseFast for x86-64, on one KVM guest
+with nothing else running: five alternating pairs, a new process and data directory
+for each trial, server on one CPU, load on two others, a simulated Klippy. Medians;
+"separate" means that the ranges of the five trials do not overlap.
+
+| Metric | v0.11.0 | now | Ranges |
+| --- | ---: | ---: | --- |
+| Idle CPU, µs per s | 121 | 36.7 | separate |
+| Idle wakeups per s | 4 | 1 | separate |
+| Threads | 12 | 10 | separate |
+| `server.config` CPU, µs | 89.7 | 62.1 | separate |
+| Wakeups per status push at 4 Hz | 2.0 | 1.2 | separate |
+| Idle RSS, KiB | 5,696 | 5,892 | separate, worse |
+| RSS after load, KiB | 6,476 | 6,892 | overlap |
+| Binary, bytes | 6,492,968 | 6,469,160 | |
+
+CPU and latency of `server.info`, system info, a 64 KiB database item, object
+queries, the history list, the file list and status pushes at 200 Hz differ by less than
+their ranges. v0.11.0 ended by the signal on SIGTERM; phobos now exits with 0.
+The file list was 3.4% slower with overlapping ranges; an earlier comparison had shown 6%.
+No printer was measured. `aad9d60` is not on `main`: its shipped code is that of
+`37d31a8` without the final correction in `src/util/process.zig`. The later changes to
+the configuration, the account notifications and the connection limit were not measured.
+
+Earlier measurements during the work, each on its own fixture: an emergency stop sent
+behind a pending script reached Klippy after 0.113 ms instead of 2,000 ms; a filtered
+history list of 5,000 jobs took 54 ms instead of 174 ms; idle context switches with
+power, button, PanelDue, MQTT and Spoolman sections fell from 190 to 3.15 per s; a
+listing of 300 files with the file backend had used 435 MB. A cross-filesystem move of
+8,000 files that failed late lost about 1,050 files in two of two runs before the fix.
+
+Production code counted without comments and blank lines went from 44,798 to 45,457
+lines, in-file tests from 42,971 to 51,944. The production code did not shrink: the
+refactorings were offset by the corrections and the restored Moonraker behavior.
+
+Gates on virtual machines, x86-64, strict mode: on `3da2ec8`, Debug, ReleaseSafe and
+ReleaseFast each reported 2,545 passed, 0 failed and 1 skipped for the absent real
+Klippy socket; on `90a4860`, 2,553 passed, 0 failed and the same skip. `scripts/check.sh`
+and the 32-bit ARM build passed on both. GitHub CI passed for `3da2ec8`, including the
+native ARM64 suites.
+
+One gate run on the combined branch failed in ReleaseFast. The new cleanup of canceled
+commands closed the output pipe when the first process of a group ended, so another
+one could be ended by SIGPIPE before it removed its lock file. The pipes now stay open
+until the group has ended. The test fails with the old code each time and passed 16 of
+16 runs with the new one.
+
+The gates on the later commits failed twice. Ruff refused five lines of the new
+notification check. ReleaseSafe and ReleaseFast failed a new test that identified a
+handler by its address, because an optimized build can give functions with the same
+body one address. The test now compares each handler with that of an unchanged
+instance.
+
+### Not verified
+
+- No printer, GPIO line, relay, serial panel or RF device was used. The Klippy side
+  was a fixture. The 32-bit ARM tests were compiled in every gate run and executed
+  under an emulator only for an earlier commit, where two tests failed because of the
+  emulator.
+- Mainsail 2.20.0 and Fluidd 1.39.0 were run in a browser against phobos with
+  simulated devices for the component list. KlipperScreen was read from source.
+- The review did not end with a round that found nothing: the last complete round
+  found one fault (`84dea3c`). The remaining work is in [TODO.md](../TODO.md).
