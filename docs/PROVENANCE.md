@@ -3499,3 +3499,35 @@ code was read, not run.
 `docs/STDLIB.md`, `DEVELOPMENT.md` and a comment in `src/util/deadline_writer.zig` still
 described the write mutex that the frame queue replaced. They are corrected. No behavior
 changed.
+
+## 2026-12-24: v0.13.0 on a printer
+
+Requested by the owner. The published ARM binary (checksum and attestation verified) ran
+on a FlashForge AD5M with Forge-X, Linux 5.4.61 and 117 MB of RAM. The installed
+phobos v0.6.2 kept serving port 7125. The trial used loopback port 7126, the real Klippy
+socket, private directories and the printer's configuration without `[feather_updates]`,
+`[authorization]` and the included user file. `[update_manager]` was used only in the
+run with the database copy. The printer was idle and cold.
+
+- phobos was ready after 0.7 to 0.9 s with no failed components or warnings.
+- With a subscribed client that did not read, the longest of the other client's
+  requests took 13.2 ms. The same test took 4,984.8 ms with v0.12.0. One run each.
+- On a copy of the database, history, all namespaces, users and the update status
+  equaled those of v0.6.2. Backup, compaction and a write worked on the copy.
+- Upload, download, range, copy, folder move, zip and deletion worked. Object heights
+  are 50.0 and 12.6 mm for two OrcaSlicer files, as Moonraker's parser reports. v0.6.2
+  reports 50.4 and 13.
+- Login, refresh and logout worked, and logout ended the user's Klippy relay.
+- `server.restart` kept the process id, and SIGTERM ended every run with status 0.
+- Ten minutes with four subscribed clients, a connection every 0.5 s and steady requests
+  gave no failed request. The slowest took 238 ms. RSS stayed at 6,324 KiB for the last
+  five minutes, and CPU time was 2.0 % of one core.
+
+`usb.ids` could not be fetched because the certificate of `www.linux-usb.org` has
+expired; `curl` refuses it as well. USB devices then have no names from that list. An
+upload that seemed to delay status requests for 6.5 s was caused by the memory use of
+the test client. With a client that streams the file, no request to phobos took more
+than 19 ms.
+
+Heating, motion, a print, an emergency stop, Feather updates and an installation in place
+of v0.6.2 were not tested. The trial directory was removed from the printer afterwards.

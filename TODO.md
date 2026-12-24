@@ -121,7 +121,8 @@ code and fixture coverage, not a new physical-printer conformance run.
   HTTP power device without its URLs, a sensor without a topic, and unknown option names.
 - `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The reasons are in the
   [API table](docs/api/API_COVERAGE.md).
-- v0.12.0 and v0.13.0 have not run on a printer.
+- v0.13.0 ran on an AD5M beside the installed service, idle and cold. Heating,
+  motion, a print, an emergency stop and an installation in place are not tested.
 
 Hardware-specific behavior still needs verification on the configured devices.
 Unit, loopback, pseudo-terminal and temporary-filesystem fixtures do not replace
