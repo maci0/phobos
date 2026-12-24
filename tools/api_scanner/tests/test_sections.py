@@ -39,10 +39,11 @@ def sections_read(source: str) -> set[str]:
 
 def reported(methods: str) -> set[str]:
     """Component names `server.info` can report."""
-    always = re.search(r"^pub const components = .*?\{\n(.*?)^\};", methods, re.M | re.S)
-    optional = re.search(r"^pub const OptionalComponent = enum \{\n(.*?)\n\n    const", methods, re.M | re.S)
-    assert always and optional
-    return set(re.findall(r'"(\w+)"', always[1])) | set(re.findall(r"^    (\w+),$", optional[1], re.M))
+    always = re.search(r"^pub const components = .*?\{\n(.*?)^\};", methods, re.MULTILINE | re.DOTALL)
+    optional = re.search(r"^pub const OptionalComponent = enum \{\n(.*?)\n\n    const", methods, re.MULTILINE | re.DOTALL)
+    assert always
+    assert optional
+    return set(re.findall(r'"(\w+)"', always[1])) | set(re.findall(r"^    (\w+),$", optional[1], re.MULTILINE))
 
 
 def test_every_section_belongs_to_a_reported_component():
