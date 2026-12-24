@@ -1,4 +1,4 @@
-//! Native socket writes with one absolute deadline per complete frame.
+//! Native socket writes that shut the connection down when the peer stops reading.
 const std = @import("std");
 const Io = std.Io;
 const socket_deadline = @import("socket_deadline.zig");
@@ -17,7 +17,8 @@ pub const DeadlineWriter = struct {
         return .{ .io = io, .stream = stream, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
     }
 
-    /// Call under the session's write mutex before each complete frame.
+    /// Give the next frame written through `interface` its own deadline. The
+    /// caller is the only writer of the stream.
     pub fn beginFrame(self: *DeadlineWriter) void {
         self.deadline = .fromNow(self.io, .{ .raw = self.timeout, .clock = .awake });
     }

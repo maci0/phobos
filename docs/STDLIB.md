@@ -378,12 +378,13 @@ run under Core, ordered with credential changes; network writes happen afterward
 Klippy method frames and parsed results pass the JSON depth bound before they
 can reach handlers or serializers.
 
-WebSocket responses, notifications, pongs and bridge close frames use one absolute
-five-second write budget per complete frame. `socket_deadline.write` sends buffered
-headers, payload vectors and repeated slices without resetting that deadline or
-blocking past it, whether the peer stops reading or reads slowly.
-Each frame starts its budget under the session's write mutex, including the first
-frame after an idle period. A timeout shuts down both socket directions.
+The frames of a `/websocket` session go through its queue in `src/server/outbox.zig`.
+What the socket does not take at once waits there, and a client that takes nothing for
+five seconds is disconnected. The upgrade response and the frames of a `/klippysocket`
+bridge use one absolute five-second budget per complete frame instead.
+`socket_deadline.write` sends buffered headers, payload vectors and repeated slices
+without resetting that deadline or blocking past it, whether the peer stops reading or
+reads slowly. A timeout shuts down both socket directions.
 
 Inbound WebSocket frames use the native server codec with a lazily grown input
 buffer capped at 10 MiB. The announced length is checked before allocation;

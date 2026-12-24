@@ -164,8 +164,9 @@ available, then publishes ready. Its connected flag includes startup and shutdow
 - `Connections.add` / `nextId` take the Core lock to share the monotonic
   sequence. Do not call them from a handler that holds the lock, and do not hold
   the Core lock in a unit test while calling code that re-enters it.
-- Each connection has its own write mutex, so a notification and a JSON-RPC
-  response cannot interleave on one socket.
+- Each WebSocket connection sends its frames through one queue (`src/server/outbox.zig`),
+  so a notification and a JSON-RPC response cannot interleave on one socket, and a
+  client that does not read holds up nobody.
 - MQTT publish and subscribe handlers exclude the MQTT transport because its reader
   must remain available to receive subscription responses. Shutdown wakes subscribers
   before joining workers and permits at most one second for offline publication.

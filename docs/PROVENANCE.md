@@ -3484,3 +3484,18 @@ Decided by the owner: the fix for the delay by a client that does not read is re
 as a minor version. The [notes](releases/v0.13.0.md) name the new limit at which a slow
 client is disconnected. The configuration, the API and the database format did not
 change.
+
+## 2026-12-24: note on Moonraker's Klippy relay, and stale write descriptions
+
+The owner asked to record in this repository that Moonraker keeps `/klippysocket`
+connections open after a logout. The [threat model](THREAT_MODEL.md) has the note.
+
+Reproduced on a virtual machine with Moonraker `50a2441acf64`, `force_logins: True` and
+a fake Klippy socket. Two users each opened a relay and sent `info`. One then logged out
+and the other was deleted. The token of each was refused with 400, and the relay of each
+still answered `info`. No other Klippy request was tried. In `73e8d797660c` the same
+code was read, not run.
+
+`docs/STDLIB.md`, `DEVELOPMENT.md` and a comment in `src/util/deadline_writer.zig` still
+described the write mutex that the frame queue replaced. They are corrected. No behavior
+changed.
