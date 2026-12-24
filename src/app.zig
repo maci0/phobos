@@ -1993,14 +1993,29 @@ pub const App = struct {
         self.analysis_ctx.timeout = .fromSeconds(@min(seconds, machine_component.max_timeout_s));
     }
 
+    fn notifyUserChange(self: *App, io: std.Io, change: authorization_component.UserChange, user: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var object: std.json.ObjectMap = .empty;
+        try object.put(arena.allocator(), "username", .{ .string = user });
+        var params: std.json.Array = .init(arena.allocator());
+        try params.append(.{ .object = object });
+        // The callback runs under Core except for a creation.
+        return switch (change) {
+            .created => self.bus.emit(io, notify.names.user_created, .{ .array = params }),
+            .logged_out => self.bus.emitLocked(io, notify.names.user_logged_out, .{ .array = params }),
+            .deleted => self.bus.emitLocked(io, notify.names.user_deleted, .{ .array = params }),
+        };
+    }
+
     /// Returns the HTTP transport Server configured with this App's components.
     /// The caller must supply a live `io` (from a threaded event loop). The
     /// returned Server borrows all App-owned pointers; the App must outlive it.
     pub fn httpServer(self: *App, io: std.Io) http_transport.Server {
         // Rebind after App is at its final address (init returned it by value).
         self.bindFeather();
-        self.auth_ctx.on_user_logout = onUserLogout;
-        self.auth_ctx.on_user_logout_ctx = self;
+        self.auth_ctx.on_user_change = onUserChange;
+        self.auth_ctx.on_user_change_ctx = self;
         if (self.remote_worker == null) {
             self.remote_calls = .init(&self.remote_call_buf);
             self.remote_worker = io.concurrent(remoteWorker, .{ self, io }) catch |err| blk: {
@@ -2123,9 +2138,16 @@ pub const App = struct {
     }
 };
 
-fn onUserLogout(ctx: *anyopaque, user: []const u8) void {
+/// Announce an account change. The connections of a user that is logged out or
+/// deleted still get the notification and then lose their access. The user's
+/// bridges end first, because a slow client can hold up the notification.
+fn onUserChange(ctx: *anyopaque, change: authorization_component.UserChange, user: []const u8) void {
     const instance: *App = @ptrCast(@alignCast(ctx));
-    instance.conns.invalidateUser(instance.auth_ctx.io, user);
+    const io = instance.auth_ctx.io;
+    if (change != .created) instance.conns.endBridges(io, user);
+    instance.notifyUserChange(io, change, user) catch |err|
+        std.log.warn("notification about a user ({t}) not sent: {t}", .{ change, err });
+    if (change != .created) instance.conns.invalidateUser(io, user);
 }
 
 /// Answers the endpoints of a component `App.disable` turned off. Moonraker

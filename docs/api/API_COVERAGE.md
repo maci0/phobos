@@ -301,9 +301,9 @@ _Endpoints: 80 full, 42 partial, 3 no-op, 0 missing._
 | `notify_sudo_alert` | machine | ❌ Missing | Never sent. Moonraker sends it when its systemd installation check needs the sudo password; phobos has no such check. |
 | `notify_update_refreshed` | update_manager | ✅ Full | No recorded behavior difference. |
 | `notify_update_response` | update_manager | ✅ Full | No recorded behavior difference. |
-| `notify_user_created` | authorization | ❌ Missing | Never sent yet. |
-| `notify_user_deleted` | authorization | ❌ Missing | Never sent yet. |
-| `notify_user_logged_out` | authorization | ❌ Missing | Never sent yet. |
+| `notify_user_created` | authorization | ✅ Full | Sent before the answer to the request; Moonraker sends it 5 ms after. |
+| `notify_user_deleted` | authorization | ✅ Full | Sent before the answer to the request; Moonraker sends it 5 ms after. |
+| `notify_user_logged_out` | authorization | ✅ Full | Sent before the answer to the request; Moonraker sends it 5 ms after. |
 | `notify_webcams_changed` | webcam | ✅ Full | No recorded behavior difference. |
 
 ## phobos methods/notifications beyond the static baseline

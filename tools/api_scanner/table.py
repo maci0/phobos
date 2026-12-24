@@ -34,6 +34,11 @@ DATABASE_ITEM_KEYS = (
     "Accepts dotted strings and string-array keys, preserving literal dots in array segments and the request key in responses. Paths are limited to 16 non-empty segments; Moonraker has no explicit segment-count limit.",
 )
 
+USER_NOTIFICATION = (
+    S_FULL,
+    "Sent before the answer to the request; Moonraker sends it 5 ms after.",
+)
+
 DELTAS: dict[str, tuple[str, str]] = {
     "server.database.get_item": DATABASE_ITEM_KEYS,
     "server.database.post_item": DATABASE_ITEM_KEYS,
@@ -131,9 +136,9 @@ DELTAS: dict[str, tuple[str, str]] = {
         S_MISSING,
         "Never sent. Needs the Raspberry Pi firmware flags, see machine.proc_stats.",
     ),
-    "notify:notify_user_created": (S_MISSING, "Never sent yet."),
-    "notify:notify_user_deleted": (S_MISSING, "Never sent yet."),
-    "notify:notify_user_logged_out": (S_MISSING, "Never sent yet."),
+    "notify:notify_user_created": USER_NOTIFICATION,
+    "notify:notify_user_deleted": USER_NOTIFICATION,
+    "notify:notify_user_logged_out": USER_NOTIFICATION,
     "machine.update.recover": (
         S_PARTIAL,
         "hard resets and cleans the existing repository, where Moonraker clones it again. update_deps is accepted and ignored.",

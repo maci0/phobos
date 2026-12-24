@@ -711,6 +711,52 @@ test "WS: logout and deletion revoke method access and notifications" {
     try std.testing.expectEqual(@as(i64, -32602), deleted_session.object.get("error").?.object.get("code").?.integer);
 }
 
+/// The next frame of every client is the notification `method` with `params`.
+fn expectNotification(clients: []const *WsTestConn, method: []const u8, params: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    const expected = try std.mem.print(&buf, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
+    for (clients) |client| {
+        client.read_deadline = .fromNow(client.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+        const frame = try client.readFrame();
+        defer client.alloc.free(frame.data);
+        try std.testing.expectEqualStrings(expected, frame.data);
+    }
+}
+
+test "WS: account changes are announced once to every authenticated connection" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const trusted = try connect(ts, alloc);
+    defer trusted.close();
+    const account = "{\"username\":\"alice\",\"password\":\"pw\"}";
+    // A replay answers with tokens and a second creation fails; neither is announced.
+    var token: []const u8 = "";
+    for (0..2) |_| {
+        const created = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.postJsonWithHeaders(a, "/access/user", account, &.{.{ .name = "Idempotency-Key", .value = "creation" }}), .{});
+        token = created.object.get("result").?.object.get("token").?.string;
+    }
+    try std.testing.expect(std.mem.find(u8, try ts.postJson(a, "/access/user", account), "\"error\"") != null);
+    try expectNotification(&.{trusted}, notify.names.user_created, "[{\"username\":\"alice\"}]");
+
+    const own = try connectTo(ts, alloc, try a.print("/websocket?access_token={s}", .{token}));
+    defer own.close();
+    _ = try ts.postJson(a, "/access/user", "{\"username\":\"bob\",\"password\":\"pw\"}");
+    try expectNotification(&.{ trusted, own }, notify.names.user_created, "[{\"username\":\"bob\"}]");
+    _ = try ts.postJsonWithHeaders(a, "/access/logout", "{}", &.{.{ .name = "Authorization", .value = try a.print("Bearer {s}", .{token}) }});
+    try expectNotification(&.{ trusted, own }, notify.names.user_logged_out, "[{\"username\":\"alice\"}]");
+    // The logged-out connection gets nothing more until it authenticates again.
+    _ = try ts.delete(a, "/access/user?username=alice");
+    try expectNotification(&.{trusted}, notify.names.user_deleted, "[{\"username\":\"alice\"}]");
+    try own.sendFrame(.text, "{\"jsonrpc\":\"2.0\",\"method\":\"server.info\",\"id\":1}");
+    const frame = try own.readFrame();
+    defer alloc.free(frame.data);
+    try std.testing.expect(std.mem.find(u8, frame.data, "Unauthorized") != null);
+}
+
 test "WS: server.info matches HTTP result payload (transport convergence)" {
     const alloc = std.testing.allocator;
     const ts = try TestServer.init(alloc);

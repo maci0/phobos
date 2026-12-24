@@ -432,15 +432,21 @@ pub const Connections = struct {
 
     /// Revoke existing sessions after a durable logout or deletion. The serve
     /// loop retains ownership of its user string until reauthentication or close.
-    /// A bridge cannot authenticate again, so its sockets are shut down, which
-    /// does not block; its task then ends by itself. Klippy's comes first: nothing
-    /// that the client has already sent may still be passed on.
     pub fn invalidateUser(self: *Connections, io: Io, user: []const u8) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.list.items) |conn| {
             if (conn.user) |name| if (std.mem.eql(u8, name, user)) conn.need_auth.store(true, .release);
         }
+    }
+
+    /// End the bridges of a user after a durable logout or deletion. A bridge
+    /// cannot authenticate again, so its sockets are shut down, which does not
+    /// block; its task then ends by itself. Klippy's comes first: nothing that the
+    /// client has already sent may still be passed on.
+    pub fn endBridges(self: *Connections, io: Io, user: []const u8) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         var node = self.bridges.first;
@@ -711,7 +717,7 @@ test "revocation shuts down the bridges of the user, also before Klippy is conne
     try conns.addBridge(io, &connecting, "alice");
     try conns.addBridge(io, &other, null);
     try std.testing.expect(conns.setBridgeKlippy(io, &open, pairs[3].ours));
-    conns.invalidateUser(io, "alice");
+    conns.endBridges(io, "alice");
     try std.testing.expect(!conns.setBridgeKlippy(io, &connecting, null));
     try std.testing.expect(!conns.setBridgeKlippy(io, &open, null));
     try std.testing.expect(conns.setBridgeKlippy(io, &other, null));
@@ -740,7 +746,7 @@ test "fuzz bridge revocation matches complete owned user names" {
             var bridge: Bridge = .{ .client = pair.ours };
             try conns.addBridge(io, &bridge, names[0][0..lens[0]]);
             defer conns.removeBridge(io, &bridge);
-            conns.invalidateUser(io, names[1][0..lens[1]]);
+            conns.endBridges(io, names[1][0..lens[1]]);
             const same = std.mem.eql(u8, names[0][0..lens[0]], names[1][0..lens[1]]);
             try std.testing.expectEqual(!same, conns.setBridgeKlippy(io, &bridge, null));
         }

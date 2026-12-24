@@ -694,6 +694,8 @@ const OneshotToken = struct {
 
 // --- Context ---
 
+pub const UserChange = enum { created, logged_out, deleted };
+
 pub const AuthCtx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -739,9 +741,10 @@ pub const AuthCtx = struct {
     login_failures: std.StringHashMapUnmanaged(std.ArrayList(i64)) = .{},
     /// Total failed-login entries retained across usernames/IPs (bounded).
     login_failure_count: usize = 0,
-    /// Called after persisted logout/deletion, with `mutex` released.
-    on_user_logout: ?*const fn (*anyopaque, []const u8) void = null,
-    on_user_logout_ctx: ?*anyopaque = null,
+    /// Called with a user name after the change is stored, with no lock of this
+    /// component held: under Core for a logout or deletion, off Core for a creation.
+    on_user_change: ?*const fn (*anyopaque, UserChange, []const u8) void = null,
+    on_user_change_ctx: ?*anyopaque = null,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, store: DataStore, issuer: []const u8) !AuthCtx {
         var ctx = AuthCtx{
@@ -1396,7 +1399,7 @@ pub fn handleLogout(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     try obj.put(alloc, "action", .{ .string = "user_logged_out" });
     try c.putUser(tmpl);
     c.mutex.unlock(c.io);
-    if (c.on_user_logout) |notify| notify(c.on_user_logout_ctx.?, obj.get("username").?.string);
+    if (c.on_user_change) |notify| notify(c.on_user_change_ctx.?, .logged_out, obj.get("username").?.string);
     return .{ .object = obj };
 }
 
@@ -1491,14 +1494,20 @@ pub fn handleUserGet(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 
 pub fn handleUserPost(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
-    c.login_mutex.lockUncancelable(c.io);
-    defer c.login_mutex.unlock(c.io);
-    c.mutex.lockUncancelable(c.io);
-    defer c.mutex.unlock(c.io);
-    // A logged-in regular user must not create accounts (horizontal
-    // escalation to other identities).
-    try requirePrivileged(params);
-    return loginOrCreate(c, params, alloc, true);
+    const answer, const replayed = blk: {
+        c.login_mutex.lockUncancelable(c.io);
+        defer c.login_mutex.unlock(c.io);
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        // A logged-in regular user must not create accounts (horizontal
+        // escalation to other identities).
+        try requirePrivileged(params);
+        // For a user that exists already, only a replay succeeds.
+        const exists = if (webreq.required([]const u8, params, "username")) |name| c.users.contains(name) else |_| false;
+        break :blk .{ try loginOrCreate(c, params, alloc, true), exists };
+    };
+    if (!replayed) if (c.on_user_change) |notify| notify(c.on_user_change_ctx.?, .created, answer.object.get("username").?.string);
+    return answer;
 }
 
 pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -1520,7 +1529,7 @@ pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     _ = c.users.remove(username);
     c.gpa.free(key);
     c.mutex.unlock(c.io);
-    if (c.on_user_logout) |notify| notify(c.on_user_logout_ctx.?, obj.get("username").?.string);
+    if (c.on_user_change) |notify| notify(c.on_user_change_ctx.?, .deleted, obj.get("username").?.string);
     return .{ .object = obj };
 }
 
@@ -2108,7 +2117,7 @@ test "auth creation remains absent after every allocation failure before persist
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
 }
 
-test "auth logout and deletion notify only after persistence and without the auth lock" {
+test "creation, logout and deletion of a user notify only after persistence and without the auth locks" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2121,18 +2130,33 @@ test "auth logout and deletion notify only after persistence and without the aut
         calls: usize = 0,
         unlocked: bool = false,
         correct_name: bool = false,
-        fn notify(raw: *anyopaque, username: []const u8) void {
+        last: ?UserChange = null,
+        fn notify(raw: *anyopaque, change: UserChange, username: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
+            self.last = change;
             self.correct_name = std.mem.eql(u8, username, "alice");
             self.unlocked = self.auth.mutex.tryLock();
             if (self.unlocked) self.auth.mutex.unlock(self.auth.io);
+            const login_unlocked = self.auth.login_mutex.tryLock();
+            if (login_unlocked) self.auth.login_mutex.unlock(self.auth.io);
+            self.unlocked = self.unlocked and login_unlocked;
         }
     };
     var probe: Probe = .{ .auth = &ctx };
-    ctx.on_user_logout = Probe.notify;
-    ctx.on_user_logout_ctx = &probe;
-    _ = try handleUserPost(&ctx, try mkParams(a, "{\"username\":\"alice\",\"password\":\"secret\"}"), a);
+    ctx.on_user_change = Probe.notify;
+    ctx.on_user_change_ctx = &probe;
+    const creation = try mkParams(a, "{\"username\":\"alice\",\"password\":\"secret\",\"_idempotency_key\":\"k\"}");
+    mem.write_error = error.BackendError;
+    try testing.expectError(error.BackendError, handleUserPost(&ctx, creation, a));
+    try testing.expectEqual(@as(usize, 0), probe.calls);
+    mem.write_error = null;
+    // The replay of a creation is not another one.
+    for (0..2) |_| _ = try handleUserPost(&ctx, creation, a);
+    try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(.created, probe.last.?);
+    try testing.expect(probe.unlocked and probe.correct_name);
+    probe.calls = 0;
     mem.write_error = error.BackendError;
     const identity = try mkParams(a, "{\"_current_user\":\"alice\"}");
     try testing.expectError(error.BackendError, handleLogout(&ctx, identity, a));
@@ -2140,6 +2164,7 @@ test "auth logout and deletion notify only after persistence and without the aut
     mem.write_error = null;
     _ = try handleLogout(&ctx, identity, a);
     try testing.expectEqual(@as(usize, 1), probe.calls);
+    try testing.expectEqual(.logged_out, probe.last.?);
     try testing.expect(probe.unlocked and probe.correct_name);
     mem.delete_error = error.BackendError;
     const deletion = try mkParams(a, "{\"username\":\"alice\"}");
@@ -2148,6 +2173,7 @@ test "auth logout and deletion notify only after persistence and without the aut
     mem.delete_error = null;
     _ = try handleUserDelete(&ctx, deletion, a);
     try testing.expectEqual(@as(usize, 2), probe.calls);
+    try testing.expectEqual(.deleted, probe.last.?);
     try testing.expect(probe.unlocked and probe.correct_name);
 }
 
