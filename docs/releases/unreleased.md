@@ -36,6 +36,9 @@ devices and Klippy fixtures on virtual machines, not on a printer.
 - `server.info` fills `warnings` with problems found in the configuration, and
   `missing_klippy_requirements` with `virtual_sdcard`, `display_status` or
   `pause_resume` when `printer.cfg` lacks them.
+- Clients get `notify_user_created`, `notify_user_deleted` and
+  `notify_user_logged_out`, which were never sent before.
+- `/klippysocket` connections count towards `max_websocket_connections`.
 
 ## Security
 

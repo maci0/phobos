@@ -121,6 +121,11 @@ code and fixture coverage, not a new physical-printer conformance run.
   login, refresh and info; PNG and JPEG downloads need authentication; uploads answer
   200, not 201 with `Location`; `.ufp` files are refused; metadata records of files
   deleted while phobos was stopped stay stored.
+- An estimator that `[analysis]` cannot start still stops phobos at startup.
+- Some incomplete options load without a warning: a GPIO power device without `pin`, an
+  HTTP power device without its URLs, a sensor without a topic, and unknown option names.
+- `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The reasons are in the
+  [API table](docs/api/API_COVERAGE.md).
 - The changes since v0.11.0 have not run on a printer.
 
 Hardware-specific behavior still needs verification on the configured devices.
