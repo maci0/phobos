@@ -3573,3 +3573,10 @@ A new end-to-end test sends an update before and two after Klipper's answer. It 
 without the change. 2,567 tests passed and one was skipped in Debug, ReleaseSafe and
 ReleaseFast, and `scripts/check.sh` passed, on virtual machines. The change is not in a
 release and does not run on the printer.
+
+## 2026-12-24: release 0.13.1
+
+The owner approved this release and its installation on the printer. It is a patch
+version: the only change to the program since v0.13.0 is the order of status updates
+around a subscribe reply. The [notes](releases/v0.13.1.md) say that the fault was found
+in the code and not seen on a printer.
