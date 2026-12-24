@@ -3477,3 +3477,10 @@ queue locked, so the reply it waited for could take many seconds to get in.
 Four alternating runs against v0.12.0 with clients that do read showed no difference
 beyond the run-to-run range in request latency, CPU time or wakeups. The medians for RSS
 were 5,934 and 5,916 KiB idle, 6,962 and 6,858 KiB loaded.
+
+## 2026-12-24: release 0.13.0
+
+Decided by the owner: the fix for the delay by a client that does not read is released
+as a minor version. The [notes](releases/v0.13.0.md) name the new limit at which a slow
+client is disconnected. The configuration, the API and the database format did not
+change.

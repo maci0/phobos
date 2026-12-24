@@ -64,8 +64,9 @@ Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.8.0](docs/releases/v0.8.0.md),
 [v0.9.0](docs/releases/v0.9.0.md),
 [v0.10.0](docs/releases/v0.10.0.md),
-[v0.11.0](docs/releases/v0.11.0.md), and
-[v0.12.0](docs/releases/v0.12.0.md).
+[v0.11.0](docs/releases/v0.11.0.md),
+[v0.12.0](docs/releases/v0.12.0.md), and
+[v0.13.0](docs/releases/v0.13.0.md).
 
 Versioned host and printer footprint/load measurements live
 in [MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -120,7 +121,7 @@ code and fixture coverage, not a new physical-printer conformance run.
   HTTP power device without its URLs, a sensor without a topic, and unknown option names.
 - `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The reasons are in the
   [API table](docs/api/API_COVERAGE.md).
-- v0.12.0 has not run on a printer.
+- v0.12.0 and v0.13.0 have not run on a printer.
 
 Hardware-specific behavior still needs verification on the configured devices.
 Unit, loopback, pseudo-terminal and temporary-filesystem fixtures do not replace
