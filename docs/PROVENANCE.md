@@ -3580,3 +3580,17 @@ The owner approved this release and its installation on the printer. It is a pat
 version: the only change to the program since v0.13.0 is the order of status updates
 around a subscribe reply. The [notes](releases/v0.13.1.md) say that the fault was found
 in the code and not seen on a printer.
+
+## 2026-12-24: v0.13.1 installed on the printer
+
+Approved by the owner with the release. The published ARM package (checksum and
+attestation verified) replaced v0.13.0 on the FlashForge AD5M while it was idle, after a
+copy of the program and the database. phobos was healthy after 1 s with no failed
+component or warning. History, totals, namespaces, web interface settings and webcams
+were unchanged.
+
+In 40 s, 161 clients subscribed, four at a time, each with two more requests in flight.
+Every request was answered, no status update came before a subscribe reply, and every
+client received updates after it. v0.13.0 had shown no early update in 202 tries either,
+so this does not prove the fix; the end-to-end test does. The physical tests were not
+repeated.
