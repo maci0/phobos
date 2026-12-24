@@ -24,6 +24,15 @@ devices and Klippy fixtures on virtual machines, not on a printer.
   therefore show power devices, sensors and Spoolman, which they hid before. Sections
   that phobos does not support, and misspelled ones, appear in `failed_components`,
   which both clients show as a message.
+- A bad option in an optional section (`[spoolman]`, `[paneldue]`, `[td1]`,
+  `[analysis]`, `[timelapse]`, `[octoprint_compat]`, `[update_manager]` and others) no
+  longer stops the start. The component is off, its endpoints answer 404, and
+  `server.info` lists it with a warning that names the section and the option.
+  A bad option in `[server]` or `[authorization]` still stops the start.
+- A missing or unknown power `type` turns off all power devices, as in Moonraker.
+  MQTT power devices and sensors need an `[mqtt]` section.
+- An unknown `channel` in `[update_manager <name>]` turns that entry off, including
+  the built-in entry of the same name.
 - `server.info` fills `warnings` with problems found in the configuration, and
   `missing_klippy_requirements` with `virtual_sdcard`, `display_status` or
   `pause_resume` when `printer.cfg` lacks them.
