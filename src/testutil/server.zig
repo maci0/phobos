@@ -2254,7 +2254,7 @@ test "update: POST /machine/update/refresh returns status and emits notify_updat
     const cid = try conns.add(ts.io, false);
     conns.attachWriter(ts.io, cid, &rec, RecordWriter.write);
     defer conns.remove(ts.io, cid);
-    defer conns.detachWriter(ts.io, cid);
+    defer cid.outbox.close(ts.io, .zero);
 
     const body = try ts.postJson(alloc, "/machine/update/refresh", "{}");
     defer alloc.free(body);
@@ -2283,7 +2283,7 @@ test "update: POST /machine/update/upgrade emits notify_update_response and acks
     const cid = try conns.add(ts.io, false);
     conns.attachWriter(ts.io, cid, &rec, RecordWriter.write);
     defer conns.remove(ts.io, cid);
-    defer conns.detachWriter(ts.io, cid);
+    defer cid.outbox.close(ts.io, .zero);
 
     const body = try ts.postJson(alloc, "/machine/update/system", "{}");
     defer alloc.free(body);
@@ -2405,7 +2405,7 @@ test "power: POST device action=on/toggle toggles state and emits notify_power_c
     const cid = try conns.add(ts.io, false);
     conns.attachWriter(ts.io, cid, &rec, RecordWriter.write);
     defer conns.remove(ts.io, cid);
-    defer conns.detachWriter(ts.io, cid);
+    defer cid.outbox.close(ts.io, .zero);
 
     // Add a device via the power_ctx directly (no config loading in tests).
     try ts.app.power_ctx.addDevice(.{ .name = "test_psu", .type_str = "gpio", .state = "off" });
@@ -2669,7 +2669,7 @@ test "octoprint: with Klippy sim, /api/printer/command runs gcode through Klippy
     const cid = try ts.conns.add(ts.io, false);
     ts.conns.attachWriter(ts.io, cid, &rec, RecordWriter.write);
     defer ts.conns.remove(ts.io, cid);
-    defer ts.conns.detachWriter(ts.io, cid);
+    defer cid.outbox.close(ts.io, .zero);
 
     const body = try ts.postJson(alloc, "/api/printer/command",
         \\{"commands":["G28",5,"M114"]}
@@ -3044,7 +3044,7 @@ test "files: notify_filelist_changed emitted on upload with correct payload" {
     const cid = try conns.add(ts.io, false);
     conns.attachWriter(ts.io, cid, &rec, RecordWriter.write);
     defer conns.remove(ts.io, cid);
-    defer conns.detachWriter(ts.io, cid);
+    defer cid.outbox.close(ts.io, .zero);
 
     const up = try ts.uploadFile(alloc, "gcodes", null, "notif.gcode", "G28\n");
     defer alloc.free(up);

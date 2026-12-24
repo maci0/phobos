@@ -121,6 +121,7 @@ pub const config = @import("config/confighelper.zig");
 pub const listener = @import("transport/listener.zig");
 pub const core = @import("server/core.zig");
 pub const turn = @import("server/turn.zig");
+pub const outbox = @import("server/outbox.zig");
 pub const jsonrpc = @import("jsonrpc.zig");
 pub const json_value = @import("json/value.zig");
 pub const json_params = @import("json/params.zig");

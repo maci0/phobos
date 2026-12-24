@@ -31,6 +31,7 @@ const webreq = @import("../json/params.zig");
 const jv = @import("../json/value.zig");
 const connections = @import("../server/connections.zig");
 const klippy_connection = @import("../components/klippy_connection.zig");
+const printer = @import("../components/printer.zig");
 const authz = @import("../components/authorization.zig");
 const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
 const MessageBuffer = @import("../util/ws_message.zig").MessageBuffer;
@@ -39,6 +40,7 @@ const unicode_case = @import("../util/unicode_case.zig");
 const turn = @import("../server/turn.zig");
 
 const Connections = connections.Connections;
+const Outbox = @import("../server/outbox.zig").Outbox;
 const Connection = connections.Connection;
 
 /// JSON-RPC method names handled directly in the WS layer (bound to the live
@@ -272,25 +274,22 @@ pub const WsServer = struct {
 /// this function returns, which is when the connection's last request ended.
 pub fn serveWebSocket(srv: *WsServer, req: *std.http.Server.Request, key: []const u8, conn: *Connection) void {
     var web_socket: std.http.Server.WebSocket = undefined;
-    // Bind the live socket as the connection's frame writer so the notification
-    // bus can push notifications to it (under the per-connection write mutex)
-    // while this task is blocked in a read. `serveSession` detaches it.
+    // Notifications use it while this task is blocked in a read.
+    // `serveSession` closes it.
     var fw = FrameWriter{ .ws = &web_socket, .writer = srv.writer };
     acceptUpgrade(srv, req, key, conn, &fw) catch |err|
         return std.log.warn("websocket upgrade handshake failed: {s}", .{@errorName(err)});
     serveSession(srv, &web_socket, conn);
 }
 
-/// Send the 101 and attach `fw` under one hold of the write mutex: a client
-/// that has the 101 gets every notification published after it.
+/// Send the 101 and attach `fw`. A client that has the 101 gets every
+/// notification published after it: they are queued meanwhile.
 fn acceptUpgrade(srv: *WsServer, req: *std.http.Server.Request, key: []const u8, conn: *Connection, fw: *FrameWriter) !void {
-    conn.write_mutex.lockUncancelable(srv.io);
-    defer conn.write_mutex.unlock(srv.io);
+    conn.outbox.hold(srv.io);
     if (srv.writer) |writer| writer.beginFrame();
     fw.ws.* = try req.respondWebSocket(.{ .key = key });
     try fw.ws.flush();
-    conn.write_ctx = fw;
-    conn.write_fn = FrameWriter.write;
+    conn.outbox.attach(srv.io, .{ .context = fw, .write = FrameWriter.write, .shutdown = FrameWriter.shutdown });
 }
 
 /// Serve messages until the session ends and its requests have ended.
@@ -303,13 +302,13 @@ fn serveSession(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connectio
     };
     // The peer waits for this answer to report a clean close. It may already
     // be gone, which ends the session all the same.
-    if (end == .closed) writeControl(srv, ws, conn, .connection_close, &normal_closure) catch {};
+    if (end == .closed) conn.outbox.send(srv.io, .connection_close, &normal_closure, .queue) catch {};
 
     // Removing the agent fails the requests that wait for its answers.
     removeAgent(srv, conn);
-    srv.conns.detachWriter(srv.io, conn);
     srv.conns.clearSubscriptions(srv.io, conn);
-    requests.close();
+    // Ends the requests that wait for room in the socket.
+    conn.outbox.close(srv.io, if (end == .failed or requests.canceled) .zero else flush_grace);
     requests.finish();
     // A late identify may have registered it again.
     removeAgent(srv, conn);
@@ -321,40 +320,41 @@ fn removeAgent(srv: *WsServer, conn: *Connection) void {
         std.log.warn("agent disconnect notification failed: {s}", .{@errorName(err)});
 }
 
-/// Adapter exposing a `std.http.Server.WebSocket` as a `connections.WriteFn`.
-/// The write mutex that serializes frames is the connection's, taken inside
-/// `Connections.writeFrame`; this adapter just performs the raw send.
+/// The socket of a session as an `outbox.Sink`.
 const FrameWriter = struct {
     ws: *std.http.Server.WebSocket,
     writer: ?*DeadlineWriter,
 
-    fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+    fn write(ctx: *anyopaque, parts: *const [2][]const u8, wait: bool) anyerror!usize {
         const self: *FrameWriter = @ptrCast(@alignCast(ctx));
-        if (self.writer) |writer| writer.beginFrame();
-        try self.ws.writeMessage(bytes, .text);
+        if (self.writer) |writer| return if (wait) writer.writeSome(parts) else writer.writeAvailable(parts);
+        for (parts) |part| try self.ws.output.writeAll(part);
+        try self.ws.output.flush();
+        return parts[0].len + parts[1].len;
+    }
+
+    fn shutdown(ctx: *anyopaque) void {
+        const self: *FrameWriter = @ptrCast(@alignCast(ctx));
+        if (self.writer) |writer| writer.shutdown();
     }
 };
 
 /// RFC 6455 status 1000.
 const normal_closure = [2]u8{ 0x03, 0xe8 };
 
-/// Send a control frame. The write mutex keeps it from splitting a data frame.
-fn writeControl(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection, opcode: std.http.Server.WebSocket.Opcode, data: []const u8) !void {
-    conn.write_mutex.lockUncancelable(srv.io);
-    defer conn.write_mutex.unlock(srv.io);
-    if (srv.writer) |writer| writer.beginFrame();
-    try ws.writeMessage(data, opcode);
-}
-
 /// How long a peer that closed its side may still wait for replies.
 const close_grace: Io.Duration = .fromSeconds(2);
+
+/// How long it may then take to receive what is already queued.
+const flush_grace: Io.Duration = .fromSeconds(1);
 
 /// How a session ended: the peer sent Close, it stopped sending, or the
 /// socket or a frame was bad.
 const End = enum { closed, eof, failed };
 
-/// Read messages until the session ends. This task never waits for a request,
-/// so it sees an emergency stop or a ping whatever the connection is doing.
+/// Read messages until the session ends. This task waits neither for a request
+/// nor for room in the socket, so it sees an emergency stop or a ping whatever
+/// the connection is doing.
 fn readMessages(requests: *Requests, ws: *std.http.Server.WebSocket) End {
     const srv = requests.srv;
     const conn = requests.conn;
@@ -375,16 +375,13 @@ fn readMessages(requests: *Requests, ws: *std.http.Server.WebSocket) End {
             return .failed;
         };
         switch (msg.opcode) {
-            .ping => writeControl(srv, ws, conn, .pong, msg.data) catch |err| {
-                // Go on reading: an emergency stop may have arrived already.
-                std.log.warn("pong write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-                requests.close();
-            },
+            // Go on reading when it fails: an emergency stop may have arrived already.
+            .ping => conn.outbox.send(srv.io, .pong, msg.data, .queue) catch {},
             .text, .binary => {
                 const message = Message.parse(std.heap.smp_allocator, msg.data) catch {
                     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
                     defer arena.deinit();
-                    respond(srv, conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error")) catch requests.close();
+                    respond(srv, conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error"), .queue);
                     continue;
                 };
                 if (srv.extensions) |extensions| consumeResponses(extensions, conn, message.root);
@@ -480,20 +477,15 @@ const Requests = struct {
                 } else |err| std.log.warn("emergency stop in a batch from connection {d} failed: {s}", .{ self.conn.id, @errorName(err) });
             };
         }
-        if (self.free() and isImmediate(self.srv, message.root)) return self.answer(message, false);
-        if (!self.enqueue(message)) self.answer(message, true);
+        // A client that does not take its replies has to wait for more of them.
+        if (self.free() and isImmediate(self.srv, message.root) and !self.conn.outbox.behind(self.srv.io)) return self.answer(message, false, .queue);
+        if (!self.enqueue(message)) self.answer(message, true, .queue);
     }
 
     /// Dispatch `message`, or refuse it, and send the reply.
-    fn answer(self: *Requests, message: *Message, refuse: bool) void {
+    fn answer(self: *Requests, message: *Message, refuse: bool, delivery: Outbox.Delivery) void {
         defer message.destroy();
-        respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{ .stop = message.stop, .refuse = refuse })) catch self.close();
-    }
-
-    /// Shut the socket down, which ends the session's reads and writes.
-    fn close(self: *Requests) void {
-        const writer = self.srv.writer orelse return;
-        writer.stream.shutdown(self.srv.io, .both) catch |err| if (err == error.Canceled) self.srv.io.recancel();
+        respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{ .stop = message.stop, .refuse = refuse }), delivery);
     }
 
     fn startStop(self: *Requests, message: *Message) void {
@@ -511,11 +503,11 @@ const Requests = struct {
         };
         if (reserved) return;
         defer message.destroy();
-        respond(self.srv, self.conn, self.sendStop(message.root, message.arena.allocator())) catch self.close();
+        respond(self.srv, self.conn, self.sendStop(message.root, message.arena.allocator()), .queue);
     }
 
     fn runStop(self: *Requests, message: *Message) void {
-        self.answer(message, false);
+        self.answer(message, false, .wait);
         self.mutex.lockUncancelable(self.srv.io);
         defer self.mutex.unlock(self.srv.io);
         self.stops -= 1;
@@ -631,7 +623,7 @@ const Requests = struct {
         turn.current = &task.turn;
         defer turn.current = null;
         var message: ?*Message = first;
-        while (message) |current| : (message = self.next(&task)) self.answer(current, false);
+        while (message) |current| : (message = self.next(&task)) self.answer(current, false, .wait);
     }
 
     /// The next message, or null when `task` must end: there is none, another
@@ -717,20 +709,11 @@ fn isImmediate(srv: *const WsServer, root: std.json.Value) bool {
     return !srv.dispatcher.methods.contains(method.string);
 }
 
-/// Send a dispatch result; an empty one needs no reply. Goes through the
-/// per-connection write mutex so a notification cannot split the frame.
-/// Failures are logged before they are returned.
-fn respond(srv: *WsServer, conn: *Connection, result: error{OutOfMemory}![]u8) !void {
-    const response = result catch |err| {
-        std.log.warn("request dispatch failed for connection {d}: {s}", .{ conn.id, @errorName(err) });
-        return err;
-    };
-    if (response.len == 0) return;
-    srv.conns.writeFrame(srv.io, conn, response) catch |err| {
-        // The first failed write is logged.
-        if (err != error.ConnectionDead) std.log.warn("response write to connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-        return err;
-    };
+/// Send a dispatch result; an empty one needs no reply. A request without its
+/// reply ends the connection.
+fn respond(srv: *WsServer, conn: *Connection, result: error{OutOfMemory}![]u8, delivery: Outbox.Delivery) void {
+    const response = result catch |err| return conn.outbox.abort(srv.io, err);
+    if (response.len != 0) conn.outbox.send(srv.io, .text, response, delivery) catch {};
 }
 
 fn consumeResponses(extensions: *ExtensionsCtx, conn: *Connection, root: std.json.Value) void {
@@ -912,8 +895,7 @@ const UpgradePeer = struct {
         self.published.set(self.io);
     }
 
-    /// The wait ends early only for a broadcast that did not wait for the
-    /// handshake.
+    /// Returns once the broadcast is over, so the handshake ends after it.
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const self: *UpgradePeer = @alignCast(@fieldParentPtr("output", w));
         const alloc = std.testing.allocator;
@@ -923,7 +905,7 @@ const UpgradePeer = struct {
         if (self.publishes) {
             self.publishes = false;
             self.publisher = self.io.concurrent(publish, .{self}) catch return error.WriteFailed;
-            self.published.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+            self.published.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return error.WriteFailed;
         }
         return w.consume(w.end + Io.Writer.countSplat(data, splat));
     }
@@ -944,6 +926,8 @@ test "a notification published while the 101 is being sent follows it" {
     try acceptUpgrade(&f.srv, &req, "dGhlIHNhbXBsZSBub25jZQ==", conn, &fw);
     peer.publisher.?.await(f.io());
     peer.publisher = null;
+    // Waits for the queued notification.
+    conn.outbox.close(f.io(), .fromSeconds(5));
     try std.testing.expectStringStartsWith(peer.received.items, "HTTP/1.1 101 Switching Protocols\r\n");
     try std.testing.expect(std.mem.find(u8, peer.received.items, "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != null);
     try std.testing.expectStringEndsWith(peer.received.items, "\r\n\r\n\x81\x05after");
@@ -967,7 +951,7 @@ test "fuzz acceptUpgrade: any key gets one 101 and an attached writer" {
             try acceptUpgrade(&f.srv, &req, key[0..key_len], conn, &fw);
             const head = "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: ".len + 28 + "\r\n\r\n".len;
             try std.testing.expectEqual(head, peer.received.items.len);
-            try f.conns.writeFrame(f.io(), conn, "x");
+            try conn.outbox.send(f.io(), .text, "x", .queue);
             try std.testing.expectEqualStrings("\x81\x01x", peer.received.items[head..]);
         }
     }.run, .{});
@@ -1606,7 +1590,7 @@ test "an emergency stop is sent while Klippy has the most requests it may have" 
     }
 }
 
-test "an emergency stop does not wait for a broadcast that a stalled client blocks" {
+test "a stalled client holds up neither Core nor an emergency stop from a button" {
     const t = try StopTest.init();
     defer t.deinit();
     const io = t.ts.io;
@@ -1614,25 +1598,27 @@ test "an emergency stop does not wait for a broadcast that a stalled client bloc
     defer std.testing.allocator.free(id);
     const own_id = t.ts.conns.list.items[0].id;
     const stalled = try ws_client.connect(t.ts, std.testing.allocator);
-    var open = true;
-    defer if (open) stalled.close();
+    defer stalled.close();
     const stalled_id = try stalled.call(std.testing.allocator, websocket_id_method, null);
     defer std.testing.allocator.free(stalled_id);
+    const target = t.ts.conns.list.items[1];
 
-    const Broadcast = struct {
+    const Task = struct {
         ts: *TestServer,
         exclude: u64,
         frame: []const u8,
-        holds_core: Io.Event = .unset,
         done: Io.Event = .unset,
 
-        fn run(self: *@This()) void {
-            self.ts.app.core.lock(self.ts.io);
-            defer self.ts.app.core.unlock(self.ts.io);
-            self.holds_core.set(self.ts.io);
+        /// A broadcast and then a stop, both with Core held like a GPIO button.
+        fn run(self: *@This()) !void {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
-            self.ts.conns.broadcast(self.ts.io, arena.allocator(), .{ .frame = self.frame }, self.exclude) catch {};
+            {
+                self.ts.app.core.lock(self.ts.io);
+                defer self.ts.app.core.unlock(self.ts.io);
+                try self.ts.conns.broadcast(self.ts.io, arena.allocator(), .{ .frame = self.frame }, self.exclude);
+                _ = try printer.handleEmergencyStop(self.ts.app.printer_ctx, .null, arena.allocator());
+            }
             self.done.set(self.ts.io);
         }
     };
@@ -1640,22 +1626,20 @@ test "an emergency stop does not wait for a broadcast that a stalled client bloc
     const frame = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024);
     defer std.testing.allocator.free(frame);
     @memset(frame, ' ');
-    var broadcast: Broadcast = .{ .ts = t.ts, .exclude = own_id, .frame = frame };
-    var task = try io.concurrent(Broadcast.run, .{&broadcast});
-    defer task.await(io);
-    defer if (open) {
-        stalled.close();
-        open = false;
-    };
-    try broadcast.holds_core.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var button: Task = .{ .ts = t.ts, .exclude = own_id, .frame = frame };
+    var task = try io.concurrent(Task.run, .{&button});
+    defer task.await(io) catch {};
+    // Less than the time after which a stalled client is disconnected.
+    try button.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try t.expectReceived(0, "emergency_stop");
+    try std.testing.expect(target.outbox.behind(io));
 
     try t.send(1, jsonrpc.stop_method, "{}");
-    try t.expectReceived(0, "emergency_stop");
+    try t.expectReceived(1, "emergency_stop");
     try t.expectReply(1, "\"result\":\"ok\"");
     const body = try t.ts.postJson(std.testing.allocator, "/printer/emergency_stop", "{}");
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("{\"result\":\"ok\"}", body);
-    try std.testing.expect(!broadcast.done.isSet());
 }
 
 test "scripts sent in quick succession reach Klippy in order" {

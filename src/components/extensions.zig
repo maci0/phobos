@@ -134,7 +134,7 @@ pub const ExtensionsCtx = struct {
         if (conn.need_auth.load(.acquire)) return true;
         const frame = try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = method, .params = params }, .{});
         defer alloc.free(frame);
-        try conns.writeFrame(io, conn, frame);
+        try conn.outbox.send(io, .text, frame, .queue);
         return true;
     }
 
@@ -217,7 +217,7 @@ pub fn handleRequest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     {
         bus.core.unlock(io);
         defer bus.core.lock(io);
-        bus.conns.writeFrame(io, conn, frame) catch return error.AgentDisconnected;
+        conn.outbox.send(io, .text, frame, .queue) catch return error.AgentDisconnected;
         turn.pass();
         waiter.ready.waitTimeout(io, deadline) catch |err| switch (err) {
             error.Timeout => return error.AgentRequestTimedOut,
@@ -345,7 +345,7 @@ test "agent registration and dynamic method ownership survive allocation failure
             try std.testing.expectEqual(@as(usize, 1), (try handleList(&ctx, .null, a)).object.get("agents").?.array.items.len);
             try params.put(a, "agent", .{ .string = "worker" });
             try params.put(a, "method", .{ .string = "unreachable" });
-            conn.dead = true;
+            conn.outbox.dead = true;
             if (handleRequest(&ctx, .{ .object = params }, a)) |_| {
                 return error.ExpectedDisconnectedAgent;
             } else |err| {
@@ -410,8 +410,8 @@ test "fuzz registered agent methods and events preserve owned names and valid fr
             var record: Record = .{};
             conns.attachWriter(io, observer, &record, Record.write);
             conns.attachWriter(io, agent, &record, Record.write);
-            defer conns.detachWriter(io, observer);
-            defer conns.detachWriter(io, agent);
+            defer observer.outbox.close(io, .zero);
+            defer agent.outbox.close(io, .zero);
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const a = arena.allocator();

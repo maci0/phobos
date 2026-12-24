@@ -375,9 +375,9 @@ test "WS agents register, list, emit events, forward Klippy methods and clean up
         defer ts.app.core.unlock(ts.io);
         const target = try ts.conns.pin(ts.io, ts.app.extensions_ctx.agents.get("worker").?);
         defer ts.conns.unpin(ts.io, target);
-        target.write_mutex.lockUncancelable(ts.io);
-        defer target.write_mutex.unlock(ts.io);
-        target.dead = true;
+        target.outbox.mutex.lockUncancelable(ts.io);
+        defer target.outbox.mutex.unlock(ts.io);
+        target.outbox.dead = true;
     }
     const dead_target = try ts.postJson(alloc, "/server/extensions/request", "{\"agent\":\"worker\",\"method\":\"unreachable\"}");
     defer alloc.free(dead_target);

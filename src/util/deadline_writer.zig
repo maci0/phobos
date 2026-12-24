@@ -22,14 +22,23 @@ pub const DeadlineWriter = struct {
         self.deadline = .fromNow(self.io, .{ .raw = self.timeout, .clock = .awake });
     }
 
-    /// Send what the socket takes of `bytes` without waiting, and return the
+    /// Send what the socket takes of `parts` without waiting, and return the
     /// count: 0 when the socket is full. Nothing may be left in the buffer. A
     /// caller that stops inside a frame must finish it before the next one.
-    pub fn writeAvailable(self: *DeadlineWriter, bytes: []const u8) error{WriteFailed}!usize {
+    pub fn writeAvailable(self: *DeadlineWriter, parts: []const []const u8) error{WriteFailed}!usize {
         std.debug.assert(self.interface.end == 0);
-        return socket_deadline.sendAvailable(.{ .socket_handle = self.stream.socket.handle, .data = &.{bytes} }) catch |err| switch (err) {
+        return socket_deadline.sendAvailable(.{ .socket_handle = self.stream.socket.handle, .data = parts }) catch |err| switch (err) {
             error.WouldBlock => 0,
             else => self.fail(),
+        };
+    }
+
+    /// The same, but wait up to `timeout` for the socket to take something.
+    pub fn writeSome(self: *DeadlineWriter, parts: []const []const u8) error{WriteFailed}!usize {
+        std.debug.assert(self.interface.end == 0);
+        return socket_deadline.write(self.io, .{ .socket_handle = self.stream.socket.handle, .data = parts }, .{ .duration = .{ .raw = self.timeout, .clock = .awake } }) catch |err| {
+            defer if (err == error.Canceled) self.io.recancel();
+            return self.fail();
         };
     }
 
@@ -50,12 +59,16 @@ pub const DeadlineWriter = struct {
     }
 
     fn fail(self: *DeadlineWriter) error{WriteFailed} {
-        // Shut down both directions to release the session's blocked reader,
-        // also when the task is being cancelled.
+        self.shutdown();
+        return error.WriteFailed;
+    }
+
+    /// Shut down both directions, which releases a blocked reader or writer,
+    /// also when the task is being cancelled.
+    pub fn shutdown(self: *DeadlineWriter) void {
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
         self.stream.shutdown(self.io, .both) catch {};
-        return error.WriteFailed;
     }
 };
 
@@ -215,7 +228,7 @@ test "writeAvailable takes what fits, returns 0 when full and fails on a closed 
     var frame: [256 * 1024]u8 = undefined;
     for (&frame, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% i / 256);
     var out = DeadlineWriter.init(io, pair.server, &.{});
-    try std.testing.expectEqual(@as(usize, 0), try out.writeAvailable(""));
+    try std.testing.expectEqual(@as(usize, 0), try out.writeAvailable(&.{""}));
     var sent: usize = 0;
     var full = false;
     var read_deadline: SocketDeadline = .{ .base_io = io, .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
@@ -224,7 +237,7 @@ test "writeAvailable takes what fits, returns 0 when full and fails on a closed 
     var got: usize = 0;
     while (got < frame.len) {
         while (sent < frame.len) {
-            const count = try out.writeAvailable(frame[sent..]);
+            const count = try out.writeAvailable(&.{ frame[sent..][0..@min(7, frame.len - sent)], frame[@min(sent + 7, frame.len)..] });
             if (count == 0) {
                 full = true;
                 break;
@@ -238,7 +251,7 @@ test "writeAvailable takes what fits, returns 0 when full and fails on a closed 
     }
     try std.testing.expect(full);
     try pair.server.shutdown(io, .send);
-    try std.testing.expectError(error.WriteFailed, out.writeAvailable("late"));
+    try std.testing.expectError(error.WriteFailed, out.writeAvailable(&.{"late"}));
 }
 
 test "fuzz writeAvailable: counts match the bytes that arrive" {
@@ -251,7 +264,7 @@ test "fuzz writeAvailable: counts match the bytes that arrive" {
             smith.bytesWithHash(&bytes, 0);
             const len = smith.valueRangeAtMostWithHash(u8, 0, bytes.len, 1);
             var out = DeadlineWriter.init(std.testing.io, p.server, &.{});
-            const count = try out.writeAvailable(bytes[0..len]);
+            const count = try out.writeAvailable(&.{ bytes[0 .. len / 2], bytes[len / 2 .. len] });
             var read_deadline: SocketDeadline = .{ .base_io = std.testing.io, .timeout = .{ .deadline = .fromNow(std.testing.io, .{ .raw = .fromSeconds(2), .clock = .awake }) } };
             var reader = p.client.reader(read_deadline.io(), &.{});
             var got: [64]u8 = undefined;

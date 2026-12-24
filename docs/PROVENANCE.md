@@ -3445,3 +3445,35 @@ release. The uv pin moved from 0.13.15 to 0.14.0 in
 `CONTRIBUTING.md` and `docs/THREAT_MODEL.md`. The four archive checksums in
 `scripts/setup-ci-uv.sh` come from the release's `.sha256` assets. `uv.lock` is
 unchanged. Verified with `scripts/check.sh` on uv 0.14.0.
+
+## 2026-12-24: a client that does not read delays nobody
+
+Requested by the owner, who asked to close the open item "Stops behind a slow client".
+
+Broadcasts wrote to every WebSocket client while they held Core. A client that stopped
+reading could hold up whatever needs Core, such as an emergency stop from a GPIO button
+or PanelDue, until the write limit of 5 s. Each client now has a queue
+(`src/server/outbox.zig`). A broadcast writes what the socket takes at once and queues
+the rest, which a task sends while frames wait. The queue is limited to 256 KiB per
+client, and to 1 MiB over all clients with 32 KiB kept for each. A client that exceeds
+its limit or takes nothing for 5 s is disconnected.
+
+Measured on an x86-64 virtual machine with the published v0.12.0 binary and a
+ReleaseFast build of this change, one run each: a fake Klippy sent a 30 kB status ten
+times per second to a subscribed client that never read, while another client sent
+requests for 30 s. The longest answer took 4,992 ms with v0.12.0 and 0.6 ms with the
+change. Peak RSS was 6,896 KiB and 6,964 KiB.
+
+A test in `src/transport/ws.zig` sends 32 MiB to a client that does not read and calls
+the emergency stop with Core held, as a button does. Both must finish within 3 s, and
+the stop must reach Klippy. No printer, button or serial panel was used.
+
+Repeated runs found two faults in the new tests, none in the queue. One test expected
+the queue's memory to be freed as soon as the client had the last frame, which can be a
+moment earlier. It now waits for the queue to end. With a 50 ms delay added after each
+queued write, the old test failed and the new one passed. Another test slept with the
+queue locked, so the reply it waited for could take many seconds to get in.
+
+Four alternating runs against v0.12.0 with clients that do read showed no difference
+beyond the run-to-run range in request latency, CPU time or wakeups. The medians for RSS
+were 5,934 and 5,916 KiB idle, 6,962 and 6,858 KiB loaded.

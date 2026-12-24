@@ -23,10 +23,8 @@
 //!
 //! Fan-out ordering: every emission is serialized through the shared `Core`
 //! lock, so concurrent emitters produce one deterministic total order (FIFO),
-//! matching Moonraker's single event-loop parity. Within an emission frames are
-//! delivered to each connection under that connection's own write mutex (see
-//! `Connections.writeFrame`), so a notification can never interleave with a
-//! JSON-RPC response on the same socket.
+//! matching Moonraker's single event-loop parity. All frames of a connection,
+//! replies included, go through its `outbox.Outbox`, so they never interleave.
 //!
 //! Subscription gating: `notify_status_update` is delivered only to connections
 //! subscribed to one of its objects (Moonraker masks unsubscribed uids); every
@@ -34,11 +32,10 @@
 //! filters a complete update by each client's object and field subscriptions.
 //!
 //! Backpressure / slow clients: Moonraker queues messages per connection
-//! without bound and never blocks its loop. Here fan-out writes straight to
-//! the socket under the Core lock. Each complete frame uses one absolute
-//! `deadline_writer.write_timeout` budget for socket writes. A failed or
-//! timed-out write flags the connection `dead` (later writes are skipped) and
-//! shuts the socket down, which ends its serve loop. No message queue is kept.
+//! without bound and never blocks its loop. Here fan-out runs under the Core
+//! lock and never waits either: a frame the socket does not take at once goes to
+//! the connection's bounded queue (`outbox.zig`), and a client that stays behind
+//! is disconnected.
 
 const std = @import("std");
 const Io = std.Io;
@@ -343,7 +340,7 @@ test "emit skips a dead connection without stalling others" {
     defer arena.deinit();
     try bus.emit(io, names.klippy_ready, try paramsArray(arena.allocator(), "x"));
 
-    try std.testing.expect(dead.dead);
+    try std.testing.expect(dead.outbox.dead);
     try std.testing.expectEqual(@as(usize, 1), rl.frames.items.len);
 }
 

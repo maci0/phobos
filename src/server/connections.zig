@@ -13,6 +13,8 @@ const std = @import("std");
 const Io = std.Io;
 const Core = @import("core.zig").Core;
 const jv = @import("../json/value.zig");
+const outbox = @import("outbox.zig");
+const Outbox = outbox.Outbox;
 
 pub const max_subscription_objects = 1024;
 pub const max_subscription_name_len = 256;
@@ -34,11 +36,7 @@ pub const ClientData = struct {
     url: []const u8 = "",
 };
 
-/// Type-erased frame writer bound to a live transport (a
-/// `std.http.Server.WebSocket`). `ctx` is the transport handle; `bytes` is one
-/// complete text frame to emit. Returning an error signals the connection is
-/// dead (write failed / socket closed). Defined here so `Connections` need not
-/// import the transport layer (avoids an import cycle).
+/// Receives the payload of each frame in tests, see `attachWriter`.
 pub const WriteFn = *const fn (ctx: *anyopaque, bytes: []const u8) anyerror!void;
 
 /// One active WebSocket connection.
@@ -59,32 +57,16 @@ pub const Connection = struct {
     need_auth: std.atomic.Value(bool) = .init(false),
     /// Client address, borrowed from the transport for the session.
     remote_ip: ?[]const u8 = null,
-    /// Per-connection write mutex. EVERY write to this connection's WebSocket,
-    /// JSON-RPC responses from the read loop AND notifications from the emitter,
-    /// must be held while writing, so frames never interleave. Reads are
-    /// unaffected (std.http WS uses separate input/output buffers).
-    write_mutex: Io.Mutex = .init,
-    /// Live transport handle + writer, installed by the serve loop while the
-    /// session is active and cleared on exit. `null` => not yet attached (or
-    /// already torn down); writes are dropped.
-    write_ctx: ?*anyopaque = null,
-    write_fn: ?WriteFn = null,
-    /// Set once a write to this connection has failed; later writes are
-    /// skipped. The transport writer shuts the socket down on failure, which
-    /// ends the serve loop. Guarded by `write_mutex`.
-    dead: bool = false,
+    /// Every frame to the client goes through it.
+    outbox: Outbox,
     /// Status subscriptions: object names map to null (all fields) or a field
     /// array. Empty means unsubscribed. Keys and values use Connections.alloc
     /// and are guarded by the registry mutex.
     subs: std.json.ObjectMap = .empty,
-    /// In-flight broadcast references. Guarded by the registry mutex. `broadcast`
-    /// increments this while it writes to the connection with the registry lock
-    /// released; `remove` defers the actual free until it returns to 0. Lets the
-    /// fan-out drop the registry lock during (possibly blocking) socket writes
-    /// without a use-after-free against a concurrent disconnect.
+    /// `pin` calls without `unpin`. Guarded by the registry mutex.
     refs: u32 = 0,
     /// Set by `remove` when a connection is unlinked while `refs > 0`; the last
-    /// `broadcast` to release its ref performs the deferred free.
+    /// `unpin` frees it.
     pending_free: bool = false,
 };
 
@@ -110,6 +92,8 @@ pub const Connections = struct {
     bridges: std.DoublyLinkedList = .{},
     /// Request tasks of all connections, not counting one for each connection.
     extra_tasks: std.atomic.Value(u32) = .init(0),
+
+    outboxes: outbox.Shared,
 
     /// Memory of the requests that all connections have pending.
     request_bytes: std.atomic.Value(usize) = .init(0),
@@ -139,7 +123,7 @@ pub const Connections = struct {
     }
 
     pub fn init(alloc: std.mem.Allocator, core: *Core) Connections {
-        return .{ .alloc = alloc, .core = core };
+        return .{ .alloc = alloc, .core = core, .outboxes = .{ .alloc = alloc } };
     }
 
     pub fn deinit(self: *Connections, io: Io) void {
@@ -150,6 +134,7 @@ pub const Connections = struct {
     }
 
     fn freeConn(self: *Connections, c: *Connection) void {
+        c.outbox.deinit();
         self.alloc.free(c.client.name);
         self.alloc.free(c.client.version);
         self.alloc.free(c.client.type);
@@ -159,55 +144,25 @@ pub const Connections = struct {
         self.alloc.destroy(c);
     }
 
-    /// Attach the live transport writer to a connection for the duration of its
-    /// session. Held under the connection's own write mutex so an in-flight
-    /// notification observes a consistent (ctx, fn) pair.
-    pub fn attachWriter(_: *Connections, io: Io, conn: *Connection, ctx: *anyopaque, write_fn: WriteFn) void {
-        conn.write_mutex.lockUncancelable(io);
-        defer conn.write_mutex.unlock(io);
-        conn.write_ctx = ctx;
-        conn.write_fn = write_fn;
+    /// For tests: hand the payload of each frame to `write_fn` instead of a socket.
+    pub fn attachWriter(_: *Connections, io: Io, conn: *Connection, ctx: *anyopaque, comptime write_fn: WriteFn) void {
+        conn.outbox.attach(io, .{
+            .context = ctx,
+            .write = struct {
+                fn whole(context: *anyopaque, parts: *const [2][]const u8, _: bool) anyerror!usize {
+                    try write_fn(context, parts[1]);
+                    return parts[0].len + parts[1].len;
+                }
+            }.whole,
+            .shutdown = struct {
+                fn none(_: *anyopaque) void {}
+            }.none,
+        });
     }
 
-    /// Detach the transport writer (session ending). Subsequent `writeFrame`
-    /// calls become no-ops.
-    pub fn detachWriter(_: *Connections, io: Io, conn: *Connection) void {
-        conn.write_mutex.lockUncancelable(io);
-        defer conn.write_mutex.unlock(io);
-        conn.write_ctx = null;
-        conn.write_fn = null;
-    }
-
-    /// Write one complete frame to a connection, holding its per-connection write
-    /// mutex so responses and notifications never interleave. On write failure
-    /// the connection is flagged `dead` and the error is returned. A no-op (no
-    /// error) when no writer is attached. Thread-safe; never blocks reads.
-    pub fn writeFrame(_: *Connections, io: Io, conn: *Connection, bytes: []const u8) !void {
-        conn.write_mutex.lockUncancelable(io);
-        defer conn.write_mutex.unlock(io);
-        if (conn.dead) return error.ConnectionDead;
-        const wfn = conn.write_fn orelse return;
-        const ctx = conn.write_ctx orelse return;
-        // A cancelled frame ends the connection, and a cancelled broadcast
-        // would end every connection. The writer's deadline bounds the wait.
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
-        wfn(ctx, bytes) catch |err| {
-            conn.dead = true;
-            return err;
-        };
-    }
-
-    /// Send `message` to every authenticated connection but `exclude` WITHOUT
-    /// holding the registry mutex during the (possibly blocking) socket writes,
-    /// so one slow client cannot stall connection add/remove server-wide.
-    ///
-    /// Safety: under the registry mutex we select the target connections, build
-    /// their frames and bump each target's `refs` (so a concurrent `remove`
-    /// defers the free). We release the mutex, write to each target, then
-    /// re-take the mutex to drop the refs and perform any deferred free.
-    /// `alloc` is the caller's per-broadcast arena.
-    /// Allocation failure returns `error.OutOfMemory` before any frame is written.
+    /// Send `message` to every authenticated connection but `exclude`, without
+    /// waiting for any client. `alloc` is the caller's per-broadcast arena.
+    /// Allocation failure returns `error.OutOfMemory` before any frame is sent.
     pub fn broadcast(self: *Connections, io: Io, alloc: std.mem.Allocator, message: Message, exclude: ?u64) error{OutOfMemory}!void {
         const Target = struct { conn: *Connection, frame: []const u8 };
         var targets: std.ArrayList(Target) = .empty;
@@ -215,60 +170,31 @@ pub const Connections = struct {
         const StatusGroup = struct { selected: std.json.ObjectMap, frame: []const u8 };
         var status_groups: std.ArrayList(StatusGroup) = .empty;
 
-        // Phase 1: select + pin (refs) under the registry mutex.
-        {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            try targets.ensureTotalCapacity(alloc, self.list.items.len);
-            // `remove` cannot run while the mutex is held, so no free is pending.
-            errdefer for (targets.items) |target| {
-                target.conn.refs -= 1;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try targets.ensureTotalCapacity(alloc, self.list.items.len);
+        for (self.list.items) |conn| {
+            if (exclude == conn.id) continue;
+            if (conn.need_auth.load(.acquire)) continue;
+            const frame = switch (message) {
+                .frame => |frame| frame,
+                .status => |s| frame: {
+                    const selected = (try filterStatus(alloc, conn.subs, s.objects, false)).object;
+                    if (selected.count() == 0) continue;
+                    for (status_groups.items) |group| if (sameSelection(group.selected, selected)) break :frame group.frame;
+                    const frame = try std.json.Stringify.valueAlloc(alloc, .{
+                        .jsonrpc = "2.0",
+                        .method = @import("notify.zig").names.status_update,
+                        .params = .{ jv.StringifyValue{ .value = .{ .object = selected } }, jv.StringifyValue{ .value = s.eventtime } },
+                    }, .{});
+                    try status_groups.append(alloc, .{ .selected = selected, .frame = frame });
+                    break :frame frame;
+                },
             };
-            for (self.list.items) |conn| {
-                if (exclude == conn.id) continue;
-                if (conn.need_auth.load(.acquire)) continue;
-                const frame = switch (message) {
-                    .frame => |frame| frame,
-                    .status => |s| frame: {
-                        const selected = (try filterStatus(alloc, conn.subs, s.objects, false)).object;
-                        if (selected.count() == 0) continue;
-                        for (status_groups.items) |group| if (sameSelection(group.selected, selected)) break :frame group.frame;
-                        const frame = try std.json.Stringify.valueAlloc(alloc, .{
-                            .jsonrpc = "2.0",
-                            .method = @import("notify.zig").names.status_update,
-                            .params = .{ jv.StringifyValue{ .value = .{ .object = selected } }, jv.StringifyValue{ .value = s.eventtime } },
-                        }, .{});
-                        try status_groups.append(alloc, .{ .selected = selected, .frame = frame });
-                        break :frame frame;
-                    },
-                };
-                conn.refs += 1;
-                targets.appendAssumeCapacity(.{ .conn = conn, .frame = frame });
-            }
+            targets.appendAssumeCapacity(.{ .conn = conn, .frame = frame });
         }
-
-        // Phase 2: write outside the lock. A pinned (refs>0) connection cannot be
-        // freed by `remove`, so this is safe even if the client disconnects mid-write.
-        for (targets.items) |target| {
-            self.writeFrame(io, target.conn, target.frame) catch |err| {
-                // `writeFrame` already flagged the connection dead; for a first
-                // failure (not an already-dead skip) record which client and why,
-                // otherwise a dead/slow client silently drops every notification.
-                if (err != error.ConnectionDead)
-                    std.log.warn("broadcast write to websocket client {d} failed: {s}", .{ target.conn.id, @errorName(err) });
-            };
-        }
-
-        // Phase 3: release refs; perform any free deferred by `remove`.
-        {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            for (targets.items) |target| {
-                const conn = target.conn;
-                conn.refs -= 1;
-                if (conn.refs == 0 and conn.pending_free) self.freeConn(conn);
-            }
-        }
+        // A lost client is logged once by its outbox.
+        for (targets.items) |target| target.conn.outbox.send(io, .text, target.frame, .queue) catch {};
     }
 
     /// Replace one connection's complete subscription. Invalid input or an
@@ -336,7 +262,7 @@ pub const Connections = struct {
         const id = self.core.nextSeq();
         const c = try self.alloc.create(Connection);
         errdefer self.alloc.destroy(c);
-        c.* = .{ .id = id, .need_auth = .init(need_auth) };
+        c.* = .{ .id = id, .need_auth = .init(need_auth), .outbox = .{ .shared = &self.outboxes, .id = id } };
 
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -352,8 +278,6 @@ pub const Connections = struct {
         for (self.list.items, 0..) |c, i| {
             if (c == conn) {
                 _ = self.list.swapRemove(i);
-                // If a broadcast currently holds a ref, defer the free to it;
-                // otherwise free now. Either way the connection is unlinked.
                 if (c.refs == 0) self.freeConn(c) else c.pending_free = true;
                 return;
             }
@@ -383,7 +307,7 @@ pub const Connections = struct {
         return false;
     }
 
-    /// Keep a live connection allocated across a socket write outside Core.
+    /// Keep a live connection allocated without the registry mutex.
     pub fn pin(self: *Connections, io: Io, id: u64) !*Connection {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -643,7 +567,7 @@ test "broadcast skips unauthenticated connections until identify authenticates" 
     var writer = RecordWriter{ .alloc = alloc };
     defer writer.deinit();
     conns.attachWriter(io, conn, &writer, RecordWriter.write);
-    defer conns.detachWriter(io, conn);
+    defer conn.outbox.close(io, .zero);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     try conns.broadcast(io, arena.allocator(), .{ .frame = "private output" }, null);
@@ -924,73 +848,11 @@ const RecordWriter = struct {
     }
 };
 
-test "writeFrame routes bytes through the attached writer in order" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var core = Core.init();
-    var conns = Connections.init(std.testing.allocator, &core);
-    defer conns.deinit(io);
-
-    const c = try conns.add(io, false);
-    var rec = RecordWriter{ .alloc = std.testing.allocator };
-    defer rec.deinit();
-    conns.attachWriter(io, c, &rec, RecordWriter.write);
-
-    try conns.writeFrame(io, c, "one");
-    try conns.writeFrame(io, c, "two");
-
-    try std.testing.expectEqual(@as(usize, 2), rec.frames.items.len);
-    try std.testing.expectEqualStrings("one", rec.frames.items[0]);
-    try std.testing.expectEqualStrings("two", rec.frames.items[1]);
-}
-
-test "writeFrame is a no-op with no writer attached" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var core = Core.init();
-    var conns = Connections.init(std.testing.allocator, &core);
-    defer conns.deinit(io);
-
-    const c = try conns.add(io, false);
-    // No attachWriter: must not error, must not crash.
-    try conns.writeFrame(io, c, "ignored");
-    try std.testing.expect(!c.dead);
-}
-
-test "writeFrame flags the connection dead on write failure" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var core = Core.init();
-    var conns = Connections.init(std.testing.allocator, &core);
-    defer conns.deinit(io);
-
-    const c = try conns.add(io, false);
-    var rec = RecordWriter{ .alloc = std.testing.allocator, .fail = true };
-    defer rec.deinit();
-    conns.attachWriter(io, c, &rec, RecordWriter.write);
-
-    try std.testing.expectError(error.WriteFailed, conns.writeFrame(io, c, "x"));
-    try std.testing.expect(c.dead);
-    // Once dead, further writes short-circuit with ConnectionDead.
-    try std.testing.expectError(error.ConnectionDead, conns.writeFrame(io, c, "y"));
-}
-
 test "a cancelled broadcast still reaches every connection" {
     const io = std.testing.io;
-    // Fails like `DeadlineWriter`, which leaves its task cancelled.
     const Writer = struct {
         frames: usize = 0,
         fn write(ctx: *anyopaque, _: []const u8) anyerror!void {
-            std.testing.io.checkCancel() catch |err| {
-                std.testing.io.recancel();
-                return err;
-            };
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.frames += 1;
         }
@@ -1015,65 +877,28 @@ test "a cancelled broadcast still reaches every connection" {
     // The task keeps its cancellation for its own next step.
     try std.testing.expect(emitting.cancel(io));
     for (writers) |writer| try std.testing.expectEqual(@as(usize, 1), writer.frames);
-    for (conns.list.items) |conn| try std.testing.expect(!conn.dead);
+    for (conns.list.items) |conn| try std.testing.expect(!conn.outbox.dead);
 }
 
-test "broadcast: connection removed during its own write is freed via deferred ref" {
-    // Regression for the refcounted fan-out: broadcast drops the registry lock
-    // during writes; a write callback that disconnects its own connection must
-    // not UAF and must be freed exactly once (testing.allocator enforces both).
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
+test "a connection removed while it is pinned is freed by the last unpin" {
+    const io = std.testing.io;
     var core = Core.init();
     var conns = Connections.init(std.testing.allocator, &core);
     defer conns.deinit(io);
-
-    const c = try conns.add(io, false);
-    const Remover = struct {
-        conns: *Connections,
-        conn: *Connection,
-        io: Io,
-        called: bool = false,
-        fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
-            _ = bytes;
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.called = true;
-            self.conns.remove(self.io, self.conn); // disconnect mid-broadcast
-        }
-    };
-    var rem = Remover{ .conns = &conns, .conn = c, .io = io };
-    conns.attachWriter(io, c, &rem, Remover.write);
-
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    try conns.broadcast(io, arena.allocator(), .{ .frame = "frame" }, null);
-
-    try std.testing.expect(rem.called);
-    try std.testing.expectEqual(@as(usize, 0), conns.count(io));
-}
-
-test "detachWriter stops further delivery" {
-    var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-
-    var core = Core.init();
-    var conns = Connections.init(std.testing.allocator, &core);
-    defer conns.deinit(io);
-
-    const c = try conns.add(io, false);
-    var rec = RecordWriter{ .alloc = std.testing.allocator };
+    const conn = try conns.add(io, false);
+    var rec: RecordWriter = .{ .alloc = std.testing.allocator };
     defer rec.deinit();
-    conns.attachWriter(io, c, &rec, RecordWriter.write);
-    try conns.writeFrame(io, c, "before");
-    conns.detachWriter(io, c);
-    try conns.writeFrame(io, c, "after"); // dropped
-    try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
+    conns.attachWriter(io, conn, &rec, RecordWriter.write);
+    for (0..2) |_| try std.testing.expectEqual(conn, try conns.pin(io, conn.id));
+    conns.remove(io, conn);
+    try std.testing.expectEqual(0, conns.count(io));
+    conns.unpin(io, conn);
+    try conn.outbox.send(io, .text, "still valid", .queue);
+    try std.testing.expectEqual(1, rec.frames.items.len);
+    conns.unpin(io, conn);
 }
 
-test "broadcast reports allocation failure, writes nothing and releases every pin" {
+test "broadcast reports allocation failure, and sends nothing" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     var core = Core.init();
@@ -1084,11 +909,10 @@ test "broadcast reports allocation failure, writes nothing and releases every pi
     const a = arena.allocator();
     var recs: [2]RecordWriter = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
     defer for (&recs) |*rec| rec.deinit();
-    var pinned: [2]*Connection = undefined;
-    for (&pinned, &recs) |*conn, *rec| {
-        conn.* = try conns.add(io, false);
-        conns.attachWriter(io, conn.*, rec, RecordWriter.write);
-        try conns.replaceSubscriptions(io, conn.*, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":null}", .{}));
+    for (&recs) |*rec| {
+        const conn = try conns.add(io, false);
+        conns.attachWriter(io, conn, rec, RecordWriter.write);
+        try conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":null}", .{}));
     }
     const status = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":{\"position\":[1,2,3]}}", .{});
     // Fail each allocation in turn (target list, then each target's filter and
@@ -1097,23 +921,13 @@ test "broadcast reports allocation failure, writes nothing and releases every pi
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
         conns.broadcast(io, failing.allocator(), .{ .status = .{ .objects = status, .eventtime = .{ .integer = 10 } } }, null) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
-            for (pinned, recs) |conn, rec| {
-                try std.testing.expectEqual(@as(u32, 0), conn.refs);
-                try std.testing.expectEqual(@as(usize, 0), rec.frames.items.len);
-            }
+            for (recs) |rec| try std.testing.expectEqual(@as(usize, 0), rec.frames.items.len);
             continue;
         };
         break fail_index;
     } else return error.BroadcastNeverSucceeded;
     try std.testing.expect(failures >= 3);
-    for (pinned, recs) |conn, rec| {
-        try std.testing.expectEqual(@as(u32, 0), conn.refs);
-        try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
-    }
-    for (pinned) |conn| {
-        conns.detachWriter(io, conn);
-        conns.remove(io, conn);
-    }
+    for (recs) |rec| try std.testing.expectEqual(@as(usize, 1), rec.frames.items.len);
 }
 
 test "subscription replacement filters fields and removes stale aggregate names" {
@@ -1150,7 +964,7 @@ test "subscription replacement filters fields and removes stale aggregate names"
     try std.testing.expect(aggregate.contains("extruder"));
     try std.testing.expectError(error.InvalidParams, conns.replaceSubscriptions(io, conn, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"toolhead\":[1]}", .{})));
     try std.testing.expect(conn.subs.contains("extruder"));
-    conns.detachWriter(io, conn);
+    conn.outbox.close(io, .zero);
     conns.remove(io, conn);
     aggregate = .empty;
     try conns.appendSubscriptionObjects(io, a, &aggregate);
@@ -1288,47 +1102,6 @@ test "fuzz subscription replacement and status filtering keep only requested fie
                 const args = actual.object.get("params").?.array.items;
                 try std.testing.expectEqual(@as(i64, 42), args[1].integer);
                 try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(a, expected, .{}), try std.json.Stringify.valueAlloc(a, args[0], .{}));
-            }
-        }
-    }.run, .{});
-}
-
-test "fuzz_writeframe: random frames delivered in order, never crash" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var ctl: [64]u8 = undefined;
-            smith.bytesWithHash(&ctl, 0);
-
-            var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-            defer threaded.deinit();
-            const io = threaded.io();
-
-            var core = Core.init();
-            var conns = Connections.init(std.heap.smp_allocator, &core);
-            defer conns.deinit(io);
-
-            const c = try conns.add(io, false);
-            var rec = RecordWriter{ .alloc = std.heap.smp_allocator };
-            defer rec.deinit();
-            conns.attachWriter(io, c, &rec, RecordWriter.write);
-
-            var expected: usize = 0;
-            for (ctl, 0..) |b, i| {
-                var buf: [8]u8 = undefined;
-                const msg = std.mem.print(&buf, "f{d}", .{i}) catch continue;
-                if (b & 0x80 != 0) {
-                    conns.detachWriter(io, c);
-                    conns.attachWriter(io, c, &rec, RecordWriter.write);
-                }
-                try conns.writeFrame(io, c, msg);
-                expected += 1;
-            }
-            try std.testing.expectEqual(expected, rec.frames.items.len);
-            // Order preserved: each frame index strictly increases.
-            for (rec.frames.items, 0..) |f, i| {
-                var buf: [8]u8 = undefined;
-                const want = std.mem.print(&buf, "f{d}", .{i}) catch unreachable;
-                try std.testing.expectEqualStrings(want, f);
             }
         }
     }.run, .{});

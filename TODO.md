@@ -109,10 +109,6 @@ code and fixture coverage, not a new physical-printer conformance run.
 
 ## Open work
 
-- **Stops behind a slow client.** A broadcast holds Core while it writes to each
-  client, so a client that stops reading delays an emergency stop from a GPIO button
-  or PanelDue until the write deadline. Planned: a non-blocking send with a small
-  queue per client.
 - A move between filesystems deletes its source with Core held. The time for a folder
   of thousands of files has not been measured.
 - Differences left as they are: an expired JWT or an untrusted proxy gets 401 on
