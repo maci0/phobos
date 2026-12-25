@@ -887,6 +887,8 @@ const RootWalker = struct {
     alloc: std.mem.Allocator,
     base: Resolved,
     mode: Mode,
+    /// Paths that are neither returned nor entered, as for `FileCtx.excludes`.
+    excludes: []const []const u8 = &.{},
     stack: std.ArrayList(Frame) = .empty,
     visited: std.StringHashMapUnmanaged(void) = .empty,
     directories: usize = 1,
@@ -971,6 +973,13 @@ const RootWalker = struct {
         self.visited.deinit(self.alloc);
     }
 
+    /// Whether a link leads into an excluded directory.
+    fn excluded(self: *const RootWalker, canonical: []const u8) bool {
+        const root = self.stack.items[0].canonical;
+        if (!std.mem.startsWith(u8, canonical, root) or canonical.len <= root.len or canonical[root.len] != std.Io.Dir.path.sep) return false;
+        return pathExcluded(self.excludes, self.base.root.name, canonical[root.len + 1 ..]);
+    }
+
     /// Entry storage remains valid until the next call or deinit.
     fn next(self: *RootWalker, io: std.Io) !?Entry {
         if (self.last_path) |path| self.alloc.free(path);
@@ -993,6 +1002,10 @@ const RootWalker = struct {
             if (self.mode == .list and std.mem.eql(u8, entry.name, ".git")) continue;
             const path = try std.Io.Dir.path.join(self.alloc, &.{ top.prefix, entry.name });
             errdefer self.alloc.free(path);
+            if (pathExcluded(self.excludes, self.base.root.name, path)) {
+                self.alloc.free(path);
+                continue;
+            }
             const parent_dir = top.dir;
             // DT_UNKNOWN: ask the filesystem without following a link.
             var kind = if (entry.kind != .unknown) entry.kind else if (parent_dir.statFile(io, entry.name, .{ .follow_symlinks = false })) |st| st.kind else |_| .unknown;
@@ -1020,7 +1033,7 @@ const RootWalker = struct {
                     const canonical = try self.alloc.dupe(u8, canonical_buf[0..try dir.realPath(io, &canonical_buf)]);
                     errdefer self.alloc.free(canonical);
                     if (self.mode == .list) {
-                        if (self.visited.contains(canonical)) {
+                        if (self.visited.contains(canonical) or self.excluded(canonical)) {
                             self.alloc.free(canonical);
                             dir.close(io);
                             break :enter;
@@ -1256,12 +1269,12 @@ fn listRoot(ctx: *const FileCtx, io: std.Io, alloc: std.mem.Allocator, root: Roo
         else => return err,
     };
     defer walker.deinit(io);
+    walker.excludes = ctx.excludes;
     const gcodes_only = std.mem.eql(u8, root.name, "gcodes");
     while (try walker.next(io)) |entry| {
         if (entry.kind == .directory) continue;
         // get_file_list lists only gcode extensions in the gcodes root.
         if (gcodes_only and !isGcodeExt(entry.basename)) continue;
-        if (pathExcluded(ctx.excludes, root.name, entry.path)) continue;
         const rel = try alloc.dupe(u8, entry.path);
         const stat = try entryStat(io, alloc, entry.dir, entry.basename, entry.kind, .{ .root = root, .rel = rel, .abs = "" }) orelse continue;
         if (stat.kind != .file) continue;
@@ -4796,6 +4809,30 @@ test "handleZip creates a readable archive with selected root paths" {
     try entry.extractTo(&reader, &output);
     try testing.expectEqualStrings("G1 X0\n", output.buffered());
     try testing.expectEqual(null, try iter.next());
+}
+
+test "a listing does not enter excluded directories, also through a link" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tr = try TestRoots.init(a);
+    defer tr.deinit();
+    for ([_][]const u8{ "gcodes/cube.gcode", "gcodes/sub/part.gcode", "gcodes/.mod/system.gcode", "gcodes/.mod/deep/er/system.gcode", "gcodes/.modern/new.gcode" }) |path| try tr.writeFile(path, "G28");
+    try tr.tmp.dir.symLink(tr.io, ".mod/deep", "gcodes/link", .{ .is_directory = true });
+    var c = tr.ctx();
+    var excludes = [_][]const u8{"gcodes/.mod"};
+    c.excludes = &excludes;
+    const root = c.findRoot("gcodes").?;
+    const listed = try listRoot(&c, tr.io, a, root);
+    const expected = [_][]const u8{ ".modern/new.gcode", "cube.gcode", "sub/part.gcode" };
+    try testing.expectEqual(expected.len, listed.array.items.len);
+    for (expected, listed.array.items) |path, item| try testing.expectEqualStrings(path, item.object.get("path").?.string);
+    var walker = try RootWalker.init(tr.io, a, .{ .root = root, .rel = "", .abs = root.path }, .list);
+    defer walker.deinit(tr.io);
+    walker.excludes = &excludes;
+    while (try walker.next(tr.io)) |_| {}
+    // The root, `.modern` and `sub`.
+    try testing.expectEqual(@as(usize, 3), walker.directories);
 }
 
 test "handleZip directories are shallow, excluded paths are omitted and aliases deduplicate" {
