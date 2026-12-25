@@ -12,6 +12,7 @@
 const std = @import("std");
 const http = std.http;
 const Io = std.Io;
+const host_mod = @import("../util/host.zig");
 
 /// Request headers that advertise only the identity encoding.
 pub const identity_headers: http.Client.Request.Headers = .{ .accept_encoding = .{ .override = "identity" } };
@@ -22,6 +23,23 @@ pub const identity_only = blk: {
     accepted[@backingInt(http.ContentEncoding.identity)] = true;
     break :blk accepted;
 };
+
+/// `Client.request` that also accepts an IPv6 literal host in an http URL. The
+/// client refuses the brackets as a host name, but can connect to the address.
+/// An https URL with such a host still fails with `InvalidHostName`.
+pub fn openRequest(client: *http.Client, method: http.Method, uri: std.Uri, options: http.Client.RequestOptions) !http.Client.Request {
+    var opened = options;
+    if (opened.connection == null and http.Client.Protocol.fromUri(uri) == .plain) {
+        var buf: [Io.net.HostName.max_len]u8 = undefined;
+        const host = (uri.host orelse return error.UriMissingHost).toRaw(&buf) catch return error.NameTooLong;
+        const address = host_mod.unbracket(host);
+        if (address.len != host.len) {
+            _ = Io.net.IpAddress.parseIp6(address, 0) catch return error.InvalidHostName;
+            opened.connection = try client.connectTcp(.{ .bytes = address }, uri.port orelse 80, .plain);
+        }
+    }
+    return client.request(method, uri, opened);
+}
 
 /// GitHub rate-limit headers from one response. Fields stay null when the
 /// header was absent or did not parse as a decimal integer.
@@ -164,7 +182,7 @@ pub fn requestToWriterRate(client: *http.Client, method: http.Method, url: []con
     // the 3xx status is returned and the headers never reach a new origin.
     // Header-less requests (release downloads) keep auto-redirects.
     const follow_redirects = payload == null and headers.len == 0;
-    var req = try client.request(method, try std.Uri.parse(url), .{
+    var req = try openRequest(client, method, try std.Uri.parse(url), .{
         .headers = identity_headers,
         .extra_headers = headers,
         .keep_alive = false,
@@ -281,7 +299,10 @@ const EtagServer = struct {
     etag: []const u8 = "\"v1\"",
 
     fn bind(io: Io) !EtagServer {
-        var ip = try net.IpAddress.parseIp4("127.0.0.1", 0);
+        return bindTo(io, try net.IpAddress.parseIp4("127.0.0.1", 0));
+    }
+    fn bindTo(io: Io, address: net.IpAddress) !EtagServer {
+        var ip = address;
         return .{ .io = io, .server = try ip.listen(io, .{ .reuse_address = true }) };
     }
     fn port(self: *const EtagServer) u16 {
@@ -462,6 +483,52 @@ test "requestToWriter streams a bounded response through the native request API"
     try done.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expectEqual(http.Status.ok, try fetching.await(aio));
     try testing.expectEqualStrings("hello", writer.buffered());
+}
+
+test "requestToWriter reaches an IPv6 literal host" {
+    const Task = struct {
+        fn run(client: *http.Client, url: []const u8, writer: *Io.Writer, done: *Io.Event) !http.Status {
+            defer done.set(client.io);
+            return requestToWriter(client, .GET, url, null, &.{}, writer);
+        }
+    };
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const aio = threaded.io();
+    var server = EtagServer.bindTo(aio, try net.IpAddress.parseIp6("::1", 0)) catch |err| switch (err) {
+        // A host without IPv6.
+        error.AddressUnavailable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    defer server.deinit();
+    var serving = try aio.concurrent(EtagServer.serveOne, .{&server});
+    defer serving.cancel(aio);
+    var url_buf: [96]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://[::1]:{d}/?action=snapshot", .{server.port()});
+    var buffer: [16]u8 = undefined;
+    var writer = Io.Writer.fixed(&buffer);
+    var client: http.Client = .{ .allocator = std.heap.smp_allocator, .io = aio };
+    defer client.deinit();
+    var done: Io.Event = .unset;
+    var fetching = try aio.concurrent(Task.run, .{ &client, url, &writer, &done });
+    defer _ = fetching.cancel(aio) catch {};
+    try done.waitTimeout(aio, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expectEqual(http.Status.ok, try fetching.await(aio));
+    try testing.expectEqualStrings("hello", writer.buffered());
+}
+
+test "fuzz openRequest refuses bracketed hosts that are not IPv6 addresses" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            // No generated letter is a hex digit, so no address can result.
+            var host = "[xxxxxxxx]".*;
+            for (host[1 .. host.len - 1]) |*ch| ch.* = 'g' + smith.value(u8) % 20;
+            var client: http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+            defer client.deinit();
+            const uri: std.Uri = .{ .scheme = "http", .host = .{ .raw = &host } };
+            try testing.expectError(error.InvalidHostName, openRequest(&client, .GET, uri, .{}));
+        }
+    }.run, .{});
 }
 
 test "requestToWriter sends caller headers and does not follow redirects with them" {

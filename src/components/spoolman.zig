@@ -990,7 +990,7 @@ fn proxyRoundTrip(
     // host this proxy may contact. A 3xx from it (compromised or
     // misconfigured upstream) must not rebind the request to a loopback
     // or metadata address and read it back through the caller.
-    var req = try client.request(method, try std.Uri.parse(url), .{
+    var req = try http_get.openRequest(&client, method, try std.Uri.parse(url), .{
         .headers = headers,
         .keep_alive = false,
         .redirect_behavior = .unhandled,
