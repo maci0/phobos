@@ -246,6 +246,12 @@ standard documented set (`vendor/moonraker/docs/external_api/printer.md`) includ
 (`RESERVED_ENDPOINTS` are skipped so Moonraker's own `/printer/print/*` and
 `/printer/restart` overrides take precedence.)
 
+> **phobos:** the endpoints above are always registered. The others that Klipper
+> names in `list_endpoints`, such as `bed_mesh/dump_mesh`, are added when it
+> connects and answer 503 while it is gone, as in Moonraker. At most 128 are kept
+> (`ExtraEndpoints` in `src/components/printer.zig`). They are not in
+> `api/api_surface.json`.
+
 ---
 
 ## 3. Per-component detail
@@ -315,6 +321,9 @@ lives in those docs; this section captures the load-bearing parameters per metho
 - `server.history.list`: GET. Params: `limit`, `start`, `since`, `before`, `order`.
 - `server.history.totals`: GET. Returns aggregate job totals.
 - `server.history.reset_totals`: POST. Resets totals; returns previous totals.
+- A job's `user` is who started the print, uploaded it with `print`, or queued it.
+  It is `No User` for a print that Klipper started itself, and in phobos also for a
+  job queued before a restart, because Moonraker's queue does not survive one.
 
 > **phobos:** the SQLite backend reads an existing Moonraker DB's dedicated
 > `job_history` / `job_totals` tables and merges them with its KV records.

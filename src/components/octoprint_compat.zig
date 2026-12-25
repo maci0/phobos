@@ -28,13 +28,13 @@ const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
 const registry = @import("../server/registry.zig");
+const authorization = @import("authorization.zig");
+const build_options = @import("build_options");
 
 const Registry = registry.Registry;
 
 /// OctoPrint version Moonraker reports (octoprint_compat.py OCTO_VERSION).
 const octo_version = "1.5.0";
-/// Phobos's reported software version, used in the version "text" field.
-const software_version = "1.5.0";
 
 pub const OctoPrintCtx = struct {
     server_info: ?*@import("../server/methods.zig").ServerInfo = null,
@@ -122,7 +122,7 @@ pub fn handleVersion(_: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator)
     var o: std.json.ObjectMap = .empty;
     try o.put(alloc, "server", .{ .string = octo_version });
     try o.put(alloc, "api", .{ .string = "0.1" });
-    try o.put(alloc, "text", .{ .string = "OctoPrint (Moonraker " ++ software_version ++ ")" });
+    try o.put(alloc, "text", .{ .string = "OctoPrint (Moonraker " ++ build_options.moonraker_version ++ ")" });
     return .{ .object = o };
 }
 
@@ -294,7 +294,7 @@ pub fn handleSelectFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const files = ctx.files orelse return error.FileDoesNotExist;
     if (!files.fileExists("gcodes", filename)) return error.FileDoesNotExist;
     const available = ctx.connectionState() == .ready and ctx.print_state != .printing and ctx.print_state != .paused;
-    const result = try files.startOrQueue(filename, available, alloc, false);
+    const result = try files.startOrQueue(filename, available, alloc, false, authorization.currentUser(params));
     if (!result.started and !result.queued) return error.Conflict;
     return .null;
 }
@@ -349,7 +349,7 @@ test "handleVersion returns server/api/text" {
     const r = try handleVersion(@ptrCast(&ctx), .null, arena.allocator());
     try testing.expectEqualStrings("1.5.0", r.object.get("server").?.string);
     try testing.expectEqualStrings("0.1", r.object.get("api").?.string);
-    try testing.expect(r.object.get("text") != null);
+    try testing.expectEqualStrings("OctoPrint (Moonraker " ++ build_options.moonraker_version ++ ")", r.object.get("text").?.string);
 }
 
 test "handleServer: klippy not ready → safemode settings" {

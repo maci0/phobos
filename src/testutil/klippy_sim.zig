@@ -5,8 +5,8 @@
 //! \x03-delimited JSON-RPC 2.0 protocol that the real Klippy uses.  The
 //! simulator answers the bridge handshake (`info` polls, `objects/subscribe`,
 //! `objects/list` without `pause_resume`, `objects/query`,
-//! `gcode/subscribe_output`), then answers gcode, print and query requests with
-//! fixed results. It never pushes unsolicited status.
+//! `list_endpoints`, `gcode/subscribe_output`), then answers gcode, print and
+//! query requests and its own endpoint `sim/echo` with fixed results. It never pushes unsolicited status.
 //!
 //! Usage:
 //!   var sim = try KlippySim.init(alloc, ".zig-cache/tmp/<sub_path>/klippy.sock");
@@ -260,6 +260,8 @@ pub const KlippySim = struct {
                 "\"result\":{\"eventtime\":1.0,\"status\":{\"heaters\":{\"available_sensors\":[],\"available_monitors\":[]}}}"
             else if (std.mem.eql(u8, request.method, "objects/list"))
                 "\"result\":{\"objects\":[\"webhooks\",\"display_status\",\"virtual_sdcard\"]}"
+            else if (std.mem.eql(u8, request.method, "list_endpoints"))
+                "\"result\":{\"endpoints\":[\"emergency_stop\",\"gcode/script\",\"register_remote_method\",\"sim/echo\"]}"
             else if (std.mem.eql(u8, request.method, "gcode/subscribe_output")) gcode: {
                 gcode_done = true;
                 break :gcode "\"result\":{}";
@@ -301,6 +303,8 @@ pub const KlippySim = struct {
                     "\"result\":{\"eventtime\":2,\"status\":{\"sim_changing\":{\"value\":2}}}"
                 else
                     "\"result\":{\"eventtime\":1,\"status\":{}}"
+            else if (std.mem.eql(u8, request.method, "sim/echo"))
+                "\"result\":{\"echo\":true}"
             else if (std.mem.eql(u8, request.method, "objects/query") and request.params.objects == null)
                 "\"error\":{\"error\":\"WebRequestError\",\"message\":\"Missing Argument [objects]\"}"
             else if (std.mem.eql(u8, request.method, "objects/query") or std.mem.eql(u8, request.method, "register_remote_method"))

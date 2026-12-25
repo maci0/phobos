@@ -757,7 +757,6 @@ pub const App = struct {
             .store = db_ctx.store,
             .bus = bus,
             .io = null,
-            .job_user = "No User",
             .gpa = alloc,
         };
 
@@ -975,6 +974,8 @@ pub const App = struct {
         // can proxy requests through the Unix-domain socket bridge.
         printer_ctx.klippy = klippy_ctx;
         printer_ctx.job_state = job_state_ctx;
+        klippy_ctx.on_endpoints = printer_component.addEndpoints;
+        klippy_ctx.on_endpoints_ctx = printer_ctx;
 
         // Wire Klippy dispatch into the job queue so it can start/pause prints.
         job_queue_ctx.setKlippyDispatch(@ptrCast(klippy_ctx), &jobQueueKlippyDispatch);
@@ -983,6 +984,13 @@ pub const App = struct {
         job_queue_ctx.file_check_ctx = file_ctx;
         job_queue_ctx.printing_check = JobStateCtx.isActiveErased;
         job_queue_ctx.printing_ctx = job_state_ctx;
+        job_queue_ctx.on_started = struct {
+            fn started(ctx: *anyopaque, user: ?[]const u8) void {
+                const history: *HistoryCtx = @ptrCast(@alignCast(ctx));
+                history.setJobUser(user);
+            }
+        }.started;
+        job_queue_ctx.on_started_ctx = history_ctx;
         server_misc_ctx.printing_check = JobStateCtx.isActiveErased;
         server_misc_ctx.printing_ctx = job_state_ctx;
         server_misc_ctx.update_busy = &update_ctx.busy;

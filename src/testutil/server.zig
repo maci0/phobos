@@ -1138,6 +1138,9 @@ test "failed requests give Moonraker's status, code and reason" {
     defer arena.deinit();
     const a = arena.allocator();
     alloc.free(try ts.uploadFile(alloc, "gcodes", null, "part.gcode", "G28\n"));
+    // Some of the methods are not served over HTTP.
+    const client = try @import("ws_client.zig").connect(ts, alloc);
+    defer client.close();
     const Case = struct { []const u8, []const u8, i64, []const u8 };
     for ([_]Case{
         .{ "access.login", "{\"username\":\"u\",\"password\":\"p\",\"source\":\"x\"}", 400, "Invalid 'source': x" },
@@ -1172,8 +1175,7 @@ test "failed requests give Moonraker's status, code and reason" {
         .{ "machine.update.client", "{\"name\":\"none\"}", -32601, "Updater none not available" },
         .{ "machine.update.refresh", "{\"name\":\"none\"}", 400, "No updater registered for 'none'" },
     }) |case| {
-        const request = try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s},\"id\":1}}", .{ case[0], case[1] });
-        const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.postJson(a, "/server/jsonrpc", request), .{});
+        const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, case[0], case[1]), .{});
         const failure = (reply.object.get("error") orelse return error.TestUnexpectedResult).object;
         std.testing.expectEqualStrings(case[3], failure.get("message").?.string) catch |err| {
             std.debug.print("{s} {s}\n", .{ case[0], case[1] });
@@ -2846,6 +2848,63 @@ test "printer: a second start of an extracted 3MF is not sent to Klipper" {
     defer repeat_parsed.deinit();
     try std.testing.expect(repeat_parsed.value.object.get("error") == null);
     try std.testing.expectEqualStrings("ok", repeat_parsed.value.object.get("result").?.string);
+}
+
+test "printer: an endpoint that only Klipper knows answers over HTTP and JSON-RPC" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    const missing = try ts.get(alloc, "/printer/sim/echo");
+    defer alloc.free(missing);
+    try std.testing.expect(std.mem.find(u8, missing, "404") != null);
+    try ts.startKlippyBridge();
+    const rpc =
+        \\{"jsonrpc":"2.0","method":"printer.sim.echo","params":{"a":1},"id":1}
+    ;
+    const replies = [_][]u8{ try ts.get(alloc, "/printer/sim/echo?a=1"), try ts.postJson(alloc, "/printer/sim/echo", "{}"), try ts.postJson(alloc, "/server/jsonrpc", rpc) };
+    defer for (replies) |reply| alloc.free(reply);
+    for (replies) |reply| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, reply, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("result").?.object.get("echo").?.bool);
+    }
+    // The route stays when Klipper goes, as in Moonraker.
+    ts.app.klippy_ctx.stop(ts.io);
+    const gone = try ts.get(alloc, "/printer/sim/echo");
+    defer alloc.free(gone);
+    try std.testing.expect(std.mem.find(u8, gone, "Klippy Host not connected") != null);
+}
+
+test "printer: history records who started a print, by request, upload and queue" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const Start = enum { request, upload, select, nobody };
+    for (std.enums.values(Start)) |start| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const name = @tagName(start);
+        const reply = switch (start) {
+            .request => try ts.postJson(a, "/printer/print/start", "{\"filename\":\"request.gcode\"}"),
+            .upload => try ts.postJson(a, "/server/files/upload", "--upload\r\nContent-Disposition: form-data; name=\"print\"\r\n\r\ntrue\r\n--upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload.gcode\"\r\n\r\nG1 X5\n\r\n--upload--\r\n"),
+            .select => blk: {
+                a.free(try ts.uploadFile(a, "gcodes", null, "select.gcode", "G28\n"));
+                break :blk try ts.postJson(a, "/api/files/moonraker/gcodes/select.gcode", "{\"command\":\"select\",\"print\":true}");
+            },
+            .nobody => "",
+        };
+        try std.testing.expect(std.mem.find(u8, reply, "error") == null);
+        for ([_][]const u8{ "printing", "complete" }) |state| {
+            const stats = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.print("{{\"state\":\"{s}\",\"filename\":\"{s}.gcode\"}}", .{ state, name }), .{});
+            ts.app.core.run(ts.io, @import("../components/job_state.zig").JobStateCtx.statusUpdate, .{ ts.app.job_state_ctx, stats });
+        }
+        const list = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.get(a, "/server/history/list?limit=1"), .{});
+        const job = list.object.get("result").?.object.get("jobs").?.array.items[0].object;
+        try std.testing.expectEqualStrings(try a.print("{s}.gcode", .{name}), job.get("filename").?.string);
+        try std.testing.expectEqualStrings(if (start == .nobody) "No User" else "_TRUSTED_USER_", job.get("user").?.string);
+    }
 }
 
 test "printer: with Klippy sim, print.start returns success" {

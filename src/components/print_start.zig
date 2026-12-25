@@ -12,8 +12,9 @@ const KlippyCtx = @import("klippy_connection.zig").KlippyCtx;
 const PrintConfig = @import("print_config.zig").PrintConfig;
 
 /// Profile-selected print macro with a leading slash stripped and quotes escaped.
+/// `user` started it, for the history; null when not known.
 /// Core held; the Klippy request releases it while waiting.
-pub fn startPrint(k: *KlippyCtx, client: std.json.Value, filename: []const u8, alloc: std.mem.Allocator, config: PrintConfig) anyerror!std.json.Value {
+pub fn startPrint(k: *KlippyCtx, client: std.json.Value, user: ?[]const u8, filename: []const u8, alloc: std.mem.Allocator, config: PrintConfig) anyerror!std.json.Value {
     if (!k.isConnected()) return error.KlippyDisconnected;
     if (filename.len == 0) return error.InvalidParams;
     // The upload and a following printer.print.start both arrive here. The
@@ -25,6 +26,7 @@ pub fn startPrint(k: *KlippyCtx, client: std.json.Value, filename: []const u8, a
     try params_obj.put(alloc, "script", .{ .string = script });
     const result = try k.requestFor(client, k.bus.core, "gcode/script", .{ .object = params_obj }, alloc);
     k.notePrint(filename);
+    if (k.history) |history| history.setJobUser(user);
     return result;
 }
 
@@ -40,7 +42,7 @@ test "fuzz startPrint: disconnected Klippy rejects any filename" {
             var bus = @import("../server/notify.zig").NotifyBus.init(&core, &conns);
             var ctx = try KlippyCtx.init(alloc, &bus);
             defer ctx.deinit();
-            _ = startPrint(&ctx, .null, buf[0..64], alloc, .{}) catch |err| {
+            _ = startPrint(&ctx, .null, null, buf[0..64], alloc, .{}) catch |err| {
                 try std.testing.expect(err == error.KlippyDisconnected or err == error.InvalidParams);
             };
         }

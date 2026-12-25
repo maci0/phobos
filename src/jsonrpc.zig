@@ -549,16 +549,19 @@ fn paramStr(params: std.json.Value, key: []const u8) []const u8 {
     };
 }
 
-/// True for methods whose handler reads the caller's identity: access.*, and
-/// those that only the privileged principals may call. A handler that gates on
-/// the identity must be listed here, because it trusts a call without one as
-/// internal. Both transports use this list (HTTP through `registry.Route`).
+/// True for methods whose handler reads the caller's identity: access.*, those
+/// that only the privileged principals may call, and those that start or queue a
+/// print, for the user in its history. A handler that gates on the identity must
+/// be listed here, because it trusts a call without one as internal. Both
+/// transports use this list (HTTP through `registry.Route`).
 pub fn takesIdentity(method: []const u8) bool {
     if (std.mem.startsWith(u8, method, "access.") or std.mem.startsWith(u8, method, "debug.database.")) return true;
     for ([_][]const u8{
-        "server.database.post_backup", "server.database.delete_backup",
-        "server.database.restore",     "server.database.compact",
-        "machine.sudo.info",           "machine.sudo.password",
+        "server.database.post_backup",               "server.database.delete_backup",
+        "server.database.restore",                   "server.database.compact",
+        "machine.sudo.info",                         "machine.sudo.password",
+        "printer.print.start",                       "server.job_queue.post_job",
+        "api.files.moonraker.(?P<relative_path>.+)",
     }) |name| if (std.mem.eql(u8, method, name)) return true;
     return false;
 }
@@ -609,11 +612,26 @@ pub fn requestParams(
 pub const Dispatcher = struct {
     alloc: std.mem.Allocator,
     methods: std.StringHashMap(Entry),
+    /// Finds methods that become known while the server runs.
+    fallback: ?Fallback = null,
     /// Serialized-core handle. Set by App after init so `handle` can acquire Core
     /// per-method (read-only methods skip it). Null in bare unit tests → handlers
     /// run unlocked (single-threaded, no concurrency to serialize).
     core: ?*Core = null,
     io: ?std.Io = null,
+
+    pub const Fallback = struct {
+        ctx: *anyopaque,
+        /// Called without locks, from any task.
+        find: *const fn (*anyopaque, method: []const u8) ?Entry,
+    };
+
+    /// The entry of `method`. A registered one hides that of the fallback.
+    pub fn find(self: *const Dispatcher, method: []const u8) ?Entry {
+        if (self.methods.get(method)) |entry| return entry;
+        const fallback = self.fallback orelse return null;
+        return fallback.find(fallback.ctx, method);
+    }
 
     pub fn init(alloc: std.mem.Allocator) Dispatcher {
         return .{
@@ -725,7 +743,7 @@ pub const Dispatcher = struct {
         if (method_field != .string) return try invalidRequest(alloc, caller, id, "method is not a string");
         const method = method_field.string;
 
-        const entry = self.methods.get(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
+        const entry = self.find(method) orelse return try jv.errorResponse(alloc, id, -32601, "Method not found");
         if (std.mem.findScalar(TransportType, entry.transports, caller.transport) == null) {
             const msg = try handler_alloc.print("Method not found for transport {t}", .{caller.transport});
             return try jv.errorResponse(alloc, id, -32601, msg);

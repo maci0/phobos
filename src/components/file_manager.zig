@@ -650,8 +650,9 @@ pub const FileCtx = struct {
     }
 
     /// Upload and OctoPrint select share Moonraker's start-or-queue behavior.
+    /// `user` asked for it, for the history; null when not known.
     /// Call under Core; Klippy request releases Core while awaiting its reply.
-    pub fn startOrQueue(self: *const FileCtx, filename: []const u8, can_start: bool, alloc: std.mem.Allocator, dedupe_upload: bool) !PrintResult {
+    pub fn startOrQueue(self: *const FileCtx, filename: []const u8, can_start: bool, alloc: std.mem.Allocator, dedupe_upload: bool, user: ?[]const u8) !PrintResult {
         var ready = false;
         if (self.server_info) |info| {
             const io = self.io orelse info.io;
@@ -661,7 +662,7 @@ pub const FileCtx = struct {
         }
         const active = if (self.job_state) |state| state.isActive() else false;
         if (can_start and ready and !active) if (self.klippy) |klippy| {
-            if (print_start.startPrint(klippy, .null, filename, alloc, self.print_config)) |_| {
+            if (print_start.startPrint(klippy, .null, user, filename, alloc, self.print_config)) |_| {
                 return .{ .started = true };
             } else |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
@@ -686,6 +687,7 @@ pub const FileCtx = struct {
             try filenames.append(.{ .string = filename });
             var params: std.json.ObjectMap = .empty;
             try params.put(alloc, "filenames", .{ .array = filenames });
+            if (user) |name| try params.put(alloc, jsonrpc.current_user_key, .{ .string = name });
             if (dedupe_upload) {
                 var job_ids: std.json.Array = .init(alloc);
                 const job_id = try alloc.print("upload:{s}", .{filename});
@@ -2333,14 +2335,15 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
 ///   { "item": {path, root, size, modified, permissions},
 ///     "action": "create_file" }
 /// plus "print_started" and "print_queued" for G-code in the gcodes root.
-pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, start_print: bool) !std.json.Value {
+/// `user` sent the file, for the history of its print; null when not known.
+pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, start_print: bool, user: ?[]const u8) !std.json.Value {
     const io = try ctx.requireIo();
     const info = try buildNotifyInfo(io, alloc, "create_file", resolved.root, resolved.rel, resolved.abs, null);
     // A move may have taken the file away since it was published.
     const present = ctx.fileExists(resolved.root.name, resolved.rel);
     if (present) emitFilelistChanged(ctx, io, alloc, info);
     const printable = std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel);
-    const printing = if (start_print and present and printable) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
+    const printing = if (start_print and present and printable) try ctx.startOrQueue(resolved.rel, true, alloc, true, user) else FileCtx.PrintResult{};
 
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "item", info.object.get("item").?);
@@ -3542,9 +3545,9 @@ test "startOrQueue: retried upload queues the file only once" {
 
     // Printer busy: first upload queues. A retry (lost response) must not
     // enqueue a second copy that would print again after the first.
-    const first = try c.startOrQueue("a.gcode", false, a, true);
+    const first = try c.startOrQueue("a.gcode", false, a, true, null);
     try testing.expect(first.queued);
-    const second = try c.startOrQueue("a.gcode", false, a, true);
+    const second = try c.startOrQueue("a.gcode", false, a, true, null);
     try testing.expect(second.queued);
     try testing.expectEqual(@as(usize, 1), queue.jobs.items.len);
 
@@ -3554,18 +3557,18 @@ test "startOrQueue: retried upload queues the file only once" {
     defer js.deinit();
     js.initialize(try objParams(a, "{\"state\":\"printing\",\"filename\":\"a.gcode\"}"));
     c.job_state = &js;
-    const third = try c.startOrQueue("a.gcode", false, a, true);
+    const third = try c.startOrQueue("a.gcode", false, a, true, null);
     try testing.expect(third.queued);
     try testing.expectEqual(@as(usize, 1), queue.jobs.items.len);
     // A different file still queues behind the active print.
-    const other = try c.startOrQueue("b.gcode", false, a, true);
+    const other = try c.startOrQueue("b.gcode", false, a, true, null);
     try testing.expect(other.queued);
     try testing.expectEqual(@as(usize, 2), queue.jobs.items.len);
 
     // Once the job has left the queue, a new upload of the file queues again.
     _ = try job_queue_component.handleDeleteJob(&queue, try objParams(a, "{\"job_ids\":[\"upload:b.gcode\"]}"), a);
     try testing.expectEqual(@as(usize, 1), queue.jobs.items.len);
-    try testing.expect((try c.startOrQueue("b.gcode", false, a, true)).queued);
+    try testing.expect((try c.startOrQueue("b.gcode", false, a, true, null)).queued);
     try testing.expectEqual(@as(usize, 2), queue.jobs.items.len);
     try testing.expectEqualStrings("b.gcode", queue.jobs.items[1].filename);
 }
@@ -4113,7 +4116,7 @@ test "handleMetadata: names the last job that printed this version of the file" 
     defer c.deinit();
     var mem = @import("../testutil/mem_store.zig").MemStore.init(a);
     defer mem.deinit();
-    const history: HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = undefined, .io = null, .job_user = "" };
+    const history: HistoryCtx = .{ .clock_io = testing.io, .store = mem.dataStore(), .bus = undefined, .io = null };
     c.history = &history;
 
     const params = try objParams(a, "{\"filename\":\"c.gcode\"}");
@@ -4159,7 +4162,7 @@ test "a directory listing reads the stored metadata records once and keeps only 
     for ([_]@import("../store/datastore.zig").DataStore{ files.dataStore(), sqlite.dataStore() }) |store| {
         try store.insertItems(a, "gcode_metadata", records);
         var scratch = testing.FailingAllocator.init(testing.allocator, .{});
-        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .job_user = "", .gpa = scratch.allocator() };
+        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .gpa = scratch.allocator() };
         ctx.history = &history;
         var kept = testing.FailingAllocator.init(testing.allocator, .{});
         var response = std.heap.ArenaAllocator.init(kept.allocator());
@@ -4191,7 +4194,7 @@ test "stored metadata records follow moved files and go with deleted ones" {
         var sqlite = try SqliteStore.open(tr.io, ":memory:");
         defer sqlite.deinit();
         const store = if (file_backend) files.dataStore() else sqlite.dataStore();
-        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .job_user = "", .gpa = testing.allocator };
+        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .gpa = testing.allocator };
         var core: @import("../server/core.zig").Core = .{};
         var conns = @import("../server/connections.zig").Connections.init(testing.allocator, &core);
         defer conns.deinit(tr.io);
@@ -4262,7 +4265,7 @@ test "stored metadata records of files that a move could not remove stay" {
         var sqlite = try SqliteStore.open(tr.io, ":memory:");
         defer sqlite.deinit();
         const store = sqlite.dataStore();
-        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .job_user = "", .gpa = testing.allocator };
+        const history: HistoryCtx = .{ .clock_io = testing.io, .store = store, .bus = undefined, .io = null, .gpa = testing.allocator };
         var ctx = tr.ctx();
         defer ctx.deinit();
         ctx.io = .{ .userdata = testing.io.userdata, .vtable = &vtable };

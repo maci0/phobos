@@ -36,6 +36,7 @@
 const std = @import("std");
 const webreq = @import("../json/params.zig");
 const error_text = @import("../util/error_text.zig");
+const authorization = @import("authorization.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
 const registry = @import("../server/registry.zig");
@@ -128,6 +129,9 @@ pub const JobQueueCtx = struct {
     /// Enqueue completed, jobs mutex released; caller still holds Core.
     on_queued: ?*const fn (*anyopaque) void = null,
     on_queued_ctx: ?*anyopaque = null,
+    /// Klippy accepted a job that `user` queued. Called under Core.
+    on_started: ?*const fn (ctx: *anyopaque, user: ?[]const u8) void = null,
+    on_started_ctx: ?*anyopaque = null,
 
     fn fileExists(self: *const JobQueueCtx, filename: []const u8) bool {
         const f = self.file_check orelse return true; // no checker → don't block
@@ -327,7 +331,7 @@ pub const JobQueueCtx = struct {
             if (!std.mem.eql(u8, self.queue_state, "loading")) return error.QueueStateChanged;
             if (self.isPrinting()) return error.PrinterBusy;
             const j = self.jobs.items[0];
-            break :blk .{ .filename = try a.dupe(u8, j.filename), .job_id = try a.dupe(u8, j.job_id), .time_added = j.time_added };
+            break :blk .{ .filename = try a.dupe(u8, j.filename), .job_id = try a.dupe(u8, j.job_id), .time_added = j.time_added, .user = if (j.user) |user| try a.dupe(u8, user) else null };
         };
 
         const transition = self.transition_gcode orelse "";
@@ -348,6 +352,7 @@ pub const JobQueueCtx = struct {
         }
         emitQueueChanged(self, a, "state_changed", false);
         const sent = self.runScript(a, script);
+        if (sent) |_| self.noteStarted(front.user) else |_| {}
         // The queue must be stored without the job even if a caller joins now.
         const protection = self.clock_io.swapCancelProtection(.blocked);
         defer _ = self.clock_io.swapCancelProtection(protection);
@@ -382,6 +387,15 @@ pub const JobQueueCtx = struct {
         }
         self.saveToStore(a);
         emitQueueChanged(self, a, "job_loaded", true);
+    }
+
+    /// Report who queued the started job. Whoever holds Core may be joining this
+    /// worker, so a canceled one leaves the job without a user.
+    fn noteStarted(self: *JobQueueCtx, user: ?[]const u8) void {
+        const callback = self.on_started orelse return;
+        self.bus.core.lockCancelable(self.clock_io) catch return self.clock_io.recancel();
+        defer self.bus.core.unlock(self.clock_io);
+        callback(self.on_started_ctx.?, user);
     }
 
     fn runScript(self: *JobQueueCtx, a: std.mem.Allocator, script: []const u8) !void {
@@ -539,8 +553,11 @@ pub const QueuedJob = struct {
     filename: []u8,
     job_id: []u8,
     time_added: f64,
+    /// Who queued it, for the history. Not stored: a restart forgets it.
+    user: ?[]u8 = null,
 
     fn deinit(self: *QueuedJob, alloc: std.mem.Allocator) void {
+        if (self.user) |user| alloc.free(user);
         alloc.free(self.filename);
         alloc.free(self.job_id);
     }
@@ -635,6 +652,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // this an empty POST silently enqueues nothing and returns 200.
     const files = try webreq.requiredList(alloc, params, "filenames");
     const reset = ((try webreq.optional(bool, params, "reset")) orelse false);
+    const user = authorization.currentUser(params);
     // Optional client idempotency keys, one per filename. A retry after a
     // lost response re-sends the same keys; without this it enqueues (and
     // eventually prints) a second copy. Absent keys keep Moonraker behavior.
@@ -695,7 +713,9 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
             const job_id = if (client_ids) |ids| try c.gpa.dupe(u8, ids[i]) else try genJobId(c.clock_io, c.gpa, c.job_seq.fetchAdd(1, .monotonic));
             errdefer c.gpa.free(job_id);
             const filename = try c.gpa.dupe(u8, file);
-            pending.appendAssumeCapacity(.{ .filename = filename, .job_id = job_id, .time_added = nowSecs(c.clock_io) });
+            errdefer c.gpa.free(filename);
+            const owned_user = if (user) |name| try c.gpa.dupe(u8, name) else null;
+            pending.appendAssumeCapacity(.{ .filename = filename, .job_id = job_id, .time_added = nowSecs(c.clock_io), .user = owned_user });
         }
 
         try c.jobs.ensureTotalCapacity(c.gpa, retained + pending.items.len);
@@ -2115,6 +2135,60 @@ test "dispatchNextJob: builds correct gcode and calls dispatcher" {
     try testing.expectEqualStrings("gcode/script", cap.method);
     try testing.expect(cap.has_params);
     try testing.expectEqual(@as(usize, 0), ctx.jobs.items.len);
+}
+
+test "a started job reports who queued it, one whose print macro failed does not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Fixture = struct {
+        fail: bool = false,
+        users: [3]?[]const u8 = @splat("unset"),
+        started: usize = 0,
+        buffer: [16]u8 = undefined,
+
+        fn send(raw: *anyopaque, _: []const u8, _: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return if (self.fail) error.KlippyRequestFailed else .null;
+        }
+        fn note(raw: *anyopaque, user: ?[]const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.users[self.started] = if (user) |name| copy: {
+                @memcpy(self.buffer[0..name.len], name);
+                break :copy self.buffer[0..name.len];
+            } else null;
+            self.started += 1;
+        }
+    };
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    var core = @import("../server/core.zig").Core.init();
+    var conns = @import("../server/connections.zig").Connections.init(testing.allocator, &core);
+    defer conns.deinit(testing.io);
+    var bus = NotifyBus.init(&core, &conns);
+    var ctx = try JobQueueCtx.init(testing.allocator, testing.io, mem.dataStore(), &bus);
+    defer ctx.deinit();
+    var fixture: Fixture = .{ .fail = true };
+    ctx.setKlippyDispatch(&fixture, Fixture.send);
+    ctx.on_started = Fixture.note;
+    ctx.on_started_ctx = &fixture;
+    for ([_][]const u8{ "{\"filenames\":[\"a.gcode\"],\"_current_user\":\"alice\"}", "{\"filenames\":[\"b.gcode\"]}" }) |raw| {
+        const params = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        const reply = try handlePostJob(&ctx, params, a);
+        // The user is not part of Moonraker's queue entries.
+        for (reply.object.get("queued_jobs").?.array.items) |job| try testing.expect(!job.object.contains("user"));
+    }
+    ctx.queue_state = "loading";
+    ctx.dispatchNextJob(false);
+    try testing.expectEqual(@as(usize, 0), fixture.started);
+    fixture.fail = false;
+    ctx.queue_state = "loading";
+    ctx.dispatchNextJob(false);
+    try testing.expectEqualStrings("alice", fixture.users[0].?);
+    ctx.queue_state = "loading";
+    ctx.dispatchNextJob(false);
+    try testing.expectEqual(@as(?[]const u8, null), fixture.users[1]);
+    try testing.expectEqual(@as(usize, 2), fixture.started);
 }
 
 test "dispatchNextJob: start_print strips a leading slash and escapes quotes" {

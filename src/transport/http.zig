@@ -716,7 +716,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
                 const outcome = authenticate(srv, .HTTP, creds, alloc, true);
                 if (outcome == .unauthorized) return refuseRequest(io, &req, alloc, headers, .unauthorized, "Unauthorized", target, creds, started_ns);
                 if (is_octo_upload and !srv.octoprint_upload) return refuseRequest(io, &req, alloc, headers, .not_found, "Not Found", target, creds, started_ns);
-                const reply = handleUploadStreaming(srv, fctx, &req, alloc, creds, if (is_octo_upload) "api/files/local" else "server/files") catch |err|
+                const reply = handleUploadStreaming(srv, fctx, &req, alloc, creds, if (outcome == .user) outcome.user else null, if (is_octo_upload) "api/files/local" else "server/files") catch |err|
                     return std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
                 // The body may hold unread bytes past the closing boundary or
                 // the point of failure, so the connection cannot be reused.
@@ -1807,6 +1807,8 @@ fn handleUploadStreaming(
     req: *std.http.Server.Request,
     alloc: std.mem.Allocator,
     creds: HttpCreds,
+    /// The sender, for the history of the print; null when not known.
+    user: ?[]const u8,
     /// Path below which the `Location` header names the file.
     location_prefix: []const u8,
 ) !Response {
@@ -1973,7 +1975,7 @@ fn handleUploadStreaming(
         fctx.promptUpload(alloc, "close", filename, "");
     }
     // notify_filelist_changed + result build run under Core (emitLocked assumes it).
-    const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested }) catch |err| {
+    const result = srv.core.run(io, file_manager.buildUploadResult, .{ fctx, alloc, res, print_requested, user }) catch |err| {
         std.log.warn("upload '{s}' post-write failed: {s}", .{ filename, @errorName(err) });
         return errorResponse(alloc, .internal_server_error, "Write error");
     };

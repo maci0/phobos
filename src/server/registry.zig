@@ -118,6 +118,14 @@ pub const Registry = struct {
     /// `routes.items` (stable across ArrayList reallocation, unlike pointers).
     /// Keys are the comptime-literal `def.path` strings: stable, no dup needed.
     path_index: std.StringHashMapUnmanaged(VerbSlots) = .empty,
+    /// Finds routes that become known while the server runs.
+    fallback: ?Fallback = null,
+
+    pub const Fallback = struct {
+        ctx: *anyopaque,
+        /// Called without locks, from any task. The route must stay valid.
+        find: *const fn (*anyopaque, RequestType, path: []const u8) ?*const Route,
+    };
 
     const VerbSlots = std.EnumArray(RequestType, ?u32);
 
@@ -220,9 +228,12 @@ pub const Registry = struct {
     }
 
     /// Look up a route by (verb, path). Returns null when no match. O(1) via the
-    /// path index.
+    /// path index. A registered path hides that of the fallback for every verb.
     pub fn lookup(self: *Registry, method: RequestType, path: []const u8) ?*const Route {
-        const slots = self.path_index.get(path) orelse return null;
+        const slots = self.path_index.get(path) orelse {
+            const fallback = self.fallback orelse return null;
+            return fallback.find(fallback.ctx, method, path);
+        };
         return &self.routes.items[slots.get(method) orelse return null];
     }
 };
@@ -340,6 +351,9 @@ test "HTTP routes take the caller's identity exactly when their JSON-RPC methods
         .{ "/server/database/backup", true, true },
         .{ "/server/database/restore", false, true },
         .{ "/server/database/item", true, false },
+        .{ "/printer/print/start", false, true },
+        .{ "/printer/print/pause", false, false },
+        .{ "/api/files/moonraker/(?P<relative_path>.+)", false, true },
         .{ "/server/info", false, false },
     }) |case| {
         const verbs: []const RequestType = if (case[1]) &.{ .POST, .DELETE } else &.{.POST};

@@ -1699,7 +1699,7 @@ test "PanelDue file info survives many stored metadata records of the file backe
         try records.put(a, name, try json(a, try a.print("{{\"filename\":\"{s}\",\"modified\":1.5,\"print_start_time\":1.5,\"job_id\":\"00000A\",\"slicer\":\"PrusaSlicer\",\"filament_name\":\"Generic PLA\",\"estimated_time\":90,\"thumbnails\":[{{\"width\":32,\"height\":32,\"size\":1200,\"relative_path\":\".thumbs/other-32x32.png\"}},{{\"width\":300,\"height\":300,\"size\":30000,\"relative_path\":\".thumbs/other-300x300.png\"}}]}}", .{name})));
     }
     try fs.dataStore().insertItems(a, "gcode_metadata", records);
-    const history: history_mod.HistoryCtx = .{ .clock_io = testing.io, .store = fs.dataStore(), .bus = undefined, .io = null, .job_user = "" };
+    const history: history_mod.HistoryCtx = .{ .clock_io = testing.io, .store = fs.dataStore(), .bus = undefined, .io = null };
     const roots = [_]Files.Root{.{ .name = "gcodes", .path = path, .full_access = true }};
     var h: Harness = undefined;
     try h.init(testing.allocator, &roots);
