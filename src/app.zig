@@ -1158,20 +1158,20 @@ pub const App = struct {
         if (try optional(cfg.getInt("server", "max_websocket_connections"))) |n| {
             // Present-but-non-positive is a startup error, not a silent
             // default: 0 would refuse every WebSocket.
-            if (n <= 0) return error.InvalidValue;
-            self.max_websocket_connections = std.math.cast(usize, n) orelse return error.InvalidValue;
+            if (n <= 0) return cfg.refuse("server", "max_websocket_connections", error.InvalidValue);
+            self.max_websocket_connections = std.math.cast(usize, n) orelse return cfg.refuse("server", "max_websocket_connections", error.InvalidValue);
         }
         if (try optional(cfg.getInt("server", "http_header_timeout"))) |n| {
             // Seconds, bounded: below 1 s would race real clients, above the
             // old 3600 s Tornado default reopens the slow-loris pin. A
             // present-but-out-of-range value fails startup like every other
             // validated key; silently keeping the default inverts intent.
-            if (n < 1 or n > 3600) return error.InvalidValue;
+            if (n < 1 or n > 3600) return cfg.refuse("server", "http_header_timeout", error.InvalidValue);
             self.http_header_timeout = .fromSeconds(@intCast(n));
         }
         if (try optional(cfg.getInt("server", "http_body_timeout"))) |n| {
             // Same bounds rationale as http_header_timeout.
-            if (n < 1 or n > 3600) return error.InvalidValue;
+            if (n < 1 or n > 3600) return cfg.refuse("server", "http_body_timeout", error.InvalidValue);
             self.http_body_timeout = .fromSeconds(@intCast(n));
         }
 
@@ -1189,18 +1189,18 @@ pub const App = struct {
         // System provider for machine.services.* ([machine] provider): selects
         // systemctl vs supervisorctl vs in-memory. Default stays systemd_dbus.
         if (cfg.get("machine", "provider")) |p| {
-            if (machine_component.parseProvider(p) == null) return error.InvalidValue;
+            if (machine_component.parseProvider(p) == null) return cfg.refuse("machine", "provider", error.InvalidValue);
             try self.machine_ctx.setProvider(p);
         }
-        if (cfg.get("machine", "supervisord_config_path")) |path| try self.machine_ctx.setSupervisordConfigPath(path);
+        if (cfg.get("machine", "supervisord_config_path")) |path| self.machine_ctx.setSupervisordConfigPath(path) catch |err| return cfg.refuse("machine", "supervisord_config_path", err);
         // Forge-X `[machine] script_path` is the directory SimpleProvider runs.
         // reboot and shutdown stay no-ops; this path is only a service script.
-        if (cfg.get("machine", "script_path")) |p| try self.machine_ctx.setScriptPath(p);
+        if (cfg.get("machine", "script_path")) |p| self.machine_ctx.setScriptPath(p) catch |err| return cfg.refuse("machine", "script_path", err);
         if (try optional(cfg.getFloat("machine", "script_timeout"))) |t| {
             // `t <= 0` is false for NaN, so finiteness needs its own gate:
             // NaN would become a 0ns deadline (instant kill) and +inf a
             // year-long one.
-            if (!std.math.isFinite(t) or t <= 0) return error.InvalidValue;
+            if (!std.math.isFinite(t) or t <= 0) return cfg.refuse("machine", "script_timeout", error.InvalidValue);
             self.machine_ctx.script_timeout_s = t;
         }
 
@@ -1231,22 +1231,23 @@ pub const App = struct {
             // non-positive or unparseable present value is a startup error,
             // not a silently-kept default, for the same reason.
             if (try optional(cfg.getInt("authorization", "login_timeout"))) |days| {
-                if (days <= 0) return error.InvalidValue;
+                if (days <= 0) return cfg.refuse("authorization", "login_timeout", error.InvalidValue);
                 self.auth_ctx.login_timeout_days = days;
             }
             if (try optional(cfg.getInt("authorization", "max_login_attempts"))) |attempts| {
-                if (attempts <= 0) return error.InvalidValue;
+                if (attempts <= 0) return cfg.refuse("authorization", "max_login_attempts", error.InvalidValue);
                 self.auth_ctx.max_login_attempts = std.math.lossyCast(u32, attempts);
             }
             // default_source names the source assumed at login when the
             // request omits one; an empty present value fails startup like
             // the other present-but-invalid values above.
             if (cfg.get("authorization", "default_source")) |src| {
-                try self.auth_ctx.setDefaultSource(src);
+                self.auth_ctx.setDefaultSource(src) catch |err| return cfg.refuse("authorization", "default_source", err);
             }
             // As in Moonraker the section without this option trusts nobody.
             // A value with no usable entry fails startup.
-            try self.auth_ctx.setTrustedClients(cfg.get("authorization", "trusted_clients") orelse "");
+            self.auth_ctx.setTrustedClients(cfg.get("authorization", "trusted_clients") orelse "") catch |err|
+                return cfg.refuse("authorization", "trusted_clients", err);
         }
 
         // Also without its section: Moonraker and Klipper have built-in sources.
@@ -1270,14 +1271,14 @@ pub const App = struct {
             // 0 is Moonraker's "keep default" sentinel (conformance configs
             // use it); a negative present value is a startup error.
             if (try optional(cfg.getInt("data_store", "gcode_store_size"))) |n| {
-                if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err|
-                    return if (err == error.InvalidCapacity) error.InvalidValue else err;
+                if (n < 0) return cfg.refuse("data_store", "gcode_store_size", error.InvalidValue);
+                if (n > 0) self.data_store_ctx.setGcodeStoreSize(std.math.cast(usize, n) orelse return cfg.refuse("data_store", "gcode_store_size", error.InvalidValue)) catch |err|
+                    return cfg.refuse("data_store", "gcode_store_size", if (err == error.InvalidCapacity) error.InvalidValue else err);
             }
             if (try optional(cfg.getInt("data_store", "temperature_store_size"))) |n| {
-                if (n < 0) return error.InvalidValue;
-                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return error.InvalidValue) catch |err|
-                    return if (err == error.InvalidCapacity) error.InvalidValue else err;
+                if (n < 0) return cfg.refuse("data_store", "temperature_store_size", error.InvalidValue);
+                if (n > 0) self.data_store_ctx.setTemperatureStoreSize(std.math.cast(usize, n) orelse return cfg.refuse("data_store", "temperature_store_size", error.InvalidValue)) catch |err|
+                    return cfg.refuse("data_store", "temperature_store_size", if (err == error.InvalidCapacity) error.InvalidValue else err);
             }
         }
 
@@ -1292,16 +1293,16 @@ pub const App = struct {
             } else if (std.ascii.eqlIgnoreCase(raw, "none")) {
                 self.file_ctx.observer_kind = .none;
             } else {
-                return error.InvalidValue;
+                return cfg.refuse("file_manager", "file_system_observer", error.InvalidValue);
             }
         }
 
         if (cfg.get("file_manager", "excludes")) |raw| {
-            try self.file_ctx.setExcludes(raw);
+            self.file_ctx.setExcludes(raw) catch |err| return cfg.refuse("file_manager", "excludes", err);
         }
 
         if (cfg.get("klippy_apis", "hidden_objects")) |raw| {
-            try self.printer_ctx.setHiddenObjects(self.alloc, raw);
+            self.printer_ctx.setHiddenObjects(self.alloc, raw) catch |err| return cfg.refuse("klippy_apis", "hidden_objects", err);
         }
 
         try self.loadOptional(aio, .octoprint_compat, loadOctoPrint);
@@ -1317,7 +1318,7 @@ pub const App = struct {
             // silently clamp it to 0: the operator's delay never applies.
             // Fail fast like other bounded keys; absent keeps Moonraker's
             // 0.01 s default (the value `server.config` reports).
-            if (td < 0 or !std.math.isFinite(td)) return error.InvalidValue;
+            if (td < 0 or !std.math.isFinite(td)) return cfg.refuse("job_queue", "job_transition_delay", error.InvalidValue);
             self.job_queue_ctx.setTransitionConfig(tg, td);
             // Moonraker defaults: both false.
             self.job_queue_ctx.setAutomaticTransition(try optional(cfg.getBoolean("job_queue", "automatic_transition")) orelse false);

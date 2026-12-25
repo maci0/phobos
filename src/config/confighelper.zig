@@ -30,6 +30,7 @@
 //! has inline_comment_prefixes unset).  We match the wrapper.
 const std = @import("std");
 const backend = @import("backend.zig");
+const error_text = @import("../util/error_text.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 
 pub const ConfigError = backend.Error;
@@ -46,6 +47,33 @@ const Section = struct {
     options: std.StringHashMap([]const u8), // key → value (alloc-owned)
     option_order: std.ArrayList([]const u8) = .empty, // borrows map keys
 };
+
+/// One file read by `ConfigParser.parseFile`.
+pub const File = struct {
+    path: []const u8, // owned by alloc
+    sections: std.ArrayList([]const u8) = .empty, // borrows section names
+};
+
+/// The line being parsed, for the text of an error.
+const Place = struct {
+    file: ?[]const u8,
+    text: []const u8,
+    line: []const u8, // slice of `text`
+
+    fn refuse(self: Place, comptime fmt: []const u8, args: anytype) ConfigError {
+        const number = lineNumber(self.text, self.line.ptr - self.text.ptr);
+        return error_text.fail(ConfigError.ParseError, "{s}, line {d}: " ++ fmt, .{ self.file orelse "text", number } ++ args);
+    }
+};
+
+/// Number, from 1, of the line at `offset`. Lines end with LF, CR LF or CR.
+fn lineNumber(text: []const u8, offset: usize) usize {
+    var number: usize = 1;
+    for (text[0..offset], 0..) |c, i| {
+        if (c == '\r' or (c == '\n' and (i == 0 or text[i - 1] != '\r'))) number += 1;
+    }
+    return number;
+}
 
 // --- ConfigParser ---
 
@@ -93,6 +121,8 @@ pub const ConfigParser = struct {
     alloc: std.mem.Allocator,
     section_order: std.ArrayList([]const u8),
     sections_map: std.StringHashMap(Section),
+    /// The main file, then its includes in reading order. Empty after `parseString`.
+    files: std.ArrayList(File) = .empty,
     /// Moonraker config strips inline comments; secrets INI preserves them.
     inline_comments: bool = true,
     /// Secrets INI treats include-named sections as ordinary data.
@@ -127,6 +157,11 @@ pub const ConfigParser = struct {
         self.sections_map.deinit();
         // section_order items point to already-freed strings; just free the list.
         self.section_order.deinit(self.alloc);
+        for (self.files.items) |*file| {
+            self.alloc.free(file.path);
+            file.sections.deinit(self.alloc);
+        }
+        self.files.deinit(self.alloc);
     }
 
     // --- Public entry points ---
@@ -173,7 +208,14 @@ pub const ConfigParser = struct {
         base_file: ?[]const u8,
         visited: *std.ArrayList(u64),
     ) ConfigError!void {
-        if (!std.unicode.utf8ValidateSlice(source)) return ConfigError.ParseError;
+        if (!std.unicode.utf8ValidateSlice(source))
+            return error_text.fail(ConfigError.ParseError, "{s}: not valid UTF-8", .{base_file orelse "text"});
+        const file_index = self.files.items.len;
+        if (base_file) |path| {
+            const owned = self.alloc.dupe(u8, path) catch return ConfigError.OutOfMemory;
+            errdefer self.alloc.free(owned);
+            self.files.append(self.alloc, .{ .path = owned }) catch return ConfigError.OutOfMemory;
+        }
         // A UTF-8 BOM at the very start (utf-8-sig files from Windows
         // editors) is an encoding signature, not content: without stripping
         // it the first line fails the `[section]` check and the whole file
@@ -210,6 +252,7 @@ pub const ConfigParser = struct {
         // Python's universal newlines: LF, CR LF or CR. Blank lines are skipped.
         var lines = std.mem.splitAny(u8, text, "\r\n");
         while (lines.next()) |raw_line| {
+            const place: Place = .{ .file = base_file, .text = text, .line = raw_line };
             // Expand tabs (4-space stops — Moonraker uses expandtabs(4)).
             // Stack buffer for normal lines; heap for over-long lines so a long
             // config value is never silently truncated (worst case 4× on tabs).
@@ -254,17 +297,17 @@ pub const ConfigParser = struct {
             // Section header?
             if (stripped[0] == '[') {
                 const close = std.mem.findScalar(u8, stripped, ']') orelse
-                    return ConfigError.ParseError;
+                    return place.refuse("section header without ']'", .{});
                 const sec_name = unicode_case.trim(stripped[1..close]);
-                if (sec_name.len == 0) return ConfigError.ParseError;
+                if (sec_name.len == 0) return place.refuse("section without a name", .{});
 
                 // Include directive?
                 if (self.process_includes and std.mem.startsWith(u8, sec_name, "include ")) {
                     const glob_pat = unicode_case.trim(sec_name[8..]);
-                    if (glob_pat.len == 0) return ConfigError.ParseError;
+                    if (glob_pat.len == 0) return place.refuse("include without a file name", .{});
                     if (io_opt) |io| {
                         if (base_file) |bf| {
-                            try self.handleInclude(io, glob_pat, bf, visited);
+                            try self.handleInclude(io, glob_pat, bf, visited, place);
                         }
                     }
                     current_section = null;
@@ -272,7 +315,7 @@ pub const ConfigParser = struct {
                 }
 
                 // Duplicate section within this file?
-                if (file_sections.contains(sec_name)) return ConfigError.ParseError;
+                if (file_sections.contains(sec_name)) return place.refuse("section [{s}] is already in this file", .{sec_name});
                 const owned_for_set = self.alloc.dupe(u8, sec_name) catch return ConfigError.OutOfMemory;
                 file_sections.put(owned_for_set, {}) catch {
                     self.alloc.free(owned_for_set);
@@ -280,6 +323,8 @@ pub const ConfigParser = struct {
                 };
 
                 current_section = try self.getOrCreateSection(sec_name);
+                if (base_file != null)
+                    self.files.items[file_index].sections.append(self.alloc, current_section.?) catch return ConfigError.OutOfMemory;
                 current_indent = 0;
                 freeKeys(self.alloc, &section_options);
                 section_options.clearRetainingCapacity();
@@ -289,16 +334,16 @@ pub const ConfigParser = struct {
             // Option line. configparser raises MissingSectionHeaderError for
             // an option before any header (also after an include) and
             // ParsingError for a line without a separator.
-            if (current_section == null) return ConfigError.ParseError;
-            const sep_idx = std.mem.findAny(u8, stripped, ":=") orelse return ConfigError.ParseError;
+            if (current_section == null) return place.refuse("option outside a section", .{});
+            const sep_idx = std.mem.findAny(u8, stripped, ":=") orelse return place.refuse("option without ':' or '='", .{});
             const key = unicode_case.trim(stripped[0..sep_idx]);
-            if (key.len == 0) return ConfigError.ParseError;
+            if (key.len == 0) return place.refuse("option without a name", .{});
             const val = unicode_case.trim(stripped[sep_idx + 1 ..]);
 
             const owned_key = unicode_case.lower(self.alloc, key) catch return ConfigError.OutOfMemory;
             current_key = owned_key;
             const gop = section_options.getOrPut(self.alloc, current_key.?) catch return ConfigError.OutOfMemory;
-            if (gop.found_existing) return ConfigError.ParseError;
+            if (gop.found_existing) return place.refuse("option '{s}' is already in section [{s}]", .{ key, current_section.? });
             gop.key_ptr.* = self.alloc.dupe(u8, current_key.?) catch {
                 _ = section_options.remove(current_key.?);
                 return ConfigError.OutOfMemory;
@@ -359,6 +404,7 @@ pub const ConfigParser = struct {
         glob_pat: []const u8,
         base_file: []const u8,
         visited: *std.ArrayList(u64),
+        place: Place,
     ) ConfigError!void {
         // Moonraker expands wildcards in the last component of an absolute
         // path and in every component of a relative one.
@@ -368,22 +414,23 @@ pub const ConfigParser = struct {
 
         var paths = globExpandIo(self.alloc, io, dir_path, pattern) catch |err| return switch (err) {
             error.OutOfMemory => ConfigError.OutOfMemory,
-            else => ConfigError.ParseError,
+            else => place.refuse("cannot list the files of [include {s}]: {s}", .{ glob_pat, @errorName(err) }),
         };
         defer {
             for (paths.items) |p| self.alloc.free(p);
             paths.deinit(self.alloc);
         }
 
-        if (paths.items.len == 0) return ConfigError.ParseError;
+        if (paths.items.len == 0) return place.refuse("no file matches [include {s}]", .{glob_pat});
 
         for (paths.items) |inc_path| {
             // Moonraker never forgets a visited file: a cycle or a second
             // include of the same file is an error.
-            const st = std.Io.Dir.cwd().statFile(io, inc_path, .{}) catch return ConfigError.ParseError;
+            const st = std.Io.Dir.cwd().statFile(io, inc_path, .{}) catch |err|
+                return place.refuse("cannot read {s}: {s}", .{ inc_path, @errorName(err) });
             const inode: u64 = st.inode;
             for (visited.items) |v| {
-                if (v == inode) return ConfigError.ParseError;
+                if (v == inode) return place.refuse("{s} is already included", .{inc_path});
             }
             visited.append(self.alloc, inode) catch return ConfigError.OutOfMemory;
 
@@ -400,7 +447,7 @@ pub const ConfigParser = struct {
     fn readFile(self: *ConfigParser, io: std.Io, path: []const u8) ConfigError![]u8 {
         return std.Io.Dir.cwd().readFileAlloc(io, path, self.alloc, .limited(max_config_file_bytes)) catch |err| switch (err) {
             error.OutOfMemory => ConfigError.OutOfMemory,
-            else => ConfigError.ParseError,
+            else => error_text.fail(ConfigError.ParseError, "cannot read {s}: {s}", .{ path, @errorName(err) }),
         };
     }
 
@@ -428,17 +475,23 @@ pub const ConfigParser = struct {
 
     pub fn getInt(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!i64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        return parseInt(raw) catch |err| self.reject(option, err);
+        return parseInt(raw) catch |err| self.refuse(section, option, err);
     }
 
     pub fn getFloat(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!f64 {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        return parseFloat(raw) catch |err| self.reject(option, err);
+        return parseFloat(raw) catch |err| self.refuse(section, option, err);
     }
 
     pub fn getBoolean(self: *const ConfigParser, section: []const u8, option: []const u8) ConfigError!bool {
         const raw = self.get(section, option) orelse return ConfigError.NoOption;
-        return parseBool(raw) orelse self.reject(option, ConfigError.InvalidValue);
+        return parseBool(raw) orelse self.refuse(section, option, ConfigError.InvalidValue);
+    }
+
+    /// `reject`, with a text that names the section too (`error_text.take`).
+    pub fn refuse(self: *const ConfigParser, section: []const u8, option: []const u8, err: anytype) @TypeOf(err) {
+        if (@as(anyerror, err) == error.OutOfMemory) return err;
+        return self.reject(option, error_text.fail(err, "[{s}] option '{s}' has an invalid value", .{ section, option }));
     }
 
     /// `err`, after recording `option` as its cause.
@@ -1030,6 +1083,90 @@ test "parseFile: invalid UTF-8 in an included file is a parse error" {
     var p = ConfigParser.init(std.testing.allocator);
     defer p.deinit();
     try std.testing.expectError(ConfigError.ParseError, p.parseFile(io, path));
+}
+
+test "a refused file names the place and the reason" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPathFile(io, ".", &path_buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "part.cfg", .data = "[a]\r\n\r\nx: 1\r\nX: 2\r\n" });
+    inline for (.{
+        .{ "# head\n[include part.cfg]\n", "/part.cfg, line 4: option 'X' is already in section [a]" },
+        .{ "[a]\n\n[a]\n", "/main.conf, line 3: section [a] is already in this file" },
+        .{ "[a\n", "/main.conf, line 1: section header without ']'" },
+        .{ "[]\n", "/main.conf, line 1: section without a name" },
+        .{ "\rx: 1\n", "/main.conf, line 2: option outside a section" },
+        .{ "[a]\nsecret text\n", "/main.conf, line 2: option without ':' or '='" },
+        .{ "[a]\n: 1\n", "/main.conf, line 2: option without a name" },
+        .{ "[a]\n[include no*.cfg]\n", "/main.conf, line 2: no file matches [include no*.cfg]" },
+        .{ "[include main.conf]\n", "/main.conf is already included" },
+        .{ "[a]\nx: \xff\n", "/main.conf: not valid UTF-8" },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = case[0] });
+        const main_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ base, "main.conf" });
+        defer std.testing.allocator.free(main_path);
+        var p = ConfigParser.init(std.testing.allocator);
+        defer p.deinit();
+        error_text.clear();
+        try std.testing.expectError(ConfigError.ParseError, p.parseFile(io, main_path));
+        const text = error_text.take(ConfigError.ParseError).?.text;
+        try std.testing.expect(std.mem.startsWith(u8, text, base));
+        try std.testing.expectStringEndsWith(text, case[1]);
+    }
+    var p = ConfigParser.init(std.testing.allocator);
+    defer p.deinit();
+    try std.testing.expectError(ConfigError.ParseError, p.parseFile(io, "missing-dir/main.conf"));
+    try std.testing.expectEqualStrings("cannot read missing-dir/main.conf: FileNotFound", error_text.take(ConfigError.ParseError).?.text);
+}
+
+test "files lists every file with its sections" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = "[a]\n[include b.cfg]\n[c]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.cfg", .data = "[b]\n[a]\nx: 1\n" });
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var p = ConfigParser.init(std.testing.allocator);
+    defer p.deinit();
+    try p.parseFile(io, path_buf[0..try tmp.dir.realPathFile(io, "main.conf", &path_buf)]);
+    try std.testing.expectEqual(2, p.files.items.len);
+    try std.testing.expectStringEndsWith(p.files.items[0].path, "/main.conf");
+    try std.testing.expectStringEndsWith(p.files.items[1].path, "/b.cfg");
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "a", "c" }), p.files.items[0].sections.items);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "b", "a" }), p.files.items[1].sections.items);
+}
+
+test "refuse names the section and option, out of memory stays unnamed" {
+    var cfg = ConfigParser.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[a]\nint: x\n");
+    error_text.clear();
+    try std.testing.expectError(error.InvalidValue, cfg.getInt("a", "int"));
+    try std.testing.expectEqualStrings("[a] option 'int' has an invalid value", error_text.take(error.InvalidValue).?.text);
+    try std.testing.expectEqual(error.OutOfMemory, cfg.refuse("a", "int", error.OutOfMemory));
+    try std.testing.expectEqual(null, error_text.take(error.OutOfMemory));
+}
+
+test "fuzz lineNumber: counts as splitting the text does" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [64]u8 = undefined;
+            const text = buf[0..smith.slice(&buf)];
+            for (text) |*c| if (c.* < 64) {
+                c.* = '\n';
+            } else if (c.* < 128) {
+                c.* = '\r';
+            };
+            var expected: usize = 1;
+            for (0..text.len + 1) |offset| {
+                try std.testing.expectEqual(expected, lineNumber(text, offset));
+                if (offset == text.len) break;
+                if (text[offset] == '\r' or (text[offset] == '\n' and (offset == 0 or text[offset - 1] != '\r'))) expected += 1;
+            }
+        }
+    }.run, .{});
 }
 
 test "parse: duplicate section within same file returns ParseError" {

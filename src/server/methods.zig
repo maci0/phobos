@@ -175,6 +175,7 @@ pub const ServerInfo = struct {
 
     /// `warn` that `section` is not loaded, with the option `cfg` refused.
     pub fn skipSection(self: ?*ServerInfo, cfg: *const config_mod.ConfigParser, section: []const u8, err: anyerror) void {
+        error_text.clear();
         if (cfg.takeRejected()) |option|
             warn(self, "[{s}] not loaded: option '{s}': {s}", .{ section, option, @errorName(err) })
         else
@@ -347,11 +348,12 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
     var orig_obj: std.json.ObjectMap = .empty;
     try orig_obj.put(alloc, "DEFAULT", .{ .object = .empty });
     var file_sections: std.json.Array = .init(alloc);
+    const section_defaults = (try std.json.parseFromSliceLeaky(std.json.Value, alloc, optional_section_defaults, .{})).object;
     if (cfg) |c| for (try c.sectionNames(alloc)) |name| {
         try file_sections.append(.{ .string = name });
         var raw: std.json.ObjectMap = .empty;
         // Moonraker coerces a configured value to the type its component reads.
-        var section: std.json.ObjectMap = if (config_obj.get(name)) |defaults| try defaults.object.clone(alloc) else .empty;
+        var section: std.json.ObjectMap = if (config_obj.get(name) orelse section_defaults.get(if (std.mem.startsWith(u8, name, "webcam ")) "webcam " else name)) |defaults| try defaults.object.clone(alloc) else .empty;
         // Loopback is trusted only without the section (`App.setConfig`).
         if (std.mem.eql(u8, name, "authorization")) try section.put(alloc, "trusted_clients", .{ .array = .init(alloc) });
         for (try c.optionNames(name, alloc)) |option| {
@@ -362,7 +364,9 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
                 try section.put(alloc, option, try coerceStringToValue(alloc, value, .{ .integer = 0 }));
                 continue;
             }
-            try section.put(alloc, option, if (section.get(option)) |default| try coerceStringToValue(alloc, value, default) else .{ .string = value });
+            // Written "0-5", unlike other lists.
+            const text = if (std.mem.eql(u8, option, "refresh_window")) try std.mem.replaceOwned(u8, alloc, value, "-", ",") else value;
+            try section.put(alloc, option, if (section.get(option)) |default| try coerceStringToValue(alloc, text, default) else .{ .string = value });
         }
         try orig_obj.put(alloc, name, .{ .object = raw });
         try config_obj.put(alloc, name, .{ .object = section });
@@ -370,11 +374,16 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
 
     // Build `files` array (matches Moonraker's `get_file_sections`).
     var files_arr: std.json.Array = .init(alloc);
-    if (config_file_path) |path| {
-        var fobj: std.json.ObjectMap = .empty;
-        try fobj.put(alloc, "filename", .{ .string = std.Io.Dir.path.basename(path) });
-        try fobj.put(alloc, "sections", .{ .array = file_sections });
-        try files_arr.append(.{ .object = fobj });
+    const parsed_files: []const config_mod.File = if (cfg) |c| c.files.items else &.{};
+    if (parsed_files.len == 0) {
+        if (config_file_path) |path| try appendConfigFile(alloc, &files_arr, std.Io.Dir.path.basename(path), file_sections);
+    } else {
+        const main_dir = std.Io.Dir.path.dirname(parsed_files[0].path) orelse "";
+        for (parsed_files) |file| {
+            var sections: std.json.Array = .init(alloc);
+            for (file.sections.items) |name| try sections.append(.{ .string = name });
+            try appendConfigFile(alloc, &files_arr, relativeTo(main_dir, file.path), sections);
+        }
     }
 
     var obj: std.json.ObjectMap = .empty;
@@ -383,6 +392,33 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
     try obj.put(alloc, "files", .{ .array = files_arr });
     return .{ .object = obj };
 }
+
+fn appendConfigFile(alloc: std.mem.Allocator, files: *std.json.Array, name: []const u8, sections: std.json.Array) !void {
+    var file: std.json.ObjectMap = .empty;
+    try file.put(alloc, "filename", .{ .string = name });
+    try file.put(alloc, "sections", .{ .array = sections });
+    try files.append(.{ .object = file });
+}
+
+/// `path` without the leading `dir`, or unchanged outside it.
+fn relativeTo(dir: []const u8, path: []const u8) []const u8 {
+    if (dir.len == 0) return path;
+    const root = std.mem.trimEnd(u8, dir, "/");
+    if (!std.mem.startsWith(u8, path, root) or path.len < root.len + 2 or path[root.len] != '/') return path;
+    return path[root.len + 1 ..];
+}
+
+/// Defaults of sections missing from `config_defaults`: Moonraker reports them
+/// only when the section is in the file. "webcam " is for `[webcam <name>]`.
+const optional_section_defaults =
+    \\{"octoprint_compat":{"enable_ufp":true,"flip_h":false,"flip_v":false,"rotate_90":false,
+    \\  "stream_url":"/webcam/?action=stream","webcam_enabled":true},
+    \\"update_manager":{"channel":null,"client_path":null,"client_repo":null,"enable_auto_refresh":false,
+    \\  "enable_packagekit":true,"enable_repo_debug":false,"enable_system_updates":true,"refresh_interval":168,
+    \\  "refresh_window":[0,5]},
+    \\"webcam ":{"aspect_ratio":"4:3","enabled":true,"flip_horizontal":false,"flip_vertical":false,"icon":"mdiWebcam",
+    \\  "location":"printer","rotation":0,"service":"mjpegstreamer","snapshot_url":"","target_fps":15,"target_fps_idle":5}}
+;
 
 /// Component config defaults from the golden capture of a stock Moonraker (commit
 /// 73e8d79) started without Klippy, sorted as it serializes them.
@@ -526,6 +562,7 @@ pub fn registerCore(reg: *registry.Registry, info: *ServerInfo) !void {
 
 // --- tests ---------------------------------------------------------------
 
+const error_text = @import("../util/error_text.zig");
 const jsonrpc = @import("../jsonrpc.zig");
 
 test "buildServerInfo: disconnected shape and keys" {
@@ -770,6 +807,82 @@ test "buildServerConfig defaults match enforced defaults (provider, transition d
     try std.testing.expectEqualStrings("systemd_dbus", defaults.get("machine").?.object.get("provider").?.string);
     // JobQueueCtx.transition_delay default.
     try std.testing.expectEqual(@as(f64, 0.01), defaults.get("job_queue").?.object.get("job_transition_delay").?.float);
+}
+
+test "buildServerConfig: options of optional sections have their type and default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseString(
+        \\[update_manager]
+        \\refresh_window: 2-7
+        \\[update_manager x]
+        \\type: web
+        \\[webcam  a]
+        \\rotation: 180
+        \\stream_url: /s
+        \\[octoprint_compat]
+        \\flip_h: yes
+    );
+    const config_obj = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
+    const update = config_obj.get("update_manager").?.object;
+    try std.testing.expectEqual(2, update.get("refresh_window").?.array.items[0].integer);
+    try std.testing.expectEqual(7, update.get("refresh_window").?.array.items[1].integer);
+    try std.testing.expectEqual(168, update.get("refresh_interval").?.integer);
+    try std.testing.expectEqual(1, config_obj.get("update_manager x").?.object.count());
+    const cam = config_obj.get("webcam  a").?.object;
+    try std.testing.expectEqual(180, cam.get("rotation").?.integer);
+    try std.testing.expectEqual(15, cam.get("target_fps").?.integer);
+    try std.testing.expectEqualStrings("/s", cam.get("stream_url").?.string);
+    try std.testing.expect(config_obj.get("octoprint_compat").?.object.get("flip_h").?.bool);
+    // Without their section they are not reported.
+    const stock = (try buildServerConfig(a, null, null)).object.get("config").?.object;
+    for ([_][]const u8{ "update_manager", "octoprint_compat", "webcam " }) |name| try std.testing.expect(!stock.contains(name));
+}
+
+test "buildServerConfig: files names every file relative to the main one" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "extra");
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.conf", .data = "[include extra/*.conf]\n[b]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra/a.conf", .data = "[a]\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "main.conf", a);
+    var cfg = config_mod.ConfigParser.init(a);
+    defer cfg.deinit();
+    try cfg.parseFile(io, path);
+    const files = (try buildServerConfig(a, &cfg, path)).object.get("files").?;
+    try std.testing.expectEqualStrings(
+        \\[{"filename":"main.conf","sections":["b"]},{"filename":"extra/a.conf","sections":["a"]}]
+    , try std.json.Stringify.valueAlloc(a, files, .{}));
+}
+
+test "relativeTo cuts only the directory itself" {
+    for ([_][3][]const u8{
+        .{ "/c", "/c/a.conf", "a.conf" },
+        .{ "/c", "/c/x/a.conf", "x/a.conf" },
+        .{ "/", "/a.conf", "a.conf" },
+        .{ "/c", "/cd/a.conf", "/cd/a.conf" },
+        .{ "/c", "/c/", "/c/" },
+        .{ "", "a.conf", "a.conf" },
+        .{ "", "/a.conf", "/a.conf" },
+    }) |case| try std.testing.expectEqualStrings(case[2], relativeTo(case[0], case[1]));
+}
+
+test "fuzz relativeTo: the result is the end of the path" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buf: [2][16]u8 = undefined;
+            const dir = buf[0][0..smith.slice(&buf[0])];
+            const path = buf[1][0..smith.slice(&buf[1])];
+            try std.testing.expect(std.mem.endsWith(u8, path, relativeTo(dir, path)));
+        }
+    }.run, .{});
 }
 
 test "buildServerConfig: credential options are redacted, others pass" {

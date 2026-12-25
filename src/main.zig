@@ -275,6 +275,8 @@ const Failure = struct {
     message: []const u8,
     subject: ?[]const u8 = null,
     cause: ?anyerror = null,
+    /// What exactly is wrong with the subject.
+    reason: ?[]const u8 = null,
     /// Nearest known flag or command name, when the subject is a near miss.
     suggestion: ?[]const u8 = null,
     /// The other mode in a conflicting-arguments error. Kept apart from
@@ -617,6 +619,10 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
                 try writeEscaped(w, subject);
                 try w.writeByte('\'');
             }
+            if (f.reason) |reason| {
+                try w.writeAll(": ");
+                try writeEscaped(w, reason);
+            }
             if (f.conflicts_with) |other| {
                 try w.writeAll("; conflicts with '");
                 try writeEscaped(w, other);
@@ -639,6 +645,7 @@ fn writeFailure(w: *std.Io.Writer, mode: OutputMode, f: Failure) std.Io.Writer.E
             try writeJsonString(w, f.hint);
             const details = [_]struct { []const u8, ?[]const u8 }{
                 .{ "subject", f.subject },
+                .{ "reason", f.reason },
                 .{ "cause", if (f.cause) |cause| @errorName(cause) else null },
                 .{ "suggestion", f.suggestion },
                 .{ "conflicts_with", f.conflicts_with },
@@ -671,16 +678,17 @@ fn fail(mode: OutputMode, f: Failure) noreturn {
 /// not the bare data directory: with only `-d <dir>` the file that could not
 /// be read is `<dir>/config/moonraker.conf`. The process exits next, so the
 /// joined path is deliberately not freed.
-fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror) noreturn {
+fn configLoadFail(mode: OutputMode, alloc: std.mem.Allocator, config_path: ?[]const u8, data_path: ?[]const u8, err: anyerror, reason: ?[]const u8) noreturn {
     const subject = config_path orelse if (data_path) |path| std.Io.Dir.path.join(alloc, &.{ path, "config", "moonraker.conf" }) catch path else null;
     // Name the ephemeral-store refusal directly: a parse-generic message
     // would send the operator hunting for a syntax error that is not there.
     const ephemeral = err == error.InvalidDatabasePath;
     fail(mode, .{
         .kind = .failure,
-        .message = if (ephemeral) "[database] path ':memory:' is not durable for the daemon" else "cannot read or parse the config file",
+        .message = if (ephemeral) "[database] path ':memory:' is not durable for the daemon" else if (reason != null and err != error.ParseError) "cannot use an option of the config file" else "cannot read or parse the config file",
         .subject = subject,
         .cause = err,
+        .reason = reason,
         .hint = if (ephemeral) "remove the path or point it at a file under the data path; every restart would lose the datastore" else "check the file, or pass -c/--config or -d/--data-path",
     });
 }
@@ -889,12 +897,18 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     const data_path = cli.data_path;
     if (cli.dump_api) return dumpApi(alloc, aio, data_path, init.environ_map.get("TMPDIR"), cli.compatibility);
 
-    var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| configLoadFail(cli.output, alloc, cli.config_path, data_path, err);
+    var startup = StartupConfig.load(alloc, aio, cli.config_path, data_path) catch |err| {
+        const reason = error_text.take(err);
+        configLoadFail(cli.output, alloc, cli.config_path, data_path, err, if (reason) |r| r.text else null);
+    };
     defer startup.deinit();
     std.log.info("bind host='{s}' port={d} version={s} mode={s}", .{ startup.host, startup.port, build_options.phobos_version, currentOptimizeModeName() });
     std.log.info("datastore backend={s} path={s}", .{ @tagName(startup.backend), startup.db_path orelse "(data path)" });
     if (data_path) |dp| std.log.info("data path={s}", .{dp});
-    var server_app = try startup.createApp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility);
+    var server_app = startup.createApp(aio, data_path, init.environ_map.get("HOME"), init.environ_map.get("TMPDIR"), cli.compatibility) catch |err| {
+        const reason = error_text.take(err) orelse return err;
+        configLoadFail(cli.output, alloc, cli.config_path, data_path, err, reason.text);
+    };
     defer server_app.deinit(aio);
     try server_app.update_ctx.setGitEnvironment(init.environ_map);
 
@@ -1079,7 +1093,7 @@ const StartupConfig = struct {
         try cfg.parseFile(aio, result.path.?);
         result.host, result.port = try extractBindAddr(cfg, result.host, result.port);
         if (cfg.get("database", "backend")) |backend| {
-            result.backend = app.StoreBackend.parse(backend) orelse return error.InvalidDatabaseBackend;
+            result.backend = app.StoreBackend.parse(backend) orelse return cfg.refuse("database", "backend", error.InvalidDatabaseBackend);
         }
         if (cfg.get("database", "path")) |path| {
             // The daemon must never run on the ephemeral in-memory store:
@@ -1121,13 +1135,13 @@ const StartupConfig = struct {
 /// port is in effect while clients connect (or fail) elsewhere.
 pub fn extractBindAddr(cfg: *const config.ConfigParser, default_host: []const u8, default_port: u16) !struct { []const u8, u16 } {
     const host = cfg.get("server", "host") orelse default_host;
-    if (host.len == 0) return error.InvalidValue;
+    if (host.len == 0) return cfg.refuse("server", "host", error.InvalidValue);
     var port: u16 = default_port;
     if (cfg.hasOption("server", "port")) {
         const raw = try cfg.getInt("server", "port");
         // Range-check before @intCast: getInt returns i64, so an out-of-range
         // value (e.g. 70000 or -1) parses fine and would panic the cast.
-        if (raw < 1 or raw > 65535) return error.InvalidValue;
+        if (raw < 1 or raw > 65535) return cfg.refuse("server", "port", error.InvalidValue);
         port = @intCast(raw);
     }
 
@@ -1926,6 +1940,17 @@ test "startup explicit config wins and absent options keep storage defaults" {
     try std.testing.expectEqual(app.StoreBackend.sqlite, defaults.backend);
     try std.testing.expectEqualStrings("127.0.0.1", defaults.host);
     try std.testing.expectEqual(@as(u16, 7125), defaults.port);
+}
+
+test "a config failure names its reason" {
+    const f: Failure = .{ .kind = .failure, .message = "bad config", .subject = "/c.conf", .reason = "line\n1", .cause = error.ParseError, .hint = "check" };
+    try expectFailureText(.text, f, "phobos: error: bad config: '/c.conf': line\\x0a1 (ParseError)\ncheck\n");
+    try expectFailureText(.json, f, "{\"error\":{\"kind\":\"failure\",\"message\":\"bad config\",\"hint\":\"check\",\"details\":{\"subject\":\"/c.conf\",\"reason\":\"line\\n1\",\"cause\":\"ParseError\"}}}\n");
+    var cfg = config.ConfigParser.init(std.testing.allocator);
+    defer cfg.deinit();
+    try cfg.parseString("[server]\nport: 70000\n");
+    try std.testing.expectError(error.InvalidValue, extractBindAddr(&cfg, "h", 1));
+    try std.testing.expectEqualStrings("[server] option 'port' has an invalid value", error_text.take(error.InvalidValue).?.text);
 }
 
 test "startup rejects unreadable and invalid config before database creation" {
