@@ -3938,3 +3938,12 @@ overhead. Back-to-back Go saturation benchmark improved all 6 endpoints vs both 
 and v0.14.5. ARM Cortex-A7 ReleaseFast cross-compile succeeded (`7.1M` static-pie).
 ReleaseSafe tests: 2,694 passed, 2 skipped, 1 `.brief` WS test (fixed in `2927ead` and
 re-verified). API coverage: 100% on both profiles. Not run on a printer.
+
+## 2026-12-26: release 0.14.7
+
+Decision: maintainer, who asked for binaries on the latest release. The tags v0.14.1 to v0.14.6
+have no GitHub release: their CI failed, and the publish job runs only when every check passes. In
+v0.14.6 two release text checks failed: the README named v0.14.0 as the latest release, and the
+notes did not state the number of commits. Published tags stay where they are, so v0.14.7 is a new
+version with the same program. The README, TODO.md and the notes now name it, and TODO.md marks the
+six versions as unpublished. Not run on a printer.
