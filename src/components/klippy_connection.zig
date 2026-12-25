@@ -378,6 +378,10 @@ pub const KlippyCtx = struct {
 
     /// Written only by the Klippy task, under Core.
     state: State = .disconnected,
+    /// Klippy's `state_message`, cut to fit: the reason for an error or a
+    /// shutdown. Empty while disconnected. Guarded by Core.
+    state_message: [1024]u8 = undefined,
+    state_message_len: usize = 0,
     /// True from handshake completion until the reader fails, in any Klippy
     /// state. Changed under `pending_mutex`, so a waiter can never register
     /// after `failAllWaiters`.
@@ -741,7 +745,7 @@ pub const KlippyCtx = struct {
                 if (parseKlippyState(result)) |state| {
                     params = "{}";
                     self.reportKlipperPaths(result);
-                    _ = self.bus.core.run(io, setState, .{ self, state });
+                    self.bus.core.run(io, applyInfo, .{ self, state, result });
                     if (state != .startup) return;
                 }
             } else |err| switch (err) {
@@ -751,6 +755,22 @@ pub const KlippyCtx = struct {
             }
             try std.Io.sleep(io, self.startup_poll_delay, .awake);
         }
+    }
+
+    fn applyInfo(self: *KlippyCtx, state: State, result: std.json.Value) void {
+        self.noteStateMessage(result);
+        _ = self.setState(state);
+    }
+
+    /// Keep the `state_message` of an `info` result or a `webhooks` status, which
+    /// omits it when it did not change. Core held.
+    fn noteStateMessage(self: *KlippyCtx, source: std.json.Value) void {
+        if (source != .object) return;
+        const message = source.object.get("state_message") orelse return;
+        if (message != .string) return;
+        const text = unicode_case.truncateUtf8(message.string, self.state_message.len);
+        @memcpy(self.state_message[0..text.len], text);
+        self.state_message_len = text.len;
     }
 
     fn reportKlipperPaths(self: *KlippyCtx, result: std.json.Value) void {
@@ -1045,6 +1065,7 @@ pub const KlippyCtx = struct {
     /// client but `exclude`, feed job state and the temperature store. Core held.
     fn applyStatus(self: *KlippyCtx, io: std.Io, status_dict: std.json.Value, eventtime: std.json.Value, exclude: ?u64) !void {
         if (status_dict.object.get("webhooks")) |wh| {
+            self.noteStateMessage(wh);
             const st: std.json.Value = if (wh == .object) wh.object.get("state") orelse .null else .null;
             if (st == .string) {
                 if (klippy_state_map.get(st.string)) |new_state| {
@@ -1418,6 +1439,7 @@ pub const KlippyCtx = struct {
         // per drop, not per retry (connect failures never reach setState).
         if (changed) std.log.info("klippy state {s} -> {s}", .{ @tagName(self.state), @tagName(new_state) });
         self.state = new_state;
+        if (new_state == .disconnected) self.state_message_len = 0;
         if (self.server_info) |info| {
             if (self.io) |io| info.state_mutex.lockUncancelable(io);
             defer if (self.io) |io| info.state_mutex.unlock(io);
@@ -1916,6 +1938,49 @@ test "setState mirrors Moonraker klippy_connected and klippy_state" {
     ctx.connected.store(true, .release);
     try std.testing.expect(!ctx.setState(.ready));
     try std.testing.expectEqualStrings("ready", info.klippy_state);
+}
+
+test "Klippy's state message follows info results and webhooks and ends with the connection" {
+    const alloc = std.testing.allocator;
+    const nb = try NullBus.init(alloc);
+    defer nb.deinit(alloc);
+    var ctx = try KlippyCtx.init(alloc, &nb.bus);
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    ctx.applyInfo(.@"error", try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state_message\":\"Option 'x' is not valid\"}", .{}));
+    try std.testing.expectEqual(State.@"error", ctx.state);
+    try std.testing.expectEqualStrings("Option 'x' is not valid", ctx.state_message[0..ctx.state_message_len]);
+    const pushed = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"webhooks\":{\"state\":\"shutdown\",\"state_message\":\"Timer too close\"}}", .{});
+    try ctx.applyStatus(std.testing.io, pushed, .{ .float = 0 }, null);
+    try std.testing.expectEqualStrings("Timer too close", ctx.state_message[0..ctx.state_message_len]);
+    for ([_]std.json.Value{ .null, .{ .object = .empty }, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state_message\":7}", .{}) }) |source| ctx.noteStateMessage(source);
+    try std.testing.expectEqualStrings("Timer too close", ctx.state_message[0..ctx.state_message_len]);
+    _ = ctx.setState(.disconnected);
+    try std.testing.expectEqual(@as(usize, 0), ctx.state_message_len);
+}
+
+test "fuzz noteStateMessage and applyInfo keep a valid UTF-8 prefix that fits" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const nb = try NullBus.init(std.testing.allocator);
+            defer nb.deinit(std.testing.allocator);
+            var ctx = try KlippyCtx.init(std.testing.allocator, &nb.bus);
+            defer ctx.deinit();
+            var buf: [1200]u8 = undefined;
+            const text = buf[0..smith.valueRangeAtMostWithHash(u16, 0, buf.len, 0)];
+            smith.bytesWithHash(text, 1);
+            var result: std.json.ObjectMap = .empty;
+            defer result.deinit(std.testing.allocator);
+            try result.put(std.testing.allocator, "state_message", .{ .string = text });
+            ctx.applyInfo(.shutdown, .{ .object = result });
+            const kept = ctx.state_message[0..ctx.state_message_len];
+            try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+            try std.testing.expect(std.mem.startsWith(u8, text, kept));
+        }
+    }.run, .{});
 }
 
 test "fuzz state publication never exposes ready before the proxy gate opens" {

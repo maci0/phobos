@@ -24,6 +24,7 @@ const turn = @import("../server/turn.zig");
 const jv = @import("../json/value.zig");
 const connections = @import("../server/connections.zig");
 const ws = @import("ws.zig");
+const welcome = @import("welcome.zig");
 const authz = @import("../components/authorization.zig");
 const file_manager = @import("../components/file_manager.zig");
 const klippy_connection = @import("../components/klippy_connection.zig");
@@ -104,6 +105,8 @@ fn authenticateCached(srv: *Server, transport: TransportType, creds: HttpCreds, 
 pub const Response = struct {
     status: std.http.Status,
     body: []const u8,
+    /// Sent in place of the JSON and CORS headers.
+    headers: ?[]const std.http.Header = null,
     /// `Allow` header value for a 405 response (RFC 9110 §15.5.6). Null on every
     /// other response; the transport appends it from here so the header is
     /// derived once, in `handleParsed`, where the route is known.
@@ -338,7 +341,7 @@ fn transportRouteVerb(srv: *const Server, path: []const u8) ?RequestType {
     if (std.mem.eql(u8, path, jsonrpc_path)) return .POST;
     if (std.mem.eql(u8, path, upload_path)) return if (srv.file_ctx != null) .POST else null;
     if (std.mem.eql(u8, path, octoprint_upload_path)) return if (srv.file_ctx != null and srv.octoprint_upload) .POST else null;
-    for ([_][]const u8{ "/server/redirect", "/websocket", "/klippysocket" }) |name| if (std.mem.eql(u8, path, name)) return .GET;
+    for ([_][]const u8{ "/", "/server/redirect", "/websocket", "/klippysocket" }) |name| if (std.mem.eql(u8, path, name)) return .GET;
     return null;
 }
 
@@ -435,6 +438,10 @@ pub fn handleParsed(
     // serveConnInner handles upgrades; these are plain requests.
     if (method == .GET and (std.mem.eql(u8, path, "/websocket") or std.mem.eql(u8, path, "/klippysocket")))
         return errorResponse(alloc, .bad_request, "Can \"Upgrade\" only to \"WebSocket\".");
+
+    // The page answers a client without access too, but tells it less.
+    if (method == .GET and std.mem.eql(u8, path, "/"))
+        return welcome.response(srv, creds, authenticate(srv, transport, creds, alloc, true) != .unauthorized, alloc);
 
     // File manager download / delete: /server/files/<root>/<path...>. Matched by
     // prefix so the dynamic tail is captured. Skips the named sub-routes
@@ -777,7 +784,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         } else {
             // A 405 carries its Allow list as a real header, not just fields
             // in the body: clients discover the supported verbs from it.
-            var resp_headers = headers;
+            var resp_headers = resp.headers orelse headers;
             const extra: usize = @intFromBool(resp.allow != null) + @intFromBool(resp.retry_after != null);
             if (extra > 0) {
                 const with_extra = try alloc.alloc(std.http.Header, headers.len + extra);
@@ -4079,6 +4086,8 @@ test "routes outside the registry answer wrong verbs, plain socket requests and 
         .{ .GET, jsonrpc_path, "", 405, "POST, OPTIONS" },
         .{ .POST, "/server/redirect", "", 405, "GET, OPTIONS" },
         .{ .POST, "/websocket", "", 405, "GET, OPTIONS" },
+        .{ .POST, "/", "", 405, "GET, OPTIONS" },
+        .{ null, "/", "", 405, "GET, OPTIONS" },
         .{ .GET, "/websocket", "", 400, null },
         .{ .GET, "/klippysocket", "", 400, null },
         .{ .GET, "/server/files/gcodes/sub", "", 403, null },

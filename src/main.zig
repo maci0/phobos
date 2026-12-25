@@ -1246,9 +1246,10 @@ pub fn buildDumpApiJson(alloc: std.mem.Allocator, aio: std.Io, data_path: ?[]con
     sort_strings.sort(&notifications);
 
     // Transport routes phobos serves (sorted). These are the non-register_endpoint
-    // Tornado routes (api/api_surface.json router_routes): the JSON-RPC bridge,
-    // the client websocket, the Klippy bridge socket, and the CORS redirect.
-    const router_routes = [_][]const u8{ "/klippysocket", "/server/jsonrpc", "/server/redirect", "/websocket" };
+    // Tornado routes (api/api_surface.json router_routes): the welcome page
+    // (`<dynamic>` there), the JSON-RPC bridge, the client websocket, the Klippy
+    // bridge socket, and the CORS redirect.
+    const router_routes = [_][]const u8{ "/", "/klippysocket", "/server/jsonrpc", "/server/redirect", "/websocket" };
 
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
@@ -1710,7 +1711,7 @@ test "dumpApi: output contains upstream and timelapse notifications" {
     try std.testing.expectEqual(@as(usize, 28), notifs.items.len);
 }
 
-test "dumpApi: output contains all four router routes" {
+test "dumpApi: output contains all five router routes" {
     const alloc = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.smp_allocator, .{ .stack_size = listener.Listener.handler_stack_size });
     defer threaded.deinit();
@@ -1731,7 +1732,8 @@ test "dumpApi: output contains all four router routes" {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out, .{});
     defer parsed.deinit();
     const routes = parsed.value.object.get("router_routes").?.array;
-    try std.testing.expectEqual(@as(usize, 4), routes.items.len);
+    try std.testing.expectEqual(@as(usize, 5), routes.items.len);
+    try std.testing.expectEqualStrings("/", routes.items[0].string);
 }
 
 test "dumpApi: output is valid JSON with all required top-level keys" {
