@@ -357,6 +357,11 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
         for (try c.optionNames(name, alloc)) |option| {
             const value = try redactedValue(alloc, option, c.get(name, option) orelse continue);
             try raw.put(alloc, option, .{ .string = value });
+            // Null without a value, else a number.
+            if (std.mem.eql(u8, option, "max_login_attempts") and std.mem.eql(u8, name, "authorization")) {
+                try section.put(alloc, option, try coerceStringToValue(alloc, value, .{ .integer = 0 }));
+                continue;
+            }
             try section.put(alloc, option, if (section.get(option)) |default| try coerceStringToValue(alloc, value, default) else .{ .string = value });
         }
         try orig_obj.put(alloc, name, .{ .object = raw });
@@ -746,9 +751,13 @@ test "buildServerConfig reports Moonraker 0.11 enable_moonlight and use_xheaders
     try std.testing.expectEqual(true, defaults.get("server").?.object.get("use_xheaders").?.bool);
     var cfg = config_mod.ConfigParser.init(a);
     defer cfg.deinit();
-    try cfg.parseString("[server]\nuse_xheaders: False\n");
+    try cfg.parseString("[server]\nuse_xheaders: False\n[authorization]\nmax_login_attempts: 6\n");
     const configured = (try buildServerConfig(a, &cfg, null)).object.get("config").?.object;
     try std.testing.expectEqual(false, configured.get("server").?.object.get("use_xheaders").?.bool);
+    try std.testing.expectEqual(6, configured.get("authorization").?.object.get("max_login_attempts").?.integer);
+    // Loopback is trusted only without the section.
+    try std.testing.expectEqual(1, defaults.get("authorization").?.object.get("trusted_clients").?.array.items.len);
+    try std.testing.expectEqual(0, configured.get("authorization").?.object.get("trusted_clients").?.array.items.len);
 }
 
 test "buildServerConfig defaults match enforced defaults (provider, transition delay)" {

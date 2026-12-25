@@ -532,6 +532,13 @@ pub const MqttCtx = struct {
         self.klippy_connected = connected;
     }
 
+    /// The status objects to ask Klipper for when its first status came before
+    /// the broker was connected, once; null otherwise. Caller owns them.
+    pub fn missedStatus(self: *MqttCtx, alloc: std.mem.Allocator) !?std.json.Value {
+        const status = if (self.status) |*status| status else return null;
+        return if (status.takeMissed()) try status.subscription(alloc) else null;
+    }
+
     pub fn klippyStatus(self: *MqttCtx, status: std.json.Value, eventtime: std.json.Value) !void {
         const owner = if (self.status) |*owner| owner else return;
         const timestamp: f64 = switch (eventtime) {

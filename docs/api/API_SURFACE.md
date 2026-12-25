@@ -542,6 +542,8 @@ Endpoints with `auth_required=False`: `/access/login`, `/access/refresh_jwt`,
 > in. With the section, `trusted_clients` alone decides, as in Moonraker. A logged-in user
 > gets 403 for creating or deleting users, the user list and the API key, which Moonraker
 > allows them. A oneshot token ends with the login of its user.
+> `max_login_attempts` locks an address out until a restart, as in Moonraker. Without it
+> ten failures within five minutes refuse a user name or address for that time (429).
 
 **CORS:** `cors_domains` config; `check_cors(origin)` matches origin against allowed
 regex domains; wildcards/trailing-slash rejected. Applied in request handlers.

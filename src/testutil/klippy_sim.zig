@@ -307,6 +307,8 @@ pub const KlippySim = struct {
                 "\"result\":{\"echo\":true}"
             else if (std.mem.eql(u8, request.method, "objects/query") and request.params.objects == null)
                 "\"error\":{\"error\":\"WebRequestError\",\"message\":\"Missing Argument [objects]\"}"
+            else if (std.mem.eql(u8, request.method, "objects/query") and request.params.objects.? == .object and request.params.objects.?.object.contains("mcu"))
+                "\"result\":{\"eventtime\":2,\"status\":{\"mcu\":{\"mcu_version\":\"sim\",\"freq\":1}}}"
             else if (std.mem.eql(u8, request.method, "objects/query") or std.mem.eql(u8, request.method, "register_remote_method"))
                 "\"result\":null"
             else

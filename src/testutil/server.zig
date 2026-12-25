@@ -1203,7 +1203,7 @@ test "failed requests give Moonraker's status, code and reason" {
         .{ "server.files.zip", "{\"items\":[]}", 400, "At least one file or directory must be specified" },
         .{ "server.history.get_job", "{\"uid\":\"none\"}", 400, "Invalid job uid: none" },
         .{ "server.history.get_job", "{\"uid\":\"FFFF\"}", -32601, "Invalid job uid: FFFF" },
-        .{ "server.history.list", "{\"order\":\"up\"}", 400, "Invalid `order` value: up" },
+        .{ "server.history.list", "{\"order\":\"up\"}", 400, "Invalid `order` value: UP" },
         .{ "server.history.list", "{\"limit\":\"many\"}", 400, "Unable to convert argument [limit] to <class 'int'>: value received: many" },
         .{ "server.job_queue.post_job", "{\"filenames\":[\"none.gcode\"]}", 400, "G-Code File none.gcode does not exist" },
         .{ "server.logs.rollover", "{\"application\":\"none\"}", 400, "Unknown application none" },
@@ -2945,6 +2945,32 @@ test "printer: history records who started a print, by request, upload and queue
         const job = list.object.get("result").?.object.get("jobs").?.array.items[0].object;
         try std.testing.expectEqualStrings(try a.print("{s}.gcode", .{name}), job.get("filename").?.string);
         try std.testing.expectEqualStrings(if (start == .nobody) "No User" else "_TRUSTED_USER_", job.get("user").?.string);
+    }
+}
+
+test "MQTT publishes Klipper's first status when the broker connects later" {
+    const mqtt = @import("../components/mqtt.zig");
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = ts.app.mqtt_ctx;
+    try ctx.setConfig(.{ .address = "127.0.0.1", .instance_name = "p", .clock_io = ts.io, .status_objects = try mqtt.parseStatusObjects(a, "mcu=mcu_version") });
+    const status = &ctx.status.?;
+    try ts.app.core.run(ts.io, mqtt.MqttCtx.klippyState, .{ ctx, true });
+    const first = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"mcu\":{\"mcu_version\":\"v1\"}}", .{});
+    try ts.app.core.run(ts.io, mqtt.MqttCtx.klippyStatus, .{ ctx, first, std.json.Value{ .float = 1 } });
+    // Only the start of the connection is queued.
+    try std.testing.expectEqual(1, status.pending.len);
+    status.setBrokerConnected(true);
+    // Asked for once.
+    for (0..2) |_| {
+        try app_mod.SensorMqttBridge.publishMissedStatus(ts.app, ts.io, a);
+        try std.testing.expectEqual(2, status.pending.len);
+        try std.testing.expectEqualStrings("{\"mcu\":{\"mcu_version\":\"sim\"}}", status.pending.at(1).update.bytes);
     }
 }
 

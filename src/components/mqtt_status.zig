@@ -50,6 +50,8 @@ pub const StatusCtx = struct {
     pending_bytes: usize = 0,
     klippy_connected: bool = false,
     initial_pending: bool = false,
+    /// The first status came while the broker was not connected.
+    initial_missed: bool = false,
     broker_connected: bool = false,
     stopping: bool = false,
     wake: Io.Event = .unset,
@@ -138,6 +140,14 @@ pub const StatusCtx = struct {
         self.broker_connected = connected;
     }
 
+    /// Whether the first status since Klipper connected was dropped, once.
+    pub fn takeMissed(self: *StatusCtx) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        defer self.initial_missed = false;
+        return self.initial_missed;
+    }
+
     /// The query/subscribe response starts a fresh timer, including an empty snapshot.
     pub fn klippyStarted(self: *StatusCtx, status: std.json.Value, eventtime: f64) !void {
         return self.enqueue(status, eventtime, true);
@@ -155,8 +165,9 @@ pub const StatusCtx = struct {
         defer self.mutex.unlock(self.io);
         if (self.stopping) return error.Stopped;
         if (!self.enabled() or (!started and !self.klippy_connected)) return;
-        // Moonraker ignores updates while MQTT is disconnected, including the initial snapshot.
+        // Moonraker ignores updates while MQTT is disconnected.
         if (!self.broker_connected and !started) {
+            if (self.initial_pending) self.initial_missed = true;
             self.initial_pending = false;
             return;
         }
@@ -212,6 +223,7 @@ pub const StatusCtx = struct {
         self.pending.pushBackAssumeCapacity(.disconnected);
         self.klippy_connected = false;
         self.initial_pending = false;
+        self.initial_missed = false;
         self.wake.set(self.io);
     }
 
@@ -490,6 +502,35 @@ test "mqtt status interval merges latest fields and disconnect flushes in order"
     try ctx.tick(101);
     try ctx.tick(101.5);
     try std.testing.expectEqual(@as(usize, 3), capture.messages.items.len);
+}
+
+test "a first status that came before the broker is reported missed once" {
+    const alloc = std.testing.allocator;
+    const selectors = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extruder\":null}", .{});
+    defer selectors.deinit();
+    const status = try std.json.parseFromSlice(std.json.Value, alloc, "{\"extruder\":{\"temperature\":20}}", .{});
+    defer status.deinit();
+    var ctx = StatusCtx.init(alloc, std.testing.io);
+    defer ctx.deinit();
+    try ctx.setConfig(.{ .instance_name = "forge", .status_objects = selectors.value });
+    try std.testing.expect(!ctx.takeMissed());
+    try ctx.klippyStarted(.{ .object = .empty }, 1);
+    try std.testing.expect(!ctx.takeMissed());
+    try ctx.ingest(status.value, 1);
+    try std.testing.expect(ctx.takeMissed());
+    // Later updates are not the first status.
+    try ctx.ingest(status.value, 2);
+    try std.testing.expect(!ctx.takeMissed());
+    // Klipper disconnected before anybody asked.
+    try ctx.klippyDisconnected();
+    try ctx.klippyStarted(.{ .object = .empty }, 3);
+    try ctx.ingest(status.value, 3);
+    try ctx.klippyDisconnected();
+    try std.testing.expect(!ctx.takeMissed());
+    ctx.setBrokerConnected(true);
+    try ctx.klippyStarted(.{ .object = .empty }, 4);
+    try ctx.ingest(status.value, 4);
+    try std.testing.expect(!ctx.takeMissed());
 }
 
 test "mqtt status timer sleeps while its cache is empty and keeps its schedule" {

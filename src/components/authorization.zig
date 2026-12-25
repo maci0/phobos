@@ -741,6 +741,11 @@ pub const AuthCtx = struct {
     login_failures: std.StringHashMapUnmanaged(std.ArrayList(i64)) = .{},
     /// Total failed-login entries retained across usernames/IPs (bounded).
     login_failure_count: usize = 0,
+    /// `[authorization] max_login_attempts`: an address with this many failed
+    /// logins in a row cannot log in until a restart. Null: no such limit.
+    max_login_attempts: ?u32 = null,
+    /// Failed logins in a row by address, counted only with that limit.
+    failed_in_a_row: std.AutoArrayHashMapUnmanaged(AddressKey, u32) = .empty,
     /// Called with a user name after the change is stored, with no lock of this
     /// component held: under Core for a logout or deletion, off Core for a creation.
     on_user_change: ?*const fn (*anyopaque, UserChange, []const u8) void = null,
@@ -784,6 +789,7 @@ pub const AuthCtx = struct {
             list.deinit(self.gpa);
         }
         self.login_failures.deinit(self.gpa);
+        self.failed_in_a_row.deinit(self.gpa);
         if (self.domains) |d| d.destroy(self.gpa);
         if (self.trusted_owned) {
             self.gpa.free(self.trusted.ips);
@@ -1069,6 +1075,43 @@ pub const login_failure_window_s: i64 = 300;
 /// map cannot grow without bound under credential stuffing.
 pub const max_login_failure_entries: usize = 4096;
 
+/// Length and bytes of an address, the same for both spellings of an IPv4 one.
+const AddressKey = [17]u8;
+
+fn addressKey(remote_ip: ?[]const u8) ?AddressKey {
+    const bytes = addrBytes(parseIp(remote_ip orelse return null) catch return null);
+    var key: AddressKey = @splat(0);
+    key[0] = bytes.len;
+    @memcpy(key[1..][0..bytes.len], bytes.bytes());
+    return key;
+}
+
+/// Whether `max_login_attempts` locks the address out. Caller holds `mutex`.
+fn lockedOut(c: *AuthCtx, remote_ip: ?[]const u8) bool {
+    const max = c.max_login_attempts orelse return false;
+    return (c.failed_in_a_row.get(addressKey(remote_ip) orelse return false) orelse 0) >= max;
+}
+
+/// Count a login for `max_login_attempts`; a success starts over. At capacity
+/// the address with the fewest failures is forgotten, so that a flood from many
+/// addresses releases a locked one last. Caller holds `mutex`.
+fn countAttempt(c: *AuthCtx, remote_ip: ?[]const u8, success: bool) void {
+    if (c.max_login_attempts == null) return;
+    const key = addressKey(remote_ip) orelse return;
+    if (success) {
+        _ = c.failed_in_a_row.swapRemove(key);
+        return;
+    }
+    if (c.failed_in_a_row.getPtr(key)) |count| {
+        count.* +|= 1;
+        return;
+    }
+    if (c.failed_in_a_row.count() >= max_login_failure_entries)
+        c.failed_in_a_row.swapRemoveAt(std.mem.findMin(u32, c.failed_in_a_row.values()));
+    c.failed_in_a_row.put(c.gpa, key, 1) catch |err|
+        std.log.warn("failed login not counted: {}", .{err});
+}
+
 /// Failure key for `tag`+`src` ("u:<user>" / "i:<ip>", so a username cannot
 /// collide with an IP). Null when the bounded buffer cannot hold it (such a
 /// key just is not throttled). Caller holds `mutex`; `buf` must outlive use.
@@ -1312,13 +1355,16 @@ fn loginOrCreate(
         return created;
     } else {
         const now = nowSecondsInt(c.io);
+        if (lockedOut(c, remote_ip)) return error_text.fail(error.Unauthorized, "Unauthorized, Maximum Login Attempts Reached", .{});
         if (loginThrottled(c, username, remote_ip, now)) return error.TooManyAttempts;
         if (c.users.getPtr(username)) |user| if (!std.mem.eql(u8, user.source, source)) return error.Unauthorized;
         const user = checkPassword(c, username, password) orelse {
             recordLoginFailure(c, username, remote_ip, now);
+            countAttempt(c, remote_ip, false);
             return error.InvalidPassword;
         };
         clearLoginFailures(c, username, remote_ip);
+        countAttempt(c, remote_ip, true);
         return issueTokens(c, alloc, user.*, false);
     }
 }
@@ -2593,6 +2639,43 @@ test "login: unknown user indistinguishable from wrong password; throttle engage
     ));
 }
 
+test "max_login_attempts locks an address out until a restart" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    ctx.max_login_attempts = 2;
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"ann\",\"password\":\"good\"}"), a);
+    const login = struct {
+        fn run(c: *AuthCtx, al: std.mem.Allocator, password: []const u8, ip: []const u8) !void {
+            _ = try handleLogin(@ptrCast(c), try mkParams(al, try al.print("{{\"username\":\"ann\",\"password\":\"{s}\",\"_remote_ip\":\"{s}\"}}", .{ password, ip })), al);
+        }
+    }.run;
+    // A login starts the count over.
+    try testing.expectError(error.InvalidPassword, login(&ctx, a, "bad", "192.0.2.1"));
+    try login(&ctx, a, "good", "192.0.2.1");
+    for (0..2) |_| try testing.expectError(error.InvalidPassword, login(&ctx, a, "bad", "192.0.2.1"));
+    for ([_][]const u8{ "192.0.2.1", "::ffff:192.0.2.1" }) |ip| {
+        error_text.clear();
+        try testing.expectError(error.Unauthorized, login(&ctx, a, "good", ip));
+        try testing.expectEqualStrings("Unauthorized, Maximum Login Attempts Reached", error_text.take(error.Unauthorized).?.text);
+    }
+    // Time does not release it, and other addresses are not concerned.
+    for ([_]u8{ 'u', 'i' }) |tag| {
+        var buf: [32]u8 = undefined;
+        dropFailureBucket(&ctx, failureKey(tag, if (tag == 'u') "ann" else "192.0.2.1", &buf).?);
+    }
+    try testing.expectError(error.Unauthorized, login(&ctx, a, "good", "192.0.2.1"));
+    try login(&ctx, a, "good", "192.0.2.2");
+    // A full table keeps the locked address.
+    for (0..max_login_failure_entries) |i| countAttempt(&ctx, try a.print("10.0.{d}.{d}", .{ i / 256, i % 256 }), false);
+    try testing.expectEqual(max_login_failure_entries, ctx.failed_in_a_row.count());
+    try testing.expect(lockedOut(&ctx, "192.0.2.1"));
+}
+
 test "validateIdentifyCredential: failed WS guesses count toward login throttle" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -3494,6 +3577,30 @@ test "login auth_required=false on the route" {
 }
 
 // --- Fuzz tests ---
+
+test "fuzz lockedOut: exactly the limit of failures in a row locks" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var ctx = try mkCtx(testing.allocator, &mem);
+            defer ctx.deinit();
+            var bytes: [16]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            ctx.max_login_attempts = 1 + bytes[0] % 4;
+            var row: u32 = 0;
+            for (bytes[1..]) |b| {
+                const success = b % 4 == 0;
+                countAttempt(&ctx, "192.0.2.1", success);
+                row = if (success) 0 else row + 1;
+                try testing.expectEqual(row >= ctx.max_login_attempts.?, lockedOut(&ctx, "192.0.2.1"));
+                try testing.expect(!lockedOut(&ctx, "192.0.2.2"));
+                countAttempt(&ctx, bytes[0 .. b % 16], false);
+                _ = lockedOut(&ctx, bytes[0 .. b % 16]);
+            }
+        }
+    }.run, .{});
+}
 
 test "fuzz dropOneshots: only the tokens of the named user go" {
     try testing.fuzz({}, struct {

@@ -240,6 +240,8 @@ pub const Device = struct {
     /// A task of the timer worker is running this device's scheduled work.
     running: bool = false,
 
+    /// Position in the configuration, in which clients list the devices.
+    order: usize = 0,
     name: []const u8,
     type_str: []const u8,
     state: [:0]const u8, // "on" | "off" | "init" | "error"
@@ -1082,6 +1084,7 @@ pub const PowerCtx = struct {
         errdefer self.gpa.free(k);
         var dev = try opts.dupe(self.gpa);
         errdefer dev.deinit(self.gpa);
+        dev.order = if (self.devices.getPtr(opts.name)) |prior| prior.order else self.devices.count();
         // Parse once at add time (configure already validated). Devices
         // added directly in tests pass templates too.
         if (dev.request_template) |source| dev.parsed_request_template = try templates.Template.init(self.gpa, source);
@@ -1506,9 +1509,15 @@ pub fn invalidAction(alloc: std.mem.Allocator, requested: []const u8) error{ Inv
 pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     var arr: std.json.Array = .init(alloc);
-    for (try sortedKeys(alloc, ctx.devices)) |name| {
-        try arr.append(try buildDeviceInfo(alloc, ctx.devices.getPtr(name).?));
-    }
+    const devices = try alloc.alloc(*const Device, ctx.devices.count());
+    var it = ctx.devices.valueIterator();
+    for (devices) |*dev| dev.* = it.next().?;
+    std.mem.sort(*const Device, devices, {}, struct {
+        fn before(_: void, a: *const Device, b: *const Device) bool {
+            return a.order < b.order;
+        }
+    }.before);
+    for (devices) |dev| try arr.append(try buildDeviceInfo(alloc, dev));
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "devices", .{ .array = arr });
     return .{ .object = obj };
@@ -1556,7 +1565,9 @@ pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
 fn requestFailure(ctx: *PowerCtx, params: std.json.Value, name: []const u8, action: []const u8, err: anyerror, alloc: std.mem.Allocator) anyerror {
     if (err != error.DeviceRequestFailed) return err;
     const failed = ctx.findDevice(name) orelse return error.NotFound;
-    const message = try alloc.print("Error Setting Device Status: {s} to {s}: {s}", .{ name, failed.requested_state orelse action, failed.request_error orelse "DeviceRequestFailed" });
+    const target = failed.requested_state orelse action;
+    std.log.warn("power device '{s}' not switched to {s}: {s}", .{ name, target, failed.request_error orelse "no answer" });
+    const message = try alloc.print("Error Setting Device Status: {s} to {s}", .{ name, target });
     return if (try jsonrpc.setErrorReply(alloc, params, .bad_request, message)) error.UpstreamRequestFailed else err;
 }
 
@@ -1927,7 +1938,7 @@ test "handleSingleDevice: a failed device request sets error and fails" {
     const params = try objParams(a, "{\"device\":\"psu\",\"action\":\"toggle\",\"_method\":\"POST\"}");
     try testing.expectError(error.UpstreamRequestFailed, handleSingleDevice(@ptrCast(&ctx), params, a));
     const reply = try jsonrpc.errorReply(error.UpstreamRequestFailed, params, a);
-    try testing.expectEqualStrings("Error Setting Device Status: psu to on: HttpStatus", reply.message);
+    try testing.expectEqualStrings("Error Setting Device Status: psu to on", reply.message);
     try testing.expectEqual(@as(usize, generic_request_attempts), device.requests);
     try testing.expectEqualStrings("error", ctx.findDevice("psu").?.state);
 }
@@ -2017,6 +2028,19 @@ test "handleDevices: returns device info shape for configured device" {
     try testing.expectEqualStrings("gpio", d.get("type").?.string);
     try testing.expectEqual(false, d.get("locked_while_printing").?.bool);
     try testing.expect(d.get("is_shutdown") == null);
+}
+
+test "handleDevices: lists the devices in the order of the configuration" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = testCtx(testing.allocator);
+    defer ctx.deinit();
+    // The last one replaces the second.
+    for ([_][]const u8{ "psu", "lamp", "fan", "lamp" }) |name| try ctx.addDevice(.{ .name = name, .type_str = "gpio", .state = "off" });
+    const devices = (try handleDevices(@ptrCast(&ctx), .null, a)).object.get("devices").?.array.items;
+    try testing.expectEqual(3, devices.len);
+    for ([_][]const u8{ "psu", "lamp", "fan" }, devices) |name, dev| try testing.expectEqualStrings(name, dev.object.get("device").?.string);
 }
 
 // ---- handleSingleDevice (GET semantics) ----
@@ -2345,7 +2369,7 @@ test "a device that cannot be switched fails the batch request" {
     defer reg.deinit();
     try registerPower(&reg, &ctx);
     for ([_][2][]const u8{
-        .{ "on\",\"params\":{\"none\":null,\"broken\":null}", "Error Setting Device Status: broken to on: HttpStatus" },
+        .{ "on\",\"params\":{\"none\":null,\"broken\":null}", "\"Error Setting Device Status: broken to on\"" },
         .{ "off\",\"params\":{\"locked\":null}", "Unable to change power for locked while printing" },
         .{ "status\",\"params\":{\"none\":null,\"broken\":null}", "{\"none\":\"device_not_found\",\"broken\":\"init\"}" },
     }) |case| {

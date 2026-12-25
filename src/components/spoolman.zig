@@ -150,6 +150,9 @@ pub const SpoolmanCtx = struct {
     /// to clear the active spool under the Core lock.
     on_spool_deleted: ?*const fn (ctx: *anyopaque, spool_id: i64) void = null,
     on_spool_deleted_ctx: ?*anyopaque = null,
+    /// Called under Core after the active spool changed.
+    on_active_spool: ?*const fn (ctx: *anyopaque, spool_id: ?i64) void = null,
+    on_active_spool_ctx: ?*anyopaque = null,
     /// Accounting and active selection are guarded by Core.
     pending_reports: std.array_hash_map.Auto(i64, PendingReport) = .empty,
     active_spool: ?i64 = null,
@@ -708,6 +711,7 @@ pub const SpoolmanCtx = struct {
         self.active_spool = spool_id;
         self.highest_epos = self.last_epos;
         if (previous) |id| self.removeEmptyReport(id);
+        if (self.on_active_spool) |changed| changed(self.on_active_spool_ctx.?, spool_id);
 
         // Emit notification only when a live event loop is available.
         const io = self.io orelse return;
@@ -934,6 +938,34 @@ const ProxyResponse = struct {
     body: []const u8,
 };
 
+/// `name` as Moonraker spells it for clients: "x-total-count" becomes
+/// "X-Total-Count". The caller owns the copy.
+fn headerName(alloc: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]u8 {
+    const out = try alloc.dupe(u8, name);
+    for (out, 0..) |*c, i| c.* = if (i == 0 or out[i - 1] == '-') std.ascii.toUpper(c.*) else std.ascii.toLower(c.*);
+    return out;
+}
+
+test headerName {
+    for ([_][2][]const u8{ .{ "x-total-count", "X-Total-Count" }, .{ "ETag", "Etag" }, .{ "Content-TYPE", "Content-Type" }, .{ "", "" } }) |case| {
+        const name = try headerName(testing.allocator, case[0]);
+        defer testing.allocator.free(name);
+        try testing.expectEqualStrings(case[1], name);
+    }
+}
+
+test "fuzz headerName: changes only the case" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var buf: [64]u8 = undefined;
+            const text = buf[0..smith.slice(&buf)];
+            const name = try headerName(testing.allocator, text);
+            defer testing.allocator.free(name);
+            try testing.expect(std.ascii.eqlIgnoreCase(text, name));
+        }
+    }.run, .{});
+}
+
 /// Decode external JSON without passing excessive nesting to the serializer.
 /// Strings and parsed storage borrow the request arena and response body.
 fn parseProxyBody(alloc: std.mem.Allocator, body: []const u8) error{ OutOfMemory, InvalidUtf8 }!std.json.Value {
@@ -1019,7 +1051,7 @@ fn proxyRoundTrip(
     var it = response.head.iterateHeaders();
     while (it.next()) |h| {
         if (!std.unicode.utf8ValidateSlice(h.name) or !std.unicode.utf8ValidateSlice(h.value)) return error.InvalidUtf8;
-        try headers_out.put(out, try out.dupe(u8, h.name), .{ .string = try out.dupe(u8, h.value) });
+        try headers_out.put(out, try headerName(out, h.name), .{ .string = try out.dupe(u8, h.value) });
     }
     var transfer_buf: [4096]u8 = undefined;
     const reader = response.reader(&transfer_buf);

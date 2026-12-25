@@ -1223,6 +1223,10 @@ pub const App = struct {
                 if (days <= 0) return error.InvalidValue;
                 self.auth_ctx.login_timeout_days = days;
             }
+            if (try optional(cfg.getInt("authorization", "max_login_attempts"))) |attempts| {
+                if (attempts <= 0) return error.InvalidValue;
+                self.auth_ctx.max_login_attempts = std.math.lossyCast(u32, attempts);
+            }
             // default_source names the source assumed at login when the
             // request omits one; an empty present value fails startup like
             // the other present-but-invalid values above.
@@ -1383,6 +1387,9 @@ pub const App = struct {
         self.spoolman_ctx.setSyncRate(sync_rate) catch |err| return cfg.reject("sync_rate", err);
         // Last: a server starts the workers.
         self.spoolman_ctx.setServerUrl(server) catch |err| return cfg.reject("server", err);
+        try self.history_ctx.trackSpools(self.spoolman_ctx.active_spool);
+        self.spoolman_ctx.on_active_spool = activeSpoolSet;
+        self.spoolman_ctx.on_active_spool_ctx = self.history_ctx;
     }
 
     /// `[update_manager]` and its `[update_manager <name>]` sections. Paths are
@@ -1529,6 +1536,8 @@ pub const App = struct {
     }
 
     fn addHistoryFieldSection(self: *App, section: Section, name: []const u8) !void {
+        // `[spoolman]` provides this field without a section.
+        if (std.mem.eql(u8, name, "spool_ids") and std.mem.eql(u8, section.text("provider") orelse "", "spoolman") and self.history_ctx.spoolField() != null) return;
         const strategy = history_component.AuxStrategy.parse(section.text("strategy") orelse "basic") catch |err| return section.cfg.reject("strategy", err);
         try self.history_ctx.registerAuxFieldOptions(try section.required("provider"), name, try section.required("parameter"), section.text("units"), strategy, .{
             .description = section.text("description"),
@@ -2206,6 +2215,12 @@ fn mqttApiDispatch(ctx: *anyopaque, request: std.json.Value, alloc: std.mem.Allo
     }, request, alloc);
 }
 
+/// The active spool changed. Runs under Core.
+fn activeSpoolSet(ctx: *anyopaque, spool_id: ?i64) void {
+    const history: *HistoryCtx = @ptrCast(@alignCast(ctx));
+    history.recordSpool(spool_id);
+}
+
 /// Spoolman WS spool-deletion hook: clear the active spool (if it was the
 /// deleted one) under the Core lock. Runs off the WS supervisor thread.
 fn spoolmanSpoolDeleted(ctx: *anyopaque, spool_id: i64) void {
@@ -2257,6 +2272,19 @@ pub const SensorMqttBridge = struct {
             return;
         };
         for (drivers) |d| app.mqtt_ctx.subscribeTopicLive(d.topic, d.qos);
+        publishMissedStatus(app, io, arena.allocator()) catch |err|
+            std.log.warn("MQTT: Klipper's status not published on connect: {}", .{err});
+    }
+
+    /// Klipper gave its first status before the broker was connected: ask again.
+    pub fn publishMissedStatus(app: *App, io: std.Io, alloc: std.mem.Allocator) !void {
+        const selectors = try app.mqtt_ctx.missedStatus(alloc) orelse return;
+        var params: std.json.ObjectMap = .empty;
+        try params.put(alloc, "objects", selectors);
+        const reply = try app.klippy_ctx.requestQuiet("objects/query", .{ .object = params }, alloc);
+        if (reply != .object) return error.InvalidStatus;
+        const status = reply.object.get("status") orelse return error.InvalidStatus;
+        try app.core.run(io, MqttCtx.klippyStatus, .{ app.mqtt_ctx, status, reply.object.get("eventtime") orelse return error.InvalidStatus });
     }
 
     /// A `qos` of 0 selects `[mqtt] default_qos` (see `MqttCtx.subscribeTopicLive`).
@@ -2390,6 +2418,8 @@ test "setConfig rejects invalid security and server values, valid values apply" 
         "[authorization]\nenable_api_key: maybe\n",
         "[authorization]\nlogin_timeout: -5\n",
         "[authorization]\nlogin_timeout: soon\n",
+        "[authorization]\nmax_login_attempts: 0\n",
+        "[authorization]\nmax_login_attempts: few\n",
         "[server]\nuse_xheaders: perhap\n",
         "[server]\nmax_websocket_connections: many\n",
         "[server]\nmax_websocket_connections: 0\n",
@@ -2419,7 +2449,7 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     }
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(aio, .{ .sub_path = "good.cfg", .data = "[authorization]\nforce_logins: true\nlogin_timeout: 30\n[server]\nuse_xheaders: false\nhttp_header_timeout: 120\n" });
+    try tmp.dir.writeFile(aio, .{ .sub_path = "good.cfg", .data = "[authorization]\nforce_logins: true\nlogin_timeout: 30\nmax_login_attempts: 4\n[server]\nuse_xheaders: false\nhttp_header_timeout: 120\n" });
     const path = try tmp.dir.realPathFileAlloc(aio, "good.cfg", alloc);
     defer alloc.free(path);
     var app = try testApp(alloc, aio, &tmp);
@@ -2429,6 +2459,7 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     // The section without `trusted_clients` trusts nobody.
     try std.testing.expect(!app.auth_ctx.trusted.isTrusted(try std.Io.net.IpAddress.parse("127.0.0.1", 0)));
     try std.testing.expectEqual(@as(i64, 30), app.auth_ctx.login_timeout_days);
+    try std.testing.expectEqual(4, app.auth_ctx.max_login_attempts.?);
     try std.testing.expect(!app.use_xheaders);
     try std.testing.expectEqual(@as(i64, 120), app.http_header_timeout.toSeconds());
     try std.testing.expectEqual(@as(i64, 120), app.httpServer(aio).http_header_timeout.toSeconds());

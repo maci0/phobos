@@ -83,6 +83,8 @@ pub const AuxOptions = struct {
     report_maximum: bool = false,
     precision: ?i64 = null,
     sensor_config: bool = false,
+    /// The values are ids: integers, and a job starts with the latest one.
+    ids: bool = false,
 };
 const max_collected_values = 100;
 /// Hard cap on registered aux fields. Config can name many `[sensor]` /
@@ -143,7 +145,7 @@ pub const AuxField = struct {
             // No reading yet: seeding 0 would fabricate a value for delta/
             // maximum/minimum jobs (e.g. negative-only maxima report 0).
             const value = self.latest orelse return;
-            if (self.strategy == .collect) return;
+            if (self.strategy == .collect and !self.options.ids) return;
             if (self.strategy == .average) {
                 self.has_value = true;
                 self.last = value;
@@ -371,6 +373,30 @@ pub const HistoryCtx = struct {
         });
     }
 
+    /// Report the ids of the spools used by each job, as Moonraker's Spoolman
+    /// component does.
+    pub fn trackSpools(self: *HistoryCtx, active: ?i64) !void {
+        try self.registerAuxFieldOptions("spoolman", "spool_ids", "spool_id", null, .collect, .{
+            .description = "Spool IDs used",
+            .init_tracker = true,
+            .report_total = false,
+            .sensor_config = true,
+            .ids = true,
+        });
+        self.recordSpool(active);
+    }
+
+    pub fn spoolField(self: *HistoryCtx) ?*AuxField {
+        for (self.aux_fields.items) |*f| if (f.options.ids) return f;
+        return null;
+    }
+
+    /// The active spool changed; null for none. Caller holds Core.
+    pub fn recordSpool(self: *HistoryCtx, spool_id: ?i64) void {
+        const f = self.spoolField() orelse return;
+        if (spool_id) |id| self.recordReading(f, @floatFromInt(id)) else f.latest = null;
+    }
+
     /// Record a value for any aux field matching (provider, field).
     pub fn recordAuxValue(self: *HistoryCtx, provider: []const u8, field: []const u8, value: f64) void {
         for (self.aux_fields.items) |*f| {
@@ -418,7 +444,7 @@ pub const HistoryCtx = struct {
             try o.put(alloc, "name", .{ .string = f.name });
             if (f.strategy == .collect) {
                 var values: std.json.Array = .init(alloc);
-                if (f.collected) |items| for (items[0..f.collected_count]) |value| try values.append(.{ .float = auxRounded(value, f.options.precision) });
+                if (f.collected) |items| for (items[0..f.collected_count]) |value| try values.append(if (f.options.ids) .{ .integer = std.math.lossyCast(i64, value) } else .{ .float = auxRounded(value, f.options.precision) });
                 try o.put(alloc, "value", .{ .array = values });
             } else {
                 const value: std.json.Value = if (!f.has_value and f.strategy == .basic) .null else .{ .float = auxRounded(f.jobValue(), f.options.precision) };
@@ -1239,6 +1265,62 @@ test "sensor history trackers honor initial readings, pauses, collection and rep
     try testing.expectEqual(@as(usize, 1), totals.items.len);
     try testing.expectEqualStrings("usage", totals.items[0].object.get("field").?.string);
     try testing.expectEqual(@as(f64, 7), totals.items[0].object.get("maximum").?.float);
+}
+
+test "a job lists the spools it used" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var bus: NotifyBus = undefined;
+    var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .gpa = testing.allocator };
+    defer ctx.deinit();
+    ctx.recordSpool(3); // Without [spoolman] there is no field.
+    try ctx.trackSpools(3);
+    ctx.recordSpool(4); // Between jobs.
+    // Active before the job, changed during it, removed at its end.
+    const jobs = [_]struct { []const ?i64, []const u8 }{
+        .{ &.{ 7, 4, null }, "[4,7]" },
+        .{ &.{}, "[]" },
+        .{ &.{ 5, 5 }, "[5]" },
+        .{ &.{}, "[5]" },
+    };
+    for (jobs) |job| {
+        ctx.resetAuxJob();
+        ctx.current_job = .{ .id = 1 };
+        for (job[0]) |id| ctx.recordSpool(id);
+        ctx.current_job = null;
+        const data = (try ctx.buildAuxData(a)).items;
+        try testing.expectEqual(1, data.len);
+        try testing.expectEqualStrings("Spool IDs used", data[0].object.get("description").?.string);
+        try testing.expectEqualStrings(job[1], try std.json.Stringify.valueAlloc(a, data[0].object.get("value").?, .{}));
+    }
+    ctx.accumulateAux();
+    try testing.expectEqual(0, (try ctx.buildAuxTotals(a)).items.len);
+}
+
+test "fuzz recordSpool: ids stay integers without repeats" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var mem = MemStore.init(arena.allocator());
+            defer mem.deinit();
+            var bus: NotifyBus = undefined;
+            var ctx = HistoryCtx{ .clock_io = testing.io, .store = mem.dataStore(), .bus = &bus, .io = null, .gpa = testing.allocator };
+            defer ctx.deinit();
+            try ctx.trackSpools(null);
+            ctx.current_job = .{ .id = 1 };
+            defer ctx.current_job = null;
+            var bytes: [32]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            for (bytes) |b| ctx.recordSpool(if (b == 0) null else b % 8);
+            const values = (try ctx.buildAuxData(arena.allocator())).items[0].object.get("value").?.array.items;
+            try testing.expect(values.len <= 8);
+            for (values, 0..) |v, i| for (values[0..i]) |other| try testing.expect(v.integer != other.integer);
+        }
+    }.run, .{});
 }
 
 test "sensor history precision rounds exact ties to even without losing the original binary value" {
