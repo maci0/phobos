@@ -233,9 +233,10 @@ it through an incident.
 
 This replaces `namespace_store` contents in one transaction (SQLite) or
 rewrites/deletes per-namespace files (file backend). On SQLite it also
-reverts Moonraker's migrated `job_history`/`job_totals` tables to the
-backup's contents (clearing them when the backup predates those
-tables), so post-backup migrated jobs cannot resurrect after an undo.
+reverts Moonraker's migrated `job_history`, `job_totals` and
+`authorized_users` tables to the backup's contents (clearing them when
+the backup predates those tables), so post-backup migrated jobs cannot
+resurrect after an undo.
 The history-table copy names columns on both sides, so a backup from
 a Moonraker version whose history tables gained, dropped, or
 reordered columns restores into this schema instead of landing
@@ -248,6 +249,19 @@ whole restore before anything is mutated. It does not touch
 configuration files or uploaded files.
 
 Restart phobos after a restore, with its service or `POST /server/restart`.
+
+### Databases written by Moonraker
+
+phobos opens `moonraker-sql.db` as Moonraker left it. History, totals, webcams, settings
+and metadata stay. Moonraker keeps users and the API key in a table of their own. phobos
+copies them at the first start on which it has no users itself, and after the restore of a
+backup made by Moonraker. Passwords, the API key and sessions stay valid. A user name with
+`.`, `/`, `\` or a control character is left out; the log says how many accounts were taken.
+
+The way back is one-sided: Moonraker does not see users, jobs or an API key that phobos
+created or changed. phobos keeps them in the `authorized_users` and `history` namespaces,
+and Moonraker answers reads of both, password hashes included, to every client it lets in.
+Delete those namespaces before you return to Moonraker for good.
 Moonraker restarts itself here; phobos does not. Users,
 webcams, the job queue and stored announcement feeds are read at
 startup, so until the restart the API serves the old ones, and the next

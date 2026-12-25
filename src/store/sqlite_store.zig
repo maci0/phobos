@@ -164,7 +164,36 @@ pub const SqliteStore = struct {
             const sidecar = std.mem.print(&buf, "{s}{s}", .{ path, suffix }) catch return Error.BackendError;
             try restrictToOwner(io, sidecar);
         };
+        try self.importUsers();
         return self;
+    }
+
+    /// Copy the accounts and the API key from Moonraker's own table, but only
+    /// while phobos has none: later changes here must not be undone at the
+    /// next start. Rows phobos could not load are left out.
+    fn importUsers(self: *SqliteStore) Error!void {
+        if (!try self.hasTable("authorized_users")) return;
+        if (try self.queryInt("SELECT count(*) FROM namespace_store WHERE namespace='authorized_users'", &.{}) != 0) return;
+        if (try self.queryInt("SELECT count(*) FROM (VALUES " ++ user_columns ++ ") WHERE column1 COLLATE NOCASE NOT IN " ++
+            "(SELECT name FROM pragma_table_info('authorized_users'))", &.{}) != 0)
+        {
+            std.log.warn("Moonraker's user table has an unknown layout; its users and API key were not taken over", .{});
+            return;
+        }
+        try self.execSql(
+            \\INSERT INTO namespace_store (namespace, key, value)
+            \\SELECT 'authorized_users', username, CAST(json_object('username', username, 'password', password, 'created_on', created_on,
+            \\    'salt', salt, 'source', source, 'jwt_secret', jwt_secret, 'jwk_id', jwk_id) AS BLOB)
+            \\FROM authorized_users
+            \\WHERE typeof(username)='text' AND length(username) > 0 AND instr(CAST(username AS BLOB), x'00') = 0
+            \\    AND username NOT GLOB '*[./\' || char(1) || '-' || char(31) || char(127) || ']*'
+            \\    AND typeof(password)='text' AND (username <> '_API_KEY_USER_' OR length(password) = 32)
+            \\    AND typeof(salt)='text' AND typeof(source)='text' AND created_on BETWEEN 0 AND 1e15
+            \\    AND typeof(jwt_secret) IN ('text', 'null') AND typeof(jwk_id) IN ('text', 'null')
+        );
+        const total = try self.queryInt("SELECT count(*) FROM authorized_users", &.{});
+        const taken = try self.queryInt("SELECT count(*) FROM namespace_store WHERE namespace='authorized_users'", &.{});
+        std.log.info("took over {d} of {d} account(s) from Moonraker, its API key included", .{ taken, total });
     }
 
     fn openDb(path: [:0]const u8) Error!*c.sqlite3 {
@@ -861,6 +890,9 @@ pub const SqliteStore = struct {
         if (c.sqlite3_step(orphans) != c.SQLITE_DONE) return Error.BackendError;
     }
 
+    /// The columns `importUsers` reads.
+    const user_columns = "('username'),('password'),('created_on'),('salt'),('source'),('jwt_secret'),('jwk_id')";
+
     /// Moonraker tables that hold data outside `namespace_store`.
     const legacy_tables = [_]struct { name: [:0]const u8, create: [:0]const u8, read_columns: []const u8 }{
         .{
@@ -897,6 +929,22 @@ pub const SqliteStore = struct {
             \\)
             ,
             .read_columns = "('provider'),('field'),('maximum'),('total')",
+        },
+        .{
+            .name = "authorized_users",
+            .create =
+            \\CREATE TABLE authorized_users (
+            \\    username TEXT PRIMARY KEY NOT NULL,
+            \\    password TEXT NOT NULL,
+            \\    created_on REAL NOT NULL,
+            \\    salt TEXT NOT NULL,
+            \\    source TEXT NOT NULL,
+            \\    jwt_secret TEXT,
+            \\    jwk_id TEXT,
+            \\    groups pyjson
+            \\)
+            ,
+            .read_columns = user_columns,
         },
     };
 
@@ -935,6 +983,8 @@ pub const SqliteStore = struct {
                 try self.execSql("DELETE FROM " ++ table.name);
             }
         }
+        // A backup made by Moonraker has its accounts only in the table.
+        try self.importUsers();
         const names = try self.prepare("SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace");
         const namespaces = blk: {
             defer _ = c.sqlite3_finalize(names);
@@ -1327,6 +1377,100 @@ test "SqliteStore restore reverts migrated job_history and rejects corrupt backu
         defer _ = c.sqlite3_finalize(s2);
         break :blk c.sqlite3_step(s2);
     });
+}
+
+const moonraker_users =
+    \\CREATE TABLE authorized_users (username TEXT PRIMARY KEY NOT NULL, password TEXT NOT NULL, created_on REAL NOT NULL,
+    \\    salt TEXT NOT NULL, source TEXT NOT NULL, jwt_secret TEXT, jwk_id TEXT, groups pyjson);
+    \\INSERT INTO authorized_users VALUES ('_API_KEY_USER_','0123456789abcdef0123456789abcdef',1700000000.5,'','moonraker',NULL,NULL,'["admin"]');
+    \\INSERT INTO authorized_users VALUES ('ann "a" ü','hash',1700000001.5,'salt','moonraker','seed','kid','["admin"]');
+    \\INSERT INTO authorized_users VALUES ('john.doe','hash',1.0,'','moonraker',NULL,NULL,NULL);
+    \\INSERT INTO authorized_users VALUES ('a\b','hash',1.0,'','moonraker',NULL,NULL,NULL);
+    \\INSERT INTO authorized_users VALUES ('new' || char(10) || 'line','hash',1.0,'','moonraker',NULL,NULL,NULL);
+    \\INSERT INTO authorized_users VALUES ('blob',x'00',1.0,'','moonraker',NULL,NULL,NULL);
+;
+
+test "SqliteStore takes over Moonraker's users once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try a.printSentinel("{s}/live.db", .{root}, 0);
+    const backup = try a.printSentinel("{s}/backup.db", .{root}, 0);
+    {
+        var db = try SqliteStore.open(testing.io, path);
+        defer db.deinit();
+        try testing.expectEqual(0, (try db.getNamespace(a, "authorized_users")).object.count());
+        try db.execSql(moonraker_users);
+        try db.backupDatabase(a, backup);
+    }
+    {
+        var db = try SqliteStore.open(testing.io, path);
+        defer db.deinit();
+        const users = (try db.getNamespace(a, "authorized_users")).object;
+        try testing.expectEqual(2, users.count());
+        try testing.expectEqualStrings("0123456789abcdef0123456789abcdef", users.get("_API_KEY_USER_").?.object.get("password").?.string);
+        const ann = users.get("ann \"a\" ü").?.object;
+        try testing.expectEqual(1700000001.5, ann.get("created_on").?.float);
+        for ([_][2][]const u8{ .{ "password", "hash" }, .{ "salt", "salt" }, .{ "source", "moonraker" }, .{ "jwt_secret", "seed" }, .{ "jwk_id", "kid" } }) |field|
+            try testing.expectEqualStrings(field[1], ann.get(field[0]).?.string);
+        _ = try db.deleteItem(a, "authorized_users", "ann \"a\" ü");
+    }
+    var db = try SqliteStore.open(testing.io, path);
+    defer db.deinit();
+    try testing.expectEqual(1, (try db.getNamespace(a, "authorized_users")).object.count());
+
+    // Restoring a backup made by Moonraker brings its accounts back.
+    const restored = try db.restoreDatabase(a, backup);
+    try testing.expectEqualStrings("authorized_users", restored.restored_tables[restored.restored_tables.len - 1]);
+    try testing.expectEqual(2, (try db.getNamespace(a, "authorized_users")).object.count());
+}
+
+test "SqliteStore leaves a user table with another layout alone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try a.printSentinel("{s}/live.db", .{root}, 0);
+    for (0..2) |_| {
+        var db = try SqliteStore.open(testing.io, path);
+        defer db.deinit();
+        try testing.expectEqual(0, (try db.getNamespace(a, "authorized_users")).object.count());
+        try db.execSql("CREATE TABLE IF NOT EXISTS authorized_users (username TEXT); INSERT INTO authorized_users VALUES ('ann');");
+    }
+}
+
+test "fuzz importUsers: any name is taken over whole or left out" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var db = try SqliteStore.open(testing.io, ":memory:");
+            defer db.deinit();
+            try db.execSql("CREATE TABLE authorized_users (username TEXT, password TEXT, created_on REAL, salt TEXT, source TEXT, jwt_secret TEXT, jwk_id TEXT)");
+            var buf: [12]u8 = undefined;
+            const name = buf[0..smith.sliceWithHash(&buf, 0)];
+            for (name) |*byte| byte.* &= 0x7f;
+            const stmt = try db.prepare("INSERT INTO authorized_users VALUES (?1,'p',1.5,'','moonraker',NULL,NULL)");
+            defer _ = c.sqlite3_finalize(stmt);
+            try SqliteStore.bindText(stmt, 1, name);
+            try testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(stmt));
+            try db.importUsers();
+            const users = (try db.getNamespace(a, "authorized_users")).object;
+            const loadable = name.len > 0 and for (name) |byte| {
+                if (byte < 0x20 or byte == 0x7f or std.mem.findScalar(u8, "./\\", byte) != null) break false;
+            } else true;
+            try testing.expectEqual(@intFromBool(loadable), users.count());
+            if (loadable) try testing.expectEqualStrings(name, users.get(name).?.object.get("username").?.string);
+        }
+    }.run, .{});
 }
 
 test "fuzz SqliteStore.open creates bounded nested paths" {

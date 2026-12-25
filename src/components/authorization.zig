@@ -467,7 +467,9 @@ pub const User = struct {
     /// Build a User from a DB row. `owned_key` is the hashmap-owned username
     /// string (borrowed as `username`); value fields are duped with `alloc`.
     fn fromDbValue(alloc: std.mem.Allocator, owned_key: []const u8, obj: std.json.ObjectMap) !User {
-        const password = obj.get("password") orelse return error.BackendError;
+        // Moonraker once kept the API key in a field of its own.
+        const key_field = if (std.mem.eql(u8, owned_key, api_user) and !obj.contains("password")) "api_key" else "password";
+        const password = obj.get(key_field) orelse return error.BackendError;
         if (password != .string) return error.BackendError;
         inline for (.{ "username", "password", "salt", "source", "jwt_secret", "jwk_id" }) |field| {
             if (obj.get(field)) |value| {
@@ -501,7 +503,7 @@ pub const User = struct {
         }.f;
         const tmpl = User{
             .username = owned_key,
-            .password = sfield(obj, "password"),
+            .password = password.string,
             .salt = sfield(obj, "salt"),
             .source = blk: {
                 const s = sfield(obj, "source");
@@ -2041,6 +2043,20 @@ test "auth startup propagates store failures without replacing persisted credent
     var existing = try mkCtx(testing.allocator, &mem);
     defer existing.deinit();
     try testing.expect(validateApiKey(&existing, mem.getStored(user_namespace, api_user).?.object.get("password").?.string));
+}
+
+test "the API key and users of an older Moonraker database are kept" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(testing.allocator);
+    defer mem.deinit();
+    try mem.dataStore().insertItem(a, user_namespace, api_user, try mkParams(a, "{\"username\":\"_API_KEY_USER_\",\"api_key\":\"0123456789abcdef0123456789abcdef\",\"created_on\":1700000000.5}"));
+    try mem.dataStore().insertItem(a, user_namespace, "ann", try mkParams(a, "{\"username\":\"ann\",\"password\":\"hash\",\"salt\":\"salt\",\"created_on\":1700000001.5}"));
+    var ctx = try mkCtx(testing.allocator, &mem);
+    defer ctx.deinit();
+    try testing.expect(validateApiKey(&ctx, "0123456789abcdef0123456789abcdef"));
+    try testing.expectEqualStrings("hash", ctx.users.get("ann").?.password);
 }
 
 test "auth startup refuses corrupt namespaces and user records" {
