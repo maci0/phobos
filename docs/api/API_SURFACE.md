@@ -92,6 +92,13 @@ Registered directly on the router in `application.py` / `websockets.py`:
 
 `route_prefix` (optional config) is prepended to every path; default empty.
 
+phobos serves its own page at `/` (`src/transport/welcome.zig`), with status 200 for every
+visitor as in Moonraker. Without access to the API the page shows only the visitor's own
+address, the requested host, whether other websites may send requests, and how to get
+access. Moonraker also shows such a visitor its version, Klipper's state, warnings and
+announcements. phobos does not implement `route_prefix`: it ignores the option, and the
+page and the API are at `/` only.
+
 ---
 
 ## 2. Summary table: all `register_endpoint` APIs
