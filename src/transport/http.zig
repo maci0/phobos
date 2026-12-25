@@ -2893,7 +2893,7 @@ test "klippy.log is served without a root and cannot be deleted" {
     try tmp.dir.writeFile(ts.io, .{ .sub_path = "printer.log", .data = "started\n" });
     const path = try tmp.dir.realPathFileAlloc(ts.io, "printer.log", alloc);
     defer alloc.free(path);
-    ts.app.core.run(ts.io, file_manager.FileCtx.setKlippyLog, .{ &ts.app.file_ctx, path });
+    ts.app.core.run(ts.io, file_manager.FileCtx.setKlippyLog, .{ ts.app.file_ctx, path });
     const body = try ts.get(alloc, "/server/files/klippy.log");
     defer alloc.free(body);
     try std.testing.expectEqualStrings("started\n", body);

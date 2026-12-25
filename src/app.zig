@@ -1847,7 +1847,7 @@ pub const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx));
         const io = self.file_ctx.io orelse return;
         self.core.run(io, App.registerKlipperRoots, .{ self, klipper_path });
-        self.core.run(io, file_manager_component.FileCtx.setKlippyLog, .{ &self.file_ctx, log_file });
+        self.core.run(io, file_manager_component.FileCtx.setKlippyLog, .{ self.file_ctx, log_file });
     }
 
     fn addReadRoot(self: *App, io: std.Io, name: []const u8, parent: []const u8, child: []const u8) void {
