@@ -3915,3 +3915,14 @@ Commit `6327b59` added raw-JSON passthrough for startup-cached `server.config`
 -3,528 B; binary 6,803,368 B, -41,344 B vs v0.14.0), and trimmed store/HTTP/WS allocations.
 ReleaseSafe tests: 2,691 passed, 2 skipped (real Klippy, ffmpeg), 0 failed; 518 fuzz tests.
 API coverage: 100% on both profiles. Not run on a printer.
+
+## 2026-12-25: release 0.14.5
+
+Commit `ad7ad60` added single-pass zero-alloc `scanRawReply` in `klippy_connection.zig`,
+cached `system_info_json` (`0.0645 → 0.0325 ms/req`, 31,161 rps), direct-JSON `server.info`
+(`0.0295 ms/req`, 30,898 rps), zero-copy `raw_cached` HTTP `server.config`, 11 unused
+SQLite `OMIT` flags (stripped binary 6,742,696 B, -102,016 B vs v0.14.0), `swapRemove` in
+`history.zig`, and monotonic `+0%..+20%` jitter in `sleep.zig`. ReleaseSafe tests (before
+the 1-line `sleep.zig` fix, verified separately with `zig test src/util/sleep.zig`): 2,694
+passed, 2 skipped, 1 jitter flake; 520 fuzz tests. API coverage: 100% on both profiles.
+Not run on a printer.
