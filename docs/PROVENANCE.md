@@ -3683,3 +3683,78 @@ On the earlier test build `8d82b3a`, which differs only in its version:
   while v0.6.2 was running. An installation from the screen is not tested since.
 - Moonraker's local socket `comms/moonraker.sock` is not implemented. The
   [API surface](api/API_SURFACE.md) describes it, and nothing said that it is missing.
+
+## 2026-12-25: differences from Moonraker
+
+The owner asked for more tests and for the differences to be fixed. Moonraker `73e8d79` and
+phobos ran next to each other on the same requests, with a simulated Klipper, MQTT broker,
+Spoolman, WLED and power devices. The test programs are not in the repository.
+
+| Comparison | v0.13.2 | Afterwards |
+| --- | --- | --- |
+| 1,014 JSON-RPC requests, lines of differences | 898 | 283 |
+| 245 HTTP requests, differences | 141 | 61 |
+| Printing, files and state changes: answers and events only in Moonraker, of about 380 | 86 | 35 to 45 |
+| Logins, power devices and MQTT: steps with a difference, of 190 | 126 | 56 |
+| 203 template expressions, mismatches | 93 | 16 |
+| 960 random template expressions, mismatches where Jinja gives a value | 84 of 600 | 6 of 600 |
+
+The rest was read one by one. It is timing, wording, a deliberate limit listed in
+[TODO](../TODO.md), or a Python error in Moonraker. The rows about printing and logins vary
+by a few with the load of the computer.
+
+Changed:
+
+- Error replies give Moonraker's reason and code. Uploads, wrong verbs, folders and
+  `printer.objects.query` without `objects` answer as Moonraker does.
+- phobos serves Moonraker's local socket `comms/moonraker.sock`, all of Klipper's endpoints
+  under `/printer`, and HTTPS to IPv6 addresses. A second `server.connection.identify` is
+  refused.
+- History names the user who started a print and, with `[spoolman]`, the spools used. A
+  print can be started again after a shutdown of Klipper.
+- **Changed default**: `[authorization]` without `trusted_clients` trusts nobody, as in
+  Moonraker. Before, phobos trusted the machine it runs on (loopback) then. Without the
+  section, or with `trusted_clients`, nothing changes.
+- A logged-in user on an untrusted address gets one-time tokens, which Fluidd needs for
+  every upload and download. `max_login_attempts` is enforced.
+- Power devices are listed in configuration order. MQTT publishes Klipper's first status
+  when the broker connects after it.
+- Users and the API key of a Moonraker database are taken over. phobos ignored them before.
+  With the database of an older Moonraker, which stored the key under another name, phobos
+  did not start.
+- Klipper macros can call `start_job_queue`, `pause_job_queue`, `shutdown_machine` and
+  `reboot_machine`. phobos had not registered them, so Klipper refused the macro. The last
+  two still do nothing on the host.
+- IceSL names lose their leading spaces, and Simplify3D temperatures may have spaces.
+  1,320 generated G-code files of 11 slicers were compared with Moonraker's parser. The
+  other differences come from values that no slicer writes.
+- `server.config` lists every included file with its sections, and the options of
+  `[update_manager]`, `[octoprint_compat]` and `[webcam <name>]` with their types and
+  defaults. Both programs read a configuration of 17 sections with odd spacing, comments,
+  line ends and includes to the same values. phobos also accepts commas between the entries
+  of a list, and hides values whose names look like credentials.
+- The configuration parser reads continuation lines indented with non-breaking spaces, which
+  it refused, section names with brackets (`[power relay[1]]`), and the rarer line separators
+  as Moonraker does. Found with 1,600 random files. Spaces inside the brackets, as in
+  `[server ]`, are still ignored, where Moonraker takes them as part of the name.
+- Templates of sensors, power devices, notifiers and buttons take slices, tests with
+  arguments (`is divisibleby 5`, `is true`), the filters `sort`, `min`, `max`, `sum`,
+  `unique`, `reverse`, `dictsort`, `map`, `select`, `reject`, `selectattr`, `rejectattr`,
+  `format`, `truncate` and `escape`, `str.format`, and nine more string methods. phobos
+  refused them. `2 * x is gt 3` groups as in Jinja, and `tojson` writes the same text. Found
+  with 203 written and 1,440 random expressions, compared with Moonraker's Jinja environment.
+- A configuration that phobos refuses is reported with the file, the line and the reason, or
+  with the section and the option. Before, the message was "ParseError" or "the server
+  stopped (InvalidValue)".
+
+On the AD5M, the build of commit `5b035a6` ran next to the installed v0.13.2 on its own port
+and data directory: 20 of 21 reads had the same status and fields, and the other had
+a different number of samples. 180 requests from three clients had no error. The local
+socket passed 10 calls and status updates, also after `kill -9`. A 20 MB upload took 2.7 s
+with a peak of 6.3 MB of memory. One call of the test was not a read: it paused the idle
+printer. Nothing moved or heated, and the pause and the idle timeout were reset. The build
+of the last code commit passed the same reads and 180 requests again, without that call, with
+a peak of 11.6 MB of memory while all 278 objects were queried. The test files were removed,
+and v0.13.2 stays installed.
+
+CI run 51734304809 of the last code commit passed all tests, checks, builds and smoke tests.

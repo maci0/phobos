@@ -126,10 +126,21 @@ code and fixture coverage, not a new physical-printer conformance run.
 - v0.13.2 runs on an AD5M. Updates from Feather's screen and a long print with heat are
   not tested.
 - Failed requests give Moonraker's status and text, with these exceptions: numbers and
-  lists are refused where Moonraker turns them into text; methods of components without
-  configuration, and `printer.*` before Klipper connects, are unknown; a login with an
-  unknown user says "Invalid Password"; errors of Python itself have no counterpart;
-  power and WLED devices report a failed switch where Moonraker says `ok`.
+  lists are refused where Moonraker turns them into text; `printer.*` before Klipper
+  connects answers 503 instead of 404; a login with an unknown user says "Invalid
+  Password"; errors of Python itself have no counterpart; WLED devices report a failed
+  switch where Moonraker says `ok`.
+- Stricter than Moonraker on purpose: a logged-in user cannot list, create or delete users
+  or read the API key, which needs a trusted address or the API key. Fluidd asks for both
+  after a login from an untrusted address and gets 403. Requests over MQTT that need
+  authentication are refused.
+- Not taken over from Moonraker: the 32x32 thumbnail when the slicer wrote none, QOI
+  thumbnails, webcam rotations other than 0, 90, 180 and 270, overwriting a database backup
+  by name.
+- Templates lack Jinja's macros, assignment to several names or to an attribute, changing a
+  list in place (`l.append`), whole numbers over 64 bits, and the filters `batch`, `center`,
+  `filesizeformat`, `groupby`, `indent`, `pprint`, `random`, `striptags`, `wordcount` and
+  `wordwrap`. A tuple prints as a list.
 - A connection that a logout left without a user may identify again. Moonraker refuses it.
 
 Hardware-specific behavior still needs verification on the configured devices.
