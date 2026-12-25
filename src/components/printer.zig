@@ -134,9 +134,12 @@ fn withField(alloc: std.mem.Allocator, object: std.json.ObjectMap, key: []const 
 /// Klippy checks them, so an `objects/query` without `objects` gets its error.
 fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value) !std.json.Value {
     var sent: std.json.ObjectMap = .empty;
-    if (params == .object) for (params.object.keys(), params.object.values()) |key, value| {
-        if (!jsonrpc.isTransportKey(key)) try sent.put(alloc, key, value);
-    };
+    if (params == .object) {
+        try sent.ensureTotalCapacity(alloc, params.object.count());
+        for (params.object.keys(), params.object.values()) |key, value| {
+            if (!jsonrpc.isTransportKey(key)) sent.putAssumeCapacity(key, value);
+        }
+    }
     return .{ .object = sent };
 }
 

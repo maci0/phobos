@@ -296,8 +296,12 @@ fn hasValidPort(authority: []const u8) bool {
 
 /// Replace credentials in URL userinfo and credential query values (power
 /// `on_url`, device URLs with `?password=`) with `********`. Everything else is
-/// kept as it is. Caller owns the result.
+/// kept as it is. When no `://` or `?` is present, returns `val` unchanged
+/// without allocating; otherwise the caller owns the result.
 fn scrubUrlCredential(alloc: std.mem.Allocator, val: []const u8) ![]const u8 {
+    if (std.mem.find(u8, val, "://") == null and std.mem.findScalar(u8, val, '?') == null) {
+        return val;
+    }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     var rest = val;

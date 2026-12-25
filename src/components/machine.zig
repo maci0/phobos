@@ -600,24 +600,22 @@ fn emitProcStatUpdate(self: *MachineCtx, io: std.Io) !void {
     const clients = bus.conns.count(io);
     if (clients == 0) return;
 
-    {
-        // Read the files before taking Core; the reading stays fresh for the emit below.
-        self.stats_mutex.lockUncancelable(io);
-        defer self.stats_mutex.unlock(io);
-        _ = try refreshHostStats(self, io, alloc);
-    }
-    bus.core.lock(io);
-    defer bus.core.unlock(io);
-    self.stats_mutex.lockUncancelable(io);
-    defer self.stats_mutex.unlock(io);
-    const stats = try refreshHostStats(self, io, alloc);
     var event: std.json.ObjectMap = .empty;
     // The queue is only in the GET reply; the notification carries the newest sample.
     try event.put(alloc, "moonraker_stats", try sampleJson(alloc, sample));
-    inline for (host_stat_keys) |key| try event.put(alloc, key, @field(stats, key));
+    {
+        // Read the files and copy the snapshot into `alloc` before taking Core,
+        // so neither `stats_mutex` nor file I/O is held under Core.
+        self.stats_mutex.lockUncancelable(io);
+        defer self.stats_mutex.unlock(io);
+        const stats = try refreshHostStats(self, io, alloc);
+        inline for (host_stat_keys) |key| try event.put(alloc, key, try jv.deepCopy(alloc, @field(stats, key)));
+    }
     try event.put(alloc, "websocket_connections", .{ .integer = std.math.lossyCast(i64, clients) });
     var params: std.json.Array = .init(alloc);
     try params.append(.{ .object = event });
+    bus.core.lock(io);
+    defer bus.core.unlock(io);
     try bus.emitLocked(io, notify.names.proc_stat_update, .{ .array = params });
 }
 
@@ -1130,26 +1128,6 @@ pub fn parseSchedContainer(sched_first_line: []const u8, has_dockerenv: bool) Vi
 
 const NetInfo = struct { network: std.json.Value, canbus: std.json.Value };
 
-fn jsonStr(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = o.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
-
-/// The object at `key`, or an empty one.
-fn jsonObj(o: std.json.ObjectMap, key: []const u8) std.json.ObjectMap {
-    const v = o.get(key) orelse return .empty;
-    return if (v == .object) v.object else .empty;
-}
-
-fn jsonInt(o: std.json.ObjectMap, key: []const u8) ?i64 {
-    const v = o.get(key) orelse return null;
-    return switch (v) {
-        .integer => |i| i,
-        .float => |f| jv.floatToInt(f),
-        else => null,
-    };
-}
-
 /// Parse `ip -json -det address` output into Moonraker's network/canbus maps.
 /// network[ifname] = {mac_address, ip_addresses:[{family,address,is_link_local}]}
 /// for UP ethernet links; canbus[ifname] = {tx_queue_len, bitrate, driver} for
@@ -1168,17 +1146,20 @@ fn parseIpAddrJson(alloc: std.mem.Allocator, text: []const u8) !NetInfo {
     for (interfaces) |ifc| {
         if (ifc != .object) continue;
         const o = ifc.object;
-        const name = jsonStr(o, "ifname") orelse continue;
-        const link_type = jsonStr(o, "link_type") orelse "";
+        const name = jv.getStr(ifc, "ifname") orelse continue;
+        const link_type = jv.getStr(ifc, "link_type") orelse "";
         // Moonraker gates all interfaces on operstate, CAN included.
-        if (!std.mem.eql(u8, jsonStr(o, "operstate") orelse "", "UP")) continue;
+        if (!std.mem.eql(u8, jv.getStr(ifc, "operstate") orelse "", "UP")) continue;
 
         if (std.mem.eql(u8, link_type, "can")) {
-            const info = jsonObj(jsonObj(o, "linkinfo"), "info_data");
+            const linkinfo: std.json.Value = .{ .object = jv.getObj(ifc, "linkinfo") orelse .empty };
+            const info: std.json.Value = .{ .object = jv.getObj(linkinfo, "info_data") orelse .empty };
+            const bittiming: std.json.Value = .{ .object = jv.getObj(info, "bittiming") orelse .empty };
+            const bittiming_const: std.json.Value = .{ .object = jv.getObj(info, "bittiming_const") orelse .empty };
             var c: std.json.ObjectMap = .empty;
-            try c.put(alloc, "tx_queue_len", .{ .integer = jsonInt(o, "txqlen") orelse 0 });
-            try c.put(alloc, "bitrate", .{ .integer = jsonInt(jsonObj(info, "bittiming"), "bitrate") orelse -1 });
-            try c.put(alloc, "driver", .{ .string = jsonStr(jsonObj(info, "bittiming_const"), "name") orelse "unknown" });
+            try c.put(alloc, "tx_queue_len", .{ .integer = jv.getInt(ifc, "txqlen") orelse 0 });
+            try c.put(alloc, "bitrate", .{ .integer = jv.getInt(bittiming, "bitrate") orelse -1 });
+            try c.put(alloc, "driver", .{ .string = jv.getStr(bittiming_const, "name") orelse "unknown" });
             try can.put(alloc, name, .{ .object = c });
             continue;
         }
@@ -1190,13 +1171,13 @@ fn parseIpAddrJson(alloc: std.mem.Allocator, text: []const u8) !NetInfo {
         var ips: std.json.Array = .init(alloc);
         for (addresses.array.items) |a| {
             if (a != .object) continue;
-            const fam = jsonStr(a.object, "family") orelse continue;
-            const local = jsonStr(a.object, "local") orelse continue;
+            const fam = jv.getStr(a, "family") orelse continue;
+            const local = jv.getStr(a, "local") orelse continue;
             const famname = if (std.mem.eql(u8, fam, "inet")) "ipv4" else if (std.mem.eql(u8, fam, "inet6")) "ipv6" else fam;
             var e: std.json.ObjectMap = .empty;
             try e.put(alloc, "family", .{ .string = famname });
             try e.put(alloc, "address", .{ .string = local });
-            try e.put(alloc, "is_link_local", .{ .bool = std.mem.eql(u8, jsonStr(a.object, "scope") orelse "", "link") });
+            try e.put(alloc, "is_link_local", .{ .bool = std.mem.eql(u8, jv.getStr(a, "scope") orelse "", "link") });
             try ips.append(.{ .object = e });
         }
         if (ips.items.len == 0) continue;

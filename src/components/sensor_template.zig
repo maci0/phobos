@@ -471,11 +471,7 @@ fn exec(ctx: *Ctx, nodes: []const Node, w: *std.Io.Writer) RenderError!void {
                 const seq = try p.parseOr();
                 const condition = if (p.match("if")) p.src[p.pos..] else null;
                 if (condition == null and p.peek() != null) return error.ParseError;
-                var items: []const Value = switch (seq) {
-                    .array => |a| a.items,
-                    .object, .string => (try applyFilter(ctx.arena, .list, seq, @splat(null))).array.items,
-                    else => if (missing(seq)) &.{} else return error.EvalError,
-                };
+                var items = try iterate(ctx.arena, seq);
                 var scope: Scope = .{ .parent = ctx.scope };
                 ctx.scope = &scope;
                 defer ctx.scope = scope.parent.?;
@@ -2519,28 +2515,9 @@ fn trimChars(s: []const u8, chars: []const u8) []const u8 {
 
 fn joinArray(arena: std.mem.Allocator, v: Value, sep: []const u8) RenderError![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
-    switch (v) {
-        .array => |a| for (a.items, 0..) |item, i| {
-            if (i > 0) try buf.appendSlice(arena, sep);
-            try buf.appendSlice(arena, try toString(arena, item));
-        },
-        // Jinja join over a string joins its code points ("ab"|join("-")
-        // is "a-b"); over an object it joins keys (insertion order here,
-        // matching the ObjectMap iteration Jinja sees for our values).
-        .string, .number_string => |s| {
-            var pos: usize = 0;
-            while (pos < s.len) {
-                if (pos > 0) try buf.appendSlice(arena, sep);
-                const len_bytes = unicode_case.firstCodepointLen(s[pos..]);
-                try buf.appendSlice(arena, s[pos..][0..len_bytes]);
-                pos += len_bytes;
-            }
-        },
-        .object => |o| for (o.keys(), 0..) |key, i| {
-            if (i > 0) try buf.appendSlice(arena, sep);
-            try buf.appendSlice(arena, key);
-        },
-        else => return error.EvalError,
+    for (try iterate(arena, v), 0..) |item, i| {
+        if (i > 0) try buf.appendSlice(arena, sep);
+        try buf.appendSlice(arena, try toString(arena, item));
     }
     return buf.toOwnedSlice(arena);
 }

@@ -589,7 +589,7 @@ pub const HistoryCtx = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var job: CurrentJob = .{ .id = try self.nextJobId(a), .start_time = self.nowSecs(), .filename = statFilename(pstats) };
+        var job: CurrentJob = .{ .id = try self.nextJobId(a), .start_time = clock.wallSeconds(self.clock_io), .filename = statFilename(pstats) };
         job.update(pstats);
         const record = try self.saveJob(a, job, "in_progress", null);
         // An unstored job is not tracked: there is no record to finish.
@@ -611,7 +611,7 @@ pub const HistoryCtx = struct {
         if (std.mem.eql(u8, job.filename, statFilename(pstats)) and
             (statNumber(pstats, "total_duration") orelse 0) >= job.total_duration) job.update(pstats);
         // The record is written whole: a client may have deleted it meanwhile.
-        const record = try self.saveJob(a, job.*, status, self.nowSecs());
+        const record = try self.saveJob(a, job.*, status, clock.wallSeconds(self.clock_io));
         self.accumulateAux();
         self.saveTotals(a, job.*) catch |err|
             std.log.warn("history totals update failed: {}", .{err});
@@ -777,10 +777,6 @@ pub const HistoryCtx = struct {
         var params: std.json.Array = .init(alloc);
         try params.append(.{ .object = item });
         try self.bus.emitLocked(io, notify.names.history_changed, .{ .array = params });
-    }
-
-    fn nowSecs(self: *HistoryCtx) f64 {
-        return clock.wallSeconds(self.clock_io);
     }
 };
 

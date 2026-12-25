@@ -24,6 +24,46 @@ pub fn untilStopped(io: Io, duration: Io.Duration, stop: *Io.Event) bool {
     return true;
 }
 
+/// Return `base_ms` with deterministic ±20% jitter derived from the monotonic clock.
+pub fn jitterBackoffMs(io: Io, base_ms: u64) u64 {
+    if (base_ms == 0) return 0;
+    const ns: u64 = @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)));
+    var x = ns ^ (ns >> 30);
+    x *%= 0xbf58476d1ce4e5b9;
+    x ^= x >> 27;
+    x *%= 0x94d049bb133111eb;
+    x ^= x >> 31;
+    const delta = @max(base_ms / 5, 1);
+    const span = delta * 2 + 1;
+    return base_ms - delta + (x % span);
+}
+
+test "jitterBackoffMs stays within ±20% bounds" {
+    try std.testing.expectEqual(@as(u64, 0), jitterBackoffMs(std.testing.io, 0));
+    for ([_]u64{ 1, 5, 10, 500, 30_000 }) |base| {
+        const delta = @max(base / 5, 1);
+        const got = jitterBackoffMs(std.testing.io, base);
+        try std.testing.expect(got >= base - delta);
+        try std.testing.expect(got <= base + delta);
+    }
+}
+
+test "fuzz jitterBackoffMs: stays within ±20% bounds" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const base = smith.valueRangeAtMostWithHash(u64, 0, 1_000_000_000, 0);
+            const got = jitterBackoffMs(std.testing.io, base);
+            if (base == 0) {
+                try std.testing.expectEqual(@as(u64, 0), got);
+                return;
+            }
+            const delta = @max(base / 5, 1);
+            try std.testing.expect(got >= base - delta);
+            try std.testing.expect(got <= base + delta);
+        }
+    }.run, .{});
+}
+
 test "timer expires or returns immediately when stopped" {
     var stop: Io.Event = .unset;
     try std.testing.expect(!untilStopped(std.testing.io, .fromMilliseconds(1), &stop));

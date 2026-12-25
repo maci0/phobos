@@ -345,18 +345,6 @@ pub const MqttCtx = struct {
 
     /// Reconnect supervisor (the connect_thread entry): connect, keep alive
     /// until the reader ends, free the client, back off, repeat until stopped.
-    fn jitterBackoffMs(io: Io, base_ms: i64) i64 {
-        const ns: u64 = @bitCast(@as(i64, @truncate(Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)));
-        var x = ns ^ (ns >> 30);
-        x *%= 0xbf58476d1ce4e5b9;
-        x ^= x >> 27;
-        x *%= 0x94d049bb133111eb;
-        x ^= x >> 31;
-        const delta: i64 = @max(@divTrunc(base_ms, 5), 1);
-        const span: u64 = @intCast(delta * 2 + 1);
-        return base_ms - delta + @as(i64, @intCast(x % span));
-    }
-
     fn supervise(self: *MqttCtx) void {
         const io = self.io.?;
         const cfg = &self.config.?;
@@ -375,7 +363,7 @@ pub const MqttCtx = struct {
                 if (err == error.ConnectionRejected) if (self.server_info) |info| info.failRunning(io, .mqtt, "[mqtt] the broker refused the connection");
                 if (!self.reader_stop.isSet() and (last_error == null or last_error.? != err)) std.log.warn("mqtt connect to {s}:{d} failed ({s}); retrying", .{ cfg.address, cfg.port, @errorName(err) });
             }
-            if (sleep.untilStopped(io, .fromMilliseconds(jitterBackoffMs(io, backoff_ms)), &self.reader_stop)) break;
+            if (sleep.untilStopped(io, .fromMilliseconds(@intCast(sleep.jitterBackoffMs(io, @intCast(backoff_ms)))), &self.reader_stop)) break;
             backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
     }

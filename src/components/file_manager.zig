@@ -302,53 +302,53 @@ pub const FileCtx = struct {
             .ctx = self,
             .gpa = self.gpa,
             .io = self.io,
-            .root_count = struct {
-                fn func(ctx: *anyopaque) usize {
-                    const self_ctx: *FileCtx = @ptrCast(@alignCast(ctx));
-                    if (self_ctx.io) |io| self_ctx.roots_mutex.lockUncancelable(io);
-                    defer if (self_ctx.io) |io| self_ctx.roots_mutex.unlock(io);
-                    return self_ctx.roots.len;
-                }
-            }.func,
-            .root_at = struct {
-                fn func(ctx: *anyopaque, index: usize) Root {
-                    const self_ctx: *FileCtx = @ptrCast(@alignCast(ctx));
-                    if (self_ctx.io) |io| self_ctx.roots_mutex.lockUncancelable(io);
-                    defer if (self_ctx.io) |io| self_ctx.roots_mutex.unlock(io);
-                    return self_ctx.roots[index];
-                }
-            }.func,
-            .excludes = struct {
-                fn func(ctx: *anyopaque) []const []const u8 {
-                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).excludes;
-                }
-            }.func,
-            .bus = struct {
-                fn func(ctx: *anyopaque) ?*NotifyBus {
-                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).bus;
-                }
-            }.func,
-            .notify_observed = struct {
-                fn func(ctx: *anyopaque, action: []const u8, root: Root, rel: []const u8, source: ?SourceItem) anyerror!void {
-                    return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).notifyObservedLocked(action, root, rel, source);
-                }
-            }.func,
-            .open_directory = struct {
-                fn func(_: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) anyerror!std.Io.Dir {
-                    const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
-                    return resolved.openDirectory(io, alloc);
-                }
-            }.func,
-            .leaf_is_symlink = struct {
-                fn func(_: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) bool {
-                    const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
-                    var parent = resolved.parent(io, alloc, .{}) catch return false;
-                    defer parent.close(io);
-                    const st = parent.dir.statFile(io, parent.name, .{ .follow_symlinks = false }) catch return false;
-                    return st.kind == .sym_link;
-                }
-            }.func,
+            .root_count = observerRootCount,
+            .root_at = observerRootAt,
+            .excludes = observerExcludes,
+            .bus = observerBus,
+            .notify_observed = observerNotifyObserved,
+            .open_directory = observerOpenDirectory,
+            .leaf_is_symlink = observerLeafIsSymlink,
         };
+    }
+
+    fn observerRootCount(ctx: *anyopaque) usize {
+        const self_ctx: *FileCtx = @ptrCast(@alignCast(ctx));
+        if (self_ctx.io) |io| self_ctx.roots_mutex.lockUncancelable(io);
+        defer if (self_ctx.io) |io| self_ctx.roots_mutex.unlock(io);
+        return self_ctx.roots.len;
+    }
+
+    fn observerRootAt(ctx: *anyopaque, index: usize) Root {
+        const self_ctx: *FileCtx = @ptrCast(@alignCast(ctx));
+        if (self_ctx.io) |io| self_ctx.roots_mutex.lockUncancelable(io);
+        defer if (self_ctx.io) |io| self_ctx.roots_mutex.unlock(io);
+        return self_ctx.roots[index];
+    }
+
+    fn observerExcludes(ctx: *anyopaque) []const []const u8 {
+        return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).excludes;
+    }
+
+    fn observerBus(ctx: *anyopaque) ?*NotifyBus {
+        return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).bus;
+    }
+
+    fn observerNotifyObserved(ctx: *anyopaque, action: []const u8, root: Root, rel: []const u8, source: ?SourceItem) anyerror!void {
+        return (@as(*FileCtx, @ptrCast(@alignCast(ctx)))).notifyObservedLocked(action, root, rel, source);
+    }
+
+    fn observerOpenDirectory(_: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) anyerror!std.Io.Dir {
+        const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
+        return resolved.openDirectory(io, alloc);
+    }
+
+    fn observerLeafIsSymlink(_: *anyopaque, root: Root, rel: []const u8, io: std.Io, alloc: std.mem.Allocator) bool {
+        const resolved: Resolved = .{ .root = root, .rel = rel, .abs = "" };
+        var parent = resolved.parent(io, alloc, .{}) catch return false;
+        defer parent.close(io);
+        const st = parent.dir.statFile(io, parent.name, .{ .follow_symlinks = false }) catch return false;
+        return st.kind == .sym_link;
     }
 
     /// Replace the exclude list. Each entry is `root/relative`, one per line.
@@ -406,31 +406,35 @@ pub const FileCtx = struct {
             if (entry.size != size or entry.mtime != mtime) return null;
             break :blk alloc.dupe(u8, entry.json) catch return null;
         };
-        const record = std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch return null;
-        restoreFloats(record.object);
-        return record;
+        return parseCachedRecord(alloc, json);
     }
 
     /// The metadata of a gcode file as it was last read, without a look at the
     /// file. Null when it is not cached.
     pub fn knownMetadata(self: *FileCtx, alloc: std.mem.Allocator, filename: []const u8) ?std.json.Value {
         const resolved = resolveGcode(self, alloc, filename) catch return null;
-        const size, const mtime = blk: {
+        const json = blk: {
             self.lockMeta();
             defer self.unlockMeta();
             const entry = self.metadata_cache.getPtr(resolved.abs) orelse return null;
-            break :blk .{ entry.size, entry.mtime };
+            break :blk alloc.dupe(u8, entry.json) catch return null;
         };
-        return self.cachedMetadata(alloc, resolved.abs, size, mtime);
+        return parseCachedRecord(alloc, json);
+    }
+
+    fn parseCachedRecord(alloc: std.mem.Allocator, json: []const u8) ?std.json.Value {
+        const record = std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch return null;
+        restoreFloats(record.object);
+        return record;
     }
 
     /// Cache a freshly built record, replacing the one for this path. Out of
     /// memory only means the record is parsed again next time.
     fn cacheMetadata(self: *FileCtx, abs: []const u8, size: u64, mtime: f64, value: std.json.Value) void {
+        const json = std.json.Stringify.valueAlloc(self.gpa, jv.StringifyValue{ .value = value }, .{}) catch return;
         self.lockMeta();
         defer self.unlockMeta();
         self.evictEntry(abs);
-        const json = std.json.Stringify.valueAlloc(self.gpa, jv.StringifyValue{ .value = value }, .{}) catch return;
         if (json.len > metadata_cache_max_bytes) return self.gpa.free(json);
         // Evict only until the new entry fits: clearing everything would make
         // each extended listing of more than `cap` files miss every file.
@@ -1497,11 +1501,12 @@ fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
-        const kind = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind else entry.kind;
+        const lstat = if (entry.kind == .unknown) (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue) else null;
+        const kind = if (lstat) |st| st.kind else entry.kind;
         const child_rel = if (resolved.rel.len == 0) entry.name else try alloc.print("{s}/{s}", .{ resolved.rel, entry.name });
         if (pathExcluded(ctx.excludes, resolved.root.name, child_rel)) continue;
         var child: Resolved = .{ .root = resolved.root, .rel = child_rel, .abs = "" };
-        const stat = try entryStat(io, alloc, dir, entry.name, kind, child) orelse continue;
+        const stat = (if (kind != .sym_link and kind != .unknown) lstat else null) orelse try entryStat(io, alloc, dir, entry.name, kind, child) orelse continue;
         const permissions = if (std.mem.eql(u8, entry.name, ".git")) "" else if (kind == .sym_link and stat.kind == .file) "r" else resolved.root.permissions();
         var info = try buildPathInfo(alloc, stat, permissions);
         switch (stat.kind) {
@@ -1601,15 +1606,30 @@ pub fn availableBytes(dir: Dir) !u64 {
     return available;
 }
 
-// --- POST /server/files/directory (mkdir) ---
+const WritablePath = struct {
+    ctx: *FileCtx,
+    io: std.Io,
+    path: []const u8,
+    resolved: Resolved,
+};
 
-pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+fn resolveWritablePath(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!WritablePath {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
     const path = try webreq.required([]const u8, params, "path");
     const resolved = try resolveRequestPath(ctx, alloc, path);
-
     if (!resolved.root.full_access) return readOnlyDirectory();
+    return .{ .ctx = ctx, .io = io, .path = path, .resolved = resolved };
+}
+
+// --- POST /server/files/directory (mkdir) ---
+
+pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const wp = try resolveWritablePath(ctx_ptr, params, alloc);
+    const ctx = wp.ctx;
+    const io = wp.io;
+    const path = wp.path;
+    const resolved = wp.resolved;
     if (resolved.rel.len == 0) return error_text.failWith(error.Forbidden, .bad_request, "File exists: '{s}'", .{path});
 
     ctx.lockChanges(io);
@@ -1642,12 +1662,11 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
 // --- DELETE /server/files/directory (rmdir, optional recursive force) ---
 
 pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
-    const io = try ctx.requireIo();
-    const path = try webreq.required([]const u8, params, "path");
-    const resolved = try resolveRequestPath(ctx, alloc, path);
-
-    if (!resolved.root.full_access) return readOnlyDirectory();
+    const wp = try resolveWritablePath(ctx_ptr, params, alloc);
+    const ctx = wp.ctx;
+    const io = wp.io;
+    const path = wp.path;
+    const resolved = wp.resolved;
     if (resolved.rel.len == 0) return error_text.failWith(error.Forbidden, .bad_request, "Cannot delete root directory", .{});
     ctx.lockChanges(io);
     defer ctx.changes.leave(io);
@@ -1768,10 +1787,12 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
             else => return accessError(err),
         };
         // Directory entries are not durable until the directories sync;
-        // fsync both sides so the move survives power loss. When source and
-        // destination share a directory the second sync is a no-op flush.
+        // fsync both sides so the move survives power loss. Skip the second
+        // sync when source and destination share the same parent directory.
         sp.sync(io) catch |err| return accessError(err);
-        dp.sync(io) catch |err| return accessError(err);
+        const same_parent = std.mem.eql(u8, src.root.path, target.root.path) and
+            std.mem.eql(u8, std.Io.Dir.path.dirname(src.rel) orelse "", std.Io.Dir.path.dirname(target.rel) orelse "");
+        if (!same_parent) dp.sync(io) catch |err| return accessError(err);
         ctx.moveRecords(.{ .root = src.root, .rel = src.rel }, .{ .root = target.root, .rel = target.rel });
         action = if (src_kind == .dir) "move_dir" else "move_file";
         // The next metadata request stores them again under the new name.
@@ -2325,10 +2346,13 @@ fn createArchive(ctx: *FileCtx, destination: Resolved, requested: []const []cons
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
     var sources: ArchiveSources = .{};
+    var transient_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer transient_arena.deinit();
+    var item_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer item_arena.deinit();
     for (requested) |request| {
-        var transient = std.heap.ArenaAllocator.init(ctx.gpa);
-        defer transient.deinit();
-        const a = transient.allocator();
+        _ = transient_arena.reset(.retain_capacity);
+        const a = transient_arena.allocator();
         const source = try resolveRequestPath(ctx, a, request);
         if (archiveReserved(ctx.excludes, source)) return error.Forbidden;
         const info = source.stat(io, a) catch |err| return switch (accessError(err)) {
@@ -2357,9 +2381,8 @@ fn createArchive(ctx: *FileCtx, destination: Resolved, requested: []const []cons
             for (names.items) |entry_name| {
                 // Resolve each file independently, including in-root links.
                 // Missing, inaccessible and escaping children are omitted.
-                var child_arena = std.heap.ArenaAllocator.init(ctx.gpa);
-                defer child_arena.deinit();
-                const ca = child_arena.allocator();
+                _ = item_arena.reset(.retain_capacity);
+                const ca = item_arena.allocator();
                 const child = try childResolved(ca, source, entry_name);
                 if (archiveReserved(ctx.excludes, child)) continue;
                 const st = child.stat(io, ca) catch |err| switch (err) {
@@ -2387,9 +2410,8 @@ fn createArchive(ctx: *FileCtx, destination: Resolved, requested: []const []cons
     var archive = zip_writer.Archive.init(ctx.gpa, &output, store_only);
     defer archive.deinit();
     for (sources.items.items) |source| {
-        var source_arena = std.heap.ArenaAllocator.init(ctx.gpa);
-        defer source_arena.deinit();
-        const file = try source.resolved.openFile(io, source_arena.allocator());
+        _ = item_arena.reset(.retain_capacity);
+        const file = try source.resolved.openFile(io, item_arena.allocator());
         defer file.close(io);
         try archive.addFile(file, source.name);
     }

@@ -173,6 +173,14 @@ pub const WsClient = struct {
         try self.flush();
     }
 
+    fn noteInboundActivity(self: *WsClient) void {
+        if (self.heartbeat) |*heartbeat| {
+            if (heartbeat.pong_deadline == null) {
+                heartbeat.next_ping = .fromNow(self.io, .{ .raw = heartbeat.interval, .clock = .awake });
+            }
+        }
+    }
+
     /// Read the next data (text/binary) message, answering pings with pongs.
     /// Returns error.WsClosed on a close frame. Data is owned by `alloc`.
     pub fn readMessage(self: *WsClient, alloc: std.mem.Allocator) !Message {
@@ -188,7 +196,10 @@ pub const WsClient = struct {
                     var control: [125]u8 = undefined;
                     const payload = control[0..frame.len];
                     try r.readSliceAll(payload);
-                    if (frame.op == .ping) try self.writeFrame(.pong, payload);
+                    if (frame.op == .ping) {
+                        try self.writeFrame(.pong, payload);
+                        self.noteInboundActivity();
+                    }
                     if (frame.op == .pong) if (self.heartbeat) |*heartbeat| {
                         if (heartbeat.pong_deadline != null and std.mem.eql(u8, payload, &heartbeat.nonce)) {
                             heartbeat.pong_deadline = null;
@@ -212,6 +223,7 @@ pub const WsClient = struct {
             const start = data.items.len;
             try data.resize(alloc, start + frame.len);
             try r.readSliceAll(data.items[start..]);
+            if (frame.op == .text or frame.op == .binary) self.noteInboundActivity();
             if (frame.fin) {
                 if (message_op.? == .text and !std.unicode.utf8ValidateSlice(data.items)) return error.WsProtocolError;
                 return .{ .opcode = message_op.?, .data = try data.toOwnedSlice(alloc) };

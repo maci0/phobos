@@ -262,10 +262,14 @@ fn addQueryArgs(alloc: std.mem.Allocator, args: *std.json.ObjectMap, target: []c
 fn objectArgs(alloc: std.mem.Allocator, args: std.json.ObjectMap) error{OutOfMemory}!std.json.ObjectMap {
     var objects: std.json.ObjectMap = .empty;
     for (args.keys(), args.values()) |name, value| {
+        if (value.string.len == 0) {
+            try objects.put(alloc, name, .null);
+            continue;
+        }
         var fields: std.json.Array = .init(alloc);
         var parts = std.mem.splitScalar(u8, value.string, ',');
         while (parts.next()) |part| try fields.append(.{ .string = part });
-        try objects.put(alloc, name, if (value.string.len == 0) .null else .{ .array = fields });
+        try objects.put(alloc, name, .{ .array = fields });
     }
     var wrapped: std.json.ObjectMap = .empty;
     try wrapped.put(alloc, "objects", .{ .object = objects });
@@ -1674,18 +1678,30 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
         }
     }
 
-    // Query params: access_token (JWT) and token (oneshot). An undecodable
-    // query carries no credentials; the route reports the bad query.
-    const qp = queryParams(alloc, target) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidParams => std.json.Value.null,
-    };
-    if (qp == .object) {
-        // Query values are always strings.
-        if (creds.jwt == null) if (qp.object.get("access_token")) |v| {
-            creds.jwt = v.string;
-        };
-        if (qp.object.get("token")) |v| creds.oneshot = v.string;
+    // Query params: access_token (JWT) and token (oneshot). Scan raw pairs so
+    // unrelated parameters are neither decoded nor put in an ObjectMap.
+    if (std.mem.findScalar(u8, target, '?')) |q_idx| {
+        var query = target[q_idx + 1 ..];
+        if (std.mem.findScalar(u8, query, '#')) |h| query = query[0..h];
+        const jwt_from_header = creds.jwt != null;
+        var pairs = std.mem.splitScalar(u8, query, '&');
+        while (pairs.next()) |pair| {
+            if (pair.len == 0) continue;
+            const eq = std.mem.findScalar(u8, pair, '=');
+            const key = if (eq) |e| pair[0..e] else pair;
+            const raw_val = if (eq) |e| pair[e + 1 ..] else "";
+            if (!jwt_from_header and std.mem.eql(u8, key, "access_token")) {
+                creds.jwt = decodeUriPart(alloc, raw_val, true) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidParams => null,
+                };
+            } else if (std.mem.eql(u8, key, "token")) {
+                creds.oneshot = decodeUriPart(alloc, raw_val, true) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidParams => null,
+                };
+            }
+        }
     }
     return creds;
 }
@@ -1979,26 +1995,20 @@ fn handleUploadStreaming(
                 try alloc.print("{s}/{s}/{s}", .{ root_name, std.mem.trim(u8, p, "/"), filename })
             else
                 try alloc.print("{s}/{s}", .{ root_name, filename });
-            if (root_field != null) {
-                const res = file_manager.resolveRequestPath(fctx, alloc, req_path) catch
-                    return errorResponse(alloc, .bad_request, "Invalid upload path");
-                if (!res.root.full_access or res.rel.len == 0) return errorResponse(alloc, .bad_request, "Invalid upload path");
-                if (res.parent(io, alloc, .{ .make_path = false, .follow_leaf = true })) |parent| {
-                    upload_parent = parent;
-                    staged_destination = res;
-                } else |err| switch (err) {
-                    error.FileNotFound => {},
-                    else => return errorResponse(alloc, .bad_request, "Invalid upload path"),
-                }
-            } else if (path_field == null and std.mem.findScalar(u8, std.mem.trim(u8, filename, "/"), '/') == null) {
+            const explicit_root = root_field != null;
+            if (explicit_root or (path_field == null and std.mem.findScalar(u8, std.mem.trim(u8, filename, "/"), '/') == null)) {
                 if (file_manager.resolveRequestPath(fctx, alloc, req_path)) |res| {
-                    if (res.root.full_access and res.rel.len != 0) {
-                        if (res.parent(io, alloc, .{ .make_path = false, .follow_leaf = true })) |parent| {
-                            upload_parent = parent;
-                            staged_destination = res;
-                        } else |_| {}
+                    if (!res.root.full_access or res.rel.len == 0) {
+                        if (explicit_root) return errorResponse(alloc, .bad_request, "Invalid upload path");
+                    } else if (res.parent(io, alloc, .{ .make_path = false, .follow_leaf = true })) |parent| {
+                        upload_parent = parent;
+                        staged_destination = res;
+                    } else |err| if (explicit_root and err != error.FileNotFound) {
+                        return errorResponse(alloc, .bad_request, "Invalid upload path");
                     }
-                } else |_| {}
+                } else |_| if (explicit_root) {
+                    return errorResponse(alloc, .bad_request, "Invalid upload path");
+                }
             }
             if (upload_parent == null) {
                 const stage_root = blk: {

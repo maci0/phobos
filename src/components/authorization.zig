@@ -293,25 +293,25 @@ pub fn decodeJwt(
     const header_json = b64urlDecodeAlloc(alloc, enc_header) catch return error.Malformed;
     const header = std.json.parseFromSlice(std.json.Value, alloc, header_json, .{}) catch
         return error.InvalidHeader;
-    const htyp = jsonStr(header.value, "typ") orelse return error.InvalidHeader;
-    const halg = jsonStr(header.value, "alg") orelse return error.InvalidHeader;
+    const htyp = jv.getStr(header.value, "typ") orelse return error.InvalidHeader;
+    const halg = jv.getStr(header.value, "alg") orelse return error.InvalidHeader;
     if (!std.mem.eql(u8, htyp, "JWT") or !std.mem.eql(u8, halg, "EdDSA")) return error.InvalidHeader;
-    const kid = jsonStr(header.value, "kid") orelse return error.InvalidKeyId;
+    const kid = jv.getStr(header.value, "kid") orelse return error.InvalidKeyId;
 
     // Decode + validate claims.
     const payload_json = b64urlDecodeAlloc(alloc, enc_payload) catch return error.Malformed;
     const payload = std.json.parseFromSlice(std.json.Value, alloc, payload_json, .{}) catch
         return error.InvalidClaims;
-    const ttype = jsonStr(payload.value, "token_type") orelse return error.InvalidClaims;
+    const ttype = jv.getStr(payload.value, "token_type") orelse return error.InvalidClaims;
     if (TokenType.parse(ttype) != expected_type) return error.TokenTypeMismatch;
-    const iss = jsonStr(payload.value, "iss") orelse return error.InvalidClaims;
+    const iss = jv.getStr(payload.value, "iss") orelse return error.InvalidClaims;
     if (!std.mem.eql(u8, iss, issuer)) return error.InvalidIssuer;
-    const aud = jsonStr(payload.value, "aud") orelse return error.InvalidClaims;
+    const aud = jv.getStr(payload.value, "aud") orelse return error.InvalidClaims;
     if (!std.mem.eql(u8, aud, jwt_audience)) return error.InvalidAudience;
-    const exp = jsonInt(payload.value, "exp") orelse return error.InvalidClaims;
+    const exp = jv.getInt(payload.value, "exp") orelse return error.InvalidClaims;
     if (check_exp and exp < now) return error.Expired;
-    const username = jsonStr(payload.value, "username") orelse return error.InvalidClaims;
-    const iat = jsonInt(payload.value, "iat") orelse 0;
+    const username = jv.getStr(payload.value, "username") orelse return error.InvalidClaims;
+    const iat = jv.getInt(payload.value, "iat") orelse 0;
 
     return .{
         .username = username,
@@ -321,27 +321,6 @@ pub fn decodeJwt(
         .aud = aud,
         .exp = exp,
         .iat = iat,
-    };
-}
-
-fn jsonStr(v: std.json.Value, key: []const u8) ?[]const u8 {
-    return switch (v) {
-        .object => |o| switch (o.get(key) orelse return null) {
-            .string => |s| s,
-            else => null,
-        },
-        else => null,
-    };
-}
-
-fn jsonInt(v: std.json.Value, key: []const u8) ?i64 {
-    return switch (v) {
-        .object => |o| switch (o.get(key) orelse return null) {
-            .integer => |i| i,
-            .float => |f| jv.floatToInt(f),
-            else => null,
-        },
-        else => null,
     };
 }
 
@@ -431,36 +410,18 @@ pub const User = struct {
             .float => |n| if (!std.math.isFinite(n)) return error.BackendError,
             else => return error.BackendError,
         };
-        const sfield = struct {
-            fn f(o: std.json.ObjectMap, k: []const u8) []const u8 {
-                const v = o.get(k) orelse return "";
-                return switch (v) {
-                    .string => |s| s,
-                    else => "",
-                };
-            }
-        }.f;
-        const ffield = struct {
-            fn f(o: std.json.ObjectMap, k: []const u8) f64 {
-                const v = o.get(k) orelse return 0;
-                return switch (v) {
-                    .float => |x| x,
-                    .integer => |i| @floatFromInt(i),
-                    else => 0,
-                };
-            }
-        }.f;
+        const v: std.json.Value = .{ .object = obj };
         const tmpl = User{
             .username = owned_key,
             .password = password.string,
-            .salt = sfield(obj, "salt"),
+            .salt = jv.getStr(v, "salt") orelse "",
             .source = blk: {
-                const s = sfield(obj, "source");
+                const s = jv.getStr(v, "source") orelse "";
                 break :blk if (s.len == 0) "moonraker" else s;
             },
-            .created_on = ffield(obj, "created_on"),
-            .jwt_secret = sfield(obj, "jwt_secret"),
-            .jwk_id = sfield(obj, "jwk_id"),
+            .created_on = jv.getFloat(v, "created_on") orelse 0,
+            .jwt_secret = jv.getStr(v, "jwt_secret") orelse "",
+            .jwk_id = jv.getStr(v, "jwk_id") orelse "",
         };
         return tmpl.dupeValues(alloc, owned_key);
     }
@@ -1093,15 +1054,19 @@ fn failureKey(tag: u8, src: []const u8, buf: []u8) ?[]const u8 {
     return std.mem.print(buf, "{c}:{s}", .{ tag, src }) catch null;
 }
 
+fn failureKeyFor(tag: u8, username: []const u8, remote_ip: ?[]const u8, buf: *[300]u8) ?[]const u8 {
+    const src: []const u8 = if (tag == 'u') username else (remote_ip orelse return null);
+    return failureKey(tag, src, buf);
+}
+
 /// Prune failure timestamps older than the window; true when either bucket
 /// has reached the cap. Caller holds `mutex`.
 fn loginThrottled(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8, now: i64) bool {
     const cutoff = now -| login_failure_window_s;
     var throttled = false;
     for ([_]u8{ 'u', 'i' }) |tag| {
-        const src: []const u8 = if (tag == 'u') username else (remote_ip orelse continue);
         var buf: [300]u8 = undefined;
-        const key = failureKey(tag, src, &buf) orelse continue;
+        const key = failureKeyFor(tag, username, remote_ip, &buf) orelse continue;
         const entry = c.login_failures.getPtr(key) orelse continue;
         var kept: usize = 0;
         for (entry.items) |ts| {
@@ -1184,9 +1149,8 @@ fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8,
     }
     _ = loginThrottled(c, username, remote_ip, now);
     for ([_]u8{ 'u', 'i' }) |tag| {
-        const src: []const u8 = if (tag == 'u') username else (remote_ip orelse continue);
         var buf: [300]u8 = undefined;
-        const probe = failureKey(tag, src, &buf) orelse continue;
+        const probe = failureKeyFor(tag, username, remote_ip, &buf) orelse continue;
         if (c.login_failure_count >= max_login_failure_entries and
             c.login_failures.getPtr(probe) == null)
         {
@@ -1216,9 +1180,8 @@ fn recordLoginFailure(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8,
 /// Caller holds `mutex`.
 fn clearLoginFailures(c: *AuthCtx, username: []const u8, remote_ip: ?[]const u8) void {
     for ([_]u8{ 'u', 'i' }) |tag| {
-        const src: []const u8 = if (tag == 'u') username else (remote_ip orelse continue);
         var buf: [300]u8 = undefined;
-        const key = failureKey(tag, src, &buf) orelse continue;
+        const key = failureKeyFor(tag, username, remote_ip, &buf) orelse continue;
         dropFailureBucket(c, key);
     }
 }
@@ -1368,21 +1331,17 @@ fn issueTokens(
 
     if (u.jwt_secret.len == 64) {
         _ = std.fmt.hexToBytes(&seed, u.jwt_secret) catch return error.Unauthorized;
-        if (u.jwk_id.len == 0) {
-            var rnd: [32]u8 = undefined;
-            try c.io.randomSecure(&rnd);
-            const new_kid = b64url.Encoder.encode(&jwk_id_buf, &rnd);
-            u.jwk_id = new_kid;
-            persist = true;
-        }
     } else {
         try c.io.randomSecure(&seed);
         secret_hex = std.fmt.bytesToHex(seed, .lower);
+        u.jwt_secret = &secret_hex;
+        u.jwk_id = "";
+        persist = true;
+    }
+    if (u.jwk_id.len == 0) {
         var rnd: [32]u8 = undefined;
         try c.io.randomSecure(&rnd);
-        const new_kid = b64url.Encoder.encode(&jwk_id_buf, &rnd);
-        u.jwt_secret = &secret_hex;
-        u.jwk_id = new_kid;
+        u.jwk_id = b64url.Encoder.encode(&jwk_id_buf, &rnd);
         persist = true;
     }
 
@@ -1740,7 +1699,7 @@ fn jwtKid(alloc: std.mem.Allocator, token: []const u8) ?[]const u8 {
     const enc_header = token[0..first_dot];
     const header_json = b64urlDecodeAlloc(alloc, enc_header) catch return null;
     const header = std.json.parseFromSlice(std.json.Value, alloc, header_json, .{}) catch return null;
-    return jsonStr(header.value, "kid");
+    return jv.getStr(header.value, "kid");
 }
 
 // --- authenticateRequest: backs the transport auth hook ---

@@ -145,19 +145,21 @@ fn writeBufferedString(stream: *std.json.Stringify, text: []const u8) std.Io.Wri
 const AsciiKind = enum { plain, needs_escape, non_ascii };
 
 fn classifyAscii(text: []const u8) AsciiKind {
-    const width = std.simd.suggestVectorLength(u8) orelse return .non_ascii;
-    if (text.len < width) return .non_ascii;
-    const Vector = @Vector(width, u8);
     var has_escape = false;
     var offset: usize = 0;
-    while (text.len - offset >= width) : (offset += width) {
-        const bytes: Vector = text[offset..][0..width].*;
-        if (@reduce(.Or, bytes >= @as(Vector, @splat(0x80)))) return .non_ascii;
-        if (!has_escape) {
-            const special = (bytes < @as(Vector, @splat(0x20))) |
-                (bytes == @as(Vector, @splat('"'))) |
-                (bytes == @as(Vector, @splat('\\')));
-            has_escape = @reduce(.Or, special);
+    if (std.simd.suggestVectorLength(u8)) |width| {
+        if (text.len >= width) {
+            const Vector = @Vector(width, u8);
+            while (text.len - offset >= width) : (offset += width) {
+                const bytes: Vector = text[offset..][0..width].*;
+                if (@reduce(.Or, bytes >= @as(Vector, @splat(0x80)))) return .non_ascii;
+                if (!has_escape) {
+                    const special = (bytes < @as(Vector, @splat(0x20))) |
+                        (bytes == @as(Vector, @splat('"'))) |
+                        (bytes == @as(Vector, @splat('\\')));
+                    has_escape = @reduce(.Or, special);
+                }
+            }
         }
     }
     for (text[offset..]) |byte| {
@@ -493,6 +495,54 @@ pub fn floatToInt(value: f64) ?i64 {
     return @intFromFloat(value);
 }
 
+/// String field `key` of a JSON object value, or null when absent or another type.
+pub fn getStr(v: std.json.Value, key: []const u8) ?[]const u8 {
+    return switch (v) {
+        .object => |o| switch (o.get(key) orelse return null) {
+            .string => |s| s,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// Integer field `key` of a JSON object value (with checked float truncation),
+/// or null when absent, another type, non-finite, or out of `i64` range.
+pub fn getInt(v: std.json.Value, key: []const u8) ?i64 {
+    return switch (v) {
+        .object => |o| switch (o.get(key) orelse return null) {
+            .integer => |i| i,
+            .float => |f| floatToInt(f),
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// Float field `key` of a JSON object value (widening integers), or null when
+/// absent or another type.
+pub fn getFloat(v: std.json.Value, key: []const u8) ?f64 {
+    return switch (v) {
+        .object => |o| switch (o.get(key) orelse return null) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// Object field `key` of a JSON object value, or null when absent or another type.
+pub fn getObj(v: std.json.Value, key: []const u8) ?std.json.ObjectMap {
+    return switch (v) {
+        .object => |o| switch (o.get(key) orelse return null) {
+            .object => |child| child,
+            else => null,
+        },
+        else => null,
+    };
+}
+
 /// `{"jsonrpc":"2.0","result":<result>,"id":<id>}`. Caller owns the bytes.
 pub fn successResponse(alloc: std.mem.Allocator, id: std.json.Value, result: std.json.Value) error{OutOfMemory}![]u8 {
     return std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .result = StringifyValue{ .value = result }, .id = id }, .{});
@@ -750,6 +800,51 @@ test "fuzz JSON copy owns and releases bounded trees" {
             const copy = try deepCopy(std.testing.allocator, .{ .array = source });
             defer free(std.testing.allocator, copy);
             for (copy.array.items, &raw) |item, b| if (b < 0x80) try std.testing.expectEqual(b, item.string[0]) else try std.testing.expect(std.unicode.utf8ValidateSlice(item.string));
+        }
+    }.run, .{});
+}
+
+test "getStr/getInt/getFloat/getObj extract typed object fields and reject mismatches" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"s":"hi","i":7,"f":3.5,"big":1e30,"obj":{"k":"v"},"nullv":null}
+    , .{});
+    defer parsed.deinit();
+    const v = parsed.value;
+    try std.testing.expectEqualStrings("hi", getStr(v, "s").?);
+    try std.testing.expectEqual(null, getStr(v, "i"));
+    try std.testing.expectEqual(null, getStr(v, "missing"));
+    try std.testing.expectEqual(@as(?i64, 7), getInt(v, "i"));
+    try std.testing.expectEqual(@as(?i64, 3), getInt(v, "f"));
+    try std.testing.expectEqual(null, getInt(v, "big"));
+    try std.testing.expectEqual(null, getInt(v, "s"));
+    try std.testing.expectEqual(@as(?f64, 3.5), getFloat(v, "f"));
+    try std.testing.expectEqual(@as(?f64, 7.0), getFloat(v, "i"));
+    try std.testing.expectEqual(null, getFloat(v, "nullv"));
+    try std.testing.expectEqualStrings("v", getStr(.{ .object = getObj(v, "obj").? }, "k").?);
+    try std.testing.expectEqual(null, getObj(v, "s"));
+    try std.testing.expectEqual(null, getStr(.null, "s"));
+    try std.testing.expectEqual(null, getInt(.{ .integer = 1 }, "i"));
+    try std.testing.expectEqual(null, getFloat(.{ .bool = true }, "f"));
+    try std.testing.expectEqual(null, getObj(.{ .string = "x" }, "obj"));
+}
+
+test "fuzz classifyAscii matches scalar expectation on arbitrary short and long slices" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [64]u8 = undefined;
+            const len: usize = smith.valueRangeAtMostWithHash(u32, 0, buf.len, 0);
+            smith.bytesWithHash(buf[0..len], 1);
+            const slice = buf[0..len];
+            var expected: AsciiKind = .plain;
+            for (slice) |byte| {
+                if (byte >= 0x80) {
+                    expected = .non_ascii;
+                    break;
+                }
+                if (byte < 0x20 or byte == '"' or byte == '\\') expected = .needs_escape;
+            }
+            try std.testing.expectEqual(expected, classifyAscii(slice));
         }
     }.run, .{});
 }

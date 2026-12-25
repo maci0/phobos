@@ -399,17 +399,6 @@ pub const SpoolmanCtx = struct {
 
     /// Reconnect supervisor: connect to ws://host/api/v1/spool, mark connected,
     /// read push frames (spool deletions), reconnect with backoff on drop.
-    fn jitterBackoffMs(io: std.Io, base_ms: u64) u64 {
-        const ns: u64 = @bitCast(@as(i64, @truncate(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds)));
-        var x = ns ^ (ns >> 30);
-        x *%= 0xbf58476d1ce4e5b9;
-        x ^= x >> 27;
-        x *%= 0x94d049bb133111eb;
-        x ^= x >> 31;
-        const delta = @max(base_ms / 5, 1);
-        return base_ms - delta + (x % (delta * 2 + 1));
-    }
-
     fn wsSupervisor(self: *SpoolmanCtx) void {
         var backoff_ms: u64 = 500;
         const backoff_ms_max: u64 = 30_000;
@@ -426,7 +415,7 @@ pub const SpoolmanCtx = struct {
                 // An unreachable server logs once, not on every retry.
                 if (last_error == null or last_error.? != err) std.log.warn("Spoolman websocket connect to {s}:{d} failed, will reconnect: {}", .{ host, self.ws_port, err });
                 last_error = err;
-                if (sleep.untilStopped(io, .fromMilliseconds(@intCast(jitterBackoffMs(io, backoff_ms))), &self.ws_stop)) break;
+                if (sleep.untilStopped(io, .fromMilliseconds(@intCast(sleep.jitterBackoffMs(io, backoff_ms))), &self.ws_stop)) break;
                 backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
                 continue;
             };
@@ -459,7 +448,7 @@ pub const SpoolmanCtx = struct {
             if (self.ws_stop.isSet()) break;
             // A server that accepts and drops at once must not be dialed in a tight loop.
             if (connected_at.untilNow(io).raw.toMilliseconds() >= backoff_ms_max) backoff_ms = 500;
-            if (sleep.untilStopped(io, .fromMilliseconds(@intCast(jitterBackoffMs(io, backoff_ms))), &self.ws_stop)) break;
+            if (sleep.untilStopped(io, .fromMilliseconds(@intCast(sleep.jitterBackoffMs(io, backoff_ms))), &self.ws_stop)) break;
             backoff_ms = @min(backoff_ms * 2, backoff_ms_max);
         }
     }
@@ -823,16 +812,18 @@ pub fn handleSpoolId(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     return .{ .object = obj };
 }
 
+fn v2ErrorResponse(alloc: std.mem.Allocator, status_code: i64, message: []const u8) error{OutOfMemory}!std.json.Value {
+    var err_obj: std.json.ObjectMap = .empty;
+    try err_obj.put(alloc, "status_code", .{ .integer = status_code });
+    try err_obj.put(alloc, "message", .{ .string = message });
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "response", .null);
+    try obj.put(alloc, "error", .{ .object = err_obj });
+    return .{ .object = obj };
+}
+
 fn errNotAvailable(alloc: std.mem.Allocator, use_v2: bool) anyerror!std.json.Value {
-    if (use_v2) {
-        var err_obj: std.json.ObjectMap = .empty;
-        try err_obj.put(alloc, "status_code", .{ .integer = 503 });
-        try err_obj.put(alloc, "message", .{ .string = "Spoolman server not available" });
-        var obj: std.json.ObjectMap = .empty;
-        try obj.put(alloc, "response", .null);
-        try obj.put(alloc, "error", .{ .object = err_obj });
-        return .{ .object = obj };
-    }
+    if (use_v2) return v2ErrorResponse(alloc, 503, "Spoolman server not available");
     return error_text.fail(error.ServiceUnavailable, "Spoolman server not available", .{});
 }
 
@@ -899,13 +890,7 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
         }
         // Surface Spoolman's own {"message": ...} from the error body when present.
         const msg = extractSpoolmanMessage(alloc, response.body) orelse "Spoolman request failed";
-        var err_obj: std.json.ObjectMap = .empty;
-        try err_obj.put(alloc, "status_code", .{ .integer = response.status });
-        try err_obj.put(alloc, "message", .{ .string = msg });
-        var obj: std.json.ObjectMap = .empty;
-        try obj.put(alloc, "response", .null);
-        try obj.put(alloc, "error", .{ .object = err_obj });
-        return .{ .object = obj };
+        return v2ErrorResponse(alloc, response.status, msg);
     }
 
     const response_val = parseProxyBody(alloc, response.body) catch |err| switch (err) {

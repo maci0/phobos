@@ -548,11 +548,6 @@ pub const QueuedJob = struct {
     }
 };
 
-/// Get current time as float seconds (CLOCK_REALTIME).
-fn nowSecs(io: std.Io) f64 {
-    return clock.wallSeconds(io);
-}
-
 /// Generate a unique job_id using monotonic time + address.
 fn genJobId(io: std.Io, alloc: std.mem.Allocator, seq: u32) ![]u8 {
     const ns = clock.monotonicNanos(io);
@@ -690,7 +685,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
             const filename = try c.gpa.dupe(u8, file);
             errdefer c.gpa.free(filename);
             const owned_user = if (user) |name| try c.gpa.dupe(u8, name) else null;
-            pending.appendAssumeCapacity(.{ .filename = filename, .job_id = job_id, .time_added = nowSecs(c.clock_io), .user = owned_user });
+            pending.appendAssumeCapacity(.{ .filename = filename, .job_id = job_id, .time_added = clock.wallSeconds(c.clock_io), .user = owned_user });
         }
 
         try c.jobs.ensureTotalCapacity(c.gpa, retained + pending.items.len);

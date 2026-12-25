@@ -335,24 +335,18 @@ const Bridge = struct {
                     std.log.warn("klippysocket bridge: client read failed: {s}", .{@errorName(err)});
                 return;
             };
+            const logFailure = struct {
+                fn log(label: []const u8, err: anyerror) void {
+                    if (err != error.Canceled)
+                        std.log.warn("klippysocket bridge: {s} failed: {s}", .{ label, @errorName(err) });
+                }
+            }.log;
             switch (msg.opcode) {
                 .text, .binary => {
-                    framing.write(&writer.interface, msg.data) catch |err| {
-                        if (err != error.Canceled)
-                            std.log.warn("klippysocket bridge: klippy write failed: {s}", .{@errorName(err)});
-                        return;
-                    };
-                    writer.interface.flush() catch |err| {
-                        if (err != error.Canceled)
-                            std.log.warn("klippysocket bridge: klippy flush failed: {s}", .{@errorName(err)});
-                        return;
-                    };
+                    framing.write(&writer.interface, msg.data) catch |err| return logFailure("klippy write", err);
+                    writer.interface.flush() catch |err| return logFailure("klippy flush", err);
                 },
-                .ping => self.writeWs(msg.data, .pong) catch |err| {
-                    if (err != error.Canceled)
-                        std.log.warn("klippysocket bridge: pong write failed: {s}", .{@errorName(err)});
-                    return;
-                },
+                .ping => self.writeWs(msg.data, .pong) catch |err| return logFailure("pong write", err),
                 else => return,
             }
         }
@@ -687,14 +681,7 @@ pub const KlippyCtx = struct {
         try self.requestEndpoints(io);
         self.gpa.free(try self.handshakeRequest(io, "gcode/subscribe_output", gcode_subscribe_params));
         if (self.state == .ready) {
-            for (self.remote_methods) |name| {
-                const params = try std.json.Stringify.valueAlloc(self.gpa, .{
-                    .response_template = .{ .method = name },
-                    .remote_method = name,
-                }, .{});
-                defer self.gpa.free(params);
-                self.gpa.free(try self.handshakeRequest(io, "register_remote_method", params));
-            }
+            for (self.remote_methods) |name| try self.registerRemoteMethod(io, self.gpa, name);
         }
         // Publish connected while holding the dynamic-method mutex: a method
         // added concurrently is registered here or by addAgentMethod.
@@ -720,12 +707,20 @@ pub const KlippyCtx = struct {
                 }
             }
             for (names.items) |name| {
-                const params = try std.json.Stringify.valueAlloc(alloc, .{ .response_template = .{ .method = name }, .remote_method = name }, .{});
-                self.gpa.free(try self.handshakeRequest(io, "register_remote_method", params));
+                try self.registerRemoteMethod(io, alloc, name);
                 try registered.put(alloc, name, {});
             }
         }
         self.bus.core.run(io, handshakeCompleteLocked, .{ self, io });
+    }
+
+    fn registerRemoteMethod(self: *KlippyCtx, io: std.Io, alloc: std.mem.Allocator, name: []const u8) !void {
+        const params = try std.json.Stringify.valueAlloc(alloc, .{
+            .response_template = .{ .method = name },
+            .remote_method = name,
+        }, .{});
+        defer alloc.free(params);
+        self.gpa.free(try self.handshakeRequest(io, "register_remote_method", params));
     }
 
     fn handshakeCompleteLocked(self: *KlippyCtx, io: std.Io) void {
@@ -738,6 +733,10 @@ pub const KlippyCtx = struct {
     /// Send `info` until Klippy leaves `startup`, however long that takes. The
     /// first response with a state identifies phobos; later polls omit `client_info`.
     fn pollInfo(self: *KlippyCtx, io: std.Io) !void {
+        const base_ms: i64 = @max(0, self.startup_poll_delay.toMilliseconds());
+        const max_ms: i64 = if (base_ms == 0) 0 else @max(base_ms, 2000);
+        var delay_ms: i64 = base_ms;
+        var last_state: ?State = null;
         var params: []const u8 = identify_params;
         while (true) {
             const payload = try self.handshakeRequest(io, "info", params);
@@ -750,13 +749,21 @@ pub const KlippyCtx = struct {
                     self.reportKlipperPaths(result);
                     self.bus.core.run(io, applyInfo, .{ self, state, result });
                     if (state != .startup) return;
+                    if (last_state != state) {
+                        last_state = state;
+                        delay_ms = base_ms;
+                    } else {
+                        delay_ms = @min(delay_ms *| 2, max_ms);
+                    }
                 }
             } else |err| switch (err) {
                 // Moonraker logs an info error and polls again.
-                error.KlippyRequestFailed => {},
+                error.KlippyRequestFailed => {
+                    delay_ms = @min(delay_ms *| 2, max_ms);
+                },
                 else => |e| return e,
             }
-            try std.Io.sleep(io, self.startup_poll_delay, .awake);
+            if (sleep.untilStopped(io, .fromMilliseconds(delay_ms), &self.stopping)) return error.Canceled;
         }
     }
 
@@ -936,10 +943,7 @@ pub const KlippyCtx = struct {
             defer self.pending_mutex.unlock(io);
             const waiter = self.pending.get(id_num) orelse return;
             if (waiter.subscriber) |from| break :blk from;
-            if (waiter.response != null or waiter.failed) return;
-            waiter.response = parsed;
-            retained = true;
-            waiter.sem.post(io);
+            completeWaiterLocked(waiter, io, parsed, &retained);
             return;
         };
         // Before the response is handed over and before the next push. Core is
@@ -947,12 +951,22 @@ pub const KlippyCtx = struct {
         self.prepareStatus(frame.object.get("result"));
         self.bus.core.run(io, publishSubscribeResult, .{ self, io, frame.object.get("result") orelse .null, subscriber }) catch |err|
             std.log.warn("klippy subscription status not published: {s}", .{@errorName(err)});
+        self.completeWaiter(io, id_num, parsed, &retained);
+    }
+
+    /// Attach `parsed` to `id_num`'s waiter and wake it, transferring ownership
+    /// by setting `retained.* = true`.
+    fn completeWaiter(self: *KlippyCtx, io: std.Io, id_num: u64, parsed: std.json.Parsed(std.json.Value), retained: *bool) void {
         self.pending_mutex.lockUncancelable(io);
         defer self.pending_mutex.unlock(io);
         const waiter = self.pending.get(id_num) orelse return;
+        completeWaiterLocked(waiter, io, parsed, retained);
+    }
+
+    fn completeWaiterLocked(waiter: *Waiter, io: std.Io, parsed: std.json.Parsed(std.json.Value), retained: *bool) void {
         if (waiter.response != null or waiter.failed) return;
         waiter.response = parsed;
-        retained = true;
+        retained.* = true;
         waiter.sem.post(io);
     }
 

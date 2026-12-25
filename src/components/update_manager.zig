@@ -635,11 +635,9 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
         try update_source.withoutCredentials(alloc, src.origin)
     else
         try alloc.print("https://github.com/{s}/{s}.git", .{ src.owner, src.repo_name });
-    try obj.put(alloc, "remote_url", .{ .string = remote_url });
-    try obj.put(alloc, "recovery_url", .{ .string = remote_url });
     const official_url = remote_url;
-    try obj.put(alloc, "owner", .{ .string = src.owner });
-    try obj.put(alloc, "repo_name", .{ .string = src.repo_name });
+    var owner: []const u8 = src.owner;
+    var repo_name: []const u8 = src.repo_name;
 
     var branch: []const u8 = src.branch;
     var full_version: []const u8 = "?";
@@ -687,11 +685,9 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
             } else detached = true;
             if (gitOutput(live_io, alloc, src.repo_path, &.{ "remote", "get-url", "origin" }, ctx)) |url| {
                 remote_url = try update_source.withoutCredentials(alloc, url);
-                try obj.put(alloc, "remote_url", .{ .string = remote_url });
-                try obj.put(alloc, "recovery_url", .{ .string = remote_url });
                 const remote = update_source.remoteOwnerRepo(remote_url);
-                try obj.put(alloc, "owner", .{ .string = remote.owner });
-                try obj.put(alloc, "repo_name", .{ .string = remote.repo });
+                owner = remote.owner;
+                repo_name = remote.repo;
             }
 
             if (gitOutput(live_io, alloc, src.repo_path, &describe_head, ctx)) |described| {
@@ -750,6 +746,10 @@ fn buildGitStatus(io: ?std.Io, alloc: std.mem.Allocator, src: Source, ctx: ?*con
             try warnings.append(.{ .string = try alloc.print("Repo is dirty.  Detected the following modified files: [{s}]", .{modified.items}) });
     };
 
+    try obj.put(alloc, "remote_url", .{ .string = remote_url });
+    try obj.put(alloc, "recovery_url", .{ .string = remote_url });
+    try obj.put(alloc, "owner", .{ .string = owner });
+    try obj.put(alloc, "repo_name", .{ .string = repo_name });
     try obj.put(alloc, "full_version_string", .{ .string = full_version });
     try obj.put(alloc, "branch", .{ .string = try alloc.dupe(u8, branch) });
     try obj.put(alloc, "version", .{ .string = try alloc.dupe(u8, version) });
