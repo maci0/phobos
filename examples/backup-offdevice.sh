@@ -1,106 +1,28 @@
 #!/usr/bin/env bash
 # Scheduled off-device backup for phobos (operator example).
+# Calls privileged backup API, validates response (mid-print refusals fail non-zero),
+# uploads artifact via .incomplete + rename, and verifies the off-device bytes via
+# pull-back + verify-backup-restore.sh (or remote SHA-256 if PHOBOS_NO_PULLBACK=1).
+# When PHOBOS_DATADIR is set, also bundles non-DB state (config/, logs/, gcodes/,
+# .moonraker.uuid, moonraker.asvc, MQTT secrets, development/announcements,
+# misc/usb.ids, and timelapse/ videos under datadir; live DB excluded; tar -h
+# dereferences symlinked roots) and verifies the uploaded tarball contains config/.
 #
-# Calls the privileged backup API, checks the RESPONSE (a refused
-# backup (e.g. mid-print) must fail the schedule loudly, not exit 0),
-# copies the artifact off-device, and verifies the OFF-DEVICE COPY with
-# the restore verifier before reporting success. Verifying only the
-# local artifact would pass even if scp truncated the transfer, so the
-# copy is pulled back (or checksum-compared over SSH when a pull-back
-# is not possible) and the pulled-back bytes are verified. A backup
-# left only in backup/database/ protects against logical corruption,
-# not disk loss or a privileged-caller delete; this script is the
-# off-device step docs/BACKUP_RESTORE.md calls for.
+# Env (keep key file 0600; backup + bundle contain plaintext store secrets):
+#   PHOBOS_API_KEY              privileged API key (takes precedence over _FILE)
+#   PHOBOS_API_KEY_FILE         0600 file holding key (read via temp curl config)
+#   PHOBOS_BACKUP_DEST          scp destination, e.g. user@host:/backups/phobos/
+#   PHOBOS_URL                  daemon base URL (default http://127.0.0.1:7125)
+#   PHOBOS_VERIFY               verifier path (default ../scripts/verify-backup-restore.sh)
+#   PHOBOS_DATADIR              optional datadir for non-DB bundle (else DB-only)
+#   PHOBOS_ALLOW_DB_ONLY=1      required to exit 0 when PHOBOS_DATADIR is unset
+#   PHOBOS_SECRETS_FILE         optional [secrets] secrets_path override outside datadir
+#   PHOBOS_PASSWORD_FILE        optional [mqtt] password_file override outside datadir
+#   PHOBOS_TIMELAPSE_OUTPUT_DIR optional [timelapse] output_path outside datadir (excludes frame*.jpg; requires PHOBOS_DATADIR)
+#   PHOBOS_NO_PULLBACK=1        skip pull-back; compare remote SHA-256 instead
 #
-# Optionally also copies the non-database state a bare-metal restore
-# needs (config, logs, content files, dev announcement feeds, timelapse
-# rendered videos under the datadir, and the small datadir files
-# database backup does not cover) as a timestamped tarball, atomically
-# via .incomplete + rename, when PHOBOS_DATADIR is set. The bundle is
-# verified after upload like the database copy: it is pulled back (or
-# checksum-compared) and must list as a readable tar, so a truncated
-# scp fails the schedule instead of landing a silently short bundle.
-#
-# Configuration (environment; keep the key file 0600):
-#   PHOBOS_API_KEY     privileged API key (X-Api-Key header value).
-#                      Takes precedence when both are set.
-#   PHOBOS_API_KEY_FILE path to a 0600 file holding the key (single
-#                      line; surrounding whitespace is trimmed). Read
-#                      into a 0600 temp curl config so the key never
-#                      appears in a process argument; the temp file
-#                      is removed on exit. Checked for owner-only
-#                      permissions when stat(1) is available.
-#   PHOBOS_BACKUP_DEST off-device destination, e.g. user@host:/backups/phobos/
-#                      (scp syntax; a trailing slash or a path works)
-#   PHOBOS_URL         daemon base URL (default http://127.0.0.1:7125)
-#   PHOBOS_VERIFY      path to verify-backup-restore.sh
-#                      (default: <repo>/scripts/verify-backup-restore.sh
-#                      relative to this script)
-#   PHOBOS_DATADIR     optional datadir (e.g. ~/printer_data); when set,
-#                      a files bundle (config/, logs/, gcodes/,
-#                      .moonraker.uuid, moonraker.asvc, MQTT secrets
-#                      file if present, development/announcements,
-#                      misc/usb.ids, and timelapse/ rendered videos
-#                      when a timelapse dir sits under the datadir) is
-#                      tarred and copied alongside the database backup.
-#                      A [timelapse] output_path outside the datadir
-#                      (the ~/timelapse default) is NOT bundled: set
-#                      PHOBOS_DATADIR and keep output_path under it,
-#                      or copy that directory separately.
-#                      The live database directory is excluded from the
-#                      bundle; the API backup above is its consistent
-#                      copy; never tar a live SQLite db/WAL by hand.
-#                      Symlinked roots (Forge-X points config/logs/gcodes
-#                      outside the datadir): tar -h dereferences them, so
-#                      the bundle holds the target content, not a dangling
-#                      symlink to a host path the restore host lacks.
-#   PHOBOS_SECRETS_FILE
-#                      optional [secrets] secrets_path override file
-#                      (any name/location; ~ expands to $HOME). When set,
-#                      it is bundled as secrets-override/<basename> -- the
-#                      default globs only match moonraker.*cr*ts names, so
-#                      a custom-named override would otherwise be silently
-#                      lost (nothing regenerates it). Fails loudly when
-#                      the path is missing. An override inside the datadir
-#                      already covered by the default globs is skipped
-#                      (dedupe by resolved path).
-#   PHOBOS_PASSWORD_FILE
-#                      optional [mqtt] password_file override file (any
-#                      name/location; ~ expands to $HOME). When set, it is
-#                      bundled as password-override/<basename> like
-#                      PHOBOS_SECRETS_FILE: nothing in the datadir globs
-#                      covers it, and the bundle ships config/ which may
-#                      reference it. Fails loudly when missing; skipped
-#                      when already bundled via datadir root.
-#   PHOBOS_TIMELAPSE_OUTPUT_DIR
-#                      optional [timelapse] output_path dir outside the
-#                      datadir (default ~/timelapse, i.e. NOT in the
-#                      bundle). When set it is bundled as
-#                      timelapse-output/ with frameNNNNNN.jpg excluded
-#                      (finished renders/archives only). Fails loudly
-#                      when missing/not a directory. Requires
-#                      PHOBOS_DATADIR (the bundle it appends to).
-#                      When PHOBOS_DATADIR is unset the run is
-#                      database-only and says so loudly: config/,
-#                      gcodes/, secrets and renders on the printer
-#                      stay unbacked-up (exit 0 only with
-#                      PHOBOS_ALLOW_DB_ONLY=1).
-#   PHOBOS_NO_PULLBACK=1
-#                      skip pulling the copy back; verify by remote
-#                      SHA-256 instead (needs sha256sum or shasum on the remote).
-#                      The pulled-back verifier remains the stronger
-#                      check (it also proves the copy opens).
-#
-# Schedule outside prints: backup is refused while printing. cron:
-#   0 3 * * *  PHOBOS_API_KEY_FILE=/path/to/key PHOBOS_BACKUP_DEST=user@host:/backups/phobos/ examples/backup-offdevice.sh
-# systemd timer: OnCalendar=daily + Persistent=true, then alert on a
-# non-zero exit; Persistent only proves the timer ran.
-#
-# The backup file (and the files bundle, which includes the MQTT
-# secrets file when present) is a plaintext copy of every store
-# secret; the destination must be private (0600 on the copy is
-# enforced locally before upload; remote permissions depend on the
-# transport/umask; set a private remote dir or encrypt in transit).
+# Schedule outside prints (cron or systemd OnCalendar=daily + Persistent=true);
+# alert on non-zero exit. Ensure destination dir is private.
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC

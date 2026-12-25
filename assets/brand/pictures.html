@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Pictures of the phobos brand</title>
+<!-- tools/site/mark.py --pictures opens this page as #banner, #social and so on. -->
+<link rel="icon" href="../../site/favicon.svg">
+<link rel="stylesheet" href="../../site/tokens.css">
+<style>
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  color: var(--basalt);
+  font: 400 15px / 1.4 var(--face);
+}
+section {
+  position: relative;
+  overflow: hidden;
+  background: var(--sky);
+}
+section:not(:target) {
+  display: none;
+}
+section > * {
+  position: absolute;
+  margin: 0;
+}
+.sun {
+  left: var(--x);
+  top: var(--y);
+  width: calc(2 * var(--r));
+  height: calc(2 * var(--r));
+  margin: calc(-1 * var(--r)) 0 0 calc(-1 * var(--r));
+  border-radius: 50%;
+  background: var(--sun);
+}
+.ground {
+  inset: auto 0 0;
+  background: var(--dust);
+}
+/* Drawn at twice the size and scaled down, for smoother edges. */
+canvas {
+  left: 0;
+  top: 0;
+  width: 200%;
+  height: 200%;
+  transform: scale(0.5);
+  transform-origin: 0 0;
+}
+.word {
+  line-height: 0;
+}
+.word svg {
+  width: 100%;
+  height: auto;
+}
+
+#banner {
+  width: 880px;
+  height: 400px;
+}
+#banner .ground {
+  height: 74px;
+}
+#banner .word {
+  left: 44px;
+  width: 792px;
+  bottom: 17px;
+}
+
+#social {
+  width: 1280px;
+  height: 640px;
+}
+#social .ground {
+  height: 104px;
+}
+#social .word {
+  left: 56px;
+  width: 1040px;
+  bottom: 29px;
+}
+#social h1 {
+  left: 54px;
+  top: 50px;
+  font-size: 68px;
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  line-height: 1;
+}
+#social p {
+  left: 150px;
+  bottom: 22px;
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+#icon {
+  width: 180px;
+  height: 180px;
+}
+#icon .symbol {
+  left: 21px;
+  top: 21px;
+  width: 138px;
+}
+
+#mark {
+  width: 880px;
+  height: 340px;
+}
+#mark .symbol {
+  left: 90px;
+  top: 70px;
+  width: 200px;
+}
+#mark .word {
+  left: 456px;
+  top: 110px;
+  width: 340px;
+}
+.clear {
+  border: 1px dashed;
+}
+#mark p {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: center;
+}
+
+#colours {
+  width: 880px;
+  height: 420px;
+}
+#colours div {
+  padding: 14px 18px;
+}
+#colours b {
+  display: block;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+#colours code {
+  font: 24px / 1.3 var(--code);
+}
+#colours .night {
+  color: var(--sun);
+}
+#colours .word {
+  position: absolute;
+  left: 18px;
+  bottom: 20px;
+  width: 190px;
+}
+#colours .symbol {
+  position: absolute;
+  left: 18px;
+  bottom: 20px;
+  width: 96px;
+}
+</style>
+
+<section id="banner" data-moon="704 117" data-light="-.85 .4 -.3">
+  <div class="sun" style="--x: 648px; --y: 190px; --r: 180px"></div>
+  <div class="ground"></div>
+  <canvas></canvas>
+  <div class="word"></div>
+</section>
+
+<section id="social" data-moon="1010 180" data-light="-.85 .4 -.3">
+  <div class="sun" style="--x: 980px; --y: 284px; --r: 256px"></div>
+  <div class="ground"></div>
+  <canvas></canvas>
+  <div class="word"></div>
+  <h1>Moonraker’s API in<br>an eighth of the memory</h1>
+  <p>Idle memory on an Adventurer 5M: Moonraker 37,536 KiB, phobos 4,512 KiB.<br>Measured with phobos v0.2.3 on 23 October 2026. The moon and the disc are to scale.</p>
+</section>
+
+<section id="icon">
+  <img class="symbol" src="symbol-colour.svg" alt="">
+</section>
+
+<section id="mark">
+  <div class="clear" style="left: 40px; top: 20px; width: 300px; height: 300px"></div>
+  <img class="symbol" src="symbol-colour.svg" alt="">
+  <p style="left: 158px; top: 134px; width: 100px; color: var(--sun)">4,512<br>KiB</p>
+  <p style="left: 90px; top: 214px; width: 200px">37,536 KiB</p>
+  <div class="clear" style="left: 429px; top: 83px; width: 394px; height: 154px"></div>
+  <div class="word"></div>
+</section>
+
+<section id="colours">
+  <div style="left: 0px; top: 0px; width: 280px; height: 320px; background: var(--sky)"><b>Sky</b><code>#7db0dc</code><span class="word"></span></div>
+  <div class="night" style="left: 0px; top: 320px; width: 280px; height: 100px; background: var(--sky-deep)"><b>Sky deep</b><code>#3f78ad</code></div>
+  <div style="left: 280px; top: 0px; width: 150px; height: 420px; background: var(--sun)"><b>Sun</b><code>#fff6dc</code><img class="symbol" src="symbol.svg" alt=""></div>
+  <div style="left: 430px; top: 0px; width: 150px; height: 320px; background: var(--dust)"><b>Dust</b><code>#d9a77f</code><img class="symbol" src="symbol-colour.svg" alt=""></div>
+  <div class="night" style="left: 430px; top: 320px; width: 150px; height: 100px; background: var(--dust-deep)"><b>Dust deep</b><code>#8a4f2c</code></div>
+  <div class="night" style="left: 580px; top: 0px; width: 150px; height: 320px; background: var(--night)"><b>Night</b><code>#12234f</code><img class="symbol" src="symbol-on-dark.svg" alt=""></div>
+  <div class="night" style="left: 580px; top: 320px; width: 150px; height: 100px; background: var(--night-low)"><b>Night low</b><code>#22407f</code></div>
+  <div class="night" style="left: 730px; top: 0px; width: 150px; height: 420px; background: var(--basalt)"><b>Basalt</b><code>#14110f</code><img class="symbol" src="symbol-on-dark.svg" alt=""></div>
+</section>
+
+<script type="module">
+import { createMoon } from "../../site/moon.js";
+
+const SHARE = 4512 / 37536;
+const TILT = (14 * Math.PI) / 180;
+const picture = document.getElementById(location.hash.slice(1) || "banner");
+
+const word = await (await fetch("../../site/partials/wordmark.html")).text();
+for (const place of picture.querySelectorAll(".word")) {
+  place.append(new DOMParser().parseFromString(word, "text/html").body.firstChild);
+}
+
+const canvas = picture.querySelector("canvas");
+if (canvas) {
+  const [x, y] = picture.dataset.moon.split(" ").map(Number);
+  const light = picture.dataset.light.split(" ").map(Number);
+  const radius = (picture.querySelector(".sun").offsetWidth / 2) * Math.sqrt(SHARE);
+  const moon = await createMoon(canvas);
+  moon.draw({ x: 2 * x, y: 2 * y, radius: 2 * radius, roll: TILT, light });
+}
+</script>
+</html>

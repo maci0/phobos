@@ -1,8 +1,6 @@
 # G-code analysis
 
-Execution is disabled by default. An embedding can call `App.setAnalysisRunner`
-before serving requests. To enable the daemon runner with a locally installed
-executable, add the following settings.
+Disabled by default. Embeddings may call `App.setAnalysisRunner` before serving. To enable the daemon runner with a local binary:
 
 ```ini
 [analysis]
@@ -11,77 +9,28 @@ enable_auto_analysis: true
 auto_dump_default_config: true
 ```
 
-The last two flags default to false. When enabled, automatic analysis runs on
-G-code upload before print dispatch and on explicit metadata rescans. An
-estimator error logs a warning and leaves the original available for metadata
-parsing. A processed footer prevents repeated processing. Ordinary metadata
-reads do not launch a process.
+The last two flags default to `false`. When enabled, auto-analysis runs on G-code upload (before print dispatch) and on explicit metadata rescans. Estimator errors warn and leave the original for metadata parsing. A processed footer prevents reprocessing. Ordinary metadata reads never spawn a process.
 
-The daemon probes the executable at startup. If the default configuration is
-missing, it requests one when Klippy becomes ready. The dump flag also
-refreshes existing default configurations on each ready transition. The
-estimator contacts the local daemon using its configured bind address and
-port. Wildcard listeners use loopback. Allow local read access if needed.
-No API key is passed on the command line.
+The daemon probes the binary at startup. If default config is missing, it requests one when Klippy becomes ready; `auto_dump_default_config` also refreshes existing default configs on every ready transition. The estimator connects to the configured bind address/port (wildcards use loopback); allow local read access if needed. No API key is passed on the CLI.
 
 ### Optional installation
 
-To fetch the executable, also set `download_estimator: true`,
-`estimator_version` to an exact numeric release tag (optional leading `v`)
-and `estimator_sha256` to the 64 hexadecimal characters of the independently
-verified digest for your platform. Never use a floating version. A matching
-installed binary skips the download. The daemon streams the official
-Annex-Engineering/klipper_estimator GitHub release asset to a private
-workspace with a 64 MiB limit and a 60-second deadline. It checks the digest
-before granting execute permission, probes the version, then atomically
-renames the verified file into place. Verification failure preserves the
-previous installation and fails startup. Disable the opt-in settings or
-correct the pin to recover.
+Set `download_estimator: true`, `estimator_version` (exact numeric tag, optional leading `v`; never floating), and `estimator_sha256` (64-hex independently verified digest). A matching installed binary skips download. The daemon streams the `Annex-Engineering/klipper_estimator` GitHub release asset to a private workspace (64 MiB limit, 60 s deadline), verifies SHA-256 before setting `+x`, probes version, and atomically renames into place. Failure preserves the previous binary and fails startup.
 
-`[analysis] platform` selects `auto`, `linux`, `rpi` or `osx`; `auto` selects
-`rpi` on ARM and `linux` otherwise. The executable path is
-`<data_path>/tools/klipper_estimator/klipper_estimator_<platform>`.
-`estimator_config` optionally names a file under the config root; otherwise the
-default is `<data_path>/tools/klipper_estimator/default_estimator_cfg.json`. `estimator_timeout` is a positive integer in seconds, defaulting to 600; more than one year counts as one year.
+`[analysis] platform` accepts `auto` (`rpi` on ARM, else `linux`), `linux`, `rpi`, or `osx`. Binary path: `<data_path>/tools/klipper_estimator/klipper_estimator_<platform>`. Optional `estimator_config` names a file under the config root (default: `<data_path>/tools/klipper_estimator/default_estimator_cfg.json`). `estimator_timeout` is positive seconds (default 600; >1 year capped to 1 year).
 
 ## Runner ownership
 
-[`analysis.Runner`](../src/components/analysis.zig) contains an embedding-owned
-context and a callback receiving `std.Io`, an allocator and an argv slice.
-The callback must return allocator-owned stdout, honor cancellation and join any
-child process before returning. It receives the stable `smp_allocator`, never a
-request allocator. Stdout is limited to `analysis.max_output_bytes` (1 MiB), must
-be UTF-8, and is copied into request storage only after the callback finishes.
-An embedding owns its backend URL and authentication. The daemon runner uses the local URL described above.
+[`analysis.Runner`](../src/components/analysis.zig) holds an embedding-owned context and callback `(std.Io, Allocator, argv)`. Callback must return allocator-owned stdout (using stable `smp_allocator`, never a request arena), honor cancellation, and join any child before returning. Stdout is capped at `analysis.max_output_bytes` (1 MiB), must be UTF-8, and copies to request storage only after callback return. Embeddings own backend URL/auth.
 
-Commands serialize through an analysis mutex while Core is released. A joined
-native timer bounds estimator calls. Version and config probes have ten-second
-deadlines; estimate and post-process use `estimator_timeout`. A runner that
-ignores cancellation cannot satisfy that deadline or shutdown requirement.
+Commands serialize through an analysis mutex off Core, bounded by a joined native timer (10 s for version/config probes; `estimator_timeout` for estimate/process). Runners ignoring cancellation cannot meet deadline or shutdown guarantees.
 
 ## Endpoints and files
 
-Status probes `--version` once and caches readiness and version until the runner
-is replaced. `server.analysis.estimate` accepts a filename under gcodes and an
-optional `estimator_config` under config. It returns the first object in the
-estimator's `sequences` array.
+- **Status**: probes `--version` once; caches readiness/version until runner replacement.
+- **`server.analysis.estimate`**: takes `filename` (under `gcodes`) and optional `estimator_config` (under `config`); returns first object in `sequences`.
+- **Workspace**: copies input/config into `<data_path>/tools/klipper_estimator` (must lie outside API-writable roots, else `Forbidden`). Opens via checked dir handles; passes snapshot paths, not API paths.
+- **`server.analysis.process`**: inspects final 64 KiB for processed version; returns `prev_processed`, `version`, `bypassed` (`force: true` reruns). Atomically replaces original only after rechecking identity, size, timestamps, parent, and loaded-print guard under Core; failure preserves original.
+- **`server.analysis.dump_config`**: requires Klippy ready; validates object response; atomically writes destination or default config; returns `dest_root`, `dest_config_path`, `klipper_estimator_config`.
 
-Estimate and process copy their input and config into a private workspace under
-`<data_path>/tools/klipper_estimator`. That directory must be outside every
-API-writable root; otherwise the request returns `Forbidden`. Files open through
-checked directory handles. The estimator receives snapshot paths, rather than
-the API paths.
-
-`server.analysis.process` checks the final 64 KiB for an existing processed
-version. It reports `prev_processed`, `version` and `bypassed`; `force: true`
-runs processing again. A processed file replaces the original atomically only
-after rechecking its identity, size, timestamps, parent and loaded-print guard
-under Core. Failure preserves the original file.
-
-`server.analysis.dump_config` requires Klippy ready, validates an object response
-and atomically writes the requested config destination or the default tools
-config. Its response contains `dest_root`, `dest_config_path` and
-`klipper_estimator_config`.
-
-Tests use local fixture executables and private temporary directories.
-They do not certify physical printer behavior or external release availability.
+Tests use local fixtures and temp dirs, not physical printers or external releases.

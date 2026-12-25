@@ -1,85 +1,88 @@
-<p align="center">
-  <img src="assets/logo.svg" alt="phobos" width="520">
-</p>
+[![The word phobos standing on the horizon of Mars. Behind it the moon Phobos crosses the Sun.](assets/banner.png)](https://maci0.github.io/phobos/)
 
 # phobos
 
-A Zig 0.17 reimplementation of [Moonraker](https://github.com/Arksine/moonraker), the API
-server for [Klipper](https://www.klipper3d.org/) 3D printers. It aims to match Moonraker's
-API while idling in a few megabytes of RAM on 32-bit ARM printer hosts. The
-[per-call API table](docs/api/API_COVERAGE.md) lists where it does not.
+phobos is an API server for [Klipper](https://www.klipper3d.org/) 3D printers. It does the job of
+[Moonraker](https://github.com/Arksine/moonraker) in one static binary, for printers with little
+memory. Fluidd and Mainsail connect to it as they are, and the printer needs no Python for it.
 
-> phobos is the smaller, faster of Mars' two moons.
+- **Website:** <https://maci0.github.io/phobos/>
+- **Install:** [guides by printer and firmware](#printer-installation)
+- **API browser:** <https://maci0.github.io/phobos/api.html>
+- **Documentation:** [list of guides](#documentation)
 
-## Why
+**Does it run on your printer?**
 
-Moonraker is about 36k lines of Python on asyncio and Tornado. On a printer-class host it
-brings the Python runtime, an event loop, and a heap that grows with load. phobos registers
-the same HTTP and WebSocket endpoints and JSON-RPC methods in one static musl binary with
-bounded buffers, sized for a Cortex-A7. Some of them behave differently, see
-[Status](#status).
+- **FlashForge Adventurer 5M and 5M Pro with Forge-X:** yes. It runs in production on a real
+  Adventurer 5M.
+- **Adventurer 5M and 5M Pro with Z-Mod:** as a read-only trial beside Moonraker, not yet run on
+  that firmware.
+- **AD5X with Z-Mod:** there is an experimental build that has never run on the hardware.
+- **Other Klipper hosts:** there are static Linux builds for ARM and x86-64. Choose one
+  [by CPU](docs/BUILDS.md) and check your firmware yourself.
+
+The picture is to scale. The disc is Moonraker's idle memory on an Adventurer 5M, 37,536 KiB, and
+the moon is phobos v0.2.3 with 4,512 KiB, [measured on 2026-10-23](docs/MEMORY.md). Later releases
+do more and were not measured the same way.
+
+phobos is written in Zig 0.17, links musl statically and bounds its buffers for 32-bit ARM Cortex-A7
+hosts. Moonraker is about 36,000 lines of Python on asyncio. The
+[API coverage table](docs/api/API_COVERAGE.md) lists where the two behave differently.
+
+> Phobos is the larger and faster of Mars's two moons, and still only about 26 km long.
 
 ## Status
 
-The coverage gate checks registered endpoint paths, JSON-RPC method names and
-notification names against Moonraker `73e8d797660c`. It does not prove behavioral
-parity. The per-call API table records implemented, partial and missing behavior;
-[TODO.md](TODO.md) records completed work and remaining limits.
+Latest release: [v0.13.2](docs/releases/v0.13.2.md).
 
-The live paths include the Klippy bridge, SQLite persistence, HTTP and WebSocket
-transports, MQTT 3.1/3.1.1/5, Spoolman accounting, RSS feeds, GPIO buttons,
-PanelDue, extension agents, all 14 upstream power types, WLED and TD-1. Git and
-Web/ZIP updates can replace configured installations. Host reboot and
-host shutdown answer `ok` and do nothing. Some notifications are never sent; the
-table names them. Package execution requires an injected runner.
-Full Jinja2, LDAP and Apprise are out of scope.
+**API.** The coverage gate checks registered endpoint paths, JSON-RPC methods and notifications
+against Moonraker `73e8d797660c`. It does not prove that they behave the same: see
+[API_COVERAGE.md](docs/api/API_COVERAGE.md) and [TODO.md](TODO.md).
 
-Use `--compat forge-x` to enable Forge-X upload conversion, stock print macros
-and update behavior. Native [timelapse](docs/TIMELAPSE.md) and Feather support
-load from their configuration sections. The separate [Forge-X tracker](docs/api/FORGE_X.md)
-records implemented behavior and hardware checks still needed. The default
-profile remains `moonraker`; existing installations are not switched automatically.
+**Implemented:**
 
-[Memory measurements](docs/MEMORY.md) and [load-test results](docs/PERFORMANCE.md)
-compare v0.2.3 with Moonraker in Forge-X printer probes and isolated KVM guests
-on 2026-10-23. They record metric directions, trial ranges and scheduling limits;
-they do not measure subsequent releases. Published-release captures remain archived.
-The latest release is
-[v0.13.2](docs/releases/v0.13.2.md).
+- Klippy bridge, SQLite persistence, HTTP and WebSocket transports
+- MQTT 3.1, 3.1.1 and 5, Spoolman, RSS feeds
+- GPIO buttons, PanelDue, extension agents
+- All 14 upstream power types, WLED, TD-1
+- Git, Web and ZIP updates
 
-**Upgrading from v0.11.0 or older:** a bad option in an optional section turns that
-component off and no longer stops the start, and one missing or unknown power `type`
-turns off all power devices. Git updates refuse a modified checkout, and `channel: dev`
-takes no prereleases. Read the [upgrade notes](docs/releases/v0.12.0.md#upgrade-notes)
-and check `failed_components` and `warnings` in `/server/info` after the first start.
+**Limits:**
 
-When upgrading from v0.10.0 or older, previously simulated power devices also report
-`error` until explicitly activated. Review [power configuration](docs/POWER_BUTTONS.md)
-before enabling real device actions. Estimator execution and downloads are
-disabled by default. See [analysis configuration](docs/ANALYSIS.md).
+- Host reboot and shutdown return `ok` and do nothing.
+- Package execution requires an injected runner.
+- Full Jinja2, LDAP and Apprise are out of scope.
+
+**Forge-X.** `--compat forge-x` turns on Forge-X upload conversion, stock print macros and update
+behavior. The default profile is `moonraker`. Native [timelapse](docs/TIMELAPSE.md) and Feather load
+from their config sections. See [FORGE_X.md](docs/api/FORGE_X.md).
+
+**Measurements.** Archived benchmarks of v0.2.3 against Moonraker, 2026-10-23:
+[MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md).
+
+### Upgrading
+
+From v0.11.0 or older, read the [upgrade notes](docs/releases/v0.12.0.md#upgrade-notes):
+
+- An invalid option in an optional section turns off only that component. It no longer aborts startup.
+- A missing or unknown power `type` turns off all power devices.
+- Git updates refuse dirty checkouts.
+- `channel: dev` excludes prereleases.
+- After the upgrade, check `failed_components` and `warnings` in `/server/info`.
+
+From v0.10.0 or older, also:
+
+- Power devices that were simulated before report `error` until you enable them explicitly
+  ([POWER_BUTTONS.md](docs/POWER_BUTTONS.md)).
+- Estimator execution and downloads are off by default ([ANALYSIS.md](docs/ANALYSIS.md)).
 
 ### Trusted hostnames
 
-`[authorization] trusted_clients` accepts exact hostnames alongside IP and
-CIDR entries. A domain-only list replaces the default loopback entry, so
-include `127.0.0.1` explicitly if needed. Names are matched case-insensitively
-against the canonical name returned by `getent hosts <IP>`. Only use this
-option on networks where you control the resolver and reverse records.
-A missing tool, lookup error or timeout grants no hostname trust. There
-are at most four concurrent lookups with a five-second deadline, 64 names
-and 32 cached results. Matches expire after 84,000 seconds and misses
-after 30 seconds. IP and CIDR checks require no external command.
+`[authorization] trusted_clients` accepts exact hostnames alongside IP/CIDR entries (a domain-only list replaces default loopback, so include `127.0.0.1` explicitly if needed). Matches canonical name from `getent hosts <IP>` case-insensitively; use only with trusted resolvers/reverse DNS. Missing tool/error/timeout grants no trust. Limits: 4 concurrent lookups (5 s deadline), 64 names, 32 cached results (84,000 s hit / 30 s miss TTL). IP/CIDR checks need no external command.
 
 ## Architecture
 
-Networking is `std.Io.net` on the `std.Io.Threaded` backend, the only standard I/O backend
-available on 32-bit ARM. The listener spawns a task per connection, and `std.http` handles
-HTTP and WebSocket on those streams. Every transport feeds one JSON-RPC dispatcher backed by
-a runtime method table. The Core mutex serializes shared state and notification fan-out.
-Blocking network and process work runs outside Core; concurrent read paths use component
-locks. Persistence defaults to a vendored SQLite database in Moonraker's
-`moonraker-sql.db` format; a pure-Zig file backend is selectable with
-`[database] backend`. See [`DEVELOPMENT.md`](DEVELOPMENT.md).
+Uses `std.Io.net` on `std.Io.Threaded` (task per connection) and `std.http` for HTTP/WS. All transports share one JSON-RPC dispatcher and runtime method table. The Core mutex serializes shared state and notification fan-out; blocking network/process work runs off Core. Storage defaults to vendored SQLite (`moonraker-sql.db`); `[database] backend` also supports pure-Zig JSON files. Details: [`DEVELOPMENT.md`](DEVELOPMENT.md).
 
 ## Repository layout
 
@@ -171,14 +174,17 @@ transfer instructions below. Keep files on persistent storage; `/tmp` is a
 small RAM filesystem on these printers.
 
 ```sh
-set -eu
-mkdir -p .scratch/install-v0.13.2
-cd .scratch/install-v0.13.2
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.13.2/phobos-v0.13.2-arm-linux-musleabihf
-curl -fLO https://github.com/maci0/phobos/releases/download/v0.13.2/SHA256SUMS
+mkdir -p .scratch/install-v0.13.2 &&
+cd .scratch/install-v0.13.2 &&
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.13.2/phobos-v0.13.2-arm-linux-musleabihf &&
+curl -fLO https://github.com/maci0/phobos/releases/download/v0.13.2/SHA256SUMS &&
 grep '  phobos-v0.13.2-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -
-# On BSD/macOS (no GNU sha256sum), replace the last command with:
-#   grep '  phobos-v0.13.2-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
+```
+
+macOS and BSD have no `sha256sum`. Use this as the last command there:
+
+```sh
+grep '  phobos-v0.13.2-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -
 ```
 
 `SHA256SUMS` comes from the same release as the binary, so the check above
@@ -353,7 +359,6 @@ first; this uses persistent chroot storage rather than the printer's small
 configuration and run the trial in the foreground:
 
 ```sh
-set -eu
 zmod_root=/data/.mod/.zmod
 trial=/root/phobos-trial-v0.13.2
 cat > "$zmod_root$trial/probe.cfg" <<'CFG'
@@ -468,6 +473,8 @@ History: [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 - [`docs/TEST_RUN_FINDINGS.md`](docs/TEST_RUN_FINDINGS.md): why Moonraker's own test suite cannot be the parity oracle.
 - [`docs/TEST_COVERAGE.md`](docs/TEST_COVERAGE.md): Moonraker's Python test coverage.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md): trusted boundaries, exposure and mitigations.
+- [`docs/SITE.md`](docs/SITE.md): the website, its pages and how to build it.
+- [`docs/BRAND.md`](docs/BRAND.md): the mark, colours and type, and how to redraw them.
 
 ## License
 

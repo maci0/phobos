@@ -1,27 +1,11 @@
 # API coverage and verification limits
 
-The [per-call API table](API_COVERAGE.md) is generated from the Moonraker baseline,
-the current phobos API dump, and reviewed deltas in `tools/api_scanner/table.py`.
-It distinguishes registered methods from behavior that is partial or missing.
+The [per-call API table](API_COVERAGE.md) is generated from the Moonraker baseline, phobos API dump, and reviewed deltas in `tools/api_scanner/table.py`.
 
-Run `tools/coverage.sh` for endpoint, JSON-RPC method, notification and router name
-coverage. A passing gate proves registration, including names whose implementation
-is partial. It does not prove response fidelity, notification timing, hardware
-control or safety under load.
+`tools/coverage.sh` checks endpoint, JSON-RPC, notification, and router name registration (including partial implementations). Passing does not prove response fidelity, notification timing, hardware control, load safety, or cross-target ABI (it rebuilds the default native target). Target-specific evidence lives in [BUILDS.md](../BUILDS.md).
 
-The gate rebuilds the default native target. Cross-compilation alone does not
-execute a target binary, and a matching name set does not validate its ABI.
-The [build matrix](../BUILDS.md) records compilation, execution and measurement
-evidence separately for each target.
+![Recorded differences from Moonraker per component: 94 calls behave differently, 8 do nothing or are never sent, 194 have no recorded difference; authorization and machine have the most](coverage_heatmap.png)
 
-The previous heatmap used hand-assigned depth scores. Those scores and their
-weighted total were not measured implementation coverage and are no longer used.
-The historical image and renderer remain available for reproducing old reports
-from a matching historical table. They are not a status source for the current
-checkout; this document no longer supplies depth scores to the renderer.
+The picture counts the statuses in the per-call table; it is not a completeness score. Redraw it when the table changes: `uv run --locked python -m tools.heatmap_png docs/api/API_COVERAGE.md docs/api/coverage_heatmap.png`.
 
-Use [TODO.md](../../TODO.md) for specific remaining differences,
-[PROVENANCE.md](../PROVENANCE.md) for verified changes and commands, and
-[MEMORY.md](../MEMORY.md) and [PERFORMANCE.md](../PERFORMANCE.md) for historical
-measurements and their limits. Physical drivers and the real Klippy bridge need
-separate checks on their target hardware; local doubles cannot prove those paths.
+Hand-assigned heatmap depth scores are retired; `tools/coverage_heatmap.py` is archival only. Track remaining gaps in [TODO.md](../../TODO.md), verified changes in [PROVENANCE.md](../PROVENANCE.md), and archived benchmarks/limits in [MEMORY.md](../MEMORY.md) and [PERFORMANCE.md](../PERFORMANCE.md). Physical drivers and the real Klippy bridge require target-hardware verification.

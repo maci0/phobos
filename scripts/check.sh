@@ -382,7 +382,7 @@ uv run --locked python - <<'PY'
 import os, pathlib, re, subprocess, sys
 root = pathlib.Path(".")
 py_dirs = ["tools/api_scanner/tests", "tools/client_api_scanner/tests",
-           "tools/perf_harness/tests", "tools/release/tests"]
+           "tools/perf_harness/tests", "tools/release/tests", "tools/site/tests"]
 # Tracked plus untracked-but-not-ignored files: gitignored trees (.scratch/,
 # .testenv/, vendor clones) hold copies and third-party tests, not ours.
 listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others",
@@ -439,7 +439,7 @@ step_start "Python tests"
 # --durations=0 (all, not just 10): per-test times and every skip
 # reason land in the CI log, so a silently-gated test (e.g. vegeta missing,
 # test_metrics.py skipif) is visible instead of buried. Cost: log lines only.
-uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
+uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests tools/site/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
 # Never skip silently: -rs prints skips but pytest still exits 0, so a
 # missing vegeta/matplotlib would pass while running nothing. Fail
 # closed if the junit proves tests were skipped or cannot be read
@@ -491,6 +491,7 @@ PYTHON_LINT_FILES=(
     tools/perf_harness/klippy_stub.py
     tools/perf_harness/tests
     tools/release
+    tools/site
     scripts/python-memory.py
     # Full ruff/black clean today (verified with the pyproject select
     # and `black --check`); the rest of api_scanner stays ty-only.

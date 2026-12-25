@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API browser for phobos and Moonraker</title>
+<meta name="description" content="Find any Moonraker API call: its path, JSON-RPC name and component, how phobos differs from Moonraker, and which clients call it.">
+<meta name="theme-color" content="#7db0dc">
+<meta property="og:type" content="website">
+<meta property="og:title" content="phobos API browser">
+<meta property="og:description" content="Every call of the Moonraker API, how phobos differs, and which clients use it.">
+<meta property="og:url" content="https://maci0.github.io/phobos/api.html">
+<link rel="canonical" href="https://maci0.github.io/phobos/api.html">
+{{ head }}
+<link rel="preload" href="fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/martian-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="api.css">
+<noscript><style>body { --strip: 0rem } .query, .slash, #count, .keyboard, .address { display: none } .pick { visibility: hidden }</style></noscript>
+<script type="module" src="api.js"></script>
+</head>
+<body>
+{{ header }}
+<main>
+  <search class="ask">
+    <form>
+      <h1 class="prompt"><label for="q">Find a call</label></h1>
+      <input class="query" id="q" name="q" type="search" placeholder=" " autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="count">
+      <p class="count"><kbd class="slash" aria-hidden="true">/</kbd> <span id="count" role="status">{{ call_count }} calls</span> <noscript>Use your browser’s search on this page.</noscript></p>
+    </form>
+  </search>
+
+  <div class="heads">
+    <p class="pick wide">
+      <label for="kind">Kind</label>
+      <select id="kind" name="kind">
+        <option value="">All</option>
+        <option value="request">Requests</option>
+        <option value="notification">Notifications</option>
+        <option value="remote">Remote methods</option>
+      </select>
+    </p>
+    <p class="pick">
+      <label for="component">Component</label>
+      <select id="component" name="component">
+        <option value="">All</option>
+        {{ component_options }}
+      </select>
+    </p>
+    <p class="pick">
+      <label for="status">Difference</label>
+      <select id="status" name="status">
+        <option value="">All</option>
+        <option value="partial">differs</option>
+        <option value="noop">does nothing</option>
+        <option value="missing">missing</option>
+        <option value="unlisted">not compared</option>
+        <option value="full">none known</option>
+      </select>
+    </p>
+    <fieldset class="names" aria-label="Called by">
+      <button type="button" value="fluidd">Fluidd</button>
+      <button type="button" value="mainsail">Mainsail</button>
+      <button type="button" value="klipperscreen">KlipperScreen</button>
+      <button type="button" value="guppyscreen">GuppyScreen</button>
+      <button type="button" value="helixscreen">HelixScreen</button>
+    </fieldset>
+  </div>
+
+  <div class="calls">
+    <section id="requests" data-kind="request">
+      <h2 class="kind-title">Requests <small>A client asks, phobos answers.</small></h2>
+      {{ request_rows }}
+    </section>
+    <section id="notifications" data-kind="notification">
+      <h2 class="kind-title">Notifications <small>phobos tells its clients. There is no reply.</small></h2>
+      {{ notification_rows }}
+    </section>
+    <section id="remote-methods" data-kind="remote">
+      <h2 class="kind-title">Remote methods <small>Klipper calls phobos, for example from a G-code macro.</small></h2>
+      {{ remote_rows }}
+    </section>
+    <section id="found" hidden></section>
+    <div class="empty" hidden>
+      <h2>No such call</h2>
+      <p></p>
+      <button type="button" class="button"></button>
+    </div>
+  </div>
+</main>
+
+<aside class="side" aria-label="About this list">
+  <div class="about">
+    <p class="lead">Every call of the Moonraker API, how phobos differs, and which clients use it.</p>
+    <dl class="legend">
+      <dt class="mark partial">differs</dt>
+      <dd>The entry says how.</dd>
+      <dt class="mark noop">does nothing</dt>
+      <dd>Answers ok, on purpose.</dd>
+      <dt class="mark missing">missing</dt>
+      <dd>Not in phobos.</dd>
+      <dt class="mark unlisted">not compared</dt>
+      <dd>Klipper’s own calls, timelapse, fixed addresses.</dd>
+      <dt class="mark full">none known</dt>
+      <dd>No difference on record, which is not proof.</dd>
+    </dl>
+    <dl class="legend keyboard">
+      <dt><kbd>/</kbd></dt>
+      <dd>Search. A pasted URL works too.</dd>
+      <dt><kbd>↑</kbd> <kbd>↓</kbd></dt>
+      <dd>Go through the calls.</dd>
+      <dt><kbd>Esc</kbd></dt>
+      <dd>Back to the search.</dd>
+    </dl>
+    <p class="sources">Compared with Moonraker <a href="https://github.com/Arksine/moonraker/tree/{{ moonraker_commit }}">{{ moonraker_commit }}</a> (<a href="https://github.com/maci0/phobos/blob/main/docs/api/API_COVERAGE.md">table</a>). The letters are JSON-RPC calls found in the source of Fluidd {{ fluidd_version }}, Mainsail {{ mainsail_version }}, KlipperScreen, GuppyScreen and HelixScreen (<a href="https://github.com/maci0/phobos/blob/main/docs/api/CLIENT_API_COVERAGE.md">table</a>). Their plain HTTP requests are not counted.</p>
+  </div>
+  <form class="address">
+    <label for="address">curl goes to<span class="sr"> this printer address</span></label>
+    <input id="address" type="url" placeholder="{{ printer_url }}" autocomplete="off" spellcheck="false">
+  </form>
+</aside>
+{{ footer }}
+</body>
+</html>

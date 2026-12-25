@@ -1,53 +1,25 @@
 # phobos: status and open work
 
-phobos is a Zig 0.17 Moonraker reimplementation for a static musl binary on
-32-bit ARM Cortex-A7 hosts. Workflow and coding rules live in
-[DEVELOPMENT.md](DEVELOPMENT.md) and [AGENTS.md](AGENTS.md).
+Zig 0.17 Moonraker reimplementation targeting static musl on 32-bit ARM Cortex-A7. Workflow/rules: [DEVELOPMENT.md](DEVELOPMENT.md), [AGENTS.md](AGENTS.md).
 
 ## What the checks prove
 
-`tools/coverage.sh` compares registered endpoint, JSON-RPC method and notification
-names with `api/api_surface.json`, pinned to Moonraker `73e8d797660c`. The gate
-requires full name coverage; a registered name can still have partial behavior.
-The generated [per-call table](docs/api/API_COVERAGE.md) records those differences.
-No implementation-completeness percentage is assigned.
-
-`src/oracle/replay.zig` sends requests through the App dispatcher and checks
-response keys and error codes. `conformance/replay.py` holds the normalization
-rules and replays `conformance/golden/capture.json` against a running server.
-The captured stream depends on its component configuration and host hardware;
-it is not a portable proof of byte-identical behavior. The last recorded run
-for v0.8.0 passed 54/54 events against a fresh Moonraker `73e8d797660c`
-capture and the committed golden. An earlier v0.2.0 run passed 47/54 (see
-the ledger for the capture conditions and the remaining differences then).
-
-Run the full suites with `scripts/test.sh Debug` and
-`scripts/test.sh ReleaseSafe`; each builds and runs its exact artifact under
-timeouts. The real-Klippy test skips when its
-socket is absent. Test totals belong with the verified commit in
-[docs/PROVENANCE.md](docs/PROVENANCE.md), rather than an unversioned overview.
+- `tools/coverage.sh`: checks registered endpoint, JSON-RPC, and notification names against `api/api_surface.json` (Moonraker `73e8d797660c`). Full name coverage does not guarantee full behavior; see [API_COVERAGE.md](docs/api/API_COVERAGE.md). No completeness percentage is assigned.
+- `src/oracle/replay.zig`: in-process App dispatch checks for response keys and error codes.
+- `conformance/replay.py`: replays `conformance/golden/capture.json` against a running server (depends on component config/hardware). v0.8.0 passed 54/54 events vs fresh Moonraker `73e8d797660c` capture and golden; v0.2.0 passed 47/54 (see ledger for conditions).
+- `scripts/test.sh Debug` and `ReleaseSafe`: run standalone artifacts under timeouts (real-Klippy test skips when socket absent). Versioned test totals live in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 
 ## Deliberate limits
 
-- `machine.reboot` and `machine.shutdown` remain no-ops. The daemon does not
-  execute apt or pip.
-- `server.restart` is refused during a print. `server.logs.rollover` always
-  reports a failure and the SSDP description is always 404.
-- `notify_sudo_alert` and `notify_cpu_throttled` are never sent: phobos has no
-  systemd installation check and does not read the Raspberry Pi firmware flags.
-- The Python-version fields remain a stub; phobos does not claim to run CPython.
-- CAN discovery returns an empty list when unavailable rather than copying a
-  printer-specific missing-device 500 error.
-- Full Jinja2, LDAP and Apprise are outside the project scope. Daemon
-  estimator execution is opt-in. Package execution requires an injected runner.
-- The API version remains 1.5.0 from the vendored Moonraker pin, and the default
-  software version is `phobos`. These identify the implementation rather than
-  imitating Forge-X's older API 1.4.0 and unknown software version.
-- User creation requires a non-empty username without dots. `POST /access/user`
-  returns 400 for a dotted name that Moonraker can store; phobos's generic store
-  reserves dots for nested key paths. No username is silently renamed.
-- Optional component implementations stay available when registered, even when
-  a particular Forge-X configuration does not load them.
+- `machine.reboot`/`machine.shutdown` are no-ops; daemon does not invoke `apt`/`pip` (package execution requires an injected runner).
+- `server.restart` is refused during a print; `server.logs.rollover` always fails; SSDP description is always 404.
+- `notify_sudo_alert`/`notify_cpu_throttled` are never sent (no systemd check or RPi firmware flags).
+- Python-version fields remain stubs.
+- CAN discovery returns `[]` when unavailable (not a printer-specific 500).
+- Full Jinja2, LDAP, and Apprise are out of scope; daemon estimator execution is opt-in.
+- API version stays `1.5.0` (vendored Moonraker pin); default software version is `phobos` (not Forge-X's 1.4.0 / unknown).
+- Usernames must be non-empty without dots (`POST /access/user` returns 400 on dotted names; store reserves dots for nested paths; never silently renamed).
+- Registered optional components remain available even when a Forge-X config omits them.
 
 Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.1.1](docs/releases/v0.1.1.md),

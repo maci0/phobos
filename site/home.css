@@ -1,0 +1,1065 @@
+/* The home page: one pass of Phobos over a day on Mars. By default everything stands
+   still and the page is complete. The class `moving` (set in index.html) pins the sky so
+   that home.js can carry the moon across it. */
+
+.shapes {
+  position: absolute;
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.nb {
+  white-space: nowrap;
+}
+
+/* Transit */
+
+.pass {
+  --h: max(100svh, 34rem);
+  --pin: 105svh;
+  --strip: clamp(5.25rem, 10.5svh, 7rem);
+  --sun-r: min(25.7vw, var(--h) * 0.411);
+  --sun-x: 66.7%;
+  --sun-y: calc(var(--h) * 0.46);
+  /* The square root of 4,512 / 37,536: areas are to scale. */
+  --moon-r: calc(var(--sun-r) * 0.3467);
+  --moon-x: 72%;
+  --moon-y: calc(var(--h) * 0.262);
+  position: relative;
+}
+
+.top-track {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 2;
+}
+
+.hero {
+  position: relative;
+  height: var(--h);
+  overflow: hidden;
+  background: var(--sky);
+}
+
+.sun,
+.rock {
+  position: absolute;
+  overflow: visible;
+}
+
+.hero .sun {
+  left: var(--sun-x);
+  top: var(--sun-y);
+  width: calc(var(--sun-r) * 2);
+  height: calc(var(--sun-r) * 2);
+  margin: calc(var(--sun-r) * -1);
+  fill: var(--sun);
+}
+
+/* The outline has a radius of 34.6 in a box of 90. */
+.rock {
+  fill: var(--basalt);
+}
+
+.hero .rock {
+  --box: calc(var(--moon-r) * 2.601);
+  left: var(--moon-x);
+  top: var(--moon-y);
+  width: var(--box);
+  height: var(--box);
+  margin: calc(var(--box) / -2);
+}
+
+.tag {
+  position: absolute;
+  font-size: 1rem;
+  line-height: 1.3;
+}
+
+.tag b {
+  display: block;
+  font-weight: 700;
+}
+
+.sun-tag {
+  left: calc(var(--sun-x) + var(--sun-r) * 0.26);
+  top: calc(var(--sun-y) + var(--sun-r) * 0.5);
+}
+
+.moon-tag {
+  left: calc(var(--moon-x) - var(--moon-r) * 0.3);
+  top: calc(var(--moon-y) + var(--moon-r) * 1.08);
+}
+
+.words {
+  position: absolute;
+  left: var(--edge);
+  bottom: calc(100% - var(--h) + var(--strip) + var(--h) * 0.042);
+}
+
+.words h1 {
+  font-size: min(7.2vw, var(--h) * 0.1155);
+  margin-left: -0.04em;
+}
+
+.words :where(h1 span) {
+  display: block;
+}
+
+.words p {
+  max-width: 27em;
+  margin-top: 1.5rem;
+  font-size: 1.0625rem;
+}
+
+.strip {
+  position: absolute;
+  inset: calc(var(--h) - var(--strip)) 0 0;
+  display: grid;
+  grid-template: var(--strip) / auto auto;
+  justify-content: space-between;
+  align-items: center;
+  column-gap: 3rem;
+  padding: 0 var(--edge);
+  background: var(--dust);
+}
+
+.go {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 1.75rem;
+  font-weight: 500;
+  max-width: none;
+}
+
+.go a {
+  white-space: nowrap;
+}
+
+.go a:not(.button) {
+  padding-block: 0.7rem;
+}
+
+.scale {
+  max-width: 27rem;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
+.moon-track {
+  display: none;
+}
+
+.moving {
+  & .pass {
+    padding-top: calc(var(--pin) + 100svh);
+  }
+
+  & .hero-track,
+  & .top-track {
+    position: absolute;
+    inset: 0 0 auto;
+    height: calc(var(--pin) + 200svh);
+  }
+
+  & .top-track {
+    pointer-events: none;
+
+    & .top {
+      position: sticky;
+      top: 0;
+      pointer-events: auto;
+    }
+  }
+
+  & .hero {
+    position: sticky;
+    top: 0;
+    height: max(100lvh, var(--h));
+  }
+
+  &:where(:not(.late)) .rock {
+    visibility: hidden;
+  }
+
+  & .moon-tag {
+    opacity: 0;
+    transition: opacity 0.5s;
+  }
+
+  &.late .moon-tag,
+  &.arrived .moon-tag {
+    opacity: 1;
+  }
+
+  & .moon-track {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    pointer-events: none;
+  }
+
+  & .moon-pin {
+    position: sticky;
+    top: 0;
+    height: 100svh;
+    overflow: clip;
+  }
+}
+
+.moon {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--moon-box);
+  height: var(--moon-box);
+}
+
+.moon canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.moon.free canvas {
+  border-radius: 50%;
+  pointer-events: auto;
+  touch-action: pan-y;
+  cursor: grab;
+}
+
+.moon.free canvas:active {
+  cursor: grabbing;
+}
+
+/* What it is */
+
+.ground {
+  position: relative;
+  z-index: 3;
+  display: grid;
+  grid-template-columns: min(41rem, 53vw) minmax(0, 1fr);
+  column-gap: clamp(2rem, 5vw, 7rem);
+  padding: 0 var(--edge);
+  background: var(--dust);
+}
+
+.prose {
+  padding-block: 9rem 0;
+}
+
+.prose h2 {
+  margin-bottom: 2rem;
+}
+
+.lead {
+  font-size: clamp(1.25rem, 1.75vw, 1.5rem);
+  line-height: 1.42;
+  letter-spacing: -0.005em;
+}
+
+.prose p + p {
+  margin-top: 1.25rem;
+}
+
+/* A shelf of basalt that runs in from the left edge of the page. */
+.reply {
+  margin: 6rem 0 0 calc(var(--edge) * -1);
+  padding: 3.5rem 3rem 4.5rem var(--edge);
+  background: var(--basalt);
+  color: var(--sun);
+}
+
+.reply h3 {
+  margin-bottom: 0.75rem;
+}
+
+.reply pre {
+  margin: 2rem 0;
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+/* One line of the reply each, with the wrapped rest set in. */
+.reply pre > code {
+  font-size: 1em;
+  white-space: normal;
+}
+
+.reply pre > code > * {
+  display: block;
+  width: fit-content;
+  padding-left: 4ch;
+  text-indent: -4ch;
+  white-space: pre-wrap;
+}
+
+.reply mark {
+  background: var(--sun);
+  color: var(--basalt);
+}
+
+.slot {
+  position: sticky;
+  top: 0;
+  height: max(100svh, 34rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-items: center;
+}
+
+.slot-pic {
+  --slot-r: min(14.5vw, 25svh);
+  position: relative;
+  width: calc(var(--slot-r) * 2.6);
+  height: calc(var(--slot-r) * 2.2);
+}
+
+.slot-pic .rock {
+  inset: 50% auto auto 50%;
+  width: calc(var(--slot-r) * 2.6);
+  height: calc(var(--slot-r) * 2.6);
+  margin: calc(var(--slot-r) * -1.3);
+}
+
+.slot-text {
+  width: min(100%, 24rem);
+  font-size: 0.9375rem;
+}
+
+.turn {
+  display: grid;
+  gap: 0.25rem;
+  margin-bottom: 1rem;
+  font-weight: 600;
+}
+
+.turn[hidden] {
+  display: none;
+}
+
+.turn input {
+  width: 100%;
+  height: 2.75rem;
+  margin: 0;
+  appearance: none;
+  background: none;
+  color: inherit;
+  cursor: grab;
+}
+
+.turn input::-webkit-slider-runnable-track {
+  height: 3px;
+  background: var(--basalt);
+}
+
+.turn input::-moz-range-track {
+  height: 3px;
+  background: var(--basalt);
+}
+
+.turn input::-webkit-slider-thumb {
+  appearance: none;
+  width: 1.875rem;
+  height: 1.5rem;
+  margin-top: calc(1.5px - 0.75rem);
+  border-radius: 48% 52% 46% 54% / 56% 48% 52% 44%;
+  background: var(--basalt);
+}
+
+.turn input::-moz-range-thumb {
+  width: 1.875rem;
+  height: 1.5rem;
+  border: 0;
+  border-radius: 48% 52% 46% 54% / 56% 48% 52% 44%;
+  background: var(--basalt);
+}
+
+/* Night */
+
+.night {
+  position: relative;
+  background: var(--basalt);
+  color: var(--sun);
+}
+
+.sky {
+  position: relative;
+  height: max(100svh, 52vw, 40rem);
+  overflow: hidden;
+  background: var(--night);
+}
+
+.stars {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.body {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  fill: var(--basalt);
+}
+
+/* Without JavaScript there are no stars, but the two bodies still change places. */
+.plain {
+  position: absolute;
+  left: 68%;
+  top: 47%;
+  width: min(47vw, 76svh);
+  transform: translate(-50%, -50%);
+  fill: var(--basalt);
+}
+
+:where(.js) .plain,
+:where(.sky:has([value="phobos"]:checked) .plain circle),
+:where(.sky:has([value="moonraker"]:checked) .plain use) {
+  display: none;
+}
+
+.hidden-count {
+  position: absolute;
+  left: var(--body-x, 68%);
+  top: var(--body-y, 47%);
+  display: none;
+  justify-items: center;
+  transform: translate(-50%, -50%);
+  font-size: calc(var(--body-r, 20rem) * 0.066);
+  line-height: 1.25;
+  font-weight: 500;
+}
+
+.js .hidden-count {
+  display: grid;
+}
+
+.hidden-count span {
+  font-size: max(1em, 0.875rem);
+}
+
+.hidden-count b {
+  font-size: 5.4em;
+  font-weight: 800;
+  letter-spacing: -0.045em;
+  line-height: 1;
+}
+
+/* The foot of a table mountain, where the text stands clear of the stars. */
+.mesa {
+  --slope: 72px;
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: calc(min(31vw, 30rem) + var(--slope));
+  min-width: 25rem;
+  padding: 2.25rem calc(var(--slope) + 0.5rem) 2.5rem var(--edge);
+  background: var(--basalt);
+  clip-path: polygon(0 0, calc(100% - var(--slope)) 0, 100% 100%, 0 100%);
+}
+
+.mesa noscript p {
+  margin-top: 0.75rem;
+  font-size: 0.9375rem;
+}
+
+.mesa h2 {
+  font-size: clamp(2rem, 3.4vw, 3.25rem);
+  margin-bottom: 1rem;
+}
+
+.swap {
+  margin: 1.5rem 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.swap legend {
+  padding: 0;
+  margin-bottom: 0.625rem;
+  font-weight: 600;
+}
+
+.swap label {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 2.875rem;
+  padding: 0.25rem 1.25rem;
+  border-radius: 99rem;
+  cursor: pointer;
+}
+
+.swap input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.swap label:has(:checked) {
+  background: var(--sun);
+  color: var(--basalt);
+}
+
+.swap label:has(:focus-visible) {
+  outline: 3px solid var(--sky);
+  outline-offset: 2px;
+}
+
+.swap label:hover:not(:has(:checked)) {
+  background: var(--night);
+}
+
+.back {
+  min-height: 1.55em;
+  margin-top: 0.75rem;
+  font-weight: 500;
+}
+
+.aside {
+  margin-top: 0.75rem;
+  font-size: 0.9375rem;
+}
+
+.measured {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 4fr);
+  gap: 2rem clamp(2rem, 7vw, 7rem);
+  align-items: end;
+  padding: 4.5rem var(--edge) 6rem;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: right;
+}
+
+caption {
+  text-align: left;
+  font-weight: 700;
+  font-size: 1.375rem;
+  letter-spacing: -0.015em;
+}
+
+th {
+  font-weight: 500;
+}
+
+th[scope="row"] {
+  text-align: left;
+}
+
+.measured tbody {
+  border-top: 2px solid var(--night-low);
+}
+
+.measured tbody tr + tr {
+  border-top: 2px solid var(--night-low);
+}
+
+.measured :where(td, tbody th) {
+  padding: 0.75rem 0;
+}
+
+.measured :where(td) {
+  padding-left: 1rem;
+  font-size: clamp(1.25rem, 1.8vw, 1.5rem);
+  font-weight: 700;
+}
+
+.measured :where(thead th) {
+  padding: 1rem 0 0.5rem 1rem;
+  white-space: nowrap;
+}
+
+.measured p + p {
+  margin-top: 1rem;
+}
+
+/* Time */
+
+.time {
+  padding: 7rem var(--edge) 7rem;
+  background: var(--sky);
+}
+
+.time .legend {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+.time-head :where(p) {
+  text-wrap: balance;
+}
+
+.time-head {
+  display: grid;
+  grid-template-columns: minmax(0, 6fr) minmax(0, 5fr);
+  gap: 1.5rem clamp(2rem, 7vw, 7rem);
+  align-items: end;
+}
+
+.transit,
+.eclipse {
+  overflow: visible;
+  fill: var(--sun);
+}
+
+.transit {
+  width: calc(var(--unit) * 2 * sqrt(var(--ms)));
+  height: calc(var(--unit) * 2 * sqrt(var(--ms)));
+}
+
+.transit use,
+.eclipse use {
+  fill: var(--basalt);
+}
+
+.transits {
+  display: none;
+}
+
+.times {
+  --unit: min(1.72vw, 2.4rem);
+  margin-top: 2rem;
+  table-layout: fixed;
+}
+
+.times thead th {
+  padding: 0 0 1.25rem;
+  text-align: center;
+  vertical-align: bottom;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.times :where(thead span),
+.times :where(small) {
+  display: block;
+}
+
+.times :where(thead span) {
+  margin-top: 1rem;
+}
+
+.times :where(small) {
+  font-size: 0.875rem;
+  font-weight: 400;
+}
+
+.times td {
+  text-align: center;
+}
+
+.times tbody td {
+  font-size: 1.375rem;
+  font-weight: 700;
+}
+
+.times tbody th,
+.times tbody td {
+  padding: 0.4rem 0;
+}
+
+.times .group th {
+  padding: 1.25rem 0 0.25rem;
+  border-top: 2px solid var(--basalt);
+  text-align: left;
+  font-weight: 600;
+}
+
+.times tbody + tbody .group th {
+  border-top-width: 2px;
+}
+
+.times thead td {
+  padding: 0 1rem 1.25rem 0;
+  text-align: left;
+  vertical-align: bottom;
+}
+
+.times tbody tr:last-child > * {
+  padding-bottom: 1.25rem;
+}
+
+.loss {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 2rem clamp(1.5rem, 4vw, 4rem);
+  margin-top: 3rem;
+}
+
+.eclipse {
+  margin-left: 1rem;
+  width: clamp(6rem, 13vw, 12rem);
+}
+
+.loss h3 {
+  margin-bottom: 0.75rem;
+}
+
+.loss p + p {
+  margin-top: 0.75rem;
+}
+
+@media (max-width: 22rem) {
+  .wide {
+    display: none;
+  }
+}
+
+/* Before you switch */
+
+.limits {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 7fr);
+  gap: 3rem clamp(2rem, 7vw, 7rem);
+  padding: 7rem var(--edge);
+  background: var(--dust);
+}
+
+.limits > h2 {
+  font-size: clamp(2.75rem, 6.4vw, 6rem);
+}
+
+.proven dl {
+  margin: 1rem 0 0;
+}
+
+.proven dl div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.25rem 2rem;
+  align-items: center;
+  padding: 0.875rem 0;
+  border-top: 2px solid var(--basalt);
+}
+
+.proven dt {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.proven dt svg {
+  flex: none;
+  fill: var(--basalt);
+  width: 3.5rem;
+  height: 3.5rem;
+}
+
+.proven dd {
+  margin: 0;
+}
+
+.lit {
+  fill: var(--sun);
+}
+
+.without {
+  grid-column: 2;
+}
+
+.without h3 {
+  margin-bottom: 0.75rem;
+}
+
+.without p + p {
+  margin-top: 1rem;
+}
+
+.limits > .go {
+  grid-column: 1;
+  grid-row: 2;
+  align-self: end;
+}
+
+/* Close: the wordmark stands on the horizon, a moon in transit in each round letter. */
+
+.close {
+  --mark: calc(100vw - var(--edge) * 2);
+  position: relative;
+  padding: clamp(4rem, 9vw, 9rem) var(--edge) 0;
+  overflow: clip;
+  background: var(--sky);
+}
+
+.close::before {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: calc(var(--mark) * 88 / 1270);
+  background: var(--dust);
+}
+
+.mark {
+  position: relative;
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+
+.letters {
+  fill: var(--sun);
+}
+
+.moons {
+  fill: var(--basalt);
+}
+
+.end {
+  background: var(--dust);
+}
+
+/* Portrait: the disc fills the top of the page, the words stand below it. */
+
+@media (max-aspect-ratio: 1/1) {
+  .pass {
+    --h: max(100svh, 39rem);
+    --strip: 8.75rem;
+    --sun-r: min(47vw, var(--h) * 0.24);
+    --sun-x: 57%;
+    --line: calc((100vw - var(--edge) * 2) / 7.9 * 0.94);
+    /* On tall screens the disc follows the headline down, so that they always overlap. */
+    --sun-y: max(
+      var(--h) * 0.335,
+      var(--h) - var(--strip) - 6.5rem - var(--line) * 2.35 - var(--sun-r)
+    );
+    --moon-x: 53%;
+    --moon-y: calc(var(--sun-y) - var(--h) * 0.122);
+  }
+
+  .moon-tag {
+    left: calc(var(--moon-x) - var(--moon-r) * 0.8);
+    top: calc(var(--moon-y) + var(--moon-r) * 1.04);
+  }
+
+  .sun-tag {
+    left: min(var(--sun-x) + var(--sun-r) * 0.36, 100% - 6.25rem);
+    top: calc(var(--moon-y) + var(--moon-r) * 1.04);
+  }
+
+  .words {
+    right: var(--edge);
+    bottom: calc(100% - var(--h) + var(--strip) + 1.25rem);
+  }
+
+  .words h1 {
+    font-size: calc(var(--line) / 0.94);
+  }
+
+  .words p {
+    margin-top: 0.875rem;
+    font-size: 1rem;
+    line-height: 1.45;
+  }
+
+  .strip {
+    grid-template: auto auto / minmax(0, 1fr);
+    align-content: start;
+    row-gap: 0.625rem;
+    padding-top: 1rem;
+  }
+
+  .go {
+    column-gap: 1.25rem;
+  }
+
+  .scale {
+    max-width: none;
+    font-size: 0.8125rem;
+  }
+
+  .ground {
+    display: flex;
+    flex-direction: column-reverse;
+  }
+
+  .prose {
+    padding-block: 3.5rem 0;
+  }
+
+  .reply {
+    margin: 4rem calc(var(--edge) * -1) 0;
+    padding: 3rem var(--edge) 3.5rem;
+  }
+
+  .reply pre {
+    font-size: 0.8125rem;
+  }
+
+  .versus code {
+    white-space: nowrap;
+  }
+
+  .slot {
+    position: static;
+    height: auto;
+    padding-top: 4rem;
+    justify-items: start;
+  }
+
+  .slot-pic {
+    --slot-r: min(35vw, 11rem);
+    justify-self: center;
+  }
+
+  .slot-text {
+    width: 100%;
+  }
+
+  .sky {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    padding-top: min(122vw, 72svh);
+  }
+
+  .mesa {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+    padding: 2.25rem var(--edge) 1rem;
+    clip-path: none;
+  }
+
+  .plain {
+    left: 50%;
+    top: min(61vw, 36svh);
+    width: 72vw;
+  }
+
+  .measured {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 2.5rem 4rem;
+  }
+
+  .time {
+    padding-block: 4.5rem;
+  }
+
+  .time-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .time .legend {
+    position: static;
+    clip-path: none;
+    width: auto;
+    height: auto;
+  }
+
+  .transits {
+    --unit: 4.65vw;
+    display: grid;
+    grid-template-columns: minmax(0, 45fr) minmax(0, 55fr);
+    justify-items: center;
+    align-items: end;
+    gap: 1.75rem 0;
+    margin-top: 2.5rem;
+  }
+
+  .transits figure {
+    margin: 0;
+    text-align: center;
+  }
+
+  .transits figcaption {
+    margin-top: 0.5rem;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .times {
+    margin-top: 2.5rem;
+  }
+
+  .times thead .transit {
+    display: none;
+  }
+
+  .times thead td * {
+    display: none;
+  }
+
+  .times thead th {
+    padding-left: max(0rem, 4vw - 1rem);
+    font-size: 0.8125rem;
+    text-align: right;
+  }
+
+  .times td {
+    text-align: right;
+  }
+
+  .times tbody td {
+    font-size: 1.125rem;
+  }
+
+  .times :where(small) {
+    display: none;
+  }
+
+  .loss {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+
+  .limits {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 4.5rem;
+  }
+
+  .proven dl div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .proven dd {
+    padding-left: 4.5rem;
+  }
+
+  .without {
+    grid-column: 1;
+  }
+
+  .limits > .go {
+    grid-row: auto;
+  }
+}
+
+@media (max-width: 24rem) {
+  html {
+    font-size: max(0.9375rem, 4.2vw);
+  }
+
+  .times thead td {
+    width: 26%;
+  }
+
+  .times thead th {
+    font-size: 0.75rem;
+  }
+}

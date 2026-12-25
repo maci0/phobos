@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<base href="/phobos/">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page not found, phobos</title>
+<meta name="description" content="There is no page at this address.">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#12234f">
+{{ head }}
+<link rel="preload" href="fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css">
+<style>
+html {
+  background: var(--dust-deep);
+  color: var(--sun);
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  --radius: min(30vw, 38dvh);
+}
+
+.top {
+  position: relative;
+  z-index: 1;
+}
+
+.sky {
+  position: relative;
+  flex: 1 0 calc(6.5rem + var(--radius));
+  margin-top: -6.5rem;
+  overflow: hidden;
+  background: var(--night);
+}
+
+/* The view box is 90 wide, the moon's radius in it 34.67. */
+.moon {
+  position: absolute;
+  left: 68%;
+  top: 100%;
+  width: calc(var(--radius) * 2.596);
+  translate: -50% -42%;
+  fill: var(--sky);
+}
+
+.sky canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.sky.drawn .moon {
+  visibility: hidden;
+}
+
+main {
+  padding: 2.25rem var(--edge) 0;
+}
+
+h1 {
+  margin-left: -0.04em;
+}
+
+main p {
+  margin: 1.5rem 0 2rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .moon {
+    animation: set 14s cubic-bezier(0.2, 0.6, 0.3, 1) both;
+  }
+}
+
+@keyframes set {
+  from {
+    translate: -54% -52%;
+  }
+}
+</style>
+<script type="module">
+import { createMoon } from "./moon.js";
+
+const sky = document.querySelector(".sky");
+const outline = sky.querySelector(".moon");
+const canvas = document.createElement("canvas");
+sky.append(canvas);
+const moon = await createMoon(canvas).catch(() => null);
+
+function draw() {
+  const [box, from] = [outline.getBoundingClientRect(), sky.getBoundingClientRect()];
+  moon.draw({
+    x: box.x + box.width / 2 - from.x,
+    y: box.y + box.height / 2 - from.y,
+    radius: box.width / 2.596,
+    roll: 0.24,
+    light: [-0.75, 0.6, 0.35],
+  });
+  if (outline.getAnimations().some((run) => run.playState === "running")) requestAnimationFrame(draw);
+}
+
+if (moon) {
+  draw();
+  sky.classList.add("drawn");
+  new ResizeObserver(draw).observe(sky);
+}
+</script>
+</head>
+<body>
+{{ header }}
+<div class="sky">
+  <svg class="moon" viewBox="-45 -45 90 90" aria-hidden="true"><path d="M37.1 0.5C37.2 -2.1 37.3 -4.8 37 -7.4S36.5 -12.9 35.3 -15.2S32.1 -19.7 30.2 -21.4S25.8 -24.4 23.6 -25.6S19.2 -28 17 -28.9S12.4 -30.1 10.1 -30.6S5.7 -31.4 3.4 -31.7S-1.1 -32.5 -3.4 -32.4S-8.1 -31.9 -10.3 -31.2S-14.5 -29.3 -16.5 -28.1S-20.4 -25.6 -22.1 -24.2S-25.5 -21 -27.1 -19.2S-30.2 -15.7 -31.7 -13.7S-35 -9.6 -36.3 -7.2S-38.8 -2.2 -39.1 0.5S-39 6.1 -38.1 8.6S-35.4 13.5 -33.7 15.5S-29.8 19.1 -27.9 20.8S-24.4 24.1 -22.5 25.5S-18.9 28.6 -16.8 29.7S-12.5 31.6 -10.2 32.1S-5.6 32.5 -3.3 32.4S1.1 31.9 3.3 31.6S7.6 31 9.8 30.5S14.2 29.5 16.3 28.6S20.1 26.2 21.9 24.7S25 21.5 26.7 19.8S30.5 16.7 32 14.7S35.2 10.5 36.1 8.1S36.9 3.1 37.1 0.5Z"/></svg>
+</div>
+<main>
+  <h1>Phobos has set</h1>
+  <p>There is no page at this address. On the equator of Mars, Phobos is up for a little over 4 hours at a time and then gone for almost 7.</p>
+  <a class="button" href="./">Go to the home page</a>
+</main>
+{{ footer }}
+</body>
+</html>

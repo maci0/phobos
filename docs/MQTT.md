@@ -1,66 +1,15 @@
 # MQTT
 
-`[mqtt]` connects to `address`, using `mqtt_protocol: v3.1.1` by default.
-`v3.1` and `v5` select those wire protocols. An invalid option disables
-the component with a warning in the log and in `server.info`, and leaves out
-MQTT sensors and power devices, which need `[mqtt]`. MQTT 3.1 requires an alphanumeric client ID
-of 1 to 23 bytes; an omitted or empty `client_id` gets a generated 22-byte ID.
-The ID remains stable across reconnects in that process. TLS uses the system
-certificate bundle and verifies the broker host name. One 5-second deadline
-covers the TCP connect, the TLS handshake and CONNACK; an expired connect
-retries like any other connection failure. Retries start after 500 ms and
-double to 30 seconds; a connection that lasts 30 seconds resets the delay.
-Repeats of the same connect error are not logged. When the broker refuses the
-connection, `server.info` lists `mqtt` in `failed_components` until a restart,
-as Moonraker does; the retries go on.
+`[mqtt]` connects to `address` (`mqtt_protocol: v3.1.1` default; also `v3.1`, `v5`). Invalid options disable MQTT (plus MQTT sensors/power devices) with warnings in log and `server.info`. MQTT 3.1 requires 1–23 byte alphanumeric `client_id` (empty/omitted generates a stable 22-byte ID per process). TLS uses system CA bundle and verifies hostname. 5 s deadline covers TCP connect + TLS handshake + CONNACK; reconnect backoff doubles 500 ms→30 s (resets after 30 s connected; duplicate connect errors suppressed). Broker refusal adds `mqtt` to `failed_components` until restart while retries continue.
 
-`server.mqtt.publish` waits for PUBACK at QoS 1 and PUBCOMP at QoS 2. An omitted
-`timeout` waits until completion or disconnect. A nonpositive timeout expires
-immediately. A finite timeout covers the write and acknowledgement; expiry
-closes that session before its packet ID can be reused. QoS 0 completes after
-the write. `server.mqtt.subscribe` removes its broker subscription after its
-last request returns, including timeout and cancellation. Sensor subscriptions
-and the API request subscription remain active. `[sensor <name>] qos` sets the QoS
-of its `state_topic` subscription; absent or 0 uses `default_qos`.
-
-The client bounds its acknowledgement window to 32 packets and inbound packets
-to 8 MiB. MQTT 5 also enforces the broker's receive maximum, maximum QoS,
-retain availability and maximum packet size, and uses its server keepalive.
-A broker that accepts no bytes of a packet for 5 seconds fails the write and
-closes the connection. A subscription the broker refuses is logged and the
-connection stays open. A `qos` of 0 selects `default_qos`, as in Moonraker.
-Shutdown gives retained offline publication and DISCONNECT a one-second budget,
-then cancels pending requests and closes the socket. The offline Last Will
-covers an interrupted close.
+- **Publish/subscribe**: `server.mqtt.publish` waits for PUBACK (QoS 1) or PUBCOMP (QoS 2); QoS 0 completes on write. Omitted `timeout` waits until done/disconnect; ≤0 expires immediately; finite timeout covers write+ack and closes session on expiry. `server.mqtt.subscribe` unsubscribes when last request returns (incl. timeout/cancel); sensor and API subscriptions stay active. `[sensor <name>] qos` of 0/absent uses `default_qos`.
+- **Limits**: 32-packet ack window, 8 MiB max inbound packet, 5 s write-stall timeout (closes connection). MQTT 5 honors broker receive maximum, max QoS, retain availability, max packet size, and server keepalive. Refused subscriptions log without closing. Shutdown grants 1 s for retained offline publish + DISCONNECT, then cancels/closes (LWT covers interrupted close).
 
 ## Credentials
 
-`username` and `password` render through the same bounded template subset used
-by sensor templates. For example:
+`username`/`password` use the bounded template engine (`{secrets.mqtt.username}`, `{secrets.mqtt.password}`). Secrets load from `<data_path>/moonraker.secrets`, falling back to `[secrets] secrets_path` if not a regular file. Supports JSON objects and INI sections (lowercase keys, `[DEFAULT]` inheritance, literal inline `#`/`;`, `secrets.get('key', default)`). Credentials are stripped; full Jinja2 is unsupported.
 
-```ini
-[mqtt]
-address: broker.lan
-username: {secrets.mqtt.username}
-password: {secrets.mqtt.password}
-```
-
-Secrets come from `<data_path>/moonraker.secrets`. If that is not a regular
-file, `[secrets] secrets_path` provides a fallback. JSON objects and INI sections
-are supported. INI keys are lowercase, default values inherit from `[DEFAULT]`,
-and inline `#` and `;` characters remain literal. Object lookup also supports
-`secrets.get('key', default)`. Rendered credentials are stripped of surrounding
-whitespace. Full Jinja2 remains outside the template subset.
-
-The deprecated `password_file` reads and strips a UTF-8 file. When both options
-exist, the file is checked first and the `password` template takes precedence.
-A password without a username is not sent in CONNECT. `~` and `~/...` expand
-from the startup HOME directory; named-user home paths are rejected.
-
-Credential files are limited to 1 MiB. INI default expansion is limited to
-4,096 entries and 1 MiB of copied key/value text. Invalid secrets formats
-produce a warning and empty secrets, matching Moonraker; read, size and
-allocation failures disable MQTT rather than silently dropping credentials.
+Deprecated `password_file` reads/strips UTF-8 (`password` template takes precedence when both exist). Password without username is omitted from CONNECT. `~`/`~/` expands from startup `HOME`; named-user homes rejected. Limits: 1 MiB file, 4,096 INI default entries, 1 MiB copied INI text. Invalid secrets format warns and yields empty secrets; read/size/alloc errors disable MQTT.
 
 ## Klippy status
 
@@ -74,38 +23,16 @@ status_interval: 0.5
 publish_split_status: false
 ```
 
-Each line selects an object. An omitted equals sign selects all fields; an
-empty value after equals selects no fields. `status_interval` defaults to zero
-for immediate updates; an explicitly configured interval must exceed 0.25
-seconds. Timed updates merge changed fields and keep the last event time.
-The initial subscribed snapshot is included. A physical Klippy disconnect
-flushes pending status; shutdown and error states continue to publish while
-Klippy remains connected. Updates received while MQTT is disconnected drop.
+Lines select objects (`obj` = all fields; `obj=` = none). `status_interval` defaults to `0` (immediate); explicit values must be `> 0.25` s. Timed updates merge changed fields with last event time. Initial snapshot is included; physical Klippy disconnect flushes pending status (shutdown/error states keep publishing while connected); updates while MQTT disconnected drop.
 
-The default topic is `<instance>/klipper/status` with
-`{"eventtime": ..., "status": {...}}`, without retention. With
-`publish_split_status: true`, each field uses the retained topic
-`<instance>/klipper/state/<object>/<field>` and
-`{"eventtime": ..., "value": ...}`. Both modes use `default_qos`.
+- Combined mode (default): `<instance>/klipper/status`, `{"eventtime": ..., "status": {...}}`, unretained.
+- Split mode (`publish_split_status: true`): retained `<instance>/klipper/state/<object>/<field>`, `{"eventtime": ..., "value": ...}`. Both use `default_qos`.
 
-Status handlers copy selected fields into a queue; a joined worker performs
-broker I/O outside Core. Each snapshot and merged cache is limited to 64 KiB.
-The pending queue holds up to 32 updates and 256 KiB, plus a disconnect marker.
-Rejected updates are logged. Persistent sensor and power filters are limited to 128
-filters and 64 KiB of topic text. Concurrent one-shot subscription waits are
-limited to 16. Finite request timeouts above one day are capped to keep
-platform deadlines representable.
-
-Loopback broker tests cover all protocol versions, QoS acknowledgement and
-timeout behavior, shared subscription cleanup, retained status topics,
-initial snapshots, timed merges, disconnect flushes and bounded shutdown.
+Status copies fields into a queue consumed off Core by a joined worker. Bounds: 64 KiB/snapshot and merged cache, 32 queued updates / 256 KiB (+ disconnect marker), 128 persistent filters / 64 KiB topic text, 16 concurrent one-shot subscription waits; finite timeouts >1 day capped. Loopback broker tests cover all versions, QoS, cleanup, status modes, and shutdown.
 
 ## Template expressions
 
-Use Moonraker's single braces for values and `{% ... %}` for control flow.
-For a JSON payload such as `{"lamp":"ON","fan":"OFF"}`, this expression
-selects the lamp state for a [power device](POWER_BUTTONS.md).
-
+Moonraker single braces for values, `{% ... %}` for control flow:
 ```ini
 state_response_template:
     {% set readings = payload|fromjson %}
@@ -114,28 +41,6 @@ state_response_template:
     {% endfor %}
 ```
 
-A loop binds its own variables and `loop`. Nested loops restore the enclosing
-bindings on exit. Iterating an object yields keys in insertion order. Use
-`keys()`, `values()` or `items()` to select keys, values or pairs. The
-`list` and `tojson` filters convert collections. An explicit JSON null is
-defined and passes `is none`. Missing names or keys pass `is undefined`
-and use the fallback in `default`.
-`set` assigns one plain name and `for` binds one or two. Tuple targets and
-attribute targets such as `{% set ns.x = 1 %}` are configuration errors.
+Supports scoped loops (`loop`, nested loops, insertion-ordered object iteration, `keys()`, `values()`, `items()`), `list`/`tojson`/`urlencode` filters, `is none` (explicit JSON null), `is undefined` (`default` fallback), literals (list/tuple/dict), `%` formatting (`%s`, `%d`, `%i`, `%f`, `%.Nf`, `%%`), string methods (`startswith`, `endswith`, `split`, `strip`, `lower`, `upper`, `replace`), positional/named filter args (`round(precision=1)`), whitespace stripping (`{%-`, `-%}`, `{-`, `-}`), and `{% raw %}`. `set` takes one plain name; `for` takes 1–2 (no tuple/attribute targets). Text is not auto-coerced to numbers (`payload|float + 1`). Missing key/index is undefined (`a.missing.b` errors).
 
-List, tuple and dict literals are supported, as are `"%s" % value` formatting
-(`%s`, `%d`, `%i`, `%f`, `%.Nf`, `%%`), the `urlencode` filter and the string
-methods `startswith`, `endswith`, `split`, `strip`, `lower`, `upper` and
-`replace`. Filters take their arguments by position or by Jinja's names, such
-as `round(precision=1)`. `{%-`, `-%}`, `{-` and `-}` strip the whitespace
-next to them, and `{% raw %}` keeps braces as text.
-
-As in Jinja, text is not a number: `payload + 1` is an error, and
-`payload|float + 1` is not. A key or index that does not exist is undefined, and
-looking further into it (`a.missing.b`) is an error.
-
-Every expression is checked when the configuration is loaded. Slices, block
-`set`, `with`, tests with arguments (`is divisibleby(2)`), format widths and
-filters such as `sort`, `sum`, `min` and `max` are not supported. An unknown
-filter or test is an error when it is evaluated. This bounded subset does not
-execute arbitrary Python or load Jinja extensions.
+Expressions validate at config load. Unsupported: slices, block `set`, `with`, tests with args (`is divisibleby(2)`), format widths, `sort`/`sum`/`min`/`max`, arbitrary Python, Jinja extensions. Unknown filters/tests error at evaluation.

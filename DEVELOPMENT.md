@@ -1,37 +1,25 @@
 # Development Guide
 
-How to build, test, and extend phobos. [`TODO.md`](TODO.md) has current status and
-open work; this file covers how to work in the codebase.
+Build, test, and extension guide for phobos. Status/open work: [`TODO.md`](TODO.md).
 
 ## 0. Non-negotiable rules
 
-1. **No AI attribution** in commits, code comments, docs, or PRs.
-   Commit with `git -c user.name='maci' -c user.email='maci.stgn@gmail.com' commit`.
-2. **Every function gets a unit test and a fuzz test**, written with the
-   implementation, in the same file as `test {}` blocks.
-3. **TDD**: write the failing test, watch it fail, write the minimal
-   implementation, watch it pass, commit. Small, frequent commits.
-4. **Standard library I/O**: `std.Io.net` + `std.Io.Threaded` for sockets,
-   `std.http` for the HTTP and WebSocket servers. The standard library has no
-   WebSocket client; masked client frames stay in `components/ws_client.zig`.
-5. **Match upstream exactly**: each component copies endpoint paths, params,
-   response shapes, and error semantics from
-   `vendor/moonraker/moonraker/components/<name>.py`. Observable behavior must
-   be identical.
+1. **No AI attribution** in commits, code comments, docs, or PRs. Commit with `git -c user.name='maci' -c user.email='maci.stgn@gmail.com' commit`.
+2. **Unit + fuzz test per function**, written alongside implementation in `test {}` blocks.
+3. **TDD**: failing test → minimal implementation → passing test → small, frequent commits.
+4. **Standard library I/O**: `std.Io.net` + `std.Io.Threaded` for sockets, `std.http` for HTTP/WS servers. Masked WS client frames stay in `components/ws_client.zig`.
+5. **Exact upstream parity**: match paths, params, responses, and errors from `vendor/moonraker/moonraker/components/<name>.py`.
 
 ## 1. Toolchain
 
-- **Zig 0.17.1** (pinned by `minimum_zig_version` in `build.zig.zon`; the code uses
-  the `std.Io` API).
-- Python 3 + `uv` for the `api_scanner` tooling.
-- Vendored Moonraker source is gitignored. Restore it:
+- **Zig 0.17.1** (`minimum_zig_version` in `build.zig.zon`; uses `std.Io`).
+- Python 3 + `uv` for `api_scanner`.
+- Vendored Moonraker (gitignored):
   ```sh
   git clone https://github.com/Arksine/moonraker vendor/moonraker
   git -C vendor/moonraker checkout 73e8d797660c
   ```
-- `vendor/sqlite/` contains the pinned amalgamation compiled by the default
-  build, currently SQLite 3.54.1. Its manifest records the upstream version,
-  source ID, archive/file hashes and absence of local patches.
+- `vendor/sqlite/`: pinned SQLite 3.54.1 amalgamation compiled by default.
 
 ## 2. Building & testing
 

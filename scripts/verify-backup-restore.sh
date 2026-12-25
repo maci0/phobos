@@ -1,46 +1,14 @@
 #!/usr/bin/env bash
-# Sample-restore verification for a phobos database backup.
+# Sample-restore verifier for phobos database backups (read-only; python3 stdlib only).
+# SQLite: swaps namespace rows into a scratch mktemp DB (mirrors SqliteStore.restoreDatabase
+# schema guards; refuses zero-row stores unless PHOBOS_VERIFY_ALLOW_EMPTY=1).
+# File backend: streams/validates JSON records under FileStore limits (64 MiB/namespace,
+# 64 records/archive; refuses magic-only archives unless PHOBOS_VERIFY_ALLOW_EMPTY=1).
+# Exit 0 = valid, non-zero = do not rely on this backup.
 #
-# Proves a backup file can be opened by the current engine and contains
-# the expected namespaces, without touching the live data directory:
-# for SQLite the namespace rows are swapped into a scratch database
-# (mirroring SqliteStore.restoreDatabase, including its refusal of a
-# backup missing live read-path columns in job_history/job_totals;
-# the verifier additionally refuses a zero-row store and a table
-# whose shape the daemon's by-name copy could not populate, because
-# neither is a usable restore point unless
-# PHOBOS_VERIFY_ALLOW_EMPTY=1, which verifies an empty store and warns
-# instead of failing: the daemon still restores an empty backup (that
-# is how an accidental restore is undone via the pre-restore snapshot),
-# so verifying such a snapshot needs the opt-in. The default stays
-# refusing: an empty scheduled backup is almost always a bug, not a
-# restore point); for the file backend
-# the archive records are streamed and JSON-validated one by one
-# (mirroring FileStore.restoreDatabase validation; the verifier
-# likewise refuses a magic-only archive with no records unless the
-# same opt-in is set).
-#
-# Exit 0 = backup verified. Non-zero = do not rely on this backup.
-# This script never writes to the live datadir or the backup itself;
-# the SQLite scratch copy lives in a mktemp dir removed on exit (the
-# file-backend path streams records and needs no scratch). It needs
-# only python3 (std-lib sqlite3 + json); no daemon, port, or Klippy.
-# Record caps mirror the daemon's FileStore limits (64 MiB per
-# namespace file, 64 records' worth per archive) so a hostile or
-# truncated archive is rejected, not loaded whole into memory.
-#
-# Usage:
-#   scripts/verify-backup-restore.sh <backup-file> [expected-namespace ...]
-#
-# Examples:
-#   scripts/verify-backup-restore.sh "$HOME/printer_data/backup/database/backup_20260101-120000"
-#   scripts/verify-backup-restore.sh /path/to/backup moonraker history authorized_users
-#
-# With no expected namespaces, every namespace found is listed and at
-# least one must be present. Run this after taking a backup, after
-# every upgrade, and on a schedule (see docs/BACKUP_RESTORE.md
-# "Verification"); scripts/check.sh also runs it against fabricated
-# backups of both backends on every CI run.
+# Usage: scripts/verify-backup-restore.sh <backup-file> [expected-namespace ...]
+# With no namespaces given, lists all found namespaces and requires >= 1.
+# Also exercised by scripts/check.sh in CI (see docs/BACKUP_RESTORE.md).
 set -euo pipefail
 export LC_ALL=C
 export TZ=UTC
