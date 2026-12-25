@@ -338,7 +338,7 @@ uv run --locked python - <<'PY'
 import os, pathlib, re, subprocess, sys
 root = pathlib.Path(".")
 py_dirs = ["tools/api_scanner/tests", "tools/client_api_scanner/tests",
-           "tools/perf_harness/tests", "tools/release/tests"]
+           "tools/perf_harness/tests", "tools/release/tests", "tools/site/tests"]
 # Tracked files and new files that git does not ignore. The ignored directories
 # (.scratch/, .testenv/, vendor clones) have copies and tests of other projects.
 listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others",
@@ -395,7 +395,7 @@ step_start "Python tests"
 # -rs and --durations=0 put the reason of every skip and the time of every test
 # into the log. A test that did not run, for example because vegeta is missing,
 # is then easy to see.
-uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
+uv run --locked python -m pytest tools/api_scanner/tests tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests tools/site/tests --basetemp=.scratch/ci-pytest -rs --durations=0 --junitxml=.scratch/ci-pytest-junit.xml
 # pytest exits with 0 when tests were skipped, for example without vegeta or
 # matplotlib. None of these tests may be skipped, so read the count from the
 # JUnit file and fail if there is one, or if the file cannot be read.
@@ -442,6 +442,7 @@ PYTHON_LINT_FILES=(
     tools/perf_harness/klippy_stub.py
     tools/perf_harness/tests
     tools/release
+    tools/site
     scripts/python-memory.py
     # The rest of api_scanner is not clean for all of Ruff and Black yet. It is
     # in PYTHON_TY_FILES.

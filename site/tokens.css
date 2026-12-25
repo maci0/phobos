@@ -1,0 +1,29 @@
+@font-face {
+  font-family: Geologica;
+  src: url("fonts/geologica.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Martian Mono";
+  src: url("fonts/martian-mono.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+/* The sky over Mars through one pass of Phobos. Light on Mars is the reverse of ours:
+   the day is tan and the sunset is blue. */
+:root {
+  --sky: #7db0dc; /* sunset sky, the brand ground */
+  --sun: #fff6dc; /* the disc, light text on night */
+  --dust: #d9a77f; /* daytime sky and ground */
+  --night: #12234f; /* night sky */
+  --basalt: #14110f; /* the moon, and text by day */
+
+  --sky-deep: #3f78ad; /* the sky higher up: rules, large shapes */
+  --dust-deep: #8a4f2c; /* shaded ground */
+  --night-low: #22407f; /* night sky near the horizon */
+
+  --face: Geologica, "Trebuchet MS", sans-serif;
+  --code: "Martian Mono", ui-monospace, monospace;
+}

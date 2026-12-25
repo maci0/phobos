@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en" data-still="(prefers-reduced-motion: reduce), (max-height: 540px), (max-aspect-ratio: 1/1) and (max-height: 640px)">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>phobos: Moonraker’s API in an eighth of the memory (v0.2.3, idle)</title>
+<meta name="description" content="phobos is an API server for Klipper 3D printers, written in Zig. It answers the same requests as Moonraker from one static file. When idle, v0.2.3 used an eighth of the memory.">
+<meta name="theme-color" content="#7db0dc">
+<meta property="og:type" content="website">
+<meta property="og:title" content="phobos">
+<meta property="og:description" content="Moonraker’s API for Klipper 3D printers in one static file. When idle, v0.2.3 used an eighth of the memory.">
+<meta property="og:url" content="https://maci0.github.io/phobos/">
+<link rel="canonical" href="https://maci0.github.io/phobos/">
+{{ head }}
+<link rel="preload" href="fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="home.css">
+<script>
+{
+  const page = document.documentElement;
+  page.classList.add("js");
+  const still = matchMedia(page.dataset.still).matches;
+  if (!still && document.createElement("canvas").getContext("webgl2")) page.classList.add("moving");
+  // Without home.js nothing moves, so the sky must not stay pinned.
+  setTimeout(() => page.dataset.ready || page.classList.remove("moving"), 4000);
+}
+</script>
+<link rel="modulepreload" href="moon.js">
+<link rel="modulepreload" href="stars.js">
+<link rel="preload" href="moon/surface.webp" as="image" type="image/webp">
+<link rel="preload" href="moon/radius.bin" as="fetch" crossorigin>
+<script type="module" src="home.js"></script>
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" class="shapes"><path id="moon" d="M37.1 0.5C37.2 -2.1 37.3 -4.8 37 -7.4S36.5 -12.9 35.3 -15.2S32.1 -19.7 30.2 -21.4S25.8 -24.4 23.6 -25.6S19.2 -28 17 -28.9S12.4 -30.1 10.1 -30.6S5.7 -31.4 3.4 -31.7S-1.1 -32.5 -3.4 -32.4S-8.1 -31.9 -10.3 -31.2S-14.5 -29.3 -16.5 -28.1S-20.4 -25.6 -22.1 -24.2S-25.5 -21 -27.1 -19.2S-30.2 -15.7 -31.7 -13.7S-35 -9.6 -36.3 -7.2S-38.8 -2.2 -39.1 0.5S-39 6.1 -38.1 8.6S-35.4 13.5 -33.7 15.5S-29.8 19.1 -27.9 20.8S-24.4 24.1 -22.5 25.5S-18.9 28.6 -16.8 29.7S-12.5 31.6 -10.2 32.1S-5.6 32.5 -3.3 32.4S1.1 31.9 3.3 31.6S7.6 31 9.8 30.5S14.2 29.5 16.3 28.6S20.1 26.2 21.9 24.7S25 21.5 26.7 19.8S30.5 16.7 32 14.7S35.2 10.5 36.1 8.1S36.9 3.1 37.1 0.5Z"/></svg>
+<div class="top-track">
+{{ header }}
+</div>
+<main>
+<div class="pass">
+  <div class="hero-track">
+    <section class="hero" aria-labelledby="title">
+      <svg class="sun" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/></svg>
+      <svg class="rock" viewBox="-45 -45 90 90" aria-hidden="true"><use href="#moon"/></svg>
+      <div class="words">
+        <h1 id="title"><span>Moonraker’s API</span> <span>in an eighth</span> <span>of the memory</span></h1>
+        <p>phobos is an API server for Klipper printers. It answers the same requests as Moonraker, so Fluidd and Mainsail connect as they are.</p>
+      </div>
+      <div class="strip">
+        <p class="go"><a class="button" href="install.html">Install<span class="wide">&nbsp;phobos</span></a> <a href="#memory">See the numbers</a></p>
+        <p class="scale">Idle memory, areas to scale. phobos v0.2.3 and Moonraker on a FlashForge <span class="nb">Adventurer 5M,</span> <span class="nb">October 23, 2026.</span></p>
+      </div>
+      <p class="tag sun-tag"><span class="sr">Idle memory of</span> <b>Moonraker</b> 37,536 KiB</p>
+      <p class="tag moon-tag"><span class="sr">Idle memory of</span> <b>phobos</b> 4,512 KiB</p>
+    </section>
+  </div>
+  <div class="moon-track" aria-hidden="true"><div class="moon-pin"></div></div>
+
+  <section class="ground" aria-labelledby="what">
+    <div class="prose">
+      <h2 id="what">One file between Klipper and everything else</h2>
+      <p class="lead">Klipper moves the printer. The web page, the touch screen and the slicer talk to an API server beside it. Usually that is Moonraker, a Python program. phobos takes its place.</p>
+      <p>Fluidd and Mainsail keep working. They send the requests they always sent, to the same port. phobos also registers every Moonraker method that KlipperScreen calls, but nobody has run KlipperScreen with it yet.</p>
+      <p>It is written in Zig and ships as one static file with SQLite inside. It needs no Python, no packages and no virtual environment of its own.</p>
+      <div class="reply">
+        <h3>Ask both the same thing</h3>
+        <p>We gave phobos 0.13.2 and Moonraker the same configuration, with no printer attached, and sent both <code>GET /server/info</code>. The replies have the same 11 fields. phobos lists the components in another order and gives its own name as the version. The rest is identical.</p>
+        <pre><code><span>{"result": {</span>
+<span>  "klippy_connected": false,</span>
+<span>  "klippy_state": "disconnected",</span>
+<span>  "components": ["application", "websockets", "internal_transport", "klippy_connection", "database", "file_manager", "authorization", "klippy_apis", "shell_command", "machine", "data_store", "proc_stats", "job_state", "job_queue", "history", "http_client", "announcements", "webcam", "extensions", "secrets", "template", "dbus_manager", "jsonrpc"],</span>
+<span>  "failed_components": [],</span>
+<span>  "registered_directories": ["config", "logs", "gcodes"],</span>
+<span>  "warnings": [],</span>
+<span>  "websocket_count": 0,</span>
+<mark>  "moonraker_version": "phobos",</mark>
+<span>  "missing_klippy_requirements": [],</span>
+<span>  "api_version": [1, 5, 0],</span>
+<span>  "api_version_string": "1.5.0"</span>
+<span>}}</span></code></pre>
+        <p class="versus">Moonraker’s reply says <code>"v0.11.0-11-g73e8d79"</code> there.</p>
+      </div>
+    </div>
+    <aside class="slot" aria-label="The moon Phobos">
+      <div class="slot-pic"><svg class="rock" viewBox="-45 -45 90 90" aria-hidden="true"><use href="#moon"/></svg></div>
+      <div class="slot-text">
+        <label class="turn" hidden><span>Turn the moon</span><input type="range" min="-180" max="180" value="-43" step="1"></label>
+        <p>Phobos is about 26 by 23 by 18 km. It circles Mars in 7 h 39 min, faster than Mars turns, so it rises in the west and sets in the east.</p>
+      </div>
+    </aside>
+  </section>
+</div>
+
+<section class="night" id="memory" aria-labelledby="stars">
+  <div class="sky">
+    <canvas class="stars" aria-hidden="true"></canvas>
+    <svg class="body" aria-hidden="true"><path/></svg>
+    <svg class="plain" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon"/></svg>
+    <p class="hidden-count" aria-hidden="true"><span class="who">Moonraker</span> <b>37,536</b> <span>KiB</span></p>
+    <div class="mesa">
+      <h2 id="stars">Every star is 1 KiB</h2>
+      <p>The printer has 110,404 KiB of memory, so this sky has 110,404 stars. A dark body in front of them hides one for each KiB the idle API server uses.</p>
+      <fieldset class="swap">
+        <legend>What stands in front?</legend>
+        <label><input type="radio" name="body" value="moonraker" checked> <span>Moonraker</span> <b>37,536</b></label>
+        <label><input type="radio" name="body" value="phobos"> <span>phobos</span> <b>4,512</b></label>
+      </fieldset>
+      <p class="back"></p>
+      <p class="sr" role="status"></p>
+      <p class="aside">Astronomers measure dark bodies like this, by the stars that go out behind them.</p>
+      <noscript><p>The stars are drawn with JavaScript. The numbers are the same without it.</p></noscript>
+    </div>
+  </div>
+  <div class="measured">
+    <table>
+      <caption>Memory of the API server, KiB</caption>
+      <thead><tr><td></td><th scope="col">Idle</th><th scope="col">Highest under load</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">phobos v0.2.3</th><td>4,512</td><td>5,968</td></tr>
+        <tr><th scope="row">Moonraker</th><td>37,536</td><td>37,532</td></tr>
+      </tbody>
+    </table>
+    <div>
+      <p>Measured on October 23, 2026 on an Adventurer 5M with Forge-X 1.4.2 and Python 3.11.10. Idle is the median of three starts, and one start differs from the next by a few hundred KiB. That is how Moonraker’s highest under load can be just below its idle. <a href="https://github.com/maci0/phobos/blob/main/docs/MEMORY.md">How it was measured</a></p>
+      <p>Later releases do more and use more. Idle on a PC, v0.13.2 used 6,284 KiB and Moonraker 56,744, about a ninth. On the printer, during 888 requests and four subscriptions, v0.13.2 held 8.9 MB and peaked at 9.5 MB. Its idle memory there has not been measured. In a stress test there, v0.13.1 peaked at 11,272 KiB.</p>
+    </div>
+  </div>
+</section>
+
+<section class="time" aria-labelledby="work">
+  <div class="time-head">
+    <h2 id="work">Less work for each request</h2>
+    <p>Measured in the same run on the same printer: 10,440 requests, and none of them failed.</p>
+    <p class="legend">A pale disc is the CPU time Moonraker spends on one request. The black moon on it is phobos.</p>
+  </div>
+  <div class="transits" aria-hidden="true">
+    <figure><svg class="transit" style="--ms:7.63" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(-33.0 13.0) scale(0.7400)"/></svg><figcaption>Server info</figcaption></figure>
+    <figure><svg class="transit" style="--ms:10.7" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(-11.0 4.0) scale(1.2745)"/></svg><figcaption>Mixed requests</figcaption></figure>
+    <figure><svg class="transit" style="--ms:15.3" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(12.0 -5.0) scale(1.4632)"/></svg><figcaption>64 KiB database item</figcaption></figure>
+    <figure><svg class="transit" style="--ms:26.8" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(20 -8) scale(1.5872)"/></svg><figcaption>Print history</figcaption></figure>
+  </div>
+  <table class="times">
+    <caption class="sr">CPU time per request and p99 latency on the printer, phobos v0.2.3 against Moonraker, in milliseconds</caption>
+    <thead>
+      <tr>
+        <td><p aria-hidden="true">A pale disc is the CPU time Moonraker spends on one request. The black moon on it is phobos.</p></td>
+        <th scope="col"><svg class="transit" style="--ms:7.63" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(-33.0 13.0) scale(0.7400)"/></svg><span>Server info</span> <small>50 per second</small></th>
+        <th scope="col"><svg class="transit" style="--ms:10.7" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(-11.0 4.0) scale(1.2745)"/></svg><span>Mixed requests</span> <small>75 per second</small></th>
+        <th scope="col"><svg class="transit" style="--ms:15.3" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(12.0 -5.0) scale(1.4632)"/></svg><span>64 KiB database item</span> <small>10 per second</small></th>
+        <th scope="col"><svg class="transit" style="--ms:26.8" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(20 -8) scale(1.5872)"/></svg><span>Print history</span> <small>10 per second</small></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr class="group"><th scope="rowgroup" colspan="5">CPU time per request, ms</th></tr>
+      <tr><th scope="row">phobos</th><td>0.50</td><td>2.08</td><td>3.92</td><td>8.08</td></tr>
+      <tr><th scope="row">Moonraker</th><td>7.63</td><td>10.7</td><td>15.3</td><td>26.8</td></tr>
+    </tbody>
+    <tbody>
+      <tr class="group"><th scope="rowgroup" colspan="5">Slowest reply in a hundred (p99), ms</th></tr>
+      <tr><th scope="row">phobos</th><td>15.1</td><td>19.7</td><td>23.5</td><td>26.2</td></tr>
+      <tr><th scope="row">Moonraker</th><td>32.8</td><td>52.1</td><td>29.1</td><td>41.3</td></tr>
+    </tbody>
+  </table>
+  <div class="loss">
+    <svg class="eclipse" style="--ms:1.00" viewBox="-100 -100 200 200" aria-hidden="true"><circle r="100"/><use href="#moon" transform="translate(0.0 0.0) scale(2.9337)"/></svg>
+    <div>
+      <h3>One result goes the other way</h3>
+      <p>Reading a large Klipper configuration on a PC cost phobos 1.03 ms of CPU and Moonraker 1.00. Here the moon covers the disc. It is drawn larger than the four above.</p>
+      <p>All of these are figures for v0.2.3. Newer releases were not measured this way. <a href="https://github.com/maci0/phobos/blob/main/docs/PERFORMANCE.md">Every workload and its spread</a></p>
+    </div>
+  </div>
+</section>
+
+<section class="limits" aria-labelledby="before">
+  <h2 id="before">Before you switch</h2>
+  <div class="proven">
+    <p>The lit part shows how far each one is proven.</p>
+    <dl>
+      <div><dt><svg viewBox="-45 -45 90 90" aria-hidden="true"><use href="#moon"/><use href="#moon" class="lit"/></svg><span>Adventurer 5M and 5M Pro, <span class="nb">Forge-X</span></span></dt><dd>In production on one real Adventurer 5M.</dd></div>
+      <div><dt><svg viewBox="-45 -45 90 90" aria-hidden="true"><use href="#moon"/></svg><span>Adventurer 5M and 5M Pro, <span class="nb">Z-Mod</span></span></dt><dd>A read-only trial beside Moonraker. Nobody has run it on <span class="nb">Z-Mod</span> yet.</dd></div>
+      <div><dt><svg viewBox="-45 -45 90 90" aria-hidden="true"><use href="#moon"/><use href="#moon" class="lit" clip-path="url(#some)"/></svg><span>Other Klipper hosts</span></dt><dd>Seven static Linux builds, from ARMv6 to <span class="nb">x86-64</span>. Check your CPU and firmware first.</dd></div>
+      <div><dt><svg viewBox="-45 -45 90 90" aria-hidden="true"><use href="#moon"/></svg><span>AD5X, <span class="nb">Z-Mod</span></span></dt><dd>An experimental MIPS build. It has never run on the printer.</dd></div>
+    </dl>
+  </div>
+  <div class="without">
+    <h3>What it leaves out</h3>
+    <p>Three things are out of scope: the whole of Jinja2, the template language that <code>moonraker.conf</code> can use, logins checked by an LDAP directory server, and messages sent through Apprise, a notification library. Moonraker plugins written in Python cannot load. A request to reboot or shut down the host is answered <code>ok</code> and does nothing. Releases up to v0.13.2 do not take over Moonraker’s user accounts or its API key.</p>
+    <p>All 125 endpoints, 130 methods and 27 notifications of the Moonraker version it follows are registered. Some of them behave differently. <a href="api.html">The API browser</a> lists the known differences for each call.</p>
+  </div>
+  <p class="go"><a class="button" href="install.html">Choose your build</a></p>
+</section>
+
+<div class="close" aria-hidden="true">
+  <svg class="mark" viewBox="0 -88 1270 376" aria-hidden="true"><g class="letters"><path d="M0 100A100 100 0 1 1 62 192.5V288H0Z"/><path d="M219 -88H281V7.5A100 100 0 0 1 419 100V197H360.1V162.5C360.1 159.7 360.3 156.8 359.7 154S358.1 148.4 356.4 146.2S352 142.3 349.8 140.7S345.1 137.9 342.7 136.8S337.9 134.9 335.5 134.3S330.7 133.5 328.3 133.1S323.5 132.2 321 132.1S316 132.3 313.7 133S309.1 134.9 306.9 136.1S302.8 138.7 300.9 140.3S297.3 143.7 295.6 145.6S292.3 149.4 290.7 151.6S287.1 156.1 285.9 158.7S283.8 164.4 283.8 167.2V197H219Z"/><path d="M434 100a100 100 0 1 1 200 0a100 100 0 1 1 -200 0Z"/><path d="M653 -88H715V7.5A100 100 0 1 1 653 100Z"/><path d="M862 100a100 100 0 1 1 200 0a100 100 0 1 1 -200 0Z"/><path d="M1254.2 46H1171A15 15 0 0 0 1171 76H1267.1A100 100 0 0 1 1082.3 148H1169A15 15 0 0 0 1169 118H1071.6A100 100 0 0 1 1254.2 46Z"/></g><g class="moons"><use href="#moon" x="75.0" y="111.0"/><use href="#moon" x="526.0" y="104.0"/><use href="#moon" x="762.0" y="96.0"/><use href="#moon" x="987.0" y="89.0"/></g></svg>
+</div>
+</main>
+{{ footer }}
+<svg width="0" height="0" aria-hidden="true" class="shapes"><clipPath id="some"><path d="M-45 -45H-8C8 -20 8 20 -8 45H-45Z"/></clipPath></svg>
+</body>
+</html>

@@ -1,0 +1,788 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install phobos on a Klipper printer</title>
+<meta name="description" content="Pick your printer and get the commands for it: Adventurer 5M with Forge-X or Z-Mod, AD5X, or another Linux host with Klipper.">
+<meta name="theme-color" content="#7db0dc">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Install phobos on a Klipper printer">
+<meta property="og:description" content="Pick your printer and get the commands for it, in order, with your printer’s address filled in.">
+<meta property="og:url" content="https://maci0.github.io/phobos/install.html">
+<link rel="canonical" href="https://maci0.github.io/phobos/install.html">
+{{ head }}
+<link rel="preload" href="fonts/geologica.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/martian-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="install.css">
+<script>document.documentElement.classList.add("js")</script>
+<script type="module" src="install.js"></script>
+</head>
+<body>
+<svg width="0" height="0" hidden aria-hidden="true">
+  <symbol id="moon" viewBox="-100 -100 200 200" overflow="visible">
+    <path transform="translate(-118 -86)" d="M155.1 86.5C155.2 83.9 155.3 81.2 155 78.6S154.5 73.1 153.3 70.8S150.1 66.3 148.2 64.6S143.8 61.6 141.6 60.4S137.2 58 135 57.1S130.4 55.9 128.1 55.4S123.7 54.6 121.4 54.3S116.9 53.5 114.6 53.6S109.9 54.1 107.7 54.8S103.5 56.7 101.5 57.9S97.6 60.4 95.9 61.8S92.5 65 90.9 66.8S87.8 70.3 86.3 72.3S83 76.4 81.7 78.8S79.2 83.8 78.9 86.5S79 92.1 79.9 94.6S82.6 99.5 84.3 101.5S88.2 105.1 90.1 106.8S93.6 110.1 95.5 111.5S99.1 114.6 101.2 115.7S105.5 117.6 107.8 118.1S112.4 118.5 114.7 118.4S119.1 117.9 121.3 117.6S125.6 117 127.8 116.5S132.2 115.5 134.3 114.6S138.1 112.2 139.9 110.7S143 107.5 144.7 105.8S148.5 102.7 150 100.7S153.2 96.5 154.1 94.1S154.9 89.1 155.1 86.5Z"/>
+  </symbol>
+</svg>
+{{ header }}
+<main data-version="{{ version }}">
+
+<section class="pick">
+  <div class="choose">
+    <h1>Install phobos on</h1>
+    <nav aria-label="Your printer">
+      <ul class="choices">
+        <li><a href="#forge-x"><strong>Adventurer 5M with <b>Forge-X</b></strong> <span>5M and 5M Pro. The full installation, in place of Moonraker.</span></a></li>
+        <li><a href="#z-mod"><strong>Adventurer 5M with <b>Z-Mod</b></strong> <span>5M and 5M Pro. A read-only trial beside Moonraker. Nobody has run it on <b>Z-Mod</b> yet.</span></a></li>
+        <li><a href="#ad5x"><strong>AD5X with <b>Z-Mod</b></strong> <span>An experimental build that has never run on the printer.</span></a></li>
+        <li><a href="#other"><strong>Another Klipper host</strong> <span>A Raspberry Pi, a PC or any other board with Linux.</span></a></li>
+      </ul>
+    </nav>
+  </div>
+
+  <svg class="scene" viewBox="0 0 800 700" preserveAspectRatio="xMidYMax meet" aria-hidden="true">
+    <circle class="sunny" cx="400" cy="420" r="350"/>
+    <use href="#moon" x="-76" y="-146" width="700" height="700"/>
+
+    <g class="printer" data-for="forge-x z-mod">
+      <g transform="translate(282 142.6) scale(.32)">
+        <path class="tube" d="M828 480C820 330 880 215 1000 215S1180 330 1180 540"/>
+        <use href="#frame"/>
+      </g>
+    </g>
+
+    <g class="printer" data-for="ad5x">
+      <g transform="translate(236 142.6) scale(.32)">
+        <path class="tube" d="M828 480C840 300 950 170 1110 170S1390 270 1400 390"/>
+        <path d="M1310 440q0-60 60-60h110q26 0 26 26v300h-196z"/>
+        <use href="#spool"/>
+        <use class="second" href="#spool" y="600"/>
+        <use href="#frame"/>
+      </g>
+    </g>
+
+    <g class="printer" data-for="other">
+      <g transform="translate(244 142.6) scale(.32)">
+        <path d="M840 440h40v170h-40z"/>
+        <circle cx="860" cy="430" r="172"/>
+        <circle class="thread second" cx="860" cy="430" r="128"/>
+        <circle cx="860" cy="430" r="62"/>
+        <circle class="sunny" cx="860" cy="430" r="26"/>
+        <path d="M470 600h780v56h-780z"/>
+        <path d="M490 600h56v1040h-56zM1174 600h56v1040h-56z"/>
+        <path d="M430 1010h860v46h-860z"/>
+        <path d="M420 970h120v130h-120zM1200 970h100v130h-100z"/>
+        <path d="M730 950h220q20 0 20 20v180l-60 40h-24l-30 44h-32l-30-44h-24l-60-40v-180q0-20 20-20z"/>
+        <circle class="ring" cx="840" cy="1060" r="52"/>
+        <path d="M530 1452h660v26h-660zM620 1478h480v40h-480z"/>
+        <path d="M440 1560h840q24 0 24 24v104h-888v-104q0-24 24-24z"/>
+        <path d="M470 1680h90v62h-90zM1160 1680h90v62h-90z"/>
+        <path class="tube" d="M1300 1640c90 0 110 60 160 60"/>
+        <path d="M1440 1716h270v14h-270zM1455 1730h16v12h-16zM1680 1730h16v12h-16zM1452 1666h58v50h-58zM1520 1666h58v50h-58zM1590 1672h50v44h-50zM1652 1690h44v26h-44z"/>
+      </g>
+    </g>
+
+    <defs>
+      <g id="frame">
+        <path fill-rule="evenodd" d="M305 547q0-30 30-30h1007q30 0 30 30v1130q0 48-48 48h-971q-48 0-48-48zM410 620v992h860v-992z"/>
+        <path d="M343 1722h70v20h-70zM1265 1722h70v20h-70z"/>
+        <path d="M400 640h880v24h-880zM400 786h880v24h-880zM400 626h62v200h-62zM1212 626h62v200h-62z"/>
+        <path d="M764 826h16v640h-16zM820 826h20v640h-20zM880 826h16v640h-16z"/>
+        <path d="M782 596h118q22 0 22 22v212l-26 34h-40l-14 26h-22l-14-26h-46v-246q0-22 22-22z"/>
+        <circle class="ring" cx="841" cy="700" r="50"/>
+        <path d="M500 1452h646v22h-646zM475 1488h695v70q0 8-8 8h-679q-8 0-8-8z"/>
+        <path d="M410 1560h70v24h-70zM1170 1560h100v24h-100z"/>
+        <rect class="edge" x="862" y="408" width="400" height="220" rx="34"/>
+        <rect class="thread" x="912" y="446" width="300" height="144" rx="8"/>
+        <path class="sunny" d="M1000 560a62 62 0 0 1 124 0z"/>
+        <path class="thread second" d="M912 560h300v22q0 8-8 8h-284q-8 0-8-8z"/>
+      </g>
+      <g id="spool">
+        <path d="M1372 730h60v80h-60zM1640 716h34v108h-34z"/>
+        <rect x="1384" y="475" width="62" height="590" rx="31"/>
+        <rect x="1590" y="475" width="62" height="590" rx="31"/>
+        <rect class="thread" x="1440" y="510" width="156" height="520"/>
+      </g>
+    </defs>
+  </svg>
+
+  <div class="bench">
+    <p class="ask">Choose a printer. Its commands appear here, in order.</p>
+    <p class="plain">All four guides are below, one after another. Put your printer’s address in place of 192.168.0.150 in every command.</p>
+    <form class="reach" novalidate>
+      <label for="address">Your printer’s address on your network</label>
+      <input class="field" id="address" name="address" value="192.168.0.150" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="address-help address-error">
+      <p id="address-help">192.168.0.150 is only an example. Yours is kept in this browser.</p>
+      <p id="address-error" role="alert"></p>
+    </form>
+    <a class="button start" href="#forge-x">Start the guide</a>
+  </div>
+</section>
+
+<aside class="here" aria-label="Where you are" hidden>
+  <div class="transit">
+    <svg viewBox="-100 -100 200 200" overflow="visible" aria-hidden="true">
+      <circle class="sunny" r="100"/>
+      <g class="crossing"><use href="#moon" x="-100" y="-100" width="200" height="200"/></g>
+    </svg>
+    <p class="at"><b>1</b> <span>of 7</span></p>
+  </div>
+  <p class="now" aria-hidden="true"></p>
+  <button type="button" class="more" aria-expanded="false" aria-controls="all-steps">Steps</button>
+  <ol id="all-steps"></ol>
+</aside>
+
+<article class="guide" id="forge-x" aria-labelledby="forge-x-title">
+<div class="work">
+<div class="steps">
+  <header class="intro">
+    <h2 id="forge-x-title">Adventurer 5M with <b>Forge-X</b></h2>
+    <p>phobos takes Moonraker’s place on port 7125 and opens its database, so your files, print history and Fluidd stay as they are.</p>
+    <p data-when="moonraker">Do you log in to Moonraker with a name and password, or does a program use its API key? Releases up to v0.13.2 do not take those over. Create the accounts again after the change, and give the programs the new key.</p>
+    <p>The installation and the start by the boot script have been checked on a real Adventurer 5M. The backup and the way back have not been run there with the commands printed here.</p>
+    <p>You need a computer with a terminal, SSH access to the printer as root, and a printer that has nothing to do.</p>
+    <fieldset class="switch">
+      <legend>What runs on the printer now?</legend>
+      <label><input type="radio" name="from" value="moonraker" checked> Moonraker</label>
+      <label><input type="radio" name="from" value="phobos"> an older phobos</label>
+    </fieldset>
+  </header>
+
+  <h3>On your computer</h3>
+
+  <section class="step" id="forge-x-download">
+    <h4><span>1</span> Download and check</h4>
+    <p>The program is one file, built for the printer’s Cortex-A7 processor. SQLite is inside. The printer needs no Python for it.</p>
+    <fieldset class="switch">
+      <legend>What does your computer run?</legend>
+      <label><input type="radio" name="os-forge-x" value="linux" checked> Linux</label>
+      <label><input type="radio" name="os-forge-x" value="macos"> macOS</label>
+    </fieldset>
+    <figure class="run" data-when="linux">
+      <figcaption>On your computer, Linux</figcaption>
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
+grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -</code></pre>
+    </figure>
+    <figure class="run" data-when="macos">
+      <figcaption>On your computer, macOS</figcaption>
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
+grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -</code></pre>
+    </figure>
+    <p>The last line must end in <samp>OK</samp>. If a command fails, the ones after it do not run. Start this step again then.</p>
+    <p>The checksum comes from the same place as the file. It proves that the download is complete, and no more. With the GitHub CLI you can also check that both files were built from the tagged source:</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>gh attestation verify phobos-v{{ version }}-arm-linux-musleabihf --repo maci0/phobos
+gh attestation verify SHA256SUMS --repo maci0/phobos</code></pre>
+    </figure>
+    <label class="done"><input type="checkbox"> Step 1 is done</label>
+  </section>
+
+  <section class="step" id="forge-x-copy">
+    <h4><span>2</span> Copy it to the printer</h4>
+    <p>Stay in the folder with the checked file. The copy goes to <code>/data</code>, which survives a restart. Its name carries the version, so an older phobos is not overwritten.</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>cat phobos-v{{ version }}-arm-linux-musleabihf | ssh root@<span class="host">192.168.0.150</span> \
+  'test ! -e /data/phobos-v{{ version }} &amp;&amp; cat &gt; /data/phobos-v{{ version }}.new &amp;&amp; chmod 755 /data/phobos-v{{ version }}.new &amp;&amp; mv /data/phobos-v{{ version }}.new /data/phobos-v{{ version }}'</code></pre>
+    </figure>
+    <p>It prints nothing. If the printer already has this version, the command changes nothing and ends without a message.</p>
+    <p data-when="phobos">Did you install the release ZIP in <code>/data/phobos</code>? Then skip this step and use <code>/data/phobos/phobos</code> as the program in the commands below.</p>
+    <label class="done"><input type="checkbox"> Step 2 is done</label>
+  </section>
+
+  <h3>On the printer</h3>
+  <div class="login">
+    <p>Log in and stay logged in. From here on, the commands run on the printer.</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>ssh root@<span class="host">192.168.0.150</span></code></pre>
+    </figure>
+  </div>
+
+  <section class="step" id="forge-x-stop">
+    <h4><span>3</span> Stop the old server</h4>
+    <div class="guard" data-when="moonraker">
+      <div class="stop">
+        <p>Not while it prints, calibrates or heats.</p>
+        <p>Wait until both heater targets are zero. Do not use <span class="name">Forge-X’s</span> own <code>.root/forge-x restart</code> here: it restarts the whole printer.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the printer</figcaption>
+<pre><code>chroot /data/.mod/.forge-x /opt/config/mod/.root/S65moonraker stop</code></pre>
+      </figure>
+    </div>
+    <div class="guard" data-when="phobos">
+      <div class="stop">
+        <p>Not while it prints, calibrates or heats.</p>
+        <p>Wait until both heater targets are zero. Do not use <span class="name">Forge-X’s</span> own <code>.root/forge-x restart</code> here: it restarts the whole printer.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the printer</figcaption>
+<pre><code>chroot /data/.mod/.forge-x /etc/init.d/S90phobos stop</code></pre>
+      </figure>
+    </div>
+    <p data-when="phobos">The command returns before phobos has ended, so wait ten seconds. If you started phobos by hand, press Ctrl+C in its terminal instead. If it runs without a terminal, <code>ps | grep '[p]hobos'</code> shows its number, and <code>kill</code> with that number ends it.</p>
+    <p>Then open this address in a browser. It must no longer answer.</p>
+    <figure class="run address">
+      <figcaption>In a browser</figcaption>
+<pre><code>http://<span class="host">192.168.0.150</span>:7125/server/info</code></pre>
+    </figure>
+    <label class="done"><input type="checkbox"> Step 3 is done</label>
+  </section>
+
+  <section class="step" id="forge-x-backup">
+    <h4><span>4</span> Back up the database</h4>
+    <p>The database holds your print history, users and settings. Its <code>-wal</code> and <code>-shm</code> files belong to it, so all of them are copied<span data-when="phobos">, and the boot script with them</span>.</p>
+    <div class="guard">
+      <div class="stop">
+        <p>Only while no server is running.</p>
+        <p>A copy of a database in use can be broken. The copy can contain passwords and keys, so only root may open the folder. Keep it that way.</p>
+      </div>
+      <figure class="run printer-side" data-when="moonraker">
+        <figcaption>On the printer</figcaption>
+<pre><code>mkdir -m 700 /data/phobos-backup-v{{ version }} &amp;&amp;
+chroot /data/.mod/.forge-x /bin/sh -c 'cp -p /root/printer_data/database/moonraker-sql.db* \
+  /root/printer_data/config/moonraker.conf /data/phobos-backup-v{{ version }}/' &amp;&amp;
+ls -l /data/phobos-backup-v{{ version }}</code></pre>
+      </figure>
+      <figure class="run printer-side" data-when="phobos">
+        <figcaption>On the printer</figcaption>
+<pre><code>mkdir -m 700 /data/phobos-backup-v{{ version }} &amp;&amp;
+chroot /data/.mod/.forge-x /bin/sh -c 'cp -p /root/printer_data/database/moonraker-sql.db* \
+  /root/printer_data/config/moonraker.conf /etc/init.d/S90phobos /data/phobos-backup-v{{ version }}/' &amp;&amp;
+ls -l /data/phobos-backup-v{{ version }}</code></pre>
+      </figure>
+    </div>
+    <p>The list at the end must show <code>moonraker-sql.db</code> with its size. If the folder is already there, nothing is copied.</p>
+    <label class="done"><input type="checkbox"> Step 4 is done</label>
+  </section>
+
+  <section class="step" id="forge-x-run">
+    <h4><span>5</span> Run it once by hand</h4>
+    <p>phobos reads the <code>moonraker.conf</code> you have and uses the address and port in it. Leave <code>file_system_observer: none</code> in its <code>[file_manager]</code> section, because the printer’s kernel has no inotify, and leave the authorization settings as they are.</p>
+    <p data-when="phobos">From v0.11.0 or older, read the <a href="https://github.com/maci0/phobos/blob/main/docs/releases/v0.12.0.md#upgrade-notes">upgrade notes</a> first. From v0.10.0 or older, power devices report <samp>error</samp> until you <a href="https://github.com/maci0/phobos/blob/main/docs/POWER_BUTTONS.md">turn them on</a> one by one.</p>
+    <div class="guard">
+      <div class="stop">
+        <p>One database, one server.</p>
+        <p>Never let two of them run on the same database, be it Moonraker or phobos.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the printer</figcaption>
+<pre><code>chroot /data/.mod/.forge-x /data/phobos-v{{ version }} \
+  --compat forge-x -d /root/printer_data</code></pre>
+      </figure>
+    </div>
+    <p>Leave this terminal open, phobos writes its log here. If it exits with <samp>AddressInUse</samp>, another server still listens on the port. Go back to step 3.</p>
+    <label class="done"><input type="checkbox"> Step 5 is done</label>
+  </section>
+
+  <section class="step" id="forge-x-check">
+    <h4><span>6</span> Check it</h4>
+    <figure class="run address">
+      <figcaption>In a browser</figcaption>
+<pre><code>http://<span class="host">192.168.0.150</span>:7125/server/info</code></pre>
+    </figure>
+    <dl class="want">
+      <div><dt><code>klippy_state</code></dt><dd>is <samp>ready</samp></dd></div>
+      <div><dt><code>failed_components</code></dt><dd>is empty</dd></div>
+      <div><dt><code>warnings</code></dt><dd>is empty</dd></div>
+    </dl>
+    <p>Then open Fluidd the way you always do. Look at the temperatures, the files and the console.</p>
+    <label class="done"><input type="checkbox"> Step 6 is done</label>
+  </section>
+
+  <section class="step" id="forge-x-boot">
+    <h4><span>7</span> Start it with the printer</h4>
+    <p>End the copy that you started by hand: press Ctrl+C in its terminal and wait for the prompt. Then write the boot script. <span class="name">Forge-X</span> runs it at every start.</p>
+    <p data-when="phobos">This replaces the old boot script. Step 4 saved it.</p>
+    <div class="guard">
+      <div class="stop">
+        <p>First turn on <q>Disable Moonraker</q> in the <span class="name">Forge-X</span> settings.</p>
+        <p>Without it, Moonraker starts with the printer too and both open the same database. The setting takes effect at the next restart of the printer.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the printer</figcaption>
+<pre><code>mkdir -p /data/.mod/.forge-x/etc/init.d
+cat &gt; /data/.mod/.forge-x/etc/init.d/S90phobos &lt;&lt;'EOF'
+#!/bin/sh
+PID_FILE=/run/phobos.pid
+DAEMON=/data/phobos-v{{ version }}
+
+case "$1" in
+  start)
+    /usr/sbin/start-stop-daemon -S -o -b -m -p "$PID_FILE" -x "$DAEMON" \
+      -O /data/logFiles/phobos.log -- --compat forge-x -d /root/printer_data
+    ;;
+  stop)
+    /usr/sbin/start-stop-daemon -K -o -p "$PID_FILE" -x "$DAEMON" || exit 1
+    rm -f "$PID_FILE"
+    ;;
+  *) exit 1 ;;
+esac
+EOF</code></pre>
+      </figure>
+    </div>
+    <p>Make it executable and start phobos with it:</p>
+    <figure class="run printer-side">
+      <figcaption>On the printer</figcaption>
+<pre><code>chmod 755 /data/.mod/.forge-x/etc/init.d/S90phobos
+chroot /data/.mod/.forge-x /etc/init.d/S90phobos start</code></pre>
+    </figure>
+    <p>Look at the address of step 6 once more. The log is now in <code>/data/logFiles/phobos.log</code>. The script names the version, so its <code>DAEMON</code> line changes with every upgrade.</p>
+    <label class="done"><input type="checkbox"> Step 7 is done</label>
+  </section>
+</div>
+</div>
+
+<section class="back" aria-labelledby="forge-x-back">
+  <h3 id="forge-x-back">The way back</h3>
+  <div class="columns">
+    <div>
+      <h4 data-when="moonraker">To Moonraker</h4>
+      <h4 data-when="phobos">To the older phobos</h4>
+      <p>Wait for the end of the print, as in step 3. Then stop phobos<span data-when="moonraker"> and take its boot script away</span><span data-when="phobos"> and put the old boot script back</span>. If you started it by hand, press Ctrl+C in its terminal first.</p>
+      <figure class="run printer-side" data-when="moonraker">
+        <figcaption>On the printer</figcaption>
+<pre><code>chroot /data/.mod/.forge-x /etc/init.d/S90phobos stop
+mv /data/.mod/.forge-x/etc/init.d/S90phobos \
+  /data/phobos-backup-v{{ version }}/</code></pre>
+      </figure>
+      <p data-when="moonraker">Turn off <q>Disable Moonraker</q> in the <span class="name">Forge-X</span> settings and restart the printer.</p>
+      <figure class="run printer-side" data-when="phobos">
+        <figcaption>On the printer</figcaption>
+<pre><code>chroot /data/.mod/.forge-x /etc/init.d/S90phobos stop
+cp -p /data/phobos-backup-v{{ version }}/S90phobos \
+  /data/.mod/.forge-x/etc/init.d/</code></pre>
+      </figure>
+      <p data-when="phobos">Wait ten seconds and see that the address of step 3 no longer answers. Then start the older version:</p>
+      <figure class="run printer-side" data-when="phobos">
+        <figcaption>On the printer</figcaption>
+<pre><code>chroot /data/.mod/.forge-x /etc/init.d/S90phobos start</code></pre>
+      </figure>
+      <p data-when="moonraker">Moonraker does not see print jobs or accounts that phobos created. They stay in the database, and Moonraker lets every client it accepts read them, password hashes included. If you go back for good, delete them first. <a href="https://github.com/maci0/phobos/blob/main/docs/BACKUP_RESTORE.md#databases-written-by-moonraker">Databases written by Moonraker</a> names both places.</p>
+    </div>
+    <div>
+      <h4>With the old database</h4>
+      <p>You only need this if the database itself is damaged. Everything written since the backup is lost.</p>
+      <div class="stop">
+        <p>Stop both servers first.</p>
+        <p>Save the current files before you overwrite them. Restore <code>moonraker-sql.db</code> together with the <code>-wal</code> and <code>-shm</code> files of the same backup. A database with the <code>-wal</code> file of another one can be corrupted.</p>
+      </div>
+      <p>The whole procedure is in <a href="https://github.com/maci0/phobos/blob/main/docs/BACKUP_RESTORE.md">Backup and restore</a>.</p>
+    </div>
+  </div>
+</section>
+</article>
+
+<article class="guide" id="z-mod" aria-labelledby="z-mod-title">
+<div class="work">
+<div class="steps">
+  <header class="intro">
+    <h2 id="z-mod-title">Adventurer 5M with <b>Z-Mod</b></h2>
+    <p>This is a trial. phobos runs beside Moonraker on port 7126, answers only on the printer itself and keeps its own empty database. The commands were worked out from <span class="name">Z-Mod</span> 1.7.4 and have never run on a printer with <span class="name">Z-Mod</span>.</p>
+    <p>phobos cannot take Moonraker’s place here yet. <span class="name">Z-Mod</span> picks one of two print macros by its screen mode, and phobos picks differently. <span class="name">Z-Mod’s</span> plugin, timelapse, updates and services are not checked either.</p>
+    <div class="stop">
+      <p>Leave these alone.</p>
+      <ul>
+        <li><span class="name">Z-Mod’s</span> Moonraker. It keeps running on port 7125.</li>
+        <li><code>/root/printer_data</code> and the live database in it. Never point the trial at them.</li>
+        <li>The printer. Do not print, move, heat, update or switch power through the trial.</li>
+        <li>The boot service. The <span class="name">Forge-X</span> script does not fit <span class="name">Z-Mod</span>.</li>
+      </ul>
+    </div>
+  </header>
+
+  <h3>On your computer</h3>
+
+  <section class="step" id="z-mod-download">
+    <h4><span>1</span> Download and check</h4>
+    <p>The program is one file, built for the printer’s Cortex-A7 processor. SQLite is inside. The printer needs no Python for it.</p>
+    <fieldset class="switch">
+      <legend>What does your computer run?</legend>
+      <label><input type="radio" name="os-z-mod" value="linux" checked> Linux</label>
+      <label><input type="radio" name="os-z-mod" value="macos"> macOS</label>
+    </fieldset>
+    <figure class="run" data-when="linux">
+      <figcaption>On your computer, Linux</figcaption>
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
+grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | sha256sum --check -</code></pre>
+    </figure>
+    <figure class="run" data-when="macos">
+      <figcaption>On your computer, macOS</figcaption>
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/phobos-v{{ version }}-arm-linux-musleabihf &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
+grep '  phobos-v{{ version }}-arm-linux-musleabihf$' SHA256SUMS | shasum -a 256 --check -</code></pre>
+    </figure>
+    <p>The last line must end in <samp>OK</samp>. If a command fails, the ones after it do not run. Start this step again then.</p>
+    <p>The checksum comes from the same place as the file. It proves that the download is complete, and no more. With the GitHub CLI you can also check that both files were built from the tagged source:</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>gh attestation verify phobos-v{{ version }}-arm-linux-musleabihf --repo maci0/phobos
+gh attestation verify SHA256SUMS --repo maci0/phobos</code></pre>
+    </figure>
+    <label class="done"><input type="checkbox"> Step 1 is done</label>
+  </section>
+
+  <section class="step" id="z-mod-copy">
+    <h4><span>2</span> Copy it to a new folder</h4>
+    <p>Stay in the folder with the checked file. The trial needs some free space on the printer’s storage, so look at that first. The command stops if the printer is not an ARMv7 machine with <span class="name">Z-Mod</span>, or if an earlier trial is still there.</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>cat phobos-v{{ version }}-arm-linux-musleabihf | ssh root@<span class="host">192.168.0.150</span> '
+  set -eu
+  case "$(uname -m)" in armv7l) ;; *) echo "AD5M ARMv7 required" &gt;&amp;2; exit 1 ;; esac
+  trial=/data/.mod/.zmod/root/phobos-trial-v{{ version }}
+  test -x /data/.mod/.zmod/bin/sh
+  test ! -e "$trial"
+  mkdir -m 700 "$trial"
+  cat &gt; "$trial/phobos"
+  chmod 700 "$trial/phobos"
+'</code></pre>
+    </figure>
+    <label class="done"><input type="checkbox"> Step 2 is done</label>
+  </section>
+
+  <h3>On the printer</h3>
+  <div class="login">
+    <p>Log in and stay logged in.</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>ssh root@<span class="host">192.168.0.150</span></code></pre>
+    </figure>
+  </div>
+
+  <section class="step" id="z-mod-run">
+    <h4><span>3</span> Start the trial</h4>
+    <p>This writes a small configuration into the trial folder and starts phobos in the foreground. Only programs on the printer itself can reach it.</p>
+    <div class="guard">
+      <div class="stop">
+        <p>Not while it prints, calibrates or heats.</p>
+        <p>Wait until both heater targets are zero. Leave Moonraker running.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the printer</figcaption>
+<pre><code>zmod_root=/data/.mod/.zmod
+trial=/root/phobos-trial-v{{ version }}
+cat &gt; "$zmod_root$trial/probe.cfg" &lt;&lt;'CFG'
+[server]
+host: 127.0.0.1
+port: 7126
+klippy_uds_address: /tmp/uds
+
+[file_manager]
+file_system_observer: none
+
+[authorization]
+trusted_clients: 127.0.0.1
+
+[database]
+path: /root/phobos-trial-v{{ version }}/database/moonraker-sql.db
+CFG
+chroot "$zmod_root" "$trial/phobos" --compat moonraker \
+  -c "$trial/probe.cfg" -d "$trial"</code></pre>
+      </figure>
+    </div>
+    <p>Leave this terminal open. phobos writes its log here.</p>
+    <label class="done"><input type="checkbox"> Step 3 is done</label>
+  </section>
+
+  <h3>Back on your computer</h3>
+
+  <section class="step" id="z-mod-ask">
+    <h4><span>4</span> Ask it two questions</h4>
+    <p>Open a second terminal. Both commands only read. The printer needs <code>wget</code> for them.</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>ssh root@<span class="host">192.168.0.150</span> 'wget -q -T 5 -O - http://127.0.0.1:7126/server/info'
+ssh root@<span class="host">192.168.0.150</span> 'wget -q -T 5 -O - "http://127.0.0.1:7126/printer/objects/query?print_stats=state&amp;extruder=target&amp;heater_bed=target"'</code></pre>
+    </figure>
+    <dl class="want">
+      <div><dt><code>klippy_state</code></dt><dd>is <samp>ready</samp></dd></div>
+      <div><dt><code>failed_components</code></dt><dd>is empty</dd></div>
+      <div><dt><code>warnings</code></dt><dd>is empty</dd></div>
+    </dl>
+    <p>The second answer must match what your normal web interface shows.</p>
+    <label class="done"><input type="checkbox"> Step 4 is done</label>
+  </section>
+
+  <section class="step" id="z-mod-end">
+    <h4><span>5</span> End the trial</h4>
+    <p>Press Ctrl+C in the terminal where phobos runs and wait until it has ended. Then ask again. This time there must be no answer:</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>ssh root@<span class="host">192.168.0.150</span> 'wget -q -T 5 -O - http://127.0.0.1:7126/server/info'</code></pre>
+    </figure>
+    <p>Open your normal web interface and see that Moonraker still works. Now the trial folder can go:</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>ssh root@<span class="host">192.168.0.150</span> 'rm -r /data/.mod/.zmod/root/phobos-trial-v{{ version }}'</code></pre>
+    </figure>
+    <p>There is nothing to restore. The trial did not touch the printer’s configuration or its database.</p>
+    <label class="done"><input type="checkbox"> Step 5 is done</label>
+  </section>
+</div>
+</div>
+</article>
+
+<article class="guide" id="ad5x" aria-labelledby="ad5x-title">
+<div class="work">
+<div class="steps">
+  <header class="intro">
+    <h2 id="ad5x-title">AD5X with <b>Z-Mod</b></h2>
+    <p>There is a build for the AD5X, and it has never run on one. This guide ends with a checked file on your computer, because nothing beyond that has been tried.</p>
+    <div class="stop">
+      <p>Do not put it in Moonraker’s place.</p>
+      <p>Leave the printer’s Moonraker, its boot service and its live database as they are until a separate trial on a real AD5X has passed.</p>
+      <p>Nothing from the Adventurer 5M guides fits. The AD5X has a MIPS processor, so ARM files cannot run, and its <span class="name">Z-Mod</span> lives in <code>/usr/data/.mod/.zmod</code>.</p>
+    </div>
+  </header>
+
+  <h3>On your computer</h3>
+
+  <section class="step" id="ad5x-source">
+    <h4><span>1</span> Get the source</h4>
+    <p>You need Zig 0.17.1, Bash and GNU <code>readelf</code>, which is part of binutils.</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>git clone --branch v{{ version }} https://github.com/maci0/phobos
+cd phobos</code></pre>
+    </figure>
+    <label class="done"><input type="checkbox"> Step 1 is done</label>
+  </section>
+
+  <section class="step" id="ad5x-build">
+    <h4><span>2</span> Build and check</h4>
+    <p>The first command builds the file. The second reads it again and checks its byte order, instruction set, floating point, static linking and checksum. Neither runs it.</p>
+    <figure class="run">
+      <figcaption>On your computer</figcaption>
+<pre><code>scripts/build-release.sh --output .scratch/ad5x-build ad5x-mipsel
+scripts/build-release.sh --verify-only --output .scratch/ad5x-build ad5x-mipsel</code></pre>
+    </figure>
+    <p>The result is <code>.scratch/ad5x-build/phobos-v{{ version }}-mipsel-linux-musleabihf</code>. The <a href="https://github.com/maci0/phobos/releases/tag/v{{ version }}">release</a> has a file of the same name, if you would rather not build.</p>
+    <label class="done"><input type="checkbox"> Step 2 is done</label>
+  </section>
+
+  <section class="state">
+    <h3>What is known</h3>
+    <dl class="want short">
+      <div><dt>Known</dt><dd>The file asks for little-endian MIPS32r5, o32 hard float, 64-bit FPU registers and NaN2008. The programs in <span class="name">Z-Mod</span> 1.7.4 for the AD5X ask for the same.</dd></div>
+      <div><dt>Not known</dt><dd>Whether it starts on the printer and its kernel.</dd></div>
+      <div><dt>Not done</dt><dd><span class="name">Z-Mod’s</span> print macros, plugin, timelapse, updates and services.</dd></div>
+    </dl>
+    <p>More about the build is in the <a href="https://github.com/maci0/phobos/blob/main/docs/BUILDS.md#ad5x-mips">build guide</a>.</p>
+  </section>
+</div>
+</div>
+</article>
+
+<article class="guide" id="other" data-build="aarch64" aria-labelledby="other-title">
+<div class="work">
+<div class="steps">
+  <header class="intro">
+    <h2 id="other-title">Another Klipper host</h2>
+    <p>phobos is one static file. It brings its own libraries, so the processor and the Linux kernel decide which of the eight builds fits. Log in to the machine that runs Klipper and do everything there.</p>
+    <p>phobos opens Moonraker’s database, so your files and print history stay as they are. Accounts and the API key do not carry over: releases up to v0.13.2 do not read them. If you use them, create the accounts again after the change, and give your programs the new key.</p>
+    <div class="stop">
+      <p>Nobody has tested this on your board.</p>
+      <ul>
+        <li>The full tests run on x86-64 and 64-bit ARM machines. The 32-bit ARM builds have run on one Cortex-A7 printer, and never on ARMv6 hardware.</li>
+        <li>No minimum kernel version is certified.</li>
+        <li>There is no boot service for other hosts. This guide ends with a run by hand.</li>
+        <li>Moonraker components written in Python do not load.</li>
+      </ul>
+    </div>
+  </header>
+
+  <h3>On the Klipper host</h3>
+
+  <section class="step" id="other-cpu">
+    <h4><span>1</span> Find the right file</h4>
+    <p>Ask the machine what it is:</p>
+    <figure class="run printer-side">
+      <figcaption>On the Klipper host</figcaption>
+<pre><code>uname -m
+cat /proc/cpuinfo</code></pre>
+    </figure>
+    <div class="helper">
+      <div>
+        <label for="cpu">Paste both answers here</label>
+        <textarea id="cpu" rows="5" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="cpu-help"></textarea>
+        <p id="cpu-help">It is read in this page and sent nowhere.</p>
+      </div>
+      <div>
+        <label for="board">Or pick the board</label>
+        <select id="board">
+          <option value="">No board chosen</option>
+          <option value="aarch64">Raspberry Pi 4 or 5</option>
+          <option value="aarch64">Raspberry Pi 3, Zero 2 W or later Pi 2, 64-bit kernel</option>
+          <option value="armv7-hardfp">Raspberry Pi 3, Zero 2 W or later Pi 2, 32-bit kernel</option>
+          <option value="cortex-a7-hardfp">Early Raspberry Pi 2</option>
+          <option value="armv6-hardfp">Raspberry Pi 1, Zero or Zero W</option>
+          <option value="aarch64">BIGTREETECH CB1</option>
+          <option value="x86_64">PC or other x86-64 computer</option>
+        </select>
+      </div>
+      <div class="answer" role="status">
+        <code class="found">phobos-v{{ version }}-aarch64-linux-musl</code>
+        <p class="why">Nothing chosen yet. The commands below use the file for 64-bit ARM, which fits a Raspberry Pi 3, 4 or 5 with a 64-bit kernel.</p>
+      </div>
+    </div>
+    <p class="plain">The commands below use the file for 64-bit ARM. Look up yours in the list and put its name in their place.</p>
+    <details class="builds">
+      <summary>All eight files</summary>
+      <table>
+        <thead><tr><th scope="col">File</th><th scope="col"><code>uname -m</code></th><th scope="col">Needs at least</th></tr></thead>
+        <tbody>
+          <tr data-build="aarch64"><th scope="row"><code>phobos-v{{ version }}-aarch64-linux-musl</code></th><td><code>aarch64</code></td><td>A 64-bit ARM processor with floating point and Advanced SIMD, and a 64-bit kernel.</td></tr>
+          <tr data-build="x86_64"><th scope="row"><code>phobos-v{{ version }}-x86_64-linux-musl</code></th><td><code>x86_64</code></td><td>Any x86-64 processor.</td></tr>
+          <tr data-build="cortex-a7-hardfp"><th scope="row"><code>phobos-v{{ version }}-arm-linux-musleabihf</code></th><td><code>armv7l</code></td><td>A Cortex-A7 with NEON and VFPv4. This is the file for the Adventurer 5M.</td></tr>
+          <tr data-build="armv7-hardfp"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabihf</code></th><td><code>armv7l</code></td><td>ARMv7-A with a VFPv3-D16 floating-point unit. NEON is not needed.</td></tr>
+          <tr data-build="armv7-soft"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabi-soft</code></th><td><code>armv7l</code></td><td>ARMv7-A. No floating-point unit is needed.</td></tr>
+          <tr data-build="armv7-softfp-c"><th scope="row"><code>phobos-v{{ version }}-armv7-linux-musleabi-softfp-c</code></th><td><code>armv7l</code></td><td>ARMv7-A with VFPv3-D32. Only the parts in C use the floating-point unit. It is not claimed to be faster.</td></tr>
+          <tr data-build="armv6-hardfp"><th scope="row"><code>phobos-v{{ version }}-armv6-linux-musleabihf</code></th><td><code>armv6l</code></td><td>ARMv6 like the ARM1176JZF-S, with VFPv2.</td></tr>
+          <tr data-build="ad5x-mipsel"><th scope="row"><code>phobos-v{{ version }}-mipsel-linux-musleabihf</code></th><td><code>mips</code></td><td>The FlashForge AD5X and nothing else. It has its <a href="#ad5x">own guide</a>.</td></tr>
+        </tbody>
+      </table>
+    </details>
+    <label class="done"><input type="checkbox"> Step 1 is done</label>
+  </section>
+
+  <section class="step" id="other-download">
+    <h4><span>2</span> Download and check</h4>
+    <figure class="run printer-side">
+      <figcaption>On the Klipper host</figcaption>
+<pre><code>mkdir -p ~/phobos-v{{ version }} &amp;&amp;
+cd ~/phobos-v{{ version }} &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/<span class="file">phobos-v{{ version }}-aarch64-linux-musl</span> &amp;&amp;
+curl -fLO https://github.com/maci0/phobos/releases/download/v{{ version }}/SHA256SUMS &amp;&amp;
+grep '  <span class="file">phobos-v{{ version }}-aarch64-linux-musl</span>$' SHA256SUMS | sha256sum --check -</code></pre>
+    </figure>
+    <p>The last line must end in <samp>OK</samp>. If a command fails, the ones after it do not run. Start this step again then.</p>
+    <label class="done"><input type="checkbox"> Step 2 is done</label>
+  </section>
+
+  <section class="step" id="other-start">
+    <h4><span>3</span> See whether it starts</h4>
+    <p>Stay in the folder of step 2, <code>~/phobos-v{{ version }}</code>. This prints the version and ends. It opens no database and no port.</p>
+    <figure class="run printer-side">
+      <figcaption>On the Klipper host</figcaption>
+<pre><code>chmod 755 <span class="file">phobos-v{{ version }}-aarch64-linux-musl</span>
+./<span class="file">phobos-v{{ version }}-aarch64-linux-musl</span> --version</code></pre>
+    </figure>
+    <p>An error such as <samp>Exec format error</samp> or <samp>Illegal instruction</samp> means that the file does not fit the processor.</p>
+    <label class="done"><input type="checkbox"> Step 3 is done</label>
+  </section>
+
+  <section class="step" id="other-stop">
+    <h4><span>4</span> Stop Moonraker</h4>
+    <p>Moonraker’s own installer sets it up as the systemd service <code>moonraker</code>. If yours starts in another way, stop it that way.</p>
+    <div class="guard">
+      <div class="stop">
+        <p>Not while it prints, calibrates or heats.</p>
+        <p>Wait until all heater targets are zero.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the Klipper host</figcaption>
+<pre><code>sudo systemctl stop moonraker</code></pre>
+      </figure>
+    </div>
+    <label class="done"><input type="checkbox"> Step 4 is done</label>
+  </section>
+
+  <section class="step" id="other-backup">
+    <h4><span>5</span> Back up the database</h4>
+    <p>These commands expect Moonraker’s usual data folder, <code>~/printer_data</code>. If yours has another name, change it here and in the next step.</p>
+    <div class="guard">
+      <div class="stop">
+        <p>Only while no server is running.</p>
+        <p>A copy of a database in use can be broken. The copy can contain passwords and keys, so only you may open the folder. Keep it that way.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the Klipper host</figcaption>
+<pre><code>mkdir -m 700 ~/phobos-backup-v{{ version }} &amp;&amp;
+cp -p ~/printer_data/database/moonraker-sql.db* \
+  ~/printer_data/config/moonraker.conf ~/phobos-backup-v{{ version }}/ &amp;&amp;
+ls -l ~/phobos-backup-v{{ version }}</code></pre>
+      </figure>
+    </div>
+    <p>The list at the end must show <code>moonraker-sql.db</code> with its size.</p>
+    <label class="done"><input type="checkbox"> Step 5 is done</label>
+  </section>
+
+  <section class="step" id="other-run">
+    <h4><span>6</span> Run it by hand</h4>
+    <p>phobos reads the <code>moonraker.conf</code> in the data folder. The address, the port and Klipper’s socket come from there.</p>
+    <div class="guard">
+      <div class="stop">
+        <p>One database, one server.</p>
+        <p>Never let Moonraker and phobos run on the same database.</p>
+      </div>
+      <figure class="run printer-side">
+        <figcaption>On the Klipper host</figcaption>
+<pre><code>./<span class="file">phobos-v{{ version }}-aarch64-linux-musl</span> -d ~/printer_data</code></pre>
+      </figure>
+    </div>
+    <p>Leave this terminal open. If phobos exits with <samp>AddressInUse</samp>, another server still listens on the port.</p>
+    <label class="done"><input type="checkbox"> Step 6 is done</label>
+  </section>
+
+  <section class="step" id="other-check">
+    <h4><span>7</span> Check it</h4>
+    <figure class="run address">
+      <figcaption>In a browser</figcaption>
+<pre><code>http://<span class="host">192.168.0.150</span>:7125/server/info</code></pre>
+    </figure>
+    <dl class="want">
+      <div><dt><code>klippy_state</code></dt><dd>is <samp>ready</samp></dd></div>
+      <div><dt><code>failed_components</code></dt><dd>is empty</dd></div>
+      <div><dt><code>warnings</code></dt><dd>is empty</dd></div>
+    </dl>
+    <p>A name in <code>failed_components</code> is a section of your configuration that phobos does not know or could not use. The warnings say which option it was. Then open Fluidd or Mainsail the way you always do.</p>
+    <label class="done"><input type="checkbox"> Step 7 is done</label>
+  </section>
+</div>
+</div>
+
+<section class="back" aria-labelledby="other-back">
+  <h3 id="other-back">The way back</h3>
+  <div class="columns">
+    <div>
+      <h4>To Moonraker</h4>
+      <p>Wait for the end of the print. Press Ctrl+C in the terminal where phobos runs and wait until it has ended. Then start Moonraker again:</p>
+      <figure class="run printer-side">
+        <figcaption>On the Klipper host</figcaption>
+<pre><code>sudo systemctl start moonraker</code></pre>
+      </figure>
+      <p>Moonraker does not see print jobs or accounts that phobos created. They stay in the database, and Moonraker lets every client it accepts read them, password hashes included. If you go back for good, delete them first. <a href="https://github.com/maci0/phobos/blob/main/docs/BACKUP_RESTORE.md#databases-written-by-moonraker">Databases written by Moonraker</a> names both places.</p>
+    </div>
+    <div>
+      <h4>With the old database</h4>
+      <p>You only need this if the database itself is damaged. Everything written since the backup is lost.</p>
+      <div class="stop">
+        <p>Stop both servers first.</p>
+        <p>Save the current files before you overwrite them. Restore <code>moonraker-sql.db</code> together with the <code>-wal</code> and <code>-shm</code> files of the same backup. A database with the <code>-wal</code> file of another one can be corrupted.</p>
+      </div>
+      <p>The whole procedure is in <a href="https://github.com/maci0/phobos/blob/main/docs/BACKUP_RESTORE.md">Backup and restore</a>.</p>
+    </div>
+  </div>
+</section>
+</article>
+
+<p class="said" role="status"></p>
+</main>
+{{ footer }}
+</body>
+</html>

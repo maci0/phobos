@@ -1,0 +1,937 @@
+/* The API browser. Sky: ask. Sun: the list. Night: the call you chose.
+   An open row and its details are one night field. */
+
+body {
+  --mono: 400 0.75rem / 1.5 var(--code);
+  --quiet: color-mix(in srgb, var(--basalt) 66%, var(--sun));
+  --rule: color-mix(in srgb, var(--basalt) 16%, var(--sun));
+  --bar: 5.5rem;
+  --cols: 3.25rem minmax(0, 1fr) minmax(0, 1fr) 8.25rem 7.125rem 7rem;
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 1.9em;
+  padding: 0 0.45em;
+  border: 2px solid;
+  border-radius: 0.4em;
+  text-align: center;
+}
+
+/* The question */
+
+.ask {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  column-gap: 1.25rem;
+  height: var(--bar);
+  padding-inline: var(--edge);
+  background: var(--sky);
+}
+
+.ask form {
+  display: contents;
+}
+
+/* The line that says this is a field. */
+.ask::after {
+  content: "";
+  position: absolute;
+  inset: auto var(--edge) 0.25rem;
+  border-bottom: 2px solid;
+}
+
+.ask:focus-within::after {
+  border-bottom-width: 5px;
+}
+
+.prompt,
+.query {
+  grid-area: 1 / 1;
+  min-width: 0;
+  padding: 0 0 0.5rem;
+  font: 800 clamp(2.25rem, 5vw, 4.25rem) / 1.1 var(--face);
+  letter-spacing: -0.035em;
+  text-indent: -0.03em;
+  white-space: nowrap;
+}
+
+/* The heading is the label, and lies under the empty field like a placeholder. */
+.prompt:has(+ .query:focus) {
+  opacity: 0.6;
+}
+
+.prompt:has(+ .query:not(:placeholder-shown)) {
+  opacity: 0;
+}
+
+.query {
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  background: none;
+  color: inherit;
+  appearance: none;
+}
+
+.query::-webkit-search-cancel-button {
+  display: none;
+}
+
+.count {
+  align-self: end;
+  padding-bottom: 1.125rem;
+  font-weight: 500;
+}
+
+.slash {
+  margin-right: 0.5rem;
+}
+
+.ask:focus-within .slash {
+  visibility: hidden;
+}
+
+/* The heads of the columns are the filters. */
+
+.heads {
+  display: grid;
+  grid-template-columns: var(--cols);
+  align-items: end;
+  column-gap: 0.625rem;
+  padding: 1.25rem var(--edge) 0.875rem;
+  font-size: 0.875rem;
+}
+
+.hint {
+  grid-area: 1 / 1 / 2 / 4;
+  align-self: start;
+  margin-top: -0.75rem;
+  white-space: nowrap;
+}
+
+.pick {
+  position: relative;
+  max-width: none;
+}
+
+.pick,
+.names {
+  grid-row: 1;
+}
+
+.pick::after {
+  content: "";
+  position: absolute;
+  right: 0.15rem;
+  bottom: 0.65rem;
+  width: 0.6rem;
+  height: 0.4rem;
+  background: currentColor;
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+  pointer-events: none;
+}
+
+.wide {
+  grid-column: 1 / 4;
+  justify-self: start;
+}
+
+.pick label {
+  font-weight: 700;
+}
+
+.pick select {
+  display: block;
+  width: 100%;
+  min-height: 1.75rem;
+  padding: 0 1.1rem 0 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+  appearance: none;
+  cursor: pointer;
+}
+
+.pick option {
+  background: var(--sun);
+}
+
+.names,
+.by {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  align-items: end;
+}
+
+.names {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.names button {
+  justify-self: center;
+  padding: 0.375rem 0;
+  border: 0;
+  border-radius: 0.25rem;
+  background: none;
+  color: inherit;
+  font: 500 0.8125rem / 1.25rem var(--face);
+  writing-mode: vertical-rl;
+  rotate: 180deg;
+  cursor: pointer;
+}
+
+.names button:hover {
+  text-decoration: underline;
+}
+
+.names button[aria-pressed="true"] {
+  background: var(--basalt);
+  color: var(--sun);
+}
+
+/* The list */
+
+.calls {
+  min-height: 100dvh;
+  background: var(--sun);
+}
+
+.kind-title {
+  padding: 1.75rem var(--edge) 1rem;
+  font-size: 1.625rem;
+  letter-spacing: -0.02em;
+}
+
+.kind-title small {
+  margin-left: 0.5rem;
+  font: 400 1rem / 1.3 var(--face);
+  letter-spacing: 0;
+}
+
+.call {
+  --among: var(--quiet);
+}
+
+.calls section,
+.call,
+summary {
+  scroll-margin-top: var(--bar);
+}
+
+/* Not for the open one: it would hold the fixed details inside the row. */
+.call:not([open]) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 2.25rem;
+}
+
+.call[open] {
+  --quiet: var(--sun);
+  --rule: color-mix(in srgb, var(--sun) 40%, var(--night));
+  --field: var(--night);
+  --ink: var(--sun);
+  --top: var(--night);
+}
+
+.first {
+  --among: currentColor;
+  --top: var(--rule);
+}
+
+summary {
+  display: grid;
+  grid-template-columns: var(--cols);
+  align-items: center;
+  column-gap: 0.625rem;
+  min-height: 2.25rem;
+  padding: 0.125rem var(--edge);
+  border-top: 1px solid var(--top, transparent);
+  background: var(--field, var(--sun));
+  color: var(--ink, var(--basalt));
+  font-size: 0.875rem;
+  line-height: 1.3;
+  list-style: none;
+  cursor: pointer;
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+summary:focus-visible {
+  outline-offset: -3px;
+}
+
+.call:not([open]):hover {
+  --field: color-mix(in srgb, var(--sky) 30%, var(--sun));
+}
+
+.verb {
+  font: 600 0.6875rem / 1.3 var(--code);
+}
+
+.path,
+.method,
+.name {
+  font: var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.name {
+  grid-column: 1 / 3;
+}
+
+.other {
+  color: var(--quiet);
+  font-style: normal;
+}
+
+.kind {
+  display: none;
+}
+
+#found .kind {
+  display: block;
+}
+
+.component {
+  grid-column: 4;
+  color: var(--among);
+  overflow-wrap: anywhere;
+}
+
+.status {
+  color: var(--tone, inherit);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.by {
+  min-height: 1.25rem;
+  background: radial-gradient(circle, var(--rule) 1.5px, transparent 2px) 0 50% / 20% 1.25rem repeat-x;
+}
+
+.by i {
+  grid-row: 1;
+  background: var(--field, var(--sun));
+  font: 700 0.75rem / 1.25rem var(--code);
+  text-align: center;
+}
+
+.fluidd {
+  grid-column: 1;
+}
+
+.mainsail {
+  grid-column: 2;
+}
+
+.klipperscreen {
+  grid-column: 3;
+}
+
+.guppyscreen {
+  grid-column: 4;
+}
+
+.helixscreen {
+  grid-column: 5;
+}
+
+/* One mark for each kind of difference, always next to its name. */
+
+.mark::before {
+  content: "";
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  margin-right: 0.5em;
+  border: 1.5px solid var(--rim, currentColor);
+  border-radius: 50%;
+  background: var(--fill, none);
+  vertical-align: -0.04em;
+}
+
+.partial {
+  --fill: linear-gradient(90deg, currentColor 50%, transparent 50%);
+}
+
+.missing {
+  --fill: linear-gradient(135deg, transparent 42%, currentColor 42% 58%, transparent 58%);
+}
+
+.unlisted {
+  --rim: transparent;
+  --fill: linear-gradient(transparent 38%, currentColor 38% 62%, transparent 62%) border-box;
+}
+
+.full {
+  --rim: transparent;
+  --tone: var(--quiet);
+}
+
+.full > summary .status {
+  font-weight: 400;
+}
+
+::highlight(found) {
+  background: var(--sky);
+  color: var(--basalt);
+}
+
+.empty {
+  padding: 3rem var(--edge);
+}
+
+.empty p {
+  margin: 1rem 0 1.75rem;
+}
+
+.empty .button:hover {
+  background: var(--night);
+  color: var(--sun);
+}
+
+/* The details */
+
+.more,
+.side {
+  background: var(--night);
+  color: var(--sun);
+  overflow-wrap: anywhere;
+}
+
+.more ::selection,
+.side ::selection {
+  background: var(--sun);
+  color: var(--basalt);
+}
+
+.title {
+  container-type: inline-size;
+  max-width: none;
+  margin-bottom: 2rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.02;
+}
+
+/* --n is the number of letters in the longest line. */
+.title span {
+  display: block;
+  font-size: min(3rem, calc(165cqi / var(--n)));
+}
+
+.verdict {
+  display: flex;
+  align-items: baseline;
+  font-size: 1.125rem;
+}
+
+.verdict::before {
+  flex: none;
+}
+
+.verdict.full::before {
+  display: none;
+}
+
+.verdict + p {
+  margin-top: 0.5rem;
+}
+
+.copy,
+.facts {
+  margin: 1.75rem 0 0;
+}
+
+.copy dt,
+.facts dt {
+  font-weight: 700;
+  font-size: 0.875rem;
+}
+
+.copy div {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  margin-bottom: 0.875rem;
+}
+
+.copy dd {
+  display: contents;
+}
+
+.copy code {
+  grid-column: 1 / 3;
+  font: var(--mono);
+  overflow-wrap: break-word;
+}
+
+.take {
+  grid-area: 1 / 2;
+  padding: 0.25rem 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: 600 0.875rem / 1.25rem var(--face);
+  text-decoration: underline;
+  text-decoration-thickness: 0.09em;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+.take:hover {
+  text-decoration-thickness: 0.18em;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  align-items: baseline;
+  gap: 0.375rem 1.25rem;
+  font-size: 0.9375rem;
+}
+
+.facts dd {
+  margin: 0;
+}
+
+.side {
+  padding: 2.5rem var(--edge);
+}
+
+.lead {
+  font: 700 1.5rem / 1.2 var(--face);
+  letter-spacing: -0.02em;
+}
+
+.legend {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.5rem 1rem;
+  margin: 1.5rem 0;
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
+.legend dt {
+  font-weight: 600;
+}
+
+.legend dd {
+  margin: 0;
+}
+
+.sources {
+  font-size: 0.875rem;
+}
+
+.sources + .sources {
+  margin-top: 0.75rem;
+}
+
+.address {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  place-content: center stretch;
+  align-items: center;
+  column-gap: 1rem;
+  margin-top: 2rem;
+  font-size: 0.875rem;
+}
+
+.address label {
+  font-weight: 700;
+}
+
+.address input {
+  width: 100%;
+  min-width: 0;
+  min-height: 1.75rem;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: var(--mono);
+}
+
+.address input::placeholder {
+  color: inherit;
+  opacity: 0.75;
+}
+
+.refused {
+  grid-column: 1 / 3;
+  font-weight: 600;
+}
+
+.refused:not(:empty) {
+  margin-top: 0.5rem;
+}
+
+/* Wide: the details have their own column. */
+
+@media (min-width: 62rem) {
+  body {
+    --panel: clamp(21rem, 27vw, 34rem);
+    --strip: 3.5rem;
+    --inset: clamp(1.25rem, 2.4vw, 2.75rem);
+    padding-right: var(--panel);
+  }
+
+  body:has(.refused:not(:empty)) {
+    --strip: 7.5rem;
+  }
+
+  .side,
+  .more {
+    position: fixed;
+    top: 0;
+    right: 0;
+    width: var(--panel);
+    padding: 1.875rem var(--inset);
+    overflow-y: auto;
+    scrollbar-color: var(--sun) var(--night);
+  }
+
+  .side {
+    bottom: 0;
+    padding-bottom: calc(var(--strip) + 1rem);
+  }
+
+  .more {
+    z-index: 3;
+    bottom: var(--strip);
+  }
+
+  .address {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    width: var(--panel);
+    height: var(--strip);
+    margin: 0;
+    padding-inline: var(--inset);
+    border-top: 1px solid color-mix(in srgb, var(--sun) 40%, var(--night));
+    background: var(--night);
+  }
+}
+
+@media (min-width: 100rem) {
+  body {
+    --mono: 400 0.8125rem / 1.5 var(--code);
+  }
+}
+
+/* Two lines for each call. */
+
+@media (max-width: 84rem) {
+  body {
+    --cols: 3.25rem minmax(0, 1fr) 8.25rem 7rem;
+  }
+
+  .heads {
+    grid-template-columns: minmax(0, 1fr) 8.25rem 7.125rem 7rem;
+  }
+
+  .hint {
+    grid-column: 1;
+  }
+
+  .wide {
+    grid-column: 1;
+    min-width: 7rem;
+  }
+
+  summary {
+    padding-block: 0.375rem;
+  }
+
+  .verb {
+    grid-area: 1 / 1 / 3;
+    align-self: start;
+    padding-top: 0.125rem;
+  }
+
+  .path {
+    grid-area: 1 / 2;
+  }
+
+  .method {
+    grid-area: 2 / 2;
+    color: var(--quiet);
+  }
+
+  .name {
+    grid-area: 1 / 1 / 2 / 3;
+  }
+
+  .kind {
+    grid-area: 2 / 1 / 3 / 3;
+  }
+
+  .component {
+    grid-area: 1 / 3;
+  }
+
+  .status {
+    grid-area: 2 / 3;
+  }
+
+  .by {
+    grid-area: 1 / 4 / 3;
+    align-self: center;
+  }
+}
+
+/* One column, three lines for each call. */
+
+@media (max-width: 45rem) {
+  body {
+    --bar: 4.25rem;
+    --cols: 3rem minmax(0, 1fr) max-content max-content;
+  }
+
+  .count {
+    padding-bottom: 0.875rem;
+    font-size: 0.9375rem;
+  }
+
+  .heads {
+    grid-template-columns: 2fr 3fr 3fr;
+    gap: 0.25rem 1rem;
+    padding-top: 0.5rem;
+  }
+
+  .wide {
+    min-width: 0;
+    justify-self: stretch;
+  }
+
+  .kind-title small {
+    display: block;
+    margin: 0.375rem 0 0;
+  }
+
+  .call:not([open]) {
+    --top: var(--rule);
+    contain-intrinsic-size: auto 4.5rem;
+  }
+
+  summary {
+    row-gap: 0.125rem;
+    padding-block: 0.625rem;
+  }
+
+  .path,
+  .method {
+    grid-column: 2 / 5;
+  }
+
+  .name,
+  .kind {
+    grid-column: 1 / 5;
+  }
+
+  .component {
+    grid-area: 3 / 2;
+  }
+
+  .name ~ .component {
+    grid-column: 1 / 3;
+  }
+
+  .status {
+    grid-area: 3 / 3;
+  }
+
+  .by {
+    display: flex;
+    grid-area: 3 / 4;
+    justify-content: end;
+    min-width: 2.75rem;
+    background: none;
+  }
+
+  .more {
+    padding: 0.75rem var(--edge) 2rem;
+  }
+
+  .title {
+    display: none;
+  }
+}
+
+/* Here the longest component names do not fit beside the status. */
+
+@media (max-width: 26rem) {
+  .component {
+    grid-area: 3 / 2 / 4 / 5;
+  }
+
+  .name ~ .component {
+    grid-column: 1 / 5;
+  }
+
+  .status {
+    grid-area: 4 / 2;
+  }
+
+  .name ~ .status {
+    grid-column: 1 / 4;
+  }
+
+  .full .status::before {
+    display: none;
+  }
+
+  .by {
+    grid-row: 4;
+  }
+
+  .call:not([open]) {
+    contain-intrinsic-size: auto 5.75rem;
+  }
+}
+
+/* Fingers: the client names lie down, and everything is 44 px high. */
+
+@media (pointer: coarse), (max-width: 45rem) {
+  .hint {
+    grid-area: 1 / 1 / 2 / -1;
+    margin: 0 0 0.5rem;
+    white-space: normal;
+  }
+
+  .pick {
+    grid-row: 2;
+  }
+
+  .pick label {
+    position: absolute;
+    pointer-events: none;
+  }
+
+  .pick select {
+    min-height: 3.25rem;
+    padding-top: 1.25rem;
+    font-size: 1rem;
+  }
+
+  .names {
+    display: flex;
+    flex-wrap: wrap;
+    grid-area: 3 / 1 / 4 / -1;
+    column-gap: 1.125rem;
+  }
+
+  .names button {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    padding: 0.5rem 0;
+    font-size: 0.9375rem;
+    text-decoration: underline;
+    text-underline-offset: 0.25em;
+    writing-mode: initial;
+    rotate: none;
+  }
+
+  .names button[aria-pressed="true"] {
+    padding-inline: 0.5rem;
+  }
+
+  summary {
+    min-height: 2.75rem;
+  }
+
+  .copy div {
+    margin-bottom: 0;
+  }
+
+  .copy code {
+    margin-top: -0.5rem;
+  }
+
+  .take {
+    min-width: 4rem;
+    min-height: 2.75rem;
+    text-align: right;
+  }
+
+  .address input {
+    min-height: 2.75rem;
+  }
+}
+
+@media (hover: none) and (pointer: coarse), (max-width: 45rem) {
+  .slash,
+  .keyboard {
+    display: none;
+  }
+}
+
+/* The system's colours, for what is only a background here. */
+
+@media (forced-colors: active) {
+  .query {
+    forced-color-adjust: none;
+    color: FieldText;
+  }
+
+  .pick::after {
+    forced-color-adjust: none;
+    background: FieldText;
+  }
+
+  .mark::before {
+    forced-color-adjust: none;
+    color: var(--ink, CanvasText);
+  }
+
+  .names button[aria-pressed="true"],
+  .call[open] summary {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .call[open] {
+    --field: Highlight;
+    --ink: HighlightText;
+    --quiet: HighlightText;
+    --rule: HighlightText;
+  }
+
+  .call[open] .verdict::before {
+    color: CanvasText;
+  }
+
+  .by i {
+    background: none;
+  }
+}

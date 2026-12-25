@@ -1,4 +1,4 @@
-phobos — third-party notices
+phobos: third-party notices
 
 This product includes vendored third-party code. The grant for each
 component is recorded here and in the component's own header/README so
@@ -22,6 +22,24 @@ sqlite3.h:
 
 Project license: GPL-3.0-only (see LICENSE). The SQLite dedication is
 compatible with distribution under those terms.
+
+Website and pictures
+--------------------
+None of this is part of the phobos program.
+
+Geologica, copyright 2020 The Geologisk Project Authors
+(https://github.com/monokromskriftforlag/geologisk), and Martian Mono,
+copyright 2021 The Martian Mono Project Authors
+(https://github.com/evilmartians/mono).
+Files: site/fonts/, tools/perf_harness/fonts/ (subsets of the originals).
+License: SIL Open Font License 1.1, in the *-OFL.txt file beside each font.
+
+Shape and surface of the moon Phobos.
+Files: site/moon/ (made by tools/site/moon.py), and the pictures drawn from it.
+Source: Mars Express HRSC digital elevation model and SRC mosaic by the
+Mars Express HRSC team (ESA, DLR, FU Berlin; Willner et al., 2010),
+published by the USGS Astrogeology Science Center.
+License: public domain, with the request to cite the authors.
 
 Build toolchain
 ---------------
