@@ -3650,3 +3650,36 @@ history totals still count the job.
 The owner approved this release. It is a patch version with the five fixes above. The
 [notes](releases/v0.13.2.md) list them. The program differs from the checked build
 `8d82b3a` only in its version.
+
+## 2026-12-25: v0.13.2 installed on the printer, more tests
+
+The owner asked for the installation and for more tests. The printer runs the published
+package. Its checksum and attestation were verified, and the SHA-256 of the installed
+program (`49c312e7…d310`) equals that of the package. Klipper was ready afterwards, no
+component failed, and history, totals, webcams, UI settings and the file list were
+unchanged. The previous program and database are in `/data/phobos/.backup-before-v0.13.2`.
+
+On v0.13.2:
+
+- 888 HTTP requests from three clients and four WebSocket subscriptions in 50 seconds: no
+  error, slowest request 227 ms, longest gap between status updates 1.14 s. Resident
+  memory was 8.9 MB with a peak of 9.5 MB, and the open files went back to 10.
+- `server.restart`: listening again and Klipper ready within the same second in the log.
+- Nine pages of Fluidd and Mainsail loaded. The only failed request was Mainsail's
+  `/img/sidebar-background.svg`, which goes to the web server on port 80, not to phobos.
+
+On the earlier test build `8d82b3a`, which differs only in its version:
+
+- Moonraker from Forge-X ran next to phobos with its own data directory. A WebSocket
+  client of each sent 44 calls and nine G-code commands. Both sent 93 status updates with
+  the same fields and the same console lines, and no value was stale afterwards.
+- Differences: a second `server.connection.identify` is an error in Moonraker and
+  succeeds in phobos, `printer.objects.query` without `objects` likewise, and some error
+  texts are shorter.
+- `kill -9` during writes, three times, about 2,700 writes: every confirmed value was in
+  the database afterwards. phobos was ready again after 0.8 s.
+- Feather's automatic update check ran after a Klipper restart, without an error in its
+  log. Its log also shows an update of Forge-X started from the screen on 2026-12-24,
+  while v0.6.2 was running. An installation from the screen is not tested since.
+- Moonraker's local socket `comms/moonraker.sock` is not implemented. The
+  [API surface](api/API_SURFACE.md) describes it, and nothing said that it is missing.
