@@ -378,6 +378,10 @@ run under Core, ordered with credential changes; network writes happen afterward
 Klippy method frames and parsed results pass the JSON depth bound before they
 can reach handlers or serializers.
 
+Clients of the local socket `comms/moonraker.sock` are sessions of the same kind.
+`src/transport/local_socket.zig` listens through `std.Io.net.UnixAddress` and gives the
+stream to `ws.serveTerminated`.
+
 The frames of a `/websocket` session go through its queue in `src/server/outbox.zig`.
 What the socket does not take at once waits there, and a client that takes nothing for
 five seconds is disconnected. The upgrade response and the frames of a `/klippysocket`

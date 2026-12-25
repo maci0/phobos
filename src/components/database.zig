@@ -276,9 +276,6 @@ fn getItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug
 
 fn namespaceKnown(c: *DbCtx, alloc: std.mem.Allocator, namespace: []const u8) !bool {
     for (c.registered_namespaces) |name| if (std.mem.eql(u8, name, namespace)) return true;
-    if (std.mem.eql(u8, namespace, "history") or std.mem.eql(u8, namespace, "history_totals")) {
-        return true;
-    }
     const names = try c.store.listNamespaces(alloc);
     for (names) |n| {
         if (std.mem.eql(u8, n, namespace)) return true;
@@ -1174,8 +1171,9 @@ test "handleGetItem: missing namespace has its own error" {
     defer mem.deinit();
     var ctx = makeCtx(&mem);
 
-    const params = try mkParams(a, "{\"namespace\":\"parity_no_such\"}");
-    try testing.expectError(error.UnknownDbNamespace, handleGetItem(@ptrCast(&ctx), params, a));
+    // The job history is a table of its own, not a namespace.
+    for ([_][]const u8{ "{\"namespace\":\"parity_no_such\"}", "{\"namespace\":\"history\"}" }) |text|
+        try testing.expectError(error.UnknownDbNamespace, handleGetItem(@ptrCast(&ctx), try mkParams(a, text), a));
 }
 
 test "handleGetItem: empty existing namespace is returned" {

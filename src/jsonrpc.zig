@@ -1450,7 +1450,7 @@ test "a handler's text replaces the general one, for its own error only" {
             if (std.mem.eql(u8, which, "text")) return error_text.fail(error.NotFound, "Webcam {s} not found", .{"front"});
             if (std.mem.eql(u8, which, "status")) return error_text.failWith(error.NotFound, .bad_request, "No valid device named {s}", .{"psu"});
             // Handled inside the handler, so its text must not reach the reply.
-            error_text.fail(error.InvalidParams, "inner", .{}) catch {};
+            std.debug.assert(error_text.fail(error.InvalidParams, "inner", .{}) == error.InvalidParams);
             if (std.mem.eql(u8, which, "handled")) return .null;
             return error.NotFound;
         }

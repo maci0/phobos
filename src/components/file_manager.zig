@@ -1921,7 +1921,8 @@ fn buildMetadata(io: std.Io, gpa: std.mem.Allocator, response_alloc: std.mem.All
     inline for (@typeInfo(gcode_metadata.Metadata).@"struct".field_names) |name| {
         if (@field(parsed.metadata, name)) |value| try obj.put(alloc, name, try metadataValue(alloc, value));
     }
-    try obj.put(alloc, "thumbnails", try thumbnailsJson(io, alloc, resolved, parsed.thumbnails));
+    const thumbs = try thumbnailsJson(io, alloc, resolved, parsed.thumbnails);
+    if (thumbs.array.items.len != 0) try obj.put(alloc, "thumbnails", thumbs);
     var parsing_errors: std.json.Array = .init(alloc);
     for (parsed.errors) |failure| {
         var entry: std.json.ObjectMap = .empty;
@@ -2154,7 +2155,7 @@ pub fn handleThumbnails(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
         error.MetadataNotAvailable => return .{ .array = .init(alloc) },
         else => return err,
     };
-    const thumbs = metadata.object.get("thumbnails").?;
+    const thumbs = metadata.object.get("thumbnails") orelse return .{ .array = .init(alloc) };
     for (thumbs.array.items) |*thumb| {
         if (thumb.object.fetchOrderedRemove("relative_path")) |entry| {
             const path = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(filename) orelse "", entry.value.string });
@@ -2330,20 +2331,24 @@ fn commitArchive(ctx: *FileCtx, atomic: *std.Io.File.Atomic, destination: Resolv
 /// Build the upload response and emit notify_filelist_changed (create_file).
 /// Response shape mirrors Moonraker's `_finish_*_upload`:
 ///   { "item": {path, root, size, modified, permissions},
-///     "action": "create_file", "print_started": bool, "print_queued": bool }
+///     "action": "create_file" }
+/// plus "print_started" and "print_queued" for G-code in the gcodes root.
 pub fn buildUploadResult(ctx: *FileCtx, alloc: std.mem.Allocator, resolved: Resolved, start_print: bool) !std.json.Value {
     const io = try ctx.requireIo();
     const info = try buildNotifyInfo(io, alloc, "create_file", resolved.root, resolved.rel, resolved.abs, null);
     // A move may have taken the file away since it was published.
     const present = ctx.fileExists(resolved.root.name, resolved.rel);
     if (present) emitFilelistChanged(ctx, io, alloc, info);
-    const printing = if (start_print and present and std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel)) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
+    const printable = std.mem.eql(u8, resolved.root.name, "gcodes") and isGcodeExt(resolved.rel);
+    const printing = if (start_print and present and printable) try ctx.startOrQueue(resolved.rel, true, alloc, true) else FileCtx.PrintResult{};
 
     var out: std.json.ObjectMap = .empty;
     try out.put(alloc, "item", info.object.get("item").?);
     try out.put(alloc, "action", .{ .string = "create_file" });
-    try out.put(alloc, "print_started", .{ .bool = printing.started });
-    try out.put(alloc, "print_queued", .{ .bool = printing.queued });
+    if (printable) {
+        try out.put(alloc, "print_started", .{ .bool = printing.started });
+        try out.put(alloc, "print_queued", .{ .bool = printing.queued });
+    }
     return .{ .object = out };
 }
 
@@ -4064,7 +4069,7 @@ test "handleMetadata: stat-based record shape" {
     // stableUuid is deterministic from rel ("m.gcode"): pinning the exact
     // value catches a seed/hash change that `!= null` would wave through.
     try testing.expectEqualStrings("29739c9d-746c-0146-9e2a-c1d46fc4ec18", o.get("uuid").?.string);
-    try testing.expectEqual(@as(usize, 0), o.get("thumbnails").?.array.items.len);
+    try testing.expect(o.get("thumbnails") == null);
     try testing.expect(o.get("print_start_time").? == .null);
     try testing.expect(o.get("job_id").? == .null);
 }
@@ -4766,7 +4771,8 @@ test "a thumbnail that cannot be stored fails neither metadata nor the upload" {
     try publishUpload(&ctx, a, &staged, destination);
     try testing.expectEqual(StatKind.file, tr.exists("gcodes/model.gcode"));
     const metadata = try handleMetadata(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"model.gcode\"}"), a);
-    try testing.expectEqual(@as(usize, 0), metadata.object.get("thumbnails").?.array.items.len);
+    try testing.expect(metadata.object.get("thumbnails") == null);
+    try testing.expectEqual(@as(usize, 0), (try handleThumbnails(@ptrCast(&ctx), try objParams(a, "{\"filename\":\"model.gcode\"}"), a)).array.items.len);
 }
 
 test "storeThumbnail keeps an identical image and repairs a different one" {

@@ -115,20 +115,22 @@ code and fixture coverage, not a new physical-printer conformance run.
 - A move between filesystems deletes its source with Core held. The time for a folder
   of thousands of files has not been measured.
 - Differences left as they are: an expired JWT or an untrusted proxy gets 401 on
-  login, refresh and info; PNG and JPEG downloads need authentication; uploads answer
-  200, not 201 with `Location`; `.ufp` files are refused; metadata records of files
-  deleted while phobos was stopped stay stored.
+  login, refresh and info; PNG and JPEG downloads need authentication; `.ufp`
+  files are refused; metadata records of files deleted while phobos was stopped stay
+  stored; `OPTIONS` answers 204 on every path.
 - An estimator that `[analysis]` cannot start still stops phobos at startup.
 - Some incomplete options load without a warning: a GPIO power device without `pin`, an
   HTTP power device without its URLs, a sensor without a topic, and unknown option names.
 - `notify_sudo_alert` and `notify_cpu_throttled` are never sent. The reasons are in the
   [API table](docs/api/API_COVERAGE.md).
 - v0.13.2 runs on an AD5M. Updates from Feather's screen and a long print with heat are
-  not tested. HTTPS requests to an IPv6 address fail, and some error texts are shorter
-  than Moonraker's.
-- Moonraker's local socket `comms/moonraker.sock` is not implemented.
-- A second `server.connection.identify` and `printer.objects.query` without `objects`
-  succeed. Moonraker returns an error for both.
+  not tested.
+- Failed requests give Moonraker's status and text, with these exceptions: numbers and
+  lists are refused where Moonraker turns them into text; methods of components without
+  configuration, and `printer.*` before Klipper connects, are unknown; a login with an
+  unknown user says "Invalid Password"; errors of Python itself have no counterpart;
+  power and WLED devices report a failed switch where Moonraker says `ok`.
+- A connection that a logout left without a user may identify again. Moonraker refuses it.
 
 Hardware-specific behavior still needs verification on the configured devices.
 Unit, loopback, pseudo-terminal and temporary-filesystem fixtures do not replace

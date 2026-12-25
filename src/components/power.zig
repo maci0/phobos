@@ -1348,16 +1348,14 @@ fn configFloat(cfg: *const Config, section: []const u8, option: []const u8, defa
 
 /// Build the per-device info object matching PowerDevice.get_device_info():
 ///   { device, status, locked_while_printing, type }
-/// KlipperDevice also adds `is_shutdown`; we always include it (false for
-/// non-klipper devices) to match the shape KlipperDevice.get_device_info
-/// extends with.
+/// and, for a Klipper device, `is_shutdown`.
 pub fn buildDeviceInfo(alloc: std.mem.Allocator, dev: *const Device) !std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "device", .{ .string = dev.name });
     try obj.put(alloc, "status", .{ .string = dev.state });
     try obj.put(alloc, "locked_while_printing", .{ .bool = dev.locked_while_printing });
     try obj.put(alloc, "type", .{ .string = dev.type_str });
-    try obj.put(alloc, "is_shutdown", .{ .bool = dev.is_shutdown });
+    if (std.mem.eql(u8, dev.type_str, "klipper_device")) try obj.put(alloc, "is_shutdown", .{ .bool = dev.is_shutdown });
     return .{ .object = obj };
 }
 
@@ -1502,7 +1500,7 @@ pub fn invalidAction(alloc: std.mem.Allocator, requested: []const u8) error{ Inv
 
 // --- GET /machine/device_power/devices → machine.device_power.devices ---
 
-/// Returns `{ "devices": [ { device, status, locked_while_printing, type, is_shutdown }, ... ] }`.
+/// Returns `{ "devices": [ buildDeviceInfo(), ... ] }`.
 /// Without configured devices the list is empty, matching Moonraker when no
 /// `[power <name>]` sections are present.
 pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -2018,7 +2016,7 @@ test "handleDevices: returns device info shape for configured device" {
     try testing.expectEqualStrings("off", d.get("status").?.string);
     try testing.expectEqualStrings("gpio", d.get("type").?.string);
     try testing.expectEqual(false, d.get("locked_while_printing").?.bool);
-    try testing.expectEqual(false, d.get("is_shutdown").?.bool);
+    try testing.expect(d.get("is_shutdown") == null);
 }
 
 // ---- handleSingleDevice (GET semantics) ----
@@ -2372,7 +2370,7 @@ test "buildDeviceInfo: full key set" {
     try testing.expectEqualStrings("on", o.get("status").?.string);
     try testing.expectEqualStrings("gpio", o.get("type").?.string);
     try testing.expectEqual(true, o.get("locked_while_printing").?.bool);
-    try testing.expectEqual(false, o.get("is_shutdown").?.bool);
+    try testing.expect(o.get("is_shutdown") == null);
 }
 
 // ---- fuzz ----
@@ -2584,7 +2582,7 @@ test "fuzz buildDeviceInfo: never panics, returns expected shape" {
             try testing.expect(info.object.get("status") != null);
             try testing.expect(info.object.get("locked_while_printing") != null);
             try testing.expect(info.object.get("type") != null);
-            try testing.expect(info.object.get("is_shutdown") != null);
+            try testing.expectEqual(std.mem.eql(u8, dev.type_str, "klipper_device"), info.object.get("is_shutdown") != null);
         }
     }.run, .{});
 }

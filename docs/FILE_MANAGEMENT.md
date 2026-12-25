@@ -82,8 +82,10 @@ again under Core before replacement. Successful creation emits `create_file`.
 `[file_manager] queue_gcode_uploads` defaults to false. A gcode upload with
 `print=true` starts when Klippy is ready and no print is active; otherwise, or
 after a rejected start, it joins the job queue when this option is enabled.
-Multipart `print` fields may precede or follow the file. Upload responses report
-`print_started` and `print_queued`; uploads without a print request do neither.
+Multipart `print` fields may precede or follow the file. An upload answers
+201 with a `Location` header and the bare object `{item, action}`, plus
+`print_started` and `print_queued` for G-code in the `gcodes` root; both are false
+without a print request. `/api/files/local` gives the same reply.
 OctoPrint select-to-print uses the same queue and returns 204 after starting or
 queueing, or 409 when neither is possible. Upload replacement rechecks the
 loaded-file guard under Core after streaming, before the new data is visible.

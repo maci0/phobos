@@ -283,9 +283,10 @@ lives in those docs; this section captures the load-bearing parameters per metho
 - `server.files.delete_file`: DELETE, **WebSocket transport only**. Params: `path`.
 - File **upload**: `POST /server/files/upload` (multipart, HTTP only). Fields: `file`,
   `root`, `path`, `checksum`, `print` (auto-start). Returns item + print_started.
+  Answers 201 with a `Location` header; the JSON is not wrapped in `result`.
   - *phobos:* stages one file until the complete form and destination validate.
-    `print=true` can start or queue the upload; responses report `print_started`
-    and `print_queued`. A `checksum` (SHA-256) mismatch answers 422. See
+    `print=true` can start or queue the upload; responses to G-code uploads report
+    `print_started` and `print_queued`. A `checksum` (SHA-256) mismatch answers 422. See
     [file management](../FILE_MANAGEMENT.md) for conversion and queue settings.
 - Static download: `GET /server/files/<root>/<path>` via `FileRequestHandler`
   (registered per-root via `register_static_file_handler`). A single
@@ -562,7 +563,7 @@ with a `WebRequest`. The `APITransport` abstraction carries `transport_type` and
 | **WebSocket** | `GET /websocket` (`WebSocket` ← `BaseRemoteConnection`) | Bidirectional JSON-RPC; receives requests, pushes `notify_*`. Auth via query token / API key on the upgrade request. |
 | **Klippy bridge** | `GET /klippysocket` (`BridgeSocket`) | Raw passthrough to Klippy's Unix domain socket (not JSON-RPC-wrapped). |
 | **MQTT** | `mqtt.py` | Subscribes `<instance>/moonraker/api/request`, replies on `<instance>/moonraker/api/response`. Publishes status on `<instance>/moonraker/status`, klipper status `<instance>/klipper/status`, state `<instance>/klipper/state/*`. JSON-RPC envelope. `server.mqtt.publish`/`subscribe` are not exposed over the MQTT transport (redundant). |
-| **Unix socket** | local server socket | Internal/local JSON-RPC clients (for example, `moonraker.sock`). Uses `INTERNAL`/socket transport through the same dispatcher. |
+| **Unix socket** | `extensions.py` (`UnixSocketClient`) | `comms/moonraker.sock` under the data path. The JSON-RPC messages of the WebSocket, each ended by the byte `0x03`, with notifications and agents. The permissions of the file decide who may connect; there is no login. phobos: `src/transport/local_socket.zig`, without Moonraker's `-u` option for another path. |
 | **INTERNAL** | `internal_transport` component | In-process callers; bypasses auth. |
 
 Notes:

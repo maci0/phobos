@@ -16,8 +16,7 @@
 //!   GET  /api/printerprofiles                      → _get_printerprofiles
 //!   POST /api/files/moonraker/(?P<relative_path>.+) → _select_file
 //!   POST /api/files/local                          → slicer upload (streamed;
-//!        handled directly in transport/http.zig, returns the OctoPrint
-//!        `{files:{local:{…}},done:true}` shape)
+//!        handled in transport/http.zig, same reply as /server/files/upload)
 //!
 //! State tracking: `printer_state()` reports live Klippy+print_stats state.
 //! While Klippy is disconnected or starting up → "Offline"; when it finished
