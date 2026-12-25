@@ -191,7 +191,7 @@ pub const TestServer = struct {
         // interactions that deadlock the test harness.
         self.app.machine_ctx.no_proc_stat_timer = true;
         // Test clients connect from loopback without credentials. A config
-        // with `[authorization] trusted_clients` replaces this table.
+        // with an `[authorization]` section replaces this table.
         try self.app.auth_ctx.setTrustedClients("127.0.0.1 ::1");
         if (config_path) |path| try self.app.setConfig(self.io, path);
 
@@ -522,6 +522,46 @@ test "use_xheaders false ignores X-Real-Ip and X-Forwarded-For on the live serve
     defer alloc.free(on_body);
     // Same headers rewrite the client to 8.8.8.8, which is not trusted.
     try std.testing.expect(std.mem.find(u8, on_body, "\"code\":401") != null);
+}
+
+test "a user logged in from an untrusted address uploads and downloads with one-time tokens" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.cfg", .data = "[authorization]\nforce_logins: true\n" });
+    const cfg_path = try tmp.dir.realPathFileAlloc(io, "m.cfg", alloc);
+    defer alloc.free(cfg_path);
+    const ts = try TestServer.initWithConfig(alloc, cfg_path);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Reply = struct {
+        fn string(al: std.mem.Allocator, body: []const u8, field: ?[]const u8) ![]const u8 {
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, al, body, .{});
+            const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+            return if (field) |name| result.object.get(name).?.string else result.string;
+        }
+    };
+
+    // The section names no trusted client, so loopback needs credentials too.
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, "/server/info"), "\"code\":401") != null);
+    const key = try a.dupe(u8, &ts.app.auth_ctx.api_key);
+    const created = try ts.postJsonWithHeaders(a, "/access/user", "{\"username\":\"ann\",\"password\":\"pw\"}", &.{.{ .name = "X-Api-Key", .value = key }});
+    const login: std.http.Header = .{ .name = "Authorization", .value = try a.print("Bearer {s}", .{try Reply.string(a, created, "token")}) };
+    const config = try ts.getWithHeaders(a, "/server/config", &.{login});
+    try std.testing.expect(std.mem.find(u8, config, "\"trusted_clients\":[]") != null);
+
+    try ts.tmp.dir.createDirPath(ts.io, "gcodes");
+    const token = try Reply.string(a, try ts.getWithHeaders(a, "/access/oneshot_token", &.{login}), null);
+    const path = try a.print("/server/files/list?token={s}", .{token});
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, path), "\"result\"") != null);
+    // Used up.
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, path), "\"code\":401") != null);
+    // The token of a regular user does not read the API key.
+    const second = try Reply.string(a, try ts.getWithHeaders(a, "/access/oneshot_token", &.{login}), null);
+    try std.testing.expect(std.mem.find(u8, try ts.get(a, try a.print("/access/api_key?token={s}", .{second})), "\"code\":403") != null);
 }
 
 test "a peer outside trusted_clients gets 401 on the live server" {

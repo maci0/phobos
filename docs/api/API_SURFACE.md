@@ -538,6 +538,11 @@ Endpoints with `auth_required=False`: `/access/login`, `/access/refresh_jwt`,
 | `access.oneshot_token` | Issue a single-use, IP-bound token. |
 | `access.info` | Auth capabilities + default source + login requirement (no auth). |
 
+> **phobos:** without the section only loopback is trusted; Moonraker then lets everybody
+> in. With the section, `trusted_clients` alone decides, as in Moonraker. A logged-in user
+> gets 403 for creating or deleting users, the user list and the API key, which Moonraker
+> allows them. A oneshot token ends with the login of its user.
+
 **CORS:** `cors_domains` config; `check_cors(origin)` matches origin against allowed
 regex domains; wildcards/trailing-slash rejected. Applied in request handlers.
 

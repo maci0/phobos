@@ -1229,12 +1229,9 @@ pub const App = struct {
             if (cfg.get("authorization", "default_source")) |src| {
                 try self.auth_ctx.setDefaultSource(src);
             }
-            if (cfg.get("authorization", "trusted_clients")) |raw| {
-                // Fail fast like the neighbouring security keys: a present
-                // value with no usable entry must not silently install an
-                // empty trust table (or keep a stale one) behind a warning.
-                try self.auth_ctx.setTrustedClients(raw);
-            }
+            // As in Moonraker the section without this option trusts nobody.
+            // A value with no usable entry fails startup.
+            try self.auth_ctx.setTrustedClients(cfg.get("authorization", "trusted_clients") orelse "");
         }
 
         // Also without its section: Moonraker and Klipper have built-in sources.
@@ -2429,6 +2426,8 @@ test "setConfig rejects invalid security and server values, valid values apply" 
     defer app.deinit(aio);
     try app.setConfig(aio, path);
     try std.testing.expect(app.auth_ctx.force_logins);
+    // The section without `trusted_clients` trusts nobody.
+    try std.testing.expect(!app.auth_ctx.trusted.isTrusted(try std.Io.net.IpAddress.parse("127.0.0.1", 0)));
     try std.testing.expectEqual(@as(i64, 30), app.auth_ctx.login_timeout_days);
     try std.testing.expect(!app.use_xheaders);
     try std.testing.expectEqual(@as(i64, 120), app.http_header_timeout.toSeconds());

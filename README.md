@@ -61,8 +61,9 @@ disabled by default. See [analysis configuration](docs/ANALYSIS.md).
 ### Trusted hostnames
 
 `[authorization] trusted_clients` accepts exact hostnames alongside IP and
-CIDR entries. A domain-only list replaces the default loopback entry, so
-include `127.0.0.1` explicitly if needed. Names are matched case-insensitively
+CIDR entries. As in Moonraker, `[authorization]` without this option trusts
+nobody, so include `127.0.0.1` if programs on the same machine connect without
+credentials. Only without the section is loopback trusted by default. Names are matched case-insensitively
 against the canonical name returned by `getent hosts <IP>`. Only use this
 option on networks where you control the resolver and reverse records.
 A missing tool, lookup error or timeout grants no hostname trust. There

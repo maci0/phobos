@@ -518,10 +518,9 @@ pub const User = struct {
 // --- Trusted clients config ---
 
 pub const TrustedConfig = struct {
-    /// Exact IPs (v4/v6) that are trusted. Defaults to loopback v4,
-    /// matching Moonraker's `trusted_clients` default and the value
-    /// `methods.config_defaults` reports in `server.config`; a configured
-    /// `[authorization] trusted_clients` replaces this table wholesale.
+    /// Exact IPs (v4/v6) that are trusted. Loopback v4 applies only without
+    /// an `[authorization]` section, where Moonraker checks nobody. The
+    /// section replaces the table: without `trusted_clients` nobody is trusted.
     ips: []const IpAddress = &.{.{ .ip4 = .loopback(1) }},
     /// CIDR ranges: (network address, prefix bits).
     ranges: []const Cidr = &.{},
@@ -999,6 +998,17 @@ pub const AuthCtx = struct {
         }
     }
 
+    /// Forget the unused oneshot tokens of a user whose login ended. Caller
+    /// holds `mutex`.
+    fn dropOneshots(self: *AuthCtx, username: []const u8) void {
+        var i = self.oneshot.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (!std.mem.eql(u8, self.oneshot.items[i].username, username)) continue;
+            self.gpa.free(self.oneshot.swapRemove(i).username);
+        }
+    }
+
     /// Create and store a oneshot token bound to `ip` and `username`. Caller
     /// holds `mutex`.
     fn createOneshot(self: *AuthCtx, ip: IpAddress, username: []const u8, now: i64) ![32]u8 {
@@ -1404,6 +1414,7 @@ pub fn handleLogout(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     try obj.put(alloc, "username", .{ .string = try alloc.dupe(u8, username) });
     try obj.put(alloc, "action", .{ .string = "user_logged_out" });
     try c.putUser(tmpl);
+    c.dropOneshots(username);
     c.mutex.unlock(c.io);
     if (c.on_user_change) |notify| notify(c.on_user_change_ctx.?, .logged_out, obj.get("username").?.string);
     return .{ .object = obj };
@@ -1535,6 +1546,7 @@ pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     entry.value_ptr.freeValues(c.gpa);
     _ = c.users.remove(username);
     c.gpa.free(key);
+    c.dropOneshots(username);
     c.mutex.unlock(c.io);
     if (c.on_user_change) |notify| notify(c.on_user_change_ctx.?, .deleted, obj.get("username").?.string);
     return .{ .object = obj };
@@ -1641,21 +1653,17 @@ pub fn handlePostApiKey(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
 }
 
 /// GET /access/oneshot_token → mint a single-use token bound to the caller IP.
-/// The token authenticates its bearer as the minter's principal, so, like
-/// the API key, only the reserved principals may mint one. A regular user
-/// must not be able to mint a token bound to their own name and present it
-/// where the reserved identity is required. Unlike the sibling admin
-/// handlers, an absent identity is also rejected: a network caller always
-/// carries one (the transports inject it after authentication), so only an
-/// internal caller without user context reaches that branch, and it must
-/// not silently gain the API-user identity.
+/// The token authenticates its bearer as the user who asked for it, never as
+/// a reserved identity. Fluidd asks for one before each upload and download
+/// of a user who logged in from an untrusted address. A caller without an
+/// identity is refused: only an internal caller has none, and it must not
+/// gain the API user's.
 pub fn handleOneshot(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c = ctxOf(ctx);
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     const ip = currentIp(params) orelse parseIp("127.0.0.1") catch unreachable;
     const username = currentUser(params) orelse return error.Forbidden;
-    if (!isPrivilegedUser(username)) return error.Forbidden;
     const tok = try c.createOneshot(ip, username, nowSecondsInt(c.io));
     return .{ .string = try alloc.dupe(u8, &tok) };
 }
@@ -3105,13 +3113,12 @@ test "a login failure that cannot be stored leaves no empty bucket" {
     }
 }
 
-test "default trusted_clients is loopback only and a configured list replaces it" {
+test "trust without an [authorization] section is loopback only and a configured list replaces it" {
     var mem = MemStore.init(testing.allocator);
     defer mem.deinit();
     var ctx = try mkCtx(testing.allocator, &mem);
     defer ctx.deinit();
-    // No config applied (the server.config reported default): loopback
-    // passes, a remote address does not.
+    // No config applied: loopback passes, a remote address does not.
     const loop = authenticateRequest(&ctx, testing.allocator, .HTTP, .{ .remote_ip = "127.0.0.1" }, true);
     try testing.expect(loop == .user);
     try testing.expectEqualStrings(trusted_user, loop.user);
@@ -3425,7 +3432,7 @@ test "horizontal escalation: regular user cannot administer other accounts or th
     try testing.expect(ctx.users.getPtr("mallory") == null);
 }
 
-test "oneshot token: only reserved principals may mint; absent identity denied" {
+test "oneshot token: carries the identity of its user until their login ends; absent identity denied" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3435,14 +3442,27 @@ test "oneshot token: only reserved principals may mint; absent identity denied" 
     defer ctx.deinit();
     _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"bob\",\"password\":\"secret\"}"), a);
 
-    // A regular user minting a token bound to their own name is denied:
-    // presented later, it would authenticate as that user.
-    try testing.expectError(error.Forbidden, handleOneshot(
-        @ptrCast(&ctx),
-        try mkParams(a, "{\"_current_user\":\"bob\",\"_remote_ip\":\"127.0.0.1\"}"),
-        a,
-    ));
+    const as_bob = "{\"_current_user\":\"bob\",\"_remote_ip\":\"127.0.0.1\"}";
+    const token = try handleOneshot(@ptrCast(&ctx), try mkParams(a, as_bob), a);
+    const creds: RequestCreds = .{ .oneshot = token.string, .remote_ip = "127.0.0.1" };
+    // Its bearer is bob, not a reserved identity.
+    const outcome = authenticateRequest(&ctx, a, .HTTP, creds, true);
+    try testing.expectEqualStrings("bob", outcome.user);
+    try testing.expectError(error.Forbidden, handleGetApiKey(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"bob\"}"), a));
     try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+
+    // A logout and a deletion end the unused tokens of that user only.
+    _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"_API_KEY_USER_\",\"_remote_ip\":\"127.0.0.1\"}"), a);
+    for (0..2) |_| _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, as_bob), a);
+    _ = try handleLogout(@ptrCast(&ctx), try mkParams(a, "{\"_current_user\":\"bob\"}"), a);
+    try testing.expectEqual(@as(usize, 1), ctx.oneshot.items.len);
+    _ = try handleOneshot(@ptrCast(&ctx), try mkParams(a, as_bob), a);
+    _ = try handleUserDelete(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"bob\"}"), a);
+    try testing.expectEqual(@as(usize, 1), ctx.oneshot.items.len);
+    try testing.expectEqualStrings(api_user, ctx.oneshot.items[0].username);
+    ctx.dropOneshots(api_user);
+    try testing.expectEqual(@as(usize, 0), ctx.oneshot.items.len);
+
     // No injected identity must not silently gain the API-user principal.
     try testing.expectError(error.Forbidden, handleOneshot(
         @ptrCast(&ctx),
@@ -3474,6 +3494,30 @@ test "login auth_required=false on the route" {
 }
 
 // --- Fuzz tests ---
+
+test "fuzz dropOneshots: only the tokens of the named user go" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var mem = MemStore.init(testing.allocator);
+            defer mem.deinit();
+            var ctx = try mkCtx(testing.allocator, &mem);
+            defer ctx.deinit();
+            const names = [_][]const u8{ "ann", "bob", "eve" };
+            var bytes: [12]u8 = undefined;
+            smith.bytesWithHash(&bytes, 0);
+            const ip = try parseIp("127.0.0.1");
+            var kept: usize = 0;
+            for (bytes) |b| {
+                const name = names[b % names.len];
+                _ = try ctx.createOneshot(ip, name, 1000);
+                if (!std.mem.eql(u8, name, "bob")) kept += 1;
+            }
+            ctx.dropOneshots("bob");
+            try testing.expectEqual(kept, ctx.oneshot.items.len);
+            for (ctx.oneshot.items) |t| try testing.expect(!std.mem.eql(u8, t.username, "bob"));
+        }
+    }.run, .{});
+}
 
 test "fuzz decodeJwt: arbitrary tokens never crash" {
     try testing.fuzz({}, struct {

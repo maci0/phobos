@@ -352,6 +352,8 @@ pub fn buildServerConfig(alloc: std.mem.Allocator, cfg: ?*const config_mod.Confi
         var raw: std.json.ObjectMap = .empty;
         // Moonraker coerces a configured value to the type its component reads.
         var section: std.json.ObjectMap = if (config_obj.get(name)) |defaults| try defaults.object.clone(alloc) else .empty;
+        // Loopback is trusted only without the section (`App.setConfig`).
+        if (std.mem.eql(u8, name, "authorization")) try section.put(alloc, "trusted_clients", .{ .array = .init(alloc) });
         for (try c.optionNames(name, alloc)) |option| {
             const value = try redactedValue(alloc, option, c.get(name, option) orelse continue);
             try raw.put(alloc, option, .{ .string = value });
