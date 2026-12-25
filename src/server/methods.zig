@@ -697,8 +697,16 @@ fn coerceStringToValue(alloc: std.mem.Allocator, s: []const u8, default_val: std
 
 // --- handlers (registry/dispatcher entry points) -------------------------
 
-pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const info: *ServerInfo = @ptrCast(@alignCast(ctx));
+const components_json_prefix = blk: {
+    var s: []const u8 = "";
+    for (components, 0..) |c, i| {
+        if (i != 0) s = s ++ ",";
+        s = s ++ "\"" ++ c ++ "\"";
+    }
+    break :blk s;
+};
+
+fn snapshotServerInfo(info: *ServerInfo) struct { snap: ServerInfo, websocket_count: u64 } {
     // Off Core: copy the fields of the answer under their own lock. A copy of the
     // whole struct would read the mutex while another task tries to take it.
     if (info.io) |io| info.state_mutex.lockUncancelable(io);
@@ -715,7 +723,111 @@ pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem
     };
     if (info.io) |io| info.state_mutex.unlock(io);
     const websocket_count = if (info.io) |io| (if (info.conns) |conns| conns.count(io) else 0) else 0;
-    return buildServerInfo(&snap, websocket_count, (try webreq.optional(bool, params, "raw")) orelse false, alloc);
+    return .{ .snap = snap, .websocket_count = websocket_count };
+}
+
+fn writeJsonString(w: *std.Io.Writer, s: []const u8) error{OutOfMemory}!void {
+    std.json.Stringify.encodeJsonString(s, .{}, w) catch return error.OutOfMemory;
+}
+
+fn writeWarningJsonString(w: *std.Io.Writer, text: []const u8, raw: bool) error{OutOfMemory}!void {
+    if (raw or std.mem.findScalar(u8, text, '\n') == null) {
+        return writeJsonString(w, text);
+    }
+    w.writeByte('"') catch return error.OutOfMemory;
+    var rest = text;
+    while (std.mem.findScalar(u8, rest, '\n')) |nl| {
+        std.json.Stringify.encodeJsonStringChars(rest[0..nl], .{}, w) catch return error.OutOfMemory;
+        w.writeAll("<br/>") catch return error.OutOfMemory;
+        rest = rest[nl + 1 ..];
+    }
+    std.json.Stringify.encodeJsonStringChars(rest, .{}, w) catch return error.OutOfMemory;
+    w.writeByte('"') catch return error.OutOfMemory;
+}
+
+/// Format the `server.info` JSON payload directly into a pre-sized buffer,
+/// matching `buildServerInfo`'s exact keys, types, and field order without
+/// building an intermediate `std.json.Value` tree.
+pub fn writeServerInfoJson(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) ![]const u8 {
+    var out: std.Io.Writer.Allocating = try .initCapacity(alloc, 512);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    w.writeAll("{\"klippy_connected\":") catch return error.OutOfMemory;
+    w.writeAll(if (info.klippy_connected) "true" else "false") catch return error.OutOfMemory;
+
+    w.writeAll(",\"klippy_state\":") catch return error.OutOfMemory;
+    try writeJsonString(w, info.klippy_state);
+
+    w.writeAll(",\"components\":[" ++ components_json_prefix) catch return error.OutOfMemory;
+    var loaded = info.loaded.iterator();
+    while (loaded.next()) |c| {
+        w.writeByte(',') catch return error.OutOfMemory;
+        try writeJsonString(w, @tagName(c));
+    }
+
+    w.writeAll("],\"failed_components\":[") catch return error.OutOfMemory;
+    var first = true;
+    var failed = info.failed.iterator();
+    while (failed.next()) |c| {
+        if (!first) w.writeByte(',') catch return error.OutOfMemory;
+        first = false;
+        try writeJsonString(w, @tagName(c));
+    }
+    for (info.unknown) |name| {
+        if (!first) w.writeByte(',') catch return error.OutOfMemory;
+        first = false;
+        try writeJsonString(w, name);
+    }
+
+    w.writeAll("],\"registered_directories\":[") catch return error.OutOfMemory;
+    if (info.directory_count > 0) {
+        for (info.directory_names[0..info.directory_count], 0..) |d, i| {
+            if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+            try writeJsonString(w, d);
+        }
+    } else {
+        w.writeAll("\"config\",\"logs\",\"gcodes\"") catch return error.OutOfMemory;
+    }
+
+    w.writeAll("],\"warnings\":[") catch return error.OutOfMemory;
+    for (info.warnings, 0..) |warn_text, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        try writeWarningJsonString(w, warn_text, raw);
+    }
+
+    w.print("],\"websocket_count\":{d},\"moonraker_version\":", .{websocket_count}) catch return error.OutOfMemory;
+    try writeJsonString(w, build_options.moonraker_version);
+
+    w.writeAll(",\"missing_klippy_requirements\":[") catch return error.OutOfMemory;
+    first = true;
+    var missing = info.missing_requirements.iterator();
+    while (missing.next()) |name| {
+        if (!first) w.writeByte(',') catch return error.OutOfMemory;
+        first = false;
+        try writeJsonString(w, @tagName(name));
+    }
+
+    w.print("],\"api_version\":[{d},{d},{d}],\"api_version_string\":\"" ++ api_version_string ++ "\"}}", .{
+        api_version[0],
+        api_version[1],
+        api_version[2],
+    }) catch return error.OutOfMemory;
+
+    return out.toOwnedSlice();
+}
+
+pub fn serverInfoHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const info: *ServerInfo = @ptrCast(@alignCast(ctx));
+    const s = snapshotServerInfo(info);
+    return buildServerInfo(&s.snap, s.websocket_count, (try webreq.optional(bool, params, "raw")) orelse false, alloc);
+}
+
+pub fn serverInfoRawHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+    const info: *ServerInfo = @ptrCast(@alignCast(ctx));
+    const raw = (try webreq.optional(bool, params, "raw")) orelse false;
+    const s = snapshotServerInfo(info);
+    return .{ .raw_json = try writeServerInfoJson(&s.snap, s.websocket_count, raw, alloc) };
 }
 
 pub fn serverConfigHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
@@ -725,16 +837,20 @@ pub fn serverConfigHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Al
 
 pub fn serverConfigRawHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
     const info: *const ServerInfo = @ptrCast(@alignCast(ctx));
-    if (info.cached_config_json) |raw| return .{ .raw_json = raw };
+    if (info.cached_config_json) |raw| {
+        if (info.cached_config_http) |http| return .{ .raw_cached = .{ .json = raw, .http = http } };
+        return .{ .raw_json = raw };
+    }
     return .{ .value = try buildServerConfig(alloc, info.cfg, info.config_file_path) };
 }
 
 /// Register the core endpoints into a `Registry`.
 pub fn registerCore(reg: *registry.Registry, info: *ServerInfo) !void {
-    try reg.registerEndpoint(
+    try reg.registerEndpointRaw(
         .{ .path = "/server/info", .methods = &.{.GET}, .wrap_result = true, .off_core = true, .brief = true },
         info.ctx(),
         serverInfoHandler,
+        serverInfoRawHandler,
     );
     try reg.registerEndpointRaw(
         .{ .path = "/server/config", .methods = &.{.GET}, .wrap_result = true, .off_core = true, .brief = true },
@@ -1331,4 +1447,60 @@ test "coerceStringToValue: newline list elements trim Unicode whitespace" {
     try std.testing.expectEqual(@as(usize, 2), coerced.array.items.len);
     try std.testing.expectEqualStrings("caf\u{e9}", coerced.array.items[0].string);
     try std.testing.expectEqualStrings("plain", coerced.array.items[1].string);
+}
+
+test "writeServerInfoJson matches buildServerInfo byte-for-byte" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var info: ServerInfo = .{
+        .klippy_connected = true,
+        .klippy_state = "ready",
+        .warnings = &.{ "plain warning", "line1\nline2\n\"quoted\"\\" },
+        .unknown = &.{ "bogus", "other\"x" },
+        .directory_names = .{ "config", "logs", "gcodes", "timelapse", "", "", "", "" },
+        .directory_count = 4,
+    };
+    info.loaded.insert(.power);
+    info.loaded.insert(.sensor);
+    info.failed.insert(.mqtt);
+    info.missing_requirements.insert(.display_status);
+    info.missing_requirements.insert(.virtual_sdcard);
+
+    for ([_]bool{ false, true }) |raw| {
+        const val = try buildServerInfo(&info, 7, raw, a);
+        const expected = try std.json.Stringify.valueAlloc(a, jv.StringifyValue{ .value = val }, .{});
+        const actual = try writeServerInfoJson(&info, 7, raw, a);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "fuzz writeServerInfoJson matches buildServerInfo" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+
+            var buf: [48]u8 = undefined;
+            const n = smith.sliceWithHash(&buf, 0);
+            const raw_bytes = buf[0..n];
+            // Keep valid UTF-8 so both encoders compare identically.
+            const text = if (std.unicode.utf8ValidateSlice(raw_bytes)) raw_bytes else "a\nb\"c\\d";
+            const raw = (n & 1) != 0;
+            var info: ServerInfo = .{
+                .klippy_connected = (n & 2) != 0,
+                .warnings = &.{text},
+                .unknown = if (n > 4) &.{"extra"} else &.{},
+            };
+            if ((n & 4) != 0) info.loaded.insert(.power);
+            if ((n & 8) != 0) info.failed.insert(.mqtt);
+            if ((n & 16) != 0) info.missing_requirements.insert(.pause_resume);
+            const val = try buildServerInfo(&info, @intCast(n), raw, a);
+            const expected = try std.json.Stringify.valueAlloc(a, jv.StringifyValue{ .value = val }, .{});
+            const actual = try writeServerInfoJson(&info, @intCast(n), raw, a);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }.run, .{});
 }

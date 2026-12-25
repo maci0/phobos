@@ -101,7 +101,8 @@ fn authenticateCached(srv: *Server, transport: TransportType, creds: HttpCreds, 
 }
 
 /// A built HTTP response: status + JSON body. The body is owned by the caller's
-/// allocator (typically a per-request arena).
+/// allocator (typically a per-request arena), or points to static/cached bytes
+/// that outlive the request and are never freed individually.
 pub const Response = struct {
     status: std.http.Status,
     body: []const u8,
@@ -381,7 +382,7 @@ fn noRouteResponse(srv: *Server, path: []const u8, alloc: std.mem.Allocator) !Re
 
 /// Wrap a handler result as `{"result": <r>}`.
 fn wrapResult(alloc: std.mem.Allocator, result: std.json.Value) ![]const u8 {
-    var out: Io.Writer.Allocating = try .initCapacity(alloc, 128);
+    var out: Io.Writer.Allocating = try .initCapacity(alloc, 1024);
     errdefer out.deinit();
     std.json.Stringify.value(.{ .result = jv.StringifyValue{ .value = result } }, .{}, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
@@ -430,6 +431,19 @@ pub fn handleParsed(
     target: []const u8,
     body: []const u8,
     creds: HttpCreds,
+    alloc: std.mem.Allocator,
+) !Response {
+    return handleParsedWithStart(srv, transport, method, target, body, creds, null, alloc);
+}
+
+fn handleParsedWithStart(
+    srv: *Server,
+    transport: TransportType,
+    method: ?RequestType,
+    target: []const u8,
+    body: []const u8,
+    creds: HttpCreds,
+    started_ns_opt: ?u64,
     alloc: std.mem.Allocator,
 ) !Response {
     const path = pathOf(target);
@@ -488,7 +502,7 @@ pub fn handleParsed(
         .unauthorized => return errorResponse(alloc, .unauthorized, "Unauthorized"),
     }
 
-    var resp = try routeResponse(srv, transport, verb, target, path, body, route, pattern, caller, alloc);
+    var resp = try routeResponse(srv, transport, verb, target, path, body, route, pattern, caller, started_ns_opt, alloc);
     resp.user = caller.user;
     return resp;
 }
@@ -504,6 +518,7 @@ fn routeResponse(
     route: *const Route,
     pattern: ?registry.Registry.PatternMatch,
     caller: jsonrpc.Caller,
+    started_ns_opt: ?u64,
     alloc: std.mem.Allocator,
 ) !Response {
     // Moonraker merges query and form arguments, then a JSON object body over
@@ -553,7 +568,7 @@ fn routeResponse(
     // (e.g. a Klippy round-trip stall) left no line at all -- its 200 stayed
     // silent and `logAccess` drops 2xx -- while the same method via
     // JSON-RPC logged.
-    const started_ns = clock.monotonicNanos(srv.io);
+    const started_ns = started_ns_opt orelse clock.monotonicNanos(srv.io);
     defer jsonrpc.logSlowDispatch(transport, path, started_ns, srv.io, .{});
     if (!route.off_core) srv.core.lock(srv.io);
     defer if (!route.off_core) srv.core.unlock(srv.io);
@@ -579,6 +594,11 @@ fn routeResponse(
                 @memcpy(out[prefix.len..][0..raw.len], raw);
                 out[prefix.len + raw.len] = '}';
                 break :blk .{ .status = .ok, .body = out };
+            },
+            .raw_cached => |c| blk: {
+                if (route.wrap_result) break :blk .{ .status = .ok, .body = c.http };
+                if (std.mem.eql(u8, c.json, "null")) break :blk .{ .status = .no_content, .body = "" };
+                break :blk .{ .status = .ok, .body = c.json };
             },
             .value => |result| blk: {
                 if (!route.wrap_result and result == .null) break :blk .{ .status = .no_content, .body = "" };
@@ -839,7 +859,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
             continue;
         }
 
-        const resp = handleParsed(srv, .HTTP, verb, target, body, creds, alloc) catch |err| blk: {
+        const resp = handleParsedWithStart(srv, .HTTP, verb, target, body, creds, started_ns, alloc) catch |err| blk: {
             // Nothing above logged this: an allocation failure building the
             // request (arena dupe of target/creds) escapes the handler-error
             // logging inside handleParsed. Name the target so the 500 is
@@ -1697,34 +1717,74 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
     var creds = HttpCreds{};
 
     var it = req.iterateHeaders();
-    header: while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-            // Other schemes (a reverse proxy's Basic credentials) are not ours.
-            const bearer = "Bearer ";
-            if (std.mem.startsWith(u8, h.value, bearer)) creds.jwt = if (borrow_head) h.value[bearer.len..] else try alloc.dupe(u8, h.value[bearer.len..]);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "x-access-token")) {
-            if (creds.jwt == null) creds.jwt = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-origin")) {
-            if (creds.origin == null) creds.origin = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
-        } else if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key")) {
-            if (h.value.len != 0) creds.idempotency_key = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
-        } else inline for (.{
-            .{ "x-api-key", "api_key" },
-            .{ "x-real-ip", "x_real_ip" },
-            .{ "x-forwarded-for", "x_forwarded_for" },
-            .{ "origin", "origin" },
-            .{ "host", "host" },
-            .{ "x-scheme", "x_scheme" },
-            .{ "x-forwarded-proto", "x_forwarded_proto" },
-            .{ "content-type", "content_type" },
-            .{ "range", "range" },
-            .{ "if-range", "if_range" },
-            .{ "if-modified-since", "if_modified_since" },
-        }) |field| {
-            if (std.ascii.eqlIgnoreCase(h.name, field[0])) {
-                @field(creds, field[1]) = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
-                continue :header;
-            }
+    while (it.next()) |h| {
+        switch (h.name.len) {
+            4 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                    creds.host = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            5 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "range")) {
+                    creds.range = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            6 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
+                    creds.origin = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            8 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "x-scheme")) {
+                    creds.x_scheme = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                } else if (std.ascii.eqlIgnoreCase(h.name, "if-range")) {
+                    creds.if_range = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            9 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "x-api-key")) {
+                    creds.api_key = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                } else if (std.ascii.eqlIgnoreCase(h.name, "x-real-ip")) {
+                    creds.x_real_ip = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            12 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "content-type")) {
+                    creds.content_type = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            13 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                    // Other schemes (a reverse proxy's Basic credentials) are not ours.
+                    const bearer = "Bearer ";
+                    if (std.mem.startsWith(u8, h.value, bearer)) creds.jwt = if (borrow_head) h.value[bearer.len..] else try alloc.dupe(u8, h.value[bearer.len..]);
+                }
+            },
+            14 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "x-access-token")) {
+                    if (creds.jwt == null) creds.jwt = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            15 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-for")) {
+                    creds.x_forwarded_for = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                } else if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key")) {
+                    if (h.value.len != 0) creds.idempotency_key = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            17 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-proto")) {
+                    creds.x_forwarded_proto = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                } else if (std.ascii.eqlIgnoreCase(h.name, "if-modified-since")) {
+                    creds.if_modified_since = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            20 => {
+                if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-origin")) {
+                    if (creds.origin == null) creds.origin = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
+                }
+            },
+            else => {},
         }
     }
 

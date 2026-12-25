@@ -895,7 +895,7 @@ fn prepJobInPlace(
     modified_cache: ?*std.StringHashMapUnmanaged(?f64),
 ) !std.json.Value {
     var obj: std.json.ObjectMap = if (job_val == .object) job_val.object else .empty;
-    _ = obj.orderedRemove("instance_id");
+    _ = obj.swapRemove("instance_id");
     const filename = statFilename(obj);
     const metadata: std.json.Value = obj.get("metadata") orelse .null;
     const printed: ?f64 = if (metadata == .object) statNumber(metadata.object, "modified") else null;
@@ -907,8 +907,9 @@ fn prepJobInPlace(
         }
         break :blk files.modified(files.ctx, filename);
     } else null;
-    try obj.put(alloc, "job_id", .{ .string = job_id });
-    try obj.put(alloc, "exists", .{ .bool = if (modified) |now| std.math.approxEqRel(f64, now, printed orelse now, 1e-9) else false });
+    try obj.ensureTotalCapacity(alloc, obj.count() + 2);
+    obj.putAssumeCapacity("job_id", .{ .string = job_id });
+    obj.putAssumeCapacity("exists", .{ .bool = if (modified) |now| std.math.approxEqRel(f64, now, printed orelse now, 1e-9) else false });
     return .{ .object = obj };
 }
 

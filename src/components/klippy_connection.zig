@@ -59,6 +59,11 @@ pub const Waiter = struct {
     raw: ?[]u8 = null,
     /// Caller prefers raw JSON bytes over a cloned `std.json.Value` tree.
     want_raw: bool = false,
+    /// Byte range of top-level `"result"` in `raw` and Python-falsy flag,
+    /// populated by `scanRawReply` so `callInner` skips a second scan.
+    raw_result_start: usize = 0,
+    raw_result_len: usize = 0,
+    raw_is_falsy: bool = false,
     /// Set when the connection drops while waiting.
     failed: bool = false,
 };
@@ -156,6 +161,125 @@ pub fn extractRawResult(payload: []const u8) RawResult {
     if (!saw_result) return .err;
     if (isRawFalsy(result_slice)) return .falsy;
     return .{ .value = result_slice };
+}
+
+const RawReplyScan = union(enum) {
+    match: struct {
+        id: u64,
+        result_start: usize,
+        result_len: usize,
+        falsy: bool,
+    },
+    fallback,
+};
+
+/// Advance `scanner` past a single complete JSON value while enforcing
+/// `jv.max_value_depth`. Returns `false` on any syntax/depth/alloc error.
+fn skipValueChecked(scanner: *std.json.Scanner) bool {
+    const base_depth = scanner.stackHeight();
+    while (true) {
+        const tok = scanner.next() catch return false;
+        switch (tok) {
+            .object_begin, .array_begin => {
+                if (scanner.stackHeight() > jv.max_value_depth) return false;
+            },
+            .object_end, .array_end => {
+                if (scanner.stackHeight() == base_depth) return true;
+            },
+            .string, .number, .true, .false, .null => {
+                if (scanner.stackHeight() == base_depth) return true;
+            },
+            .partial_number,
+            .partial_string,
+            .partial_string_escaped_1,
+            .partial_string_escaped_2,
+            .partial_string_escaped_3,
+            .partial_string_escaped_4,
+            => {},
+            .end_of_document, .allocated_number, .allocated_string => return false,
+        }
+    }
+}
+
+/// Single-pass zero-alloc scanner for Klippy JSON-RPC response frames on the
+/// `want_raw` fast path.
+///
+/// Guarantees valid JSON syntax, strict UTF-8 (enforced by `std.json.Scanner`),
+/// nesting depth <= `jv.max_value_depth`, `.end_of_document` (no trailing bytes),
+/// unescaped top-level keys, no top-level duplicate `"id"`/`"result"`, and no
+/// `"method"`/`"error"` keys.
+///
+/// Trade-off: unlike `json_parse.parse`, zero-alloc scanning cannot reject
+/// duplicate keys nested inside `"result"`. This is acceptable only for trusted
+/// Klippy `want_raw` replies; any mismatch, escape, duplicate top-level key, or
+/// error returns `.fallback` so the caller falls back to `json_parse.parse`.
+fn scanRawReply(payload: []const u8) RawReplyScan {
+    var stack_buf: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), payload);
+    defer scanner.deinit();
+
+    const first = scanner.next() catch return .fallback;
+    if (first != .object_begin) return .fallback;
+
+    var saw_id = false;
+    var saw_result = false;
+    var id_num: u64 = 0;
+    var result_start: usize = 0;
+    var result_end: usize = 0;
+
+    while (true) {
+        const key_tok = scanner.next() catch return .fallback;
+        switch (key_tok) {
+            .object_end => break,
+            .string => |key| {
+                if (std.mem.eql(u8, key, "method") or std.mem.eql(u8, key, "error")) return .fallback;
+                if (std.mem.eql(u8, key, "id")) {
+                    if (saw_id) return .fallback;
+                    const id_tok = scanner.next() catch return .fallback;
+                    switch (id_tok) {
+                        .string => |id_str| {
+                            id_num = std.fmt.parseInt(u64, id_str, 10) catch return .fallback;
+                            saw_id = true;
+                        },
+                        else => return .fallback,
+                    }
+                    continue;
+                }
+                const is_result = std.mem.eql(u8, key, "result");
+                if (is_result and saw_result) return .fallback;
+                const raw_start = scanner.cursor;
+                if (!skipValueChecked(&scanner)) return .fallback;
+                const raw_end = scanner.cursor;
+                if (is_result) {
+                    var s = raw_start;
+                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
+                    if (s >= raw_end or payload[s] != ':') return .fallback;
+                    s += 1;
+                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
+                    var e = raw_end;
+                    while (e > s and isJsonWhitespace(payload[e - 1])) e -= 1;
+                    if (e <= s) return .fallback;
+                    result_start = s;
+                    result_end = e;
+                    saw_result = true;
+                }
+            },
+            else => return .fallback,
+        }
+    }
+
+    if (!saw_id or !saw_result) return .fallback;
+    const tail = scanner.next() catch return .fallback;
+    if (tail != .end_of_document) return .fallback;
+
+    const slice = payload[result_start..result_end];
+    return .{ .match = .{
+        .id = id_num,
+        .result_start = result_start,
+        .result_len = result_end - result_start,
+        .falsy = isRawFalsy(slice),
+    } };
 }
 
 /// Moonraker's message for a Klippy error result (`_process_command`): the
@@ -1052,6 +1176,26 @@ pub const KlippyCtx = struct {
     }
 
     fn dispatchFrameInner(self: *KlippyCtx, io: std.Io, payload: []const u8, raw_payload: ?[]u8, owned: *bool) !void {
+        if (raw_payload) |raw| {
+            switch (scanRawReply(raw)) {
+                .match => |m| {
+                    self.pending_mutex.lockUncancelable(io);
+                    defer self.pending_mutex.unlock(io);
+                    if (self.pending.get(m.id)) |waiter| {
+                        if (waiter.subscriber == null and waiter.want_raw and waiter.raw == null and waiter.response == null and !waiter.failed) {
+                            waiter.raw = raw;
+                            waiter.raw_result_start = m.result_start;
+                            waiter.raw_result_len = m.result_len;
+                            waiter.raw_is_falsy = m.falsy;
+                            owned.* = true;
+                            waiter.sem.post(io);
+                            return;
+                        }
+                    }
+                },
+                .fallback => {},
+            }
+        }
         const parsed = try json_parse.parse(self.gpa, payload);
         var retained = false;
         defer if (!retained) parsed.deinit();
@@ -1070,19 +1214,6 @@ pub const KlippyCtx = struct {
             defer self.pending_mutex.unlock(io);
             const waiter = self.pending.get(id_num) orelse return;
             if (waiter.subscriber) |from| break :blk from;
-            if (raw_payload) |raw| {
-                if (waiter.want_raw and waiter.raw == null and waiter.response == null and !waiter.failed) {
-                    switch (extractRawResult(raw)) {
-                        .value, .falsy => {
-                            waiter.raw = raw;
-                            owned.* = true;
-                            waiter.sem.post(io);
-                            return;
-                        },
-                        .err, .none => {},
-                    }
-                }
-            }
             completeWaiterLocked(waiter, io, parsed, &retained);
             return;
         };
@@ -1327,7 +1458,7 @@ pub const KlippyCtx = struct {
     ) !std.json.Value {
         return switch (try self.callInner(method, params_json, options, false, alloc)) {
             .value => |v| v,
-            .raw_json => unreachable,
+            .raw_json, .raw_cached => unreachable,
         };
     }
 
@@ -1425,11 +1556,8 @@ pub const KlippyCtx = struct {
                 },
             };
             if (waiter.raw) |raw| {
-                return switch (extractRawResult(raw)) {
-                    .falsy => .{ .raw_json = "\"ok\"" },
-                    .value => |slice| .{ .raw_json = try alloc.dupe(u8, slice) },
-                    .err, .none => error.KlippyRequestFailed,
-                };
+                if (waiter.raw_is_falsy) return .{ .raw_json = "\"ok\"" };
+                return .{ .raw_json = try alloc.dupe(u8, raw[waiter.raw_result_start..][0..waiter.raw_result_len]) };
             }
             if (waiter.response) |response| {
                 const result = response.value.object.get("result");
@@ -3851,6 +3979,100 @@ test "fuzz extractRawResult agrees with parsed JSON result/error classification"
                 .value => |raw_val| {
                     try std.testing.expect(res != null and !has_err);
                     try std.testing.expect(!isFalsy(res.?));
+                    const reparsed = try json_parse.parse(alloc, raw_val);
+                    defer reparsed.deinit();
+                },
+            }
+        }
+    }.run, .{});
+}
+
+test "scanRawReply matches valid replies and falls back on errors, escapes, duplicates, depth, and trailing bytes" {
+    const valid = "{\"id\":\"42\",\"result\":{\"state\":\"ready\",\"n\":2}}";
+    switch (scanRawReply(valid)) {
+        .match => |m| {
+            try std.testing.expectEqual(@as(u64, 42), m.id);
+            try std.testing.expect(!m.falsy);
+            try std.testing.expectEqualStrings("{\"state\":\"ready\",\"n\":2}", valid[m.result_start..][0..m.result_len]);
+        },
+        .fallback => return error.TestUnexpectedResult,
+    }
+
+    const reversed = "{\"result\" : [1, \"a\\nb\", 3] , \"id\":\"7\"}";
+    switch (scanRawReply(reversed)) {
+        .match => |m| {
+            try std.testing.expectEqual(@as(u64, 7), m.id);
+            try std.testing.expect(!m.falsy);
+            try std.testing.expectEqualStrings("[1, \"a\\nb\", 3]", reversed[m.result_start..][0..m.result_len]);
+        },
+        .fallback => return error.TestUnexpectedResult,
+    }
+
+    const falsy_frame = "{\"id\":\"9\",\"result\":{}}";
+    switch (scanRawReply(falsy_frame)) {
+        .match => |m| {
+            try std.testing.expectEqual(@as(u64, 9), m.id);
+            try std.testing.expect(m.falsy);
+        },
+        .fallback => return error.TestUnexpectedResult,
+    }
+
+    // Must fall back on errors, methods, escaped keys, duplicates, missing fields, trailing bytes, invalid UTF-8, or excess depth.
+    for ([_][]const u8{
+        "{\"id\":\"1\",\"error\":{\"message\":\"boom\"}}",
+        "{\"id\":\"1\",\"result\":1,\"error\":\"x\"}",
+        "{\"method\":\"notify_status_update\",\"params\":[]}",
+        "{\"id\":\"1\",\"\\u0072esult\":1}",
+        "{\"\\u0069d\":\"1\",\"result\":1}",
+        "{\"id\":\"1\",\"id\":\"2\",\"result\":1}",
+        "{\"id\":\"1\",\"result\":1,\"result\":2}",
+        "{\"id\":1,\"result\":1}",
+        "{\"id\":\"1\"}",
+        "{\"result\":1}",
+        "{\"id\":\"1\",\"result\":1} trailing",
+        "{\"id\":\"1\",\"result\":\"\xff\"}",
+        "[]",
+    }) |frame| {
+        try std.testing.expectEqual(RawReplyScan.fallback, scanRawReply(frame));
+    }
+
+    // Nesting depth > jv.max_value_depth must fall back.
+    var deep_buf: [256]u8 = undefined;
+    var pos: usize = 0;
+    const prefix = "{\"id\":\"1\",\"result\":";
+    @memcpy(deep_buf[pos..][0..prefix.len], prefix);
+    pos += prefix.len;
+    @memset(deep_buf[pos..][0..101], '[');
+    pos += 101;
+    @memset(deep_buf[pos..][0..101], ']');
+    pos += 101;
+    deep_buf[pos] = '}';
+    pos += 1;
+    try std.testing.expectEqual(RawReplyScan.fallback, scanRawReply(deep_buf[0..pos]));
+}
+
+test "fuzz scanRawReply agrees with json_parse on matched frames" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const alloc = std.testing.allocator;
+            var buf: [128]u8 = undefined;
+            const len = smith.sliceWithHash(&buf, 0);
+            const slice = buf[0..len];
+            switch (scanRawReply(slice)) {
+                .fallback => {},
+                .match => |m| {
+                    const parsed = try json_parse.parse(alloc, slice);
+                    defer parsed.deinit();
+                    try std.testing.expect(parsed.value == .object);
+                    try std.testing.expect(!jv.exceedsDepth(parsed.value, jv.max_value_depth));
+                    try std.testing.expect(!parsed.value.object.contains("method"));
+                    try std.testing.expect(!parsed.value.object.contains("error"));
+                    const id = parsed.value.object.get("id").?;
+                    try std.testing.expect(id == .string);
+                    try std.testing.expectEqual(m.id, try std.fmt.parseInt(u64, id.string, 10));
+                    const res = parsed.value.object.get("result").?;
+                    try std.testing.expectEqual(m.falsy, isFalsy(res));
+                    const raw_val = slice[m.result_start..][0..m.result_len];
                     const reparsed = try json_parse.parse(alloc, raw_val);
                     defer reparsed.deinit();
                 },

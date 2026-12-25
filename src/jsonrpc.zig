@@ -29,10 +29,18 @@ const TransportType = enums.TransportType;
 /// Erased handler function pointer.
 pub const HandlerFn = *const fn (ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value;
 
+pub const CachedReply = struct {
+    json: []const u8,
+    http: []const u8,
+};
+
 /// Handler result that can bypass `std.json.Value` re-serialization when a
 /// handler already holds validated JSON bytes.
 pub const RawReply = union(enum) {
     raw_json: []const u8,
+    /// Pre-serialized JSON and its HTTP `{"result":...}` wrapper with
+    /// process-lifetime ownership (never copied or freed per request).
+    raw_cached: CachedReply,
     value: std.json.Value,
 };
 
@@ -830,6 +838,7 @@ pub const Dispatcher = struct {
             if (id == .null) return null;
             return switch (reply) {
                 .raw_json => |raw| try jv.successResponseRaw(alloc, id, raw),
+                .raw_cached => |c| try jv.successResponseRaw(alloc, id, c.json),
                 .value => |v| try jv.successResponse(alloc, id, v),
             };
         }

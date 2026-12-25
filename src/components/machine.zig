@@ -247,6 +247,8 @@ pub const MachineCtx = struct {
     /// (`system_info_max_age_s`). Cache replacement and copies hold Core; provider
     /// I/O releases it.
     system_info_cache: ?std.json.Value = null,
+    /// Serialized JSON bytes matching `system_info_cache`, owned by `gpa`.
+    system_info_json: ?[]u8 = null,
     system_info_cached: std.atomic.Value(bool) = .init(false),
     system_info_arena: ?std.heap.ArenaAllocator = null,
     system_info_time: f64 = 0,
@@ -529,6 +531,8 @@ pub const MachineCtx = struct {
         self.conns = null;
         self.bus = null;
         if (self.system_info_arena) |*ar| ar.deinit();
+        if (self.system_info_json) |j| self.gpa.free(j);
+        self.system_info_json = null;
         if (self.host_stats) |*stats| stats.arena.deinit();
         self.cpu_prev.deinit(self.gpa);
         if (self.cpu_temp_path) |path| self.gpa.free(path);
@@ -1395,23 +1399,48 @@ fn refreshServiceStates(ctx: *MachineCtx, alloc: std.mem.Allocator, emit_changes
 ///
 /// The cached value saves two subprocesses per call. Callers get a copy, because
 /// an invalidation may free the cache while their response is written.
-pub fn handleSystemInfo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
-    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
-    const io = ctx.io orelse return buildSystemInfoValue(ctx, alloc); // bare tests
+fn ensureSystemInfoCache(ctx: *MachineCtx, io: std.Io) anyerror!void {
     const now = clock.monotonicSeconds(io);
     if (now - ctx.system_info_time >= system_info_max_age_s) invalidateSystemInfo(ctx);
-    if (ctx.system_info_cache == null) {
+    if (ctx.system_info_cache == null or ctx.system_info_json == null) {
         var arena = std.heap.ArenaAllocator.init(ctx.gpa);
         errdefer arena.deinit(); // build failure must not leak the arena
         const built = try buildSystemInfoValue(ctx, arena.allocator());
-        if (ctx.system_info_cache == null) {
+        var out: std.Io.Writer.Allocating = try .initCapacity(ctx.gpa, 1024);
+        errdefer out.deinit();
+        std.json.Stringify.value(jv.StringifyValue{ .value = built }, .{}, &out.writer) catch return error.OutOfMemory;
+        const json = try out.toOwnedSlice();
+        errdefer ctx.gpa.free(json);
+        if (ctx.system_info_cache == null or ctx.system_info_json == null) {
+            if (ctx.system_info_arena) |*old| old.deinit();
+            if (ctx.system_info_json) |old| ctx.gpa.free(old);
             ctx.system_info_arena = arena;
             ctx.system_info_cache = built;
+            ctx.system_info_json = json;
             ctx.system_info_time = now;
             ctx.system_info_cached.store(true, .release);
-        } else arena.deinit();
+        } else {
+            ctx.gpa.free(json);
+            arena.deinit();
+        }
     }
+}
+
+pub fn handleSystemInfo(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
+    const io = ctx.io orelse return buildSystemInfoValue(ctx, alloc); // bare tests
+    try ensureSystemInfoCache(ctx, io);
     return jv.deepCopy(alloc, ctx.system_info_cache.?);
+}
+
+/// Raw-JSON fast path for GET /machine/system_info. Runs under Core, and
+/// transports copy/frame `raw_json` before releasing Core so concurrent
+/// invalidation cannot free the returned slice while in use.
+pub fn handleSystemInfoRaw(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+    const ctx: *MachineCtx = @ptrCast(@alignCast(ctx_ptr));
+    const io = ctx.io orelse return .{ .value = try buildSystemInfoValue(ctx, alloc) }; // bare tests
+    try ensureSystemInfoCache(ctx, io);
+    return .{ .raw_json = ctx.system_info_json.? };
 }
 
 /// Moonraker's NETWORK_UPDATE_SEQUENCE: addresses in system_info are at most this old.
@@ -1421,6 +1450,8 @@ const system_info_max_age_s = 10;
 fn invalidateSystemInfo(ctx: *MachineCtx) void {
     if (ctx.system_info_arena) |*ar| ar.deinit();
     ctx.system_info_arena = null;
+    if (ctx.system_info_json) |j| ctx.gpa.free(j);
+    ctx.system_info_json = null;
     ctx.system_info_cache = null;
     ctx.system_info_cached.store(false, .release);
 }
@@ -2630,7 +2661,7 @@ pub fn registerMachine(reg: *Registry, ctx: *MachineCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
     // Under Core: it guards ctx.services and the system_info cache.
-    try reg.registerEndpoint(.{ .path = "/machine/system_info", .methods = &.{.GET} }, c, handleSystemInfo);
+    try reg.registerEndpointRaw(.{ .path = "/machine/system_info", .methods = &.{.GET} }, c, handleSystemInfo, handleSystemInfoRaw);
     try reg.registerEndpoint(.{ .path = "/machine/proc_stats", .methods = &.{.GET} }, c, handleProcStats);
 
     try reg.registerEndpoint(.{ .path = "/machine/reboot", .methods = &.{.POST} }, c, handleReboot);
