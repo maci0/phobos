@@ -195,7 +195,18 @@ const klippy_remote_methods = feather_updates_component.remote_methods ++ timela
     "publish_mqtt_topic",
     "notify",
     "paneldue_beep",
+    "pause_job_queue",
+    "start_job_queue",
+    "shutdown_machine",
+    "reboot_machine",
 };
+
+/// The JSON-RPC methods of remote methods that go by another name.
+const remote_method_targets: std.StaticStringMap([]const u8) = .initComptime(.{
+    .{ "publish_mqtt_topic", "server.mqtt.publish_mqtt_topic" },
+    .{ "shutdown_machine", "machine.shutdown" },
+    .{ "reboot_machine", "machine.reboot" },
+});
 
 /// Klippy `RemoteHandler`, run on the Klippy reader under Core. Queues the
 /// call for `remoteWorker`.
@@ -340,8 +351,8 @@ fn paneldueBeep(ctx: *anyopaque, params: std.json.Value, _: std.mem.Allocator) !
 
 /// The JSON-RPC request for Klipper remote method `method`, gpa-owned, or
 /// null for an unknown method or a `set_device_power` state Moonraker ignores.
-/// `publish_mqtt_topic` maps to `server.mqtt.publish_mqtt_topic`; the others,
-/// Feather's included, keep their names and kwargs.
+/// Names outside `remote_method_targets`, Feather's included, are kept, and so
+/// are the kwargs.
 fn remoteMethodRequest(alloc: std.mem.Allocator, method: []const u8, params: std.json.Value) error{OutOfMemory}!?[]u8 {
     const kwargs: std.json.Value = if (params == .object) params else .{ .object = .empty };
     if (std.mem.eql(u8, method, "set_device_power")) {
@@ -350,7 +361,7 @@ fn remoteMethodRequest(alloc: std.mem.Allocator, method: []const u8, params: std
         if (device != .string) return null;
     }
     if (!contains(&(klippy_remote_methods ++ timelapse_component.internal_methods), method)) return null;
-    const target = if (std.mem.eql(u8, method, "publish_mqtt_topic")) "server.mqtt.publish_mqtt_topic" else method;
+    const target = remote_method_targets.get(method) orelse method;
     return try std.json.Stringify.valueAlloc(alloc, .{ .jsonrpc = "2.0", .method = target, .params = kwargs }, .{});
 }
 
@@ -4680,6 +4691,32 @@ test "Klipper remote methods map to Moonraker's JSON-RPC requests" {
     try std.testing.expectEqualStrings("toggle", devicePowerAction(.{ .string = "Toggle" }).?);
     try std.testing.expectEqualStrings("off", devicePowerAction(.{ .bool = false }).?);
     try std.testing.expect(devicePowerAction(.{ .integer = 1 }) == null);
+}
+
+test "Klipper macros control the job queue and may ask for a shutdown" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var app = try testApp(alloc, io, &tmp);
+    defer app.deinit(io);
+    app.remote_calls = .init(&app.remote_call_buf);
+    app.klippy_ctx.io = io;
+    for ([_]struct { []const u8, bool }{ .{ "pause_job_queue", true }, .{ "start_job_queue", false } }) |case| {
+        try std.testing.expect(contains(app.klippy_ctx.remote_methods, case[0]));
+        try app.klippy_ctx.dispatchRemoteMethod(io, case[0], .null);
+        runRemoteCall(&app, try app.remote_calls.getOne(io));
+        try std.testing.expectEqual(case[1], app.job_queue_ctx.pause_requested);
+    }
+    for ([_][2][]const u8{ .{ "shutdown_machine", "machine.shutdown" }, .{ "reboot_machine", "machine.reboot" } }) |case| {
+        try std.testing.expect(contains(app.klippy_ctx.remote_methods, case[0]));
+        const request = (try remoteMethodRequest(alloc, case[0], .null)).?;
+        defer alloc.free(request);
+        const want = try alloc.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{{}}}}", .{case[1]});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, request);
+        try std.testing.expect(app.dispatcher.methods.contains(case[1]));
+    }
 }
 
 test "fuzz remoteMethodRequest: any method and kwargs give valid JSON or null" {
