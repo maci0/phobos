@@ -1,4 +1,4 @@
-"""End-to-end CLI / scanner tests over a synthetic mini source tree."""
+"""Tests of the whole command on a small made-up source tree."""
 
 import json
 import os
@@ -68,18 +68,18 @@ def test_cli_baseline_and_diff_exit_codes(tmp_path, capsys):
     _build_tree(src)
     baseline = str(tmp_path / "api" / "api_surface.json")
 
-    # baseline -> 0, writes file
+    # baseline exits with 0 and writes the file.
     rc = cli.main(["baseline", "--source", src, "--baseline", baseline])
     assert rc == 0
     assert os.path.isfile(baseline)
 
-    # diff against identical tree -> 0
+    # diff exits with 0 when the source is the same.
     rc = cli.main(["diff", "--source", src, "--baseline", baseline])
     assert rc == 0
     out = capsys.readouterr().out
     assert "No API drift" in out
 
-    # mutate source, diff -> 1
+    # After a change in the source, diff exits with 1.
     with open(os.path.join(src, "components", "machine.py"), "a",
               encoding="utf-8") as fh:
         fh.write(
@@ -101,8 +101,8 @@ def test_cli_diff_missing_baseline(tmp_path):
 
 
 def test_cli_diff_missing_source(tmp_path, capsys):
-    # A missing Moonraker checkout must fail naming the clone command,
-    # not scan an empty tree and report every baseline entry REMOVED.
+    # Without a Moonraker checkout the command must fail and show how to clone
+    # it. It must not scan an empty tree and report every entry as REMOVED.
     rc = cli.main(["diff", "--source", str(tmp_path / "nope"),
                    "--baseline", str(tmp_path / "api.json")])
     assert rc == 2

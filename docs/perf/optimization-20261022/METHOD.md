@@ -5,7 +5,7 @@ and the development build described by the source blobs and executable SHA256s
 in the environment records. Both report package version 0.2.2; the candidate
 is not a published release asset. The active plots contain the candidate and
 Moonraker only. `all-builds.json` retains the baseline for before/after checks.
-All builds use Zig 0.17.0, static musl and ReleaseSmall. Phobos embeds SQLite
+All builds use Zig 0.17.0, static musl and ReleaseSmall. phobos embeds SQLite
 3.54.1. No new package or compiler flags account for the measured changes.
 
 The frozen private seed contains 266 migrated history jobs, including seven

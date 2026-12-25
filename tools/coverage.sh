@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# One-command API-coverage check: build phobos, dump its API, report coverage.
-#
-# Usage (from repo root):
+# Check that phobos covers the whole API of Moonraker, and that the generated
+# table is up to date. Run it from the root of the checkout:
 #   tools/coverage.sh
 #
-# The script:
-#   1. Builds phobos (Debug, same flags as CI's checks job).
-#   2. Runs phobos --dump-api and saves the output to .scratch/api-dump.json.
-#   3. Runs the api_scanner coverage subcommand against both baselines:
-#      api/api_surface.json (upstream) and api/forge_x_surface.json (Forge-X).
-#   4. Exits 0 if 100% covered on both, 1 if not.
+# The script
+#   1. builds phobos in Debug, with the same options as the checks job in CI,
+#   2. runs `phobos --dump-api` for both profiles and saves the output as
+#      .scratch/api-dump.json (upstream) and .scratch/forge-x-dump.json,
+#   3. compares them with api/api_surface.json (upstream) and
+#      api/forge_x_surface.json (Forge-X),
+#   4. checks the generated table against the upstream dump.
+# It exits 0 only if both profiles are covered to 100% and the table is
+# current.
 
 set -euo pipefail
 export LC_ALL=C
@@ -18,10 +20,11 @@ export TZ=UTC
 usage() {
     cat <<'USAGE'
 Usage: tools/coverage.sh
-Build phobos in Debug, dump both API profiles, and check endpoint,
-method, and notification coverage plus the generated table (exit 0
-only at 100%). Takes no arguments; ZIG selects the compiler (must
-report version 0.17.1). For everything CI runs, see scripts/check.sh.
+Build phobos in Debug and write out the API of both profiles, upstream
+and Forge-X. Then check that every endpoint, method and notification is
+covered and that the generated table is up to date. The exit code is 0
+only at 100%. The script takes no arguments. ZIG selects the compiler,
+which must report version 0.17.1. scripts/check.sh runs all checks of CI.
 USAGE
 }
 if (($#)); then
@@ -32,9 +35,8 @@ if (($#)); then
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Own prefix under .scratch, never zig-out: a bare `zig build` here
-# overwrote whatever (possibly ReleaseFast) binary the developer launches
-# from zig-out with this Debug dump binary.
+# This Debug build has its own directory. In zig-out it would replace the
+# binary that a developer runs from there, which may be a ReleaseFast one.
 BUILD_PREFIX="${REPO_ROOT}/.scratch/coverage-build"
 PHOBOS_BIN="${BUILD_PREFIX}/bin/phobos"
 DUMP="${REPO_ROOT}/.scratch/api-dump.json"
@@ -44,9 +46,9 @@ ZIG=${ZIG:-zig}
 command -v "${ZIG}" >/dev/null 2>&1 || { echo "coverage.sh: zig not found ('${ZIG}'). Install Zig 0.17.1, or fetch the pinned toolchain into this checkout: export PATH=\"\$(scripts/setup-ci-zig.sh):\$PATH\"" >&2; exit 1; }
 zig_version="$("${ZIG}" version)"
 [[ "$zig_version" == 0.17.1 ]] || { echo "coverage.sh: zig version is $zig_version, expected 0.17.1 (pinned in build.zig.zon)." >&2; exit 1; }
-# Preflight uv before the long build (same gate as scripts/check.sh):
-# without it a missing/wrong uv fails as a bare "uv: command not found"
-# only after the build, and a floating local uv diverges from CI's pin.
+# Check uv before the long build, as scripts/check.sh does. Otherwise a missing
+# uv shows up only after the build, and another version of uv could give other
+# results than CI.
 command -v uv >/dev/null 2>&1 || { echo "coverage.sh: uv not found. Fetch the pinned uv into this checkout: export PATH=\"\$(scripts/setup-ci-uv.sh):\$PATH\" (or install uv from https://docs.astral.sh/uv/getting-started/installation/ and run: uv sync --locked)" >&2; exit 1; }
 uv_version="$(uv --version)"
 if [[ "$uv_version" != "uv 0.14.0 "* ]]; then
@@ -59,11 +61,10 @@ if [[ "$uv_version" != "uv 0.14.0 "* ]]; then
 fi
 
 echo "==> Building phobos..."
-# Hermetic global cache (see scripts/build-release.sh): `zig build` in
-# 0.17.1 has no --global-cache-dir; keep the global cache checkout-local.
+# Keep Zig's global cache inside this checkout (see scripts/build-release.sh).
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${REPO_ROOT}/.scratch/zig-global-cache}"
 mkdir -p -- "$XDG_CACHE_HOME"
-# No -j cap: zig defaults to all cores (see scripts/check.sh rationale).
+# There is no -j limit, so zig uses all cores (see scripts/build-release.sh).
 mkdir -p "${BUILD_PREFIX}"
 (cd "${REPO_ROOT}" && "${ZIG}" build --seed=0 --cache-dir "${REPO_ROOT}/.scratch/zig-cache" -Doptimize=Debug --prefix "${BUILD_PREFIX}")
 

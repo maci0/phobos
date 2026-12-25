@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Profile an owned loopback server against the local Klippy stub.
+# Build phobos, run it on loopback with the Klippy stub, and profile it under
+# load.
 set -euo pipefail
 # shellcheck source=tools/perf_harness/common.sh
 source "$(dirname -- "$0")/common.sh"
@@ -8,7 +9,8 @@ ENDPOINT=${1:-/printer/objects/query?heater_bed&toolhead&print_stats}
 RATE=${2:-4000}
 SECONDS_TO_SAMPLE=${3:-10}
 PORT=${PHOBOS_PERF_PORT:-7141}
-# No $HOME default: builds stay hermetic to the checkout (see common.sh).
+# There is no default below $HOME, because a run must not depend on anything
+# outside the checkout that is not named here.
 FLAMEGRAPH=${FLAMEGRAPH_DIR:?set FLAMEGRAPH_DIR to a FlameGraph checkout (see tools/perf_harness/README.md)}
 PERF_COMMAND=(perf)
 if [[ ${PERF_SUDO:-0} == 1 ]]; then PERF_COMMAND=(sudo -n perf); fi
@@ -37,13 +39,13 @@ LOAD_PID=$PERF_CHILD_PID
 sleep 2
 
 if [[ ${USE_BPFTRACE:-0} == 1 ]]; then
-    # GNU timeout is absent on some BSD/macOS hosts (Homebrew: gtimeout);
-    # probe both spellings like test.sh/build-release.sh, else run unbounded.
+    # Some BSD and macOS hosts have no timeout; Homebrew installs it as
+    # gtimeout. Without either, bpftrace runs with no time limit.
     TIMEOUT_CMD=$(command -v timeout || command -v gtimeout || true)
     if [[ -n $TIMEOUT_CMD ]]; then
         run_bpftrace() { "$TIMEOUT_CMD" --signal=INT "$SECONDS_TO_SAMPLE" bpftrace -e "profile:hz:99 /pid == $SERVER_PID/ { @[ustack] = count(); }" -o "$PERF_RUN/bpf.out"; }
     else
-        echo 'profile.sh: warning: timeout (or gtimeout) not found; bpftrace sampling will run unbounded' >&2
+        echo 'profile.sh: warning: timeout (or gtimeout) not found; bpftrace runs without a time limit' >&2
         run_bpftrace() { bpftrace -e "profile:hz:99 /pid == $SERVER_PID/ { @[ustack] = count(); }" -o "$PERF_RUN/bpf.out"; }
     fi
     if run_bpftrace; then

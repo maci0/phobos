@@ -1,4 +1,4 @@
-"""Coverage: compare phobos --dump-api output against the Moonraker baseline."""
+"""Compare the output of phobos --dump-api with the Moonraker baseline."""
 
 from __future__ import annotations
 
@@ -6,13 +6,13 @@ from typing import Any
 
 
 def _norm_path(path: str) -> str:
-    """Normalize a path for comparison: strip trailing slashes."""
+    """Remove trailing slashes, so that paths can be compared."""
     return path.rstrip("/") if path not in ("/", "") else path
 
 
 def _baseline_endpoint_paths(baseline: dict[str, Any]) -> set[str]:
-    # Skip <dynamic> entries: runtime-registered variable paths (Klippy-proxied)
-    # that cannot be matched statically; they are not part of the achievable surface.
+    # Skip <dynamic> entries. Moonraker registers these paths at run time from a
+    # variable (they go to Klippy), so there is no name to compare with.
     return {
         _norm_path("/printer/" + e["path"].strip("/")
                    if e.get("is_remote") else e["path"])
@@ -33,7 +33,7 @@ def _baseline_router_routes(baseline: dict[str, Any]) -> set[str]:
     return {
         _norm_path(r["path"])
         for r in baseline.get("router_routes", [])
-        if not _norm_path(r["path"]).startswith("<")  # skip <dynamic>
+        if not _norm_path(r["path"]).startswith("<")  # no <dynamic> entries
     }
 
 
@@ -42,11 +42,11 @@ def _phobos_endpoint_paths(phobos: dict[str, Any]) -> set[str]:
 
 
 def _phobos_jsonrpc_methods(phobos: dict[str, Any]) -> set[str]:
-    # phobos dump has a flat list of method name strings
+    # phobos writes a list of method names.
     raw = phobos.get("jsonrpc_methods", [])
     if raw and isinstance(raw[0], str):
         return set(raw)
-    # fallback: list of dicts with "method" key
+    # A list of objects with a "method" key is also accepted.
     return {m["method"] for m in raw}
 
 
@@ -68,14 +68,14 @@ def compute_coverage(
     baseline: dict[str, Any],
     phobos: dict[str, Any],
 ) -> dict[str, Any]:
-    """Return a coverage report dict.
+    """Return the coverage report as a dict with these keys:
 
-    Keys:
-      endpoints:    {total, covered, missing}
+      endpoints:       {total, covered, missing}
       jsonrpc_methods: {total, covered, missing}
-      notifications: {total, covered, missing}
-      router_routes: {total, covered, missing}
-      overall_pct:  float  (covered across all categories / total across all)
+      notifications:   {total, covered, missing}
+      router_routes:   {total, covered, missing}
+      overall_pct:     covered entries of all four groups, in percent of the total
+      total, covered:  the number of entries in all four groups
     """
     b_ep = _baseline_endpoint_paths(baseline)
     b_jrpc = _baseline_jsonrpc_methods(baseline)
@@ -103,8 +103,8 @@ def compute_coverage(
 
     total_items = ep["total"] + jrpc["total"] + notif["total"] + routes["total"]
     covered_items = ep["covered"] + jrpc["covered"] + notif["covered"] + routes["covered"]
-    # Empty baseline is an error condition (corrupt/truncated file), not 0%:
-    # covered==total (0==0) would otherwise pass the CLI gate vacuously.
+    # An empty baseline means that the file is damaged. It must be an error,
+    # because "0 of 0 covered" would count as full coverage.
     if total_items == 0:
         raise ValueError("empty baseline: no API entries to measure coverage against")
     overall_pct = covered_items / total_items * 100
@@ -121,7 +121,7 @@ def compute_coverage(
 
 
 def format_summary(report: dict[str, Any]) -> str:
-    """One-line summary like the spec."""
+    """Return the summary in one line."""
     ep = report["endpoints"]
     jrpc = report["jsonrpc_methods"]
     notif = report["notifications"]
@@ -141,7 +141,7 @@ def format_summary(report: dict[str, Any]) -> str:
 
 
 def format_missing(report: dict[str, Any]) -> str:
-    """Multi-line MISSING section."""
+    """List the missing entries of each group."""
     lines: list[str] = []
     for category in ("endpoints", "jsonrpc_methods", "notifications", "router_routes"):
         missing = report[category]["missing"]

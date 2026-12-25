@@ -1,69 +1,73 @@
 # Forge-X compatibility tracker
 
-Forge-X has a separate source baseline in
-[`api/forge_x_surface.json`](../../api/forge_x_surface.json). The upstream
-baseline stays [`api/api_surface.json`](../../api/api_surface.json), and its
-coverage gate still requires 100% registered-name coverage. Neither baseline
-proves matching request validation, responses, side effects or event ordering.
+Forge-X ships a changed Moonraker. This page records how it differs from Moonraker and what phobos
+does about each difference. Most of the extra behavior needs `--compat forge-x`, see
+[Startup profile](#startup-profile).
+
+The API of Forge-X has its own baseline,
+[`api/forge_x_surface.json`](../../api/forge_x_surface.json). The baseline of Moonraker is
+[`api/api_surface.json`](../../api/api_surface.json), and its coverage gate still requires that
+phobos registers 100% of the names. Neither baseline proves that requests are checked in the same
+way or that responses, side effects and the order of events match.
 
 ## Compared revisions
 
-Initial comparison date: 2026-10-24. Phobos source and API dump: v0.2.3,
-`0f21ca77c7c1e8375c97cc5872a451b68b6a23c6`.
-The implementation and runtime coverage below ship in v0.3.0; profile-specific
-behavior requires `--compat forge-x` where noted.
+The first comparison was made on 2026-10-24 with the source and the API dump of phobos v0.2.3,
+`0f21ca77c7c1e8375c97cc5872a451b68b6a23c6`. What this page describes ships since v0.3.0, and needs
+`--compat forge-x` where the text says so.
 
 | Source | Revision | Scope |
 | --- | --- | --- |
-| Upstream Moonraker | [`9008485843740c93e0154ccbdac1fc2b02b03aaa`](https://github.com/Arksine/moonraker/tree/9008485843740c93e0154ccbdac1fc2b02b03aaa/moonraker) | Phobos's vendor pin at that comparison, API 1.5.0. |
+| Upstream Moonraker | [`9008485843740c93e0154ccbdac1fc2b02b03aaa`](https://github.com/Arksine/moonraker/tree/9008485843740c93e0154ccbdac1fc2b02b03aaa/moonraker) | The version that phobos followed at that time, API 1.5.0. |
 | Forge-X | [`f2c3f272d6e27400818a514d9d31d754eeb1b5e3`](https://github.com/DrA1ex/ff5m/tree/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker) | The `1.4.2` branch, `.root/moonraker`, API 1.4.0. `main` is a different release line. |
 | Historical upstream reference | [`d4d2074466c834532b46c965beb233f6341e493a`](https://github.com/Arksine/moonraker/tree/d4d2074466c834532b46c965beb233f6341e493a/moonraker) | Upstream at 2025-01-24, the date Forge-X first tracked `.root/moonraker/server.py`. This is a dated reference, not a proven fork point. |
 
-Recheck 2026-12-12: Forge-X `1.4.2` at
+### Check of 2026-12-12
+
+Forge-X `1.4.2` was at
 [`3e379e2aeba306d73ec208999a9a660f47a26eb0`](https://github.com/DrA1ex/ff5m/tree/3e379e2aeba306d73ec208999a9a660f47a26eb0/.root/moonraker)
-(archive SHA256 `6134119e29b004586cf7928b576ce1cd846ab4230c8120c7ba66ad1e8a46236b`)
-changes one `.root/moonraker` file since `f2c3f27`: `metadata.py` anchors the
-estimated-printing-time match to a line start, which phobos already does.
-`api_scanner diff` against `api/forge_x_surface.json` reports no drift, so that
-baseline keeps `f2c3f27`. Phobos now vendors upstream `73e8d797660c`.
+(archive SHA256 `6134119e29b004586cf7928b576ce1cd846ab4230c8120c7ba66ad1e8a46236b`). Since `f2c3f27`
+it changes one file in `.root/moonraker`: `metadata.py` looks for the estimated printing time only
+at the start of a line, which phobos does too. `api_scanner diff` against `api/forge_x_surface.json`
+reports no change of the API, so that baseline keeps `f2c3f27`. phobos follows Moonraker
+`73e8d797660c`.
 
 The `1.4.2` release tag
 ([`daa334b`](https://github.com/DrA1ex/ff5m/tree/daa334babe10005cdba9eeecfbf3fce5f7fd69ec/.root/moonraker))
-has the same `.root/moonraker` as that branch head. Unreleased `main` at
+has the same `.root/moonraker` as the head of that branch. The unreleased `main` at
 [`0a37a1a`](https://github.com/DrA1ex/ff5m/tree/0a37a1a305f38d443376eb08b610207796499774/.root/moonraker)
-(archive SHA256 `ef7bc4d1dab782e52665d2ab059f353849c9f9d615a47080454f6d040149ce97`)
-changes `update_manager.py` and `zip_deploy.py` (`d8c38d6`): recovery accepts
-ZIP installs (ZIP recovery row below). `api_scanner diff` reports no drift.
+(archive SHA256 `ef7bc4d1dab782e52665d2ab059f353849c9f9d615a47080454f6d040149ce97`) changes
+`update_manager.py` and `zip_deploy.py` (`d8c38d6`), so that recovery accepts ZIP installs, see
+[ZIP recovery](#zip-recovery). `api_scanner diff` reports no change here either.
+
+### Archives and size of the differences
 
 The Forge-X source archive SHA256 is
-`9816949151eac0b7ae69843a8000dc3ea73950337bde6e7d58747fdaf828f75a`.
-The historical upstream archive SHA256 is
-`0d4db0005107ec1f76f0032dadfd47aade95bb19f0075ddcd4de504de188257a`.
-Archive URLs use the full revisions above on `codeload.github.com`.
-The Forge-X baseline includes its repository, revision, source directory and
-archive hash. The scanner's enclosing-git discovery is not source provenance
-for an archive extracted inside another repository; its commit was set to the
-downloaded Forge-X revision explicitly.
+`9816949151eac0b7ae69843a8000dc3ea73950337bde6e7d58747fdaf828f75a`. The historical upstream archive
+SHA256 is `0d4db0005107ec1f76f0032dadfd47aade95bb19f0075ddcd4de504de188257a`. The archives come from
+`codeload.github.com` with the full revisions above. The Forge-X baseline names its repository,
+revision, source directory and archive hash. The scanner takes the commit from the git repository
+around the source, which would be the wrong one for an archive that was extracted inside another
+repository. The commit was therefore set by hand to the Forge-X revision that was downloaded.
 
-For that comparison, the local Forge-X checkout was at
-`95d1771d8161df5e93eacdf3ec501861e607e202` (`1.4.2-beta-4`). It was not updated
-as part of the comparison. The downloaded branch has additional 3MF
-preparation/error dialogs, so that local beta alone is an incomplete reference.
+The local Forge-X checkout was at `95d1771d8161df5e93eacdf3ec501861e607e202` (`1.4.2-beta-4`) and
+was not updated for the comparison. The downloaded branch has more dialogs for the preparation of
+3MF files and for errors, so the local beta alone is an incomplete reference.
 
-Ignoring bytecode, caches and generated `__version__.py`, the pinned upstream
-source has 74 files and Forge-X has 73. There are 55 differing paths. Against
-the dated upstream reference there are 19 differing paths, with 71 versus 73
-files. The larger first diff includes upstream version drift, not just
-Forge-X patches. Older serial implementations and dependency substitutions
-must not be classified as new API features without further history checks.
+Without bytecode, caches and the generated `__version__.py`, the Moonraker source in the table has
+74 files and Forge-X has 73, and 55 paths differ. Against the Moonraker of 2025-01-24, 19 paths
+differ, with 71 and 73 files. The first number is larger because Moonraker itself changed in
+between, and not only because of the patches of Forge-X. Older serial code and replaced dependencies
+must not be called new API features before their history is checked.
 
 ## Registered API differences
 
-The Forge-X scan has 123 endpoint registration records, 121 distinct literal
-mounted paths, 129 endpoint-derived RPC names, 21 remote-method registrations,
-28 notification names, five router routes and six static/upload registrations.
-Two endpoint records have dynamic paths. These are source registrations across
-all components, not the endpoints enabled by a particular configuration.
+The scan of Forge-X finds 123 registered endpoints with 121 different fixed paths, 129 RPC names
+that follow from them, 21 remote methods, 28 notifications, five router routes and six routes for
+static files and uploads. Two of the endpoints have paths that only exist at run time. These numbers
+count the source of all components, not what one configuration turns on.
+
+Forge-X adds these endpoints:
 
 | Added HTTP path | Requests | Added RPC names |
 | --- | --- | --- |
@@ -72,13 +76,11 @@ all components, not the endpoints enabled by a particular configuration.
 | `/machine/timelapse/settings` | GET, POST | `machine.timelapse.get_settings`, `machine.timelapse.post_settings` |
 | `/machine/timelapse/lastframeinfo` | GET | `machine.timelapse.lastframeinfo` |
 
-Forge-X explicitly registers `objects/list` as remote. Its mounted path is
-`/printer/objects/list` and its RPC name is `printer.objects.list`. Upstream
-registers it dynamically from Klippy. This changes ownership and filtering,
-not the external path. Phobos already registers the mounted API.
+Forge-X registers `objects/list` itself, as a remote endpoint with the path `/printer/objects/list`
+and the RPC name `printer.objects.list`. Moonraker registers it when Klippy names it. That changes
+who owns and filters it, but not the path. phobos registers this endpoint too.
 
-The additional notification is `notify_timelapse_event`. Additional Klippy
-remote methods are:
+Forge-X adds the notification `notify_timelapse_event` and these remote methods for Klippy:
 
 - `feather_request_forge_x_update_status`
 - `feather_start_forge_x_update`
@@ -88,76 +90,213 @@ remote methods are:
 - `timelapse_render`
 - `timelapse_cancel_render`
 
-Phobos implements all seven Feather and timelapse names.
-The existing coverage command does not score Klippy remote-method coverage.
+phobos implements all seven names of Feather and timelapse. The coverage command does not count
+remote methods.
 
-The Forge-X snapshot lacks the four `/server/analysis/*` routes, two
-`/machine/td1/*` routes and `/machine/update/upgrade` present in the newer
-upstream baseline. Their absence is version/component drift. Keep those
-Phobos implementations; a Forge-X profile must not delete them to reduce its
-API surface.
+Forge-X lacks the four routes `/server/analysis/*`, the two routes `/machine/td1/*` and
+`/machine/update/upgrade`, which the newer Moonraker has. They are missing because the version is
+older and has fewer components. phobos keeps them, and the Forge-X profile must not remove them to
+make its API smaller.
 
-The current dump covers 121/121 Forge-X endpoint paths, 129/129 RPC names and
-28/28 notifications. Upstream coverage remains 123/123 paths, 130/130 RPC names
-and 27/27 notifications. All four literal router paths match; the fifth router
-registration has a dynamic path and is not scored. These counts measure names,
-not behavioral completeness. CI checks the two baselines separately.
+phobos covers 121/121 endpoint paths of Forge-X, 129/129 RPC names and 28/28 notifications, and
+123/123 paths, 130/130 RPC names and 27/27 notifications of Moonraker. All four fixed router paths
+match. The fifth router route has a path that only exists at run time and is not counted. These
+counts measure names, not complete behavior. CI checks the two baselines separately.
 
 ## Behavior tracker
 
-Source links refer to the pinned Forge-X tree. Implementation checks use native,
-loopback, temporary-filesystem and injected-service fixtures. New print macros,
-camera captures and service/update actions have not been exercised on hardware.
+The links point to the Forge-X source at `f2c3f27`. The checks of phobos use tests in Zig, loopback
+connections, temporary files and simulated services. The new print macros, the camera captures and
+the actions on services and updates were not tried on hardware.
 
-| Area | Forge-X behavior | Phobos status and acceptance work |
-| --- | --- | --- |
-| Timelapse | [`timelapse.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/timelapse.py) limits frames/disk use, restores frames, handles parked-frame acknowledgements, final frames, rendering/export cancellation and printer transitions. | Native implementation in `timelapse.zig`. Fixtures cover capture, finalization, generation cancellation, macro acknowledgements, ZIP export, settings persistence and output collisions. A real FFmpeg test encodes and decodes a video and produces a transformed preview. See [timelapse](../TIMELAPSE.md). |
-| Packaged G-code | [`gcode_3mf.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/file_manager/gcode_3mf.py) accepts `.gcode.3mf`, selects `Metadata/plate_N.gcode` using `plateindex`, checks optional MD5 and publishes through a temporary destination file. | Implemented for `--compat forge-x`. Streaming stored/deflated extraction validates CRC, MD5 and plate selection before replacement. HTTP fixtures cover fields after the archive, metadata, malformed uploads and preservation. See [file management](../FILE_MANAGEMENT.md). |
-| Upload dialogs | [`GCode3MFUploadPrompt`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/file_manager/file_manager.py#L66) reports extraction, processing and failures through Klippy prompts, without command history. Prompt failure must not fail the upload. | Extraction/processing/start/error dialogs use sanitized quiet scripts. Preparation closes its prompt before starting a print. Errors are dismissible; unavailable prompts do not fail the upload. Physical prompt rendering remains unverified. |
-| Stock-mode print start | [`klippy_apis.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/klippy_apis.py) checks the stock-config include and `print_leveling`, selecting `LEVELING_PRINT_FILE` or `NOLEVELING_PRINT_FILE`; otherwise `SDCARD_PRINT_FILE`. | The Forge-X profile shares one builder across printer, upload/OctoPrint and queue starts. It rereads the config root's `printer.cfg` and `mod_data/variables.cfg`. Builder and queue fixtures cover macro selection and escaping. PanelDue retains its reference protocol translation. No real print command was sent. |
-| Hidden objects | Forge-X filters configured objects from `objects/list`. Its query/subscription paths remain Klippy proxies. | Paired profile tests preserve the existing query filtering in the default profile and return queried hidden objects in the Forge-X profile. Lists remain filtered. WebSocket subscriptions continue their existing proxy behavior. |
-| Excluded files | Forge-X filters configured `root/relative` entries from directory and recursive listings. | Existing `[file_manager] excludes` behavior and list/ZIP/ownership tests are retained. Phobos also filters descendants. Excludes are listing rules; root/path checks remain separate. |
-| Service permissions | [`moonraker.asvc`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker.asvc) grants `forge-x` and `guppyscreen`; Moonraker loads the data-path allowlist. | Both profiles load `<data>/moonraker.asvc`, normalize `.service` suffixes and validate bounded names. Missing files retain defaults. Invalid replacements preserve the previous list; allocation-failure and fuzz tests cover ownership. |
-| Simple service provider | Forge-X invokes `<script_path>/<service> <action>` with a configurable timeout. | Configured allowed services use the existing bounded simple runner. Internal `verify` is separate from public start/stop/restart verbs. Tests inject commands; no board restart script was executed. |
-| Update preflight | Forge-X [`git_deploy.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/update_manager/git_deploy.py) calls `verify` on the first managed service before pulling; failure aborts the update. | The Forge-X profile verifies the first managed service before Git mutation. Tests cover rejection before Git and successful verification/restart ordering in an owned local repository. |
-| Update refresh cache | `base_deploy.py` recognizes a stored `last_cfg_hash` of `***skip***` and suppresses refresh. | The Forge-X profile honors the marker on automatic refresh. Explicit refresh remains available. SQLite fixtures cover profile selection and missing markers. |
-| Feather status | [`feather_updates.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/feather_updates.py) refreshes the configured source before answering a status request. | Remote status requests now refresh that source, preserve tokens and report refresh/admission errors. Existing version/revision and idle guards remain. |
-| Feather progress | Forge-X forwards intermediate `update_manager:update_response` events, failure/conflict details and the restart message to Feather. | Active source/token progress is forwarded, including the restart message. Bounded Git failure details deduplicate conflict paths. Fixtures cover tokens, busy errors, terminal failures and progress filtering. |
-| History `exists` | Forge-X checks filename presence without comparing stored metadata mtime. | Phobos currently also checks presence. Upstream's mtime-sensitive behavior remains a separate compatibility difference for imported jobs containing metadata. |
-| ZIP recovery | Forge-X `main` (`d8c38d6`, after 1.4.2) lets `machine.update.recover` reinstall a web or zip source from the configured repository's latest release, even when the install is invalid or at the same version. A path inside a git checkout is refused. | Implemented for `--compat forge-x` (`recoverNet`); the default profile keeps upstream's git-only recovery. `update_net.zig` fixtures cover reinstalling over a missing `release_info.json` and refusing a `.git` directory. |
-| ZIP installation | Forge-X validates nonempty ZIP/CRC before removing the current installation. | Phobos already extracts/validates into a separate stage before replacing an install. Retain that stronger preservation behavior; fixture tests cover archives and failures in `update_net.zig`. |
-| Serial components | PanelDue and WLED differ substantially from the dated reference; Forge-X substitutes older serial/HTTP plumbing and removes `utils/async_serial.py`. | Source differences alone do not establish wire incompatibility. Compare externally visible commands/errors before adding profile branches. Physical accessory tests remain outstanding. |
-| Dependencies and platform | Forge-X uses `dbus_next`, alters pip requirement flags and system-dependency processing. | Python implementation/dependency choices do not belong in Phobos. Port only an observed external requirement; retain explicit platform runners and current package-operation limits. |
+### Timelapse
 
-External clients and in-process Python components need separate integration
-tests. A compatibility profile cannot load Python components. A future WASM
-host can provide extension hooks, but does not automatically port Obico,
-OctoEverywhere, Telegram Bot or other integrations.
+[`timelapse.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/timelapse.py)
+limits the number of frames and the disk space, restores frames, and handles the confirmation that
+the print head is parked, final frames, the cancellation of rendering and export, and changes of the
+printer state.
+
+phobos has its own implementation in `timelapse.zig`. Tests cover the capture, the end of a print,
+the cancellation of a rendering, the confirmations of macros, the export as ZIP, stored settings and
+output names that exist. A test with the real FFmpeg encodes and decodes a video and makes a
+transformed preview. See [timelapse](../TIMELAPSE.md).
+
+### Packaged G-code
+
+[`gcode_3mf.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/file_manager/gcode_3mf.py)
+accepts `.gcode.3mf`, selects `Metadata/plate_N.gcode` with `plateindex`, checks the MD5 sum if
+there is one, and publishes through a temporary file.
+
+phobos does this with `--compat forge-x`. It extracts stored and deflated entries as a stream and
+checks CRC, MD5 and the selected plate before it replaces a file. HTTP tests cover fields after the
+archive, metadata, malformed uploads, and that the old file is kept. See
+[file management](../FILE_MANAGEMENT.md).
+
+### Upload dialogs
+
+[`GCode3MFUploadPrompt`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/file_manager/file_manager.py#L66)
+shows extraction, processing and failures as prompts of Klippy, without an entry in the command
+history. A prompt that fails must not make the upload fail.
+
+phobos shows dialogs for extraction, processing, start and errors with quiet scripts whose text is
+cleaned. It closes the prompt of the preparation before it starts a print. Errors can be dismissed,
+and an upload does not fail when no prompt can be shown. How a real screen shows the prompts is not
+verified.
+
+### Print start with the stock firmware
+
+[`klippy_apis.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/klippy_apis.py)
+checks whether the stock configuration is included and the value of `print_leveling`. It then
+selects `LEVELING_PRINT_FILE` or `NOLEVELING_PRINT_FILE`, and `SDCARD_PRINT_FILE` in all other
+cases.
+
+With the Forge-X profile, phobos builds the command in one place for starts from the printer API,
+from uploads and OctoPrint, and from the queue. It reads `printer.cfg` and `mod_data/variables.cfg`
+in the config root each time. Tests cover the choice of the macro and the escaping. PanelDue keeps
+the translation of its protocol. No real print command was sent.
+
+### Hidden objects
+
+Forge-X removes configured objects from `objects/list`. Its paths for queries and subscriptions stay
+proxies to Klippy.
+
+phobos filters lists in both profiles. A query leaves out hidden objects in the default profile and
+returns them in the Forge-X profile. Tests check both. Subscriptions over WebSocket stay a proxy.
+
+### Excluded files
+
+Forge-X removes configured `root/relative` entries from listings of directories and from recursive
+listings.
+
+phobos does this with `[file_manager] excludes`, also for everything below an excluded directory.
+Tests cover lists, ZIP archives and ownership. Excludes only change listings. The checks of roots
+and paths are separate.
+
+### Service permissions
+
+[`moonraker.asvc`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker.asvc)
+allows `forge-x` and `guppyscreen`. Moonraker loads the list from the data path.
+
+phobos loads `<data>/moonraker.asvc` in both profiles, removes the suffix `.service` and checks
+names and their length. Without the file, the defaults stay. An invalid new list does not replace
+the old one. Tests with failing allocations and random input cover the ownership of memory.
+
+### Simple service provider
+
+Forge-X runs `<script_path>/<service> <action>` with a configurable time limit.
+
+phobos does the same with its bounded runner, for allowed services only. The internal action
+`verify` is separate from the public start, stop and restart. The tests replace the commands. No
+restart script of a printer was run.
+
+### Check before an update
+
+[`git_deploy.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/update_manager/git_deploy.py)
+calls `verify` for the first managed service before it pulls. If that fails, the update stops.
+
+phobos does this in the Forge-X profile before git changes anything. Tests with a local repository
+cover a refusal before git runs, and the order of verification and restart after a success.
+
+### Skipped automatic refresh
+
+`base_deploy.py` recognizes a stored `last_cfg_hash` of `***skip***` and then does not refresh.
+
+In the Forge-X profile phobos does not refresh such a source automatically. A refresh by request
+still works. Tests with SQLite cover the choice of the profile and a missing marker.
+
+### Feather status
+
+[`feather_updates.py`](https://github.com/DrA1ex/ff5m/blob/f2c3f272d6e27400818a514d9d31d754eeb1b5e3/.root/moonraker/components/feather_updates.py)
+refreshes the configured source before it answers a request for the status.
+
+phobos refreshes that source for such requests too, keeps the tokens, and reports when the refresh
+fails or is not allowed. The checks of version, revision and idle state apply.
+
+### Feather progress
+
+Forge-X passes the intermediate `update_manager:update_response` events, the details of failures and
+conflicts, and the message about the restart on to Feather.
+
+phobos passes on the progress of the active source and token, with the message about the restart.
+The details of git failures have a limit, and each conflicting path appears once. Tests cover
+tokens, errors while an update runs, failures at the end, and which progress is passed on.
+
+### The field `exists` in the history
+
+Forge-X only checks whether a file with that name is there. It does not compare the modification
+time that the metadata recorded.
+
+phobos compares it, as Moonraker does. A job whose file was replaced after the print therefore has
+`exists: false`, where Forge-X says true. If the metadata has no modification time, the name
+decides.
+
+### ZIP recovery
+
+In Forge-X `main` (`d8c38d6`, after 1.4.2), `machine.update.recover` installs a web or zip source
+again from the latest release of the configured repository, even if the install is invalid or has
+the same version. It refuses a path inside a git checkout.
+
+phobos does this with `--compat forge-x` (`recoverNet`). The default profile recovers only git
+sources, as Moonraker does. Tests of `update_net.zig` cover a new install over a missing
+`release_info.json` and the refusal of a `.git` directory.
+
+### ZIP installation
+
+Forge-X checks that a ZIP file is not empty and that its CRC is right before it removes the current
+install.
+
+phobos extracts and checks an archive in a separate directory before it replaces an install. Keep
+this stronger protection. Tests in `update_net.zig` cover archives and failures.
+
+### Serial components
+
+PanelDue and WLED differ a lot from the Moonraker of 2025-01-24. Forge-X uses older code for serial
+ports and HTTP, and removes `utils/async_serial.py`.
+
+Differences in the source alone do not prove that the devices would notice. Compare the commands and
+errors that can be seen from outside before you add a branch to the profile. Tests with real
+accessories are still missing.
+
+### Dependencies and platform
+
+Forge-X uses `dbus_next` and changes the options for pip and the handling of system dependencies.
+
+These choices of a Python program do not belong in phobos. Take over only what an external program
+is seen to need. The separate runners for each platform and the limits on package operations stay.
+
+### External programs
+
+External clients and Python components inside Moonraker need separate tests. No compatibility
+profile can load Python components. A future WASM host can offer hooks for extensions, but that
+alone does not bring Obico, OctoEverywhere, Telegram Bot or other integrations to phobos.
 
 ## Startup profile
 
-Use `--compat forge-x` for packaged G-code conversion, stock print macros,
-query-filter scope, update preflight, automatic-refresh skip markers and ZIP
-recovery.
-`--compat moonraker` is the default. The API dump reports the selected profile.
-Timelapse and Feather load from explicit `[timelapse]` and `[feather_updates]`
-configuration in either profile. Standard `moonraker.asvc` loading is shared.
-Preserve Forge-X's `[file_manager] file_system_observer: none` on printer kernels
-without inotify; profile selection does not override explicit component config.
+`--compat forge-x` turns on packaged G-code, the print macros of the stock firmware, queries that
+return hidden objects, the check before an update, the marker that skips an automatic refresh, and
+ZIP recovery. `--compat moonraker` is the default. The API dump names the selected profile.
 
-Run Phobos inside the Forge-X chroot for updates that use Forge-X's service
-verification and restart scripts. See [service verification](../UPDATES.md#forge-x-service-verification).
+Timelapse and Feather load in either profile if the configuration has the sections `[timelapse]` and
+`[feather_updates]`. Both profiles load `moonraker.asvc`. Keep Forge-X's
+`[file_manager] file_system_observer: none` on printers whose kernel has no inotify. The profile
+does not override what the configuration says about a component.
 
-Path checks, archive limits, authorization and idle/update guards remain active.
-Host reboot/shutdown remain no-ops. Software identity stays `phobos`, API version
-1.5.0 and the documented Python-version stub. Unavailable CAN still returns an
-empty list. These choices and optional components are not Forge-X bugs.
+Run phobos inside the Forge-X chroot for updates that use the scripts of Forge-X to verify and
+restart services. See [service verification](../UPDATES.md#forge-x-service-verification).
 
-## Rechecking
+These things are the same in both profiles. They are choices of phobos and, like its optional
+components, no bugs of Forge-X:
 
-Set `FORGE_X_SOURCE` to `.root/moonraker` in the Forge-X source tree being
-reviewed. Check its repository revision separately. These commands neither
-import Moonraker nor contact a printer:
+- Path checks, archive limits, authorization, and the checks for a running print or update stay
+  active.
+- Reboot and shutdown of the host do nothing.
+- phobos names itself `phobos` with the API version 1.5.0 and a placeholder for the Python version.
+- If CAN is not available, the answer is an empty list.
+
+## Checking again
+
+Set `FORGE_X_SOURCE` to `.root/moonraker` in the Forge-X source that you check, and check its
+revision yourself. These commands neither import Moonraker nor contact a printer:
 
 ```sh
 PYTHONPATH=tools uv run --locked python -m api_scanner diff \
@@ -168,5 +307,5 @@ PYTHONPATH=tools uv run --locked python -m api_scanner coverage \
   --baseline api/forge_x_surface.json --phobos .scratch/forge-x-api.json
 ```
 
-`diff` returns 0 for the pinned source's declarations. Both coverage gates
-return 0. Review behavior and provenance before accepting a new baseline.
+`diff` returns 0 for the source at `f2c3f27`, and both coverage gates return 0. Review the behavior
+and where the source comes from before you accept a new baseline.

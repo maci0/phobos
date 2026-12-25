@@ -1,13 +1,14 @@
-"""Minimal Klipper API-server stub for performance benchmarking.
+"""A small stand-in for Klippy, for benchmarks.
 
-Speaks the real Klipper unix-socket protocol (JSON-RPC 2.0 frames delimited by
-\\x03) and answers instantly from canned data, so a Moonraker-compatible server's
-OWN request handling can be measured without a live Klipper in the loop. Both
-phobos and stock Moonraker connect to it identically.
+It speaks the protocol of the Klipper API server on a Unix socket: JSON-RPC 2.0
+frames that end with \\x03. It answers at once from fixed data, so a benchmark
+measures how a Moonraker-compatible server handles its requests, and not Klippy.
+phobos and Moonraker connect to it in the same way.
 
-Responds to: info, objects/list, objects/query, objects/subscribe,
-gcode/subscribe_output, register_remote_method, gcode/script, and anything else
-with an empty result. No status pushes (benchmarks hit request/response paths).
+It has data for list_endpoints, info, objects/list, objects/query and
+objects/subscribe. gcode/subscribe_output, register_remote_method, gcode/script
+and everything else get an empty result. It sends no status updates, because the
+benchmarks measure requests and replies.
 
 Usage: uv run --locked python klippy_stub.py .scratch/<run>/klippy.sock
 """
@@ -132,7 +133,7 @@ def _handle(method: str, params: dict[str, object]) -> dict[str, object]:
         }
     if method == "gcode/help":
         return {}
-    # gcode/script, gcode/subscribe_output, register_remote_method, etc.
+    # gcode/script, gcode/subscribe_output, register_remote_method and the rest.
     return {}
 
 
@@ -163,7 +164,7 @@ def serve_conn(conn: socket.socket) -> None:
                 method = msg.get("method", "")
                 params = msg.get("params") or {}
                 if mid is None:
-                    continue  # notification / no reply expected
+                    continue  # a notification gets no reply
                 result = _handle(method, params)
                 reply = (
                     json.dumps(
@@ -182,7 +183,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
         print(
-            "provide an unused Unix socket path in an owned directory", file=sys.stderr
+            "usage: klippy_stub.py SOCKET (a new path in a directory of your own)",
+            file=sys.stderr,
         )
         return 2
     path = argv[0]

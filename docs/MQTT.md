@@ -1,42 +1,58 @@
 # MQTT
 
-`[mqtt]` connects to `address`, using `mqtt_protocol: v3.1.1` by default.
-`v3.1` and `v5` select those wire protocols. An invalid option disables
-the component with a warning in the log and in `server.info`, and leaves out
-MQTT sensors and power devices, which need `[mqtt]`. MQTT 3.1 requires an alphanumeric client ID
-of 1 to 23 bytes; an omitted or empty `client_id` gets a generated 22-byte ID.
-The ID remains stable across reconnects in that process. TLS uses the system
-certificate bundle and verifies the broker host name. One 5-second deadline
-covers the TCP connect, the TLS handshake and CONNACK; an expired connect
-retries like any other connection failure. Retries start after 500 ms and
-double to 30 seconds; a connection that lasts 30 seconds resets the delay.
-Repeats of the same connect error are not logged. When the broker refuses the
-connection, `server.info` lists `mqtt` in `failed_components` until a restart,
-as Moonraker does; the retries go on.
+With an `[mqtt]` section, phobos connects to the broker at `address`. `mqtt_protocol` is `v3.1.1` by
+default and can be `v3.1` or `v5`.
 
-`server.mqtt.publish` waits for PUBACK at QoS 1 and PUBCOMP at QoS 2. An omitted
-`timeout` waits until completion or disconnect. A nonpositive timeout expires
-immediately. A finite timeout covers the write and acknowledgement; expiry
-closes that session before its packet ID can be reused. QoS 0 completes after
-the write. `server.mqtt.subscribe` removes its broker subscription after its
-last request returns, including timeout and cancellation. Sensor subscriptions
-and the API request subscription remain active. `[sensor <name>] qos` sets the QoS
-of its `state_topic` subscription; absent or 0 uses `default_qos`.
+An invalid option turns MQTT off. The log and `server.info` show a warning. MQTT sensors and MQTT power
+devices are then left out too, because they need `[mqtt]`.
 
-The client bounds its acknowledgement window to 32 packets and inbound packets
-to 8 MiB. MQTT 5 also enforces the broker's receive maximum, maximum QoS,
-retain availability and maximum packet size, and uses its server keepalive.
-A broker that accepts no bytes of a packet for 5 seconds fails the write and
-closes the connection. A subscription the broker refuses is logged and the
-connection stays open. A `qos` of 0 selects `default_qos`, as in Moonraker.
-Shutdown gives retained offline publication and DISCONNECT a one-second budget,
-then cancels pending requests and closes the socket. The offline Last Will
-covers an interrupted close.
+## Connection
+
+MQTT 3.1 needs an alphanumeric `client_id` of 1 to 23 bytes. If it is missing or empty, phobos makes
+up an ID of 22 bytes and keeps it until it exits, also when it reconnects. TLS uses the certificates
+of the system and checks the host name of the broker.
+
+The TCP connection, the TLS handshake and the broker's CONNACK share one deadline of 5 seconds. When
+it passes, phobos tries again as after any other failed connection. The first retry comes after
+500 ms, and the delay doubles up to 30 seconds. A connection that lasts 30 seconds resets it. If the
+same error repeats, it is logged once.
+
+When the broker refuses the connection, `server.info` lists `mqtt` in `failed_components` until a
+restart, as Moonraker does. The retries go on.
+
+On exit phobos has one second to publish its offline message, which the broker retains, and to send
+DISCONNECT. Then it cancels waiting requests and closes the socket. If that is interrupted, the Last
+Will tells the other clients that phobos is offline.
+
+## Publish and subscribe
+
+`server.mqtt.publish` waits for the broker: for PUBACK at QoS 1 and for PUBCOMP at QoS 2. At QoS 0 it
+is done after the write. `timeout` limits the write and the acknowledgement together:
+
+- Without `timeout`, the request waits until it is complete or the connection is lost.
+- A timeout of zero or less expires at once.
+- When a timeout expires, phobos closes the session, because its packet ID must not be used again.
+
+`server.mqtt.subscribe` waits for one message. When the last request for a topic has returned, also
+after a timeout or a cancellation, phobos unsubscribes from it at the broker. The subscriptions of the
+sensors and of the API request topic stay active.
+
+A `qos` of 0 means `default_qos`, as in Moonraker. For a `[sensor <name>]`, `qos` applies to the
+subscription to its `state_topic`, and an absent value also means `default_qos`.
+
+## Limits
+
+- At most 32 packets wait for an acknowledgement.
+- An incoming packet may have 8 MiB.
+- If the broker accepts no byte of a packet for 5 seconds, the write fails and the connection closes.
+- If the broker refuses a subscription, phobos logs it and keeps the connection.
+- With MQTT 5, phobos also follows the broker's receive maximum and keepalive. Publishing fails if the
+  message is larger or its QoS is higher than the broker accepts, or if it should be retained and the
+  broker cannot do that.
 
 ## Credentials
 
-`username` and `password` render through the same bounded template subset used
-by sensor templates. For example:
+`username` and `password` are templates, in the same limited language that sensors use. For example:
 
 ```ini
 [mqtt]
@@ -45,22 +61,21 @@ username: {secrets.mqtt.username}
 password: {secrets.mqtt.password}
 ```
 
-Secrets come from `<data_path>/moonraker.secrets`. If that is not a regular
-file, `[secrets] secrets_path` provides a fallback. JSON objects and INI sections
-are supported. INI keys are lowercase, default values inherit from `[DEFAULT]`,
-and inline `#` and `;` characters remain literal. Object lookup also supports
-`secrets.get('key', default)`. Rendered credentials are stripped of surrounding
-whitespace. Full Jinja2 remains outside the template subset.
+The secrets come from `<data_path>/moonraker.secrets`. If that is not a regular file, phobos reads the
+file named by `[secrets] secrets_path`. Both JSON objects and INI sections work. In an INI file the
+keys are lowercase, sections inherit the values of `[DEFAULT]`, and `#` and `;` inside a line are
+ordinary characters. A template can also use `secrets.get('key', default)`. Spaces around the finished
+user name and password are removed. Full Jinja2 is not supported.
 
-The deprecated `password_file` reads and strips a UTF-8 file. When both options
-exist, the file is checked first and the `password` template takes precedence.
-A password without a username is not sent in CONNECT. `~` and `~/...` expand
-from the startup HOME directory; named-user home paths are rejected.
+The older option `password_file` reads the password from a UTF-8 file and removes the spaces around
+it. If both options are set, phobos checks the file first, but the `password` template wins. A
+password without a user name is not sent. `~` and `~/...` mean the HOME directory at startup, and paths
+to the home of another user are refused.
 
-Credential files are limited to 1 MiB. INI default expansion is limited to
-4,096 entries and 1 MiB of copied key/value text. Invalid secrets formats
-produce a warning and empty secrets, matching Moonraker; read, size and
-allocation failures disable MQTT rather than silently dropping credentials.
+A credential file may have 1 MiB. Values inherited from `[DEFAULT]` may add up to 4,096 entries and
+1 MiB of text. If the format of the secrets is invalid, phobos warns and continues with empty secrets,
+as Moonraker does. If the file cannot be read, is too large or does not fit into memory, MQTT is
+turned off, so the credentials are never dropped silently.
 
 ## Klippy status
 
@@ -74,37 +89,43 @@ status_interval: 0.5
 publish_split_status: false
 ```
 
-Each line selects an object. An omitted equals sign selects all fields; an
-empty value after equals selects no fields. `status_interval` defaults to zero
-for immediate updates; an explicitly configured interval must exceed 0.25
-seconds. Timed updates merge changed fields and keep the last event time.
-The initial subscribed snapshot is included. A physical Klippy disconnect
-flushes pending status; shutdown and error states continue to publish while
-Klippy remains connected. Updates received while MQTT is disconnected drop.
+Each line of `status_objects` selects one object. Without an equals sign, all its fields are sent. An
+equals sign with nothing after it selects no field.
 
-The default topic is `<instance>/klipper/status` with
-`{"eventtime": ..., "status": {...}}`, without retention. With
-`publish_split_status: true`, each field uses the retained topic
-`<instance>/klipper/state/<object>/<field>` and
-`{"eventtime": ..., "value": ...}`. Both modes use `default_qos`.
+`status_interval` is zero by default, which sends every update at once. If you set it, it must be more
+than 0.25 seconds. phobos then collects the changed fields and sends them with the time of the last
+event.
 
-Status handlers copy selected fields into a queue; a joined worker performs
-broker I/O outside Core. Each snapshot and merged cache is limited to 64 KiB.
-The pending queue holds up to 32 updates and 256 KiB, plus a disconnect marker.
-Rejected updates are logged. Persistent sensor and power filters are limited to 128
-filters and 64 KiB of topic text. Concurrent one-shot subscription waits are
-limited to 16. Finite request timeouts above one day are capped to keep
-platform deadlines representable.
+The first complete status is included. If it arrived before the broker was connected, phobos asks
+Klipper for it once more. Later updates that arrive while MQTT is disconnected are lost. When the
+connection to Klippy breaks, phobos sends what is still waiting. In a shutdown or error state Klippy
+stays connected, and updates continue.
 
-Loopback broker tests cover all protocol versions, QoS acknowledgement and
-timeout behavior, shared subscription cleanup, retained status topics,
-initial snapshots, timed merges, disconnect flushes and bounded shutdown.
+By default all objects go to the topic `<instance>/klipper/status` as
+`{"eventtime": ..., "status": {...}}`, and the broker does not retain them. With
+`publish_split_status: true`, each field has a retained topic
+`<instance>/klipper/state/<object>/<field>` with `{"eventtime": ..., "value": ...}`. Both use
+`default_qos`.
+
+The selected fields are copied into a queue, and a separate worker sends them, so a slow broker does
+not hold up other requests. These limits apply:
+
+- 64 KiB for one status and for the collected changes
+- 32 waiting updates with 256 KiB together, plus a mark for a lost connection. A refused update is
+  logged.
+- 128 topic filters with 64 KiB of text for sensors and power devices
+- 16 requests at once that wait for a message
+- one day for a request timeout; a longer one counts as one day
+
+Tests with a broker on loopback cover all protocol versions, acknowledgements and timeouts, the end of
+shared subscriptions, retained status topics, the first status, collected updates, the last updates
+when Klippy disconnects, and shutdown within its time.
 
 ## Template expressions
 
-Use Moonraker's single braces for values and `{% ... %}` for control flow.
-For a JSON payload such as `{"lamp":"ON","fan":"OFF"}`, this expression
-selects the lamp state for a [power device](POWER_BUTTONS.md).
+Write a value in single braces, as in Moonraker, and control flow as `{% ... %}`. For the JSON message
+`{"lamp":"ON","fan":"OFF"}`, this template reads the state of the lamp for a
+[power device](POWER_BUTTONS.md):
 
 ```ini
 state_response_template:
@@ -114,28 +135,33 @@ state_response_template:
     {% endfor %}
 ```
 
-A loop binds its own variables and `loop`. Nested loops restore the enclosing
-bindings on exit. Iterating an object yields keys in insertion order. Use
-`keys()`, `values()` or `items()` to select keys, values or pairs. The
-`list` and `tojson` filters convert collections. An explicit JSON null is
-defined and passes `is none`. Missing names or keys pass `is undefined`
-and use the fallback in `default`.
-`set` assigns one plain name and `for` binds one or two. Tuple targets and
-attribute targets such as `{% set ns.x = 1 %}` are configuration errors.
+### Loops and variables
 
-List, tuple and dict literals are supported, as are `"%s" % value` formatting
-(`%s`, `%d`, `%i`, `%f`, `%.Nf`, `%%`), the `urlencode` filter and the string
-methods `startswith`, `endswith`, `split`, `strip`, `lower`, `upper` and
-`replace`. Filters take their arguments by position or by Jinja's names, such
-as `round(precision=1)`. `{%-`, `-%}`, `{-` and `-}` strip the whitespace
-next to them, and `{% raw %}` keeps braces as text.
+A loop has its own variables and `loop`. When an inner loop ends, the variables of the outer one are
+back. A loop over an object gives its keys in the order in which they were added; use `keys()`,
+`values()` or `items()` to choose keys, values or pairs. `set` assigns one plain name, and `for` one
+or two. Other targets, such as `{% set ns.x = 1 %}`, are configuration errors.
 
-As in Jinja, text is not a number: `payload + 1` is an error, and
-`payload|float + 1` is not. A key or index that does not exist is undefined, and
-looking further into it (`a.missing.b`) is an error.
+The filters `list` and `tojson` convert lists and objects. A JSON null counts as defined and passes
+`is none`. A missing name or key passes `is undefined` and takes the value given to `default`.
 
-Every expression is checked when the configuration is loaded. Slices, block
-`set`, `with`, tests with arguments (`is divisibleby(2)`), format widths and
-filters such as `sort`, `sum`, `min` and `max` are not supported. An unknown
-filter or test is an error when it is evaluated. This bounded subset does not
-execute arbitrary Python or load Jinja extensions.
+As in Jinja, text is not a number: `payload + 1` is an error, `payload|float + 1` works. A key or
+index that does not exist is undefined, and looking further into it (`a.missing.b`) is an error.
+
+### What is supported
+
+- lists, tuples and dictionaries written out, and slices
+- text formatting with `"%s" % value`, for `%s`, `%d`, `%i`, `%f`, `%.Nf` and `%%`, also with a width
+- string methods such as `startswith`, `endswith`, `split`, `strip`, `lower`, `upper` and `replace`
+- filters such as `urlencode`, `sort`, `sum`, `min` and `max`. Arguments go by position or by Jinja's
+  names, as in `round(precision=1)`.
+- tests with arguments, as in `is divisibleby(2)`
+- `{%-`, `-%}`, `{-` and `-}`, which remove the spaces next to them
+- `{% raw %}`, which keeps braces as text
+
+### What is not
+
+phobos checks every expression when it loads the configuration. Block `set`, `with`, macros, changing
+a list in place and Jinja extensions are missing, and so are some filters: [TODO.md](../TODO.md) has
+the list. An unknown filter or test is only an error when the template runs. Templates cannot run
+Python code.

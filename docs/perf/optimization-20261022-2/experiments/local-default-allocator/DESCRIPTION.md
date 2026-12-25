@@ -1,1 +1,1 @@
-Focused C startup allocator versus SMP, both 64 KiB reader. C selected to use the standard startup choice; observed RSS ranges overlap.
+Focused comparison of the C startup allocator with SMP, both with the 64 KiB reader. C was selected to use the standard startup choice; the observed RSS ranges overlap.

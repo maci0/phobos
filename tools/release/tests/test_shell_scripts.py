@@ -1,4 +1,4 @@
-"""Behavior of repository shell scripts on hosts and paths CI does not cover."""
+"""Tests of the shell scripts on hosts and paths that do not occur in CI."""
 
 from __future__ import annotations
 

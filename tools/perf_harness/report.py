@@ -1,4 +1,4 @@
-"""Format one vegeta JSON report from stdin."""
+"""Read a JSON report of Vegeta from stdin and print it as one line."""
 
 import json
 import sys

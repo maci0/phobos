@@ -1,118 +1,148 @@
 # Build and release automation
 
-[CI](https://github.com/maci0/phobos/actions/workflows/ci.yml) runs on main
-pushes, pull requests, `v*` tags and manual dispatch. It uses GitHub-hosted
-Ubuntu 24.04 runners, with native x86-64 and AArch64 execution. It has no
-printer credentials and does not deploy to a printer.
+[CI](https://github.com/maci0/phobos/actions/workflows/ci.yml) runs when `main` changes, for pull
+requests, for `v*` tags and when someone starts it by hand. It uses GitHub's Ubuntu 24.04 machines,
+with real x86-64 and AArch64 processors. It has no access to a printer and installs nothing on one.
+A second workflow, [Pages](#publish-the-website), publishes the website.
 
-## Checks and build artifacts
+## What it checks
 
-- Zig 0.17.1 is downloaded from the official archive (`scripts/setup-ci-zig.sh`)
-  and checked against the pinned SHA-256 for the runner architecture. An
-  interrupted download resumes, and the archive is cached between jobs. The
-  checksum is verified on cached archives too. Python
-  3.12 tooling uses `uv.lock`.
-- Formatting, build-policy tests, SQLite source hashes, Python tests and API
-  registration/table checks must pass. Python lint/format checks cover the
-  maintained performance and release helpers, and `ty` also covers
-  the scanner/conformance tree; scanner behavior is tested.
-  The checks job installs the pinned Vegeta (`scripts/install-vegeta.sh`) so the
-  loadtest body-draining test runs instead of skipping, and reports Python skip
-  reasons (`-rs`), all per-test durations (`--durations=0`), and saves
-  the JUnit report (`.scratch/ci-pytest-junit.xml`, uploaded as the
-  `pytest-junit` artifact) so per-test times and skip reasons survive
-  the run instead of living only in the log.
-- Upstream and Forge-X API baselines have separate coverage gates. The generated
-  upstream table identifies Forge-X extensions without changing the vendor pin.
-- The complete standalone daemon suite runs in Debug, ReleaseSafe and ReleaseFast
-  on x86-64, and ReleaseSafe and ReleaseFast on native AArch64. The physical-Klippy
-  fixture may skip. OpenSSL, socat and FFmpeg are installed for TLS and native
-  timelapse encoding/decoding fixtures.
-  Logs are retained as artifacts. No test uses a live printer database.
-  `scripts/check.sh` also compiles the JSON SIMD tests for every shipped CPU
-  profile and runs the x86-64 ones at the shipped vector width.
-- All eight [Linux profiles](BUILDS.md) build independently. The build helper
-  checks ELF class/machine, static linkage, ARM and MIPS ABI/FPU attributes and checksums.
-- The exact x86-64 and AArch64 release assets execute natively, check their
-  C/Zig floating-point ABI probes and dump the API for the coverage gate.
-  `tools/release/restart_smoke.py` restarts each through `server.restart`.
-  ARM32 and MIPS execution remain separate hardware checks; CI does not use QEMU.
-- Per-profile artifacts are assembled into one `release-bundle`, checked again
-  for all required profiles and checksums. Missing, corrupt, duplicated or
-  wrong-version assets fail preparation. Relative release-note links become
-  versioned repository links.
+The `checks` job runs formatting checks, build-policy tests, SQLite source hashes, Python tests and the
+checks of the API names and tables.
 
-Daemon tests start at checkout (they read no `checks` output); profile builds
-wait only for a seconds-long `profiles` job that lists `scripts/build-release.sh`'s
-static profile array. Packaging needs `[checks, tests, build, native-smoke]`,
-so a failed check still blocks the bundle and publication; it only stops
-delaying the test/build matrices behind the full `check.sh` run.
+- Python lint and format checks cover the maintained performance and release tools. `ty` also covers
+  the scanner and the conformance code. The behavior of the scanner is tested.
+- The job installs the pinned Vegeta (`scripts/install-vegeta.sh`), so that the load test that reads
+  answer bodies runs and is not skipped.
+- Python tests show why a test was skipped (`-rs`) and how long each one took (`--durations=0`). The
+  JUnit report `.scratch/ci-pytest-junit.xml` is kept as the artifact `pytest-junit`, so both are
+  available after the run.
+- The API names are checked twice, once against Moonraker and once against Forge-X. The generated
+  Moonraker table marks Forge-X extensions without changing the pinned version.
+- `scripts/check.sh` also compiles the JSON SIMD tests for every CPU profile in the release and runs the
+  x86-64 ones at the vector width that is shipped.
 
-The workflow actions are pinned to full commits. Ordinary jobs have read-only
-repository permissions; checkout does not persist credentials. Only the final
-tag publication job receives `contents: write` and the two permissions for
-signed build provenance. New main/PR runs cancel older
-runs for the same ref; tag runs are not canceled by this policy.
+The `tests` job runs the whole daemon test program on x86-64 in Debug, ReleaseSafe and ReleaseFast, and
+on AArch64 in ReleaseSafe and ReleaseFast. OpenSSL, socat and FFmpeg are installed for the TLS and
+timelapse tests. The test that needs a real Klippy may be skipped. The logs are kept as artifacts. No
+test uses the database of a real printer.
+
+The `build` job builds each of the eight [Linux profiles](BUILDS.md) on its own. It checks the ELF class
+and machine, static linking, the ABI and FPU attributes of ARM and MIPS, and the checksums.
+
+The `native-smoke` job runs the finished x86-64 and AArch64 files. It checks the C and Zig floating-point
+ABI, compares the API of the program with the baseline and restarts it through `server.restart` with
+`tools/release/restart_smoke.py`. CI does not use QEMU, so running the ARM32 and MIPS files remains a
+separate check on hardware.
+
+The `package` job collects the files of all profiles into one `release-bundle` and checks again that
+every profile and checksum is there. A file that is missing, damaged, present twice or of the wrong
+version stops it. Relative links in the release notes become links to the repository at that version.
+
+### Toolchain
+
+`scripts/setup-ci-zig.sh` downloads Zig 0.17.1 from the official archive and checks it against the
+pinned SHA-256 for the processor. An interrupted download continues where it stopped. The archive is
+cached between jobs, and the checksum is verified for a cached archive too. The Python 3.12 tools come
+from `uv.lock`.
+
+### Order and permissions
+
+`tests` starts at once. `build` waits only for the `profiles` job, which takes seconds and lists the
+profiles in `scripts/build-release.sh`. `package` needs `[checks, tests, build, native-smoke]`. A failed
+check therefore still stops the bundle and the release, but the tests and builds do not wait for the
+whole run of `check.sh`.
+
+All actions are pinned to full commits. Ordinary jobs can only read the repository, and the checkout
+does not store credentials. Only the last job, which publishes a tag, gets `contents: write` and the
+two permissions for signed build provenance. A new run for `main` or a pull request cancels the older
+run of the same ref. Runs for tags are not canceled this way.
+
+Artifacts of a run (test logs, the files of each profile, the release bundle) are kept for 14 days. The
+files of the published GitHub release are the permanent copy.
+
+Rules and branch protection of the repository are managed separately. A green run alone does not stop a
+maintainer from pushing an unverified commit to `main`.
 
 ## Versioning
 
-`build.zig.zon` `.version` is the single source of truth: `phobos --version`,
-the CLI schema, release asset names, ZIP metadata and the `v<VERSION>` tag all
-derive from it, and the tag check below refuses a mismatch. Pre-1.0, minor
-bumps may carry breaking changes (v0.6.0 changed `--version` text, CLI error
-shape and raised the minimum Zig to 0.17.1); patch releases are bugfixes only.
-Breaking changes must be named in the release notes. The notes' commit
-count must match history at tag time (gated by
-`test_current_notes_commit_count_matches_history`), and every versioned
-`README.md` install example must name the current version (gated by
-`test_current_version_notes_and_readme_agree`). Support policy: only the
-latest release is supported; security fixes land in a new patch release, not
-by amending a published one.
+The version is written once, as `.version` in `build.zig.zon`. `phobos --version`, the CLI schema, the
+names of the release files, the ZIP metadata and the tag `v<VERSION>` all follow from it, and a tag that
+does not match is refused.
+
+Before 1.0, a minor version may break compatibility. For example, v0.6.0 changed the text of
+`--version` and the form of CLI errors, and raised the minimum Zig version to 0.17.1. The release notes
+must name every breaking change. Patch releases only fix bugs. Only the latest release is supported. A
+security fix comes as a new patch release, and a published release is never changed.
+
+Two tests guard the documents. `test_current_notes_commit_count_matches_history` compares the number of
+commits in the release notes with the history. `test_current_version_notes_and_readme_agree` checks
+that every installation example in `README.md` names the current version.
 
 ## Publish a release
 
-1. Update `.version` in `build.zig.zon` and add `docs/releases/v<VERSION>.md`.
-   Also update the latest-release link and the versioned install examples in
-   `README.md` (the download URL, asset names and on-printer paths).
-2. Commit verified changes to main and wait for CI to pass.
-3. Create an annotated `v<VERSION>` tag and push it normally. Never move a
-   published tag or overwrite its assets.
+1. Set `.version` in `build.zig.zon` and add `docs/releases/v<VERSION>.md`. In `README.md`, change the
+   link to the latest release and the version in the installation examples: the download address, the
+   file names and the paths on the printer.
+2. Commit the verified changes to `main` and wait until CI has passed.
+3. Create an annotated tag `v<VERSION>` and push it normally. Never move a published tag or replace its
+   files.
 
-Tag checks require the package version to match, an annotated tag pointing to
-the checked commit, that commit to be reachable from main, and nonempty release
-notes. Only a tag push can publish. Main, pull-request and manual runs produce
-the verified bundle without publishing anything.
+Only a pushed tag publishes. Runs for `main`, pull requests and by hand make the verified bundle and
+stop there. CI refuses a tag unless all of these are true:
 
-After all tests, builds, native smoke checks and packaging pass, CI creates a
-draft GitHub release containing the eight binaries, their ZIP packages, the
-`phobos-v<version>-LICENSE.txt` notice for the bare binaries, `SHA256SUMS`,
-`profiles.tsv` and the CycloneDX SBOM (`sbom.cdx.json`, from
-`tools/release/prepare.py`). It downloads those uploaded files, repeats ELF/checksum checks
-and compares `SHA256SUMS`, `profiles.tsv` and the SBOM before publishing the draft. An upload/verification
-failure leaves the release unpublished. An existing release causes creation to
-fail; the workflow has no clobber path. On failure or cancellation the publish job removes
-only its own still-draft release for the tag (never the tag, never a
-published release), so the job can be rerun; inspect the job log before
-rerunning. Stable `major.minor.patch` versions are supported.
-Before publishing the draft, the job adds GitHub SLSA build provenance
-(`actions/attest-build-provenance`, permissions `id-token: write` and
-`attestations: write`) over every shipped asset (`phobos-*`,
-`SHA256SUMS`, `sbom.cdx.json`, `profiles.tsv`, `buildinfo.txt` and
-`release-notes.md`), so
-an attestation failure leaves an unpublished draft instead of a live
-release with no rerun path; verify a download with
-`gh attestation verify <asset> --repo maci0/phobos`.
+- the version of the package matches
+- the tag is annotated and points to the checked commit
+- `main` contains that commit
+- the release notes are not empty
 
-Repository rules or branch protections are managed separately. A green workflow
-does not itself prevent a maintainer from pushing an unverified main commit.
+Only versions of the form `major.minor.patch` are supported.
 
-Uploaded artifacts (test logs, per-profile releases, the release bundle) are
-retained for 14 days; the published GitHub release assets are the durable copy.
+When everything has passed, CI does this:
+
+1. It creates a draft release on GitHub with the eight binaries, their ZIP packages,
+   `phobos-v<version>-LICENSE.txt` with the notices for the bare binaries, `SHA256SUMS`, `profiles.tsv`,
+   `buildinfo.txt` and the CycloneDX SBOM (`sbom.cdx.json`, from `tools/release/prepare.py`).
+2. It downloads these files again, repeats the ELF and checksum checks and compares `SHA256SUMS`,
+   `profiles.tsv`, `buildinfo.txt` and the SBOM.
+3. It adds GitHub's SLSA build provenance (`actions/attest-build-provenance`, with the permissions
+   `id-token: write` and `attestations: write`) for every file: `phobos-*`, `SHA256SUMS`,
+   `sbom.cdx.json`, `profiles.tsv`, `buildinfo.txt` and `release-notes.md`.
+4. It publishes the draft.
+
+If a step fails or is canceled, nothing is published. The job then deletes its own draft for this tag,
+but never the tag or a published release, so it can run again. Read its log first. If a release for the
+tag already exists, the job fails and overwrites nothing.
+
+To verify a download, run `gh attestation verify <asset> --repo maci0/phobos`.
+
+## Publish the website
+
+[Pages](https://github.com/maci0/phobos/actions/workflows/pages.yml) (`.github/workflows/pages.yml`)
+builds the [website](SITE.md) and publishes it on GitHub Pages. It runs when a push to `main` changes one
+of these, and when someone starts it by hand:
+
+- `site/`, `tools/site/` or the workflow itself
+- the data that the pages show: `api/api_surface.json`, `api/forge_x_surface.json`,
+  `docs/api/API_COVERAGE.md`, `docs/api/CLIENT_API_COVERAGE.md` and `build.zig.zon`
+
+The `build` job runs `python3 tools/site/build.py --out .scratch/site` and uploads the result. The
+`deploy` job publishes it, and only from `main`, because a run by hand can start from any branch. The
+time limits are 5 minutes for `build` and 10 minutes for `deploy`.
+
+As in CI, the actions are pinned to full commits, and the checkout does not store credentials. The
+workflow can only read the repository. Only `deploy` gets the two permissions for publishing,
+`pages: write` and `id-token: write`. A deployment that has started always finishes. Of the runs that
+wait for it, only the newest is kept.
+
+Pages does not wait for CI and runs no tests. The tests of the website (`tools/site/tests`) are part of
+the `checks` job in CI. One of them checks that the workflow pins its actions and watches every data file
+that the pages use.
 
 ## Local checks
 
-`scripts/check.sh` reproduces the `checks` job below in order (same tool
-versions via `uv.lock` and the pinned Zig). The remaining jobs need:
+`scripts/check.sh` does the same as the `checks` job, in the same order and with the same tool versions
+(`uv.lock` and the pinned Zig). For the other jobs, run:
 
 ```sh
 uv sync --locked --python 3.12.11
@@ -121,21 +151,21 @@ scripts/test.sh ReleaseSafe
 scripts/test.sh ReleaseFast
 uv run --locked python -m pytest tools/api_scanner/tests \
   tools/client_api_scanner/tests tools/perf_harness/tests tools/release/tests \
-  --basetemp=.scratch/ci-pytest
+  tools/site/tests --basetemp=.scratch/ci-pytest
 scripts/build-release.sh
 scripts/build-release.sh --verify-only
 ```
 
-`test-artifact` now installs `bin/phobos-tests` under the selected Zig prefix.
-`scripts/test.sh` builds it under `.scratch/tests-<mode>/` and runs that exact
-artifact with separate build/run timeouts. It does not discover a test binary
-by cache timestamp or use the build runner's listen protocol.
+`scripts/test.sh` builds `bin/phobos-tests` under `.scratch/tests-<mode>/` and runs exactly that file,
+with one time limit for the build and one for the run. The build step behind it is `test-artifact`,
+which installs the test program under the selected Zig prefix. The script does not search for a test
+program by its time in the cache and does not use the listen protocol of the build runner.
 
-The HTTP fixture disables spare async workers and uses `Io.concurrent` for its
-accept loop and WebSocket emitter. Blocking peers must make concurrent progress
-even on a two-core runner. The measurement smoke suite also checks that an EXIT
-trap triggered by a failure stops both owned children, including on Bash 5.2.
+The HTTP test server turns off spare async workers and uses `Io.concurrent` to accept connections and to
+send WebSocket messages, because clients that block must not stop each other even on a machine with two
+cores. The tests of the measurement scripts also check that a failure stops both child processes through
+the EXIT trap, including on Bash 5.2.
 
-When dependencies change, run `uv lock --python 3.12.11`, review the dependency
-and hash changes, and rerun the Python checks. Keep the Zig archive URL/hash,
-package minimum compiler and build-profile assumptions in step.
+After a change of dependencies, run `uv lock --python 3.12.11`, read the changes to packages and hashes,
+and run the Python checks again. Keep the address and hash of the Zig archive, the minimum compiler
+version of the package and the assumptions of the build profiles in step.

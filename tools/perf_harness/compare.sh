@@ -1,16 +1,18 @@
 #!/usr/bin/env sh
-# Side-by-side load comparison of two Moonraker-compatible backends (e.g. stock
-# Moonraker vs phobos) on the SAME hardware, so the numbers are apples-to-apples.
+# Send the same load to two Moonraker-compatible servers, for example Moonraker
+# and phobos, one after the other. Both must run on the same hardware, or the
+# numbers cannot be compared.
 #
-# Run each backend on the same host (swap them onto one port, or run on two
-# ports), then:
+# Start both servers on that host, on two ports or swapped onto one port, then
+# run:
 #   tools/perf_harness/compare.sh <hostA:portA> <labelA> <hostB:portB> <labelB> [rate] [dur]
 #
-# Reports requests/s, success ratio, and latency percentiles for each.
+# For each server this prints the requests per second, the share of successful
+# requests and the latency percentiles.
 set -eu
 export LC_ALL=C
 export TZ=UTC
-# sh has no pipefail, so each stage writes a file and is checked on its own.
+# sh has no pipefail, so every step writes a file and is checked by itself.
 A="${1:?usage: compare.sh hostA:portA labelA hostB:portB labelB [rate] [dur]}"
 LA="${2:?provide labelA}"; B="${3:?provide hostB:portB}"; LB="${4:?provide labelB}"
 RATE="${5:-200}"; DUR="${6:-15s}"
@@ -26,7 +28,7 @@ run() {
   target="$1"; label="$2"
   case "$label" in
     *ReleaseFast*) ;;
-    *) echo "compare: warning: label '$label' does not name ReleaseFast; confirm $target is the shipped ReleaseFast build before recording figures (this script builds nothing)" >&2 ;;
+    *) echo "compare: warning: label '$label' does not say ReleaseFast. This script builds nothing: make sure that $target runs the released ReleaseFast build before you record its numbers" >&2 ;;
   esac
   echo "================ $label  ($target, $RATE req/s, $DUR) ================"
   sed "s#TARGET#${target}#g" "$DIR/targets.txt" > "$WORK/targets"

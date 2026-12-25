@@ -18,11 +18,10 @@ env:
   LC_ALL: C
   TZ: UTC
 
-# One group per ref: a PR run (refs/pull/N/merge) and the main push
-# run for the same tree use different refs, so neither cancels the
-# other; the same commit can be gated twice (PR, then main). That
-# duplication is the cost of branch protection on both; superseded
-# runs of the same ref are cancelled instead.
+# A newer run of the same ref cancels the older one, except for tags. The run of
+# a pull request (refs/pull/N/merge) and the run of the push to main have
+# different refs, so the same commit can be tested twice. Branch protection needs
+# both.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -40,22 +39,19 @@ jobs:
       - name: Install shell-check dependencies
         run: |
           sudo apt-get update
-          # Exact versions: a floating apt install lets an unreviewed
-          # ripgrep/shellcheck/jq change CI behavior between runs.
-          # Keep in step with the version gates in scripts/check.sh.
+          # Exact versions, so that a new ripgrep, shellcheck or jq cannot
+          # change the results between two runs. scripts/check.sh requires the
+          # same versions.
           sudo apt-get install --no-install-recommends -y \
             ripgrep=14.1.0-1 shellcheck=0.9.0-1 jq=1.7.1-3ubuntu0.24.04.4
           sudo scripts/install-vegeta.sh
-      # Single source of truth: scripts/check.sh mirrors this job locally.
-      # It installs the pinned Vegeta into .scratch when missing.
+      # All checks are in scripts/check.sh, so a developer runs the same ones.
+      # It installs the pinned Vegeta into .scratch when it is missing.
       - run: bash scripts/check.sh
-      # Per-test times + skip reasons are saved, not just printed: the
-      # junit file carries each test's duration and skipped count, so a
-      # slow or silently-skipped test stays visible after the run.
-      # A missing junit is an error, not an ignored upload (like the
-      # tests job below): check.sh fails closed on an unreadable junit,
-      # so a run that never produced one must not upload nothing and
-      # look like a run with nothing skipped.
+      # Keep the JUnit file, which has the time of each test and the number of
+      # skipped tests, so that both can still be read after the run. A missing
+      # file is an error. Otherwise a run without one would look like a run in
+      # which no test was skipped.
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -76,11 +72,9 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main
           test -s "docs/releases/$TAG.md"
 
-  # `tests` does not need `checks`: it reads no output from it. Gating it
-  # behind the full check.sh run put it at the head of the critical chain
-  # (checks -> tests -> package) for no input. It now starts at checkout.
-  # `package` still needs [tests, build, native-smoke], so a failed check
-  # still blocks publication; it only stops delaying the test matrix.
+  # `tests` does not wait for `checks`, because it uses nothing from it, and
+  # waiting would only make the run longer. A failed check still stops a
+  # release: `package` needs both jobs.
   tests:
     strategy:
       fail-fast: false
@@ -106,8 +100,8 @@ jobs:
       - name: Install TLS test peers
         run: |
           sudo apt-get update
-          # Exact versions, as in the checks job above. Keep in step
-          # with the version gates in scripts/test.sh.
+          # Exact versions, as in the checks job above. scripts/test.sh
+          # requires the same ones.
           sudo apt-get install --no-install-recommends -y \
             openssl=3.0.13-0ubuntu3.18 socat=1.8.0.0-4ubuntu0.1 ffmpeg=7:6.1.1-3ubuntu5
       - run: |
@@ -115,25 +109,20 @@ jobs:
           scripts/test.sh "$TEST_MODE" 2>&1 | tee .scratch/tests.log
         env:
           TEST_MODE: ${{ matrix.mode }}
-      # Tabulate the saved log into one row per reported test so the
-      # upload carries per-test results (status + skip reason) that
-      # survive the run, not only exit codes in a terse stream. Zig's
-      # test runner emits no per-test durations (an unknown flag
-      # panics), so rows are name+status from the runner's own lines:
-      # "N/total <name>...OK|SKIP ...|FAIL", plus summary/skip counts.
-      # A test whose body logs between "..." and its verdict puts the
-      # verdict on a later line by itself (a bare "OK"/"SKIP ..."/"FAIL
-      # ..." line, proven on a held 2154-test log: 152 such tests), so
-      # a verdict counts when it immediately follows its "N/total ..."
-      # line or stands alone after that test's log lines; every number
-      # 1..total must be accounted for exactly once, or the step fails
-      # closed. The row count is then checked against the summary's
-      # passed+skipped+failed, so a test missing from every row, or a
-      # summary the rows cannot reproduce, cannot upload a clean
-      # looking verdict. Runs always() so a failed suite still uploads
-      # its evidence; the step fails the job only on an unparseable
-      # log, which a failed suite's log is not (its tests are still
-      # numbered and its verdicts still present).
+      # Make a table from the log with one row for each test: its name, its
+      # status and the reason if it was skipped. The table is uploaded and can
+      # be read after the run. It has no times, because the Zig test runner
+      # does not report them (and panics on an unknown option).
+      # The runner prints "N/total <name>...OK|SKIP ...|FAIL". If a test
+      # writes to the log itself, its result comes on a later line of its own.
+      # In one log of 2154 tests there were 152 of these. So a result counts
+      # when it is on the line of its test, or alone on a line after it.
+      # Every number from 1 to the total must occur exactly once, and the rows
+      # must match the counts in the runner's summary. Otherwise the step
+      # fails, because the table would look complete and not be.
+      # This also runs after failed tests, so that their results are uploaded.
+      # Failed tests are numbered and have a result too, so they do not make
+      # this step fail.
       - if: always()
         name: Tabulate per-test results from test log
         run: |
@@ -143,7 +132,7 @@ jobs:
           try:
               text = open(src, encoding="utf-8", errors="replace").read()
           except OSError as exc:
-              print(f"ci: error: cannot read {src}: {exc}. Failing closed.", file=sys.stderr)
+              print(f"ci: error: cannot read {src}: {exc}", file=sys.stderr)
               sys.exit(1)
           lines = text.splitlines()
           num_re = re.compile(r"^(\d+)/(\d+) ")
@@ -199,7 +188,7 @@ jobs:
                   errors.append(f"tabulated counts (passed, skipped, failed) {got} != summary {want}")
           if errors:
               for e in errors:
-                  print(f"ci: error: cannot prove a complete per-test verdict from {src}: {e}. Failing closed.", file=sys.stderr)
+                  print(f"ci: error: {src} does not have a complete result for every test: {e}", file=sys.stderr)
               sys.exit(1)
           skips = [n for n, s in rows if s.startswith("SKIP")]
           with open(dst, "w", encoding="utf-8") as fh:
@@ -220,10 +209,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # `build` needs only the static profile list, which is the PROFILES array
-  # in scripts/build-release.sh, not check.sh's verdict. Hardcoding the
-  # matrix here would drift from that array, so a tiny `profiles` job
-  # (seconds: checkout + --list) supplies it instead of the slowest job.
+  # The matrix of `build` is the array PROFILES in scripts/build-release.sh. This
+  # small job reads it, so that there is no second list here. It takes seconds,
+  # and `build` does not have to wait for `checks`.
   profiles:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -236,17 +224,14 @@ jobs:
       - id: profiles
         run: |
           set -o pipefail
-          # Capture --list output first and fail on its exit status:
-          # process substitution inside `done < <(...)` hides the
-          # producer's failure from pipefail and set -e, so a broken
-          # or empty --list would emit "[]" and the build matrix
-          # would silently run zero profiles (a green job with no
-          # build work). An empty list is likewise an error, never
-          # a valid matrix.
+          # Read the list first, so that a failure of --list stops the step.
+          # pipefail and set -e do not see a failure in `done < <(...)`. The
+          # list would be "[]", and the job would pass without building
+          # anything. An empty list is an error for the same reason.
           list_output=$(scripts/build-release.sh --list)
-          # Pure-bash JSON: profile names are fixed identifiers ([a-z0-9-])
-          # from build-release.sh, so no jq, undeclared on this runner,
-          # and no escaping needed. Output matches jq's compact form.
+          # Write the JSON with bash. This job does not install jq, and the
+          # names have only the characters [a-z0-9-], so nothing needs
+          # escaping. The output is the same as the compact form of jq.
           profiles_json='['
           first=1
           while IFS= read -r profile; do
@@ -282,41 +267,32 @@ jobs:
           test -s ".scratch/release-artifacts/$asset"
           zig build --seed=0 --cache-dir .scratch/zig-cache float-abi-probe -Dtarget="$target" -Dcpu="$cpu" -Dsoftfp="$softfp" -Doptimize=ReleaseFast --prefix .scratch/float-probe
           cp .scratch/float-probe/bin/float-abi-probe .scratch/release-artifacts/
-          # Rebuild-and-compare (the reproducibility proof CI otherwise lacks):
-          # a second build into a fresh prefix with a shifted checkout path
-          # (a symlink hop does not change the prefix-mapped root, so copy the
-          # source tree) and varied TZ/locale must be byte-identical. The copy
-          # leaves .scratch out, so the second build compiles the project
-          # again and shares only the global cache. The copy
-          # has no .git, so build-release.sh's HEAD-derived epoch falls back
-          # to 0 there while the main build uses HEAD time: pin
-          # SOURCE_DATE_EPOCH=0 explicitly on BOTH builds (also exercises
-          # the honored-0 path) or the compare fails on mtime/buildinfo,
-          # not on the binary.
+          # Build the same source again and compare the files. The second build
+          # has another path and time zone, and must be identical to the byte.
+          # It needs a real copy of the source, because a symbolic link does
+          # not change the path that the build sees. The copy has no .scratch,
+          # so the project is compiled again and only the global cache is
+          # shared. It also has no .git, so build-release.sh would use 0 there
+          # and the time of HEAD in the first build. SOURCE_DATE_EPOCH=0 is
+          # therefore set for both, or the times and buildinfo.txt would
+          # differ. This also tests that a 0 is respected.
           export SOURCE_DATE_EPOCH=0
           repo_copy=$(mktemp -d .scratch/repro-src.XXXXXX)
           tar -cf - --exclude=./.git --exclude=./.scratch --exclude=./.venv --exclude=./.zig-cache --exclude=./zig-out . | (cd "$repo_copy" && tar -xf -)
-          # Output stays inside the copy's own .scratch (relative):
-          # build-release.sh requires --output below the checkout it
-          # runs from, so the original workspace path fails its
-          # containment check from inside the copy.
+          # The output goes to the .scratch of the copy, because
+          # build-release.sh accepts only a directory in its own checkout.
           (cd "$repo_copy" && TZ=Pacific/Kiritimati LC_ALL=C SOURCE_DATE_EPOCH=0 scripts/build-release.sh --output .scratch/release-repro "$PROFILE" >/dev/null)
           cp "$repo_copy/.scratch/release-repro/$asset" .scratch/release-repro-asset
           cp "$repo_copy/.scratch/release-repro/SHA256SUMS" .scratch/release-repro-SHA256SUMS
           cmp ".scratch/release-artifacts/$asset" .scratch/release-repro-asset
           cmp .scratch/release-artifacts/SHA256SUMS .scratch/release-repro-SHA256SUMS
           rm -rf -- "$repo_copy" .scratch/release-repro-asset .scratch/release-repro-SHA256SUMS
-      # if: always(): a failed build must still upload its build log
-      # (profiles/<profile>/build.log, written by build-release.sh
-      # before it cats the log and exits non-zero). Without it the
-      # default success-only upload is skipped and the only copy of
-      # the compiler error is the ephemeral job log.
-      # if-no-files-found: error, not ignore; build-release.sh always
-      # creates profiles/<profile>/build.log on a build (mkdir -p before
-      # the zig build), so a missing log means the step never ran or the
-      # output dir moved; `ignore` would upload nothing and look like a
-      # run with no failure to inspect (same fail-closed rule as the
-      # junit upload above).
+      # Upload the build log (profiles/<profile>/build.log) also when the build
+      # failed. Otherwise the only copy of the compiler error would be the log
+      # of the job.
+      # build-release.sh always writes this file. If it is missing, the step
+      # did not run or the directory has changed, so that is an error, as for
+      # the JUnit file above.
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -373,8 +349,8 @@ jobs:
           timeout 90 python3 tools/release/restart_smoke.py "${binary[0]}"
 
   package:
-    # `checks` joins the needs here (not on tests/build) so publication
-    # still requires every gate, while tests/build no longer wait for it.
+    # `checks` is needed here and not in tests and build. They do not have to
+    # wait for it, but a release needs all of them.
     needs: [checks, tests, build, native-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -427,26 +403,21 @@ jobs:
           cmp .scratch/bundle/profiles.tsv .scratch/published/profiles.tsv
           cmp .scratch/bundle/sbom.cdx.json .scratch/published/sbom.cdx.json
           cmp .scratch/bundle/buildinfo.txt .scratch/published/buildinfo.txt
-      # GitHub-native SLSA provenance for the bundle assets, generated
-      # BEFORE the draft is published: an attest failure then leaves
-      # an unpublished draft, never a live release with no provenance
-      # and no rerun path; create fails on an existing release, so a
-      # post-publish attest failure could not be retried without
-      # manually deleting a published release. The failure-only cleanup
-      # step below deletes only a still-draft release for this tag, so
-      # a rerun can recreate it; a live release is never deleted here.
-      # Verify with:
+      # Make the SLSA provenance of GitHub for all release files while the
+      # release is still a draft. If this fails, only a draft is left. The last
+      # step deletes it, so the job can run again. After publication that would
+      # not work: the release would have no provenance, and it could not be
+      # made again without deleting a published release by hand.
+      # To verify a file, run:
       # gh attestation verify <asset> --repo $GITHUB_REPOSITORY
-      # SHA256SUMS and the SBOM are attested too: a checksum list from
-      # the same release origin as the binary proves nothing on its
-      # own, so the list that pins the binaries must be attested
-      # alongside them. profiles.tsv, buildinfo.txt and the LICENSE
-      # notice (inside phobos-* and as phobos-*-LICENSE.txt for the
-      # bare binaries) ship too and are attested on the same terms:
-      # an unattested asset could be swapped after the
-      # download-compare step without failing verification. The
-      # LICENSE notice is also named explicitly below so narrowing
-      # the phobos-* glob cannot silently drop it from provenance.
+      # SHA256SUMS and the SBOM need provenance too. A list of checksums from
+      # the same place as the binaries proves nothing by itself. The other
+      # files (profiles.tsv, buildinfo.txt, the license notice) are included
+      # as well, because somebody could otherwise replace one after the
+      # comparison above without being noticed. The license notice is inside
+      # the ZIP files and is phobos-*-LICENSE.txt for the plain binaries. It
+      # has its own line below, so that it stays in the list if the pattern
+      # phobos-* is changed.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -462,15 +433,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: gh release edit "$TAG" --draft=false --latest
-      # Failure path only: remove the draft this job created so the tag
-      # can be retried without a manual delete. Guarded two ways: the
-      # step runs only on job failure or cancellation (a timeout or a
-      # manual cancel also strands the draft, and failure() is false
-      # for a cancelled job), and it deletes only when gh reports this
-      # tag's release is still a draft; a published release (publish
-      # step succeeded, later failure) is left alone. A missing release
-      # (create never ran) is a no-op. --cleanup-tag is never passed:
-      # the annotated tag itself must survive.
+      # Delete the draft when the job failed, so that it can run again for the
+      # same tag. This also runs after a cancellation or a timeout, for which
+      # failure() is false. It deletes the release only if gh says that it is
+      # still a draft. A published release stays, and a release that was never
+      # made is no error. --cleanup-tag is not used, because the tag must stay.
       - if: failure() || cancelled()
         name: Remove unpublished draft on failure
         env:
@@ -481,5 +448,5 @@ jobs:
           if [[ "$is_draft" == "true" ]]; then
             gh release delete "$TAG" --yes
           else
-            echo "publish: no unpublished draft for $TAG to clean up (isDraft=${is_draft:-missing}); leaving any published release untouched"
+            echo "publish: there is no draft of $TAG to delete (isDraft=${is_draft:-missing}). A published release is not changed."
           fi

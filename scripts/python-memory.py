@@ -1,4 +1,4 @@
-"""Print resident memory after importing the standard-library baseline modules."""
+"""Print the resident memory of Python after it has imported a few standard modules."""
 
 import asyncio
 import json
@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def main() -> None:
-    # Keep these modules loaded to match the documented interpreter baseline.
+    # The documented numbers for a bare interpreter have these modules loaded.
     _modules = (asyncio, json, logging, sqlite3)
     version = sys.version.split()[0]
     proc_status = Path(f"/proc/{os.getpid()}/status")
@@ -20,8 +20,8 @@ def main() -> None:
         rss = next(line for line in status.splitlines() if line.startswith("VmRSS:"))
         print(f"Python {version} stdlib baseline {rss}")
         return
-    # Non-Linux dev hosts (macOS/BSD) have no /proc; resource.getrusage
-    # gives ru_maxrss in kilobytes on Linux and bytes on macOS/BSD.
+    # macOS and BSD have no /proc. getrusage gives ru_maxrss in bytes on macOS
+    # and in kilobytes elsewhere.
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform == "darwin":
         rss = rss // 1024

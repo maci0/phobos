@@ -1,18 +1,19 @@
 # Client API scanner
 
-Extracts every Moonraker JSON-RPC method each reference client calls, straight
-from the client's source, and cross-references them against phobos and upstream
-Moonraker.
+This tool reads the source code of several web and touchscreen clients and lists the
+Moonraker JSON-RPC methods that each of them calls. A second script compares these
+lists with the methods that phobos and Moonraker register.
+[`tools/api_scanner`](../api_scanner/README.md) does the same for the source of
+Moonraker itself.
 
-The clients show which method names matter alongside vendored Moonraker (scanned
-by [`tools/api_scanner`](../api_scanner/README.md)). The matrix lists client calls
-that phobos does not register. It does not test method behavior or whether a
-client handles a missing plugin. Version-pinned inputs make changes reviewable.
-The server method set comes from a native API dump; the matrix does not run
-clients or validate each CPU/ABI variant. See the [build matrix](../../docs/BUILDS.md)
-for target-specific checks.
+The result is a matrix. It also lists the methods that a client calls and phobos does
+not register. It compares names only: it runs no client, and it does not test what a
+method does or what a client does when a plugin is missing. The phobos list comes
+from the program on the machine that builds it, so the matrix says nothing about the
+other CPUs and ABIs. The [build matrix](../../docs/BUILDS.md) has those checks. Every
+input belongs to a fixed version, so the diff shows what a new version changes.
 
-## Clients and call idioms (parsed with tree-sitter, no regex)
+## Clients and the calls that are found
 
 | Client | Language | Grammar | Call idiom |
 |---|---|---|---|
@@ -20,20 +21,25 @@ for target-specific checks.
 | KlipperScreen | Python (GTK) | `tree-sitter-python` | `self._ws.send_method('m', …)`, `self._send_action(w, 'm', …)` |
 | GuppyScreen, HelixScreen | C++ (LVGL) | `tree-sitter-cpp` | `ws.send_jsonrpc("m", …)` |
 
-For each language the scanner finds calls whose callee is a known send method and
-takes the method-name string literal at that callee's argument index
-(KlipperScreen's `_send_action` takes a widget first, so its method is argument 1).
-Vue `<script>` blocks are sliced out and parsed as TypeScript.
+The source is parsed with tree-sitter, not searched with regular expressions. For each
+language the scanner knows the functions that send a method. It takes the method name
+from the argument at a fixed position, if that argument is a string literal. The first
+argument of KlipperScreen's `_send_action` is a widget, so its method is argument 1,
+counted from 0. In Vue files only the `<script>` blocks are read, as TypeScript.
 
-## Artifacts in `docs/api/client/` (checked in, regenerated, diffable)
+## Files in `docs/api/client/`
 
-`fluidd.json`, `mainsail.json`, `klipperscreen.json`, `guppyscreen.json`, and
-`helixscreen.json` (per-client method lists, version-pinned), `phobos_methods.json`
-(`phobos --dump-api`), `moonraker_methods.json` (from `tools/api_scanner`), and
-`coverage.json`. The readable matrix is
-[`docs/api/CLIENT_API_COVERAGE.md`](../../docs/api/CLIENT_API_COVERAGE.md):
-method × {Moonraker, phobos, every client}, with the list of methods a client
-calls that phobos lacks.
+All of these files are generated and checked in:
+
+- `fluidd.json`, `mainsail.json`, `klipperscreen.json`, `guppyscreen.json` and
+  `helixscreen.json` list the methods that one version of each client calls.
+- `phobos_methods.json` comes from `phobos --dump-api`.
+- `moonraker_methods.json` comes from `tools/api_scanner`.
+- `coverage.json` holds the result of the comparison.
+
+[`docs/api/CLIENT_API_COVERAGE.md`](../../docs/api/CLIENT_API_COVERAGE.md) is the
+version to read. It has one row for each method, with a column for Moonraker, for
+phobos and for every client. Above the matrix it lists the methods that phobos lacks.
 
 ## Regenerate
 
@@ -56,9 +62,9 @@ uv run --locked python tools/client_api_scanner/coverage.py --dir docs/api/clien
   --md docs/api/CLIENT_API_COVERAGE.md --json docs/api/client/coverage.json
 ```
 
-Commit the regenerated artifacts; the diff records which methods the clients
-started or stopped calling. Adding a client takes a clone, one `scan.py` line
-(`--ui <name>`), and a regenerate.
+Commit the regenerated files. The diff shows which methods the clients started or
+stopped calling. To add a client, clone it, scan it with one more `scan.py` line
+(`--ui <name>`) and rebuild the matrix.
 
 Tests:
 
@@ -67,15 +73,16 @@ uv run --locked python -m pytest tools/client_api_scanner/tests -q \
   --basetemp=.scratch/client-api-scanner-tests
 ```
 
-## Interpreting extension gaps
+## Methods that are not part of Moonraker itself
 
-The checked-in matrix records its pinned inputs, not the current runtime. Its
-`machine.timelapse.*` gaps predate phobos's native
-[timelapse component](../../docs/TIMELAPSE.md), which registers those names;
-capture still requires configuration and Forge-X macros; video encoding needs
-FFmpeg.
-Regenerate all method sets together before using the matrix to assess a new build.
+The matrix describes the versions it was made from, not the phobos you run now. Before
+you use it to judge a new build, regenerate all method lists together.
 
-`server.helix.*` (HelixScreen's Moonraker plugin) and HelixScreen's non-standard
-`server.files.get_file` are outside core Moonraker. phobos returns `-32601` for
-unregistered methods. The scanner does not test how clients handle that error.
+`machine.timelapse.*` comes from a plugin for Moonraker. phobos registers these
+methods in its own [timelapse component](../../docs/TIMELAPSE.md). To take pictures,
+it needs its configuration and the Forge-X macros. To encode a video, it needs FFmpeg.
+
+`server.helix.*` belongs to the plugin that HelixScreen has for Moonraker.
+HelixScreen also calls `server.files.get_file`, which is not a standard method.
+Neither is part of Moonraker itself. phobos answers a method that it does not register
+with `-32601`. The scanner does not test how a client handles that error.

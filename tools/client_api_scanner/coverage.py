@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Build the client-vs-server API coverage matrix.
+"""Compare the methods that clients call with those of Moonraker and phobos.
 
-Cross-references the JSON-RPC method sets of every reference Moonraker client
-against upstream Moonraker and phobos, and emits a deterministic Markdown matrix
-+ JSON artifact.
+The result is a table in Markdown and the same data as JSON. The same input
+always gives the same files.
 
-Inputs (all under docs/api/client/ by default):
-  * moonraker_methods.json   upstream Moonraker surface (tools/api_scanner)
-  * phobos_methods.json      what phobos registers (`phobos --dump-api`)
-  * <client>.json            one per UI from scan.py (has "ui" + "methods")
+The input files are in docs/api/client/, unless --dir names another directory:
+  * moonraker_methods.json   the methods of Moonraker (from tools/api_scanner)
+  * phobos_methods.json      the methods phobos registers (`phobos --dump-api`)
+  * <client>.json            one for each client, from scan.py ("ui", "methods")
 
-The matrix lists client calls whose method names phobos does not register.
-It does not test client fallback behavior or the method implementations.
-Checked-in inputs make client and server version changes reviewable.
+The table lists the methods that a client calls and phobos does not register. It
+does not test what a client does without a method, or whether a registered method
+works. The input files are checked in, so the diff shows what a new version of a
+client or server changes.
 
 Usage:
     python coverage.py --dir docs/api/client \
@@ -50,21 +50,25 @@ def _load(path: Path) -> set:
 
 
 def _gap_note(method: str) -> str:
-    """Explain why a client-only method is legitimately absent from phobos."""
+    """Return the known reason why phobos does not have a method of a client."""
     if method.startswith("machine.timelapse."):
-        return ": `moonraker-timelapse` plugin (3rd-party)"
+        return ": the third-party plugin `moonraker-timelapse` provides it."
     if method.startswith("server.helix."):
-        return ": HelixScreen's own Moonraker plugin"
+        return ": HelixScreen's own plugin for Moonraker provides it."
     if method == "server.files.get_file":
-        return ": non-standard (not a core Moonraker JSON-RPC method; file download is HTTP)"
+        return ": Moonraker has no such JSON-RPC method. Files are downloaded over HTTP."
     return ""
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dir", default="docs/api/client")
-    ap.add_argument("--md")
-    ap.add_argument("--json")
+    ap = argparse.ArgumentParser(
+        description="Compare the methods that clients call with those of Moonraker and phobos. "
+        "The exit code is 1 if a client calls a method that phobos does not register."
+    )
+    ap.add_argument("--dir", default="docs/api/client",
+                    help="directory with the input files (default: %(default)s)")
+    ap.add_argument("--md", help="Markdown file to write (default: stdout)")
+    ap.add_argument("--json", help="JSON file to write (default: none)")
     args = ap.parse_args(argv)
     d = Path(args.dir)
 
@@ -100,9 +104,10 @@ def main(argv=None):
     def tick(b: bool) -> str:
         return "✅" if b else "·"
     out = ["# Client API coverage matrix\n"]
-    out.append("Every JSON-RPC method registered by upstream Moonraker or phobos, or called by a "
-               "reference client (web UIs and touchscreens). Regenerate with "
-               "`tools/client_api_scanner/` after bumping any source; the diff is the changelog.\n")
+    out.append("The JSON-RPC methods that Moonraker or phobos registers, or that one of the clients "
+               "below calls. The clients are web and touchscreen interfaces for Moonraker. When a new "
+               "version of any of them is used, regenerate this file with "
+               "`tools/client_api_scanner/`. The diff then shows what changed.\n")
     out.append(f"- Moonraker: **{len(moonraker)}** · phobos: **{len(phobos)}**")
     for c in client_names:
         ver, ms = clients[c]
@@ -110,9 +115,9 @@ def main(argv=None):
     out.append("")
     if gaps:
         out.append(f"## Client-called methods phobos does not register ({len(gaps)})\n")
-        out.append("These method names are absent from the checked-in phobos method set. "
-                   "The matrix shows whether upstream Moonraker registers them; notes identify "
-                   "known plugin calls. Client fallback behavior is not tested here.\n")
+        out.append("The checked-in list of phobos methods does not have these names. The matrix shows "
+                   "whether Moonraker registers them, and a note names the plugin if one is known. "
+                   "What a client does without the method is not tested here.\n")
         for g in gaps:
             who = ", ".join(c for c in client_names if g in clients[c][1])
             note = _gap_note(g)

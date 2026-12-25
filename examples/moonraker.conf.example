@@ -1,96 +1,120 @@
-# Example phobos (Moonraker-style) configuration.
-# Copy to <data-path>/config/moonraker.conf, edit, and start phobos with
-# `-d <data-path>` (or `-c <this-file>`). Precedence, highest first:
-#   1. this file (including [include ...] files, later writes win)
-#   2. built-in defaults noted below
-# There is no environment-variable configuration surface; HOME is used only
-# to expand `~/...` paths and MQTT credential templates.
-# A present-but-invalid value for a validated key fails startup; an absent
-# key keeps its default. Unknown keys are
-# ignored silently (Moonraker configparser parity); check spelling.
-# Secrets: never commit real values. MQTT credentials belong in the
-# separate data-path secrets file referenced by templates such as
-# {{secrets.mqtt.password}} (see docs/MQTT.md), not in this file.
+# Example configuration for phobos. The format is Moonraker's.
+#
+# Copy this file to <data-path>/config/moonraker.conf, change what you need and
+# start phobos with `-d <data-path>`. To use a file in another place, start it
+# with `-c <file>`.
+#
+# Every option below shows its default, unless the comment says otherwise. What
+# you set here wins over the default. An `[include ...]` line adds other files,
+# and the later of two values wins. phobos reads no settings from environment
+# variables. It uses HOME only to expand `~/...` paths, also those of the MQTT
+# credential files.
+#
+# When a value is invalid, phobos does not start and names the option. In the
+# section of an optional component, such as [mqtt], [spoolman] or
+# [power <name>], a bad value only turns that component off, with a warning in
+# the log. An option name that phobos does not know is ignored without a
+# message, as in Moonraker, so check the spelling.
+#
+# Keep passwords out of this file, and never commit real ones. The MQTT user and
+# password belong in <data-path>/moonraker.secrets. Refer to them here as
+# {secrets.mqtt.password}. See docs/MQTT.md.
 
 [server]
-# Host/port to bind. Default 127.0.0.1:7125 (loopback only; safe default).
-# Use 0.0.0.0 or :: only with [authorization] below configured; phobos has
-# no TLS, so expose it beyond trusted LANs only behind a TLS proxy.
+# Address and port that phobos listens on. 127.0.0.1 only lets programs on this
+# machine connect. To reach phobos from other machines, set 0.0.0.0 or ::, and
+# set up [authorization] below first. phobos has no TLS. If it must be reachable
+# from outside a network that you trust, put a TLS proxy in front of it.
 host: 127.0.0.1
 port: 7125
-# Unix socket of Klippy. Default /tmp/klippy_uds.
+# Unix socket of Klippy, Klipper's process. Change it when your Klipper creates
+# the socket somewhere else.
 klippy_uds_address: /tmp/klippy_uds
-# Trust X-Forwarded-For / X-Real-Ip (default true). Set false when phobos
-# is directly reachable, so clients cannot spoof their address.
+# Take the address of a client from the X-Forwarded-For and X-Real-Ip headers
+# that a reverse proxy adds. Set false when clients reach phobos directly, so
+# that they cannot claim another address.
 use_xheaders: true
-# WebSocket connection limit (default 50). Must be positive; 0 or negative
-# fails startup.
+# How many WebSocket connections may be open at once. phobos refuses any more.
+# Must be 1 or more.
 max_websocket_connections: 50
-# Seconds allowed to receive one HTTP request head (default 60, range
-# 1..3600; out-of-range fails startup). Lower values blunt slow-loris
-# clients pinning connection slots.
+# Seconds that a client may take to send the headers of one HTTP request, from 1
+# to 3600. Lower it to get rid of clients that hold a connection by sending very
+# slowly.
 http_header_timeout: 60
-# Seconds allowed to receive one HTTP request body (default 60, range
-# 1..3600; out-of-range fails startup). Large uploads use buffered
-# streaming paths, not this head/body deadline alone.
+# Seconds that phobos waits for the next data of an HTTP request body, from 1 to
+# 3600. A long upload is fine as long as data keeps coming.
 http_body_timeout: 60
 
 [authorization]
-# Authenticate trusted clients without login. Keep narrow: single IPs,
-# LAN CIDRs or exact hostnames, separated by spaces, commas or newlines.
-# Hostnames need `getent` and a trusted resolver (see README, "Trusted
-# hostnames"). Default when absent: 127.0.0.1 only. Present-but-empty = no
-# trusted clients (everyone must log in). A present value with no usable
-# entry is a startup error.
+# Clients that may use everything without a login. Write IP addresses, networks
+# such as 192.168.1.0/24, or exact hostnames, separated by spaces, commas or
+# new lines, and list as few as you can. Hostnames need the program `getent` and
+# a name server that you trust (see "Trusted hostnames" in the README).
+# Without this option, or with an empty value, nobody is trusted and everyone
+# must log in. If no entry is usable, phobos does not start. Only a file without
+# any [authorization] section trusts 127.0.0.1 by itself.
 trusted_clients: 127.0.0.1
-# Require login even from trusted IPs once a real user exists (default false).
+# Set true to ask trusted clients for a login too. It takes effect once you have
+# created a user.
 force_logins: false
-# Accept the generated API key via X-Api-Key (default true).
+# Accept the generated API key in the X-Api-Key header. Set false when no
+# program of yours uses the key.
 enable_api_key: true
-# Refresh-token lifetime in days (default 90). Must be positive.
+# Days until a login ends and the user must log in again (the lifetime of the
+# refresh token). Must be 1 or more.
 login_timeout: 90
-# Browser origins allowed cross-origin (default: none). `*` allows any
-# origin; avoid unless the UI is intentionally cross-origin.
+# Lock an address out after this many failed logins in a row, until phobos
+# restarts. No limit of this kind by default. Must be 1 or more.
+# max_login_attempts: 5
+# Web pages on other addresses that may use phobos from a browser. None by
+# default. You need this for a web interface that another server delivers. `*`
+# allows every page; avoid it unless you want that.
 # cors_domains: https://ui.example
 
 [database]
-# Storage backend: sqlite (default) or file. Any other value fails startup.
+# How phobos stores its data: sqlite, or file for JSON files. phobos does not
+# start with any other value.
 backend: sqlite
-# Override the default <data-path>/database/moonraker-sql.db (sqlite) or
-# <data-path>/database (file). Empty = default. The daemon refuses
-# ':memory:' at startup (ephemeral; tests/--dump-api only).
+# Where the data is. The default, also when the value is empty, is
+# <data-path>/database/moonraker-sql.db for sqlite and <data-path>/database for
+# file. phobos refuses ':memory:', because such a database is gone after a
+# restart. Only tests and --dump-api use it.
 # path: /path/to/moonraker-sql.db
-# Gate /debug/database/* handlers (default false): while off every debug
-# handler refuses; authorized_users is refused even when on. Enable only
-# for temporary inspection.
+# Turn on the /debug/database/* calls to look into the database. They bypass its
+# protection, so set true only while you need them. The namespace
+# authorized_users stays closed even then.
 # enable_database_debug: false
 
 [file_manager]
-# Filesystem observer: inotify (default) or none. Unknown values are a
-# startup error. Forge-X kernels may lack inotify; keep `none` there.
+# How phobos notices files that other programs change: inotify or none. Set none
+# when the kernel has no inotify, as on Forge-X printers. phobos does not start
+# with inotify there. With none it only reports the changes it makes itself.
 file_system_observer: inotify
-# Recognised boolean (default false): queue a print that starts on upload
-# when another print is running, instead of starting immediately.
+# What happens when an upload asks to be printed and the printer is busy. true
+# adds it to the job queue. false only stores the file.
 queue_gcode_uploads: false
 
-# Optional sections (present only when configured; see docs/ for each):
-#   [machine]       provider / supervisord_config_path / script_path /
+# Optional sections. Add one only when you need it.
+#   [machine]       provider, supervisord_config_path, script_path and
 #                   script_timeout (seconds, default 30; must be positive)
 #   [mqtt]          broker address, QoS, status objects (docs/MQTT.md)
-#   [spoolman]      server (required if section present) and sync_rate
-#   [power <name>]  controllable power devices (docs/POWER_BUTTONS.md)
-#   [wled <name>]   WLED strips (http address/port or serial/baud)
-#   [webcam <name>] stream_url (required) plus display options
+#   [spoolman]      server (required) and sync_rate
+#   [power <name>]  power devices that phobos can switch (docs/POWER_BUTTONS.md)
+#   [wled <name>]   WLED strips, by http (address, port) or serial (serial, baud)
+#   [webcam <name>] stream_url (required) and display options
 #   [notifier <name>] url and events (both required)
-#   [sensor <name>] MQTT sensor topics and store size
-#   [job_queue]     load_on_startup / automatic_transition / transition gcode
-#   [data_store]    gcode_store_size (default 1000) / temperature_store_size
-#                   (default 1200); 0 keeps the default, negative fails startup
-#   [update_manager] auto-refresh toggle, refresh_interval (hours, default
-#                   168; must be positive), refresh_window (e.g. 0-5,
-#                   distinct hours 0-23)
+#   [sensor <name>] MQTT topics of a sensor and the size of its store
+#   [job_queue]     load_on_startup, automatic_transition, and the G-code to run
+#                   between two jobs
+#   [data_store]    gcode_store_size (default 1000) and temperature_store_size
+#                   (default 1200). 0 keeps the default. phobos does not start
+#                   with a negative value.
+#   [update_manager] enable_auto_refresh, refresh_interval (hours, default 168;
+#                   must be positive) and refresh_window (such as 0-5: two
+#                   different hours from 0 to 23)
 #   [announcements] subscriptions, dev_mode, enable_moonlight
-#   [octoprint_compat] enable_ufp / flip_h / flip_v / rotate_90 / webcam_enabled
-#   [timelapse]     render settings (docs/TIMELAPSE.md)
-#   [feather_updates] update_key (names the [update_manager <name>] client;
-#                   default forge-x; empty or >64 chars turns it off)
+#   [octoprint_compat] enable_ufp, flip_h, flip_v, rotate_90, webcam_enabled
+#   [timelapse]     how to record and render (docs/TIMELAPSE.md)
+#   [feather_updates] update_key, the name of the [update_manager <name>] client
+#                   (default forge-x; an empty value or one longer than 64
+#                   characters turns the component off)

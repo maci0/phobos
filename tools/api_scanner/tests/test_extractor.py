@@ -1,4 +1,4 @@
-"""Unit tests for the tree-sitter extractor."""
+"""Unit tests of the extractor."""
 
 from api_scanner import extractor as ex
 from api_scanner.extractor import DYNAMIC, derive_rpc_methods, extract_from_source
@@ -47,7 +47,7 @@ def test_nested_component_name():
 
 
 def test_component_from_path_separator_independent():
-    # '/' and '\\' spellings must derive the same component on any host.
+    # A path with '/' or '\\' must give the same component on every host.
     from api_scanner.extractor import component_from_path
 
     cases = [
@@ -259,7 +259,7 @@ def test_send_notification_call():
 
 
 def test_dynamic_notification_forwarding_skipped():
-    # the server.py wrapper forwards Name args; must not yield notify_<dynamic>
+    # The wrapper in server.py passes names on. It must not give notify_<dynamic>.
     src = "self.wsm.register_notification(event_name, notify_name)\n"
     v = extract_from_source(src, "server.py", source_root=".")
     assert v.notifications == []
@@ -268,7 +268,7 @@ def test_dynamic_notification_forwarding_skipped():
 # --- flag parsing helpers --------------------------------------------------
 
 def test_flag_names_dynamic_operand():
-    # Build the binary_operator node tree-sitter produces for the OR-chain.
+    # The binary_operator node that tree-sitter makes for an OR chain.
     tree = ex._PARSER.parse(b"x = RequestType.GET | foo()")
     node = (tree.root_node
             .named_children[0]      # expression_statement
@@ -278,7 +278,7 @@ def test_flag_names_dynamic_operand():
     assert ex._flag_names(node) == ["GET", DYNAMIC]
 
 
-# --- router_routes (FIX 1: add_handler) ------------------------------------
+# --- router_routes: add_handler --------------------------------------------
 
 def test_add_handler_captured_as_router_route():
     src = (
@@ -318,7 +318,7 @@ router.add_handler('/c', Third)
     ]
 
 
-# --- router_routes (FIX 2: register_websocket_handler) ---------------------
+# --- router_routes: register_websocket_handler -----------------------------
 
 def test_register_websocket_handler_captured():
     src = "app.register_websocket_handler('/websocket', WebSocket)\n"
@@ -381,16 +381,16 @@ server.send_notification(event)
     ]
 
 
-# --- verb order (FIX 3) ----------------------------------------------------
+# --- verb order ------------------------------------------------------------
 
 def test_post_get_order_matches_get_post():
-    """POST | GET must produce the same ordered method list as GET | POST."""
+    """POST | GET must give the same list in the same order as GET | POST."""
     methods_gp, _ = derive_rpc_methods(
         "/server/history/job", ["GET", "POST"], [], is_remote=False)
     methods_pg, _ = derive_rpc_methods(
         "/server/history/job", ["POST", "GET"], [], is_remote=False)
     assert methods_gp == methods_pg
-    # canonical order is GET first
+    # GET comes first
     assert methods_gp[0].endswith("get_job")
     assert methods_gp[1].endswith("post_job")
 

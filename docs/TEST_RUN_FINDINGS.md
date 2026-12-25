@@ -1,58 +1,56 @@
 # Moonraker test-run findings
 
-Vendored commit: `9008485` ("build: bump pillow to 12.2.0").
-Host: system Python 3.14; tests ran under uv-provisioned CPython 3.12.12.
-Date: 2026-06-01.
+This page records one run of Moonraker's own test suite on 2026-06-01, against the vendored
+commit `9008485` ("build: bump pillow to 12.2.0"). The host had Python 3.14, and the tests ran
+under CPython 3.12.12, which uv provided.
 
-This is a historical run against the vendored revision above. References to
-upstream source, dependencies and CI describe that snapshot, not current
-Moonraker or phobos CI. The local vendor patch is not distributed with phobos.
+What the page says about the source, the dependencies and the CI of Moonraker describes that
+commit. It does not describe current Moonraker or the CI of phobos. The local patch is not
+distributed with phobos.
 
 ## Result
 
-The upstream Moonraker test suite does not run out of the box and cannot serve
-as a parity oracle. Of 473 collected tests, 1 passed, 6 failed and 466 errored,
-all at fixture setup. CI does not run the suite, and it no longer matches the
-current source layout or its own pinned dependencies.
+Moonraker's test suite does not run without changes and cannot be the reference for parity. Of
+473 collected tests, 1 passed, 6 failed and 466 ended with an error, all while a fixture was
+set up. Moonraker's CI does not run the suite, and the suite does not match the layout of the
+source or its own pinned dependencies.
 
 ## CI
 
 `.github/workflows/test_code.yaml` is the only workflow. It runs flake8 and mypy
-(`weibullguy/python-lint-plus`) and never invokes `pytest`, so nothing catches
-test-suite breakage.
+(`weibullguy/python-lint-plus`) and never runs `pytest`, so nobody notices when the test suite
+breaks.
 
 ## Collecting the tests
 
-`pytest.ini` declares `pythonpath = moonraker scripts` and assumes an editable
-install. A fresh checkout breaks in four independent ways:
+`pytest.ini` declares `pythonpath = moonraker scripts` and assumes an editable install. In a
+fresh checkout the collection fails for four separate reasons:
 
-1. **Package shadowing.** `pythonpath = moonraker` puts the inner package
-   directory first on `sys.path`, so `import moonraker` resolves to the module
-   `moonraker/moonraker.py` instead of the `moonraker/` package and fails with
-   `'moonraker' is not a package`.
-2. **Mixed import layouts in one file.** Test modules mix legacy top-level
-   imports (`import confighelper`, `from utils import ServerError`) with package
-   imports (`from moonraker.confighelper import ConfigError`). The bare modules
-   use relative imports (`from .utils import ...`) and resolve only as package
-   submodules, so no single `sys.path` order satisfies both styles.
-3. **Moved module.** `tests/test_klippy_connection.py` imports
-   `from moonraker.klippy_connection import KlippyRequest`; the module now lives
-   at `moonraker.components.klippy_connection`.
-4. **Missing test dependencies.** `pytest-asyncio` and `pytest-timeout` appear
-   only in `required_plugins`, not in any dependency group.
+1. A module hides the package. `pythonpath = moonraker` puts the inner package directory first
+   on `sys.path`, so `import moonraker` resolves to the module `moonraker/moonraker.py`
+   instead of the `moonraker/` package and fails with `'moonraker' is not a package`.
+2. Files mix two styles of import. Test modules mix old top-level imports
+   (`import confighelper`, `from utils import ServerError`) with package imports
+   (`from moonraker.confighelper import ConfigError`). The top-level modules use relative
+   imports (`from .utils import ...`) and work only as submodules of the package, so no single
+   `sys.path` order satisfies both styles.
+3. A module is somewhere else. `tests/test_klippy_connection.py` has
+   `from moonraker.klippy_connection import KlippyRequest`, but the module is
+   `moonraker.components.klippy_connection`.
+4. Test dependencies are missing. `pytest-asyncio` and `pytest-timeout` appear only in
+   `required_plugins`, not in any dependency group.
 
 ### Local patch
 
-`vendor/moonraker/conftest.py` (marked `PHOBOS VENDOR PATCH`, not upstream)
-aliases the legacy bare names to package submodules:
+`vendor/moonraker/conftest.py` (marked `PHOBOS VENDOR PATCH`, not upstream) makes the old
+names aliases of submodules of the package:
 
-- `confighelper` → `moonraker.confighelper`
-- `utils` → `moonraker.utils`
-- `moonraker.klippy_connection` → `moonraker.components.klippy_connection`
+- `confighelper` is `moonraker.confighelper`.
+- `utils` is `moonraker.utils`.
+- `moonraker.klippy_connection` is `moonraker.components.klippy_connection`.
 
-It changes no source logic. `vendor/` is gitignored, so the patch exists only in
-a local checkout; delete it to reproduce the broken state. This command
-collects all 473 tests:
+It changes no logic in the source. `vendor/` is gitignored, so the patch exists only in a
+local checkout. Delete it to reproduce the errors above. This command collects all 473 tests:
 
 ```
 cd vendor/moonraker
@@ -62,9 +60,9 @@ uv run --with 'pytest==9.1.1' --with 'pytest-asyncio==0.21.2' --with 'pytest-tim
   pytest -o "pythonpath=scripts tests"
 ```
 
-## Why 466 tests still error
+## Why 466 tests still end with an error
 
-After collection, nearly every test fails at fixture setup:
+After the collection, nearly every test fails while a fixture is set up:
 
 ```
 RuntimeError: no running event loop
@@ -74,22 +72,20 @@ RuntimeError: no running event loop
     evtloop = EventLoop()
 ```
 
-The fixtures and the source disagree:
+The fixtures do not fit the source:
 
-- `tests/conftest.py` builds the server in a synchronous, class-scoped
-  `base_server` fixture that constructs `EventLoop()` outside a running loop,
-  and supplies a custom `event_loop` fixture (the pytest-asyncio pattern before
-  0.23).
-- `EventLoop.reset()` calls `asyncio.get_running_loop()`, which requires a
-  running loop. The fixtures were not updated when the source changed.
-- Pinning `pytest-asyncio==0.21.2`, which honors the custom `event_loop`
-  fixture, does not help: the synchronous fixture still has no running loop.
+- `tests/conftest.py` builds the server in a synchronous, class-scoped `base_server` fixture
+  that constructs `EventLoop()` outside a running loop, and supplies a custom `event_loop`
+  fixture (the pytest-asyncio pattern before 0.23).
+- `EventLoop.reset()` calls `asyncio.get_running_loop()`, which requires a running loop. The
+  fixtures were not updated when the source changed.
+- `pytest-asyncio==0.21.2` respects the custom `event_loop` fixture. Pinning it does not help,
+  because the synchronous fixture still has no running loop.
 
-Passing tests would need `conftest.py` rewritten to construct the server inside
-a running loop. That was deliberately not done, so the run reflects upstream
-behavior without changed test semantics.
+For the tests to pass, `conftest.py` would have to construct the server inside a running loop.
+It was deliberately not rewritten, so the run shows Moonraker's behavior with unchanged tests.
 
-### Error signatures (full-suite run)
+### Errors in the full run
 
 | Signature | Count |
 |---|---|
@@ -100,9 +96,9 @@ behavior without changed test semantics.
 | reported `FAILED` | 6 |
 | passed | 1 |
 
-Only the one pass and the five `AssertionError`s reach a test body.
+Only the test that passed and the five with an `AssertionError` reach the body of a test.
 
-## Per-file result
+## Result per file
 
 | Test file | Tests | Result |
 |---|---|---|
@@ -113,13 +109,13 @@ Only the one pass and the five `AssertionError`s reach a test body.
 
 ## Consequences for phobos
 
-1. The upstream suite cannot be the parity oracle: CI does not run it and it is
-   incompatible with its own source.
-2. Parity comes from a black-box oracle instead. `conformance/capture.py` drives
-   a running stock Moonraker and records golden responses and notification
-   streams; `conformance/replay.py` replays them against phobos and asserts
-   normalized equality using the manifest in `conformance/replay.py`.
-3. The API contract is the Moonraker source plus
-   [`docs/api/API_SURFACE.md`](api/API_SURFACE.md) (endpoint, JSON-RPC and
-   notification inventory). [`TEST_COVERAGE.md`](TEST_COVERAGE.md) maps what
-   upstream nominally tests.
+1. Moonraker's suite cannot be the reference for parity, because Moonraker's CI does not run
+   it and it does not fit its own source.
+2. The reference is a running Moonraker instead. `conformance/capture.py` drives an unmodified
+   Moonraker and records its responses and notifications. `conformance/replay.py` repeats the
+   requests against phobos and requires equal results after normalization, with the manifest
+   in the same file.
+3. The source of Moonraker defines the API, together with
+   [`docs/api/API_SURFACE.md`](api/API_SURFACE.md), the list of endpoints, JSON-RPC methods
+   and notifications. [`TEST_COVERAGE.md`](TEST_COVERAGE.md) maps what Moonraker's suite is
+   meant to test.

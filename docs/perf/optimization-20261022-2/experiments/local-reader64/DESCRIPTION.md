@@ -1,1 +1,1 @@
-Focused comparison of 64 KiB versus 16 KiB reader with SMP startup allocator. Config latency ranges overlap; no universal latency benefit established.
+Focused comparison of the 64 KiB and 16 KiB readers with the SMP startup allocator. The config latency ranges overlap, and no universal latency benefit is established.

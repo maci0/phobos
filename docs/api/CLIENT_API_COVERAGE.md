@@ -1,6 +1,6 @@
 # Client API coverage matrix
 
-Every JSON-RPC method registered by upstream Moonraker or phobos, or called by a reference client (web UIs and touchscreens). Regenerate with `tools/client_api_scanner/` after bumping any source; the diff is the changelog.
+The JSON-RPC methods that Moonraker or phobos registers, or that one of the clients below calls. The clients are web and touchscreen interfaces for Moonraker. When a new version of any of them is used, regenerate this file with `tools/client_api_scanner/`. The diff then shows what changed.
 
 - Moonraker: **130** · phobos: **152**
 - fluidd (v1.37.1): **98** calls
@@ -11,12 +11,12 @@ Every JSON-RPC method registered by upstream Moonraker or phobos, or called by a
 
 ## Client-called methods phobos does not register (4)
 
-These method names are absent from the checked-in phobos method set. The matrix shows whether upstream Moonraker registers them; notes identify known plugin calls. Client fallback behavior is not tested here.
+The checked-in list of phobos methods does not have these names. The matrix shows whether Moonraker registers them, and a note names the plugin if one is known. What a client does without the method is not tested here.
 
-- `server.files.get_file`, called by helixscreen: non-standard (not a core Moonraker JSON-RPC method; file download is HTTP)
-- `server.helix.phase_tracking.status`, called by helixscreen: HelixScreen's own Moonraker plugin
-- `server.helix.print_modified`, called by helixscreen: HelixScreen's own Moonraker plugin
-- `server.helix.status`, called by helixscreen: HelixScreen's own Moonraker plugin
+- `server.files.get_file`, called by helixscreen: Moonraker has no such JSON-RPC method. Files are downloaded over HTTP.
+- `server.helix.phase_tracking.status`, called by helixscreen: HelixScreen's own plugin for Moonraker provides it.
+- `server.helix.print_modified`, called by helixscreen: HelixScreen's own plugin for Moonraker provides it.
+- `server.helix.status`, called by helixscreen: HelixScreen's own plugin for Moonraker provides it.
 
 ## Matrix
 

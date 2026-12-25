@@ -1,4 +1,4 @@
-"""Tests for the multi-language tree-sitter client API scanner."""
+"""Tests of the client API scanner in all of its languages."""
 import sys
 from pathlib import Path
 
@@ -22,7 +22,8 @@ def test_typescript_mainsail_and_fluidd_forms():
 
 
 def test_python_klipperscreen_send_method_and_send_action():
-    # send_method: method is arg 0; _send_action: method is arg 1 (widget first)
+    # The method is argument 0 of send_method, and argument 1 of _send_action,
+    # whose first argument is a widget.
     code = ("self._ws.send_method('printer.emergency_stop')\n"
             "self.screen._send_action(None, 'printer.gcode.script', {'script': 'G28'})\n")
     assert sorted(_calls(".py", code)) == ["printer.emergency_stop", "printer.gcode.script"]
@@ -35,7 +36,8 @@ def test_cpp_guppy_helix_send_jsonrpc():
 
 
 def test_skips_non_rpc_and_malformed():
-    # not an rpc namespace; trailing-dot concatenation base; dynamic (non-literal)
+    # An unknown first part, the start of a name that ends with a dot, and an
+    # argument that is not a literal are all skipped.
     code = ("emit('foo.bar', {}); emit('machine.update.', {}); emit(methodVar, {}); "
             "emit('printer.objects.subscribe', {})")
     assert _calls(".ts", code) == ["printer.objects.subscribe"]
@@ -65,9 +67,9 @@ def test_vue_script_block_offsets_survive_length_changing_case():
 
 
 def test_missing_grammar_fails_loudly_not_silently(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A broken/missing tree-sitter grammar (e.g. after a Dependabot pin bump
-    # with an ABI mismatch) must abort the scan, not silently drop that
-    # language and emit a partial artifact with exit 0.
+    # A grammar that is missing or has another ABI, for example after an update
+    # by Dependabot, must stop the scan. Otherwise the calls of that language
+    # would be missing from the result and the exit code would be 0.
     def boom(modname: str, attr: str = "language") -> scan.ts.Language:
         raise ImportError(f"fake missing grammar: {modname}:{attr}")
 

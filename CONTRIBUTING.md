@@ -1,59 +1,51 @@
 # Contributing to phobos
 
-phobos is a Zig 0.17 reimplementation of Moonraker. This page is the runnable
-route from a fresh clone to a green CI run. [`DEVELOPMENT.md`](DEVELOPMENT.md)
-has the architecture rules; this file only collects the commands in order.
+This page has the commands from a fresh clone to a green CI run, in order. The rules for the code are in
+[`DEVELOPMENT.md`](DEVELOPMENT.md).
 
 ## 1. Toolchain
 
-| Tool | Version | Where it's pinned |
+| Tool | Version | Where it is pinned |
 | --- | --- | --- |
-| Zig | 0.17.1 | `build.zig.zon` (`minimum_zig_version`); CI downloads the exact archive in `scripts/setup-ci-zig.sh` |
+| Zig | 0.17.1 | `build.zig.zon` (`minimum_zig_version`). CI downloads the exact archive with `scripts/setup-ci-zig.sh`. |
 | Python | 3.12 | `.python-version`, `pyproject.toml` (`requires-python`) |
-| uv | 0.14.0 | CI pins it in `.github/actions/setup/action.yml` (`version`); `scripts/check.sh` enforces it locally (fetches the pinned release into `.scratch/toolchains/` via `scripts/setup-ci-uv.sh` when the ambient uv is missing or wrong). `uv.lock` pins the Python dependencies |
+| uv | 0.14.0 | `.github/actions/setup/action.yml` (`version`). `scripts/check.sh` uses the same version: if yours is missing or different, it fetches the pinned one into `.scratch/toolchains/` with `scripts/setup-ci-uv.sh`. `uv.lock` pins the Python dependencies. |
 
-System packages needed only by tests (CI installs the same set, pinned to
-exact Ubuntu versions in `.github/workflows/ci.yml`; `scripts/check.sh` and
-`scripts/test.sh` gate on them the same way they gate on Zig/uv):
+Some tests need these system packages. CI installs them in the exact Ubuntu versions named in
+`.github/workflows/ci.yml`, and `scripts/check.sh` and `scripts/test.sh` check for them as they do for
+Zig and uv.
 
-- `openssl` (3.0.13) and `socat` (1.8.0.0): TLS test peers for the
-  MQTT/WebSocket client tests. Without them those tests skip; CI does not.
-- `ffmpeg` (6.1.1): exercised by the timelapse encode/decode fixture.
-  Without it that fixture skips; CI does not.
-- `shellcheck` (0.9.0), `ripgrep` (14.1.0) and `jq` (1.7): only for
-  `scripts/check.sh`.
-- `vegeta` (pinned): for the perf-harness loadtest test; `scripts/check.sh`
-  fetches it into `.scratch/toolchains/vegeta` when missing, as CI does.
+- `openssl` (3.0.13) and `socat` (1.8.0.0) are the TLS peers in the MQTT and WebSocket client tests.
+  Without them these tests are skipped, but not in CI.
+- `ffmpeg` (6.1.1) is used by the test that encodes and decodes a timelapse. Without it that test is
+  skipped, but not in CI.
+- `shellcheck` (0.9.0), `ripgrep` (14.1.0) and `jq` (1.7) are only for `scripts/check.sh`.
+- `vegeta` (pinned) is for the load test of the performance tools. `scripts/check.sh` fetches it into
+  `.scratch/toolchains/vegeta` if it is missing, as CI does.
 
-Do not run a plain glibc `zig build`: the build defaults to musl (see
-`DEVELOPMENT.md` §2). `scripts/test.sh` and `scripts/check.sh` fail early with
-a named message if the Zig version is wrong.
+Do not run a plain glibc `zig build`. The build uses musl by default (see `DEVELOPMENT.md` §2).
+`scripts/test.sh` and `scripts/check.sh` stop early with a clear message if the Zig version is wrong.
 
-No Zig installed yet? Fetch the pinned compiler into the checkout (the same
-verified archive CI uses, no global install) and put it on `PATH` for the
-session:
+If you have no Zig, fetch the pinned compiler into the checkout and put it on `PATH` for this session.
+It is the same verified archive that CI uses, and nothing is installed globally:
 
 ```sh
 export PATH="$(scripts/setup-ci-zig.sh):$PATH"
 zig version   # 0.17.1
 ```
 
-Export `ZIG="$(scripts/setup-ci-zig.sh)/zig"` instead to point
-`scripts/test.sh`, `scripts/check.sh`, `tools/coverage.sh` and
-`scripts/build-release.sh` at it without touching `PATH`
-(`scripts/check.sh` and `tools/coverage.sh` honor `ZIG` like the others).
+To leave `PATH` alone, export `ZIG="$(scripts/setup-ci-zig.sh)/zig"` instead. `scripts/test.sh`,
+`scripts/check.sh`, `tools/coverage.sh` and `scripts/build-release.sh` all use it.
 
-No pinned uv installed yet (or a different uv is on `PATH`)? Fetch it
-into the checkout the same way and put it on `PATH`:
+If you have no uv, or another version, fetch the pinned one in the same way:
 
 ```sh
 export PATH="$(scripts/setup-ci-uv.sh):$PATH"
 uv --version   # uv 0.14.0 ...
 ```
 
-`scripts/check.sh` does this automatically when the ambient uv is
-missing or the wrong version; the explicit export is needed to run
-`uv sync --locked` and the Python tools directly.
+`scripts/check.sh` does this by itself. You need the export to run `uv sync --locked` and the Python
+tools directly.
 
 ## 2. Bootstrap (one-time)
 
@@ -61,11 +53,11 @@ missing or the wrong version; the explicit export is needed to run
 uv sync --locked
 ```
 
-That creates `.venv/` with every Python tool the scanners and lint checks
-need. No global installs, no system config changes.
+This creates `.venv/` with every Python tool that the scanners and lint checks need. It installs nothing
+globally and changes no system configuration.
 
-The Moonraker reference checkout (`vendor/moonraker/`, gitignored) is needed
-only for the drift/coverage tooling, not for building or testing phobos:
+Only the tools that compare the API with Moonraker need a Moonraker checkout in `vendor/moonraker/`,
+which git ignores. Building and testing phobos does not need it:
 
 ```sh
 git clone https://github.com/Arksine/moonraker vendor/moonraker
@@ -92,53 +84,57 @@ zig test --cache-dir .scratch/zig-cache --global-cache-dir .scratch/zig-cache -t
 tools/coverage.sh
 ```
 
-Single Python test while editing (scanner, release and perf-harness tools
-live under `tools/*/tests/`; pass `--basetemp` under `.scratch/`):
+A single Python test while you edit (the scanner, release and performance tools have theirs in
+`tools/*/tests/`; keep `--basetemp` under `.scratch/`):
 
 ```sh
 uv run --locked python -m pytest tools/api_scanner/tests/test_cli.py -q --basetemp=.scratch/local-pytest
 uv run --locked python -m pytest tools/api_scanner/tests/test_cli.py -k <text> -q --basetemp=.scratch/local-pytest
 ```
 
-Files under `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`, plus `src/server/{connections,methods,notify,registry}.zig`, `src/store/sqlite_store.zig`, and files that transitively import them (e.g. `src/config/backend.zig` via `../util/unicode_case.zig`), use `../`
-imports and only build via `zig build test` (module root `src/main.zig`); use
-`-Dtest-filter` for those instead of a single-file run. Single-file `zig test` works only when transitive imports contain no `../`. The standalone test
-binary does not accept `--test-filter`; filter at build time with
+Running one file with `zig test` only works if neither the file nor anything it imports has a `../`
+import. For all other files use `zig build test` with `-Dtest-filter`, because their module root is
+`src/main.zig`. Those are:
+
+- everything in `src/components/`, `src/testutil/`, `src/transport/` and `src/oracle/`
+- `src/server/{connections,methods,notify,registry}.zig` and `src/store/sqlite_store.zig`
+- files with such an import further down, for example `src/config/backend.zig` through
+  `../util/unicode_case.zig`
+
+The finished test program does not accept `--test-filter`. Filter when you build it, with
 `-Dtest-filter`.
 
-## 4. Before pushing: everything CI will check
+## 4. Before pushing
 
 ```sh
 scripts/check.sh
 scripts/test.sh Debug
 ```
 
-`scripts/check.sh` reproduces CI's `checks` job locally in order: shellcheck,
-`zig fmt --check`, build-policy tests, SQLite hashes, Python tests,
-Ruff/Black/ty, perf-harness smoke, backup-restore verification, and both
-API-coverage gates (upstream and Forge-X) plus the generated-table check.
-CI also runs the Zig suite in ReleaseSafe/ReleaseFast and builds all eight
-release profiles; run `scripts/test.sh ReleaseSafe` and
-`scripts/build-release.sh` when your change touches build options or release
-profiles.
+`scripts/check.sh` does what CI's `checks` job does, in the same order: shellcheck, `zig fmt --check`,
+build-policy tests, SQLite hashes, Python tests, Ruff, Black and ty, a short run of the performance
+tools, verification of a backup restore, both API coverage checks (Moonraker and Forge-X) and the check
+of the generated table.
+
+CI also runs the Zig tests in ReleaseSafe and ReleaseFast and builds all eight release profiles. If your
+change touches build options or release profiles, run `scripts/test.sh ReleaseSafe` and
+`scripts/build-release.sh` too.
 
 ## 5. Adding a component or changing behavior
 
-Follow `DEVELOPMENT.md` §5 (read the Moonraker source, create the component,
-wire it in `src/app.zig`, add tests) and §7 (definition of done). In short:
+`DEVELOPMENT.md` §5 describes the steps: read the Moonraker source, create the component, wire it in
+`src/app.zig` and add tests. §7 says when a change is done. In short:
 
 - Every function gets a unit test and a fuzz test in the same file.
-- Emitting handlers get a socket-level notification test.
-- New endpoint/method/notification names must keep `tools/coverage.sh` at
-  100%; regenerate the baseline only after implementing the delta
-  (`DEVELOPMENT.md` §6).
-- Append the change, source evidence and verification to
-  `docs/PROVENANCE.md`; note stubs in code and `TODO.md`.
+- A handler that sends notifications gets a test over a real socket.
+- With new names of endpoints, methods or notifications, `tools/coverage.sh` must stay at 100%. Only
+  regenerate the baseline after you have implemented what changed in Moonraker (`DEVELOPMENT.md` §6).
+- Append the change, its source and how you verified it to `docs/PROVENANCE.md`. Note a stub in the code
+  and in `TODO.md`.
 
 ## 6. Commits and pull requests
 
-- Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `ci:`, `chore:`).
-- No AI attribution in commits, code, docs or PR descriptions.
-- Keep the diff runnable: `scripts/check.sh` and `scripts/test.sh Debug`
-  green before opening the PR; CI failure output is archived as the
-  `tests-<runner>-<mode>` artifact.
+- Use Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `ci:`, `chore:`).
+- No AI attribution in commits, code, docs or pull request descriptions.
+- `scripts/check.sh` and `scripts/test.sh Debug` must pass before you open the pull request. CI keeps the
+  output of the tests as the artifact `tests-<runner>-<mode>`.
