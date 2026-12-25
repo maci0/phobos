@@ -1,8 +1,10 @@
-"""Reproduce the historical per-component API coverage heatmap.
+"""Reproduce the old API coverage heatmap. This tool is retired.
 
-Reads the Moonraker baseline and phobos --dump-api output, groups endpoints
-and methods by component, and prints a Markdown table. Its depth column is
-hand-assigned and does not describe the current implementation; see
+The current picture comes from tools/heatmap_png.py.
+
+This script reads the Moonraker baseline and the output of phobos --dump-api,
+groups the endpoints and methods by component, and prints a Markdown table. The
+depth column was set by hand and does not describe the current code. See
 docs/api/COVERAGE_HEATMAP.md.
 """
 
@@ -13,8 +15,9 @@ import sys
 from collections import defaultdict
 from typing import Any
 
-# Hand-assigned depth per component (0.0-1.0), with the notes made at the
-# time. Frozen so old reports can be reproduced: do not update or cite them.
+# The depth of each component (0.0-1.0), set by hand, with the notes of that
+# time. They stay as they were, so that old reports can be reproduced. Do not
+# update them and do not cite them.
 DEPTH_SCORES: dict[str, float] = {
     # Fully implemented: real internals, production-ready
     "authorization": 0.95,
@@ -86,37 +89,33 @@ def build_component_report(
     baseline: dict[str, Any],
     phobos: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Build per-component coverage + depth report."""
+    """Return the coverage and the depth of each component."""
     p_ep = phobos_endpoint_set(phobos)
     p_methods = phobos_method_set(phobos)
     p_notifs = phobos_notification_set(phobos)
 
-    # Group baseline data by component
     comps: dict[str, dict[str, Any]] = defaultdict(lambda: {
         "endpoints": [],
         "methods": set(),
         "notifications": [],
     })
 
-    # Collect endpoints from baseline
     for ep in baseline.get("endpoints", []):
         c = ep["component"]
         path = norm_path(ep["path"])
-        if not path.startswith("<"):  # skip dynamic
+        if not path.startswith("<"):  # paths known only at run time
             comps[c]["endpoints"].append(path)
             for m in ep.get("jsonrpc_methods", []):
                 comps[c]["methods"].add(m)
 
-    # Collect methods from baseline (standalone, not attached to endpoints)
+    # Methods that belong to no endpoint.
     for m in baseline.get("jsonrpc_methods", []):
         comps[m.get("component", "unknown")]["methods"].add(m["method"])
 
-    # Collect notifications
     for n in baseline.get("notifications", []):
         c = n.get("component", "unknown")
         comps[c]["notifications"].append(n["name"])
 
-    # Compute coverage per component
     report: list[dict[str, Any]] = []
     for cname in sorted(comps.keys()):
         c = comps[cname]
@@ -133,8 +132,8 @@ def build_component_report(
         covered_items = covered_ep + covered_methods + covered_notifs
         surface_pct = (covered_items / total_items * 100) if total_items > 0 else 100.0
 
-        depth = DEPTH_SCORES.get(cname, 0.30)  # default to surface-only
-        # Combined score: surface coverage is prerequisite, depth scales it
+        depth = DEPTH_SCORES.get(cname, 0.30)  # not listed: surface only
+        # The combined score is the surface coverage times the depth.
         combined_pct = (surface_pct / 100.0) * depth * 100.0
 
         report.append({
@@ -153,7 +152,7 @@ def build_component_report(
 
 
 def compute_weighted_progress(report: list[dict[str, Any]]) -> float:
-    """Weighted average: each component weighted by its item count from baseline."""
+    """Average over all components, weighted by their number of baseline items."""
     total_weight = sum(r["total_items"] for r in report)
     if total_weight == 0:
         return 0.0
@@ -162,7 +161,7 @@ def compute_weighted_progress(report: list[dict[str, Any]]) -> float:
 
 
 def format_heatmap_markdown(report: list[dict[str, Any]], overall_pct: float) -> str:
-    """Generate a markdown heatmap table."""
+    """Return the heatmap as a Markdown table."""
     lines = []
     lines.append("## API Coverage Heatmap\n")
     lines.append(
@@ -172,11 +171,11 @@ def format_heatmap_markdown(report: list[dict[str, Any]], overall_pct: float) ->
         "|-----------|-----------|---------|---------------|---------|-------|----------|"
     )
 
-    # Sort by combined_pct ascending (least complete first) then by component name
+    # Least complete components first, then by name.
     sorted_report = sorted(report, key=lambda r: (r["combined_pct"], r["component"]))
 
     for r in sorted_report:
-        # Visual indicator based on combined_pct
+        # The color shows the combined score.
         if r["combined_pct"] >= 85:
             bar = "🟢"
         elif r["combined_pct"] >= 60:

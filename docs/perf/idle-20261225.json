@@ -1,0 +1,90 @@
+{
+  "date": "2026-12-25",
+  "host": {
+    "cpu": "AMD Ryzen 9 9950X",
+    "kernel": "7.4.0-1-cachyos",
+    "arch": "x86_64"
+  },
+  "method": "Three fresh processes for each server, in turn. New data directory each time. klippy_stub.py answers as Klipper. 20 seconds after Klipper is ready, 20 samples of /proc/PID/status 250 ms apart. The value of a trial is the median of its samples, in KiB. No CPU pinning, no isolation, other programs were running.",
+  "config": {
+    "machine.provider": "none",
+    "announcements.dev_mode": true,
+    "update_manager.enable_auto_refresh": false,
+    "update_manager.enable_system_updates": false
+  },
+  "servers": {
+    "moonraker": {
+      "commit": "73e8d797660c157ba5740820bef4238c5537e731",
+      "python": "3.12.12",
+      "trials": [
+        {
+          "VmHWM": 54700,
+          "VmRSS": 54700,
+          "RssAnon": 35148,
+          "RssFile": 19552
+        },
+        {
+          "VmHWM": 56744,
+          "VmRSS": 56744,
+          "RssAnon": 35112,
+          "RssFile": 21632
+        },
+        {
+          "VmHWM": 56892,
+          "VmRSS": 56892,
+          "RssAnon": 35136,
+          "RssFile": 21756
+        }
+      ],
+      "median_VmRSS": 56744
+    },
+    "phobos-v0.2.3": {
+      "sha256": "f155232e783e3a91585617b485d6c078a0c809e1e90b15e7bdc56ea2dc83c229",
+      "trials": [
+        {
+          "VmHWM": 4836,
+          "VmRSS": 4836,
+          "RssAnon": 1212,
+          "RssFile": 3624
+        },
+        {
+          "VmHWM": 4832,
+          "VmRSS": 4832,
+          "RssAnon": 1208,
+          "RssFile": 3624
+        },
+        {
+          "VmHWM": 4832,
+          "VmRSS": 4832,
+          "RssAnon": 1208,
+          "RssFile": 3624
+        }
+      ],
+      "median_VmRSS": 4832
+    },
+    "phobos-v0.13.2": {
+      "sha256": "52b22dc2653058e04c9b4e3c26ce5f5797edab43c29945ad955942415a79ccf0",
+      "trials": [
+        {
+          "VmHWM": 6280,
+          "VmRSS": 6280,
+          "RssAnon": 1436,
+          "RssFile": 4844
+        },
+        {
+          "VmHWM": 6284,
+          "VmRSS": 6284,
+          "RssAnon": 1440,
+          "RssFile": 4844
+        },
+        {
+          "VmHWM": 6292,
+          "VmRSS": 6292,
+          "RssAnon": 1448,
+          "RssFile": 4844
+        }
+      ],
+      "median_VmRSS": 6284
+    }
+  }
+}

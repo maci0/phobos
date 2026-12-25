@@ -1,108 +1,128 @@
 #!/usr/bin/env python3
-"""Render a historical API coverage heatmap table as a PNG.
+"""Draw where phobos differs from Moonraker, from the per-call API table.
 
-Parses the per-component table printed by tools/coverage_heatmap.py and draws
-a Surface / Depth / Combined heatmap (green = complete, red = missing) with
-the coverage fractions annotated. Pure matplotlib; no seaborn.
+Counts the reviewed statuses in docs/api/API_COVERAGE.md per component. The
+picture shows recorded differences, not a completeness score.
 
 Usage:
-    uv run --locked python tools/heatmap_png.py TABLE.md OUTPUT.png
+    uv run --locked python -m tools.heatmap_png \
+        docs/api/API_COVERAGE.md docs/api/coverage_heatmap.png
 """
 
 from __future__ import annotations
 
 import re
 import sys
+import textwrap
+from collections import Counter, defaultdict
 from pathlib import Path
 
-import matplotlib as mpl
+from tools.perf_harness import plot_perf as style
 
-mpl.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
+SAME, DIFFERS, IDLE = "same", "differs", "idle"
+STATUSES = {
+    "✅ Full": SAME,
+    "⚠️ Partial": DIFFERS,
+    "🚫 No-op": IDLE,
+    "❌ Missing": IDLE,
+}
+CELL, ROW = 15, 31
 
-ROW_RE = re.compile(
-    r"^\|\s*[^\w]*\s*([a-z_]+)\s*\|\s*(\d+)/(\d+)\s*\|\s*(\d+)/(\d+)\s*\|\s*(\d+)/(\d+)\s*\|"
-    r"\s*(\d+)%\s*\|\s*(\d+)%\s*\|\s*(\d+)%\s*\|"
-)
 
-
-def parse(md: str):
-    rows = []
+def parse(md: str) -> dict[str, Counter[str]]:
+    """Count the calls of each component by what the table records about them."""
+    components: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    status = None
     for line in md.splitlines():
-        m = ROW_RE.match(line)
-        if not m:
-            continue
-        name = m.group(1)
-        ep_n, ep_d = int(m.group(2)), int(m.group(3))
-        _me_n, me_d = int(m.group(4)), int(m.group(5))
-        _no_n, no_d = int(m.group(6)), int(m.group(7))
-        surface, depth, combined = int(m.group(8)), int(m.group(9)), int(m.group(10))
-        items = ep_d + me_d + no_d  # API items for weighting / sizing
-        rows.append({"name": name, "items": items, "endpoints": (ep_n, ep_d),
-                     "surface": surface, "depth": depth, "combined": combined})
-    return rows
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line)[1:-1]]
+        if "Status" in cells:
+            status = cells.index("Status")
+        elif not cells:
+            status = None
+        elif status is not None and set(cells[status]) != {"-"}:
+            if cells[status] not in STATUSES:
+                raise ValueError(f"unknown status: {cells[status]}")
+            components[cells[status - 1]][STATUSES[cells[status]]] += 1
+    return dict(components)
 
 
-def render(rows, out_path: str):
-    # Sort by combined desc, then by item count desc, so the eye lands on gaps.
-    rows = sorted(rows, key=lambda r: (r["combined"], r["items"]), reverse=True)
-    cols = ["Surface", "Depth", "Combined"]
-    data = [[r["surface"], r["depth"], r["combined"]] for r in rows]
-
-    # Moonraker-ish green→amber→red ramp.
-    cmap = LinearSegmentedColormap.from_list(
-        "cov", ["#b91c1c", "#dc2626", "#f59e0b", "#84cc16", "#16a34a"])
-
-    n = len(rows)
-    fig, ax = plt.subplots(figsize=(7.2, max(6.0, n * 0.34)), dpi=160)
-    im = ax.imshow(data, cmap=cmap, vmin=0, vmax=100, aspect="auto")
-
-    ax.set_xticks(range(len(cols)))
-    ax.set_xticklabels(cols, fontsize=11, fontweight="bold")
-    ax.xaxis.set_ticks_position("top")
-    ax.xaxis.set_label_position("top")
-    ax.set_yticks(range(n))
-    ax.set_yticklabels([f"{r['name']}  ({r['endpoints'][1]} ep)" for r in rows], fontsize=8)
-    ax.set_xticks([x - 0.5 for x in range(len(cols) + 1)], minor=True)
-    ax.set_yticks([y - 0.5 for y in range(n + 1)], minor=True)
-    ax.grid(which="minor", color="white", linewidth=1.4)
-    ax.tick_params(which="minor", length=0)
-    ax.tick_params(which="major", length=0)
-
-    for i in range(n):
-        for j in range(3):
-            v = data[i][j]
-            ax.text(j, i, f"{v}%", ha="center", va="center",
-                    color="white" if (v < 35 or v >= 88) else "#1f2937",
-                    fontsize=8, fontweight="bold")
-
-    # Headline number: API-item-weighted combined completeness.
-    tot = sum(r["items"] for r in rows) or 1
-    weighted = sum(r["combined"] * r["items"] for r in rows) / tot
-    surf = sum(r["surface"] * r["items"] for r in rows) / tot
-    ax.set_title(
-        f"phobos API coverage vs Moonraker\nsurface {surf:.0f}% · weighted depth/combined {weighted:.0f}% · {len(rows)} components",
-        fontsize=12, fontweight="bold", pad=26)
-
-    cbar = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
-    cbar.set_label("coverage %", fontsize=9)
-    fig.tight_layout()
-    fig.savefig(out_path, bbox_inches="tight", facecolor="white")
-    print(f"wrote {out_path}  ({n} components, surface {surf:.0f}%, weighted {weighted:.0f}%)")
+def baseline(md: str) -> str:
+    found = re.search(r"Moonraker baseline: `([^`]+)`", md)
+    if not found:
+        raise ValueError("the table names no Moonraker baseline")
+    return found[1]
 
 
-def main(argv=None):
-    argv = argv or sys.argv[1:]
+def draw_cell(ax: style.Axes, x: float, y: float, kind: str) -> None:
+    fill = style.SUN if kind == SAME else style.BASALT
+    style.box(ax, x, y - CELL / 2, (CELL, CELL), fill)
+    if kind == IDLE:
+        style.box(ax, x + 3, y - CELL / 2 + 3, (CELL - 6, CELL - 6), style.SKY)
+
+
+def render(components: dict[str, Counter[str]], version: str, out_path: Path) -> None:
+    totals = sum(components.values(), Counter())
+    different = {
+        name: kinds for name, kinds in components.items() if kinds.total() > kinds[SAME]
+    }
+    rows = sorted(
+        different.items(), key=lambda item: (item[1][SAME] - item[1].total(), item[0])
+    )
+    same = sorted(set(components) - set(different))
+    listed = textwrap.wrap(", ".join(same).replace("_", " "), 74)
+    key = (
+        (DIFFERS, f"{totals[DIFFERS]} behave differently"),
+        (IDLE, f"{totals[IDLE]} do nothing or are never sent"),
+        (SAME, f"{totals[SAME]} have no recorded difference"),
+    )
+    first = 3 * style.LINE + 24
+    after = first + ROW * len(rows) + 14
+    fig, ax = style.page(
+        "Where phobos differs from Moonraker",
+        "One square is one endpoint, JSON-RPC method, notification or remote method",
+        after + style.LINE * (len(listed) + 1) + 24,
+        f"Moonraker {version}",
+        ["Counted from docs/api/API_COVERAGE.md, which describes each difference."],
+    )
+    for index, (kind, words) in enumerate(key):
+        y = style.HEAD + 12 + style.LINE * index
+        draw_cell(ax, style.EDGE, y, kind)
+        style.write(ax, style.EDGE + CELL + 11, y, words)
+    left = 0.0
+    for index, (name, _) in enumerate(rows):
+        y = style.HEAD + first + ROW * (index + 0.5)
+        words = name.replace("_", " ")
+        label = style.write(ax, style.EDGE, y, words, weight=style.HEAVY)
+        left = max(left, style.EDGE + style.width(label) + 28)
+    most = max((kinds.total() for _, kinds in rows), default=1)
+    pitch = min(CELL + 3, (style.WIDTH - style.EDGE - left - 90) / most)
+    for index, (_, kinds) in enumerate(rows):
+        y = style.HEAD + first + ROW * (index + 0.5)
+        x = left
+        for kind in (DIFFERS, IDLE, SAME):
+            for _ in range(kinds[kind]):
+                draw_cell(ax, x, y, kind)
+                x += pitch
+        style.write(ax, x + 6, y, f"{kinds.total() - kinds[SAME]} of {kinds.total()}")
+    y = style.HEAD + after + style.LINE / 2
+    style.write(ax, style.EDGE, y, "No recorded difference", weight=style.HEAVY)
+    for index, line in enumerate(listed, 1):
+        style.write(ax, style.EDGE, y + style.LINE * index, line)
+    style.save(fig, out_path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 2:
-        print("usage: heatmap_png.py TABLE.md OUTPUT.png", file=sys.stderr)
+        print("usage: python -m tools.heatmap_png TABLE.md OUTPUT.png", file=sys.stderr)
         return 2
-    md_path, out_path = argv
-    rows = parse(Path(md_path).read_text())
-    if not rows:
+    md = Path(argv[0]).read_text(encoding="utf-8")
+    components = parse(md)
+    if not components:
         print("no component rows parsed", file=sys.stderr)
         return 1
-    render(rows, out_path)
+    render(components, baseline(md), Path(argv[1]))
+    print(f"wrote {argv[1]} ({sum(components.values(), Counter()).total()} calls)")
     return 0
 
 

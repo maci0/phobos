@@ -1,41 +1,44 @@
 # Performance
 
-These archived measurements compare **phobos v0.2.3 with Moonraker**, measured
-2026-10-23. The candidate uses ReleaseFast, bulk ASCII JSON values, buffered
-encoding, reused SQLite statements, metadata-only file checks, compact console
-snapshots and bounded worker stacks. Its hashes match the release matrix.
-Exact source blobs, binary hashes, fixtures and controls accompany the
-[capture method](perf/optimization-20261023/METHOD.md). Earlier [results](perf/optimization-20261022/)
-and rejected/intermediate [experiments](perf/optimization-20261022-2/experiments/) remain archived.
-Every graphic in this report shows v0.2.3 and Moonraker. These are not
-measurements of the latest release; subsequent changes are recorded in the
-[change ledger](PROVENANCE.md).
+This page compares the speed of **phobos v0.2.3 and Moonraker, measured on 2026-10-23**. All pictures
+show these two versions. None of this is a measurement of the latest release; the
+[change ledger](PROVENANCE.md) says what has changed since.
 
-Phobos has lower median p99 and sampled RSS in every measured HTTP case on both
-PCs and the printer. Remote large-config CPU remains 2.0% above Moonraker:
-1.025 versus 1.005 ms/request. All other HTTP workload CPU medians favor phobos.
-Subscription latency ranges overlap; these are measured cases, not a claim
-about every workload or printer.
+The phobos programs are ReleaseFast builds whose hashes match the release matrix. They already had the
+changes described [below](#why-these-paths-changed): long ASCII strings copied as a block, buffered JSON
+output, reused SQLite statements, file checks from metadata only, smaller console snapshots and limited
+worker stacks. The [method](perf/optimization-20261023/METHOD.md) has the exact sources, hashes, test data
+and controls. Earlier [results](perf/optimization-20261022/) and rejected or unfinished
+[experiments](perf/optimization-20261022-2/experiments/) are archived.
 
-**Lower CPU time, latency and RSS are better. Higher successful throughput is
-better.** These fixed-arrival tests measure whether each server meets the offered
-rate, not maximum capacity. Tiny throughput differences near that rate do not
-establish a winner. Tables show medians of three trial statistics; plot whiskers
-show trial minima/maxima, not confidence intervals. CPU 100% means one core.
+## Result
+
+In every HTTP case that was measured, on both PCs and the printer, phobos had a lower median p99 and used
+less memory in the samples (RSS). It also used less CPU time in every case but one: for the large Klipper
+config on the benchmark PC it needed 2.0% more than Moonraker, 1.025 against 1.005 ms per request. The
+ranges of the subscription latency overlap. These are the cases that were measured, and other workloads
+or printers can differ.
+
+**Lower CPU time, latency and RSS are better. Higher successful throughput is better.** Requests arrive at
+a fixed rate, so the tests show whether a server keeps up with that rate and not the most it can do. Tiny
+differences in throughput near the rate decide nothing. The tables show the median of three trials. The
+whiskers in the pictures go from the lowest to the highest trial and are not confidence intervals. A CPU
+value of 100% means one core.
 
 ## Physical Forge-X printer
 
-Forge-X 1.4.2 chroot, Linux 5.4.61, two Cortex-A7 cores and 110,404 KiB RAM.
-The reference is installed Moonraker API 1.4.0 on Python 3.11.10. Production
-is paused during load. Both servers use private copies of the same 266-job
-database on loopback 7126. No benchmark opens the live database.
-The generator runs on CPU 0, all server threads on CPU 1, with SSH outside
-the timed request path. Read-only guards require readiness, idle and zero
-heater targets throughout. No print, motion, heating or hardware restart is used.
+The servers ran in the Forge-X 1.4.2 chroot on Linux 5.4.61, with two Cortex-A7 cores and 110,404 KiB of
+RAM. The comparison is the installed Moonraker, API 1.4.0, on Python 3.11.10. The normal server was paused
+during the load. Both test servers used their own copy of the same database with 266 jobs, on loopback
+port 7126. No test opened the live database.
 
-All 24 twelve-second HTTP trials succeed: **10,440 requests**,
-plus **126 full WebSocket subscriptions** and 36 matching
-history comparisons. Request content is checked before timing.
+The load generator ran on CPU 0 and all server threads on CPU 1. SSH was not part of the timed requests.
+Checks that only read made sure that the printer was ready and idle with all heater targets at zero during
+the whole test. Nothing was printed, moved, heated or restarted.
+
+All 24 HTTP trials of twelve seconds succeeded, with **10,440 requests** in total. So did **126 full
+WebSocket subscriptions** and 36 comparisons of the history. The content of the requests was checked before
+the timing.
 
 | Workload | phobos CPU ms/req ↓ | Moonraker CPU ms/req ↓ | phobos p99 ms ↓ | Moonraker p99 ms ↓ |
 | --- | ---: | ---: | ---: | ---: |
@@ -44,46 +47,58 @@ history comparisons. Request content is checked before timing.
 | independent75 | 2.08 | 10.7 | 19.7 | 52.1 |
 | info50 | 0.5 | 7.63 | 15.1 | 32.8 |
 
-![printer cpu, current phobos versus Moonraker](perf/optimization-20261023/printer/cpu.png)
-![printer latency, current phobos versus Moonraker](perf/optimization-20261023/printer/latency.png)
-![printer throughput, current phobos versus Moonraker](perf/optimization-20261023/printer/throughput.png)
+![CPU on the printer in percent of one core, phobos v0.2.3 against Moonraker: server info 2.50 and 38.1, mixed reads 15.5 and 80.1, job history 8.12 and 26.9, database item 3.94 and 15.4](perf/optimization-20261023/printer/cpu.png)
+![p99 reply time on the printer in milliseconds, phobos v0.2.3 against Moonraker, as in the table above](perf/optimization-20261023/printer/latency.png)
+![Requests served on the printer: phobos v0.2.3 and Moonraker both keep up with every offered rate](perf/optimization-20261023/printer/throughput.png)
 
-Each subscription requests all 268 objects visible in the private config,
-including six pins hidden by production's Fluidd config. Twenty-one fresh
-connections arrive at 1.75/s in each repetition. The rate samples seven phases
-of Klippy's 250 ms subscription tick, rather than locking to one phase at 1 Hz.
-CPU time per subscription is **48.10 versus 86.19 ms**.
-Median scheduled-arrival through decoded-reply latency is **299.98
-versus 314.14 ms**. Median time after Klippy's snapshot is
-**153.02 versus 154.65 ms**, using its CLOCK_MONOTONIC_RAW
-eventtime. All names match. These measurements include client decoding and are
-not Fluidd page-loading times. [All subscription trials](perf/optimization-20261023/printer/subscriptions.json)
-retain ranges and every request; no trial is dropped for its result.
+The pictures use these names for the workloads: `info` is server info, `independent` mixed reads, `history`
+job history, `database64k` the 64 KiB database item and `klippy-config` the large Klipper config; CPU is in
+percent of one core. In the tables, the number after a name is the rate in requests per second.
 
-The [benchmark final state](perf/optimization-20261023/printer/final-state.json) records the original
-production daemon restored on 7125, ready and idle with zero targets, unchanged
-board boot ID and no listener on 7126. Deployment afterward is recorded
-separately. [Known differences](perf/optimization-20261023/mismatches.json) distinguish identity,
-supported defaults, deliberate policy and private-fixture environment from bugs.
-The API stays 1.5.0 with phobos identity; the Python stub, CAN empty-list fallback
-and optional component implementations remain intact.
+Each subscription asked for all 268 objects in the test configuration, including six pins that the normal
+Fluidd configuration hides. In each repetition, 21 new connections arrived at 1.75 per second. That rate
+meets Klippy's subscription tick of 250 ms at seven different points, where a rate of 1 Hz would always meet
+the same one.
+
+- CPU time per subscription was **48.10 ms against 86.19 ms**.
+- The median time from the planned arrival to the decoded reply was **299.98 ms against 314.14 ms**.
+- The median time after Klippy's snapshot, by its CLOCK_MONOTONIC_RAW eventtime, was **153.02 ms against
+  154.65 ms**.
+
+The names of all objects matched. The times include decoding in the client and are not the time that Fluidd
+needs to load. [All subscription trials](perf/optimization-20261023/printer/subscriptions.json) has the
+ranges and every request. No trial was left out because of its result.
+
+[The state after the benchmark](perf/optimization-20261023/printer/final-state.json) shows the normal server
+back on 7125, ready and idle with zero targets, the board not restarted, and nothing listening on 7126. The
+installation afterwards is recorded separately. [Known differences](perf/optimization-20261023/mismatches.json)
+separates bugs from differences in identity, in supported defaults, on purpose, or because of the test
+environment. The API version stays 1.5.0 with phobos as its name. The Python placeholder, the empty list
+when CAN is missing and the optional components were not changed.
 
 ## KVM on the benchmark PC
 
-The Ryzen 9 5950X at 192.168.0.99 runs a private four-vCPU guest with 4 GiB
-preallocated locked RAM and no NIC. Moonraker is pinned to `900848584374`, on
-Python 3.12.12, with msgspec enabled. Fresh rich and empty
-databases use the same fixtures as the printer. The synthetic config reply
-has no hardware action; the stub does not reproduce a live status flood.
+The PC is a Ryzen 9 5950X at 192.168.0.99. It ran a private virtual machine with four vCPUs, 4 GiB of RAM
+that was reserved and locked, and no network card. Moonraker was pinned to `900848584374`, on Python 3.12.12
+with msgspec. Fresh databases, one with history and one empty, used the same test data as the printer. The
+artificial config reply does nothing on hardware, and the replacement for Klippy does not imitate a flood of
+status updates.
 
-An isolated cgroup reserves an entire L3 group, host CPUs 8-15/24-31, including
-SMT siblings. vCPUs pin to separate physical cores 10/11/12/13; the emulator
-uses CPU 8. The guest server uses CPU 1, generator 2/3 and stub/controller 0.
-Scheduling is SCHED_OTHER with nice -20, without idle polling. Existing frequency
-policies stay unchanged. **Fixed frequency and literal zero steal are not
-established.** Guest steal tick sums are `{"cpu": 0, "cpu0": 0, "cpu1": 0, "cpu2": 0, "cpu3": 0}`. Maximum server-vCPU run-queue delay is 0.002091% of its trial window; the maximum for any vCPU is 0.004400%. Locked RAM stays at least 4,837,408 KiB. VM/cgroup swap and quota throttling remain zero.
-[Every isolation window](perf/optimization-20261023/vm-isolation-summary.json) and
-[cleanup](perf/optimization-20261023/vm-cleanup.json) remain available.
+A cgroup reserved a whole L3 group for the machine: host CPUs 8-15/24-31, including the SMT siblings. The
+vCPUs were pinned to separate physical cores, 10/11/12/13, and the emulator to CPU 8. In the guest, the
+server used CPU 1, the load generator 2/3, and the Klippy replacement and the controller 0. Scheduling was
+SCHED_OTHER with nice -20 and without idle polling. The frequency settings of the host were not changed.
+**It is not proven that the frequency was fixed or that no time at all was stolen.** These values were
+measured:
+
+- The steal ticks in the guest add up to `{"cpu": 0, "cpu0": 0, "cpu1": 0, "cpu2": 0, "cpu3": 0}`.
+- The server vCPU waited in the run queue for at most 0.002091% of a trial, and no vCPU for more than
+  0.004400%.
+- The locked RAM stayed at 4,837,408 KiB or more.
+- The virtual machine and its cgroup did not swap and were not throttled by a quota.
+
+[Every isolation window](perf/optimization-20261023/vm-isolation-summary.json) and the
+[cleanup](perf/optimization-20261023/vm-cleanup.json) are archived.
 
 ### Populated history
 
@@ -95,9 +110,9 @@ established.** Guest steal tick sums are `{"cpu": 0, "cpu0": 0, "cpu1": 0, "cpu2
 | info-5000 | 0.0114 | 0.165 | 0.148 | 1.3 |
 | klippy-config-50 | 1.03 | 1 | 2.42 | 2.76 |
 
-![vm-rich cpu, current phobos versus Moonraker](perf/optimization-20261023/vm-rich/cpu.png)
-![vm-rich latency, current phobos versus Moonraker](perf/optimization-20261023/vm-rich/latency.png)
-![vm-rich throughput, current phobos versus Moonraker](perf/optimization-20261023/vm-rich/throughput.png)
+![CPU on the PC with populated history in percent of one core, phobos v0.2.3 against Moonraker: server info 5.69 and 82.3, mixed reads 13.2 and 35.3, job history 10.1 and 16.0, database item 3.89 and 8.78, large Klipper config 5.12 and 5.02](perf/optimization-20261023/vm-rich/cpu.png)
+![p99 reply time on the PC with populated history in milliseconds, phobos v0.2.3 against Moonraker, as in the table above](perf/optimization-20261023/vm-rich/latency.png)
+![Requests served on the PC with populated history: phobos v0.2.3 and Moonraker both keep up with every offered rate](perf/optimization-20261023/vm-rich/throughput.png)
 
 ### Empty history
 
@@ -105,68 +120,68 @@ established.** Guest steal tick sums are `{"cpu": 0, "cpu0": 0, "cpu1": 0, "cpu2
 | --- | ---: | ---: | ---: | ---: |
 | independent-1200 | 0.0225 | 0.246 | 0.13 | 0.602 |
 
-![vm-empty cpu, current phobos versus Moonraker](perf/optimization-20261023/vm-empty/cpu.png)
-![vm-empty latency, current phobos versus Moonraker](perf/optimization-20261023/vm-empty/latency.png)
-![vm-empty throughput, current phobos versus Moonraker](perf/optimization-20261023/vm-empty/throughput.png)
+![CPU on the PC with empty history in percent of one core: phobos v0.2.3 2.69, Moonraker 29.4 for mixed reads](perf/optimization-20261023/vm-empty/cpu.png)
+![p99 reply time on the PC with empty history: phobos v0.2.3 0.130 ms, Moonraker 0.602 ms](perf/optimization-20261023/vm-empty/latency.png)
+![Requests served on the PC with empty history: phobos v0.2.3 and Moonraker both reach 1,200 a second](perf/optimization-20261023/vm-empty/throughput.png)
 
-All **36 trials and 479,993 requests** succeed, with 72 matching
-history comparisons. Every trial compares v0.2.3 with Moonraker; no earlier executable appears in active plots. Trials last at least
-10 seconds and offer at least 2,000 requests, so the 50/s config case lasts
-40 seconds. This minimum was chosen before the final studies to improve p99
-sampling. Every backend receives the same rate and duration.
+All **36 trials and 479,993 requests** succeeded, with 72 matching comparisons of the history. Every trial
+compares v0.2.3 with Moonraker, and the pictures contain no earlier program. A trial lasted at least
+10 seconds and had at least 2,000 requests, so the config case, at 50 per second, took 40 seconds. This
+minimum was set before the final measurements, to get better p99 values. Every server got the same rate for
+the same time.
 
-An independent local Ryzen 9 5950X corroboration completes **36 trials
-and 479,975 successful requests** with the same build, method and seed.
-Its [measurements](perf/optimization-20261023/local-vm/trials.json),
+A second PC with a Ryzen 9 9950X confirmed the results in **36 trials with 479,975 successful requests**,
+with the same build, method and seed. Its [measurements](perf/optimization-20261023/local-vm/trials.json),
 [isolation](perf/optimization-20261023/local-vm/isolation-summary.json) and
-[cleanup](perf/optimization-20261023/local-vm/cleanup.json) are separate from the remote results;
-timings from the two hosts are not pooled.
+[cleanup](perf/optimization-20261023/local-vm/cleanup.json) are kept apart, and the times of the two PCs are
+not mixed.
 
 ## Why these paths changed
 
-The previous largest gap was the large Klippy config reply. ReleaseSmall's
-size-oriented copies, repeated JSON decoding and byte-at-a-time escaping cost
-more CPU than Moonraker's accelerated JSON backend. The current path parses once,
-retains the parsed arena until its waiter copies the result, batches reads in a
-64 KiB standard reader and buffers escaping with portable Zig vectors. Standard
-JSON handles punctuation, scalar formatting and nondefault string options.
-Mandatory escape bytes are generated by the standard encoder at compile time.
+Before, the largest gap was the reply with the large Klipper config. ReleaseSmall copies in small steps, and
+phobos decoded JSON more than once and escaped it byte by byte. That took more CPU time than Moonraker's
+accelerated JSON library. Now phobos parses the reply once and keeps the result until the waiting request
+has copied it. It reads through a standard buffer of 64 KiB and escapes through a buffer with portable Zig
+vectors. The standard library still handles punctuation, simple values and unusual string options, and it
+generates the required escapes when phobos is compiled.
 
-Migrated legacy history without KV overrides uses ordered SQL LIMIT/OFFSET,
-decoding only selected rows. Mixed histories retain their validated fallback.
-One Klippy status push now produces one filtered notification per interested
-client, preserving object/field masking and connection ownership. Unit/fuzz tests
-cover malformed input, allocation/writer failure, large pipelined frames and
-multiple clients. [Memory results](MEMORY.md) distinguish allocation from RSS.
+An old history that was migrated, without changed records in the key-value store, is read with an ordered
+SQL LIMIT/OFFSET, and only the selected rows are decoded. Mixed histories keep the older, checked way. One
+status update from Klippy now becomes one message for each client that wants it, filtered to its objects and
+fields, and connections keep their owner. Unit and fuzz tests cover malformed input, failed allocations and
+writes, large frames in a row and several clients. The [memory report](MEMORY.md) separates allocations from
+RSS.
 
-The [experiment archive](perf/optimization-20261022-2/experiments/) includes slower alternatives,
-overlapping latency results and harness failures. A local FIFO/idle-poll trial
-starved a host kernel worker and was invalidated; valid runs use neither setting.
-An early printer harness mixed two clock domains; its assertion was corrected
-against live Klippy sources before the final study. Neither failure is presented
-as a daemon crash or a performance win. Earlier shorter config trials are not
-used for cross-duration speedup percentages.
+The [archive of experiments](perf/optimization-20261022-2/experiments/) also has slower variants, results
+whose latencies overlap, and failures of the test tools. One local trial with FIFO scheduling and idle
+polling starved a kernel worker of the host and does not count. The valid runs use neither. An early test
+tool on the printer mixed two clocks; it was corrected against the live Klippy sources before the final
+measurements. Neither failure is presented as a crash of phobos or as a gain. Earlier, shorter trials of the
+config case are not used to calculate a speedup in percent.
 
-The [ten profiling rounds](perf/optimization-20261023/profiling/README.md)
-retain CPU attribution, paired diagnostics and rejected variants. Seven rounds
-produce retained fixes; the last three audits justify no further source change.
-Their optimized symbol builds and instrumented timings are separate from the
-release-binary comparisons above. Console snapshots now reserve only requested
-entries and three map fields. SQLite reuses two statements without caching
-results; file existence uses checked metadata. Long ASCII values use the
-standard token parser with a bulk-copy adapter, while short documents, Unicode,
-keys and structure keep the standard path. Worker stacks are bounded to 1 MiB
-and child processes receive the actual startup environment.
+The [ten profiling rounds](perf/optimization-20261023/profiling/README.md) have the CPU profiles, paired
+diagnostics and rejected variants. Seven rounds led to changes that were kept, and the last three found no
+reason for more. Their builds with symbols and their timings with instrumentation are separate from the
+comparisons above. The changes were these:
 
-These studies do not establish maximum capacity, universal superiority,
-printing/upload performance, file-backend performance, long-soak behavior or
-notification-flood throughput. All five ARM32 daemon assets and floating-point
-probes pass on this Cortex-A7. Other physical printer models are not certified;
-native AArch64 execution belongs to CI. The printer kernel disables perf events;
-on-device microbenchmarks use process CPU counters rather than a sampled profile.
-See the [method](perf/optimization-20261023/METHOD.md) for reproducible plotting commands and limits.
+- Console snapshots reserve only the requested entries, with three fields each.
+- SQLite reuses two statements and caches no results.
+- Whether a file exists is read from checked metadata.
+- Long ASCII strings use the standard JSON reader with an adapter that copies them as a block. Short
+  documents, Unicode, keys and structure use the standard way.
+- Worker stacks are limited to 1 MiB, and child processes get the real environment of the start.
 
-The [publication record](perf/optimization-20261023/publication.json) verifies
-both successful CI runs and every downloaded asset against the measured bytes.
-A separate [live check](perf/optimization-20261023/printer/post-publication-state.json)
-confirms the installed published executable and all four 1,200-sample stores.
+## Limits
+
+These measurements do not show the maximum capacity, and they do not show that phobos is faster everywhere.
+Printing, uploads, the file backend, running for a long time and a flood of notifications were not measured.
+
+All five ARM32 programs and the floating-point probes pass on this Cortex-A7. Other printer models are not
+certified, and native AArch64 runs are part of CI. The kernel of the printer has no perf events, so the small
+benchmarks there use the CPU counters of the process and no sampled profile. The
+[method](perf/optimization-20261023/METHOD.md) has the commands that draw the pictures again, and the limits.
+
+The [publication record](perf/optimization-20261023/publication.json) checks that both CI runs succeeded and
+that every downloaded file has the bytes that were measured. A separate
+[check on the printer](perf/optimization-20261023/printer/post-publication-state.json) confirms the installed
+published program and all four temperature stores of 1,200 samples.

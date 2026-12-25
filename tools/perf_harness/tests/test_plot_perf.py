@@ -6,15 +6,15 @@ from pathlib import Path
 
 import pytest
 
+from tools import heatmap_png
 from tools.perf_harness import plot_perf
 
 
 def test_plot_perf_has_no_inline_script_dependencies() -> None:
-    # plot_perf.py must not carry a PEP 723 header: `uv run plot_perf.py`
-    # would resolve matplotlib==3.11.2 with floating transitives and no
-    # hash verification, bypassing the pyproject.toml pin / uv.lock hashes
-    # (all other invocations use `uv run --locked`). The header's removal
-    # leaves the locked project environment as the only resolution path.
+    # plot_perf.py must not have a PEP 723 header. With one, `uv run plot_perf.py`
+    # would take matplotlib==3.11.2 from the header and choose its dependencies
+    # freely, without the hashes in uv.lock. Without a header, only the locked
+    # environment of the project is used.
     repo = Path(__file__).resolve().parents[3]
     header = (repo / "tools/perf_harness/plot_perf.py").read_text()
     assert "/// script" not in header
@@ -119,3 +119,141 @@ def test_plot_renders_only_explicit_capture_outputs(tmp_path: Path) -> None:
         "phobos/idle.json",
         "moonraker/idle.json",
     }
+
+
+def test_plot_needs_the_idle_baselines(tmp_path: Path) -> None:
+    path = write_trials(
+        tmp_path, [measured_trial("phobos"), measured_trial("moonraker")]
+    )
+    with pytest.raises(FileNotFoundError):
+        plot_perf.render(path, tmp_path / "plots", "fixture")
+    assert not (tmp_path / "plots").exists()
+
+
+@pytest.mark.parametrize(
+    ("workload", "rate", "name"),
+    [
+        ("info50", 50, "Server info"),
+        ("info-5000", 5000, "Server info"),
+        ("database64k10", 10, "64 KiB database item"),
+        ("klippy-config-50", 50, "Large Klipper config"),
+        ("info-5000", 50, "info-5000"),
+        ("camera-list-20", 20, "camera-list-20"),
+        ("info-unlimited-8", 0, "info-unlimited-8"),
+    ],
+)
+def test_plot_names_known_workloads_only(workload: str, rate: float, name: str) -> None:
+    assert plot_perf.workload_name(workload, rate) == name
+
+
+@pytest.mark.parametrize(
+    ("value", "label"),
+    [
+        (0, "0"),
+        (0.13, "0.130"),
+        (4.40625, "4.41"),
+        (36.656, "36.7"),
+        (99.97, "100"),
+        (4999.9, "5,000"),
+    ],
+)
+def test_plot_labels_keep_three_digits(value: float, label: str) -> None:
+    assert plot_perf.value_label(value) == label
+
+
+def study(workloads: dict[str, tuple[float, float]]) -> list[plot_perf.Trial]:
+    """Three trials per server; the third is ten times the median."""
+    return [
+        plot_perf.Trial(
+            backend=backend,
+            workload=workload,
+            repetition=repetition,
+            requested_rate=20,
+            duration_seconds=10,
+            throughput=20,
+            success=1,
+            p99_ms=median * factor,
+            cpu_percent=0,
+            rss_mib=1,
+        )
+        for workload, medians in workloads.items()
+        for backend, median in zip(plot_perf.BACKENDS, medians, strict=True)
+        for repetition, factor in enumerate((1, 0.5, 10), 1)
+    ]
+
+
+def test_plot_rows_hold_median_and_range_known_workloads_first() -> None:
+    rows = plot_perf.measured_rows(
+        study({"camera-20": (1, 2), "info20": (3, 4)}), "p99_ms"
+    )
+    assert [row.lines for row in rows] == [
+        ("Server info", "20 requests/s"),
+        ("camera-20", "20 requests/s"),
+    ]
+    assert rows[0].bars == (plot_perf.Bar(3, 1.5, 30), plot_perf.Bar(4, 2, 40))
+
+
+@pytest.mark.parametrize(
+    "workloads",
+    [
+        {"info20": (1, 8), "history20": (3, 2)},
+        {"info20": (0, 0)},
+        {"an-unknown-workload-with-a-long-identifier-20": (0.001, 40)},
+        {"info20": (5000, 1)},
+    ],
+)
+def test_plot_bars_are_to_scale_and_text_stays_on_the_page(
+    workloads: dict[str, tuple[float, float]],
+) -> None:
+    rectangle = pytest.importorskip("matplotlib.patches").Rectangle
+    rows = plot_perf.measured_rows(study(workloads), "p99_ms")
+    _fig, ax = plot_perf.page("Reply time", "p99", 400, "fixture", ["note"])
+    before = len(ax.patches)
+    plot_perf.draw_rows(ax, rows, 80)
+    drawn = [
+        patch.get_width()
+        for patch in ax.patches[before:]
+        if isinstance(patch, rectangle) and patch.get_height() == plot_perf.BAR
+    ]
+    medians = [bar.median for row in rows for bar in row.bars]
+    peak = max(medians) or 1
+    assert drawn == pytest.approx([max(drawn) * median / peak for median in medians])
+    words = [text.get_text() for text in ax.texts]
+    assert [words.count(name) for name in plot_perf.NAMES] == [1, 1]
+    for text in ax.texts:
+        extent = text.get_window_extent()
+        assert extent.x0 >= plot_perf.EDGE - 2
+        assert extent.x1 <= plot_perf.WIDTH - plot_perf.EDGE + 2
+
+
+API_TABLE = """
+- Moonraker baseline: `0.1` (commit `abc`).
+
+| Path | Verbs | Component | Status | Notes |
+|---|---|---|---|---|
+| `/a/(?P<x>a\\|b)` | GET | machine | ⚠️ Partial | Differs. |
+| `/b` | GET | machine | ✅ Full | Same. |
+
+| Notification | Component | Status | Notes |
+|---|---|---|---|
+| `notify_c` | machine | ❌ Missing | Never sent. |
+| `notify_d` | history | ✅ Full | Same. |
+
+| JSON-RPC method | Classification |
+|---|---|
+| `extra` | Extension |
+"""
+
+
+def test_api_picture_counts_recorded_differences(tmp_path: Path) -> None:
+    assert heatmap_png.parse(API_TABLE) == {
+        "machine": {"differs": 1, "same": 1, "idle": 1},
+        "history": {"same": 1},
+    }
+    with pytest.raises(ValueError, match="unknown status"):
+        heatmap_png.parse(API_TABLE.replace("❌ Missing", "Someday"))
+    pytest.importorskip("matplotlib")
+    table, picture = tmp_path / "table.md", tmp_path / "picture.png"
+    table.write_text(API_TABLE, encoding="utf-8")
+    assert heatmap_png.main([str(table), str(picture)]) == 0
+    assert picture.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
