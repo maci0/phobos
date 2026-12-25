@@ -3906,3 +3906,12 @@ one `O_CLOEXEC` `/proc/self/statm` handle in `machine.zig` (10 s idle syscalls: 
 raw ASCII JSON encoding and zero-alloc `printer.zig` fast scans. ReleaseSafe tests: 2,687
 passed, 2 skipped (real Klippy, ffmpeg), 0 failed; 516 fuzz tests. API coverage: 100% on
 both profiles. Not run on a printer.
+
+## 2026-12-25: release 0.14.4
+
+Commit `6327b59` added raw-JSON passthrough for startup-cached `server.config`
+(`0.165 → 0.040 ms/req`, 4.1× faster) and unfiltered Klippy RPC replies, compressed
+`unicode_case.zig` tables (`.rodata` -24,240 B, `.data.rel.ro` -3,552 B, `.rela.dyn`
+-3,528 B; binary 6,803,368 B, -41,344 B vs v0.14.0), and trimmed store/HTTP/WS allocations.
+ReleaseSafe tests: 2,691 passed, 2 skipped (real Klippy, ffmpeg), 0 failed; 518 fuzz tests.
+API coverage: 100% on both profiles. Not run on a printer.
