@@ -273,6 +273,9 @@ pub const SensorCtx = struct {
     history_ctx: ?*@import("history.zig").HistoryCtx = null,
     sampler_stop: std.Io.Event = .unset,
     sampler_thread: ?std.Io.Future(void) = null,
+    /// Set under Core when measurements change or disconnect; cleared when no
+    /// sensor has active readings or pending notification changes.
+    needs_tick: std.atomic.Value(bool) = .init(false),
 
     pub fn init(alloc: std.mem.Allocator, bus: ?*NotifyBus) SensorCtx {
         return .{
@@ -321,6 +324,7 @@ pub const SensorCtx = struct {
     fn samplerThread(self: *SensorCtx) void {
         const io = self.io.?;
         while (!sleep.untilStopped(io, .fromSeconds(1), &self.sampler_stop)) {
+            if (!self.needs_tick.load(.acquire)) continue;
             var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer arena.deinit();
             self.bus.?.core.run(io, sampleSensors, .{ self, arena.allocator() });
@@ -329,10 +333,15 @@ pub const SensorCtx = struct {
 
     /// One Moonraker sensor timer tick. Caller holds Core when notifications are wired.
     pub fn sampleSensors(self: *SensorCtx, a: std.mem.Allocator) void {
+        var active = false;
         var sensors = self.sensors.valueIterator();
-        while (sensors.next()) |s| s.sampleHistory(self.gpa) catch |err|
-            std.log.warn("sensor '{s}' sample dropped: {}", .{ s.id, err });
+        while (sensors.next()) |s| {
+            if (s.last_measurements.count() > 0 or s.hasChanges()) active = true;
+            s.sampleHistory(self.gpa) catch |err|
+                std.log.warn("sensor '{s}' sample dropped: {}", .{ s.id, err });
+        }
         self.emitSensorUpdate(a);
+        if (!active) self.needs_tick.store(false, .release);
     }
 
     pub fn onMqttConnection(self: *SensorCtx, connected: bool) void {
@@ -346,6 +355,7 @@ pub const SensorCtx = struct {
                 self.setSensorError(s, "MQTT Disconnected");
                 Sensor.freeKeys(self.gpa, &s.last_measurements);
                 s.last_measurements = std.StringHashMap(f64).init(self.gpa);
+                self.needs_tick.store(true, .release);
                 if (self.history_ctx) |history| if (s.metadata) |metadata| if (metadata.fields.items.len > 0) {
                     history.recordSensorValues(metadata.fields.items[0].object.get("provider").?.string, null);
                 };
@@ -457,6 +467,7 @@ pub const SensorCtx = struct {
                 self.setSensorError(s, "sensor: out of memory");
                 continue;
             };
+            self.needs_tick.store(true, .release);
             if (s.error_state) |e| {
                 self.gpa.free(e);
                 s.error_state = null;

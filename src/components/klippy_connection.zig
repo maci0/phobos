@@ -1240,10 +1240,45 @@ pub const KlippyCtx = struct {
                 if (options.subscriber) |from| if (result.? == .object) if (result.?.object.getPtr("status")) |status| {
                     status.* = try connections.filterStatus(response.arena.allocator(), from.objects, status.*, true);
                 };
-                return if (isFalsy(result.?)) .{ .string = "ok" } else jv.deepCopy(alloc, result.?);
+                return if (isFalsy(result.?)) .{ .string = "ok" } else cloneValue(alloc, result.?);
             }
             return if (waiter.failed) error.KlippyConnectionLost else error.OutOfMemory;
         }
+    }
+
+    /// Copy a JSON tree whose strings and object keys are already validated
+    /// UTF-8 and unique within each object (produced by `json_parse.parse` and
+    /// optionally narrowed by `connections.filterStatus`). Skips per-string
+    /// UTF-8 re-validation and duplicate-key probing; the caller frees the copy
+    /// with `jv.free(alloc, copy)` or by resetting its arena.
+    fn cloneValue(alloc: std.mem.Allocator, val: std.json.Value) error{OutOfMemory}!std.json.Value {
+        return switch (val) {
+            .string => |s| .{ .string = try alloc.dupe(u8, s) },
+            .integer, .float, .bool, .null => val,
+            .number_string => |s| .{ .number_string = try alloc.dupe(u8, s) },
+            .object => |obj| {
+                var new_obj: std.json.ObjectMap = .empty;
+                errdefer jv.free(alloc, .{ .object = new_obj });
+                try new_obj.ensureTotalCapacity(alloc, obj.count());
+                var it = obj.iterator();
+                while (it.next()) |kv| {
+                    const key = try alloc.dupe(u8, kv.key_ptr.*);
+                    const value = cloneValue(alloc, kv.value_ptr.*) catch |err| {
+                        alloc.free(key);
+                        return err;
+                    };
+                    new_obj.putAssumeCapacityNoClobber(key, value);
+                }
+                return .{ .object = new_obj };
+            },
+            .array => |arr| {
+                var new_arr: std.json.Array = .init(alloc);
+                errdefer jv.free(alloc, .{ .array = new_arr });
+                try new_arr.ensureTotalCapacity(arr.items.len);
+                for (arr.items) |item| new_arr.appendAssumeCapacity(try cloneValue(alloc, item));
+                return .{ .array = new_arr };
+            },
+        };
     }
 
     /// Slow-only latency note for one Klippy round-trip: a request that
@@ -3489,4 +3524,42 @@ test "serveBridge refuses while Klippy is not connected" {
     const frame = out.buffered();
     try std.testing.expectEqual(@as(u8, 0x88), frame[0]);
     try std.testing.expectEqualStrings(bridge_close_reason, frame[4..]);
+}
+
+test "cloneValue matches deepCopy on parsed JSON without leaks" {
+    const alloc = std.testing.allocator;
+    const input =
+        \\{"config":{"extruder":{"step_pin":"PF13","dir_pin":"!PF12","microsteps":16,"rotation_distance":33.5,"enabled":true,"note":null},"items":[1,2.5,"abc",{"nested":"é水"}]}}
+    ;
+    const parsed = try json_parse.parse(alloc, input);
+    defer parsed.deinit();
+    const cloned = try KlippyCtx.cloneValue(alloc, parsed.value);
+    defer jv.free(alloc, cloned);
+    const copied = try jv.deepCopy(alloc, parsed.value);
+    defer jv.free(alloc, copied);
+    const cloned_json = try std.json.Stringify.valueAlloc(alloc, cloned, .{});
+    defer alloc.free(cloned_json);
+    const copied_json = try std.json.Stringify.valueAlloc(alloc, copied, .{});
+    defer alloc.free(copied_json);
+    try std.testing.expectEqualStrings(copied_json, cloned_json);
+}
+
+test "fuzz cloneValue: preserves valid parsed JSON trees" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const alloc = std.testing.allocator;
+            var buf: [64]u8 = undefined;
+            const len = smith.sliceWithHash(&buf, 0);
+            const parsed = json_parse.parse(alloc, buf[0..len]) catch return;
+            defer parsed.deinit();
+            if (jv.exceedsDepth(parsed.value, jv.max_value_depth)) return;
+            const cloned = try KlippyCtx.cloneValue(alloc, parsed.value);
+            defer jv.free(alloc, cloned);
+            const expected = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+            defer alloc.free(expected);
+            const actual = try std.json.Stringify.valueAlloc(alloc, cloned, .{});
+            defer alloc.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }.run, .{});
 }

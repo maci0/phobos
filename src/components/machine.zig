@@ -547,8 +547,12 @@ pub const MachineCtx = struct {
 
 // --- Proc stat timer: periodic notify_proc_stat_update emission ---
 
-/// Samples process statistics every second, emits `notify_proc_stat_update` and
-/// polls services every other tick. The first pass is immediate.
+const proc_stat_active_interval: std.Io.Duration = .fromSeconds(1);
+const proc_stat_idle_interval: std.Io.Duration = .fromSeconds(5);
+
+/// Samples process statistics every second while clients are connected (every 5s
+/// when idle), emits `notify_proc_stat_update` and polls services every other
+/// tick. The first pass is immediate.
 fn procStatTimerThread(self: *MachineCtx) void {
     const io = self.io orelse return;
     var sequence: usize = 0;
@@ -556,7 +560,9 @@ fn procStatTimerThread(self: *MachineCtx) void {
         emitProcStatUpdate(self, io) catch |err| std.log.warn("proc_stat update failed: {s}", .{@errorName(err)});
         if (self.service_poll_enabled.load(.acquire) and sequence % service_poll_ticks == 0) pollServicesForClients(self, io);
         sequence +%= 1;
-        if (sleep.untilStopped(io, .fromSeconds(1), &self.proc_stat_stop)) return;
+        const clients = if (self.bus) |bus| bus.conns.count(io) else 0;
+        const interval = if (clients > 0) proc_stat_active_interval else proc_stat_idle_interval;
+        if (sleep.untilStopped(io, interval, &self.proc_stat_stop)) return;
     }
 }
 

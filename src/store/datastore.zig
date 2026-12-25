@@ -260,6 +260,10 @@ pub const VTable = struct {
     /// `row_cap` bounds the materialized rows across every backend
     /// (0 = unbounded).
     getTable: ?*const fn (ctx: *anyopaque, arena: std.mem.Allocator, table_name: []const u8, row_cap: usize) Error![]json.Value = null,
+    /// Optional monotonic generation bumped whenever the `"database"`
+    /// namespace is mutated (insertItem/insertItems/deleteItem/moveRecords/
+    /// restoreDatabase). Null disables policy caching in `DbCtx`.
+    policyGeneration: ?*const fn (ctx: *anyopaque) u64 = null,
 };
 
 /// The vtable that calls the public methods of `Backend` named like the operations.
@@ -285,6 +289,9 @@ fn erased(comptime Backend: type, comptime name: []const u8) Operation(name) {
     const Return = signature.return_type.?;
     const method = @field(Backend, name);
     const call = struct {
+        fn with0(ctx: *anyopaque) Return {
+            return method(@as(*Backend, @ptrCast(@alignCast(ctx))));
+        }
         fn with1(ctx: *anyopaque, a: P[1].?) Return {
             return method(@as(*Backend, @ptrCast(@alignCast(ctx))), a);
         }
@@ -299,6 +306,7 @@ fn erased(comptime Backend: type, comptime name: []const u8) Operation(name) {
         }
     };
     return switch (P.len) {
+        1 => call.with0,
         2 => call.with1,
         3 => call.with2,
         4 => call.with3,
@@ -416,6 +424,12 @@ pub const DataStore = struct {
             }
         }
         return rows.toOwnedSlice(arena);
+    }
+    /// Monotonic generation bumped when the `"database"` namespace is mutated,
+    /// or null if the backend does not track it.
+    pub fn policyGeneration(self: DataStore) ?u64 {
+        const op = self.vtable.policyGeneration orelse return null;
+        return op(self.ctx);
     }
 };
 

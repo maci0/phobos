@@ -35,6 +35,9 @@ pub const SqliteStore = struct {
     rmw_lock: std.Io.Mutex = .init,
     /// Prepared on first use and kept for reuse, guarded by rmw_lock.
     stmts: std.EnumArray(Query, ?*c.sqlite3_stmt) = .initFill(null),
+    /// Bumped after any committed mutation to the `"database"` namespace or
+    /// restore, so `DbCtx` can cache policy lists safely.
+    policy_gen: std.atomic.Value(u64) = .init(0),
 
     /// Statements that run often enough to stay prepared.
     const Query = enum {
@@ -454,18 +457,31 @@ pub const SqliteStore = struct {
             std.log.warn("write transaction rollback failed: {}", .{err});
     }
 
+    fn bumpPolicyIfDatabase(self: *SqliteStore, namespace: []const u8) void {
+        if (std.mem.eql(u8, namespace, "database")) _ = self.policy_gen.fetchAdd(1, .release);
+    }
+
+    pub fn policyGeneration(self: *SqliteStore) u64 {
+        return self.policy_gen.load(.acquire);
+    }
+
     pub fn insertItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype, value: json.Value) Error!void {
         const pk = try ds.parseKey(key);
         const segs = pk.slice();
         self.lockRmw();
         defer self.unlockRmw();
         // Replacing a whole record reads nothing, so it needs no transaction.
-        if (segs.len == 1) return self.putRecord(arena, namespace, segs[0], value);
+        if (segs.len == 1) {
+            try self.putRecord(arena, namespace, segs[0], value);
+            self.bumpPolicyIfDatabase(namespace);
+            return;
+        }
         try self.beginWriteTx();
         errdefer self.rollbackWriteTx();
         const record = (try self.getRecord(arena, namespace, segs[0])) orelse json.Value{ .object = .empty };
         try self.putRecord(arena, namespace, segs[0], try ds.insertPath(arena, record, segs[1..], value));
         try self.execSql("COMMIT");
+        self.bumpPolicyIfDatabase(namespace);
     }
 
     pub fn insertItems(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, records: json.ObjectMap) Error!void {
@@ -475,6 +491,7 @@ pub const SqliteStore = struct {
         errdefer self.rollbackWriteTx();
         for (records.keys(), records.values()) |key, value| try self.putRecord(arena, namespace, key, value);
         try self.execSql("COMMIT");
+        self.bumpPolicyIfDatabase(namespace);
     }
 
     pub fn moveRecords(self: *SqliteStore, _: std.mem.Allocator, namespace: [:0]const u8, old: []const u8, new: ?[]const u8) Error!void {
@@ -486,6 +503,7 @@ pub const SqliteStore = struct {
         try bindText(stmt, 2, old);
         if (new) |key| try bindText(stmt, 3, key);
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return Error.BackendError;
+        self.bumpPolicyIfDatabase(namespace);
     }
 
     pub fn deleteItem(self: *SqliteStore, arena: std.mem.Allocator, namespace: [:0]const u8, key: anytype) Error!json.Value {
@@ -497,6 +515,7 @@ pub const SqliteStore = struct {
         errdefer self.rollbackWriteTx();
         const removed = try self.deleteRecord(arena, namespace, segs);
         try self.execSql("COMMIT");
+        self.bumpPolicyIfDatabase(namespace);
         return removed;
     }
 
@@ -995,6 +1014,7 @@ pub const SqliteStore = struct {
             break :blk try textRows(arena, names);
         };
         try self.execSql("COMMIT");
+        _ = self.policy_gen.fetchAdd(1, .release);
         return .{ .restored_tables = try tables.toOwnedSlice(arena), .restored_namespaces = namespaces };
     }
 

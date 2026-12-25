@@ -758,7 +758,8 @@ pub const App = struct {
             },
         };
         errdefer db_store.deinit(alloc);
-        db_ctx.* = .{ .store = db_store.dataStore(), .io = aio, .data_path = datadir };
+        db_ctx.* = .{ .store = db_store.dataStore(), .io = aio, .data_path = datadir, .gpa = alloc };
+        errdefer db_ctx.deinit();
 
         // --- History context ---
         const history_ctx = try alloc.create(HistoryCtx);
@@ -1654,6 +1655,7 @@ pub const App = struct {
         self.job_queue_ctx.deinit();
         self.job_state_ctx.deinit();
         self.history_ctx.deinit();
+        self.db_ctx.deinit();
         self.db_store.deinit(self.alloc);
         if (self.cfg) |cfg| {
             cfg.deinit();

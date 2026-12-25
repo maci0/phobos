@@ -85,6 +85,25 @@ pub const DbCtx = struct {
     /// a concurrent duplicate refuses with Conflict and may retry after the
     /// first operation finishes, instead of interleaving steps.
     maintenance_mutex: std.Io.Mutex = .init,
+    /// Owning allocator for cached `forbidden_namespaces` / `protected_namespaces`
+    /// lists. When null (e.g. unit tests that omit `.gpa`), caching is disabled
+    /// and policy lookups query the store directly.
+    gpa: ?std.mem.Allocator = null,
+    /// Guards the cached policy lists and `policy_gen`.
+    policy_mutex: std.Io.Mutex = .init,
+    policy_gen: ?u64 = null,
+    cached_forbidden: [][]const u8 = &.{},
+    cached_protected: [][]const u8 = &.{},
+
+    pub fn deinit(self: *DbCtx) void {
+        if (self.gpa) |gpa| {
+            freeStringList(gpa, self.cached_forbidden);
+            freeStringList(gpa, self.cached_protected);
+            self.cached_forbidden = &.{};
+            self.cached_protected = &.{};
+            self.policy_gen = null;
+        }
+    }
 
     /// Claim the maintenance slot, or refuse as a concurrent duplicate.
     /// Returns the io to unlock with, or null when io is unwired (unit tests
@@ -105,6 +124,53 @@ pub const DbCtx = struct {
     }
 };
 
+fn freeStringList(gpa: std.mem.Allocator, list: [][]const u8) void {
+    for (list) |s| gpa.free(s);
+    if (list.len > 0) gpa.free(list);
+}
+
+fn dupPolicyList(gpa: std.mem.Allocator, val: ?std.json.Value) ![][]const u8 {
+    const v = val orelse return &.{};
+    if (v != .array) return &.{};
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |s| gpa.free(s);
+        list.deinit(gpa);
+    }
+    for (v.array.items) |item| {
+        if (item != .string) continue;
+        const dup = try gpa.dupe(u8, item.string);
+        errdefer gpa.free(dup);
+        try list.append(gpa, dup);
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// Ensure cached policy lists match `c.store.policyGeneration()`. When caching
+/// is active, returns the `std.Io` handle and leaves `policy_mutex` locked for
+/// the caller to unlock via `c.policy_mutex.unlock(io)`. Returns null when
+/// caching is unavailable (no `gpa`, no `io`, or backend lacks the hook).
+fn ensurePolicyCache(c: *DbCtx, alloc: std.mem.Allocator) !?std.Io {
+    const gpa = c.gpa orelse return null;
+    const io = c.io orelse return null;
+    const gen = c.store.policyGeneration() orelse return null;
+    c.policy_mutex.lockUncancelable(io);
+    errdefer c.policy_mutex.unlock(io);
+    if (c.policy_gen == gen) return io;
+    const new_forbidden = try dupPolicyList(gpa, try c.store.getItem(alloc, "database", "forbidden_namespaces"));
+    errdefer freeStringList(gpa, new_forbidden);
+    const new_protected = try dupPolicyList(gpa, try c.store.getItem(alloc, "database", "protected_namespaces"));
+    errdefer freeStringList(gpa, new_protected);
+    freeStringList(gpa, c.cached_forbidden);
+    freeStringList(gpa, c.cached_protected);
+    c.cached_forbidden = new_forbidden;
+    c.cached_protected = new_protected;
+    // Stamp the pre-read generation so any concurrent commit forces a reload
+    // on the next access.
+    c.policy_gen = gen;
+    return io;
+}
+
 /// Credential namespaces refuse every route; on public routes forbidden
 /// (and, for writes, protected) namespaces refuse too. Debug routes skip
 /// the second check only.
@@ -115,6 +181,13 @@ fn requireNamespaceAccess(c: *DbCtx, alloc: std.mem.Allocator, namespace: []cons
     if (namespace.len == 0) return error_text.fail(error.InvalidParams, "The namespace may not be empty", .{});
     if (isCredentialNamespace(namespace)) return forbiddenNamespace(namespace);
     if (is_debug) return;
+    if (try ensurePolicyCache(c, alloc)) |io| {
+        defer c.policy_mutex.unlock(io);
+        if (isForbidden(namespace) or contains(c.cached_forbidden, namespace)) return forbiddenNamespace(namespace);
+        if (check_protected and (isProtected(namespace) or contains(c.cached_protected, namespace)))
+            return error_text.fail(error.Forbidden, "Write access to namespace '{s}' is forbidden", .{namespace});
+        return;
+    }
     if (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace)) return forbiddenNamespace(namespace);
     if (check_protected and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace)))
         return error_text.fail(error.Forbidden, "Write access to namespace '{s}' is forbidden", .{namespace});
@@ -215,13 +288,24 @@ fn isCredentialNamespace(namespace: []const u8) bool {
 fn listNamespaces(c: *DbCtx, _: std.json.Value, alloc: std.mem.Allocator, is_debug: bool) anyerror!std.json.Value {
     const all_ns = try c.store.listNamespaces(alloc);
 
-    const forbidden: std.json.Value = if (is_debug) .null else (try c.store.getItem(alloc, "database", "forbidden_namespaces")) orelse .null;
     var visible: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for ([_][]const []const u8{ all_ns, c.registered_namespaces }) |names| {
-        for (names) |ns| {
-            if (isCredentialNamespace(ns)) continue;
-            if (!is_debug and (isForbidden(ns) or listedIn(forbidden, ns))) continue;
-            try visible.put(alloc, ns, {});
+    {
+        const policy_io = if (is_debug) null else try ensurePolicyCache(c, alloc);
+        defer if (policy_io) |io| c.policy_mutex.unlock(io);
+        const fallback_forbidden: std.json.Value = if (is_debug or policy_io != null)
+            .null
+        else
+            (try c.store.getItem(alloc, "database", "forbidden_namespaces")) orelse .null;
+
+        for ([_][]const []const u8{ all_ns, c.registered_namespaces }) |names| {
+            for (names) |ns| {
+                if (isCredentialNamespace(ns)) continue;
+                if (!is_debug) {
+                    const extra_forbidden = if (policy_io != null) contains(c.cached_forbidden, ns) else listedIn(fallback_forbidden, ns);
+                    if (isForbidden(ns) or extra_forbidden) continue;
+                }
+                try visible.put(alloc, ns, {});
+            }
         }
     }
 
@@ -2021,4 +2105,51 @@ test "fuzz requestKey: typed segments preserve names or fail before storage" {
             } else |err| try testing.expectEqual(error.InvalidParams, err);
         }
     }.run, .{});
+}
+
+test "DbCtx policy cache tracks store policyGeneration without leaks" {
+    const SqliteStore = @import("../store/sqlite_store.zig").SqliteStore;
+    const FileStore = @import("../store/file_store.zig").FileStore;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fdir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+
+    var sqlite = try SqliteStore.open(testing.io, ":memory:");
+    defer sqlite.deinit();
+    var files = try FileStore.open(testing.io, fdir);
+    defer files.deinit();
+
+    for ([_]DataStore{ sqlite.dataStore(), files.dataStore() }) |store| {
+        var ctx: DbCtx = .{ .store = store, .io = testing.io, .gpa = testing.allocator };
+        defer ctx.deinit();
+        const gen0 = store.policyGeneration().?;
+        try requireNamespaceAccess(&ctx, a, "custom_ns", false, true);
+        try testing.expectEqual(@as(?u64, gen0), ctx.policy_gen);
+
+        var forbidden_arr: std.json.Array = .init(a);
+        try forbidden_arr.append(.{ .string = "custom_ns" });
+        try store.insertItem(a, "database", "forbidden_namespaces", .{ .array = forbidden_arr });
+        try testing.expect(store.policyGeneration().? != gen0);
+        try testing.expectError(error.Forbidden, requireNamespaceAccess(&ctx, a, "custom_ns", false, false));
+
+        // Non-database write must not bump policyGeneration.
+        const gen1 = store.policyGeneration().?;
+        try store.insertItem(a, "other", "k", .{ .integer = 1 });
+        try testing.expectEqual(gen1, store.policyGeneration().?);
+
+        // Removing the policy lifts the restriction.
+        _ = try store.deleteItem(a, "database", "forbidden_namespaces");
+        try testing.expect(store.policyGeneration().? != gen1);
+        try requireNamespaceAccess(&ctx, a, "custom_ns", false, true);
+
+        // Protected list blocks writes only.
+        var protected_arr: std.json.Array = .init(a);
+        try protected_arr.append(.{ .string = "custom_ns" });
+        try store.insertItem(a, "database", "protected_namespaces", .{ .array = protected_arr });
+        try requireNamespaceAccess(&ctx, a, "custom_ns", false, false);
+        try testing.expectError(error.Forbidden, requireNamespaceAccess(&ctx, a, "custom_ns", false, true));
+    }
 }

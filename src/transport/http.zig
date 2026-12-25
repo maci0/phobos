@@ -525,9 +525,15 @@ fn routeResponse(
         }
     }
     if (std.mem.eql(u8, path, "/printer/objects/query")) args = try objectArgs(alloc, args);
-    for (fields.keys(), fields.values()) |key, value| try args.put(alloc, key, value);
-    var params = try jsonrpc.requestParams(alloc, args, verb, caller, route.identity);
-    if (pattern) |m| try params.object.put(alloc, m.name, .{ .string = m.value });
+    if (fields.count() > 0) {
+        try args.ensureTotalCapacity(alloc, args.count() + fields.count() + 4);
+        for (fields.keys(), fields.values()) |key, value| {
+            if (!jsonrpc.isTransportKey(key)) try args.put(alloc, key, value);
+        }
+    }
+    try jsonrpc.injectTransportKeys(alloc, &args, verb, caller, route.identity);
+    if (pattern) |m| try args.put(alloc, m.name, .{ .string = m.value });
+    const params: std.json.Value = .{ .object = args };
 
     // Run the handler under the serialized core. `Core.run` needs a
     // comptime-known function, so dispatch the runtime handler pointer through a
@@ -666,14 +672,14 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // Copy head fields before reading the body: the body reader
         // invalidates the string memory backing `req.head`.
         const target = try alloc.dupe(u8, req.head.target);
+        const path = pathOf(target);
         // HEAD exists for file downloads only, as in Moonraker; std.http omits
         // the body.
-        const verb: ?RequestType = if (req.head.method == .HEAD and srv.file_ctx != null and isFileServePath(pathOf(target))) .GET else RequestType.fromHttp(req.head.method);
+        const verb: ?RequestType = if (req.head.method == .HEAD and srv.file_ctx != null and isFileServePath(path)) .GET else RequestType.fromHttp(req.head.method);
         var creds = try extractCreds(&req, target, alloc);
         const addr = authz.resolveClientAddr(peer_ip, creds.x_real_ip, creds.x_forwarded_for, srv.use_xheaders);
-        creds.remote_ip = try alloc.dupe(u8, addr.client);
-        if (addr.proxy) |proxy| creds.proxy_ip = try alloc.dupe(u8, proxy);
-        const path = pathOf(target);
+        creds.remote_ip = addr.client;
+        creds.proxy_ip = addr.proxy;
         const headers = try buildResponseHeaders(alloc, srv.cors_domains, creds.origin, srv.auth);
 
         const is_jsonrpc = req.head.method == .POST and std.mem.eql(u8, path, "/server/jsonrpc");
@@ -1505,12 +1511,17 @@ fn sendError(req: *std.http.Server.Request, alloc: std.mem.Allocator, headers: [
     return status;
 }
 
+/// Host of an authority string without port; an IPv6 literal keeps its
+/// brackets and port.
+fn hostFromAuthority(rest: []const u8) []const u8 {
+    if (std.mem.findScalar(u8, rest, ']') != null) return rest;
+    return rest[0 .. std.mem.findScalar(u8, rest, ':') orelse rest.len];
+}
+
 /// Host of `origin` without scheme, user info and port; an IPv6 literal keeps
 /// its brackets and port.
 fn originHost(origin: []const u8) []const u8 {
-    const rest = originAuthority(origin).hostport;
-    if (std.mem.findScalar(u8, rest, ']') != null) return rest;
-    return rest[0 .. std.mem.findScalar(u8, rest, ':') orelse rest.len];
+    return hostFromAuthority(originAuthority(origin).hostport);
 }
 
 /// `*` matches any run of characters, every other byte itself.
@@ -1566,12 +1577,12 @@ fn corsPatternUnsafe(pattern: []const u8) bool {
 /// name no host.
 fn corsOriginAllowed(cors_domains: []const []const u8, origin: []const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     if (origin.len == 0) return false;
-    const host = originHost(origin);
     // Authority with port (for host:port patterns) alongside stripped host.
     // Browsers send scheme://authority only; anything longer could smuggle a
     // permitted name past a wildcard.
     const auth_parts = originAuthority(origin);
     const authority = auth_parts.hostport;
+    const host = hostFromAuthority(authority);
     const plain = auth_parts.plain;
     for (cors_domains) |d| {
         if (!allow_wildcard and corsPatternNamesNoHost(d)) continue;
@@ -1593,25 +1604,26 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
     return trusted.isTrusted(ip);
 }
 
+const base_response_headers = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json; charset=UTF-8" },
+    // An uploaded file served by a download route must not be sniffed into
+    // active content, and no other origin may frame a response.
+    .{ .name = "X-Content-Type-Options", .value = "nosniff" },
+    .{ .name = "X-Frame-Options", .value = "DENY" },
+    .{ .name = "Referrer-Policy", .value = "no-referrer" },
+    // Shared caches must not serve one origin's grant to another.
+    .{ .name = "Vary", .value = "Origin" },
+};
+
 /// The headers of every response, plus the CORS allow headers (echoing
 /// `origin`) when it is permitted. Allocated in `alloc`; `origin` is borrowed.
 fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const u8, origin: ?[]const u8, auth: ?*const authz.AuthCtx) ![]const std.http.Header {
-    const base = [_]std.http.Header{
-        .{ .name = "content-type", .value = "application/json; charset=UTF-8" },
-        // An uploaded file served by a download route must not be sniffed into
-        // active content, and no other origin may frame a response.
-        .{ .name = "X-Content-Type-Options", .value = "nosniff" },
-        .{ .name = "X-Frame-Options", .value = "DENY" },
-        .{ .name = "Referrer-Policy", .value = "no-referrer" },
-        // Shared caches must not serve one origin's grant to another.
-        .{ .name = "Vary", .value = "Origin" },
-    };
-    var list: std.ArrayList(std.http.Header) = try .initCapacity(alloc, base.len + 4);
-    list.appendSliceAssumeCapacity(&base);
-    const o = origin orelse return list.items;
+    const o = origin orelse return &base_response_headers;
     // Control bytes in a reflected value would split the response.
-    for (o) |c| if (std.ascii.isControl(c)) return list.items;
-    if (!corsOriginAllowed(cors_domains, o, auth, true)) return list.items;
+    for (o) |c| if (std.ascii.isControl(c)) return &base_response_headers;
+    if (!corsOriginAllowed(cors_domains, o, auth, true)) return &base_response_headers;
+    var list: std.ArrayList(std.http.Header) = try .initCapacity(alloc, base_response_headers.len + 4);
+    list.appendSliceAssumeCapacity(&base_response_headers);
     list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Origin", .value = o });
     // An origin that only a wildcard admits gets no credentials: otherwise any
     // website could read authenticated responses.
@@ -1631,7 +1643,7 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
     var creds = HttpCreds{};
 
     var it = req.iterateHeaders();
-    while (it.next()) |h| {
+    header: while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
             // Other schemes (a reverse proxy's Basic credentials) are not ours.
             const bearer = "Bearer ";
@@ -1655,7 +1667,10 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             .{ "if-range", "if_range" },
             .{ "if-modified-since", "if_modified_since" },
         }) |field| {
-            if (std.ascii.eqlIgnoreCase(h.name, field[0])) @field(creds, field[1]) = try alloc.dupe(u8, h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, field[0])) {
+                @field(creds, field[1]) = try alloc.dupe(u8, h.value);
+                continue :header;
+            }
         }
     }
 

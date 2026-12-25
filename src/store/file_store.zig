@@ -28,6 +28,9 @@ pub const FileStore = struct {
     /// lose updates. Required: `GET /server/database/item` and background
     /// workers reach the store outside the Core lock.
     mutex: std.Io.Mutex = .init,
+    /// Bumped after any committed mutation to the `"database"` namespace or
+    /// restore, so `DbCtx` can cache policy lists safely.
+    policy_gen: std.atomic.Value(u64) = .init(0),
 
     /// Per-namespace file size cap: bounds memory on a hostile/corrupt file.
     const max_file: usize = 64 * 1024 * 1024;
@@ -73,15 +76,28 @@ pub const FileStore = struct {
         };
     }
 
+    fn bumpPolicyIfDatabase(self: *FileStore, namespace: []const u8) void {
+        if (std.mem.eql(u8, namespace, "database")) _ = self.policy_gen.fetchAdd(1, .release);
+    }
+
+    pub fn policyGeneration(self: *FileStore) u64 {
+        return self.policy_gen.load(.acquire);
+    }
+
     /// Store `obj` as the namespace's contents. An empty object deletes the
     /// file: a namespace without keys does not exist, as in the SQLite store.
     fn save(self: *FileStore, arena: std.mem.Allocator, namespace: []const u8, obj: json.ObjectMap) Error!void {
-        if (obj.count() == 0) return self.remove(arena, namespace);
+        if (obj.count() == 0) {
+            try self.remove(arena, namespace);
+            self.bumpPolicyIfDatabase(namespace);
+            return;
+        }
         var aw: std.Io.Writer.Allocating = .init(arena);
         var jw: json.Stringify = .{ .writer = &aw.writer };
         jw.write(jv.StringifyValue{ .value = .{ .object = obj } }) catch return Error.OutOfMemory;
         try self.publish(arena, namespace, aw.written());
         try self.syncDir();
+        self.bumpPolicyIfDatabase(namespace);
     }
 
     /// Replace `<namespace>.json` atomically. The caller syncs the directory.
@@ -377,6 +393,7 @@ pub const FileStore = struct {
             if (archived == null or archived.?.len == 0) self.dir.deleteFile(self.io, try fileName(arena, ns)) catch return Error.BackendError;
         }
         try self.syncDir();
+        _ = self.policy_gen.fetchAdd(1, .release);
         const tables = try arena.dupe([]const u8, &.{"namespace_store"});
         return .{ .restored_tables = tables, .restored_namespaces = records.keys() };
     }
