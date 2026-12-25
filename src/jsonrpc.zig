@@ -21,6 +21,7 @@ const turn = @import("server/turn.zig");
 const enums = @import("server/enums.zig");
 const clock = @import("util/clock.zig");
 const unicode_case = @import("util/unicode_case.zig");
+const error_text = @import("util/error_text.zig");
 
 const RequestType = enums.RequestType;
 const TransportType = enums.TransportType;
@@ -231,17 +232,17 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.AgentEventsOnly => .{ .bad_request, "Only connections of the 'agent' type can send events" },
         error.AgentMethodsOnly => .{ .bad_request, "Only connections of the 'agent' type can register methods" },
         error.AgentArgumentsInvalid => .{ .bad_request, "The 'arguments' field must contain an object or a list" },
-        error.AgentDuplicate => .{ .conflict, try alloc.print("Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
-        error.AgentMethodDuplicate => .{ .conflict, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
+        error.AgentDuplicate => .{ .bad_request, try alloc.print("Agent '{s}' already registered and connected'", .{paramStr(params, "client_name")}) },
+        error.AgentMethodDuplicate => .{ .bad_request, try alloc.print("Remote method ({s}) already registered", .{paramStr(params, "method_name")}) },
         error.AgentDisconnected => .{ .internal_server_error, "Client Socket Disconnected" },
         error.AgentRequestTimedOut => .{ .internal_server_error, "Agent request timed out" },
         // Moonraker login failures (authorization.py): unknown user and wrong
         // password are client errors naming which one failed.
         error.UnknownUser => .{ .bad_request, "Invalid username" },
-        error.InvalidPassword => .{ .bad_request, "Invalid password" },
+        error.InvalidPassword => .{ .bad_request, "Invalid Password" },
         error.InvalidSource => .{ .bad_request, "Invalid source" },
         error.ReservedUser => .{ .bad_request, "Username is reserved" },
-        error.UserExists => .{ .conflict, "User already exists" },
+        error.UserExists => .{ .bad_request, "User already exists" },
         error.AppriseNotAvailable => .{ .bad_request, "Apprise not available" },
         error.AgentCapacity => .{ .service_unavailable, "Too many pending agent requests" },
         error.EstimatorNotAvailable => .{ .bad_request, "Estimator not available" },
@@ -313,15 +314,34 @@ pub fn errorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocato
         error.NoSubscriptionConnection => .{ .bad_request, "No connection associated with subscription request" },
         else => .{ .internal_server_error, "Internal Server Error" },
     };
-    const rpc_code: i64 = if (err == error.DuplicateMqttRequest) -10000 else switch (status) {
-        .not_found => -32601,
-        .unauthorized => -32602,
-        else => @backingInt(status),
-    };
+    const rpc_code: i64 = if (err == error.DuplicateMqttRequest) -10000 else rpcCode(status);
     // Login throttle window (authorization.login_failure_window_s = 300):
     // retrying sooner cannot succeed while the trailing window is spent.
     const retry_after: ?u64 = if (err == error.TooManyAttempts) 300 else null;
     return .{ .status = status, .message = message, .rpc_code = rpc_code, .retry_after = retry_after };
+}
+
+/// `errorReply` for the error of a request handler that ran on this thread, with
+/// the text the handler gave (`error_text.fail`). Call `error_text.clear` before the
+/// handler.
+pub fn handlerErrorReply(err: anyerror, params: std.json.Value, alloc: std.mem.Allocator) error{OutOfMemory}!ErrorReply {
+    var reply = try errorReply(err, params, alloc);
+    const given = error_text.take(err) orelse return reply;
+    reply.message = try alloc.dupe(u8, given.text);
+    if (given.status) |status| {
+        reply.status = status;
+        reply.rpc_code = rpcCode(status);
+    }
+    return reply;
+}
+
+/// The JSON-RPC code of a ServerError status.
+fn rpcCode(status: std.http.Status) i64 {
+    return switch (status) {
+        .not_found => -32601,
+        .unauthorized => -32602,
+        else => @backingInt(status),
+    };
 }
 
 /// Handler executions at/above this duration log one warn line. A slow
@@ -723,8 +743,9 @@ pub const Dispatcher = struct {
         var scoped_caller = caller;
         if (!std.mem.startsWith(u8, method, "connection.")) scoped_caller.connection_id = null;
         var params = try requestParams(handler_alloc, src, entry.verb, scoped_caller, takesIdentity(method));
+        error_text.clear();
         if (caller.screen) |screen| screen.run(screen.ctx, &params, handler_alloc) catch |err| {
-            const reply = try errorReply(err, params, handler_alloc);
+            const reply = try handlerErrorReply(err, params, handler_alloc);
             logFault(caller.transport, method, err, reply, log_ctx);
             return try formatError(alloc, id, reply);
         };
@@ -739,7 +760,7 @@ pub const Dispatcher = struct {
         if (!entry.off_core) if (self.core) |core| core.lock(self.io.?);
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);
         const result = entry.handler(entry.ctx, params, handler_alloc) catch |err| {
-            const reply = try errorReply(err, params, handler_alloc);
+            const reply = try handlerErrorReply(err, params, handler_alloc);
             logFault(caller.transport, method, err, reply, log_ctx);
             return try formatError(alloc, id, reply);
         };
@@ -1357,11 +1378,10 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
     try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.InvalidTemplateResult, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.not_found, (try errorReply(error.WsOnlyMethod, .null, a)).status);
     try std.testing.expectEqual(std.http.Status.service_unavailable, (try errorReply(error.NoCommandRunner, .null, a)).status);
-    // Duplicate-resource creation conflicts with current state (409), like
-    // PreflightRejected/PrinterBusy, not a malformed-request 400.
-    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.UserExists, .null, a)).status);
-    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentDuplicate, .null, a)).status);
-    try std.testing.expectEqual(std.http.Status.conflict, (try errorReply(error.AgentMethodDuplicate, .null, a)).status);
+    // Moonraker's plain ServerErrors.
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.UserExists, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AgentDuplicate, .null, a)).status);
+    try std.testing.expectEqual(std.http.Status.bad_request, (try errorReply(error.AgentMethodDuplicate, .null, a)).status);
     // Login throttle carries its window as Retry-After; the job-queue 429
     // has no honest delay and carries none.
     try std.testing.expectEqual(@as(?u64, 300), (try errorReply(error.TooManyAttempts, .null, a)).retry_after);
@@ -1418,6 +1438,62 @@ test "errorReply maps statuses to Moonraker JSON-RPC codes" {
         try std.testing.expectEqual(@as(i64, @intCast(@backingInt(c.status))), reply.rpc_code);
         try std.testing.expectEqualStrings(c.message, reply.message);
     }
+}
+
+test "a handler's text replaces the general one, for its own error only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Handler = struct {
+        fn run(_: *anyopaque, params: std.json.Value, _: std.mem.Allocator) anyerror!std.json.Value {
+            const which = params.object.get("which").?.string;
+            if (std.mem.eql(u8, which, "text")) return error_text.fail(error.NotFound, "Webcam {s} not found", .{"front"});
+            if (std.mem.eql(u8, which, "status")) return error_text.failWith(error.NotFound, .bad_request, "No valid device named {s}", .{"psu"});
+            // Handled inside the handler, so its text must not reach the reply.
+            error_text.fail(error.InvalidParams, "inner", .{}) catch {};
+            if (std.mem.eql(u8, which, "handled")) return .null;
+            return error.NotFound;
+        }
+    };
+    var d = Dispatcher.init(a);
+    try d.register("fails", @ptrCast(&_dummy_ctx), Handler.run);
+    for ([_]struct { []const u8, i64, []const u8 }{
+        .{ "text", -32601, "Webcam front not found" },
+        .{ "status", 400, "No valid device named psu" },
+        .{ "handled", 0, "" },
+        .{ "other", -32601, "Not Found" },
+    }) |case| {
+        const body = (try d.handle(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fails\",\"params\":{{\"which\":\"{s}\"}}}}", .{case[0]}), a));
+        const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+        const err = (reply.object.get("error") orelse {
+            try std.testing.expectEqual(0, case[1]);
+            continue;
+        }).object;
+        try std.testing.expectEqual(case[1], err.get("code").?.integer);
+        try std.testing.expectEqualStrings(case[2], err.get("message").?.string);
+    }
+    // The text of the handled error does not reach the next request.
+    const bang = try d.handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"gone\"}", a);
+    try std.testing.expect(std.mem.find(u8, bang, "inner") == null);
+}
+
+test "fuzz handlerErrorReply: the JSON-RPC code follows the status" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var buf: [64]u8 = undefined;
+            const text = buf[0..smith.slice(&buf)];
+            error_text.clear();
+            const statuses = [_]std.http.Status{ .bad_request, .unauthorized, .forbidden, .not_found, .conflict };
+            const status = statuses[smith.valueRangeAtMost(u8, 0, statuses.len - 1)];
+            const err = error_text.failWith(error.NotFound, status, "{s}", .{text});
+            const reply = try handlerErrorReply(err, .null, arena.allocator());
+            try std.testing.expectEqual(status, reply.status);
+            try std.testing.expectEqual(rpcCode(status), reply.rpc_code);
+            try std.testing.expect(std.mem.startsWith(u8, text, reply.message));
+        }
+    }.run, .{});
 }
 
 test "fuzz requestParams never keeps a client-supplied transport key" {

@@ -33,6 +33,7 @@ const sort_strings = @import("../util/sort_strings.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
 const sensor_template = @import("sensor_template.zig");
 const sleep = @import("../util/sleep.zig");
@@ -551,7 +552,7 @@ pub fn handleSensorInfo(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
     const ctx: *SensorCtx = @ptrCast(@alignCast(ctx_ptr));
     const sensor_name = try webreq.required([]const u8, params, "sensor");
     const extended = (try webreq.optional(bool, params, "extended")) orelse false;
-    const s = ctx.findSensor(sensor_name) orelse return error.InvalidParams;
+    const s = ctx.findSensor(sensor_name) orelse return error_text.fail(error.InvalidParams, "No valid sensor named {s}", .{sensor_name});
     return s.getSensorInfoExtended(alloc, extended);
 }
 
@@ -560,7 +561,7 @@ pub fn handleSensorMeasurements(ctx_ptr: *anyopaque, params: std.json.Value, all
     const ctx: *SensorCtx = @ptrCast(@alignCast(ctx_ptr));
     const sensor_name = (try webreq.optional([]const u8, params, "sensor")) orelse "";
     if (sensor_name.len > 0) {
-        const s = ctx.findSensor(sensor_name) orelse return error.InvalidParams;
+        const s = ctx.findSensor(sensor_name) orelse return error_text.fail(error.InvalidParams, "No valid sensor named {s}", .{sensor_name});
         // Moonraker wraps the result under the sensor name (sensor.py:331).
         var out: std.json.ObjectMap = .empty;
         try out.put(alloc, sensor_name, try s.getSensorMeasurements(alloc));

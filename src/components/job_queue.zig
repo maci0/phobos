@@ -35,6 +35,7 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
 const registry = @import("../server/registry.zig");
@@ -632,7 +633,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
     // `filenames` is required (Moonraker's get_list raises when absent) — without
     // this an empty POST silently enqueues nothing and returns 200.
-    const files = (try webreq.optionalList(alloc, params, "filenames")) orelse return error.InvalidParams;
+    const files = try webreq.requiredList(alloc, params, "filenames");
     const reset = ((try webreq.optional(bool, params, "reset")) orelse false);
     // Optional client idempotency keys, one per filename. A retry after a
     // lost response re-sends the same keys; without this it enqueues (and
@@ -640,9 +641,9 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     var client_ids = try webreq.optionalList(alloc, params, "job_ids");
     var keyed_request = false;
     if (client_ids) |ids| {
-        if (ids.len != files.len) return error.InvalidParams;
+        if (ids.len != files.len) return error_text.fail(error.InvalidParams, "The 'job_ids' argument must have one id for each of the 'filenames'", .{});
         for (ids) |id| {
-            if (id.len == 0) return error.InvalidParams;
+            if (id.len == 0) return error_text.fail(error.InvalidParams, "Invalid job id: ", .{});
         }
     } else if (webreq.optional([]const u8, params, "_idempotency_key") catch null) |op_key| {
         // HTTP Idempotency-Key header (injected by transport): a retry of
@@ -661,7 +662,7 @@ pub fn handlePostJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     // a rejected request leaves the queue unchanged. Reject files that don't
     // exist under the gcodes root; no checker wired → accept.
     for (files) |filename| {
-        if (!c.fileExists(filename)) return error.InvalidParams;
+        if (!c.fileExists(filename)) return error_text.fail(error.InvalidParams, "G-Code File {s} does not exist", .{filename});
     }
     if (files.len > max_queued_jobs) return error.TooManyJobs;
     // A retried reset must not queue files that have been printed since.
@@ -741,7 +742,7 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const c: *JobQueueCtx = @ptrCast(@alignCast(ctx));
     const all = ((try webreq.optional(bool, params, "all")) orelse false);
 
-    const job_ids: []const []const u8 = if (all) &.{} else (try webreq.optionalList(alloc, params, "job_ids")) orelse return error.InvalidParams;
+    const job_ids: []const []const u8 = if (all) &.{} else try webreq.requiredList(alloc, params, "job_ids");
     // One scan of the queue, however many of its jobs the request names.
     var wanted: std.StringHashMapUnmanaged(void) = .empty;
     defer wanted.deinit(alloc);
@@ -829,7 +830,7 @@ pub fn handleJump(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         defer c.unlockJobs();
         const index = for (c.jobs.items, 0..) |job, i| {
             if (std.mem.eql(u8, job.job_id, job_id)) break i;
-        } else return error.InvalidParams;
+        } else return error_text.fail(error.InvalidParams, "Invalid job id: {s}", .{job_id});
         c.jobs.insertAssumeCapacity(0, c.jobs.orderedRemove(index));
     }
 

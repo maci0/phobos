@@ -6,7 +6,8 @@
 //! A missing key, or params that are not an object, reads as null from the
 //! `optional*` readers and fails `required` with `error.InvalidParams`. A
 //! present value, JSON null included, must convert; a failed conversion is
-//! `error.InvalidParams` (HTTP 400, as Moonraker's `ServerError` default).
+//! `error.InvalidParams` (HTTP 400, as Moonraker's `ServerError` default). Both
+//! give Moonraker's text to the reply (`util/error_text.zig`).
 //!
 //! - `bool`: a JSON bool, or "true"/"false" in any case.
 //! - `i64`: Python `int()`: an integer, a bool (0 or 1), a float truncated
@@ -28,14 +29,29 @@
 const std = @import("std");
 const jv = @import("value.zig");
 const unicode_case = @import("../util/unicode_case.zig");
+const error_text = @import("../util/error_text.zig");
+const python_repr = @import("../util/python_repr.zig");
 
 pub const Error = error{InvalidParams};
 
 /// The converted value at `key`, or null when the key is absent.
 pub fn optional(comptime T: type, params: std.json.Value, key: []const u8) Error!?T {
     const v = lookup(params, key) orelse return null;
+    if (T == std.json.Value) return v;
+    return convert(T, v) catch |err| switch (T) {
+        // Without the value, which may be a password.
+        []const u8 => error_text.fail(err, "Invalid value received for argument '{s}'.  Expected str type, received {s}", .{ key, python_repr.typeName(v) }),
+        else => error_text.fail(err, "Unable to convert argument [{s}] to <class '{s}'>: value received: {f}", .{ key, switch (T) {
+            bool => "bool",
+            i64 => "int",
+            f64 => "float",
+            else => comptime unreachable,
+        }, python_repr.Str{ .value = v } }),
+    };
+}
+
+fn convert(comptime T: type, v: std.json.Value) Error!T {
     return switch (T) {
-        std.json.Value => v,
         []const u8 => if (v == .string) v.string else error.InvalidParams,
         bool => switch (v) {
             .bool => |b| b,
@@ -62,7 +78,12 @@ pub fn optional(comptime T: type, params: std.json.Value, key: []const u8) Error
 
 /// The converted value at `key`; an absent key is `error.InvalidParams`.
 pub fn required(comptime T: type, params: std.json.Value, key: []const u8) Error!T {
-    return (try optional(T, params, key)) orelse error.InvalidParams;
+    return (try optional(T, params, key)) orelse missing(key);
+}
+
+/// `error.InvalidParams` for an argument that the request must have.
+pub fn missing(key: []const u8) Error {
+    return error_text.fail(error.InvalidParams, "No data for argument: {s}", .{key});
 }
 
 /// Moonraker `get_list(key)` items, or null when the key is absent. Split
@@ -75,7 +96,7 @@ pub fn optionalList(alloc: std.mem.Allocator, params: std.json.Value, key: []con
         .array => |a| {
             try items.ensureTotalCapacityPrecise(alloc, a.items.len);
             for (a.items) |item| {
-                if (item != .string) return error.InvalidParams;
+                if (item != .string) return error_text.fail(error.InvalidParams, "Invalid list format for argument '{s}', expected all values to be of type str.", .{key});
                 items.appendAssumeCapacity(item.string);
             }
         },
@@ -86,9 +107,14 @@ pub fn optionalList(alloc: std.mem.Allocator, params: std.json.Value, key: []con
                 if (trimmed.len > 0) try items.append(alloc, trimmed);
             }
         },
-        else => return error.InvalidParams,
+        else => return error_text.fail(error.InvalidParams, "Invalid value received for argument '{s}'.  Expected List type, received {s}", .{ key, python_repr.typeName(v) }),
     }
     return try items.toOwnedSlice(alloc);
+}
+
+/// `optionalList`; an absent key is `error.InvalidParams`.
+pub fn requiredList(alloc: std.mem.Allocator, params: std.json.Value, key: []const u8) (Error || std.mem.Allocator.Error)![]const []const u8 {
+    return (try optionalList(alloc, params, key)) orelse missing(key);
 }
 
 fn lookup(params: std.json.Value, key: []const u8) ?std.json.Value {
@@ -330,6 +356,34 @@ test "optionalList: arrays of strings and comma-separated strings" {
     try testing.expectEqual(0, (try optionalList(a, p.value, "ea")).?.len);
     for ([_][]const u8{ "mixed", "num", "n" }) |k|
         try testing.expectError(error.InvalidParams, optionalList(a, p.value, k));
+}
+
+test "failed arguments give Moonraker's text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = (try testParams(a,
+        \\{"n":null,"s":"No","l":[1,"a'b"],"secret":[1]}
+    )).value;
+    const Case = struct {
+        fn check(comptime T: type, params: std.json.Value, key: []const u8, want: []const u8) !void {
+            try testing.expectError(error.InvalidParams, required(T, params, key));
+            try testing.expectEqualStrings(want, error_text.take(error.InvalidParams).?.text);
+        }
+    };
+    inline for (.{ std.json.Value, []const u8, bool, i64, f64 }) |T| try Case.check(T, p, "gone", "No data for argument: gone");
+    try Case.check(i64, p, "n", "Unable to convert argument [n] to <class 'int'>: value received: None");
+    try Case.check(f64, p, "l", "Unable to convert argument [l] to <class 'float'>: value received: [1, \"a'b\"]");
+    try Case.check(bool, p, "s", "Unable to convert argument [s] to <class 'bool'>: value received: No");
+    try Case.check([]const u8, p, "secret", "Invalid value received for argument 'secret'.  Expected str type, received list");
+
+    try testing.expectError(error.InvalidParams, requiredList(a, p, "gone"));
+    try testing.expectEqualStrings("No data for argument: gone", error_text.take(error.InvalidParams).?.text);
+    try testing.expectError(error.InvalidParams, requiredList(a, p, "l"));
+    try testing.expectEqualStrings("Invalid list format for argument 'l', expected all values to be of type str.", error_text.take(error.InvalidParams).?.text);
+    try testing.expectError(error.InvalidParams, requiredList(a, p, "n"));
+    try testing.expectEqualStrings("Invalid value received for argument 'n'.  Expected List type, received NoneType", error_text.take(error.InvalidParams).?.text);
+    try testing.expectEqualStrings("No", (try requiredList(a, p, "s"))[0]);
 }
 
 test "numeric and list strings trim Unicode whitespace like Python" {

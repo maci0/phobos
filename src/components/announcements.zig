@@ -46,6 +46,7 @@ const unicode_case = @import("../util/unicode_case.zig");
 const ds = @import("../store/datastore.zig");
 const notify = @import("../server/notify.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const rss = @import("rss.zig");
 const http_get = @import("http_get.zig");
 const json_value = @import("../json/value.zig");
@@ -898,7 +899,7 @@ fn feedsJson(c: *AnnouncementsCtx, alloc: std.mem.Allocator) !std.json.Value {
 pub fn handleUpdate(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *AnnouncementsCtx = @ptrCast(@alignCast(ctx));
     const names = (try webreq.optionalList(alloc, params, "subscriptions")) orelse try c.feedNames(alloc);
-    for (names) |name| if (!c.hasFeed(name)) return error.InvalidParams;
+    for (names) |name| if (!c.hasFeed(name)) return error_text.fail(error.InvalidParams, "No subscription for {s}", .{name});
 
     const changed = try c.refreshFeeds(alloc, names);
     if (changed) c.notifyUpdate(alloc, true);
@@ -917,9 +918,9 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
 
     // Unknown entry: Moonraker raises a plain ServerError (400).
     const index = try EntryIndex.load(c, alloc);
-    const key = index.keys.get(entry_id) orelse return error.InvalidParams;
-    var entry = (try c.store.getItem(alloc, ns_entries, key)) orelse return error.InvalidParams;
-    if (entry != .object) return error.InvalidParams;
+    const key = index.keys.get(entry_id) orelse return unknownEntry(entry_id);
+    var entry = (try c.store.getItem(alloc, ns_entries, key)) orelse return unknownEntry(entry_id);
+    if (entry != .object) return unknownEntry(entry_id);
 
     var result: std.json.ObjectMap = .empty;
     try result.put(alloc, "entry_id", .{ .string = entry_id });
@@ -946,6 +947,10 @@ pub fn handleDismiss(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     return .{ .object = result };
 }
 
+fn unknownEntry(entry_id: []const u8) error{InvalidParams} {
+    return error_text.fail(error.InvalidParams, "No key matching entry id: {s}", .{entry_id});
+}
+
 /// Params of the dismissed and wake notifications.
 fn entryIdParams(alloc: std.mem.Allocator, entry_id: []const u8) !std.json.Value {
     var entry: std.json.ObjectMap = .empty;
@@ -969,7 +974,7 @@ pub fn handlePostFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     // Normalize to lowercase (matches announcements.py `name.lower()`);
     // full Unicode mapping so non-ASCII names fold like Python's.
     const name = try unicode_case.lower(alloc, try webreq.required([]const u8, params, "name"));
-    if (!validFeedName(name)) return error.InvalidParams;
+    if (!validFeedName(name)) return error_text.fail(error.InvalidParams, "Invalid feed name: {s}", .{name});
 
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "feed", .{ .string = name });
@@ -990,12 +995,10 @@ pub fn handleDeleteFeed(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     const c: *AnnouncementsCtx = @ptrCast(@alignCast(ctx));
     const name = try unicode_case.lower(alloc, try webreq.required([]const u8, params, "name"));
 
-    // Moonraker: "Feed '<name>' not stored" and "exists in the configuration,
-    // cannot remove" are plain ServerErrors (400).
     const i = for (c.stored.items, 0..) |f, idx| {
         if (std.mem.eql(u8, f, name)) break idx;
-    } else return error.InvalidParams;
-    if (contains(c.configured.items, name)) return error.InvalidParams;
+    } else return error_text.fail(error.InvalidParams, "Feed '{s}' not stored", .{name});
+    if (contains(c.configured.items, name)) return error_text.fail(error.InvalidParams, "Feed '{s}' exists in the configuration, cannot remove", .{name});
 
     c.gpa.free(c.stored.orderedRemove(i));
     if (c.local_mtimes.fetchRemove(name)) |removed| c.gpa.free(removed.key);

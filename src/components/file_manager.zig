@@ -47,6 +47,7 @@
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
 const jv = @import("../json/value.zig");
@@ -1144,17 +1145,20 @@ pub fn resolveRequestPath(
 ) ResolveError!Resolved {
     // Strip leading/trailing slashes around the whole request.
     const trimmed = std.mem.trim(u8, request_path, "/");
-    if (trimmed.len == 0) return error.InvalidParams;
+    if (trimmed.len == 0) return error_text.fail(error.InvalidParams, "Invalid root path (.)", .{});
 
     // Split into root segment + remainder.
     const slash = std.mem.findScalar(u8, trimmed, '/');
     const root_name = if (slash) |s| trimmed[0..s] else trimmed;
     const remainder = if (slash) |s| trimmed[s + 1 ..] else "";
 
-    const root = ctx.findRoot(root_name) orelse return error.InvalidParams;
+    const root = ctx.findRoot(root_name) orelse return error_text.fail(error.InvalidParams, "Invalid root path ({s})", .{root_name});
 
-    const rel = try normalizeRel(alloc, remainder);
-    if (insideGit(rel)) return error.Forbidden;
+    const rel = normalizeRel(alloc, remainder) catch |err| return switch (err) {
+        error.Forbidden => error_text.failWith(error.Forbidden, .bad_request, "Invalid path request, '{s}' is outside root '{s}'", .{ request_path, root_name }),
+        else => |e| e,
+    };
+    if (insideGit(rel)) return error_text.fail(error.Forbidden, "Access to .git folders is forbidden", .{});
 
     const abs = if (rel.len == 0)
         try alloc.dupe(u8, root.path)
@@ -1300,7 +1304,7 @@ pub fn handleList(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Al
     const locked = ctx.lockRead(io);
     defer if (locked) ctx.changes.leave(io);
     const root_name = ((try webreq.optional([]const u8, params, "root")) orelse "gcodes");
-    const root = ctx.findRoot(root_name) orelse return error.InvalidParams;
+    const root = ctx.findRoot(root_name) orelse return error_text.fail(error.InvalidParams, "Failed to build file list, invalid path: {s}: None", .{root_name});
     return ctx.releasingCore(io, listRoot, .{ ctx, io, alloc, root });
 }
 
@@ -1374,7 +1378,28 @@ pub fn handleGetDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: st
     const path = ((try webreq.optional([]const u8, params, "path")) orelse "gcodes");
     const extended = ((try webreq.optional(bool, params, "extended")) orelse false);
     const resolved = try resolveRequestPath(ctx, alloc, path);
-    return ctx.releasingCore(io, readDirectory, .{ ctx, io, alloc, resolved, extended });
+    return ctx.releasingCore(io, readDirectory, .{ ctx, io, alloc, resolved, extended }) catch |err|
+        if (err == error.NotFound) missingDirectory(path) else err;
+}
+
+/// Moonraker answers a request for a missing directory with 400.
+fn missingDirectory(path: []const u8) error{NotFound} {
+    return error_text.failWith(error.NotFound, .bad_request, "Directory does not exist ({s})", .{path});
+}
+
+/// Moonraker answers changes below a read-only root with 405.
+fn readOnlyDirectory() error{Forbidden} {
+    return error_text.failWith(error.Forbidden, .method_not_allowed, "Operation Not Supported", .{});
+}
+
+/// `accessError` of a change that creates or replaces `path`. Moonraker passes
+/// on the operating system's refusals with 400.
+fn creationError(err: anyerror, path: []const u8) anyerror {
+    return switch (accessError(err)) {
+        error.NotFound => error_text.failWith(error.NotFound, .bad_request, "No such file or directory: '{s}'", .{path}),
+        error.FileExists => error_text.fail(error.FileExists, "File exists: '{s}'", .{path}),
+        else => |e| e,
+    };
 }
 
 fn readDirectory(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, resolved: Resolved, extended: bool) !std.json.Value {
@@ -1490,8 +1515,8 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
     const path = try webreq.required([]const u8, params, "path");
     const resolved = try resolveRequestPath(ctx, alloc, path);
 
-    if (!resolved.root.full_access) return error.Forbidden;
-    if (resolved.rel.len == 0) return error.Forbidden; // cannot recreate the root
+    if (!resolved.root.full_access) return readOnlyDirectory();
+    if (resolved.rel.len == 0) return error_text.failWith(error.Forbidden, .bad_request, "File exists: '{s}'", .{path});
 
     ctx.lockChanges(io);
     defer ctx.changes.leave(io);
@@ -1507,11 +1532,11 @@ pub fn handlePostDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc: s
 
     // os.mkdir: a missing parent or an existing entry is a 400 error.
     var parent = resolved.parent(io, alloc, .{}) catch |err| return switch (accessError(err)) {
-        error.NotFound => error.InvalidParams,
+        error.NotFound => error_text.fail(error.InvalidParams, "No such file or directory: '{s}'", .{path}),
         else => |e| e,
     };
     defer parent.close(io);
-    parent.dir.createDir(io, parent.name, .default_dir) catch |err| return accessError(err);
+    parent.dir.createDir(io, parent.name, .default_dir) catch |err| return creationError(err, path);
     parent.sync(io) catch |err| return accessError(err);
     ctx.mkdir_replays.record(ctx.gpa, idem_key, identity, "create_dir");
 
@@ -1526,14 +1551,14 @@ pub fn handleDeleteDirectory(ctx_ptr: *anyopaque, params: std.json.Value, alloc:
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
     const path = try webreq.required([]const u8, params, "path");
-    const force = ((try webreq.optional(bool, params, "force")) orelse false);
     const resolved = try resolveRequestPath(ctx, alloc, path);
 
-    if (!resolved.root.full_access) return error.Forbidden;
-    if (resolved.rel.len == 0) return error.Forbidden; // cannot delete root
+    if (!resolved.root.full_access) return readOnlyDirectory();
+    if (resolved.rel.len == 0) return error_text.failWith(error.Forbidden, .bad_request, "Cannot delete root directory", .{});
     ctx.lockChanges(io);
     defer ctx.changes.leave(io);
-    if (try resolvedKind(io, alloc, resolved) != .dir) return error.NotFound;
+    if (try resolvedKind(io, alloc, resolved) != .dir) return missingDirectory(path);
+    const force = ((try webreq.optional(bool, params, "force")) orelse false);
     // The loaded-file guard applies to both rmdir flavors: an empty
     // directory holding the active print's file is impossible, but the
     // check must not depend on the same `force` flag that selects
@@ -1572,7 +1597,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const dest = try webreq.required([]const u8, params, "dest");
     const src = try resolveRequestPath(ctx, alloc, source);
     const dst = try resolveRequestPath(ctx, alloc, dest);
-    if (!dst.root.full_access) return error.Forbidden;
+    if (!dst.root.full_access) return error_text.failWith(error.Forbidden, .bad_request, "Destination path is read-only: {s}", .{dst.root.name});
     ctx.lockChanges(io);
     defer ctx.changes.leave(io);
     const idem_key = webreq.optional([]const u8, params, jsonrpc.idempotency_key_key) catch null;
@@ -1589,22 +1614,30 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
             if (try resolvedKind(io, alloc, moved) == .missing) continue;
             return buildNotifyInfo(io, alloc, recorded, moved.root, moved.rel, moved.abs, .{ .root = src.root, .rel = src.rel });
         };
-        return error.NotFound;
+        return error_text.failWith(error.NotFound, .bad_request, "File {s} does not exist", .{source});
     }
     // file_manager.py checks the requested destination, then a moved source.
     const dst_kind = try resolvedKind(io, alloc, dst);
     if (dst_kind != .missing) try ctx.checkInUse(dst, dst_kind == .dir);
     if (is_move) {
-        if (!src.root.full_access) return error.Forbidden;
+        if (!src.root.full_access) return error_text.failWith(error.Forbidden, .bad_request, "Source path is read-only, cannot move: {s}", .{src.root.name});
         try ctx.checkInUse(src, src_kind == .dir);
     }
     // shutil.move and copy2 place the source inside an existing directory;
     // copytree creates its destination and refuses an existing one.
     const copies_tree = !is_move and src_kind == .dir;
     const target = if (dst_kind == .dir and !copies_tree) try childResolved(alloc, dst, std.Io.Dir.path.basename(src.abs)) else dst;
-    if (std.mem.eql(u8, src.abs, target.abs)) return error.InvalidParams;
+    if (std.mem.eql(u8, src.abs, target.abs)) {
+        if (!is_move or src_kind == .dir) return error_text.fail(error.InvalidParams, "'{s}' and '{s}' are the same file", .{ source, dest });
+        if (dst_kind == .dir) return creationError(error.FileExists, dest);
+        // rename(2) of a file onto itself does nothing and succeeds.
+        const info = try buildNotifyInfo(io, alloc, "move_file", target.root, target.rel, target.abs, .{ .root = src.root, .rel = src.rel });
+        emitFilelistChanged(ctx, io, alloc, info);
+        return info;
+    }
     if (src_kind == .dir and std.mem.startsWith(u8, target.abs, src.abs) and
-        target.abs.len > src.abs.len and target.abs[src.abs.len] == std.Io.Dir.path.sep) return error.InvalidParams;
+        target.abs.len > src.abs.len and target.abs[src.abs.len] == std.Io.Dir.path.sep)
+        return error_text.fail(error.InvalidParams, "Cannot {s} a directory '{s}' into itself '{s}'.", .{ if (is_move) "move" else "copy", source, dest });
 
     const identity = try replayIdentity(alloc, src, target);
     if (!is_move) {
@@ -1620,16 +1653,17 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
                 return buildNotifyInfo(io, alloc, recorded, target.root, target.rel, target.abs, null);
             }
         }
-        if (copies_tree and dst_kind != .missing) return error.FileExists;
-    } else if (dst_kind == .dir and try resolvedKind(io, alloc, target) != .missing) {
-        return error.FileExists; // shutil.move never overwrites inside a directory
+        if (copies_tree and dst_kind != .missing) return creationError(error.FileExists, dest);
+    } else if (dst_kind != .missing and (dst_kind == .dir or src_kind == .dir) and try resolvedKind(io, alloc, target) != .missing) {
+        // shutil.move never overwrites inside a directory, nor a file with one.
+        return creationError(error.FileExists, dest);
     }
 
     var action: []const u8 = undefined;
     if (is_move) {
         var sp = src.parent(io, alloc, .{}) catch |err| return accessError(err);
         defer sp.close(io);
-        var dp = target.parent(io, alloc, .{}) catch |err| return accessError(err);
+        var dp = target.parent(io, alloc, .{}) catch |err| return creationError(err, dest);
         defer dp.close(io);
         sp.dir.rename(sp.name, dp.dir, dp.name, io) catch |err| switch (err) {
             error.CrossDevice => moveByCopy(ctx, io, alloc, src, target, sp, dp, src_kind) catch |copy_err| {
@@ -1657,7 +1691,7 @@ fn moveOrCopy(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         action = "create_dir";
         ctx.copy_replays.record(ctx.gpa, idem_key, identity, action);
     } else {
-        var staged = ctx.outsideCore(io, Resolved.stageCopy, .{ src, io, alloc, target }) catch |err| return accessError(err);
+        var staged = ctx.outsideCore(io, Resolved.stageCopy, .{ src, io, alloc, target }) catch |err| return creationError(err, dest);
         defer staged.deinit(io);
         // Printing may have started during the copy.
         try ctx.checkInUse(target, false);
@@ -1777,10 +1811,10 @@ pub fn handleDeleteFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
 pub fn deleteFileImpl(ctx: *FileCtx, alloc: std.mem.Allocator, path: []const u8) anyerror!std.json.Value {
     const io = try ctx.requireIo();
     const resolved = try resolveRequestPath(ctx, alloc, path);
-    if (!resolved.root.full_access) return error.Forbidden;
+    if (!resolved.root.full_access) return error_text.failWith(error.Forbidden, .method_not_allowed, "Path not available for DELETE: {s}", .{path});
     ctx.lockChanges(io);
     defer ctx.changes.leave(io);
-    if (try resolvedKind(io, alloc, resolved) != .file) return error.NotFound;
+    if (try resolvedKind(io, alloc, resolved) != .file) return error_text.failWith(error.NotFound, .bad_request, "Invalid file path: {s}", .{path});
     try ctx.checkInUse(resolved, false);
     var parent = resolved.parent(io, alloc, .{}) catch |err| return accessError(err);
     defer parent.close(io);
@@ -2083,8 +2117,13 @@ pub fn handleMetascan(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.me
     const io = try ctx.requireIo();
     const filename = try webreq.required([]const u8, params, "filename");
     const req = try alloc.print("gcodes/{s}", .{filename});
-    const resolved = try resolveRequestPath(ctx, alloc, req);
-    if (!isGcodeExt(filename)) return error.InvalidParams;
+    const missing = error_text.fail(error.NotFound, "File '{s}' does not exist", .{filename});
+    const resolved = resolveRequestPath(ctx, alloc, req) catch |err| return switch (err) {
+        error.OutOfMemory => err,
+        else => error_text.failWith(err, .not_found, "File '{s}' does not exist", .{filename}),
+    };
+    if (try resolvedKind(io, alloc, resolved) != .file) return missing;
+    if (!isGcodeExt(filename)) return error_text.fail(error.InvalidParams, "File {s} is not a valid gcode file", .{filename});
     ctx.lockChanges(io);
     // The estimator may run for minutes and replaces only an unchanged file, so
     // it holds up no other change.
@@ -2132,8 +2171,6 @@ pub fn handleThumbnails(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.
 pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *FileCtx = @ptrCast(@alignCast(ctx_ptr));
     const io = try ctx.requireIo();
-    const requested = (try webreq.optionalList(alloc, params, "items")) orelse return error.InvalidParams;
-    if (requested.len == 0 or requested.len > zip_writer.Archive.max_entries) return error.InvalidParams;
     const store_only = (try webreq.optional(bool, params, "store_only")) orelse false;
     var timestamp_buf: [32]u8 = undefined;
     const timestamp = clock.iso8601(io, &timestamp_buf);
@@ -2141,10 +2178,15 @@ pub fn handleZip(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const dest = (try webreq.optional([]const u8, params, "dest")) orelse default_dest;
 
     const destination = try resolveRequestPath(ctx, alloc, dest);
-    if (!destination.root.full_access or archiveReserved(ctx.excludes, destination)) return error.Forbidden;
-    if (destination.rel.len == 0) return error.InvalidParams;
+    if (!destination.root.full_access) return error_text.failWith(error.Forbidden, .bad_request, "Destination Root '{s}' is read-only", .{destination.root.name});
+    if (archiveReserved(ctx.excludes, destination)) return error.Forbidden;
     ctx.lockChanges(io);
     defer ctx.changes.leave(io);
+    if (destination.rel.len == 0 or try resolvedKind(io, alloc, destination) == .dir)
+        return error_text.fail(error.InvalidParams, "Cannot create archive at '{s}'.  Path exists as a directory.", .{dest});
+    const requested = try webreq.requiredList(alloc, params, "items");
+    if (requested.len == 0) return error_text.fail(error.InvalidParams, "At least one file or directory must be specified", .{});
+    if (requested.len > zip_writer.Archive.max_entries) return error_text.fail(error.InvalidParams, "An archive may have at most {d} files", .{zip_writer.Archive.max_entries});
     try ctx.checkInUse(destination, false);
     return ctx.outsideCore(io, createArchive, .{ ctx, destination, requested, store_only, alloc }) catch |err| switch (err) {
         error.ArchiveTooLarge => error.InvalidParams,
@@ -2192,7 +2234,10 @@ fn createArchive(ctx: *FileCtx, destination: Resolved, requested: []const []cons
         const a = transient.allocator();
         const source = try resolveRequestPath(ctx, a, request);
         if (archiveReserved(ctx.excludes, source)) return error.Forbidden;
-        const info = source.stat(io, a) catch |err| return accessError(err);
+        const info = source.stat(io, a) catch |err| return switch (accessError(err)) {
+            error.NotFound => error_text.failWith(error.NotFound, .bad_request, "No file/directory exits at '{s}'", .{request}), // Moonraker's typo
+            else => |e| e,
+        };
         if (info.kind == .file) {
             try sources.append(io, scratch, a, source);
         } else if (info.kind == .directory) {
@@ -2226,10 +2271,13 @@ fn createArchive(ctx: *FileCtx, destination: Resolved, requested: []const []cons
                 };
                 if (st.kind == .file) try sources.append(io, scratch, ca, child);
             }
-        } else return error.InvalidParams;
+        } else return error_text.fail(error.InvalidParams, "Item at path '{s}' is not a valid file or directory", .{request});
     }
     // Stage the source list first, so the atomic temporary never archives itself.
-    var parent = try destination.parent(io, scratch, .{});
+    var parent = destination.parent(io, scratch, .{}) catch |err| return switch (accessError(err)) {
+        error.NotFound => error_text.failWith(error.NotFound, .bad_request, "Cannot create archive at '{s}/{s}'.  Parent directory does not exist.", .{ destination.root.name, destination.rel }),
+        else => |e| e,
+    };
     defer parent.close(io);
     if (parent.dir.statFile(io, parent.name, .{ .follow_symlinks = false })) |st| {
         if (st.kind == .directory) return error.InvalidParams;

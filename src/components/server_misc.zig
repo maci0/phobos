@@ -17,6 +17,8 @@
 const std = @import("std");
 const registry = @import("../server/registry.zig");
 const jv = @import("../json/value.zig");
+const error_text = @import("../util/error_text.zig");
+const python_repr = @import("../util/python_repr.zig");
 
 const Registry = registry.Registry;
 
@@ -76,7 +78,7 @@ const klipper_rollover_error = "Unable to detect Klipper Service, cannot perform
 pub fn handleLogsRollover(_: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const app: ?std.json.Value = if (params == .object) params.object.get("application") else null;
     const want_moonraker, const want_klipper = if (app) |v| blk: {
-        if (v != .string) return error.InvalidParams;
+        if (v != .string) return error_text.fail(error.InvalidParams, "Unknown application {f}", .{python_repr.Str{ .value = v }});
         if (std.mem.eql(u8, v.string, "moonraker")) break :blk .{ true, false };
         if (std.mem.eql(u8, v.string, "klipper")) break :blk .{ false, true };
         return error.UnknownApplication;

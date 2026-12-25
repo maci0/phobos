@@ -45,6 +45,7 @@
 const std = @import("std");
 const bounded = @import("../util/bounded.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
 const sleep = @import("../util/sleep.zig");
 const registry = @import("../server/registry.zig");
@@ -842,7 +843,7 @@ fn errNotAvailable(alloc: std.mem.Allocator, use_v2: bool) anyerror!std.json.Val
         try obj.put(alloc, "error", .{ .object = err_obj });
         return .{ .object = obj };
     }
-    return error.ServiceUnavailable;
+    return error_text.fail(error.ServiceUnavailable, "Spoolman server not available", .{});
 }
 
 /// POST /server/spoolman/proxy → proxy a request to Spoolman (spoolman.py
@@ -855,7 +856,8 @@ fn errNotAvailable(alloc: std.mem.Allocator, use_v2: bool) anyerror!std.json.Val
 /// "response_headers", "error"} and reports Spoolman HTTP errors in "error".
 pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const c: *SpoolmanCtx = @ptrCast(@alignCast(ctx));
-    const method = proxy_methods.get(try webreq.required([]const u8, params, "request_method")) orelse return error.InvalidParams;
+    const requested = try webreq.required([]const u8, params, "request_method");
+    const method = proxy_methods.get(requested) orelse return error_text.fail(error.InvalidParams, "Invalid HTTP method: {s}", .{requested});
     const path = try webreq.required([]const u8, params, "path");
     const query = try webreq.optional([]const u8, params, "query");
     const body: ?std.json.Value = if (params == .object) switch (params.object.get("body") orelse .null) {
@@ -863,8 +865,8 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
         else => |b| b,
     } else null;
     const use_v2 = (try webreq.optional(bool, params, "use_v2_response")) orelse false;
-    if (body != null and method == .GET) return error.InvalidParams;
-    if (!std.mem.startsWith(u8, path, "/v1/")) return error.InvalidParams;
+    if (body != null and method == .GET) return error_text.fail(error.InvalidParams, "GET requests cannot have a body", .{});
+    if (!std.mem.startsWith(u8, path, "/v1/")) return error_text.fail(error.InvalidParams, "Invalid path, must start with the API version, e.g. /v1", .{});
     // Stay under the upstream `/api/v1/` prefix: reject `..` path segments
     // (literal or %-encoded), backslashes, fragments/query smuggling in
     // `path`, and control/space bytes that could smuggle headers. `..`

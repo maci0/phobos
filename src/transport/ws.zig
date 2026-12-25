@@ -28,6 +28,7 @@ const Io = std.Io;
 
 const jsonrpc = @import("../jsonrpc.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
 const connections = @import("../server/connections.zig");
 const klippy_connection = @import("../components/klippy_connection.zig");
@@ -161,6 +162,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     var params = try jsonrpc.requestParams(alloc, sent.object, .POST, caller, false);
     defer params.object.deinit(alloc);
 
+    error_text.clear();
     const result = (if (std.mem.eql(u8, method, websocket_id_method))
         idResult(alloc, "websocket_id", conn.id)
     else if (std.mem.eql(u8, method, identify_method))
@@ -170,7 +172,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     else
         handleObjectsSubscribe(srv, conn, params, alloc)) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const reply = try jsonrpc.errorReply(err, params, alloc);
+        const reply = try jsonrpc.handlerErrorReply(err, params, alloc);
         return jv.errorResponse(alloc, id, reply.rpc_code, reply.message);
     };
     if (id == .null) return alloc.dupe(u8, &.{});

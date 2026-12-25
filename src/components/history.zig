@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
@@ -870,7 +871,8 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     // below and would silently disable filtering, "+inf" disables one
     // side, "-inf" masquerades as the absent sentinel. Reject them, as
     // mqtt's timeout conversion (requestTimeout) does.
-    if (!std.math.isFinite(since) or !std.math.isFinite(before)) return error.InvalidParams;
+    if (!std.math.isFinite(since) or !std.math.isFinite(before))
+        return error_text.fail(error.InvalidParams, "The 'since' and 'before' arguments must be finite", .{});
     const order_str_raw = ((try webreq.optional([]const u8, params, "order"))) orelse "desc";
     // Normalize: uppercase. Match Moonraker's Python `str.upper()` (full
     // Unicode mapping, no byte truncation): `std.ascii.upperString` on an
@@ -879,7 +881,7 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
     const order = try unicode_case.upper(alloc, order_str_raw);
     defer alloc.free(order);
     if (!std.mem.eql(u8, order, "ASC") and !std.mem.eql(u8, order, "DESC")) {
-        return error.InvalidParams;
+        return error_text.fail(error.InvalidParams, "Invalid `order` value: {s}", .{order});
     }
     const ascending = std.mem.eql(u8, order, "ASC");
 
@@ -940,9 +942,8 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
     // Refuse to reset while a job is running — otherwise the in-flight job's
     // accounting is folded into a half-cleared total (Moonraker raises
-    // "Job in progress, cannot reset totals"). A state conflict (409), like
-    // database/printer busy refusals, not a malformed request (400).
-    if (c.current_job != null) return error.PrinterBusy;
+    // a plain ServerError).
+    if (c.current_job != null) return error_text.failWith(error.PrinterBusy, .bad_request, "Job in progress, cannot reset totals", .{});
     const last_totals = try loadTotals(c, alloc);
     try c.restoreAuxTotals();
     const last_aux = try c.buildAuxTotals(alloc);
@@ -966,8 +967,12 @@ pub fn handleResetTotals(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
 
 /// The record key named by the request's `uid`.
 fn uidKey(params: std.json.Value, alloc: std.mem.Allocator) ![]const u8 {
-    const uid = (try webreq.optional([]const u8, params, "uid")) orelse return error.InvalidParams;
-    return jobKey(alloc, std.fmt.parseInt(u64, uid, 16) catch return error.InvalidParams);
+    const uid = try webreq.required([]const u8, params, "uid");
+    return jobKey(alloc, std.fmt.parseInt(u64, uid, 16) catch return error_text.fail(error.InvalidParams, "Invalid job uid: {s}", .{uid}));
+}
+
+fn unknownJob(params: std.json.Value) (webreq.Error || error{NotFound}) {
+    return error_text.fail(error.NotFound, "Invalid job uid: {s}", .{webreq.required([]const u8, params, "uid") catch |err| return err});
 }
 
 /// GET /server/history/job: get by uid
@@ -975,7 +980,7 @@ pub fn handleGetJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
     const job_id = try uidKey(params, alloc);
 
-    const val = (try c.store.getItem(alloc, ns_history, job_id)) orelse return error.NotFound;
+    const val = (try c.store.getItem(alloc, ns_history, job_id)) orelse return unknownJob(params);
     const prepped = try prepJob(c, alloc, val, job_id);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "job", prepped);
@@ -1005,7 +1010,7 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     } else {
         const job_id = try uidKey(params, alloc);
         _ = c.store.deleteItem(alloc, ns_history, job_id) catch |err| switch (err) {
-            ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return error.NotFound,
+            ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return unknownJob(params),
             else => return err,
         };
         try deleted.append(.{ .string = job_id });

@@ -995,7 +995,7 @@ test "database: POST to forbidden namespace returns 403 error" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 403), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Forbidden", err.get("message").?.string);
+    try std.testing.expectEqualStrings("Read/Write access to namespace 'database' is forbidden", err.get("message").?.string);
 }
 
 test "database: POST to protected namespace (moonraker) returns error" {
@@ -1012,7 +1012,7 @@ test "database: POST to protected namespace (moonraker) returns error" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 403), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Forbidden", err.get("message").?.string);
+    try std.testing.expectEqualStrings("Write access to namespace 'moonraker' is forbidden", err.get("message").?.string);
 }
 
 test "database: POST /server/database/compact returns previous_size and new_size" {
@@ -1251,7 +1251,7 @@ test "sensor: GET /server/sensors/info without sensor param returns error" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
+    try std.testing.expectEqualStrings("No data for argument: sensor", err.get("message").?.string);
 }
 
 test "sensor: GET /server/sensors/measurements returns empty object (no sensors)" {
@@ -1381,7 +1381,7 @@ test "access: wrong password login returns an error envelope" {
     defer parsed.deinit();
     const err = parsed.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid password", err.get("message").?.string);
+    try std.testing.expectEqualStrings("Invalid Password", err.get("message").?.string);
 }
 
 test "access: GET /access/users/list returns a users array" {
@@ -2362,8 +2362,8 @@ test "power: GET /machine/device_power/device?device=unknown returns error" {
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
     const err = p.value.object.get("error").?.object;
-    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("No valid device named unknown", err.get("message").?.string);
 }
 
 test "power: POST /machine/device_power/on with no args returns error" {
@@ -2378,7 +2378,7 @@ test "power: POST /machine/device_power/on with no args returns error" {
     // Empty params → InvalidParams error envelope.
     const err = p.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
+    try std.testing.expectEqualStrings("No arguments provided", err.get("message").?.string);
 }
 
 test "power: batch status with unknown device returns device_not_found" {
@@ -2469,8 +2469,8 @@ test "wled: GET /machine/wled/strip?strip=unknown returns error" {
     const p = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer p.deinit();
     const err = p.value.object.get("error").?.object;
-    try std.testing.expectEqual(@as(i64, 404), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Not Found", err.get("message").?.string);
+    try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
+    try std.testing.expectEqualStrings("No valid strip named ghost", err.get("message").?.string);
 }
 
 test "wled: batch status with unknown strip returns strip_not_found" {
@@ -2573,7 +2573,7 @@ test "td1: POST /machine/td1/reboot without serial returns error envelope" {
     defer p.deinit();
     const err = p.value.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, 400), err.get("code").?.integer);
-    try std.testing.expectEqualStrings("Invalid params", err.get("message").?.string);
+    try std.testing.expectEqualStrings("No data for argument: serial", err.get("message").?.string);
 }
 
 // ---------------------------------------------------------------------------

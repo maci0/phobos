@@ -52,6 +52,7 @@
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const jv = @import("../json/value.zig");
 const registry = @import("../server/registry.zig");
 const ds = @import("../store/datastore.zig");
@@ -1228,7 +1229,8 @@ fn loginOrCreate(
     new_user: bool,
 ) anyerror!std.json.Value {
     const username = webreq.required([]const u8, params, "username") catch return error.InvalidParams;
-    try if (new_user) validateUsername(username) else validateStoredUsername(username);
+    (if (new_user) validateUsername(username) else validateStoredUsername(username)) catch |err|
+        return error_text.fail(err, "Invalid username", .{});
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const source_in = (try webreq.optional([]const u8, params, "source")) orelse c.default_source;
     // Moonraker compares source.lower() (full Unicode, no truncation):
@@ -1236,8 +1238,12 @@ fn loginOrCreate(
     // and could truncate an overlong token into "moonraker".
     const source = unicode_case.lower(alloc, source_in) catch return error.OutOfMemory;
     defer alloc.free(source);
-    if (!std.mem.eql(u8, source, "moonraker")) return error.InvalidSource;
-    if (isReservedUser(username)) return error.ReservedUser;
+    if (!std.mem.eql(u8, source, "moonraker")) {
+        if (!std.mem.eql(u8, source, "ldap")) return error_text.fail(error.InvalidSource, "Invalid 'source': {s}", .{source});
+        if (new_user) return error_text.fail(error.InvalidSource, "Invalid Request to create new LDAP User", .{});
+        return error_text.failWith(error.InvalidSource, .unauthorized, "LDAP authentication not available", .{});
+    }
+    if (isReservedUser(username)) return error_text.fail(error.ReservedUser, "Invalid Request for user {s}", .{username});
     // Transport injects the peer address as `_remote_ip` (remote_ip field).
     const remote_ip: ?[]const u8 = blk: {
         if (params != .object) break :blk null;
@@ -1275,7 +1281,7 @@ fn loginOrCreate(
                     recordLoginFailure(c, username, remote_ip, now);
                 }
             }
-            return error.UserExists;
+            return error_text.fail(error.UserExists, "User {s} already exists", .{username});
         }
         if (c.user_create_replays.contains(idem) and c.user_create_replays.find(idem, username) == null) return error.UserExists;
         if (c.users.count() >= max_users) return error.ServiceUnavailable;
@@ -1387,8 +1393,8 @@ pub fn handleLogout(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allo
     c.mutex.lockUncancelable(c.io);
     errdefer c.mutex.unlock(c.io);
     // Only the authenticated user can log out (Moonraker has no username param).
-    const username = currentUser(params) orelse return error.NotFound;
-    if (isReservedUser(username)) return error.Forbidden;
+    const username = currentUser(params) orelse return error_text.failWith(error.NotFound, .bad_request, "No user logged in", .{});
+    if (isReservedUser(username)) return error_text.failWith(error.Forbidden, .bad_request, "Invalid log out request for user {s}", .{username});
     const u = c.users.getPtr(username) orelse return error.NotFound;
     // Clear the keypair → invalidates outstanding JWTs.
     var tmpl = u.*;
@@ -1409,18 +1415,19 @@ pub fn handleRefreshJwt(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     const refresh_token = webreq.required([]const u8, params, "refresh_token") catch return error.InvalidParams;
+    const invalid = error_text.fail(error.Unauthorized, "Invalid Refresh Token", .{});
 
     // Resolve kid → public key, verify the refresh token.
-    const kid = jwtKid(alloc, refresh_token) orelse return error.Unauthorized;
-    const pk = c.publicKeyForKid(kid) orelse return error.Unauthorized;
+    const kid = jwtKid(alloc, refresh_token) orelse return invalid;
+    const pk = c.publicKeyForKid(kid) orelse return invalid;
     const claims = decodeJwt(alloc, refresh_token, pk, .refresh, c.issuer, nowSecondsInt(c.io), true) catch
-        return error.Unauthorized;
+        return invalid;
 
-    const u = c.users.getPtr(claims.username) orelse return error.Unauthorized;
-    if (u.jwt_secret.len != 64 or u.jwk_id.len == 0) return error.Unauthorized;
+    const u = c.users.getPtr(claims.username) orelse return invalid;
+    if (u.jwt_secret.len != 64 or u.jwk_id.len == 0) return error_text.fail(error.Unauthorized, "User not logged in", .{});
 
     var seed: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&seed, u.jwt_secret) catch return error.Unauthorized;
+    _ = std.fmt.hexToBytes(&seed, u.jwt_secret) catch return invalid;
     const now = nowSecondsInt(c.io);
     const token = try generateJwt(alloc, c.issuer, claims.username, u.jwk_id, seed, .access, now, jwt_exp_seconds);
 
@@ -1518,8 +1525,8 @@ pub fn handleUserDelete(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // A regular user must not delete anyone, not even themselves: Moonraker
     // has no self-delete route.
     try requirePrivileged(params);
-    if (isReservedUser(username)) return error.Forbidden;
-    const entry = c.users.getEntry(username) orelse return error.NotFound;
+    if (isReservedUser(username)) return error_text.failWith(error.Forbidden, .bad_request, "Invalid Request for reserved user {s}", .{username});
+    const entry = c.users.getEntry(username) orelse return error_text.failWith(error.NotFound, .bad_request, "No registered user: {s}", .{username});
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "username", .{ .string = try alloc.dupe(u8, username) });
     try obj.put(alloc, "action", .{ .string = "user_deleted" });
@@ -1573,10 +1580,10 @@ pub fn handlePasswordReset(ctx: *anyopaque, params: std.json.Value, alloc: std.m
     defer c.mutex.unlock(c.io);
     const password = webreq.required([]const u8, params, "password") catch return error.InvalidParams;
     const new_password = webreq.required([]const u8, params, "new_password") catch return error.InvalidParams;
-    const username = currentUser(params) orelse return error.NotFound;
-    if (isReservedUser(username)) return error.Forbidden;
+    const username = currentUser(params) orelse return error_text.failWith(error.NotFound, .bad_request, "No Current User", .{});
+    if (isReservedUser(username)) return error_text.failWith(error.Forbidden, .bad_request, "Invalid Reset Request for user {s}", .{username});
     if (!c.users.contains(username)) return error.NotFound;
-    const checked = checkPassword(c, username, password) orelse return error.Forbidden;
+    const checked = checkPassword(c, username, password) orelse return error_text.failWith(error.Forbidden, .bad_request, "Invalid Password", .{});
 
     var salt: [32]u8 = undefined;
     const new_hash = hashUnlocked(c, new_password, std.fmt.hexToBytes(&salt, checked.salt) catch return error.Forbidden);

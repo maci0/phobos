@@ -571,7 +571,7 @@ pub fn handleProcess(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem
 
 fn runFile(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator, process: bool) !std.json.Value {
     const ctx: *AnalysisCtx = @ptrCast(@alignCast(ctx_ptr));
-    const raw = (try webreq.optional([]const u8, params, "filename")) orelse return error.InvalidParams;
+    const raw = try webreq.required([]const u8, params, "filename");
     const filename = std.mem.trim(u8, raw, "/");
     const files = ctx.files orelse return error.GcodeNotFound;
     const io = ctx.io orelse files.io orelse return error.GcodeNotFound;

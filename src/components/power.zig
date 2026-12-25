@@ -37,6 +37,7 @@ const std = @import("std");
 const bounded = @import("../util/bounded.zig");
 const sort_strings = @import("../util/sort_strings.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const registry = @import("../server/registry.zig");
 const notify = @import("../server/notify.zig");
@@ -1461,7 +1462,7 @@ fn processRequest(ctx: *PowerCtx, dev: *Device, req: []const u8, alloc: std.mem.
         if (!std.mem.eql(u8, req, "toggle")) break :blk req;
         if (std.mem.eql(u8, current.state, "off")) break :blk "on";
         if (std.mem.eql(u8, current.state, "on")) break :blk "off";
-        return error.InvalidParams;
+        return error_text.fail(error.InvalidParams, "Cannot toggle {s}: its state is {s}", .{ name, current.state });
     };
     if (!isDriven(action)) return error.InvalidParams;
     if (current.configured and current.driver == null and current.gpio_pin == null and (if (std.mem.eql(u8, action, "on")) current.on_url else current.off_url) == null) return error.DeviceRequestFailed;
@@ -1492,6 +1493,13 @@ pub fn canonicalAction(text: []const u8, actions: []const []const u8) ?[]const u
     return null;
 }
 
+/// The refusal of an action that `canonicalAction` does not know.
+pub fn invalidAction(alloc: std.mem.Allocator, requested: []const u8) error{ InvalidParams, OutOfMemory } {
+    const action = try unicode_case.lower(alloc, requested);
+    defer alloc.free(action);
+    return error_text.fail(error.InvalidParams, "Invalid requested action '{s}'", .{action});
+}
+
 // --- GET /machine/device_power/devices → machine.device_power.devices ---
 
 /// Returns `{ "devices": [ { device, status, locked_while_printing, type, is_shutdown }, ... ] }`.
@@ -1519,17 +1527,14 @@ pub fn handleDevices(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
 pub fn handleSingleDevice(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
     const ctx: *PowerCtx = @ptrCast(@alignCast(ctx_ptr));
     const dev_name = try webreq.required([]const u8, params, "device");
-    _ = ctx.findDevice(dev_name) orelse {
-        // Matches Moonraker: "No valid device named <x>"
-        return error.NotFound;
-    };
+    if (ctx.findDevice(dev_name) == null) return error_text.failWith(error.NotFound, .bad_request, "No valid device named {s}", .{dev_name});
     // GET = status query; POST applies `action` (on/off/toggle). Key on the
     // transport's injected `_method`, NOT on whether `action` is present:
     // otherwise `GET ...?action=on` would power the device on (unsafe method).
     const is_post = if (try webreq.optional([]const u8, params, "_method")) |m| std.mem.eql(u8, m, "POST") else false;
     const action: []const u8 = if (is_post) blk: {
-        const requested = (try webreq.optional([]const u8, params, "action")) orelse return error.InvalidParams;
-        break :blk canonicalAction(requested, &.{ "on", "off", "toggle" }) orelse return error.InvalidParams;
+        const requested = try webreq.required([]const u8, params, "action");
+        break :blk canonicalAction(requested, &.{ "on", "off", "toggle" }) orelse return invalidAction(alloc, requested);
     } else "status";
 
     // `toggle` is relative, not absolute: a lost-response retry with the
@@ -1592,9 +1597,9 @@ fn handleBatch(ctx_ptr: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
                 }
             }
             // If nothing was requested (all keys were internal) it's an empty param set.
-            if (device_count == 0) return error.InvalidParams;
+            if (device_count == 0) return error_text.fail(error.InvalidParams, "No arguments provided", .{});
         },
-        else => return error.InvalidParams,
+        else => return error_text.fail(error.InvalidParams, "No arguments provided", .{}),
     }
     return .{ .object = out };
 }

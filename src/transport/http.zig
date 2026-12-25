@@ -32,6 +32,7 @@ const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
 const SocketDeadline = @import("../util/socket_deadline.zig").SocketDeadline;
 const clock = @import("../util/clock.zig");
 const decodeUriPart = @import("../util/uri_decode.zig").decodeUriPart;
+const error_text = @import("../util/error_text.zig");
 
 const Registry = registry.Registry;
 const RequestType = registry.RequestType;
@@ -353,6 +354,7 @@ pub fn handleParsed(
     alloc: std.mem.Allocator,
 ) !Response {
     const path = pathOf(target);
+    error_text.clear();
 
     if (method == .POST and std.mem.eql(u8, path, jsonrpc_path)) return handleJsonRpc(srv, transport, body, creds, alloc);
 
@@ -462,7 +464,7 @@ fn routeResponse(
     if (!route.off_core) srv.core.lock(srv.io);
     defer if (!route.off_core) srv.core.unlock(srv.io);
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {
-        const reply = try jsonrpc.errorReply(err, params, alloc);
+        const reply = try jsonrpc.handlerErrorReply(err, params, alloc);
         jsonrpc.logFault(transport, path, err, reply, .{});
         const retry_after: ?[]const u8 = if (reply.retry_after) |secs| try alloc.print("{d}", .{secs}) else null;
         if (reply.data) |data| return .{ .status = reply.status, .retry_after = retry_after, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(reply.status), .message = reply.message, .data = data } }, .{}) };
@@ -1615,6 +1617,8 @@ fn handleFileServe(
     // consumers of the Response (tests / INTERNAL transport) see an empty body.
     const log_file = file_manager.resolveLogFile(fctx, srv.io, alloc, request_path) catch |err| return fileErrResponse(alloc, err);
     const resolved = if (log_file) |log| log else file_manager.resolveRequestPath(fctx, alloc, request_path) catch |err| {
+        // The text and status are for the file requests, not for a download.
+        error_text.clear();
         return fileErrResponse(alloc, err);
     };
     // Verify the file exists here so the 404 is correct for ALL consumers, not
@@ -1628,7 +1632,7 @@ fn handleFileServe(
 }
 
 fn fileErrResponse(alloc: std.mem.Allocator, err: anyerror) !Response {
-    const reply = try jsonrpc.errorReply(err, .null, alloc);
+    const reply = try jsonrpc.handlerErrorReply(err, .null, alloc);
     return errorResponse(alloc, reply.status, reply.message);
 }
 
@@ -1821,6 +1825,7 @@ fn handleUploadStreaming(
             return errorResponse(alloc, .unprocessable_entity, message);
         }
     }
+    error_text.clear();
     const res = file_manager.finishUpload(fctx, alloc, &staged.?, staged_destination.?, root_field orelse "gcodes", path_field orelse "", filename, plate_index) catch |err| {
         const status: std.http.Status, const message: []const u8 = switch (err) {
             error.FileInUse => .{ .forbidden, "File currently in use" },
@@ -1854,7 +1859,7 @@ fn handleUploadStreaming(
             => .{ .bad_request, "Invalid archive" },
             // errorReply maps the other packaged-upload errors to 4xx.
             else => mapped: {
-                const reply = try jsonrpc.errorReply(err, .null, alloc);
+                const reply = try jsonrpc.handlerErrorReply(err, .null, alloc);
                 if (reply.status.class() == .client_error) break :mapped .{ reply.status, reply.message };
                 std.log.warn("finishUpload failed: {s}", .{@errorName(err)});
                 break :mapped .{ .internal_server_error, "Write error" };
@@ -3238,7 +3243,7 @@ test "file downloads and deletes name their user for the access log" {
     const creds: HttpCreds = .{ .api_key = &ts.app.auth_ctx.api_key, .remote_ip = "127.0.0.1" };
     for ([_]RequestType{ .GET, .DELETE }) |verb| {
         const resp = try handleParsed(ts.srv, .HTTP, verb, "/server/files/gcodes/absent.gcode", "", creds, arena.allocator());
-        try std.testing.expectEqual(std.http.Status.not_found, resp.status);
+        try std.testing.expectEqual(if (verb == .GET) std.http.Status.not_found else .bad_request, resp.status);
         try std.testing.expectEqualStrings(authz.api_user, resp.user orelse return error.TestUnexpectedResult);
     }
 }

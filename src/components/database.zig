@@ -41,6 +41,8 @@ const turn = @import("../server/turn.zig");
 const ds = @import("../store/datastore.zig");
 const jv = @import("../json/value.zig");
 const webreq = @import("../json/params.zig");
+const error_text = @import("../util/error_text.zig");
+const python_repr = @import("../util/python_repr.zig");
 
 const Registry = registry.Registry;
 const DataStore = ds.DataStore;
@@ -132,11 +134,16 @@ fn requireNamespaceAccess(c: *DbCtx, alloc: std.mem.Allocator, namespace: []cons
     // Empty namespace: SQLite CHECK rejects the write, file backend
     // rejects the filename; refuse uniformly at the API instead of
     // surfacing a backend-dependent error (or empty read).
-    if (namespace.len == 0) return error.InvalidParams;
-    if (isCredentialNamespace(namespace)) return error.Forbidden;
+    if (namespace.len == 0) return error_text.fail(error.InvalidParams, "The namespace may not be empty", .{});
+    if (isCredentialNamespace(namespace)) return forbiddenNamespace(namespace);
     if (is_debug) return;
-    if (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace)) return error.Forbidden;
-    if (check_protected and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace))) return error.Forbidden;
+    if (isForbidden(namespace) or try namespaceListed(c, alloc, "forbidden_namespaces", namespace)) return forbiddenNamespace(namespace);
+    if (check_protected and (isProtected(namespace) or try namespaceListed(c, alloc, "protected_namespaces", namespace)))
+        return error_text.fail(error.Forbidden, "Write access to namespace '{s}' is forbidden", .{namespace});
+}
+
+fn forbiddenNamespace(namespace: []const u8) error{Forbidden} {
+    return error_text.fail(error.Forbidden, "Read/Write access to namespace '{s}' is forbidden", .{namespace});
 }
 
 fn namespaceListed(c: *DbCtx, alloc: std.mem.Allocator, policy: []const u8, namespace: []const u8) !bool {
@@ -256,8 +263,9 @@ fn getItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debug
 
     var segments: [ds.max_key_segments][]const u8 = undefined;
     const value: std.json.Value = if (key != .null) blk: {
-        const v = c.store.getItem(alloc, ns_z, try requestKey(key, &segments)) catch |err| return requestError(err);
-        break :blk v orelse return error.MissingDbKey;
+        const path = try requestKey(key, &segments);
+        const v = c.store.getItem(alloc, ns_z, path) catch |err| return requestError(err);
+        break :blk v orelse return missingKey(error.MissingDbKey, c, alloc, ns_z, path, key);
     } else blk: {
         if (!try namespaceKnown(c, alloc, namespace)) return error.UnknownDbNamespace;
         break :blk c.store.getNamespace(alloc, ns_z) catch |err| return requestError(err);
@@ -294,7 +302,12 @@ fn postItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_debu
 
     // Moonraker stores no null record; null is a value only inside a record.
     if (value != .null or (try ds.parseKey(path)).len > 1)
-        c.store.insertItem(alloc, ns_z, path, value) catch |err| return requestError(err);
+        c.store.insertItem(alloc, ns_z, path, value) catch |err| {
+            if (err != ds.Error.NotAnObject) return requestError(err);
+            const parsed = try ds.parseKey(path);
+            const parents = parsed.slice();
+            return error_text.fail(err, "Item at key '{s}' in namespace '{s}' is not a dictionary object, cannot insert", .{ try std.mem.join(alloc, ".", parents[0 .. parents.len - 1]), namespace });
+        };
     return buildItemResponse(alloc, namespace, key, value);
 }
 
@@ -308,10 +321,23 @@ fn deleteItem(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator, is_de
     const ns_z = try alloc.dupeSentinel(u8, namespace, 0);
 
     const removed = c.store.deleteItem(alloc, ns_z, path) catch |err| switch (err) {
-        ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return error.NotFound,
+        ds.Error.KeyNotFound, ds.Error.NamespaceNotFound => return missingKey(error.NotFound, c, alloc, ns_z, path, key),
         else => return requestError(err),
     };
     return buildItemResponse(alloc, namespace, key, removed);
+}
+
+/// `err`, naming what is missing as Moonraker does: the record, the first
+/// segment of the key, or the whole key when only a member of the record is.
+fn missingKey(err: anytype, c: *DbCtx, alloc: std.mem.Allocator, namespace: [:0]const u8, path: ds.Key, key: std.json.Value) (@TypeOf(err) || error{OutOfMemory}) {
+    const parsed = ds.parseKey(path) catch return err;
+    const record = parsed.slice()[0..1];
+    const found = c.store.getItem(alloc, namespace, ds.Key{ .segments = record }) catch |failure| switch (failure) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const missing: std.json.Value = if (found == null) .{ .string = record[0] } else key;
+    return error_text.fail(err, "Key '{f}' in namespace '{s}' not found", .{ python_repr.Str{ .value = missing }, namespace });
 }
 
 /// Moonraker answers a malformed key with a 400 `ServerError`
@@ -323,19 +349,23 @@ fn requestError(err: ds.Error) anyerror {
 
 /// Returned segments borrow the request and caller's buffer for the store call.
 fn requestKey(value: std.json.Value, segments: *[ds.max_key_segments][]const u8) !ds.Key {
+    if (value != .string and value != .array)
+        return error_text.fail(error.InvalidParams, "Value for argument 'key' is an invalid type: {s}", .{python_repr.typeName(value)});
+    const invalid = error_text.fail(error.InvalidParams, "Invalid Key Format: '{f}'", .{python_repr.Str{ .value = value }});
     const key: ds.Key = switch (value) {
         .string => |text| .{ .dotted = text },
         .array => |items| blk: {
-            if (items.items.len > segments.len) return error.InvalidParams;
+            if (items.items.len > segments.len) return invalid;
             for (items.items, 0..) |item, index| {
-                if (item != .string) return error.InvalidParams;
+                if (item != .string) return invalid;
                 segments[index] = item.string;
             }
             break :blk .{ .segments = segments[0..items.items.len] };
         },
-        else => return error.InvalidParams,
+        else => unreachable,
     };
-    _ = ds.parseKey(key) catch return error.InvalidParams;
+    _ = ds.parseKey(key) catch return invalid;
+    error_text.clear();
     return key;
 }
 
@@ -351,7 +381,7 @@ pub fn handleTableDebug(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     // spelling must not leak.
     if (isCredentialNamespace(table)) return error.Forbidden;
     const rows = c.store.getTable(alloc, table, ds.max_table_rows) catch |err| switch (err) {
-        error.TableNotFound => return error.NotFound,
+        error.TableNotFound => return error_text.fail(error.NotFound, "Table name '{s}' does not exist", .{table}),
         else => return err,
     };
     var arr: std.json.Array = .init(alloc);
@@ -482,7 +512,7 @@ pub fn handleCompact(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     turn.pass();
-    try printingRefusal(c, alloc, params, "Cannot compact database while printing");
+    try printingRefusal(c, alloc, params, "Cannot compact when Klipper is printing");
     const res = (try c.store.compactDatabase(alloc)) orelse return error.BackendError;
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "previous_size", .{ .integer = res.previous_size });
@@ -543,18 +573,18 @@ fn handlePostBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocator)
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     turn.pass();
-    try printingRefusal(c, alloc, params, "Cannot backup database while printing");
+    try printingRefusal(c, alloc, params, "Cannot backup when Klipper is printing");
     const io = c.io orelse return error.BackendError;
     const dir_path = try backupDir(c, alloc);
     try ensureBackupDir(io, dir_path);
     const filename = (try webreq.optional([]const u8, params, "filename")) orelse try defaultBackupFilename(io, alloc);
-    if (!backupFilenameValid(filename)) return error.InvalidParams;
+    if (!backupFilenameValid(filename)) return error_text.fail(error.InvalidParams, "Invalid name {s}.", .{filename});
     // Refuse to overwrite an existing backup by name: both backends
     // publish by atomic replace, so a repeated name (double-clicked
     // scheduled backup, client retry, fat-fingered `filename`) would
     // silently destroy the only copy of that restore point. A
     // deliberate rotation must name a new file or delete the old one.
-    if (try backupExists(io, alloc, dir_path, filename)) return error.InvalidParams;
+    if (try backupExists(io, alloc, dir_path, filename)) return error_text.fail(error.InvalidParams, "Backup file {s} already exists", .{filename});
     // Moonraker appends source name only in its own listing confusion; we keep
     // filename verbatim so restore/delete address the same path.
     const dest = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
@@ -718,12 +748,12 @@ fn handleDeleteBackup(c: *DbCtx, params: std.json.Value, alloc: std.mem.Allocato
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     const filename = try webreq.required([]const u8, params, "filename");
-    if (!backupFilenameValid(filename)) return error.InvalidParams;
+    if (!backupFilenameValid(filename)) return error_text.fail(error.InvalidParams, "Invalid name {s}.", .{filename});
     const dir_path = try backupDir(c, alloc);
     const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const io = c.io orelse return error.BackendError;
     std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
-        error.FileNotFound => return error.NotFound,
+        error.FileNotFound => return error_text.fail(error.NotFound, "Backup file {s} does not exist", .{filename}),
         else => return error.BackendError,
     };
     // Make the deletion durable so a power loss cannot resurrect the file.
@@ -747,14 +777,15 @@ pub fn handleRestore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.All
     const maint_io = try c.lockMaintenance();
     defer c.unlockMaintenance(maint_io);
     // Keeps the turn: later requests of the connection read what it restores.
-    try printingRefusal(c, alloc, params, "Cannot restore database while printing");
+    try printingRefusal(c, alloc, params, "Cannot restore when Klipper is printing");
     const filename = try webreq.required([]const u8, params, "filename");
-    if (!backupFilenameValid(filename)) return error.InvalidParams;
+    if (!backupFilenameValid(filename)) return error_text.fail(error.InvalidParams, "Invalid name {s}.", .{filename});
     // Refuse before snapshotting: restoring a missing name must not
     // mint a pre-restore snapshot and then fail. The snapshot/undo
     // path is for a restore that runs.
     const dir_path = try backupDir(c, alloc);
-    if (!try backupExists(c.io orelse return error.BackendError, alloc, dir_path, filename)) return error.InvalidParams;
+    if (!try backupExists(c.io orelse return error.BackendError, alloc, dir_path, filename))
+        return error_text.fail(error.InvalidParams, "Restoration File {s} does not exist", .{filename});
     const src = try std.Io.Dir.path.join(alloc, &.{ dir_path, filename });
     const src_z = try alloc.dupeSentinel(u8, src, 0);
     // Undoable restore: snapshot current state first and refuse to
