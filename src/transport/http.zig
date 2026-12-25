@@ -1613,7 +1613,8 @@ fn handleFileServe(
     // in the request arena: large gcode files would otherwise spike RSS by their
     // full size. The streamed body is HTTP-only (serveConnInner); non-streaming
     // consumers of the Response (tests / INTERNAL transport) see an empty body.
-    const resolved = file_manager.resolveRequestPath(fctx, alloc, request_path) catch |err| {
+    const log_file = file_manager.resolveLogFile(fctx, srv.io, alloc, request_path) catch |err| return fileErrResponse(alloc, err);
+    const resolved = if (log_file) |log| log else file_manager.resolveRequestPath(fctx, alloc, request_path) catch |err| {
         return fileErrResponse(alloc, err);
     };
     // Verify the file exists here so the 404 is correct for ALL consumers, not
@@ -2880,6 +2881,28 @@ test "file downloads send exactly the advertised size for a virtual file" {
     const contents = try ts.get(std.testing.allocator, "/server/files/virtual/version");
     defer std.testing.allocator.free(contents);
     try std.testing.expectEqual(@as(usize, 0), contents.len);
+}
+
+test "klippy.log is served without a root and cannot be deleted" {
+    const TestServer = @import("../testutil/server.zig").TestServer;
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(ts.io, .{ .sub_path = "printer.log", .data = "started\n" });
+    const path = try tmp.dir.realPathFileAlloc(ts.io, "printer.log", alloc);
+    defer alloc.free(path);
+    ts.app.core.run(ts.io, file_manager.FileCtx.setKlippyLog, .{ &ts.app.file_ctx, path });
+    const body = try ts.get(alloc, "/server/files/klippy.log");
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("started\n", body);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const creds: HttpCreds = .{ .api_key = &ts.app.auth_ctx.api_key, .remote_ip = "127.0.0.1" };
+    const deleted = try handleParsed(ts.srv, .HTTP, .DELETE, "/server/files/klippy.log", "", creds, arena.allocator());
+    try std.testing.expectEqual(std.http.Status.bad_request, deleted.status);
+    try std.testing.expectEqual(@as(u64, 8), (try tmp.dir.statFile(ts.io, "printer.log", .{})).size);
 }
 
 test "file downloads carry a sandbox CSP" {

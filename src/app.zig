@@ -1843,10 +1843,11 @@ pub const App = struct {
         self.addReadRoot(io, "docs", klipper_path, "docs");
     }
 
-    fn onKlipperPath(ctx: *anyopaque, klipper_path: []const u8) void {
+    fn onKlipperPaths(ctx: *anyopaque, klipper_path: []const u8, log_file: []const u8) void {
         const self: *App = @ptrCast(@alignCast(ctx));
         const io = self.file_ctx.io orelse return;
         self.core.run(io, App.registerKlipperRoots, .{ self, klipper_path });
+        self.core.run(io, file_manager_component.FileCtx.setKlippyLog, .{ &self.file_ctx, log_file });
     }
 
     fn addReadRoot(self: *App, io: std.Io, name: []const u8, parent: []const u8, child: []const u8) void {
@@ -2052,8 +2053,8 @@ pub const App = struct {
         self.file_ctx.setIo(io);
         self.analysis_ctx.io = io;
         self.analysis_ctx.core = self.core;
-        self.klippy_ctx.on_klipper_path = onKlipperPath;
-        self.klippy_ctx.on_klipper_path_ctx = self;
+        self.klippy_ctx.on_klipper_paths = onKlipperPaths;
+        self.klippy_ctx.on_klipper_paths_ctx = self;
         // Wire io into the machine component for /proc & /sys reads.
         self.machine_ctx.core = self.core;
         self.machine_ctx.setIo(io) catch |err|
@@ -3877,7 +3878,8 @@ test "registerKlipperRoots adds config_examples and docs when those directories 
     try std.testing.expect(std.mem.endsWith(u8, app.file_roots[3].path, "/config"));
     try std.testing.expectEqualStrings("docs", app.file_roots[4].name);
     try std.testing.expect(!app.file_roots[3].full_access);
-    App.onKlipperPath(@ptrCast(&app), base);
+    App.onKlipperPaths(@ptrCast(&app), base, "/var/log/klippy.log");
+    try std.testing.expectEqualStrings("/var/log/klippy.log", app.file_ctx.klippy_log.?);
     try std.testing.expectEqual(@as(usize, 5), app.file_roots.len);
     try std.testing.expectEqual(@as(u8, 5), app.info.directory_count);
     try std.testing.expectEqualStrings("config_examples", app.info.directory_names[3]);

@@ -193,6 +193,8 @@ pub const FileCtx = struct {
     job_state: ?*job_state_component.JobStateCtx = null,
     /// Names the last job that printed a file in its metadata.
     history: ?*const HistoryCtx = null,
+    /// Klipper's log file, owned by `gpa`. Guarded by Core.
+    klippy_log: ?[]const u8 = null,
     /// Klippy readiness for the loaded-file lock. Borrowed; set by the App.
     server_info: ?*ServerInfo = null,
     queue_gcode_uploads: bool = false,
@@ -346,6 +348,8 @@ pub const FileCtx = struct {
 
     pub fn deinit(self: *FileCtx) void {
         self.stopObserver();
+        if (self.klippy_log) |path| self.gpa.free(path);
+        self.klippy_log = null;
         if (self.excludes_owned) {
             confighelper.freeLines(self.gpa, self.excludes);
             self.excludes = &.{};
@@ -360,6 +364,16 @@ pub const FileCtx = struct {
         self.mkdir_replays.deinit(self.gpa);
         self.move_replays.deinit(self.gpa);
         self.copy_replays.deinit(self.gpa);
+    }
+
+    /// Record the log file that Klipper reports. A path that is not absolute
+    /// keeps the previous one. Call under Core.
+    pub fn setKlippyLog(self: *FileCtx, path: []const u8) void {
+        if (!std.Io.Dir.path.isAbsolute(path)) return;
+        const owned = self.gpa.dupe(u8, path) catch |err|
+            return std.log.warn("Klipper log path not recorded: {s}", .{@errorName(err)});
+        if (self.klippy_log) |old| self.gpa.free(old);
+        self.klippy_log = owned;
     }
 
     fn lockMeta(self: *FileCtx) void {
@@ -1148,6 +1162,34 @@ pub fn resolveRequestPath(
         try std.Io.Dir.path.join(alloc, &.{ root.path, rel });
 
     return .{ .root = root, .rel = rel, .abs = abs };
+}
+
+/// The two logs Moonraker serves without a root, or null for any other path:
+/// `klippy.log` is the file Klipper reports, `moonraker.log` the file that
+/// receives this process's log lines. A log that goes elsewhere, such as the
+/// journal, fails when the result is opened. Takes Core.
+pub fn resolveLogFile(ctx: *FileCtx, io: std.Io, alloc: std.mem.Allocator, request_path: []const u8) !?Resolved {
+    if (std.mem.eql(u8, request_path, "moonraker.log")) return try resolveFile(io, alloc, "/proc/self/fd/2");
+    if (!std.mem.eql(u8, request_path, "klippy.log")) return null;
+    const path = blk: {
+        if (ctx.bus) |bus| bus.core.lock(io);
+        defer if (ctx.bus) |bus| bus.core.unlock(io);
+        break :blk try alloc.dupe(u8, ctx.klippy_log orelse "/tmp/klippy.log");
+    };
+    return try resolveFile(io, alloc, path);
+}
+
+/// The file behind `path`, links followed, as the only entry used of its
+/// read-only directory. The result is allocated in `alloc`, an arena.
+fn resolveFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8) !Resolved {
+    var buf: [Dir.max_path_bytes]u8 = undefined;
+    const real = buf[0 .. Dir.cwd().realPathFile(io, path, &buf) catch |err| return accessError(err)];
+    const abs = try alloc.dupe(u8, real);
+    return .{
+        .root = .{ .name = "logs", .path = std.Io.Dir.path.dirname(abs) orelse "/", .full_access = false },
+        .rel = std.Io.Dir.path.basename(abs),
+        .abs = abs,
+    };
 }
 
 // --- stat helpers ---
@@ -4810,6 +4852,50 @@ test "handleZip creates a readable archive with selected root paths" {
     try entry.extractTo(&reader, &output);
     try testing.expectEqualStrings("G1 X0\n", output.buffered());
     try testing.expectEqual(null, try iter.next());
+}
+
+test "resolveLogFile finds Klipper's log through a link and nothing else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "printer.log", .data = "started\n" });
+    try tmp.dir.symLink(io, "printer.log", "klippy.log", .{});
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var ctx: FileCtx = .{ .gpa = testing.allocator, .roots = &.{}, .bus = null };
+    defer ctx.deinit();
+    ctx.setKlippyLog(try std.Io.Dir.path.join(a, &.{ base, "missing.log" }));
+    try testing.expectError(error.NotFound, resolveLogFile(&ctx, io, a, "klippy.log"));
+    ctx.setKlippyLog(try std.Io.Dir.path.join(a, &.{ base, "klippy.log" }));
+    // Klipper without a log file reports null.
+    ctx.setKlippyLog("");
+    const log = (try resolveLogFile(&ctx, io, a, "klippy.log")).?;
+    try testing.expectEqualStrings("printer.log", log.rel);
+    try testing.expect(!log.root.full_access);
+    const file = try log.openFile(io, a);
+    defer file.close(io);
+    try testing.expect(try resolveLogFile(&ctx, io, a, "gcodes/klippy.log") == null);
+    // The form in which this process's own log is found.
+    const own = try resolveFile(io, a, try a.print("/proc/self/fd/{d}", .{file.handle}));
+    try testing.expectEqualStrings(log.abs, own.abs);
+}
+
+test "fuzz resolveLogFile serves only its two names" {
+    try testing.fuzz({}, struct {
+        fn run(_: void, smith: *testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var buf: [16]u8 = undefined;
+            const name = buf[0..smith.valueRangeAtMost(u8, 0, buf.len)];
+            smith.bytes(name);
+            if (std.mem.eql(u8, name, "klippy.log") or std.mem.eql(u8, name, "moonraker.log")) return;
+            var ctx: FileCtx = .{ .gpa = testing.allocator, .roots = &.{}, .bus = null };
+            defer ctx.deinit();
+            try testing.expect(try resolveLogFile(&ctx, testing.io, arena.allocator(), name) == null);
+        }
+    }.run, .{});
 }
 
 test "a listing does not enter excluded directories, also through a link" {

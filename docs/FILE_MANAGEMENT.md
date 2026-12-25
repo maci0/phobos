@@ -60,6 +60,15 @@ files, matching the pinned Moonraker version. Excluded paths and `.git` are
 omitted; canonical file aliases deduplicate. Escaping links are rejected for
 explicit selections and omitted while listing a selected directory.
 
+Two logs are served without a root, as in Moonraker. `/server/files/klippy.log` is
+the log file Klipper reports, `/tmp/klippy.log` until it has reported one.
+`/server/files/moonraker.log` is the file that receives phobos's own output; it is
+404 when the output goes to the journal. Neither can be deleted there. Downloads
+name the type of images, text, CSS, JSON, video and ZIP files; HTML and JavaScript
+stay `application/octet-stream`.
+
+A listing does not enter excluded directories.
+
 Listings, metadata parsing, copies and archives run outside Core. Moves, copies
 and archives run one at a time. A move between filesystems copies first and then
 deletes the source. When the copy fails it is discarded; once it is complete it

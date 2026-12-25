@@ -405,10 +405,11 @@ pub const KlippyCtx = struct {
     /// Optional handler for remote methods other than status and gcode.
     remote_handler: ?RemoteHandler = null,
     remote_handler_ctx: ?*anyopaque = null,
-    /// Called with Klippy's `klipper_path` while the info JSON is still alive.
+    /// Called with Klippy's `klipper_path` and `log_file` ("" when absent)
+    /// while the info JSON is still alive.
     /// The slice is borrowed; the handler must copy it before returning.
-    on_klipper_path: ?*const fn (*anyopaque, []const u8) void = null,
-    on_klipper_path_ctx: ?*anyopaque = null,
+    on_klipper_paths: ?*const fn (*anyopaque, klipper_path: []const u8, log_file: []const u8) void = null,
+    on_klipper_paths_ctx: ?*anyopaque = null,
     event_ctx: ?*anyopaque = null,
     /// Called with a status before Core is taken to process it, for file reads
     /// that the callbacks below must not do. The status is borrowed.
@@ -732,7 +733,7 @@ pub const KlippyCtx = struct {
             if (parseKlippyResult(arena.allocator(), payload)) |result| {
                 if (parseKlippyState(result)) |state| {
                     params = "{}";
-                    self.reportKlipperPath(result);
+                    self.reportKlipperPaths(result);
                     _ = self.bus.core.run(io, setState, .{ self, state });
                     if (state != .startup) return;
                 }
@@ -745,12 +746,15 @@ pub const KlippyCtx = struct {
         }
     }
 
-    fn reportKlipperPath(self: *KlippyCtx, result: std.json.Value) void {
+    fn reportKlipperPaths(self: *KlippyCtx, result: std.json.Value) void {
         if (result != .object) return;
-        const kp = result.object.get("klipper_path") orelse return;
-        if (kp != .string or kp.string.len == 0) return;
-        const cb = self.on_klipper_path orelse return;
-        cb(self.on_klipper_path_ctx orelse return, kp.string);
+        const cb = self.on_klipper_paths orelse return;
+        var paths: [2][]const u8 = undefined;
+        for (&paths, [_][]const u8{ "klipper_path", "log_file" }) |*path, name| {
+            const value = result.object.get(name) orelse .null;
+            path.* = if (value == .string) value.string else "";
+        }
+        cb(self.on_klipper_paths_ctx orelse return, paths[0], paths[1]);
     }
 
     /// Send `method` and read until its response, dispatching frames in
