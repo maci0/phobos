@@ -1,40 +1,12 @@
-//! Printer (`printer.*`) endpoints that Moonraker proxies to Klippy over the
-//! unix-domain socket.
+//! Printer (`printer.*`) endpoints proxied to Klippy over UDS:
+//!   POST /printer/print/{start,pause,resume,cancel} → printer.print.*
+//!   POST /printer/{restart,firmware_restart,emergency_stop} → printer.*
 //!
-//!   POST /printer/print/start       → printer.print.start   (param: filename)
-//!   POST /printer/print/pause       → printer.print.pause
-//!   POST /printer/print/resume      → printer.print.resume
-//!   POST /printer/print/cancel      → printer.print.cancel
-//!   POST /printer/restart           → printer.restart
-//!   POST /printer/firmware_restart  → printer.firmware_restart
-//!   POST /printer/emergency_stop   → printer.emergency_stop
-//!
-//! In real Moonraker these endpoints are registered by `klippy_apis.py`
-//! (see components/klippy_apis.py:56-71) and ultimately funnel a gcode/restart
-//! request through `KlippyConnection.request`. That method begins with:
-//!
-//!     if not self.is_connected():
-//!         raise ServerError("Klippy Host not connected", 503)
-//!
-//! (vendor/moonraker/moonraker/components/klippy_connection.py:605-607).
-//!
-//! Phobos has a real Klippy connection (klippy_connection.zig). Rather than
-//! dynamically registering these only when Klippy connects (as Moonraker does
-//! via `_request_endpoints`), phobos registers them STATICALLY so they always
-//! appear in the API surface; each handler proxies the request to Klippy when
-//! connected, and returns Moonraker's exact disconnected error (a 503
-//! `ServerError` "Klippy Host not connected") only when Klippy is absent or
-//! disconnected.
-//!
-//! Disconnected-error surfacing:
-//!   * HTTP   → status 503, body {"error":{"code":503,"message":"Klippy Host not connected"}}
-//!     (AuthorizedRequestHandler.write_error: {"code": status, "message": reason}).
-//!   * JSON-RPC → {"error":{"code":503,"message":"Klippy Host not connected"}}
-//!     (JsonRPC.execute_method maps ServerError.status_code verbatim unless it is
-//!     404 → -32601 or 401 → -32602; 503 stays 503, common.py:846-852).
-//!
-//! When Klippy is down the handlers return `error.KlippyDisconnected`, which the
-//! transports map to the 503 shape above (see transport/http.zig / jsonrpc.zig).
+//! Registered statically (unlike Moonraker's dynamic registration in
+//! `klippy_apis.py:56-71`) so they always appear in the API surface. When
+//! Klippy is disconnected, handlers return `error.KlippyDisconnected`, mapped
+//! by transports to Moonraker's 503 `{"error":{"code":503,"message":"Klippy Host not connected"}}`
+//! (`klippy_connection.py:605-607`, `common.py:846-852`).
 
 const std = @import("std");
 const registry = @import("../server/registry.zig");

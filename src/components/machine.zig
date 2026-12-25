@@ -1,42 +1,18 @@
-//! machine.* core API component: Moonraker-compatible machine management.
-//!
-//! Mirrors the endpoints registered in
-//! `vendor/moonraker/moonraker/components/machine.py` and the `machine.proc_stats`
-//! endpoint from `vendor/moonraker/moonraker/components/proc_stats.py`:
-//!
+//! machine.* component (mirrors `machine.py` + `proc_stats.py`):
 //!   GET  /machine/system_info        → machine.system_info
 //!   GET  /machine/proc_stats         → machine.proc_stats
-//!   POST /machine/reboot             → machine.reboot
-//!   POST /machine/shutdown           → machine.shutdown
-//!   POST /machine/services/restart   → machine.services.restart
-//!   POST /machine/services/stop      → machine.services.stop
-//!   POST /machine/services/start     → machine.services.start
+//!   POST /machine/reboot             → machine.reboot        (deliberate no-op)
+//!   POST /machine/shutdown           → machine.shutdown      (deliberate no-op)
+//!   POST /machine/services/{restart,stop,start} → machine.services.*
 //!   GET  /machine/sudo/info          → machine.sudo.info
 //!   POST /machine/sudo/password      → machine.sudo.password
-//!   GET  /machine/peripherals/usb    → machine.peripherals.usb
-//!   GET  /machine/peripherals/serial → machine.peripherals.serial
-//!   GET  /machine/peripherals/video  → machine.peripherals.video
-//!   GET  /machine/peripherals/canbus → machine.peripherals.canbus
+//!   GET  /machine/peripherals/{usb,serial,video,canbus} → machine.peripherals.*
 //!
-//! Reboot/shutdown are DELIBERATE NO-OPs: they return Moonraker's "ok" shape
-//! but never touch the host. AGENT: do not implement them, not behind a flag
-//! and not as a provider. `systemctl reboot` rebooted the dev host. See
-//! handleReboot/handleShutdown.
-//! Service actions (start/stop/restart) run real `systemctl` commands when io is
-//! wired; they fall back to optimistic in-memory state in unit tests (io == null).
-//!
-//! REAL DATA WHERE READABLE. system_info and proc_stats read the live Linux
-//! /proc and /sys trees (cpuinfo, meminfo, os-release, /proc/stat,
-//! /proc/net/dev, thermal zones). Every parser is split into a pure function
-//! that takes the file *contents* as a slice (so it can be fuzzed with
-//! malformed/truncated input without touching the real filesystem) plus a thin
-//! wrapper that reads the file and feeds the parser. Parsers never crash on
-//! garbage; they return the zeroed/empty default shape instead.
-//!
-//! Fields that require systemd / dbus / a Raspberry Pi mailbox (service_state,
-//! virtualization details, throttled_state, canbus enumeration) get faithful
-//! empty/default values matching what Moonraker reports when those subsystems
-//! are unavailable. The SHAPE of every response matches upstream exactly.
+//! Reboot/shutdown MUST stay no-ops returning Moonraker's `"ok"` shape (never
+//! invoke `systemctl reboot`/poweroff even behind a flag). Service actions run
+//! real `systemctl` when `io` is wired (in-memory state when `io == null`).
+//! `/proc`/`/sys` parsers are pure slice functions (fuzzable, zero/default on
+//! garbage); unavailable systemd/dbus/RPi fields return Moonraker defaults.
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
@@ -2132,7 +2108,8 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
         .pgid = if (group_capable) 0 else null,
     }) catch |err| return if (err == error.Canceled) error.Canceled else null;
     const pid = child.id.?;
-    defer process.killGroup(io, &child, pid);
+    var group_killed = false;
+    defer if (!group_killed) process.killGroup(io, &child, pid);
 
     // Write the password + newline to stdin, then close it so the command reads EOF.
     // A failed write/flush usually means the child already exited (e.g. it
@@ -2164,7 +2141,10 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
     var outcomes: [2]Outcome = undefined;
     var select: std.Io.Select(Outcome) = .init(io, &outcomes);
     defer select.cancelDiscard();
-    errdefer process.killGroup(io, &child, pid); // a canceled drain waits for EOF
+    errdefer if (!group_killed) {
+        group_killed = true;
+        process.killGroup(io, &child, pid); // a canceled drain waits for EOF
+    };
     select.concurrent(.expired, std.Io.sleep, .{ io, .fromSeconds(@intFromFloat(cmd_timeout_s)), .awake }) catch return null;
     const sout = child.stdout.?;
     child.stdout = null;
@@ -2178,6 +2158,7 @@ fn runPasswordCheck(io: std.Io, argv: []const []const u8, password: []const u8) 
             // Deadline elapsed (or the sleep itself was cancelled): either
             // way the check is undetermined, never a verdict. Kill from here
             // so the drain task unblocks on EOF instead of outliving us.
+            group_killed = true;
             process.killGroup(io, &child, pid);
             return null;
         },

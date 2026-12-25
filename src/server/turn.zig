@@ -14,8 +14,11 @@ pub const Turn = struct {
     /// False when the request must end once it is sent to Klippy.
     awaits_reply: bool = true,
     /// The connection's latest change to files that had to wait for other
-    /// changes, as its ticket. Used only while the request holds the turn.
+    /// changes, as its `Changes.done` target. Used only while holding the turn.
     waiting_change: ?*u64 = null,
+    /// File listings/reads running off Core on this connection. Guarded by
+    /// `FileCtx.changes.mutex`.
+    active_reads: ?*usize = null,
 };
 
 /// Null outside a WebSocket request.

@@ -1,29 +1,12 @@
-//! server.gcode_store + server.temperature_store API components.
+//! server.gcode_store + server.temperature_store (mirrors `data_store.py`):
+//!   GET /server/gcode_store       (param: `count`, default cap 1000)
+//!     → `{"gcode_store": [{"message", "time", "type": "response"|"command"}]}`
+//!   GET /server/temperature_store (param: `include_monitors`, default false, cap 1200/sensor)
+//!     → `{"<sensor>": {"temperatures": [...], "targets": [...], ...}}`
 //!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/data_store.py` (DataStore):
-//!
-//!   GET /server/gcode_store       → server.gcode_store
-//!   GET /server/temperature_store → server.temperature_store
-//!
-//! GCode Store:
-//!   Bounded ring-buffer of recent gcode responses / commands.
-//!   Entries: {message: str, time: float, type: "response"|"command"}
-//!   GET param: count (int, optional) — limit to last N entries
-//!   Response: {"gcode_store": [...]}
-//!   Default capacity: 1000 (matches data_store.py gcode_store_size default)
-//!
-//! Temperature Store:
-//!   Per-sensor ring-buffer of temperature/target/power/speed readings, one
-//!   sample of the cached Klippy readings per second. Status updates replace
-//!   readings without adding samples. Empty until Klippy sends temperatures.
-//!   No timer runs: the samples due since the last update are added when a
-//!   reading changes or the store is read. If the process was stopped for N
-//!   seconds that adds N samples, where Moonraker's timer adds one.
-//!   GET param: include_monitors (bool, false) — include temperature monitors
-//!   Response: {"<sensor_name>": {"temperatures": [...], "targets": [...], ...}}
-//!   (field names are pluralised: "temperature" → "temperatures", etc.)
-//!   Default capacity: 1200 (matches data_store.py temperature_store_size default)
+//! Temperature store has no timer: updates and reads append all 1 s samples due
+//! since the previous call (empty until Klippy sends readings; pause of N s adds
+//! N samples vs Moonraker's 1).
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");

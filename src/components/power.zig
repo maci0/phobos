@@ -1,36 +1,19 @@
-//! machine.device_power.* API component: Moonraker-compatible power device control.
-//!
-//! Mirrors the endpoints registered in
-//! `vendor/moonraker/moonraker/components/power.py`:
-//!
+//! machine.device_power.* component (mirrors `power.py`):
 //!   GET  /machine/device_power/devices → machine.device_power.devices
-//!   GET  /machine/device_power/status  → machine.device_power.status  (batch)
-//!   POST /machine/device_power/on      → machine.device_power.on      (batch)
-//!   POST /machine/device_power/off     → machine.device_power.off     (batch)
-//!   GET  /machine/device_power/device  → machine.device_power.get_device (single)
-//!   POST /machine/device_power/device  → machine.device_power.post_device (single)
+//!   GET  /machine/device_power/status  → machine.device_power.status (batch)
+//!   POST /machine/device_power/{on,off}→ machine.device_power.{on,off} (batch)
+//!   GET/POST /machine/device_power/device → machine.device_power.{get,post}_device
 //!
-//! Configured devices use GPIO, explicit HTTP URLs or a native adapter.
-//! Formerly simulated adapters require enable_native_driver before any I/O.
+//! Backends: GPIO, explicit HTTP URLs, or native adapters (formerly simulated
+//! types require `enable_native_driver`). Missing devices return
+//! `"No valid device named <x>"`.
 //!
-//! CORE LOCK. Handlers run under Core; device I/O releases it for the round
-//! trip and re-resolves the device by name afterwards. Each request is bounded
-//! by `http_timeout`. Requests to one device are serialized by `Device.busy`,
-//! so an unreachable device never delays another.
-//!
-//! STARTUP. GPIO lines are driven before the timer worker starts. The worker
-//! reads the state of network devices, retrying until they answer, and then
-//! applies `initial_state`. It runs each device's scheduled work as its own
-//! task, at most `max_running` at once: a device that does not answer cannot
-//! lengthen a GPIO `timer` pulse.
-//!
-//! DEVICES FROM CONFIG. Without `[power <name>]` config sections (the spine
-//! carries none), the devices map is empty and the list endpoint returns [].
-//! Device-specific requests return a device-not-found error matching Moonraker's
-//! `"No valid device named <x>"` message.
-//!
-//! NOTIFICATIONS. State changes emit `notify_power_changed` with the per-device
-//! info payload via `bus.emitLocked`: handlers run under the held Core lock.
+//! Concurrency: handlers release Core during device I/O (bounded by
+//! `http_timeout`) and re-resolve by name afterward. `Device.busy` serializes
+//! per device. Startup drives GPIO before starting the timer worker, which
+//! polls network devices until reachable before applying `initial_state` and
+//! runs scheduled work per device (capped at `max_running`). State changes emit
+//! `notify_power_changed` via `bus.emitLocked`.
 
 const native = @import("power_driver.zig");
 const std = @import("std");

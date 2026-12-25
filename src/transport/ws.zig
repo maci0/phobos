@@ -1,27 +1,14 @@
-//! WebSocket transport.
+//! WebSocket transport (handed off by `transport/http` on upgrade).
+//! Registers each socket in `Connections` with monotonic `u64` id. Reads masked
+//! text JSON-RPC frames; requests start in order and overlap while waiting
+//! (replies may reorder; see `Requests`).
 //!
-//! On an HTTP upgrade (`transport/http` serveConn detects it and hands off
-//! here), a per-connection record is allocated in the shared `Connections`
-//! registry with a monotonic `u64` id (Moonraker's `sc.uid`). The connection
-//! then loops reading masked client text frames, each a JSON-RPC request.
-//! Requests start in the order received and overlap while they wait, so replies
-//! may arrive in another order (see `Requests`).
-//!
-//! Authentication follows Moonraker's `WebSocket.prepare`: the upgrade request
-//! runs the HTTP auth chain. A failure does not refuse the socket; it marks
-//! the connection `need_auth`, so methods with `auth_required` answer -32602
-//! "Unauthorized" until `server.connection.identify` supplies a valid
-//! `access_token` or `api_key`, or `access.login` succeeds.
-//!
-//! Convergence: ordinary methods (e.g. `server.info`) go through the SAME
-//! `Dispatcher` the HTTP transport uses, executed under the serialized `Core`,
-//! so a request yields byte-identical results on either transport. Methods that
-//! need the *live* connection are handled here first, bound to the in-scope
-//! `*Connection`: `server.connection.identify`, `server.websocket.id`,
-//! `printer.objects.subscribe` and `access.login`.
-//!
-//! Native WebSocket framing uses a lazily grown input buffer capped at 10 MiB.
-//! The original small buffer is restored after a large message is consumed.
+//! Auth mirrors `WebSocket.prepare`: upgrade runs HTTP auth; failure marks
+//! `need_auth` (auth-required methods return -32602 until `server.connection.identify`
+//! or `access.login`). Connection-bound methods (`server.connection.identify`,
+//! `server.websocket.id`, `printer.objects.subscribe`, `access.login`) run here;
+//! others use the shared `Dispatcher` under `Core`. Input buffer grows lazily
+//! up to 10 MiB and shrinks back after large messages.
 
 const std = @import("std");
 const Io = std.Io;
@@ -101,6 +88,8 @@ const DispatchOptions = struct {
     stop: ?StopReply = null,
     /// Answer every request with an error instead of running it.
     refuse: bool = false,
+    /// Set to the connection's `sub_gen` when a subscribe request actually ran.
+    sub_gen: ?*?u64 = null,
 };
 
 fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, alloc: std.mem.Allocator, options: DispatchOptions) error{OutOfMemory}![]u8 {
@@ -116,13 +105,14 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     // The dispatcher refuses over-deep input before any id is echoed.
     if (jv.exceedsDepth(root, jv.max_value_depth)) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
     if (root == .array) {
+        if (root.array.items.len == 0) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
         var out: Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         for (root.array.items, 0..) |item, i| {
             const response = if (options.stop != null and options.stop.?.index == i)
                 try alloc.dupe(u8, options.stop.?.reply)
             else if (item == .object)
-                try dispatchParsedRoot(srv, conn, item, alloc, .{ .refuse = options.refuse })
+                try dispatchParsedRoot(srv, conn, item, alloc, .{ .refuse = options.refuse, .sub_gen = options.sub_gen })
             else
                 try jv.errorResponse(alloc, .null, -32600, "Invalid Request");
             defer alloc.free(response);
@@ -168,7 +158,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     else if (std.mem.eql(u8, method, login_method))
         handleLogin(srv, conn, caller, params, alloc)
     else
-        handleObjectsSubscribe(srv, conn, params, alloc)) catch |err| {
+        handleObjectsSubscribe(srv, conn, params, options.sub_gen, alloc)) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const reply = try jsonrpc.errorReply(err, params, alloc);
         return jv.errorResponse(alloc, id, reply.rpc_code, reply.message);
@@ -192,9 +182,11 @@ fn subscribes(root: std.json.Value) bool {
 /// Service a connection-scoped `printer.objects.subscribe`: register the
 /// requested objects on `conn` (fan-out gating), add them to Klippy's aggregate
 /// subscription + resubscribe with the template, and return the live status.
-fn handleObjectsSubscribe(srv: *WsServer, conn: *Connection, params: std.json.Value, alloc: std.mem.Allocator) !std.json.Value {
+fn handleObjectsSubscribe(srv: *WsServer, conn: *Connection, params: std.json.Value, sub_gen: ?*?u64, alloc: std.mem.Allocator) !std.json.Value {
     const objects = params.object.get("objects") orelse std.json.Value{ .object = .empty };
-    return srv.klippy.?.subscribe(params, conn, objects, alloc);
+    const result = try srv.klippy.?.subscribe(params, conn, objects, alloc);
+    if (sub_gen) |slot| slot.* = srv.conns.subscribeGen(srv.io, conn);
+    return result;
 }
 
 /// Moonraker `_handle_identify` with `BaseRemoteConnection.authenticate`: an
@@ -216,35 +208,57 @@ fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, all
     defer alloc.free(requested_type);
     if (conn.identified and std.mem.eql(u8, conn.client.type, "agent") != std.mem.eql(u8, requested_type, "agent"))
         return error.AgentDuplicate;
+    var pending_user: ?[]const u8 = null;
     if (srv.auth) |auth| {
         const token = params.object.get("access_token");
         const api_key = params.object.get("api_key");
         if (token) |t| {
             if (t != .string) return error.Unauthorized;
-            const user = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, t.string, null) orelse return error.Unauthorized;
-            try srv.conns.setUser(srv.io, conn, user);
+            pending_user = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, t.string, null) orelse return error.Unauthorized;
         } else if (api_key != null and (conn.user == null or conn.need_auth.load(.acquire))) {
             if (api_key.? != .string) return error.Unauthorized;
             _ = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, null, api_key.?.string) orelse return error.Unauthorized;
-            try srv.conns.setUser(srv.io, conn, authz.api_user);
+            pending_user = authz.api_user;
         } else if (conn.need_auth.load(.acquire)) return error.Unauthorized;
     }
     // Full Unicode lower (Moonraker `type.lower()`): an "agent" spelled
     // with folds Python accepts (e.g. dotless ı) must not split identity.
     const client_type = requested_type;
     if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| {
-        _ = try webreq.required([]const u8, params, "client_name");
+        const name = try webreq.required([]const u8, params, "client_name");
         _ = try webreq.required([]const u8, params, "version");
         _ = try webreq.required([]const u8, params, "url");
-        if (extensions.agents.contains(getStr(params, "client_name"))) return error.AgentDuplicate;
+        if (name.len == 0 or name.len > @import("../components/extensions.zig").max_agent_name_len) return error.InvalidParams;
+        if (extensions.agents.contains(name)) return error.AgentDuplicate;
+        for (extensions.agents.values()) |owner| if (owner == conn.id) return error.AgentDuplicate;
+        if (extensions.agents.count() >= @import("../components/extensions.zig").max_agents) return error.AgentCapacity;
     };
+    const is_agent = std.mem.eql(u8, client_type, "agent") and srv.extensions != null;
+    const prev_identified = conn.identified;
+    const prev_user = if (pending_user != null) if (conn.user) |u| try alloc.dupe(u8, u) else null else null;
+    defer if (prev_user) |u| alloc.free(u);
+    const prev_need_auth = conn.need_auth.load(.acquire);
+    const prev_client = if (is_agent) try srv.conns.snapshotClient(srv.io, alloc, conn) else null;
+    defer if (prev_client) |c| {
+        alloc.free(c.name);
+        alloc.free(c.version);
+        alloc.free(c.type);
+        alloc.free(c.url);
+    };
+    if (pending_user) |user| try srv.conns.setUser(srv.io, conn, user);
+    errdefer if (pending_user != null) srv.conns.restoreUser(srv.io, conn, prev_user, prev_need_auth);
     try srv.conns.identify(srv.io, conn, .{
         .name = getStr(params, "client_name"),
         .version = getStr(params, "version"),
         .type = client_type,
         .url = getStr(params, "url"),
     });
-    if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| try extensions.registerAgent(conn, alloc);
+    if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| {
+        extensions.registerAgent(conn, alloc) catch |err| {
+            srv.conns.restoreClient(srv.io, conn, prev_identified, prev_client.?);
+            return err;
+        };
+    };
     return idResult(alloc, "connection_id", conn.id);
 }
 
@@ -460,8 +474,9 @@ const Requests = struct {
     turn_held: bool = false,
     tasks: usize = 0,
     stops: usize = 0,
-    /// For `turn.Turn`, guarded by the turn.
+    /// For `turn.Turn`, guarded by the turn and `FileCtx.changes.mutex`.
     waiting_change: u64 = 0,
+    active_reads: usize = 0,
     canceled: bool = false,
     /// Set when the last task ends.
     idle: Io.Event = .unset,
@@ -497,8 +512,9 @@ const Requests = struct {
     /// Dispatch `message`, or refuse it, and send the reply.
     fn answer(self: *Requests, message: *Message, refuse: bool, delivery: Outbox.Delivery) void {
         defer message.destroy();
-        respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{ .stop = message.stop, .refuse = refuse }), delivery);
-        if (!refuse and subscribes(message.root)) self.srv.conns.releaseUpdates(self.srv.io, self.conn);
+        var sub_gen: ?u64 = null;
+        respond(self.srv, self.conn, dispatchParsedRoot(self.srv, self.conn, message.root, message.arena.allocator(), .{ .stop = message.stop, .refuse = refuse, .sub_gen = &sub_gen }), delivery);
+        if (!refuse) if (sub_gen) |gen| self.srv.conns.releaseUpdatesFor(self.srv.io, self.conn, gen);
     }
 
     fn startStop(self: *Requests, message: *Message) void {
@@ -632,7 +648,7 @@ const Requests = struct {
     };
 
     fn runTask(self: *Requests, first: *Message) void {
-        var task: Task = .{ .turn = .{ .pass = Task.passTurn, .waiting_change = &self.waiting_change }, .requests = self, .size = first.size };
+        var task: Task = .{ .turn = .{ .pass = Task.passTurn, .waiting_change = &self.waiting_change, .active_reads = &self.active_reads }, .requests = self, .size = first.size };
         turn.current = &task.turn;
         defer turn.current = null;
         var message: ?*Message = first;
@@ -879,6 +895,10 @@ test "WS batches retain connection-bound methods and notification semantics" {
     try std.testing.expectEqual(conn.id, @as(u64, @intCast(result.array.items[1].object.get("result").?.object.get("websocket_id").?.integer)));
     try std.testing.expectEqual(@as(i64, -32600), result.array.items[2].object.get("error").?.object.get("code").?.integer);
     try std.testing.expect(result.array.items[3].object.get("result") != null);
+    // An empty batch array must return a JSON-RPC Invalid Request (-32600).
+    const empty_batch = try dispatchMessage(&f.srv, conn, "[]", a);
+    const empty_val = try std.json.parseFromSliceLeaky(std.json.Value, a, empty_batch, .{});
+    try std.testing.expectEqual(@as(i64, -32600), empty_val.object.get("error").?.object.get("code").?.integer);
 }
 
 test "revoked callers expose no authenticated user to auth-free handlers" {

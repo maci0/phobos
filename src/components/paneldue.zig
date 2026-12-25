@@ -531,7 +531,7 @@ pub const PanelDue = struct {
         if (self.fan_speed) |speed| try response.put(a, "fanPercent", try floats(a, &.{speed * 100}, 1));
         if (self.extruder_count > 0 and self.extruder.len > 0) {
             const name = self.extruder.slice();
-            const tool: i64 = if (std.mem.eql(u8, name, "extruder")) 0 else std.fmt.parseInt(i64, name[name.len - 1 ..], 10) catch 0;
+            const tool: i64 = if (std.mem.eql(u8, name, "extruder")) 0 else if (isExtruderName(name)) std.fmt.parseInt(i64, name["extruder".len..], 10) catch 0 else 0;
             try response.put(a, "tool", .{ .integer = tool });
         }
         if (self.heater_count > 0) {
@@ -543,7 +543,7 @@ pub const PanelDue = struct {
             for (self.heaters[0..self.heater_count]) |*heater| {
                 try temps.append(.{ .float = rounded(heater.temperature, 1) });
                 try active.append(.{ .float = rounded(heater.target, 1) });
-                const is_extruder = std.mem.startsWith(u8, heater.name.slice(), "extruder");
+                const is_extruder = isExtruderName(heater.name.slice());
                 const stat: i64 = if (heater.target == 0) 0 else if (!is_extruder or std.mem.eql(u8, heater.name.slice(), self.extruder.slice())) 2 else 1;
                 try hstat.append(.{ .integer = stat });
                 if (is_extruder) {
@@ -762,7 +762,7 @@ pub const PanelDue = struct {
             var it = config.object.iterator();
             while (it.next()) |entry| {
                 const name = entry.key_ptr.*;
-                const extruder = std.mem.startsWith(u8, name, "extruder");
+                const extruder = isExtruderName(name);
                 if (!extruder and !std.mem.eql(u8, name, "heater_bed")) continue;
                 if (self.heater_count == max_heaters or name.len > 128) return error.TooManyObjects;
                 self.heaters[self.heater_count] = .{};
@@ -885,11 +885,21 @@ pub const PanelDue = struct {
     }
 };
 
+fn isExtruderName(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "extruder")) return true;
+    if (!std.mem.startsWith(u8, name, "extruder")) return false;
+    const suffix = name["extruder".len..];
+    if (suffix.len == 0) return false;
+    for (suffix) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
 fn cleanFilename(a: Allocator, raw: []const u8) ![]const u8 {
-    var name = std.mem.trim(u8, raw, " \"\t\n");
+    var name = std.mem.trim(u8, raw, " \"\t\r\n");
     if (std.mem.startsWith(u8, name, "0:/")) name = name[3..];
     if (std.mem.startsWith(u8, name, "gcodes/")) name = name[7..] else if (std.mem.startsWith(u8, name, "/gcodes/")) name = name[8..];
     if (name.len == 0) return error.InvalidParams;
+    for (name) |byte| if (byte < 32 or byte == 127) return error.InvalidParams;
     return if (name[0] == '/') name else try a.print("/{s}", .{name});
 }
 
@@ -1909,4 +1919,17 @@ test "PanelDue ctime uses local offsets and daylight saving with English date fi
     var buffer: [1]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), phobos_local_ctime(0, &buffer, buffer.len));
     try testing.expectError(error.InvalidTime, ctime(testing.allocator, std.math.nan(f64)));
+}
+
+test "isExtruderName and cleanFilename reject lookalikes and control bytes" {
+    try testing.expect(isExtruderName("extruder"));
+    try testing.expect(isExtruderName("extruder0"));
+    try testing.expect(isExtruderName("extruder10"));
+    try testing.expect(!isExtruderName("extruder_stepper my_step"));
+    try testing.expect(!isExtruderName("extruder1a"));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("/a/b.gcode", try cleanFilename(arena.allocator(), "0:/gcodes/a/b.gcode"));
+    try testing.expectError(error.InvalidParams, cleanFilename(arena.allocator(), "a\rb.gcode"));
+    try testing.expectError(error.InvalidParams, cleanFilename(arena.allocator(), "a\x7fb.gcode"));
 }

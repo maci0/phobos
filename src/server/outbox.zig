@@ -101,11 +101,12 @@ pub const Outbox = struct {
     /// Set when `flushing` ends. Only `close` waits for it.
     drained: Io.Event = .unset,
 
-    /// Memory of the frames that wait for one client: 50 KiB/s for the 5 s in
-    /// which it must take something. A single frame may exceed it.
-    pub const max_queued = 256 * 1024;
+    /// Memory of the frames that wait for one client: allows large file
+    /// listings to drain over slow Wi-Fi while status updates arrive behind
+    /// them. A single frame may exceed it.
+    pub const max_queued = 512 * 1024;
     /// The same over all clients; each may still have `min_queued`.
-    pub const max_queued_total = 1024 * 1024;
+    pub const max_queued_total = 2 * 1024 * 1024;
     pub const min_queued = 32 * 1024;
 
     pub const Delivery = enum {
@@ -242,6 +243,11 @@ pub const Outbox = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.sink = sink;
+        if (self.dead) {
+            sink.shutdown(sink.context);
+            self.endFlush(io);
+            return;
+        }
         if (self.queue.first == null) self.flushing = false else self.startFlush(io) catch {};
     }
 
@@ -568,6 +574,19 @@ test "a failed allocation ends the connection and frees the queue" {
         try std.testing.expectError(error.ConnectionDead, t.outbox.send(io, .text, "x", .queue));
         try std.testing.expect(t.client.stopped);
     }
+}
+
+test "Outbox: attach after abort shuts down the sink instead of hanging" {
+    const io = std.testing.io;
+    var shared: Shared = .{ .alloc = std.testing.allocator };
+    var outbox: Outbox = .{ .shared = &shared, .id = 1 };
+    defer outbox.deinit();
+    outbox.abort(io, error.ConnectionResetByPeer);
+    var client: TestClient = .{ .io = io, .room = 0 };
+    defer client.got.deinit(std.testing.allocator);
+    outbox.attach(io, client.sink());
+    try std.testing.expect(client.stopped);
+    try std.testing.expect(!outbox.flushing);
 }
 
 test "fuzz Outbox: a client gets every frame whole and in order" {

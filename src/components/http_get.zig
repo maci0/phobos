@@ -83,7 +83,10 @@ fn redirectKeepsTls(from: std.Uri, to: std.Uri) bool {
 /// the caller. `redirect_buffer` must outlive `req`, whose `uri` may point into it.
 pub fn receiveHeadKeepingTls(req: *http.Client.Request, redirect_buffer: []u8) !http.Client.Response {
     if (req.redirect_behavior == .unhandled) return req.receiveHead(redirect_buffer);
-    var aux = redirect_buffer;
+    // Bump-allocate from `redirect_buffer` so earlier hops' slices (scheme,
+    // host, path, query) referenced by `req.uri` are never overwritten by a
+    // subsequent `resolveInPlace` (including relative redirects).
+    var remaining_buf = redirect_buffer;
     const accept_encoding = req.accept_encoding;
     var remaining = req.redirect_behavior.remaining();
     req.redirect_behavior = .unhandled;
@@ -98,14 +101,16 @@ pub fn receiveHeadKeepingTls(req: *http.Client.Request, redirect_buffer: []u8) !
         }
         if (remaining == 0) return error.TooManyHttpRedirects;
         const location = head.location orelse return error.HttpRedirectLocationMissing;
+        var aux = remaining_buf;
         if (location.len > aux.len) return error.HttpRedirectLocationOversize;
         @memcpy(aux[0..location.len], location);
         const uri = req.uri.resolveInPlace(location.len, &aux) catch |err| switch (err) {
             error.NoSpaceLeft => return error.HttpRedirectLocationOversize,
             else => return error.HttpRedirectLocationInvalid,
         };
+        remaining_buf = aux;
         if (!redirectKeepsTls(req.uri, uri)) return error.InsecureRedirect;
-        const next = try req.client.request(req.method, uri, .{
+        const next = try openRequest(req.client, req.method, uri, .{
             .headers = req.headers,
             .extra_headers = req.extra_headers,
             .keep_alive = req.keep_alive,
@@ -820,6 +825,7 @@ test "receiveHeadKeepingTls follows http hops up to the limit" {
     const end = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
     const gzip = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const lost = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var abs_hop_buf: [256]u8 = undefined;
     const Fetch = struct {
         fn run(io: Io, url: []const u8, file: Io.File, done: *Io.Event) !usize {
             defer done.set(io);
@@ -829,16 +835,24 @@ test "receiveHeadKeepingTls follows http hops up to the limit" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_]struct { replies: []const []const u8, result: anyerror!usize }{
+    for ([_]struct { replies: []const []const u8, result: anyerror!usize, use_abs_first: bool = false }{
         .{ .replies = &.{end}, .result = 5 },
         .{ .replies = &.{ hop, hop, hop, end }, .result = 5 },
+        // Absolute hop followed by two relative hops must keep the resolved host intact.
+        .{ .replies = &.{ "", hop, hop, end }, .result = 5, .use_abs_first = true },
         .{ .replies = &.{ hop, hop, hop, hop }, .result = error.TooManyHttpRedirects },
         .{ .replies = &.{ hop, gzip }, .result = error.HttpContentEncodingUnsupported },
         .{ .replies = &.{lost}, .result = error.HttpRedirectLocationMissing },
     }) |case| {
         var bound = try EtagServer.bind(io);
         defer bound.deinit();
-        var server: RedirectServer = .{ .server = &bound, .replies = case.replies };
+        var abs_replies: [4][]const u8 = undefined;
+        const replies = if (case.use_abs_first) blk: {
+            abs_replies[0] = try std.mem.print(&abs_hop_buf, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/abs/start\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{bound.port()});
+            @memcpy(abs_replies[1..case.replies.len], case.replies[1..]);
+            break :blk abs_replies[0..case.replies.len];
+        } else case.replies;
+        var server: RedirectServer = .{ .server = &bound, .replies = replies };
         var serving = try io.concurrent(RedirectServer.serve, .{&server});
         defer serving.cancel(io);
         var url_buf: [96]u8 = undefined;

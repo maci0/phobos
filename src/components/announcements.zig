@@ -1,8 +1,4 @@
-//! server.announcements.* API component — Moonraker-compatible announcements.
-//!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/announcements.py`:
-//!
+//! server.announcements.* component (mirrors `announcements.py`):
 //!   GET    /server/announcements/list    → server.announcements.list
 //!   POST   /server/announcements/update  → server.announcements.update
 //!   POST   /server/announcements/dismiss → server.announcements.dismiss
@@ -10,32 +6,15 @@
 //!   DELETE /server/announcements/feed    → server.announcements.delete_feed
 //!   GET    /server/announcements/feeds   → server.announcements.feeds
 //!
-//! DataStore layout (as announcements.py):
-//!   namespace "announcements" — key per entry (hex sequence), value = entry object
-//!   namespace "moonraker" — `announcements.stored_feeds` (feeds added through
-//!     POST, a JSON array of names) and `announcements.<feed>.etag`
-//!
-//! Feeds are fetched from Moonlight (arksine.github.io/moonlight) with an
-//! ETag conditional GET: the stored ETag is sent as If-None-Match and a 304
-//! skips the parse. Downloads run with the Core lock released and a time
-//! bound; parsing and store updates run under Core. A worker refreshes every
-//! feed every 30 minutes and wakes dismissed entries whose wake time passed.
-//!
-//! Announcement entry shape (matches announcements.py):
-//!   entry_id, url, title, description, priority, date,
-//!   dismissed, date_dismissed, dismiss_wake, source, feed
-//!
-//! list params: include_dismissed (bool, true) → {"entries": [...], "feeds": [...]}
-//! update params: subscriptions (list, default all) → {"entries": [...], "modified": bool}
-//! dismiss params: entry_id (str), wake_time (int, null) → {"entry_id": str}
-//! feeds → {"feeds": [...]}
-//! post_feed params: name (str) → {"feed": str, "action": "added"|"skipped"}
-//! delete_feed params: name (str) → {"feed": str, "action": "removed"}
-//!
-//! Notifications emitted (params is a one-element array):
-//!   notify_announcement_update    [{"entries": [...]}] (entries changed)
-//!   notify_announcement_dismissed [{"entry_id": str}]
-//!   notify_announcement_wake      [{"entry_id": str}]
+//! DataStore: namespace `announcements` (hex seq → entry object); namespace
+//! `moonraker` (`announcements.stored_feeds`, `announcements.<feed>.etag`).
+//! Fetches Moonlight (`arksine.github.io/moonlight`) off Core with
+//! `If-None-Match` ETag and deadline; parses/updates under Core; worker
+//! refreshes every 30 min and wakes expired dismissals.
+//! Entry fields: `entry_id`, `url`, `title`, `description`, `priority`, `date`,
+//! `dismissed`, `date_dismissed`, `dismiss_wake`, `source`, `feed`.
+//! Notifications: `notify_announcement_update` (`[{"entries":[...]}]`),
+//! `notify_announcement_dismissed` / `notify_announcement_wake` (`[{"entry_id":...}]`).
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
@@ -375,6 +354,7 @@ pub const AnnouncementsCtx = struct {
         if (self.dev_mode) return self.refreshLocalFeeds(arena, names);
         const downloads = try self.prepareDownloads(arena, names);
         {
+            @import("../server/turn.zig").pass();
             self.bus.core.unlock(io);
             defer self.bus.core.lock(io);
             for (downloads) |*d| {

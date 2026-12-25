@@ -104,7 +104,7 @@ fn invalidSetting(s: Settings) ?[]const u8 {
         .{ "mode", !std.mem.eql(u8, s.mode, "layermacro") and !std.mem.eql(u8, s.mode, "hyperlapse") },
         .{ "parkpos", !safeWord(s.parkpos) },
         .{ "pixelformat", !pixel_formats.has(s.pixelformat) },
-        .{ "targetlength", s.targetlength <= 0 },
+        .{ "targetlength", s.targetlength <= 0 or s.targetlength > 86_400 },
         .{ "output_framerate", s.output_framerate <= 0 or s.output_framerate > max_fps },
         .{ "variable_fps_min", s.variable_fps_min <= 0 },
         .{ "variable_fps_max", s.variable_fps_max < s.variable_fps_min or s.variable_fps_max > max_fps },
@@ -634,7 +634,9 @@ pub const Timelapse = struct {
         const framecount = frames.len + duplicates.items.len;
         // Variable fps targets a total length: round to nearest (59 frames
         // over 10 s is 5.9 fps -> 6), not truncation (5, a 20% long video).
-        const fps = if (s.variable_fps) std.math.clamp(@divFloor(@as(i64, @intCast(framecount)) * 2 + s.targetlength, s.targetlength * 2), s.variable_fps_min, s.variable_fps_max) else s.output_framerate;
+        const fc: i128 = @intCast(framecount);
+        const tl: i128 = @intCast(s.targetlength);
+        const fps: i64 = if (s.variable_fps) @intCast(std.math.clamp(@divFloor(fc * 2 + tl, tl * 2), @as(i128, s.variable_fps_min), @as(i128, s.variable_fps_max))) else s.output_framerate;
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(a, &.{ self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostats", "-r", try a.print("{d}", .{fps}), "-start_number", try a.print("{d}", .{frameNumber(frames[0]).?}), "-i", try std.Io.Dir.path.join(a, &.{ self.frame_path, "frame%06d.jpg" }) });
         const filter = try videoFilter(a, s);
@@ -1902,4 +1904,13 @@ test "native FFmpeg renders a decodable video and transformed preview" {
     defer dir.close(f.ctx.io);
     const preview = try dir.readFileAlloc(f.ctx.io, "timelapse_part_test.jpg", a, .limited(max_snapshot_bytes));
     try std.testing.expect(preview.len > 2 and preview[0] == 0xff and preview[1] == 0xd8);
+}
+
+test "invalidSetting rejects targetlength above 86400 seconds" {
+    var s: Settings = .{};
+    try std.testing.expect(invalidSetting(s) == null);
+    s.targetlength = 86_400;
+    try std.testing.expect(invalidSetting(s) == null);
+    s.targetlength = 86_401;
+    try std.testing.expectEqualStrings("targetlength", invalidSetting(s).?);
 }

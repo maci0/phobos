@@ -208,8 +208,8 @@ pub fn handlePrinter(ctx_ptr: *anyopaque, _: std.json.Value, alloc: std.mem.Allo
             for (names.items) |heater_name| {
                 const entry_ptr = store.sensors.getPtr(heater_name) orelse continue;
                 const heater = heater_name;
-                const name = if (std.mem.eql(u8, heater, "heater_bed")) "bed" else if (std.mem.startsWith(u8, heater, "extruder")) blk: {
-                    const tool = std.fmt.parseInt(u32, heater[8..], 10) catch 0;
+                const name = if (std.mem.eql(u8, heater, "heater_bed")) "bed" else if (std.mem.eql(u8, heater, "extruder")) "tool0" else if (std.mem.startsWith(u8, heater, "extruder") and heater.len > 8) blk: {
+                    const tool = std.fmt.parseInt(u32, heater[8..], 10) catch continue;
                     break :blk try alloc.print("tool{d}", .{tool});
                 } else continue;
                 var data: std.json.ObjectMap = .empty;
@@ -693,6 +693,26 @@ test "registerOctoPrint wires HTTP-only routes with no JSON-RPC methods" {
 }
 
 // --- Fuzz ---
+
+test "handlePrinter ignores extruder_stepper objects" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temps = try @import("data_store.zig").DataStoreCtx.init(testing.allocator);
+    defer temps.deinit();
+    temps.setIo(testing.io);
+    try temps.setTemperatureStoreSize(1);
+    var status: std.json.ObjectMap = .empty;
+    try status.put(a, "extruder_stepper my_stepper", try jv.parseParams(a, "{\"temperature\":30,\"target\":0}"));
+    try status.put(a, "extruder", try jv.parseParams(a, "{\"temperature\":200,\"target\":210}"));
+    try temps.reconcileTemperatures(testing.io, &.{ "extruder_stepper my_stepper", "extruder" }, &.{}, status);
+    var info = @import("../server/methods.zig").ServerInfo{ .klippy_connected = true, .klippy_state = "ready" };
+    var ctx = OctoPrintCtx{ .server_info = &info, .temp_store = &temps };
+    const result = try handlePrinter(&ctx, .null, a);
+    const temp = result.object.get("temperature").?.object;
+    try testing.expect(temp.get("tool0") != null);
+    try testing.expect(temp.get("tool1") == null);
+}
 
 test "fuzz octoprint handlers: arbitrary params never crash, always serializable" {
     try testing.fuzz({}, struct {

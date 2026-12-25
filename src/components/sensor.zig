@@ -1,32 +1,14 @@
-//! server.sensors.* API component — Moonraker-compatible generic sensor support.
+//! server.sensors.* component (mirrors `sensor.py` Sensors):
+//!   GET /server/sensors/{list,info,measurements} → server.sensors.*
 //!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/sensor.py` (Sensors):
+//! Info: `id`, `friendly_name`, `type`, `values` (`extended` adds `parameter_info`
+//! and `history_fields`). Measurements: `{"<param>": [...]}` capped at
+//! `sensor_store_size`. Unknown sensor returns 400.
 //!
-//!   GET /server/sensors/list         → server.sensors.list
-//!   GET /server/sensors/info         → server.sensors.info
-//!   GET /server/sensors/measurements → server.sensors.measurements
-//!
-//! Sensor info shape (BaseSensor.get_sensor_info):
-//!   id, friendly_name, type, values (dict). `extended` adds parameter_info
-//!   and history_fields parsed from the sensor section.
-//!
-//! Sensor measurements shape (BaseSensor.get_sensor_measurements):
-//!   {"<parameter>": [...values]}, at most `sensor_store_size` values each.
-//!
-//! An unknown sensor name is a 400 error, as Moonraker's plain ServerError:
-//!   list → {"sensors": {}}
-//!   measurements (no sensor param) → {}
-//!
-//! MQTT source: `ingestMqttMessage(topic, payload)` feeds inbound MQTT messages
-//! into the matching sensor's latest readings. A one-second sampler appends
-//! history and emits `notify_sensor_update` for changed readings. The live path is
-//! MqttClient reader → MqttCtx.on_message → app bridge → core.run → ingest
-//! (under the Core lock); topics are subscribed on connect. A sensor's
-//! `state_response_template` is parsed once at configuration and rendered per
-//! message (`set_result(name, value)` records measurements). Without a
-//! template, each numeric field of a JSON object payload becomes a
-//! measurement; Moonraker requires the template.
+//! MQTT path: `MqttClient` reader → `MqttCtx.on_message` → `core.run` →
+//! `ingestMqttMessage(topic, payload)` (renders parsed `state_response_template`
+//! via `set_result(name, value)`, or reads numeric JSON fields when absent).
+//! 1 s sampler appends history and emits `notify_sensor_update` on change.
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
@@ -388,8 +370,20 @@ pub const SensorCtx = struct {
         // errdefer drops the new fields; the prior sensor in the map stays
         // (publish happens below).
         const history = self.history_ctx;
+        var saved_fields: std.ArrayList(@import("history.zig").AuxField) = .empty;
+        defer saved_fields.deinit(self.gpa);
+        var committed = false;
+        defer if (history) |h| {
+            if (committed) {
+                h.freeAuxFields(saved_fields.items);
+            } else {
+                h.restoreAuxFields(saved_fields.items);
+            }
+        };
         if (history) |h| if (self.sensors.getPtr(sensor_id)) |prior| if (prior.metadata) |pm| {
-            for (pm.fields.items) |value| h.removeAuxFieldsForProvider(value.object.get("provider").?.string);
+            for (pm.fields.items) |value| {
+                try h.takeAuxFieldsForProvider(&saved_fields, self.gpa, value.object.get("provider").?.string);
+            }
         };
         const kept_fields = if (history) |h| h.aux_fields.items.len else 0;
         errdefer if (history) |h| h.truncateAuxFields(kept_fields);
@@ -423,6 +417,7 @@ pub const SensorCtx = struct {
             var old = prior.value;
             old.deinit(self.gpa);
         }
+        committed = true;
         return self.sensors.getPtr(s.id).?;
     }
 

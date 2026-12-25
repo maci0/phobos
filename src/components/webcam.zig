@@ -1,45 +1,19 @@
-//! server.webcams.* API component: Moonraker-compatible webcam management.
+//! server.webcams.* component (mirrors `webcam.py` WebcamManager):
+//!   GET             /server/webcams/list → server.webcams.list
+//!   GET/POST/DELETE /server/webcams/item → server.webcams.{get,post,delete}_item
+//!   POST            /server/webcams/test → server.webcams.test
 //!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/webcam.py` (WebcamManager):
+//! Public fields (`WebCam.as_dict`): name, enabled, icon, aspect_ratio,
+//! target_fps, target_fps_idle, location, service, stream_url, snapshot_url,
+//! flip_horizontal, flip_vertical, rotation, source, extra_data, uid.
+//! Stored in DataStore namespace `webcams` keyed by `uid` (camelCase DB keys
+//! per `CAM_FIELDS`). Config webcams list first and shadow matching DB names.
 //!
-//!   GET             /server/webcams/list  → server.webcams.list
-//!   GET/POST/DELETE /server/webcams/item  → multi-verb:
-//!                                           server.webcams.get_item
-//!                                           server.webcams.post_item
-//!                                           server.webcams.delete_item
-//!   POST            /server/webcams/test  → server.webcams.test
-//!
-//! Webcam record shape (WebCam.as_dict, public fields):
-//!   name, enabled, icon, aspect_ratio, target_fps, target_fps_idle,
-//!   location, service, stream_url, snapshot_url, flip_horizontal,
-//!   flip_vertical, rotation, source, extra_data, uid
-//!
-//! Webcams are persisted in the DataStore under namespace "webcams" with
-//! key = uid (matches Moonraker: db.insert_item("webcams", webcam.uid, cam_data)).
-//!
-//! notify_webcams_changed is emitted on POST and DELETE (matches webcam.py).
-//! Payload: {"webcams": [...]} wrapped in a 1-element array per Moonraker bus.
-//!
-//! POST /server/webcams/item params (WebCam.from_web_request):
-//!   name (required), enabled, icon, aspect_ratio, target_fps,
-//!   target_fps_idle, location, service, stream_url (required), snapshot_url,
-//!   flip_horizontal, flip_vertical, rotation, extra_data
-//!
-//! DELETE /server/webcams/item params: name or uid (webcam source must be "database")
-//! GET /server/webcams/item params: name or uid
-//! POST /server/webcams/test params: name or uid
-//!   Response: {"name": ..., "snapshot_reachable": bool, "snapshot_url": ..., "stream_url": ...}
-//!   Relative URLs use the routed local address, with a loopback fallback.
-//!   Local wildcard listeners are rewritten to loopback. DNS and the snapshot
-//!   GET run with Core released and each is cancelled after 2 s.
-//!
-//! A `uid` param naming no webcam is a 404 for every verb. New webcams get a
-//! random UUID4. Config webcams list first; a database webcam with a config
-//! webcam's name is hidden, and its row is kept.
-//!
-//! NOTE: webcam.py stores cams using camelCase field names in the DB (CAM_FIELDS
-//! mapping). We replicate that mapping faithfully.
+//! POST/DELETE emit `notify_webcams_changed` (`[{"webcams": [...]}]`).
+//! DELETE requires `source == "database"`. Unknown `uid` returns 404.
+//! New webcams receive a random UUID4. `test` rewrites relative URLs to the
+//! routed local address (loopback fallback) and local wildcards to loopback;
+//! DNS and snapshot GET run off Core with 2 s deadlines each.
 
 const std = @import("std");
 const jv = @import("../json/value.zig");
@@ -862,6 +836,7 @@ pub fn handleWebcamTest(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
     try result.put(alloc, "name", .{ .string = try alloc.dupe(u8, cam.name) });
     var env: UrlEnvironment = .{};
     if (c.io) |aio| {
+        @import("../server/turn.zig").pass();
         c.bus.core.unlock(aio);
     }
     defer if (c.io) |aio| c.bus.core.lock(aio);

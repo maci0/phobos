@@ -1,33 +1,20 @@
-//! server.mqtt.* API component and Moonraker's MQTT client transport.
+//! server.mqtt.* component and MQTT client transport (mirrors `mqtt.py`):
+//!   POST /server/mqtt/publish   → server.mqtt.publish   (`{"topic": t}`)
+//!   POST /server/mqtt/subscribe → server.mqtt.subscribe (`{"topic": t, "payload": p}`)
 //!
-//! Mirrors `vendor/moonraker/moonraker/components/mqtt.py` (MQTTClient):
+//! Returns 503 if `[mqtt]` is absent. Otherwise `start` runs a background
+//! reconnect supervisor (optional TLS via `enable_tls`), sets retained LWT
+//! `{"server":"offline"}` on `{instance_name}/moonraker/status`, publishes
+//! retained `{"server":"online"}`, subscribes `{instance_name}/moonraker/api/request`
+//! when `enable_moonraker_api` is set, and pings every half keepalive (closes
+//! after one unanswered keepalive). Inbound PUBLISH dispatches API requests
+//! (replies to `.../api/response`), wakes subscribers, and feeds `on_message`.
+//! Shutdown publishes offline + DISCONNECT within 1 s.
 //!
-//!   POST /server/mqtt/publish   → server.mqtt.publish
-//!   POST /server/mqtt/subscribe → server.mqtt.subscribe
-//!
-//! Without an `[mqtt]` section both endpoints return the "MQTT not configured"
-//! 503. With one, `start` runs a reconnect supervisor on a background task. It
-//! connects (over TLS when `enable_tls` is set) with a retained
-//! `{"server":"offline"}` Last Will on `{instance_name}/moonraker/status`,
-//! publishes `{"server":"online"}` there retained, subscribes
-//! `{instance_name}/moonraker/api/request` when `enable_moonraker_api` is set,
-//! and sends PINGREQ every half keepalive interval while replies arrive.
-//! An unanswered ping closes the connection after one keepalive interval. A background reader
-//! dispatches inbound PUBLISH frames: API requests go through the JSON-RPC
-//! dispatcher and the response is published to
-//! `{instance_name}/moonraker/api/response`; other topics wake pending
-//! subscribe requests and reach `on_message` (MQTT sensors). Shutdown publishes
-//! `{"server":"offline"}` and sends DISCONNECT with a one-second write budget.
-//!
-//! publish sends one PUBLISH with paho's payload encoding: objects and arrays
-//! as JSON, strings raw, booleans `true`/`false`, null as an empty payload.
-//! QoS 0 or an absent qos means `default_qos` (`qos or self.qos` upstream).
-//! subscribe subscribes on the broker and waits, off the Core lock, for the
-//! first message on the topic, bounded by `timeout`; it returns the payload
-//! JSON-decoded, or as a string when it is not JSON. Invalid UTF-8 is rejected.
-//!
-//! Response shapes (mqtt.py): publish {"topic": t}, subscribe {"topic": t,
-//! "payload": p}. Configuration and protocol limits are in docs/MQTT.md.
+//! `publish` encodes objects/arrays as JSON, strings raw, bools lowercase,
+//! null empty; QoS 0/absent uses `default_qos`. `subscribe` waits off Core
+//! (bounded by `timeout`), decoding JSON or returning raw valid UTF-8 string.
+//! Full limits/config: `docs/MQTT.md`.
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
@@ -955,8 +942,19 @@ fn publishParams(ctx: *MqttCtx, topic: []const u8, params: std.json.Value) !void
             return if (err == error.Timeout) error.MqttPublishTimeout else err;
         };
     }
-    ctx.publish_keys[ctx.publish_key_next] = .{ .fingerprint = fingerprint, .inflight = true };
-    ctx.publish_key_next = (ctx.publish_key_next + 1) % max_publish_replays;
+    const slot = slot: {
+        var scanned: usize = 0;
+        while (scanned < max_publish_replays) : (scanned += 1) {
+            const idx = (ctx.publish_key_next + scanned) % max_publish_replays;
+            if (!ctx.publish_keys[idx].inflight) {
+                ctx.publish_key_next = (idx + 1) % max_publish_replays;
+                break :slot idx;
+            }
+        }
+        ctx.publish_mutex.unlock(io);
+        return error.MqttPublishTimeout;
+    };
+    ctx.publish_keys[slot] = .{ .fingerprint = fingerprint, .inflight = true };
     ctx.publish_mutex.unlock(io);
     errdefer settlePublish(ctx, io, fingerprint, .{});
     try ctx.publishAwait(topic, aw.written(), qos, retain, timeout);

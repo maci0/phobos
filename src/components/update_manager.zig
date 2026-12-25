@@ -1,48 +1,26 @@
-//! machine.update.* (update_manager) API component: Moonraker-compatible
-//! software update endpoints.
+//! machine.update.* component (mirrors `update_manager/update_manager.py`):
+//!   GET  /machine/update/status    → machine.update.status
+//!   POST /machine/update/refresh   → machine.update.refresh
+//!   POST /machine/update/upgrade   → machine.update.upgrade
+//!   POST /machine/update/full      → machine.update.full
+//!   POST /machine/update/moonraker → machine.update.moonraker
+//!   POST /machine/update/klipper   → machine.update.klipper
+//!   POST /machine/update/system    → machine.update.system
+//!   POST /machine/update/client    → machine.update.client
+//!   POST /machine/update/recover   → machine.update.recover
+//!   POST /machine/update/rollback  → machine.update.rollback
 //!
-//! Mirrors the endpoints registered in
-//! `vendor/moonraker/moonraker/components/update_manager/update_manager.py`:
+//! Commands: git runs when `io` is set and source has `repo_path` (`refresh`
+//! fetches `origin --prune`; `update`/`recover`/`rollback` run their handler
+//! steps). `apt-get`/`pip` require an installed `shell` runner (none in daemon →
+//! `error.NoPackageProvider`). Handlers return `"ok"` and emit
+//! `notify_update_response` (`{application, proc_id, message, complete}`).
+//! `refresh`/`status(refresh=true)` emit `notify_update_refreshed`
+//! (`{...rate_limit_stats, version_info, busy}`). Tests use temp repos only.
 //!
-//!   GET  /machine/update/status     → machine.update.status
-//!   POST /machine/update/refresh    → machine.update.refresh
-//!   POST /machine/update/upgrade    → machine.update.upgrade
-//!   POST /machine/update/full       → machine.update.full
-//!   POST /machine/update/moonraker  → machine.update.moonraker
-//!   POST /machine/update/klipper    → machine.update.klipper
-//!   POST /machine/update/system     → machine.update.system
-//!   POST /machine/update/client     → machine.update.client
-//!   POST /machine/update/recover    → machine.update.recover
-//!   POST /machine/update/rollback   → machine.update.rollback
-//!
-//! COMMANDS. git runs only when `io` is set and the source has a `repo_path`:
-//! refresh and `status?refresh=true` run `git fetch origin --prune`; a single
-//! update runs the steps of `updateRepo`; recover and rollback run the `git
-//! reset`/`clean`/`checkout` steps documented at their handlers. apt-get and
-//! pip lines go only to an installed `shell` runner; the daemon installs none,
-//! so system and requirements updates are refused with
-//! error.NoPackageProvider. Each handler emits Moonraker's
-//! `notify_update_response` lines and returns the bare "ok" ack. Tests fetch
-//! only local temporary repositories.
-//!
-//! The `status`/`refresh` responses carry the full Moonraker
-//! `version_info` map. For each configured source we report the exact per-source
-//! shape Moonraker emits (`get_update_status`):
-//!   * moonraker / klipper → git_repo type (GitDeploy.get_repo_status merged
-//!     with AppDeploy.get_update_status)
-//!   * system              → system/package type (PackageDeploy)
-//! Without live git/package state the version fields carry honest default /
-//! "unknown" values (current==remote so nothing appears out of date). The SHAPE
-//! matches upstream key-for-key.
-//!
-//! NOTIFICATIONS. `refresh`/`status(refresh=true)` emit `notify_update_refreshed`
-//! with `{ ...rate_limit_stats, version_info, busy }` (1-element params array).
-//! The update/recover/rollback handlers emit `notify_update_response` with
-//! `{ application, proc_id, message, complete }` (Moonraker's CommandHelper
-//! notification shape). All command handlers run outside Core and serialize
-//! command stages with `commands`. Notifications use `bus.emit` after the
-//! command mutex is released. io is wired after the event loop starts via
-//! `setIo`; emission is a no-op until then (pure unit tests).
+//! Commands run off Core, serialized by `commands`; notifications use `bus.emit`
+//! after releasing `commands` (no-op until `setIo`). `status`/`refresh` return
+//! Moonraker's `version_info` shape (unknown/default fields when no live state).
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
@@ -183,8 +161,8 @@ pub const UpdateCtx = struct {
         if (!self.initial_refresh_done) return true;
         if (!inRefreshWindow(self.refresh_window_start, self.refresh_window_end, hour)) return false;
         const now = clock.wallSecondsInt(self.clock_io);
-        const wait_s = self.refresh_interval_hours * 3600;
-        if (wait_s > 0 and self.last_auto_refresh_s > 0 and now < self.last_auto_refresh_s + wait_s) return false;
+        const wait_s = self.refresh_interval_hours *| 3600;
+        if (wait_s > 0 and self.last_auto_refresh_s > 0 and now < self.last_auto_refresh_s +| wait_s) return false;
         return true;
     }
 
@@ -283,6 +261,16 @@ pub const UpdateCtx = struct {
     /// `error.UpdateBusy` when the queue is full. `updating` must outlive the
     /// operation.
     fn queueMutation(self: *UpdateCtx, updating: []const u8) !void {
+        return self.queueMutationInner(updating, false);
+    }
+
+    /// Like `queueMutation`, atomically rejecting duplicate targets or requests
+    /// colliding with a running/queued `full_update` under `queue_mutex`.
+    fn queueUpdate(self: *UpdateCtx, updating: []const u8) !void {
+        return self.queueMutationInner(updating, true);
+    }
+
+    fn queueMutationInner(self: *UpdateCtx, updating: []const u8, reject_duplicate: bool) !void {
         if (self.isPrinting()) return error.UpdateRefusedPrinting;
         const io = self.clock_io;
         var waiter: Waiter = .{ .updating = updating };
@@ -292,6 +280,14 @@ pub const UpdateCtx = struct {
             if (!self.busy.swap(true, .acq_rel)) {
                 self.updating = updating;
                 break :waits false;
+            }
+            if (reject_duplicate and !std.mem.eql(u8, updating, full_update)) {
+                if (std.mem.eql(u8, self.updating, updating) or std.mem.eql(u8, self.updating, full_update)) return error.UpdateBusy;
+                var node = self.waiting.first;
+                while (node) |n| : (node = n.next) {
+                    const existing: *Waiter = @fieldParentPtr("node", n);
+                    if (std.mem.eql(u8, existing.updating, updating) or std.mem.eql(u8, existing.updating, full_update)) return error.UpdateBusy;
+                }
             }
             if (self.waiting.len() == max_waiting) return error.UpdateBusy;
             self.waiting.append(&waiter.node);
@@ -1291,7 +1287,7 @@ fn runUpdate(ctx: *UpdateCtx, alloc: std.mem.Allocator, app: []const u8) anyerro
     if (src.undetected()) return .{ .string = "ok" };
     if ((src.type == .system or src.requirements.len > 0) and ctx.shell == null) return error.NoPackageProvider;
     const proc_id = nextProcId(ctx);
-    try ctx.queueMutation(src.name);
+    try ctx.queueUpdate(src.name);
     defer ctx.endMutation();
 
     notifyLine(ctx, alloc, app, proc_id, false, "Updating {s}...", .{app});
@@ -4018,6 +4014,23 @@ test "an update is refused when the queue is full" {
     ctx.endMutation();
     try testing.expect(!ctx.busy.load(.acquire));
     for (&waiters) |*waiter| try testing.expect(waiter.ready.isSet());
+}
+
+test "duplicate queued target and saturated refresh interval are handled" {
+    var ctx = testCtx();
+    defer ctx.deinit();
+    var waiter: UpdateCtx.Waiter = .{ .updating = "b" };
+    try ctx.queueUpdate("a");
+    try testing.expectError(error.UpdateBusy, ctx.queueUpdate("a"));
+    ctx.waiting.append(&waiter.node);
+    try testing.expectError(error.UpdateBusy, ctx.queueUpdate("b"));
+    ctx.endMutation();
+    try testing.expect(waiter.ready.isSet());
+    ctx.endMutation();
+    ctx.initial_refresh_done = true;
+    ctx.refresh_interval_hours = std.math.maxInt(i64);
+    ctx.last_auto_refresh_s = 1;
+    try testing.expect(!ctx.autoRefreshDue(12, false));
 }
 
 test "a queued update passes the turn and is refused once a print runs" {

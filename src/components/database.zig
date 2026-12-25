@@ -1,38 +1,15 @@
-//! server.database.* API component — Moonraker-compatible namespaced key/value
-//! store endpoints.
+//! server.database.* / debug.database.* component (mirrors `database.py`):
+//!   GET    /server/database/list             → server.database.list
+//!   GET/POST/DELETE /server/database/item    → server.database.{get,post,delete}_item
+//!   POST   /server/database/compact          → server.database.compact
+//!   POST/DELETE /server/database/backup      → server.database.{post,delete}_backup
+//!   POST   /server/database/restore          → server.database.restore
+//!   GET    /debug/database/{list,table}      → debug.database.{list,table}
+//!   GET/POST/DELETE /debug/database/item     → debug.database.{get,post,delete}_item
 //!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/database.py`:
-//!
-//!   GET    /server/database/list    → server.database.list
-//!   GET    /server/database/item    → server.database.get_item
-//!   POST   /server/database/item    → server.database.post_item
-//!   DELETE /server/database/item    → server.database.delete_item
-//!   POST   /server/database/compact → server.database.compact
-//!   POST   /server/database/backup  → server.database.post_backup
-//!   DELETE /server/database/backup  → server.database.delete_backup
-//!   POST   /server/database/restore → server.database.restore
-//!   GET    /debug/database/list     → debug.database.list
-//!   GET    /debug/database/item     → debug.database.get_item
-//!   POST   /debug/database/item     → debug.database.post_item
-//!   DELETE /debug/database/item     → debug.database.delete_item
-//!   GET    /debug/database/table    → debug.database.table
-//!
-//! Namespace access rules (database.py):
-//!   - forbidden_namespaces {"database"}: no API read or write access.
-//!   - protected_namespaces {"moonraker"}: read-only via public API; debug
-//!     endpoints bypass the write restriction.
-//!
-//! Response shapes match Moonraker exactly:
-//!   list    → {"namespaces": [...], "backups": [...]}
-//!   item    → {"namespace": "ns", "key": "k", "value": <v>}
-//!   compact → {"previous_size": N, "new_size": N}
-//!   backup  → {"filename": ..., "backup_path": ..., "pruned_backups": [...]}
-//!   restore → {"restored_tables": [...], "restored_namespaces": [...],
-//!              "pre_restore_backup": ..., "pruned_backups": [...]}
-//!
-//! compact/backup/restore run the store backend's native operation
-//! (SQLite VACUUM / online backup API; file-backend JSON archive).
+//! Access rules: `"database"` is forbidden (no read/write); `"moonraker"` is
+//! read-only publicly (writable via debug endpoints). `compact`/`backup`/`restore`
+//! invoke native backend ops (SQLite VACUUM/backup API; file-backend JSON archive).
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");

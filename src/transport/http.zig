@@ -116,6 +116,8 @@ pub const Response = struct {
     /// Authenticated username for the access log; null for anonymous or
     /// unrouted requests.
     user: ?[]const u8 = null,
+    /// Optional `Location` header (set on HTTP 201 upload responses).
+    location: ?[]const u8 = null,
 };
 
 /// Context bundling the shared state a connection needs.
@@ -177,6 +179,7 @@ pub const HttpCreds = struct {
     proxy_ip: ?[]const u8 = null,
     x_real_ip: ?[]const u8 = null,
     x_forwarded_for: ?[]const u8 = null,
+    x_forwarded_proto: ?[]const u8 = null,
     /// `Origin` header, else `Sec-WebSocket-Origin`.
     origin: ?[]const u8 = null,
     /// `Idempotency-Key` header. Empty value is treated as absent.
@@ -623,6 +626,14 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         switch (req.head.method) {
             .POST, .PUT, .DELETE, .PATCH => {
                 if (!originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, false)) {
+                    const wildcard_only = originAllowed(srv.cors_domains, creds.origin, creds.host, srv.auth, true);
+                    std.log.warn("http {t} {s} refused (403 CSRF): Origin '{s}' Host '{s}'{s}", .{
+                        req.head.method,
+                        path,
+                        creds.origin orelse "",
+                        creds.host orelse "",
+                        if (wildcard_only) " (wildcard cors_domains does not authorize state-changing requests; list explicit origins)" else "",
+                    });
                     return refuseRequest(io, &req, alloc, headers, .forbidden, "Cross origin requests not allowed", target, creds, started_ns);
                 }
             },
@@ -644,13 +655,23 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
                 const outcome = authenticate(srv, .HTTP, creds, alloc, true);
                 if (outcome == .unauthorized) return refuseRequest(io, &req, alloc, headers, .unauthorized, "Unauthorized", target, creds, started_ns);
                 if (is_octo_upload and !srv.octoprint_upload) return refuseRequest(io, &req, alloc, headers, .not_found, "Not Found", target, creds, started_ns);
-                const reply = handleUploadStreaming(srv, fctx, &req, alloc, is_octo_upload) catch |err|
+                const reply = handleUploadStreaming(srv, fctx, &req, creds, alloc, is_octo_upload) catch |err|
                     return std.log.warn("streaming upload failed for {s}: {s}", .{ path, @errorName(err) });
+                var resp_headers = headers;
+                if (reply.location) |location| {
+                    const with_location = try alloc.alloc(std.http.Header, headers.len + 1);
+                    @memcpy(with_location[0..headers.len], headers);
+                    with_location[headers.len] = .{ .name = "Location", .value = location };
+                    resp_headers = with_location;
+                }
                 // The body may hold unread bytes past the closing boundary or
                 // the point of failure, so the connection cannot be reused.
-                req.respond(reply.body, .{ .status = reply.status, .extra_headers = headers, .keep_alive = false }) catch |err|
+                req.respond(reply.body, .{ .status = reply.status, .extra_headers = resp_headers, .keep_alive = false }) catch |err|
                     return std.log.warn("upload response to {s} failed ({s})", .{ creds.remote_ip orelse "?", @errorName(err) });
                 logAccess(reply.status, req.head.method, target, creds, if (outcome == .user) outcome.user else null, started_ns, io);
+                // Half-close cleanly so the peer reads the response before the
+                // socket tears down.
+                stream.shutdown(io, .send) catch {};
                 return;
             }
         }
@@ -1123,14 +1144,29 @@ test "fuzz WebSocket preparation respects capacity across removals" {
     }.run, .{});
 }
 
+/// Strip a scheme's default port (`:80` for http, `:443` for https) so
+/// `http://host` and `host:80` compare equal as the same origin.
+fn stripDefaultPort(netloc: []const u8, default_port: []const u8) []const u8 {
+    if (default_port.len != 0 and netloc.len > default_port.len and std.mem.endsWith(u8, netloc, default_port)) {
+        const prefix = netloc[0 .. netloc.len - default_port.len];
+        if (prefix.len != 0 and (prefix[prefix.len - 1] == ']' or std.mem.findScalar(u8, prefix, ':') == null)) return prefix;
+    }
+    return netloc;
+}
+
 /// Tornado `WebSocketHandler.check_origin` with Moonraker's CORS fallback: no
 /// origin, or one whose host[:port] equals the Host header, is allowed;
 /// otherwise CORS patterns or trusted Origin IPs must allow it.
 fn originAllowed(cors_domains: []const []const u8, origin: ?[]const u8, host: ?[]const u8, auth: ?*const authz.AuthCtx, allow_wildcard: bool) bool {
     const o = origin orelse return true;
-    const rest = if (std.mem.find(u8, o, "://")) |i| o[i + 3 ..] else o;
+    const scheme_sep = std.mem.find(u8, o, "://");
+    const default_port: []const u8 = if (scheme_sep) |i|
+        if (std.ascii.eqlIgnoreCase(o[0..i], "http")) ":80" else if (std.ascii.eqlIgnoreCase(o[0..i], "https")) ":443" else ""
+    else
+        "";
+    const rest = if (scheme_sep) |i| o[i + 3 ..] else o;
     const netloc = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
-    if (host) |h| if (std.ascii.eqlIgnoreCase(netloc, h)) return true;
+    if (host) |h| if (std.ascii.eqlIgnoreCase(stripDefaultPort(netloc, default_port), stripDefaultPort(h, default_port))) return true;
     return corsOriginAllowed(cors_domains, o, auth, allow_wildcard);
 }
 
@@ -1219,20 +1255,34 @@ fn httpDate(buf: *[29]u8, seconds: i64) []const u8 {
 /// interfaces. HTML and scripts stay plain bytes: they could be uploads.
 fn downloadType(extension: []const u8) []const u8 {
     const types: std.StaticStringMapWithEql([]const u8, std.ascii.eqlIgnoreCase) = .initComptime(.{
+        .{ ".avif", "image/avif" },
+        .{ ".bmp", "image/bmp" },
         .{ ".cfg", "text/plain" },
+        .{ ".conf", "text/plain" },
         .{ ".css", "text/css" },
+        .{ ".csv", "text/csv" },
         .{ ".gcode", "text/plain" },
         .{ ".gif", "image/gif" },
         .{ ".ico", "image/vnd.microsoft.icon" },
+        .{ ".ini", "text/plain" },
         .{ ".jpeg", "image/jpeg" },
         .{ ".jpg", "image/jpeg" },
         .{ ".json", "application/json" },
         .{ ".log", "text/plain" },
+        .{ ".md", "text/markdown" },
         .{ ".mp4", "video/mp4" },
+        .{ ".otf", "font/otf" },
+        .{ ".pdf", "application/pdf" },
         .{ ".png", "image/png" },
         .{ ".svg", "image/svg+xml" },
+        .{ ".ttf", "font/ttf" },
         .{ ".txt", "text/plain" },
+        .{ ".webm", "video/webm" },
         .{ ".webp", "image/webp" },
+        .{ ".woff", "font/woff" },
+        .{ ".woff2", "font/woff2" },
+        .{ ".yaml", "text/yaml" },
+        .{ ".yml", "text/yaml" },
         .{ ".zip", "application/zip" },
     });
     return types.get(extension) orelse "application/octet-stream";
@@ -1374,7 +1424,7 @@ fn globMatch(pattern: []const u8, text: []const u8) bool {
 
 /// True when `pattern` admits web hosts it does not name (`*`, `*://*`,
 /// `http://*:8080`): the probe host cannot occur in a configured pattern.
-fn corsPatternNamesNoHost(pattern: []const u8) bool {
+pub fn corsPatternNamesNoHost(pattern: []const u8) bool {
     const port = if (std.mem.findScalarLast(u8, pattern, ':')) |i| i + 1 else pattern.len;
     const has_port = port < pattern.len and for (pattern[port..]) |c| {
         if (!std.ascii.isDigit(c) and c != '*') break false;
@@ -1426,9 +1476,9 @@ fn trustedOriginIP(trusted: *const authz.TrustedConfig, origin: []const u8) bool
     if (!std.mem.startsWith(u8, origin, "http://") and !std.mem.startsWith(u8, origin, "https://")) return false;
     const uri = std.Uri.parse(origin) catch return false;
     if (uri.user != null or uri.password != null) return false;
-    const host = uri.host orelse return false;
-    // Moonraker's Origin fallback only extracts unbracketed IPv4 literals.
-    const ip = net.IpAddress.parseIp4(host.percent_encoded, 0) catch return false;
+    const raw = (uri.host orelse return false).percent_encoded;
+    const host = if (raw.len >= 2 and raw[0] == '[' and raw[raw.len - 1] == ']') raw[1 .. raw.len - 1] else raw;
+    const ip = net.IpAddress.parseIp4(host, 0) catch net.IpAddress.parseIp6(host, 0) catch return false;
     return trusted.isTrusted(ip);
 }
 
@@ -1485,6 +1535,7 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             .{ "x-api-key", "api_key" },
             .{ "x-real-ip", "x_real_ip" },
             .{ "x-forwarded-for", "x_forwarded_for" },
+            .{ "x-forwarded-proto", "x_forwarded_proto" },
             .{ "origin", "origin" },
             .{ "host", "host" },
             .{ "content-type", "content_type" },
@@ -1532,6 +1583,8 @@ const max_upload_parts = 32;
 const max_part_header_lines = 16;
 /// RFC 2046 boundary: at most 70 characters, after the leading "--".
 const max_boundary_line = 2 + 70;
+/// Cap on an optional RFC 2046 preamble before the opening boundary line.
+const max_preamble_bytes = 16 * 1024;
 
 /// Read the full request body into `alloc`, answering `Expect: 100-continue`.
 /// Returns an empty slice when there is no body.
@@ -1701,10 +1754,11 @@ fn handleUploadStreaming(
     srv: *Server,
     fctx: *file_manager.FileCtx,
     req: *std.http.Server.Request,
+    creds: HttpCreds,
     alloc: std.mem.Allocator,
     /// true for the OctoPrint `/api/files/local` slicer-upload endpoint, which
     /// returns the OctoPrint response shape (raw, wrap_result=false) instead of
-    /// Moonraker's `{result: ...}`.
+    /// Moonraker's upload object.
     octoprint: bool,
 ) !Response {
     const io = srv.io;
@@ -1714,11 +1768,32 @@ fn handleUploadStreaming(
         error.WriteFailed => return err,
     };
 
-    // First line is "--<boundary>\r\n"; the inter-part separator is "\r\n--<boundary>".
+    const header_boundary = if (creds.content_type) |ct| extractHeaderParam(alloc, ct, "boundary") else null;
+    const expected_line = if (header_boundary) |b| blk: {
+        if (b.len == 0 or b.len + 2 > max_boundary_line) return errorResponse(alloc, .bad_request, "Invalid upload form");
+        break :blk try alloc.print("--{s}", .{b});
+    } else null;
+
+    // Opening boundary line ("--<boundary>\r\n"). When Content-Type supplies a
+    // boundary, match it strictly and allow a bounded RFC 2046 preamble before it.
     const first = r.takeDelimiterInclusive('\n') catch return errorResponse(alloc, .bad_request, "Invalid upload form");
-    const boundary_line = std.mem.trimEnd(u8, first, "\r\n");
+    var boundary_line = std.mem.trimEnd(u8, first, "\r\n");
+    if (expected_line) |expected| {
+        if (!std.mem.eql(u8, boundary_line, expected)) {
+            var skipped: usize = first.len;
+            while (skipped < max_preamble_bytes) {
+                const line = r.takeDelimiterInclusive('\n') catch return errorResponse(alloc, .bad_request, "Invalid upload form");
+                skipped += line.len;
+                const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+                if (std.mem.eql(u8, trimmed, expected)) {
+                    boundary_line = expected;
+                    break;
+                }
+            } else return errorResponse(alloc, .bad_request, "Invalid upload form");
+        }
+    }
     // An over-long boundary would make the separator outgrow the read buffer.
-    if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len > max_boundary_line) return errorResponse(alloc, .bad_request, "Invalid upload form");
+    if (!std.mem.startsWith(u8, boundary_line, "--") or boundary_line.len <= 2 or boundary_line.len > max_boundary_line) return errorResponse(alloc, .bad_request, "Invalid upload form");
     const part_sep = try alloc.print("\r\n{s}", .{boundary_line});
 
     var root_field: ?[]const u8 = null;
@@ -1752,18 +1827,50 @@ fn handleUploadStreaming(
         if (upload_filename) |filename| {
             if (file_name != null) return errorResponse(alloc, .bad_request, "Only one upload file is permitted");
             file_name = try alloc.dupe(u8, filename);
-            // File part: resolve the destination from the fields seen so far and
-            // stream its content straight to disk.
+            // Stream the file straight to disk without creating directories
+            // before later form fields (`root`, `path`) arrive: clients such as
+            // Fluidd send `file` (with a nested filename like `mod_data/user.cfg`)
+            // before `root=config`. Stage directly in the destination directory
+            // only when it already exists and the root is known (or top-level
+            // gcodes), else stage in a writable root and let `finishUpload`
+            // relocate it once every field has been read.
             const root_name = root_field orelse "gcodes";
             const req_path = if (path_field) |p|
                 try alloc.print("{s}/{s}/{s}", .{ root_name, std.mem.trim(u8, p, "/"), filename })
             else
                 try alloc.print("{s}/{s}", .{ root_name, filename });
-            const res = file_manager.resolveRequestPath(fctx, alloc, req_path) catch
-                return errorResponse(alloc, .bad_request, "Invalid upload path");
-            staged_destination = res;
-            if (!res.root.full_access or res.rel.len == 0) return errorResponse(alloc, .bad_request, "Invalid upload path");
-            upload_parent = res.parent(io, alloc, .{ .make_path = true }) catch return errorResponse(alloc, .bad_request, "Invalid upload path");
+            if (root_field != null) {
+                const res = file_manager.resolveRequestPath(fctx, alloc, req_path) catch
+                    return errorResponse(alloc, .bad_request, "Invalid upload path");
+                if (!res.root.full_access or res.rel.len == 0) return errorResponse(alloc, .bad_request, "Invalid upload path");
+                if (res.parent(io, alloc, .{ .make_path = false, .follow_leaf = true })) |parent| {
+                    upload_parent = parent;
+                    staged_destination = res;
+                } else |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return errorResponse(alloc, .bad_request, "Invalid upload path"),
+                }
+            } else if (path_field == null and std.mem.findScalar(u8, std.mem.trim(u8, filename, "/"), '/') == null) {
+                if (file_manager.resolveRequestPath(fctx, alloc, req_path)) |res| {
+                    if (res.root.full_access and res.rel.len != 0) {
+                        if (res.parent(io, alloc, .{ .make_path = false, .follow_leaf = true })) |parent| {
+                            upload_parent = parent;
+                            staged_destination = res;
+                        } else |_| {}
+                    }
+                } else |_| {}
+            }
+            if (upload_parent == null) {
+                const stage_root = blk: {
+                    if (root_field) |rname| if (fctx.findRoot(rname)) |rt| if (rt.full_access) break :blk rt;
+                    if (fctx.findRoot("gcodes")) |rt| if (rt.full_access) break :blk rt;
+                    for (fctx.roots) |rt| if (rt.full_access) break :blk rt;
+                    return errorResponse(alloc, .bad_request, "Invalid upload path");
+                };
+                const stage_res: file_manager.Resolved = .{ .root = stage_root, .rel = "upload", .abs = stage_root.path };
+                upload_parent = stage_res.parent(io, alloc, .{ .make_path = false }) catch return errorResponse(alloc, .bad_request, "Invalid upload path");
+                staged_destination = null;
+            }
             staged = upload_parent.?.dir.createFileAtomic(io, upload_parent.?.name, .{ .replace = true }) catch return errorResponse(alloc, .internal_server_error, "Write error");
             var wbuf2: [32 * 1024]u8 = undefined;
             var fw = staged.?.file.writer(io, &wbuf2);
@@ -1773,7 +1880,7 @@ fn handleUploadStreaming(
             };
             fw.interface.flush() catch return errorResponse(alloc, .internal_server_error, "Write error");
             staged.?.file.sync(io) catch return errorResponse(alloc, .internal_server_error, "Write error");
-        } else if (extractDispositionField(cd, "name")) |n| {
+        } else if (extractDispositionField(alloc, cd, "name")) |n| {
             // Small field value. Print/select fields may follow the file part.
             var vb: std.Io.Writer.Allocating = .init(alloc);
             streamUntilSeparator(r, &vb.writer, part_sep, max_field_bytes) catch |err| {
@@ -1781,7 +1888,8 @@ fn handleUploadStreaming(
                 return errorResponse(alloc, status, message);
             };
             if (std.mem.eql(u8, n, "root")) {
-                root_field = vb.written();
+                const trimmed = std.mem.trim(u8, vb.written(), " \t\r\n");
+                if (trimmed.len != 0) root_field = try std.ascii.allocLowerString(alloc, trimmed);
             } else if (std.mem.eql(u8, n, "path")) {
                 path_field = vb.written();
             } else if (std.mem.eql(u8, n, "plateindex")) {
@@ -1789,10 +1897,15 @@ fn handleUploadStreaming(
             } else if (std.mem.eql(u8, n, "checksum")) {
                 checksum = vb.written();
             } else if (std.mem.eql(u8, n, "print")) {
-                var params: std.json.ObjectMap = .empty;
-                try params.put(alloc, "print", .{ .string = vb.written() });
-                print_requested = @import("../json/params.zig").required(bool, .{ .object = params }, "print") catch
-                    return errorResponse(alloc, .bad_request, "Invalid print argument");
+                const value = std.mem.trim(u8, vb.written(), " \t\r\n");
+                if (value.len == 0) {
+                    print_requested = false;
+                } else {
+                    var params: std.json.ObjectMap = .empty;
+                    try params.put(alloc, "print", .{ .string = value });
+                    print_requested = @import("../json/params.zig").required(bool, .{ .object = params }, "print") catch
+                        return errorResponse(alloc, .bad_request, "Invalid print argument");
+                }
             }
         } else {
             // Unknown field: discard, but still bound it so it can't run forever.
@@ -1804,7 +1917,12 @@ fn handleUploadStreaming(
 
         // After the separator: "--" terminates the body; otherwise "\r\n" then the next part.
         const lead = r.peek(2) catch return errorResponse(alloc, .bad_request, "Invalid upload form");
-        if (lead[0] == '-' and lead[1] == '-') break :parts;
+        if (lead[0] == '-' and lead[1] == '-') {
+            // Drain the closing "--\r\n" (and any chunked trailer) so closing
+            // the socket does not send a TCP RST while unread bytes remain.
+            _ = r.discardShort(max_discarded_body) catch {};
+            break :parts;
+        }
         if (!std.mem.eql(u8, lead, "\r\n")) return errorResponse(alloc, .bad_request, "Invalid upload form");
         r.toss(2);
     }
@@ -1821,7 +1939,7 @@ fn handleUploadStreaming(
             return errorResponse(alloc, .unprocessable_entity, message);
         }
     }
-    const res = file_manager.finishUpload(fctx, alloc, &staged.?, staged_destination.?, root_field orelse "gcodes", path_field orelse "", filename, plate_index) catch |err| {
+    const res = file_manager.finishUpload(fctx, alloc, &staged.?, staged_destination, root_field orelse "gcodes", path_field orelse "", filename, plate_index) catch |err| {
         const status: std.http.Status, const message: []const u8 = switch (err) {
             error.FileInUse => .{ .forbidden, "File currently in use" },
             error.Forbidden => .{ .forbidden, "Path forbidden" },
@@ -1889,32 +2007,122 @@ fn handleUploadStreaming(
         try out.put(alloc, "done", .{ .bool = true });
         return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = out }, .{}) };
     }
-    return .{ .status = .ok, .body = try wrapResult(alloc, result) };
+    const location = blk: {
+        const host = creds.host orelse break :blk null;
+        if (host.len == 0) break :blk null;
+        for (host) |c| if (std.ascii.isControl(c) or std.ascii.isWhitespace(c) or c == '/' or c == '?' or c == '#' or c == '@') break :blk null;
+        const proto = if (srv.use_xheaders and creds.proxy_ip != null and creds.x_forwarded_proto != null and std.ascii.eqlIgnoreCase(creds.x_forwarded_proto.?, "https")) "https" else "http";
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        errdefer out.deinit();
+        const w = &out.writer;
+        try w.print("{s}://{s}/server/files/{s}/", .{ proto, host, res.root.name });
+        var parts = std.mem.splitScalar(u8, res.rel, '/');
+        var first_part = true;
+        while (parts.next()) |part| {
+            if (!first_part) try w.writeByte('/');
+            first_part = false;
+            try std.Uri.Component.percentEncode(w, part, struct {
+                fn unreserved(c: u8) bool {
+                    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
+                }
+            }.unreserved);
+        }
+        break :blk try out.toOwnedSlice();
+    };
+    return .{
+        .status = .created,
+        .body = try std.json.Stringify.valueAlloc(alloc, jv.StringifyValue{ .value = result }, .{}),
+        .location = location,
+    };
 }
 
-/// Extract a `key="value"` parameter from a Content-Disposition header block.
-fn extractDispositionField(headers: []const u8, key: []const u8) ?[]const u8 {
-    var search_buf: [80]u8 = undefined;
-    if (key.len + 2 > search_buf.len) return null;
-    const needle = std.mem.print(&search_buf, "{s}=\"", .{key}) catch return null;
-    const idx = std.mem.find(u8, headers, needle) orelse return null;
-    const start = idx + needle.len;
-    const end = std.mem.findScalarPos(u8, headers, start, '"') orelse return null;
-    return headers[start..end];
+/// Extract a parameter (`key="value"` or `key=token`) from a header value
+/// (`Content-Type` or `Content-Disposition`). Case-insensitive on `key`,
+/// enforces parameter boundaries, allows optional whitespace around `=`, and
+/// unescapes `\"`/`\\` inside quoted strings.
+fn extractHeaderParam(alloc: std.mem.Allocator, headers: []const u8, key: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    // Skip a leading header name such as "Content-Disposition:" only when the
+    // prefix before ':' is a valid HTTP field-name token (so values like
+    // filename="12:00.gcode" are never discarded).
+    if (std.mem.findScalar(u8, headers, ':')) |colon| {
+        const prefix = headers[0..colon];
+        const is_field_name = prefix.len != 0 and for (prefix) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-') break false;
+        } else true;
+        if (is_field_name) {
+            pos = std.mem.findScalarPos(u8, headers, colon + 1, ';') orelse return null;
+            pos += 1;
+        }
+    }
+    while (pos < headers.len) {
+        while (pos < headers.len and (headers[pos] == ' ' or headers[pos] == '\t' or headers[pos] == ';')) pos += 1;
+        if (pos >= headers.len) return null;
+        const name_start = pos;
+        while (pos < headers.len and headers[pos] != '=' and headers[pos] != ';' and headers[pos] != ' ' and headers[pos] != '\t') pos += 1;
+        const param_name = headers[name_start..pos];
+        while (pos < headers.len and (headers[pos] == ' ' or headers[pos] == '\t')) pos += 1;
+        if (pos >= headers.len or headers[pos] != '=') {
+            pos = (std.mem.findScalarPos(u8, headers, pos, ';') orelse return null) + 1;
+            continue;
+        }
+        pos += 1; // '='
+        while (pos < headers.len and (headers[pos] == ' ' or headers[pos] == '\t')) pos += 1;
+        const matches = std.ascii.eqlIgnoreCase(param_name, key);
+        if (pos >= headers.len or headers[pos] == ';') {
+            if (matches) return "";
+            continue;
+        }
+        if (headers[pos] == '"') {
+            const start = pos + 1;
+            var i = start;
+            var has_escape = false;
+            while (i < headers.len) : (i += 1) {
+                if (headers[i] == '\\' and i + 1 < headers.len) {
+                    has_escape = true;
+                    i += 1;
+                } else if (headers[i] == '"') {
+                    if (matches) {
+                        if (!has_escape) return headers[start..i];
+                        var out: std.Io.Writer.Allocating = .init(alloc);
+                        var j = start;
+                        while (j < i) : (j += 1) {
+                            if (headers[j] == '\\' and j + 1 < i) j += 1;
+                            out.writer.writeByte(headers[j]) catch {
+                                out.deinit();
+                                return null;
+                            };
+                        }
+                        return out.toOwnedSlice() catch {
+                            out.deinit();
+                            return null;
+                        };
+                    }
+                    pos = i + 1;
+                    break;
+                }
+            } else return null;
+            const next_semi = std.mem.findScalarPos(u8, headers, pos, ';') orelse return null;
+            pos = next_semi + 1;
+            continue;
+        }
+        const end = std.mem.findAnyPos(u8, headers, pos, "; \t\r\n") orelse headers.len;
+        if (matches) return headers[pos..end];
+        pos = (std.mem.findScalarPos(u8, headers, end, ';') orelse return null) + 1;
+    }
+    return null;
+}
+
+/// Extract a parameter from a Content-Disposition header line.
+fn extractDispositionField(alloc: std.mem.Allocator, headers: []const u8, key: []const u8) ?[]const u8 {
+    return extractHeaderParam(alloc, headers, key);
 }
 
 /// RFC 5987 `filename*` value: `charset'lang'percent-encoded`.
 /// Only UTF-8 is accepted; other charsets and malformed values yield
 /// null so the caller falls back to plain `filename`.
 fn extractDispositionFieldStar(alloc: std.mem.Allocator, headers: []const u8) ?[]const u8 {
-    // filename* is normally an unquoted token; accept a quoted form too.
-    const raw = blk: {
-        if (extractDispositionField(headers, "filename*")) |quoted| break :blk quoted;
-        const idx = std.mem.findPos(u8, headers, 0, "filename*=") orelse return null;
-        const start = idx + "filename*=".len;
-        const end = std.mem.findAnyPos(u8, headers, start, "; \t\r\n\"") orelse headers.len;
-        break :blk headers[start..end];
-    };
+    const raw = extractDispositionField(alloc, headers, "filename*") orelse return null;
     const q1 = std.mem.findScalar(u8, raw, 0x27) orelse return null;
     const rest = raw[q1 + 1 ..];
     const q2 = std.mem.findScalar(u8, rest, 0x27) orelse return null;
@@ -1941,7 +2149,7 @@ fn extractDispositionFieldStar(alloc: std.mem.Allocator, headers: []const u8) ?[
 /// instead of treating the part as a plain form field.
 fn extractUploadFilename(alloc: std.mem.Allocator, headers: []const u8) error{InvalidParams}!?[]const u8 {
     if (extractDispositionFieldStar(alloc, headers)) |star| return star;
-    const plain = extractDispositionField(headers, "filename") orelse return null;
+    const plain = extractDispositionField(alloc, headers, "filename") orelse return null;
     if (!std.unicode.utf8ValidateSlice(plain)) return error.InvalidParams;
     return plain;
 }
@@ -2063,7 +2271,7 @@ test "extractDispositionFieldStar: RFC5987 UTF-8 filename, fallback otherwise" {
     try std.testing.expect(extractDispositionFieldStar(a, "filename*=UTF-8''caf%FF.gcode") == null);
     // Language tag tolerated; plain filename still parses alongside.
     try std.testing.expectEqualStrings("x.gcode", extractDispositionFieldStar(a, "filename*=utf-8'en'x.gcode").?);
-    try std.testing.expectEqualStrings("a b.gcode", extractDispositionField("filename=\"a b.gcode\"", "filename").?);
+    try std.testing.expectEqualStrings("a b.gcode", extractDispositionField(a, "filename=\"a b.gcode\"", "filename").?);
 }
 
 test "extractUploadFilename: plain filename rules and invalid UTF-8 rejection" {
@@ -2081,32 +2289,45 @@ test "extractUploadFilename: plain filename rules and invalid UTF-8 rejection" {
 }
 
 test "extractDispositionField: parses filename and name, handles missing/oversized" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     const cd = "Content-Disposition: form-data; name=\"file\"; filename=\"a b.gcode\"";
-    try std.testing.expectEqualStrings("a b.gcode", extractDispositionField(cd, "filename").?);
-    try std.testing.expectEqualStrings("file", extractDispositionField(cd, "name").?);
+    try std.testing.expectEqualStrings("a b.gcode", extractDispositionField(a, cd, "filename").?);
+    try std.testing.expectEqualStrings("file", extractDispositionField(a, cd, "name").?);
+    // Case-insensitive keys, whitespace around '=', unquoted tokens, escapes, and boundaries.
+    try std.testing.expectEqualStrings("tok.gcode", extractDispositionField(a, "Content-Disposition: form-data; FILENAME = tok.gcode", "filename").?);
+    try std.testing.expectEqualStrings("a\"b\\c.gcode", extractDispositionField(a, "Content-Disposition: form-data; filename=\"a\\\"b\\\\c.gcode\"", "filename").?);
+    try std.testing.expect(extractDispositionField(a, "xname=\"evil\"; filename*=UTF-8''ok.gcode", "name") == null);
+    try std.testing.expect(extractDispositionField(a, "xname=\"evil\"; filename*=UTF-8''ok.gcode", "filename") == null);
+    try std.testing.expect(extractDispositionField(a, "form-data; name=\"a;filename=evil.gcode\"", "filename") == null);
+    try std.testing.expectEqualStrings("12:00.gcode", extractDispositionField(a, "form-data; filename=\"12:00.gcode\"", "filename").?);
+    try std.testing.expectEqualStrings("ok.gcode", extractDispositionField(a, "Content-Disposition: form-data; name=\"a\\\"b\"; filename=\"ok.gcode\"", "filename").?);
+    // Boundary extraction from Content-Type (quoted and unquoted).
+    try std.testing.expectEqualStrings("abc-123", extractHeaderParam(a, "multipart/form-data; boundary=\"abc-123\"", "boundary").?);
+    try std.testing.expectEqualStrings("xyz", extractHeaderParam(a, "multipart/form-data; charset=utf-8; BOUNDARY=xyz", "boundary").?);
     // Missing key → null.
-    try std.testing.expect(extractDispositionField(cd, "charset") == null);
+    try std.testing.expect(extractDispositionField(a, cd, "charset") == null);
     // Unterminated quote → null (no closing ").
-    try std.testing.expect(extractDispositionField("name=\"unterminated", "name") == null);
-    // Key longer than the search buffer → null, no overflow.
-    const long_key: [64]u8 = @splat('x');
-    try std.testing.expect(extractDispositionField(cd, &long_key) == null);
+    try std.testing.expect(extractDispositionField(a, "name=\"unterminated", "name") == null);
+    // Key longer than the header → null, no overflow.
+    const long_key: [128]u8 = @splat('x');
+    try std.testing.expect(extractDispositionField(a, cd, &long_key) == null);
     // Empty value is valid and returns "".
-    try std.testing.expectEqualStrings("", extractDispositionField("name=\"\"", "name").?);
+    try std.testing.expectEqualStrings("", extractDispositionField(a, "name=\"\"", "name").?);
 }
 
 test "fuzz extractDispositionField: arbitrary header bytes never crash" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
             var hdr: [256]u8 = undefined;
             const n = smith.valueRangeAtMostWithHash(u32, 0, hdr.len, 1);
             smith.bytesWithHash(hdr[0..n], 2);
-            // Any returned slice must lie within the input header bytes.
-            inline for (.{ "filename", "name", "charset" }) |key| {
-                if (extractDispositionField(hdr[0..n], key)) |v| {
-                    const base = @intFromPtr(hdr[0..n].ptr);
-                    const vp = @intFromPtr(v.ptr);
-                    try std.testing.expect(vp >= base and vp + v.len <= base + n);
+            inline for (.{ "filename", "name", "charset", "boundary" }) |key| {
+                if (extractDispositionField(arena.allocator(), hdr[0..n], key)) |v| {
+                    try std.testing.expect(v.len <= n);
                 }
             }
         }
@@ -2116,23 +2337,23 @@ test "fuzz extractDispositionField: arbitrary header bytes never crash" {
 test "fuzz extractDispositionFieldStar: arbitrary RFC5987 filename star yields valid UTF-8 or null" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            const a = std.testing.allocator;
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
             const prefix = "Content-Disposition: form-data; name=\"file\"; filename*=";
             var hdr: [256]u8 = undefined;
             @memcpy(hdr[0..prefix.len], prefix);
             const tail_len = smith.valueRangeAtMostWithHash(u32, 0, hdr.len - prefix.len, 1);
             smith.bytesWithHash(hdr[prefix.len .. prefix.len + tail_len], 2);
             if (smith.valueWithHash(u8, 3) % 2 == 0 and tail_len + 8 < hdr.len - prefix.len) {
-                const cs = "UTF-8\'\'";
+                const cs = "UTF-8''";
                 @memcpy(hdr[prefix.len + tail_len ..][0..cs.len], cs);
                 const total = prefix.len + tail_len + cs.len;
                 const decoded = extractDispositionFieldStar(a, hdr[0..total]) orelse return;
-                defer if (decoded.ptr != hdr[0..].ptr) a.free(decoded);
                 try std.testing.expect(std.unicode.utf8ValidateSlice(decoded));
                 return;
             }
             const decoded = extractDispositionFieldStar(a, hdr[0 .. prefix.len + tail_len]) orelse return;
-            defer if (decoded.ptr != hdr[0..].ptr) a.free(decoded);
             try std.testing.expect(std.unicode.utf8ValidateSlice(decoded));
             try std.testing.expect(decoded.len <= tail_len);
         }
@@ -2953,6 +3174,20 @@ test "downloadType names the types of theme files and never one that runs" {
     for ([_][2][]const u8{
         .{ ".css", "text/css" },
         .{ ".SVG", "image/svg+xml" },
+        .{ ".woff2", "font/woff2" },
+        .{ ".woff", "font/woff" },
+        .{ ".ttf", "font/ttf" },
+        .{ ".otf", "font/otf" },
+        .{ ".csv", "text/csv" },
+        .{ ".md", "text/markdown" },
+        .{ ".pdf", "application/pdf" },
+        .{ ".yaml", "text/yaml" },
+        .{ ".yml", "text/yaml" },
+        .{ ".ini", "text/plain" },
+        .{ ".conf", "text/plain" },
+        .{ ".webm", "video/webm" },
+        .{ ".bmp", "image/bmp" },
+        .{ ".avif", "image/avif" },
         .{ ".gcode", "text/plain" },
         .{ ".html", "application/octet-stream" },
         .{ ".js", "application/octet-stream" },
@@ -3618,9 +3853,50 @@ test "originAllowed matches the Host header or cors_domains" {
     const cors = [_][]const u8{"*.example.com"};
     try std.testing.expect(originAllowed(&.{}, null, "h:1", null, true));
     try std.testing.expect(originAllowed(&.{}, "http://Printer.local:7125/path", "printer.local:7125", null, true));
+    try std.testing.expect(originAllowed(&.{}, "http://printer.local", "printer.local:80", null, false));
+    try std.testing.expect(originAllowed(&.{}, "http://printer.local:80", "printer.local", null, false));
+    try std.testing.expect(originAllowed(&.{}, "https://printer.local", "printer.local:443", null, false));
+    try std.testing.expect(originAllowed(&.{}, "http://[::1]:80", "[::1]", null, false));
+    try std.testing.expect(!originAllowed(&.{}, "http://printer.local", "printer.local:443", null, false));
     try std.testing.expect(!originAllowed(&.{}, "http://evil.example", "printer.local:7125", null, true));
     try std.testing.expect(!originAllowed(&.{}, "http://printer.local", "printer.local:7125", null, true));
     try std.testing.expect(originAllowed(&cors, "https://ui.example.com", "printer.local", null, true));
+}
+
+test "trustedOriginIP trusts configured IPv4 and IPv6 LAN origins" {
+    const trusted: authz.TrustedConfig = .{
+        .ips = &.{try net.IpAddress.parseIp6("::1", 0)},
+        .ranges = &.{
+            .{ .addr = try net.IpAddress.parseIp4("192.168.0.0", 0), .prefix = 16 },
+            .{ .addr = try net.IpAddress.parseIp6("fd00::", 0), .prefix = 8 },
+        },
+    };
+    try std.testing.expect(trustedOriginIP(&trusted, "http://192.168.1.50"));
+    try std.testing.expect(trustedOriginIP(&trusted, "http://[::1]"));
+    try std.testing.expect(trustedOriginIP(&trusted, "http://[fd00::1]:8080"));
+    try std.testing.expect(!trustedOriginIP(&trusted, "http://[2001:db8::1]"));
+    try std.testing.expect(!trustedOriginIP(&trusted, "http://evil.example"));
+}
+
+test "fuzz stripDefaultPort and trustedOriginIP accept arbitrary inputs" {
+    const trusted: authz.TrustedConfig = .{
+        .ips = &.{try net.IpAddress.parseIp6("::1", 0)},
+        .ranges = &.{.{ .addr = try net.IpAddress.parseIp4("127.0.0.0", 0), .prefix = 8 }},
+    };
+    try std.testing.fuzz(&trusted, struct {
+        fn run(cfg: *const authz.TrustedConfig, smith: *std.testing.Smith) anyerror!void {
+            var buf: [48]u8 = undefined;
+            const len = smith.valueRangeAtMostWithHash(u8, 0, buf.len, 0);
+            smith.bytesWithHash(buf[0..len], 1);
+            const slice = buf[0..len];
+            for ([_][]const u8{ ":80", ":443", "" }) |port| {
+                const stripped = stripDefaultPort(slice, port);
+                try std.testing.expect(stripped.len <= slice.len);
+                try std.testing.expect(std.mem.startsWith(u8, slice, stripped));
+            }
+            _ = trustedOriginIP(cfg, slice);
+        }
+    }.run, .{});
 }
 
 test "corsOriginAllowed: wildcard requires a real subdomain" {
@@ -3852,6 +4128,94 @@ test "an uploaded file has the default mode, so Klippy can read it as another us
     try std.testing.expectEqual((try dir.statFile(ts.io, "plain", .{})).permissions, (try dir.statFile(ts.io, "a.gcode", .{})).permissions);
 }
 
+test "upload with file before root and path does not create or clash with gcodes subdirs" {
+    const alloc = std.testing.allocator;
+    const ts = try @import("../testutil/server.zig").TestServer.init(alloc);
+    defer ts.stop();
+    // Place a regular file at gcodes/mod_data: staging config/mod_data/user.cfg
+    // must neither fail on it nor create a directory in gcodes.
+    try ts.tmp.dir.writeFile(ts.io, .{ .sub_path = "gcodes/mod_data", .data = "keep" });
+    // Fluidd editor save order: file with nested filename first, then root=config.
+    const nested =
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mod_data/user.cfg\"\r\nContent-Type: text/plain\r\n\r\n[gcode_macro TEST]\n\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nconfig\r\n" ++
+        "--b--\r\n";
+    const r1 = try ts.postJson(alloc, "/server/files/upload", nested);
+    defer alloc.free(r1);
+    try std.testing.expect(std.mem.find(u8, r1, "\"error\"") == null);
+    const saved = try ts.tmp.dir.readFileAlloc(ts.io, "config/mod_data/user.cfg", alloc, .limited(256));
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("[gcode_macro TEST]\n", saved);
+    const intact = try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/mod_data", alloc, .limited(32));
+    defer alloc.free(intact);
+    try std.testing.expectEqualStrings("keep", intact);
+
+    // File first, then path, uppercase root, and empty print flag.
+    const split =
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"second.cfg\"\r\n\r\nok=1\n\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\nmod_data\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nCONFIG\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"print\"\r\n\r\n\r\n" ++
+        "--b--\r\n";
+    const r2 = try ts.postJson(alloc, "/server/files/upload", split);
+    defer alloc.free(r2);
+    try std.testing.expect(std.mem.find(u8, r2, "\"error\"") == null);
+    const second = try ts.tmp.dir.readFileAlloc(ts.io, "config/mod_data/second.cfg", alloc, .limited(256));
+    defer alloc.free(second);
+    try std.testing.expectEqualStrings("ok=1\n", second);
+
+    // Empty root field falls back to gcodes.
+    const empty_root =
+        "--b\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\n\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fallback.gcode\"\r\n\r\nG28\n\r\n" ++
+        "--b--\r\n";
+    const r3 = try ts.postJson(alloc, "/server/files/upload", empty_root);
+    defer alloc.free(r3);
+    try std.testing.expect(std.mem.find(u8, r3, "\"error\"") == null);
+    try std.testing.expect(ts.app.file_ctx.fileExists("gcodes", "fallback.gcode"));
+
+    // RFC 2046 preamble + quoted boundary + HTTP 201 Created + Location header + unwrapped body.
+    const preamble_body =
+        "This is a preamble\r\n" ++
+        "--real-b\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nconfig\r\n" ++
+        "--real-b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sub/my file.cfg\"\r\n\r\nx=1\n\r\n" ++
+        "--real-b--\r\n";
+    const stream = try (try net.IpAddress.parse("127.0.0.1", ts.port())).connect(ts.io, .{ .mode = .stream });
+    defer stream.close(ts.io);
+    var deadline: SocketDeadline = .{ .base_io = ts.io, .timeout = .{ .deadline = .fromNow(ts.io, .{ .raw = .fromSeconds(5), .clock = .awake }) } };
+    var wb: [1024]u8 = undefined;
+    var writer = stream.writer(deadline.io(), &wb);
+    try writer.interface.print("POST /server/files/upload HTTP/1.1\r\nHost: printer.local:7125\r\nContent-Type: multipart/form-data; boundary=\"real-b\"\r\nContent-Length: {d}\r\n\r\n{s}", .{ preamble_body.len, preamble_body });
+    try writer.interface.flush();
+    var rb: [4096]u8 = undefined;
+    var reader = stream.reader(deadline.io(), &rb);
+    try std.testing.expectEqualStrings("HTTP/1.1 201 Created\r\n", try reader.interface.takeDelimiterInclusive('\n'));
+    var got_location = false;
+    while (true) {
+        const line = try reader.interface.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+        if (std.ascii.eqlIgnoreCase(line, "Location: http://printer.local:7125/server/files/config/sub/my%20file.cfg\r\n")) got_location = true;
+    }
+    try std.testing.expect(got_location);
+    const body = try reader.interface.allocRemaining(alloc, .limited(4096));
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("result") == null);
+    try std.testing.expectEqualStrings("sub/my file.cfg", parsed.value.object.get("item").?.object.get("path").?.string);
+
+    // In-root leaf symlink upload updates the target while preserving the symlink.
+    try ts.tmp.dir.writeFile(ts.io, .{ .sub_path = "config/mod_data/target.cfg", .data = "old\n" });
+    try ts.tmp.dir.symLink(ts.io, "mod_data/target.cfg", "config/linked.cfg", .{});
+    const r4 = try ts.uploadFile(alloc, "config", null, "linked.cfg", "new\n");
+    defer alloc.free(r4);
+    try std.testing.expect(std.mem.find(u8, r4, "\"error\"") == null);
+    const linked_target = try ts.tmp.dir.readFileAlloc(ts.io, "config/mod_data/target.cfg", alloc, .limited(64));
+    defer alloc.free(linked_target);
+    try std.testing.expectEqualStrings("new\n", linked_target);
+    try std.testing.expectEqual(Io.File.Kind.sym_link, (try ts.tmp.dir.statFile(ts.io, "config/linked.cfg", .{ .follow_symlinks = false })).kind);
+}
+
 test "fuzz stagedSha256 matches a one-shot hash" {
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) anyerror!void {
@@ -3959,7 +4323,7 @@ test "fuzz streaming multipart upload: mutated forms never crash or publish part
                 try std.testing.expect(e == .object and e.object.get("code") != null);
                 try std.testing.expectError(error.FileNotFound, ts.tmp.dir.access(ts.io, "gcodes/fuzz.gcode", .{}));
             } else {
-                const item = parsed.value.object.get("result").?.object.get("item").?;
+                const item = parsed.value.object.get("item").?;
                 try std.testing.expectEqualStrings("gcodes", item.object.get("root").?.string);
             }
         }

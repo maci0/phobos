@@ -1,41 +1,14 @@
-//! Notification bus: server → client JSON-RPC notification fan-out.
+//! Notification bus: server → client JSON-RPC notification fan-out (mirrors
+//! `websockets.py::WebsocketManager.notify_clients`):
+//!   `{"jsonrpc":"2.0","method":"notify_<name>","params":[...]}` (omits `params`
+//!   when `.null`).
 //!
-//! Moonraker pushes events to websocket clients as JSON-RPC *notifications*
-//! (requests with no `id`). The wire shape, lifted verbatim from
-//! `websockets.py::WebsocketManager.notify_clients`:
-//!
-//!     msg = {'jsonrpc': "2.0", 'method': "notify_" + name}
-//!     if data:                       # data is the *args tuple from the event
-//!         msg['params'] = data       # => params is always a JSON ARRAY
-//!
-//! so a notification with payload looks like:
-//!
-//!     {"jsonrpc":"2.0","method":"notify_status_update","params":[{...},123.4]}
-//!
-//! and one with no payload omits `params` entirely:
-//!
-//!     {"jsonrpc":"2.0","method":"notify_klippy_ready"}
-//!
-//! `emit` takes the FULL method name (already including the `notify_` prefix,
-//! see `names` below) and a `params` value that must be a JSON array (matching
-//! Moonraker's `data` tuple). A `.null` params is treated as "no payload" and
-//! the `params` key is omitted, exactly like Moonraker's falsy-`data` check.
-//!
-//! Fan-out ordering: every emission is serialized through the shared `Core`
-//! lock, so concurrent emitters produce one deterministic total order (FIFO),
-//! matching Moonraker's single event-loop parity. All frames of a connection,
-//! replies included, go through its `outbox.Outbox`, so they never interleave.
-//!
-//! Subscription gating: `notify_status_update` is delivered only to connections
-//! subscribed to one of its objects (Moonraker masks unsubscribed uids); every
-//! other notification broadcasts to all authenticated connections. `emitStatusLocked`
-//! filters a complete update by each client's object and field subscriptions.
-//!
-//! Backpressure / slow clients: Moonraker queues messages per connection
-//! without bound and never blocks its loop. Here fan-out runs under the Core
-//! lock and never waits either: a frame the socket does not take at once goes to
-//! the connection's bounded queue (`outbox.zig`), and a client that stays behind
-//! is disconnected.
+//! `emit` expects the full `notify_*` name and a JSON array (or `.null`).
+//! Serialized through `Core` (FIFO total order) and sent via each connection's
+//! `outbox.Outbox` (non-blocking bounded queue; slow clients disconnected).
+//! `notify_status_update` goes only to clients subscribed to its objects
+//! (`emitStatusLocked` filters per object/field); all other notifications
+//! broadcast to authenticated connections.
 
 const std = @import("std");
 const Io = std.Io;

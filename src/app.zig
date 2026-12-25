@@ -1192,7 +1192,14 @@ pub const App = struct {
             var list: std.ArrayList([]const u8) = .empty;
             var it = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
             errdefer list.deinit(self.alloc);
-            while (it.next()) |dom| try list.append(self.alloc, dom);
+            var warned_wildcard = false;
+            while (it.next()) |dom| {
+                if (!warned_wildcard and http_transport.corsPatternNamesNoHost(dom)) {
+                    warned_wildcard = true;
+                    std.log.warn("[authorization] cors_domains entry '{s}' names no host: it allows credentialless reads and WebSocket upgrades, but not cross-origin POST/PUT/DELETE/PATCH (uploads/saves). List explicit origins instead.", .{dom});
+                }
+                try list.append(self.alloc, dom);
+            }
             self.cors_domains = try list.toOwnedSlice(self.alloc);
         }
 
@@ -1212,7 +1219,8 @@ pub const App = struct {
             // non-positive or unparseable present value is a startup error,
             // not a silently-kept default, for the same reason.
             if (try optional(cfg.getInt("authorization", "login_timeout"))) |days| {
-                if (days <= 0) return error.InvalidValue;
+                // Bound to avoid i64 overflow in `days * 86400` and `now + exp`.
+                if (days <= 0 or days > 365_000) return error.InvalidValue;
                 self.auth_ctx.login_timeout_days = days;
             }
             // default_source names the source assumed at login when the
@@ -1388,7 +1396,7 @@ pub const App = struct {
         const section = "update_manager";
         const auto_refresh = try optional(cfg.getBoolean(section, "enable_auto_refresh"));
         const interval = try optional(cfg.getInt(section, "refresh_interval"));
-        if (interval) |hours| if (hours <= 0) return cfg.reject("refresh_interval", error.InvalidValue);
+        if (interval) |hours| if (hours <= 0 or hours > 87_600) return cfg.reject("refresh_interval", error.InvalidValue);
         const window = if (cfg.get(section, "refresh_window")) |text|
             parseRefreshWindow(text) catch |err| return cfg.reject("refresh_window", err)
         else
@@ -1885,7 +1893,7 @@ pub const App = struct {
 
     fn publishRoots(self: *App, roots: []FileRoot) void {
         self.file_roots = roots;
-        self.file_ctx.roots = roots;
+        self.file_ctx.setRoots(roots);
         self.syncRegisteredDirectories();
     }
 

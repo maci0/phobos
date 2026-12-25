@@ -1,33 +1,15 @@
-//! confighelper.zig — configparser-compatible INI parser.
-//!
-//! Matches Moonraker's `confighelper.py` / Python `configparser` semantics:
-//!
-//!  * Sections:   [section name]  — names may contain spaces.
-//!  * Options:    key: value  OR  key = value  (both separators). Option
-//!                names are case-insensitive (configparser
-//!                `optionxform`, Unicode `str.lower`); section names are case-sensitive. An
-//!                option before any section header, a line without a
-//!                separator, or a repeated option within one section of one
-//!                file is a ParseError, as in Moonraker.
-//!  * Comments:   lines whose first non-whitespace char is `#` or `;` are
-//!                skipped entirely.  Moonraker's FileSourceWrapper ALSO
-//!                strips inline comments preceded by at least one space
-//!                (` #` / ` ;`), and un-escapes ` \#` / ` \;`.
-//!                We reproduce that behaviour.
-//!  * Multi-line: a value continues on subsequent lines that are MORE
-//!                indented than the option key line (configparser semantics).
-//!  * Includes:   [include <glob>] — resolved relative to the config-file
-//!                dir; later writes override earlier ones (last-write wins).
-//!                A file reached twice (a cycle or a repeated include) is
-//!                rejected; files are matched by inode because
-//!                `std.Io.File.Stat` has no device field.
-//!  * Duplicate sections across files are allowed (merged); duplicate
-//!                sections within the same file raise ParseError (matching
-//!                Moonraker's FileSourceWrapper._parse_file).
-//!
-//! Deviation from raw configparser: inline comment stripping is performed by
-//! Moonraker's FileSourceWrapper wrapper, not by configparser itself (which
-//! has inline_comment_prefixes unset).  We match the wrapper.
+//! confighelper.zig — INI parser matching Moonraker's `confighelper.py` /
+//! `FileSourceWrapper`:
+//! - `[section name]` (case-sensitive, spaces allowed); duplicate within one
+//!   file is `ParseError`, across files merges.
+//! - `key: value` or `key = value` (case-insensitive Unicode lower); option
+//!   before section, missing separator, or duplicate option in one file's
+//!   section is `ParseError`.
+//! - Skips `#`/`;` comment lines and strips space-preceded inline ` #`/` ;`
+//!   (unescaping ` \#`/` \;`).
+//! - Continuation lines must indent more than the option line.
+//! - `[include <glob>]` resolves relative to config dir (last-write wins;
+//!   cycles/repeated includes rejected by inode since `File.Stat` lacks dev).
 const std = @import("std");
 const backend = @import("backend.zig");
 const unicode_case = @import("../util/unicode_case.zig");

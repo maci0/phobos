@@ -1117,6 +1117,8 @@ pub const KlippyCtx = struct {
         /// becomes its reply, with `error.UpstreamRequestFailed`.
         client: std.json.Value = .null,
         subscriber: ?Subscriber = null,
+        /// Optional flag set to true once `writeFrame` succeeds.
+        sent: ?*bool = null,
     };
 
     /// Send one request and wait for its response. The result lives in `alloc`.
@@ -1176,6 +1178,7 @@ pub const KlippyCtx = struct {
                 const protection = io.swapCancelProtection(.blocked);
                 defer _ = io.swapCancelProtection(protection);
                 try self.writeFrame(io, frame);
+                if (options.sent) |flag| flag.* = true;
             }
             turn.pass();
             if (!registered or !turn.awaitsReply()) return .{ .string = "ok" };
@@ -1262,6 +1265,13 @@ pub const KlippyCtx = struct {
     /// Send a request on behalf of a client. `client` holds its params. `held` is Core
     /// when the caller holds it; it is released while waiting.
     pub fn requestFor(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+        return self.requestForWithTimeout(client, held, method, params, .none, null, alloc);
+    }
+
+    /// Like `requestFor`, with a bounded wait for the reply after the frame is sent.
+    /// When `sent` is non-null, it is set to true once `writeFrame` succeeds so
+    /// callers can distinguish a slow executing request from a pre-send failure.
+    pub fn requestForWithTimeout(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, timeout: std.Io.Timeout, sent: ?*bool, alloc: std.mem.Allocator) anyerror!std.json.Value {
         // Only a script needs Core here, so an emergency stop never waits for it.
         if (std.mem.eql(u8, method, "gcode/script")) {
             if (held != null) {
@@ -1275,7 +1285,7 @@ pub const KlippyCtx = struct {
         }
         const params_json = try serializeParams(alloc, params);
         defer if (params_json.len > 0) alloc.free(params_json);
-        return self.call(method, params_json, .{ .release = held, .client = client }, alloc);
+        return self.call(method, params_json, .{ .release = held, .client = client, .timeout = timeout, .sent = sent }, alloc);
     }
 
     /// Agent registration runs under Core and drops it for the Klippy RPC.

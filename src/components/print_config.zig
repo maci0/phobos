@@ -68,9 +68,15 @@ pub const PrintConfig = struct {
         var command: []const u8 = "SDCARD_PRINT_FILE";
         if (self.profile == .forge_x) {
             const io = self.io orelse return error.NotReady;
-            var dir = try std.Io.Dir.cwd().openDir(io, self.root, .{});
+            var dir = std.Io.Dir.cwd().openDir(io, self.root, .{}) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return alloc.print("{s} FILENAME=\"{s}\"", .{ command, escaped }),
+                else => return err,
+            };
             defer dir.close(io);
-            const config = try dir.readFileAlloc(io, "printer.cfg", alloc, .limited(max_printer_config_bytes));
+            const config = dir.readFileAlloc(io, "printer.cfg", alloc, .limited(max_printer_config_bytes)) catch |err| switch (err) {
+                error.FileNotFound => return alloc.print("{s} FILENAME=\"{s}\"", .{ command, escaped }),
+                else => return err,
+            };
             defer alloc.free(config);
             var lines = std.mem.splitScalar(u8, config, '\n');
             var stock = false;
@@ -82,16 +88,20 @@ pub const PrintConfig = struct {
                 }
             }
             if (stock) {
-                const vars = try dir.readFileAlloc(io, "mod_data/variables.cfg", alloc, .limited(max_variables_config_bytes));
-                defer alloc.free(vars);
-                var variables = std.mem.splitScalar(u8, vars, '\n');
                 var leveling = false;
-                while (variables.next()) |line| {
-                    const at = std.mem.findScalar(u8, line, '=') orelse continue;
-                    if (std.mem.eql(u8, std.mem.trim(u8, line[0..at], " \t\r"), "print_leveling")) {
-                        var values = std.mem.tokenizeAny(u8, line[at + 1 ..], " \t\r#;");
-                        leveling = std.mem.eql(u8, values.next() orelse "", "1");
+                if (dir.readFileAlloc(io, "mod_data/variables.cfg", alloc, .limited(max_variables_config_bytes))) |vars| {
+                    defer alloc.free(vars);
+                    var variables = std.mem.splitScalar(u8, vars, '\n');
+                    while (variables.next()) |line| {
+                        const at = std.mem.findScalar(u8, line, '=') orelse continue;
+                        if (std.mem.eql(u8, std.mem.trim(u8, line[0..at], " \t\r"), "print_leveling")) {
+                            var values = std.mem.tokenizeAny(u8, line[at + 1 ..], " \t\r#;");
+                            leveling = std.mem.eql(u8, values.next() orelse "", "1");
+                        }
                     }
+                } else |err| switch (err) {
+                    error.FileNotFound, error.NotDir => {},
+                    else => return err,
                 }
                 command = if (leveling) "LEVELING_PRINT_FILE" else "NOLEVELING_PRINT_FILE";
             }
@@ -121,6 +131,17 @@ test "print profile uses stock leveling macros and rereads the configuration" {
     const native = try config.script(alloc, "part.gcode");
     defer alloc.free(native);
     try std.testing.expectEqualStrings("SDCARD_PRINT_FILE FILENAME=\"part.gcode\"", native);
+    // Missing variables.cfg under stock mode defaults to NOLEVELING_PRINT_FILE;
+    // missing printer.cfg falls back to SDCARD_PRINT_FILE.
+    try tmp.dir.writeFile(io, .{ .sub_path = "printer.cfg", .data = "[include mod/stock.cfg]\n" });
+    try tmp.dir.deleteFile(io, "mod_data/variables.cfg");
+    const no_vars = try config.script(alloc, "part.gcode");
+    defer alloc.free(no_vars);
+    try std.testing.expectEqualStrings("NOLEVELING_PRINT_FILE FILENAME=\"part.gcode\"", no_vars);
+    try tmp.dir.deleteFile(io, "printer.cfg");
+    const no_cfg = try config.script(alloc, "part.gcode");
+    defer alloc.free(no_cfg);
+    try std.testing.expectEqualStrings("SDCARD_PRINT_FILE FILENAME=\"part.gcode\"", no_cfg);
     const upstream = try (PrintConfig{}).script(alloc, "part.gcode");
     defer alloc.free(upstream);
     try std.testing.expectEqualStrings(native, upstream);

@@ -1,46 +1,21 @@
-//! server.spoolman.* API component: Moonraker-compatible spoolman integration.
-//!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/spoolman.py` (SpoolManager):
-//!
-//!   GET/POST /server/spoolman/spool_id → server.spoolman.get_spool_id
-//!                                        server.spoolman.post_spool_id
+//! server.spoolman.* component (mirrors `spoolman.py` SpoolManager):
+//!   GET/POST /server/spoolman/spool_id → server.spoolman.{get,post}_spool_id
 //!   POST     /server/spoolman/proxy    → server.spoolman.proxy
 //!   GET      /server/spoolman/status   → server.spoolman.status
 //!
-//! Active spool ID is persisted in the DataStore under
-//! namespace "moonraker", key "spoolman.spool_id" (matches spoolman.py).
+//! Persists `spoolman.spool_id` and unclaimed `spoolman.pending_reports` in
+//! DataStore namespace `moonraker`. Emits `notify_active_spool_set`
+//! (`[{"spool_id": <id|null>}]`) via `emitLocked` when active spool changes
+//! (requires `setIo()`). `[spoolman] server` normalizes to `<scheme>://<host>/api`
+//! (default `http`). WS supervisor (`ws_client.zig`) maintains `/api/v1/spool`;
+//! spool-deletion pushes clear active spool. Proxy runs off Core (503 / v2
+//! unavailable shape when disconnected).
 //!
-//! notify_active_spool_set is emitted (via NotifyBus.emitLocked + io) whenever
-//! the active spool changes, with payload [{"spool_id": <id|null>}]. Emission
-//! requires a live io; call setIo() after the App event loop starts. emitLocked
-//! is used because the POST handler runs under the held Core lock.
-//!
-//! `[spoolman] server` is normalized like `_get_spoolman_urls`: an optional
-//! http(s) scheme (default http), trailing slashes dropped, `/api` appended.
-//! A WebSocket supervisor (ws_client.zig) keeps ws(s)://<host>/api/v1/spool
-//! open; `spoolman_connected` is that socket's state, and spool-deletion pushes
-//! clear the active spool (handleSpoolDeletedLocked). The proxy forwards to
-//! <api url><path> off the Core lock and, while the socket is down, returns
-//! the v2 "not available" shape (use_v2_response=true) or a 503, as Moonraker
-//! does.
-//!
-//! Toolhead E positions accumulate pending filament use, excluding retractions
-//! already recovered by the previous high-water mark. At most 128 spool IDs
-//! retain accounting; a full queue rejects a new selection before mutation.
-//! Unclaimed pending use is persisted to the DataStore
-//! (`spoolman.pending_reports`, namespace `moonraker`) and reloaded on
-//! init, so a restart does not silently lose filament accounting; it is
-//! therefore covered by database backup/restore. The reporting worker writes
-//! it once per `sync_rate` while Spoolman is down, when a report fails and when
-//! it stops; use that is about to be reported is not written. An in-flight claim is
-//! not persisted as pending: after a restart its outcome is ambiguous
-//! (Spoolman may have applied it), so it is dropped at-most-once rather
-//! than re-sent and double-counted. An owned worker validates the active
-//! spool on each WebSocket connection and reports pending use at
-//! `sync_rate` (default five seconds); without pending use it sleeps. Failed
-//! reports retain their usage for the next cycle; no network operation holds
-//! Core.
+//! Pending extrusion accounting tracks up to 128 spools (full queue rejects new
+//! selection). Unclaimed use persists each `sync_rate` (default 5 s) while
+//! disconnected, on failure, and at shutdown. In-flight claims are dropped
+//! at-most-once on restart (never persisted to avoid double-counting). No
+//! network I/O holds Core.
 
 const std = @import("std");
 const bounded = @import("../util/bounded.zig");
@@ -871,6 +846,9 @@ pub fn handleProxy(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloc
     // inside the separate `query` value is data, not traversal.
     {
         for (path) |byte| if (byte <= 32 or byte == 127 or byte == '\\' or byte == '#' or byte == '?') return error.InvalidParams;
+        // Reject percent-encoded slashes so proxies/upstreams that decode `%2f`
+        // cannot bypass segment checks below and escape `/api/v1/`.
+        if (std.ascii.findIgnoreCase(path, "%2f") != null) return error.InvalidParams;
         var segments = std.mem.splitScalar(u8, path, '/');
         while (segments.next()) |segment| {
             if (std.mem.eql(u8, segment, "..") or std.ascii.eqlIgnoreCase(segment, "%2e%2e") or std.ascii.eqlIgnoreCase(segment, ".%2e") or std.ascii.eqlIgnoreCase(segment, "%2e.")) return error.InvalidParams;
@@ -2404,6 +2382,8 @@ test "Spoolman URI parsing preserves IPv6, TLS, and reverse-proxy paths" {
         try testing.expectEqualStrings("::1", ctx.ws_host.?);
         try testing.expectEqualStrings("https://[::1]:7443/spools/api", ctx.api_url.?);
     }
+    try testing.expectError(error.InvalidParams, handleProxy(@ptrCast(&ctx), try jv.parseParams(arena.allocator(), "{\"request_method\":\"GET\",\"path\":\"/v1/spool%2f..%2fadmin\"}"), arena.allocator()));
+    try testing.expectError(error.InvalidParams, handleProxy(@ptrCast(&ctx), try jv.parseParams(arena.allocator(), "{\"request_method\":\"GET\",\"path\":\"/v1/spool%2F1\"}"), arena.allocator()));
 }
 
 test "fuzz Spoolman URI parser rejects malformed bounded targets" {

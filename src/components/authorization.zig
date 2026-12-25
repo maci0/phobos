@@ -1,53 +1,25 @@
-//! access.* (authorization) API component, Moonraker-compatible.
-//!
-//! Reference: `vendor/moonraker/moonraker/components/authorization.py`.
-//!
-//! Endpoints registered (mirrors authorization.py, with the same auth_required
-//! flags):
-//!
-//!   POST            /access/login          → access.login           (auth_required=false)
+//! access.* (authorization) component (mirrors `authorization.py`):
+//!   POST            /access/login          → access.login          (no auth)
 //!   POST            /access/logout         → access.logout
-//!   POST            /access/refresh_jwt    → access.refresh_jwt      (auth_required=false)
-//!   GET/POST/DELETE /access/user           → access.user            (RequestType.all())
+//!   POST            /access/refresh_jwt    → access.refresh_jwt    (no auth)
+//!   GET/POST/DELETE /access/user           → access.user           (all verbs)
 //!   GET             /access/users/list     → access.users.list
 //!   POST            /access/user/password  → access.user.password
-//!   GET/POST        /access/api_key        → access.get_api_key, access.post_api_key
+//!   GET/POST        /access/api_key        → access.{get,post}_api_key
 //!   GET             /access/oneshot_token  → access.oneshot_token
-//!   GET             /access/info           → access.info             (auth_required=false)
+//!   GET             /access/info           → access.info           (no auth)
 //!
-//! === CRYPTO / FORMAT PARITY (byte-exact with Moonraker) ===
+//! Crypto/format parity (byte-exact with Moonraker):
+//! - Password: `pbkdf2_hmac('sha256', password, salt, 100000).hex()` (32-byte random hex salt).
+//! - JWT (Ed25519 / EdDSA): compact JSON `header={"kid","alg":"EdDSA","typ":"JWT"}`,
+//!   `payload={"iss","aud":"Moonraker","iat","exp","username","token_type"}`,
+//!   unpadded base64url; secret stored as 64-char hex 32-byte seed (`KeyPair.generateDeterministic`).
+//! - API key: 32 lowercase hex chars (`uuid4().hex`) under reserved API_USER row.
+//! - Oneshot token: 32-char uppercase RFC4648 base32 (20 random bytes), single-use, IP-bound, 5 s TTL.
 //!
-//! Password hashing (authorization.py `_login_jwt_user`, `_handle_password_reset`):
-//!   hashed = pbkdf2_hmac('sha256', password, salt, 100000).hex()
-//!   salt   = secrets.token_bytes(32), stored as hex.
-//!   HASH_ITER = 100000.  We use std.crypto.pwhash.pbkdf2 with HmacSha256 and
-//!   verified byte-exact equality against Python hashlib (see tests).
-//!
-//! JWT (authorization.py `_generate_jwt` / `decode_jwt`): EdDSA (Ed25519).
-//!   header  = {"kid": <jwk_id>, "alg": "EdDSA", "typ": "JWT"}   (insertion order)
-//!   payload = {"iss": <issuer>, "aud": "Moonraker", "iat": <t>,
-//!              "exp": <t+exp>, "username": <user>, "token_type": <type>}
-//!   Both are serialized as COMPACT json (msgspec / json.dumps separators
-//!   (",", ":")) then base64url-encoded WITHOUT padding. The signed message is
-//!   `base64url(header) "." base64url(payload)`; the Ed25519 signature over that
-//!   message is base64url-appended. The Ed25519 secret is stored as a 64-char
-//!   hex of the 32-byte seed (libnacl Signer.hex_seed()); we reconstruct the
-//!   keypair with KeyPair.generateDeterministic(seed): standard, interchangeable
-//!   with libnacl.
-//!
-//! API key (authorization.py): uuid4().hex (32 lowercase hex chars), stored in
-//!   the user table under the reserved API_USER row's password column.
-//!
-//! Oneshot token (authorization.py `get_oneshot_token`):
-//!   base64.b32encode(os.urandom(20)).decode() → 32-char uppercase RFC4648
-//!   base32, single-use, IP-bound, 5-second TTL.
-//!
-//! Persistence: users are stored in the DataStore namespace "authorized_users"
-//!   (Moonraker uses a SQL table; phobos uses the namespaced KV store). Each row
-//!   is keyed by username and carries the UserInfo fields.
-//! Startup aborts on unreadable or malformed auth data. Credential changes
-//! become visible only after persistence succeeds. Usernames are nonempty
-//! single DataStore record keys and cannot contain dots.
+//! Storage: DataStore namespace `authorized_users`, keyed by username (non-empty,
+//! no dots). Startup aborts on unreadable/malformed auth data. Mutations become
+//! visible only after persistence succeeds.
 
 const std = @import("std");
 const sort_strings = @import("../util/sort_strings.zig");
@@ -267,7 +239,7 @@ pub fn generateJwt(
         .{ .key = "iss", .val = .{ .str = issuer } },
         .{ .key = "aud", .val = .{ .str = jwt_audience } },
         .{ .key = "iat", .val = .{ .int = now } },
-        .{ .key = "exp", .val = .{ .int = now + exp_seconds } },
+        .{ .key = "exp", .val = .{ .int = now +| exp_seconds } },
         .{ .key = "username", .val = .{ .str = username } },
         .{ .key = "token_type", .val = .{ .str = token_type.str() } },
     });
@@ -673,14 +645,30 @@ fn reverseName(io: std.Io, ip: IpAddress, buf: []u8) ![]const u8 {
     const addr = try std.mem.print(&text, "{f}", .{ip});
     const host = if (ip == .ip4) addr[0 .. addr.len - 2] else addr[1 .. addr.len - 3];
     const a = std.heap.smp_allocator;
-    const res = try @import("../util/process.zig").run(a, io, .{ .argv = &.{ "getent", "hosts", host }, .stdout_limit = .limited(4096), .stderr_limit = .limited(512), .timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) }) } });
+    const deadline: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(5) }) };
+    const res = try @import("../util/process.zig").run(a, io, .{ .argv = &.{ "getent", "hosts", host }, .stdout_limit = .limited(4096), .stderr_limit = .limited(512), .timeout = deadline });
     defer a.free(res.stdout);
     defer a.free(res.stderr);
     if (res.term != .exited or res.term.exited != 0) return error.UnknownHost;
     var tokens = std.mem.tokenizeAny(u8, res.stdout, " \t\r\n");
     const resolved = try parseIp(tokens.next() orelse return error.UnknownHost);
     if (!addrEql(ip, resolved)) return error.UnknownHost;
-    return std.mem.print(buf, "{s}", .{tokens.next() orelse return error.UnknownHost});
+    const name = tokens.next() orelse return error.UnknownHost;
+    // FCrDNS check: confirm the PTR hostname resolves back to `ip` so an
+    // attacker who controls only reverse DNS cannot spoof a trusted hostname.
+    const fwd = try @import("../util/process.zig").run(a, io, .{ .argv = &.{ "getent", "hosts", name }, .stdout_limit = .limited(4096), .stderr_limit = .limited(512), .timeout = deadline });
+    defer a.free(fwd.stdout);
+    defer a.free(fwd.stderr);
+    if (fwd.term != .exited or fwd.term.exited != 0) return error.UnknownHost;
+    var lines = std.mem.splitScalar(u8, fwd.stdout, '\n');
+    const verified = while (lines.next()) |line| {
+        var ftoks = std.mem.tokenizeAny(u8, line, " \t\r");
+        const fip_str = ftoks.next() orelse continue;
+        const fip = parseIp(fip_str) catch continue;
+        if (addrEql(ip, fip)) break true;
+    } else false;
+    if (!verified) return error.UnknownHost;
+    return std.mem.print(buf, "{s}", .{name});
 }
 
 // --- Oneshot tokens ---
@@ -1352,7 +1340,8 @@ fn issueTokens(
 
     const now = nowSecondsInt(c.io);
     const token = try generateJwt(alloc, c.issuer, u.username, u.jwk_id, seed, .access, now, jwt_exp_seconds);
-    const refresh = try generateJwt(alloc, c.issuer, u.username, u.jwk_id, seed, .refresh, now, c.login_timeout_days * 24 * 3600);
+    const refresh_ttl = std.math.mul(i64, c.login_timeout_days, 24 * 3600) catch std.math.maxInt(i64) - now;
+    const refresh = try generateJwt(alloc, c.issuer, u.username, u.jwk_id, seed, .refresh, now, refresh_ttl);
 
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "username", .{ .string = try alloc.dupe(u8, u.username) });
@@ -1417,7 +1406,7 @@ pub fn handleRefreshJwt(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.
         return error.Unauthorized;
 
     const u = c.users.getPtr(claims.username) orelse return error.Unauthorized;
-    if (u.jwt_secret.len != 64 or u.jwk_id.len == 0) return error.Unauthorized;
+    if (u.jwt_secret.len != 64 or u.jwk_id.len == 0 or !std.mem.eql(u8, u.jwk_id, kid)) return error.Unauthorized;
 
     var seed: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&seed, u.jwt_secret) catch return error.Unauthorized;
@@ -1788,7 +1777,8 @@ fn jwtUser(c: *AuthCtx, alloc: std.mem.Allocator, token: []const u8, now: i64, c
     const kid = jwtKid(alloc, token) orelse return null;
     const pk = c.publicKeyForKid(kid) orelse return null;
     const claims = decodeJwt(alloc, token, pk, .access, c.issuer, now, check_exp) catch return null;
-    if (c.users.getPtr(claims.username) == null) return null;
+    const u = c.users.getPtr(claims.username) orelse return null;
+    if (u.jwk_id.len == 0 or !std.mem.eql(u8, u.jwk_id, kid)) return null;
     return claims.username;
 }
 
@@ -2521,6 +2511,27 @@ test "authenticateRequest: expired JWT rejected even when auth not required" {
     const closed = authenticateRequest(&ctx, a, .HTTP, .{ .jwt = expired, .remote_ip = "8.8.8.8" }, true);
     try testing.expect(closed == .unauthorized);
     try testing.expect(validateJwt(&ctx, a, expired) == null);
+}
+
+test "JWT kid mismatch with username claim is rejected" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mem = MemStore.init(a);
+    defer mem.deinit();
+    var ctx = try mkCtx(a, &mem);
+    defer ctx.deinit();
+
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"alice\",\"password\":\"hunter2\"}"), a);
+    _ = try handleUserPost(@ptrCast(&ctx), try mkParams(a, "{\"username\":\"bob\",\"password\":\"hunter2\"}"), a);
+    const alice = ctx.users.getPtr("alice").?;
+    var seed: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&seed, alice.jwt_secret);
+    const now = clock.wallSecondsInt(testing.io);
+    const forged_access = try generateJwt(a, ctx.issuer, "bob", alice.jwk_id, seed, .access, now, 3600);
+    const forged_refresh = try generateJwt(a, ctx.issuer, "bob", alice.jwk_id, seed, .refresh, now, 3600);
+    try testing.expect(validateJwt(&ctx, a, forged_access) == null);
+    try testing.expectError(error.Unauthorized, handleRefreshJwt(@ptrCast(&ctx), try mkParams(a, try a.print("{{\"refresh_token\":\"{s}\"}}", .{forged_refresh})), a));
 }
 
 test "login: wrong password rejected" {

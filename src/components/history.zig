@@ -325,17 +325,31 @@ pub const HistoryCtx = struct {
         self.aux_fields.shrinkRetainingCapacity(keep);
     }
 
-    /// Remove every field registered by `provider`. A replaced sensor
-    /// re-registers under the same provider; leaving the prior fields
-    /// behind would grow the list without bound and collide on re-add.
-    pub fn removeAuxFieldsForProvider(self: *HistoryCtx, provider: []const u8) void {
+    /// Remove every field registered by `provider`, appending the owned entries
+    /// to `out` so a failed replacement can restore them without reallocating.
+    /// `self.aux_fields` only shrinks via `swapRemove`, so `restoreAuxFields`
+    /// always fits in its existing capacity.
+    pub fn takeAuxFieldsForProvider(self: *HistoryCtx, out: *std.ArrayList(AuxField), alloc: std.mem.Allocator, provider: []const u8) !void {
+        const start = out.items.len;
+        errdefer {
+            self.aux_fields.appendSliceAssumeCapacity(out.items[start..]);
+            out.shrinkRetainingCapacity(start);
+        }
         var i: usize = 0;
         while (i < self.aux_fields.items.len) {
             if (std.mem.eql(u8, self.aux_fields.items[i].provider, provider)) {
-                self.freeAuxField(self.aux_fields.items[i]);
-                _ = self.aux_fields.swapRemove(i);
+                try out.ensureUnusedCapacity(alloc, 1);
+                out.appendAssumeCapacity(self.aux_fields.swapRemove(i));
             } else i += 1;
         }
+    }
+
+    pub fn restoreAuxFields(self: *HistoryCtx, saved: []const AuxField) void {
+        self.aux_fields.appendSliceAssumeCapacity(saved);
+    }
+
+    pub fn freeAuxFields(self: *HistoryCtx, saved: []const AuxField) void {
+        for (saved) |f| self.freeAuxField(f);
     }
 
     pub fn registerAuxFieldOptions(self: *HistoryCtx, provider: []const u8, name: []const u8, field: []const u8, units: ?[]const u8, strategy: AuxStrategy, options: AuxOptions) !void {

@@ -1370,7 +1370,7 @@ test "a running estimator holds up no other upload, copy or move" {
     backend.release.set(ts.io);
 
     // The move took the first file: its upload still succeeds, without a print.
-    const reply = (try mkParams(a, try first.await(ts.io))).object.get("result").?.object;
+    const reply = (try mkParams(a, try first.await(ts.io))).object;
     try testing.expectEqualStrings("first.gcode", reply.get("item").?.object.get("path").?.string);
     try testing.expect(!reply.get("print_queued").?.bool);
     try testing.expectEqualStrings("G1 X1\n", try ts.tmp.dir.readFileAlloc(ts.io, "gcodes/moved.gcode", a, .limited(64)));

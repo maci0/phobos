@@ -1,36 +1,11 @@
-//! DataStore — a namespaced key/value abstraction mirroring Moonraker's
-//! database component semantics (see
-//! `vendor/moonraker/moonraker/components/database.py`).
-//!
-//! Moonraker stores data as a set of *namespaces*. The SQLite backend keeps
-//! every namespace in the `namespace_store` table; the file backend keeps one
-//! JSON file per namespace. A namespace maps top-level record keys to
-//! *encoded records*. A record's logical value is a JSON value (object,
-//! array, string, number, bool, or null).
-//!
-//! Keys passed to get/insert/update/delete are *dotted paths*: the first
-//! segment selects the top-level record within the namespace; subsequent
-//! segments index into the decoded JSON tree of that record. This file owns
-//! the dotted-path tree-walking semantics; the backends (sqlite_store.zig,
-//! file_store.zig) own persistence and encoding.
-//!
-//! Dotted-key semantics replicated from database.py `SqliteProvider`:
-//!   * parse_namespace_key: split on '.'; empty key or any empty segment is
-//!     an error (`InvalidKey`).
-//!   * insert_item: with a single segment, the record value is replaced
-//!     wholesale. With multiple segments, the top-level record is fetched
-//!     (defaulting to an empty object); if it is not an object it is replaced
-//!     by a fresh object; intermediate segments are walked, *creating* empty
-//!     objects for missing ones (getitem_with_default); the final segment is
-//!     assigned. A non-object encountered at an intermediate segment is an
-//!     error (`NotAnObject`).
-//!   * delete_item: walks to the parent of the final segment (which must
-//!     exist) and removes the final key, returning the removed value. If the
-//!     top-level record becomes empty (single-segment delete, or the record
-//!     reduced to nothing) the whole record is removed from the namespace.
-//!   * get_item: with no key, returns the whole namespace as an object of
-//!     key -> value. With a key, walks the dotted path; a missing path is
-//!     `KeyNotFound` (unless a default is supplied by the caller).
+//! DataStore — namespaced key/value abstraction mirroring `database.py`.
+//! Backends (`sqlite_store.zig` table `namespace_store`, `file_store.zig` JSON
+//! per namespace) handle persistence; this module owns dotted-path traversal:
+//! - `parse_namespace_key`: split on `.`; empty key/segment → `InvalidKey`.
+//! - `insert_item`: 1 segment replaces record; >1 walks/creates intermediate
+//!   objects (non-object record replaced; non-object intermediate → `NotAnObject`).
+//! - `delete_item`: removes final key from existing parent; deletes record if empty.
+//! - `get_item`: null/absent key returns whole namespace; missing path → `KeyNotFound`.
 
 const std = @import("std");
 const json = std.json;
@@ -425,6 +400,8 @@ pub const DataStore = struct {
         const namespaces = try self.listNamespaces(arena);
         var rows: std.ArrayList(json.Value) = .empty;
         for (namespaces) |ns| {
+            // Never surface credentials from fallback table dumps (matches SqliteStore).
+            if (std.mem.eql(u8, ns, "authorized_users")) continue;
             const records = try self.getNamespace(arena, try arena.dupeSentinel(u8, ns, 0));
             if (records != .object) continue;
             const keys = try arena.dupe([]const u8, records.object.keys());
@@ -503,6 +480,10 @@ test "vtableOf: optional operations the backend lacks are null" {
     var mem: MemStore = .{};
     try table.insertItem(&mem, testing.allocator, "ns", .init("key"), .{ .integer = 7 });
     try testing.expectEqual(@as(i64, 7), (try table.getItem(&mem, testing.allocator, "ns", .init("key"))).?.integer);
+    var store = DataStore{ .ctx = &mem, .vtable = &MemStore.vtable };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(Error.TableNotFound, store.getTable(arena.allocator(), "authorized_users", 10));
 }
 
 fn parseJson(alloc: std.mem.Allocator, text: []const u8) !json.Parsed(json.Value) {

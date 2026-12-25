@@ -1,37 +1,16 @@
-//! server.job_queue.* API component — Moonraker-compatible print job queue.
+//! server.job_queue.* component (mirrors `job_queue.py`):
+//!   POST/DELETE /server/job_queue/job → server.job_queue.{post,delete}_job
+//!   POST /server/job_queue/{pause,start,jump} → server.job_queue.*
+//!   GET  /server/job_queue/status → server.job_queue.status
 //!
-//! Matches the endpoints registered in
-//! `vendor/moonraker/moonraker/components/job_queue.py`:
-//!
-//!   POST   /server/job_queue/job     → server.job_queue.post_job (enqueue)
-//!   DELETE /server/job_queue/job     → server.job_queue.delete_job
-//!   POST   /server/job_queue/pause   → server.job_queue.pause
-//!   POST   /server/job_queue/start   → server.job_queue.start
-//!   GET    /server/job_queue/status  → server.job_queue.status
-//!   POST   /server/job_queue/jump    → server.job_queue.jump
-//!
-//! Queued jobs are persisted in the DataStore under namespace "job_queue" with
-//! key "queue" (Moonraker keeps them in memory only). The queue always starts
-//! "paused", like Moonraker.
-//!
-//! States follow job_queue.py: start or an automatic transition after a
-//! completed print moves "ready"/"paused" to "loading"; the dispatch worker
-//! runs the transition gcode, enters "starting", sends the profile's print macro,
-//! removes the loaded job, emits "job_loaded" and settles on "ready"
-//! (more jobs, automatic transition) or "paused". Any failure pauses the
-//! queue. `load_on_startup` loads a queued job one second after Klippy is ready;
-//! shutdown pauses the queue without changing an explicit pause request.
-//!
-//! Queued job shape (matches job_queue.py QueuedJob.as_dict):
-//!   filename, job_id, time_added, time_in_queue
-//!
-//! notify_job_queue_changed payload (matches _send_queue_event):
-//!   {"action": str, "updated_queue": [...] | null, "queue_state": str}
-//!
-//! POST job params: filenames (list), reset (bool, false)
-//! DELETE job params: job_ids (list) OR all (bool)
-//! jump params: job_id (str)
-//! status → {"queued_jobs": [...], "queue_state": str}
+//! Persists jobs in DataStore (`job_queue`/`queue`); always starts `"paused"`.
+//! Transitions follow `job_queue.py`: start/auto-next moves to `"loading"` →
+//! transition gcode → `"starting"` → print macro → removes job, emits
+//! `"job_loaded"` → `"ready"` or `"paused"` (any failure pauses).
+//! `load_on_startup` loads 1 s after Klippy ready; shutdown pauses without
+//! overriding explicit pause. Emits `notify_job_queue_changed`
+//! (`{"action", "updated_queue": [...]|null, "queue_state"}`).
+//! Job shape: `filename`, `job_id`, `time_added`, `time_in_queue`.
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");

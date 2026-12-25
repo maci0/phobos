@@ -1,33 +1,14 @@
-//! machine.wled.* API component: Moonraker-compatible WLED neopixel control.
+//! machine.wled.* component (mirrors `wled.py`):
+//!   GET  /machine/wled/{strips,status} → machine.wled.{strips,status}
+//!   POST /machine/wled/{on,off,toggle} → machine.wled.{on,off,toggle}
+//!   GET/POST /machine/wled/strip       → machine.wled.{get,post}_strip
+//!   Remote/client methods: `set_wled_state`, `set_wled`.
 //!
-//! Mirrors the endpoints registered in
-//! `vendor/moonraker/moonraker/components/wled.py`:
-//!
-//!   GET  /machine/wled/strips  → machine.wled.strips
-//!   GET  /machine/wled/status  → machine.wled.status   (batch)
-//!   POST /machine/wled/on      → machine.wled.on        (batch)
-//!   POST /machine/wled/off     → machine.wled.off       (batch)
-//!   POST /machine/wled/toggle  → machine.wled.toggle    (batch)
-//!   GET  /machine/wled/strip   → machine.wled.get_strip (single)
-//!   POST /machine/wled/strip   → machine.wled.post_strip (single)
-//!
-//! plus `set_wled_state` and `set_wled` as client and Klippy remote methods.
-//!
-//! `type: http` strips POST WLED JSON state to `{protocol}://{address}:{port}/json`
-//! within the strip `timeout`; `type: serial` strips write the same JSON to the
-//! `serial` device at `baud`, retaining one port and a joined reply reader. A
-//! strip added without a transport keeps its state in memory only. The state
-//! rules (wled_on, wled_off, wled_control, set_wled, _set_initial_state) follow
-//! wled.py. A failed send sets `error` and fails the request. An owned startup
-//! worker queries state and retries failed strips for 120 seconds; each HTTP
-//! command makes up to three attempts.
-//!
-//! CORE LOCK. Handlers run under Core; a send releases it for the device I/O and
-//! re-resolves the strip by name afterwards.
-//!
-//! STRIPS FROM CONFIG. Without `[wled <name>]` config sections (the spine
-//! carries none), the strips map is empty and the list endpoint returns {}.
-//! Strip-specific requests return a not-found error.
+//! `http` strips POST JSON to `{protocol}://{address}:{port}/json` (3 attempts,
+//! bounded by `timeout`); `serial` strips keep one port + joined reply reader;
+//! transportless strips stay in-memory. Startup worker polls/retries failed
+//! strips for 120 s. Handlers release Core during I/O and re-resolve by name.
+//! Missing strips return not-found; failed sends set `error` and fail request.
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");

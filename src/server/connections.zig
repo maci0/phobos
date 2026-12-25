@@ -65,6 +65,9 @@ pub const Connection = struct {
     subs: std.json.ObjectMap = .empty,
     /// Guarded by the registry mutex, like `held`.
     updates: Updates = .sent,
+    /// Monotonic generation bumped on every `dropUpdates` so stale/invalid
+    /// subscribe requests cannot release updates held for a newer subscribe.
+    sub_gen: u64 = 0,
     /// Status frames for after the subscribe reply, owned by `Connections.alloc`.
     held: std.ArrayList([]const u8) = .empty,
     /// `pin` calls without `unpin`. Guarded by the registry mutex.
@@ -277,6 +280,23 @@ pub const Connections = struct {
         defer self.mutex.unlock(io);
         self.dropHeld(conn);
         conn.updates = .dropped;
+        conn.sub_gen +%= 1;
+    }
+
+    pub fn subscribeGen(self: *Connections, io: Io, conn: *Connection) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return conn.sub_gen;
+    }
+
+    /// Release held updates only if `gen` still matches the latest `dropUpdates`.
+    pub fn releaseUpdatesFor(self: *Connections, io: Io, conn: *Connection, gen: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (conn.sub_gen != gen or conn.updates != .held) return;
+        conn.updates = .sent;
+        for (conn.held.items) |frame| conn.outbox.send(io, .text, frame, .queue) catch break;
+        self.dropHeld(conn);
     }
 
     /// Klippy has answered the subscribe request of connection `id`: keep the
@@ -404,6 +424,20 @@ pub const Connections = struct {
         conn.need_auth.store(false, .release);
     }
 
+    /// Restore a connection's prior user and `need_auth` state on failed identify.
+    pub fn restoreUser(self: *Connections, io: Io, conn: *Connection, prev_user: ?[]const u8, prev_need_auth: bool) void {
+        var need_auth = prev_need_auth;
+        const owned = if (prev_user) |u| self.alloc.dupe(u8, u) catch blk: {
+            need_auth = true;
+            break :blk null;
+        } else null;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (conn.user) |old| self.alloc.free(old);
+        conn.user = owned;
+        conn.need_auth.store(need_auth, .release);
+    }
+
     /// Register a bridge that `user` opened. Caller holds Core since before the
     /// authentication, so a logout or deletion cannot fall in between.
     pub fn addBridge(self: *Connections, io: Io, bridge: *Bridge, user: ?[]const u8) !void {
@@ -481,6 +515,58 @@ pub const Connections = struct {
         self.alloc.free(conn.client.url);
         conn.client = .{ .name = name, .version = version, .type = ctype, .url = url };
         conn.identified = true;
+    }
+
+    /// Snapshot `conn.client` into `alloc` (caller owns the duped slices).
+    pub fn snapshotClient(self: *Connections, io: Io, alloc: std.mem.Allocator, conn: *Connection) !ClientData {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const name = try alloc.dupe(u8, conn.client.name);
+        errdefer alloc.free(name);
+        const version = try alloc.dupe(u8, conn.client.version);
+        errdefer alloc.free(version);
+        const ctype = try alloc.dupe(u8, conn.client.type);
+        errdefer alloc.free(ctype);
+        const url = try alloc.dupe(u8, conn.client.url);
+        return .{ .name = name, .version = version, .type = ctype, .url = url };
+    }
+
+    /// Restore `conn.client` and `conn.identified` under `self.mutex`. On OOM
+    /// while copying `prev`, clears `client` to empty slices and `identified`
+    /// to false rather than leaving freed or failed state behind.
+    pub fn restoreClient(self: *Connections, io: Io, conn: *Connection, prev_identified: bool, prev: ClientData) void {
+        const owned: ?ClientData = blk: {
+            const name = self.alloc.dupe(u8, prev.name) catch break :blk null;
+            const version = self.alloc.dupe(u8, prev.version) catch {
+                self.alloc.free(name);
+                break :blk null;
+            };
+            const ctype = self.alloc.dupe(u8, prev.type) catch {
+                self.alloc.free(name);
+                self.alloc.free(version);
+                break :blk null;
+            };
+            const url = self.alloc.dupe(u8, prev.url) catch {
+                self.alloc.free(name);
+                self.alloc.free(version);
+                self.alloc.free(ctype);
+                break :blk null;
+            };
+            break :blk .{ .name = name, .version = version, .type = ctype, .url = url };
+        };
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.alloc.free(conn.client.name);
+        self.alloc.free(conn.client.version);
+        self.alloc.free(conn.client.type);
+        self.alloc.free(conn.client.url);
+        if (owned) |c| {
+            conn.client = c;
+            conn.identified = prev_identified;
+        } else {
+            conn.client = .{};
+            conn.identified = false;
+        }
     }
 };
 
@@ -1316,4 +1402,48 @@ test "Fluidd subscriptions accept 262 printer objects and preserve the limit" {
     try objects.put(a, "gcode_macro OVERFLOW", .null);
     try std.testing.expectError(error.InvalidParams, conns.replaceSubscriptions(aio, conn, .{ .object = objects }));
     try std.testing.expectEqual(max_subscription_objects, conn.subs.count());
+}
+
+test "restoreClient, restoreUser, and releaseUpdatesFor guard against partial rollback and stale gens" {
+    const aio = std.testing.io;
+    var core = Core.init();
+    var conns = Connections.init(std.testing.allocator, &core);
+    defer conns.deinit(aio);
+    const conn = try conns.add(aio, true);
+    try conns.identify(aio, conn, .{ .name = "old", .version = "1", .type = "web", .url = "http://old" });
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prev = try conns.snapshotClient(aio, arena.allocator(), conn);
+    try conns.setUser(aio, conn, "alice");
+    try conns.identify(aio, conn, .{ .name = "new", .version = "2", .type = "agent", .url = "http://new" });
+    conns.restoreClient(aio, conn, true, prev);
+    try std.testing.expectEqualStrings("old", conn.client.name);
+    try std.testing.expectEqualStrings("web", conn.client.type);
+    try std.testing.expect(conn.identified);
+    conns.restoreUser(aio, conn, null, true);
+    try std.testing.expect(conn.user == null);
+    try std.testing.expect(conn.need_auth.load(.acquire));
+
+    // OOM in restoreUser must drop auth rather than retaining the newly granted user.
+    try conns.setUser(aio, conn, "bob");
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const orig_alloc = conns.alloc;
+    conns.alloc = fail.allocator();
+    conns.restoreUser(aio, conn, "alice", false);
+    conns.alloc = orig_alloc;
+    try std.testing.expect(conn.user == null);
+    try std.testing.expect(conn.need_auth.load(.acquire));
+
+    // Stale generation must not release held updates after a new dropUpdates.
+    conns.dropUpdates(aio, conn);
+    const gen1 = conns.subscribeGen(aio, conn);
+    conns.holdUpdates(aio, conn.id);
+    conns.dropUpdates(aio, conn);
+    const gen2 = conns.subscribeGen(aio, conn);
+    try std.testing.expect(gen1 != gen2);
+    conns.holdUpdates(aio, conn.id);
+    conns.releaseUpdatesFor(aio, conn, gen1);
+    try std.testing.expectEqual(.held, conn.updates);
+    conns.releaseUpdatesFor(aio, conn, gen2);
+    try std.testing.expectEqual(.sent, conn.updates);
 }

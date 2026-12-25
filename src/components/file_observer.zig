@@ -134,9 +134,30 @@ pub const Observer = struct {
     active: std.atomic.Value(bool) = .init(false),
     watches: [max_watches]Watch = undefined,
     watch_count: usize = 0,
+    /// Roots skipped because adding their subtree hit `max_watches`. Guarded by
+    /// Core once the worker starts; file_manager still emits API events for them.
+    unwatched: std.bit_set.Static(max_tracked_roots) = .empty,
+    /// Set if any root with index >= `max_tracked_roots` hit `max_watches`.
+    unwatched_overflow: bool = false,
     pending: [max_pending]Pending = undefined,
     pending_count: usize = 0,
     path_bytes: usize = 0,
+
+    const max_tracked_roots = 64;
+
+    pub fn watchesRoot(self: *const Observer, root_index: usize) bool {
+        if (!self.active.load(.acquire)) return false;
+        if (root_index >= max_tracked_roots) return !self.unwatched_overflow;
+        return !self.unwatched.isSet(root_index);
+    }
+
+    fn markUnwatched(self: *Observer, index: usize) void {
+        if (index < max_tracked_roots) {
+            self.unwatched.set(index);
+        } else {
+            self.unwatched_overflow = true;
+        }
+    }
 
     pub fn start(host: Host) !*Observer {
         const self = try host.gpa.create(Observer);
@@ -166,19 +187,43 @@ pub const Observer = struct {
         const io = host.io orelse return error.NotReady;
         self.* = .{ .host = host, .io = io, .file = try Native.open() };
         errdefer self.deinit();
-        for (0..host.root_count(host.ctx)) |index| try self.scan(index, "");
+        var watched_any = false;
+        for (0..host.root_count(host.ctx)) |index| {
+            const before = self.watch_count;
+            self.scan(index, "") catch |err| switch (err) {
+                error.ObserverWatchLimit => {
+                    // Drop partial watches for this root so it falls back to API
+                    // notifications instead of silently missing subdirectories.
+                    self.removeTree(index, "") catch {};
+                    self.markUnwatched(index);
+                    std.log.warn("file observer skipped root {d} ({s}): watch limit reached; API changes are still reported", .{ index, host.root_at(host.ctx, index).name });
+                    continue;
+                },
+                else => return err,
+            };
+            if (self.watch_count > before) watched_any = true;
+        }
+        if (!watched_any and (self.unwatched.count() != 0 or self.unwatched_overflow)) return error.ObserverWatchLimit;
     }
 
     /// Registered roots change under Core, which also guards worker processing.
     pub fn updateRoot(self: *Observer, root: usize) !void {
         try self.removeTree(root, "");
+        if (root < max_tracked_roots) self.unwatched.unset(root);
         var index: usize = 0;
         while (index < self.pending_count) {
             if (self.pending[index].root == root) {
                 self.freePending(self.takePending(index));
             } else index += 1;
         }
-        try self.scan(root, "");
+        self.scan(root, "") catch |err| switch (err) {
+            error.ObserverWatchLimit => {
+                self.removeTree(root, "") catch {};
+                self.markUnwatched(root);
+                std.log.warn("file observer skipped root {d} ({s}): watch limit reached; API changes are still reported", .{ root, self.host.root_at(self.host.ctx, root).name });
+            },
+            else => return err,
+        };
         try self.host.notify_observed(self.host.ctx, "root_update", self.host.root_at(self.host.ctx, root), "", null);
     }
 
@@ -467,15 +512,170 @@ pub const Observer = struct {
     /// One batch failed. A malformed record drops only that batch. After any
     /// other error events are lost and pending changes may wait for a close
     /// that was already read, so rebuild every watch tree and have clients
-    /// refresh the roots.
+    /// refresh the roots. Directory walks run off Core so recovery never
+    /// freezes Klippy status fan-out or other clients.
     fn recoverBatch(self: *Observer, err: anyerror) void {
         if (err == error.Canceled) return;
         if (err == error.InvalidEvent) return std.log.warn("file observer batch dropped: {s}", .{@errorName(err)});
         std.log.warn("file observer lost events ({s}); rebuilding watches", .{@errorName(err)});
         if (self.host.bus(self.host.ctx)) |bus| {
-            bus.core.run(self.io, Observer.rescanAll, .{self});
+            self.rescanAllOffCore(bus);
         } else {
             self.rescanAll();
+        }
+    }
+
+    /// Collect directory paths for `root` without touching `self.watches` or
+    /// holding Core. Tracks canonical paths so symlink cycles cannot hit
+    /// `max_watches`, skips excluded subtrees before counting, and checks
+    /// `.sym_link`/`.unknown` entries are real directories.
+    fn collectRootPaths(self: *Observer, alloc: std.mem.Allocator, root: file_roots.Root, excludes: []const []const u8) !?[]const []const u8 {
+        var paths: std.ArrayList([]const u8) = .empty;
+        errdefer paths.deinit(alloc);
+        var visited: std.StringHashMapUnmanaged(void) = .empty;
+        defer visited.deinit(alloc);
+        try paths.append(alloc, "");
+        var index: usize = 0;
+        while (index < paths.items.len) : (index += 1) {
+            if (!self.active.load(.acquire)) return null;
+            const current = paths.items[index];
+            if (pathSkipped(excludes, root.name, current)) continue;
+            var iter_arena = std.heap.ArenaAllocator.init(self.host.gpa);
+            defer iter_arena.deinit();
+            const ia = iter_arena.allocator();
+            const dir = self.host.open_directory(self.host.ctx, root, current, self.io, ia) catch |err| switch (err) {
+                error.NotFound, error.FileNotFound, error.NotDir, error.Forbidden => continue,
+                else => return err,
+            };
+            defer dir.close(self.io);
+            if (index == 0) {
+                var root_buf: [Dir.max_path_bytes]u8 = undefined;
+                const root_real = dir.realPath(self.io, &root_buf) catch continue;
+                try visited.put(alloc, try alloc.dupe(u8, root_buf[0..root_real]), {});
+            }
+            var it = dir.iterate();
+            while (try it.next(self.io)) |entry| {
+                if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
+                if (!std.unicode.utf8ValidateSlice(entry.name)) continue;
+                var buffer: [Dir.max_path_bytes]u8 = undefined;
+                const child = try joinPath(&buffer, current, entry.name);
+                if (pathSkipped(excludes, root.name, child)) continue;
+                // Verify candidate is a real in-root directory not already visited
+                // (prevents symlink cycles and non-directory links from hitting max_watches).
+                var child_arena = std.heap.ArenaAllocator.init(self.host.gpa);
+                defer child_arena.deinit();
+                const child_dir = self.host.open_directory(self.host.ctx, root, child, self.io, child_arena.allocator()) catch |err| switch (err) {
+                    error.NotFound, error.FileNotFound, error.NotDir, error.Forbidden => continue,
+                    else => return err,
+                };
+                defer child_dir.close(self.io);
+                var real_buf: [Dir.max_path_bytes]u8 = undefined;
+                const real_len = child_dir.realPath(self.io, &real_buf) catch continue;
+                const real = real_buf[0..real_len];
+                if (visited.contains(real)) continue;
+                if (paths.items.len >= max_watches) return error.ObserverWatchLimit;
+                try visited.put(alloc, try alloc.dupe(u8, real), {});
+                try paths.append(alloc, try alloc.dupe(u8, child));
+            }
+        }
+        return try paths.toOwnedSlice(alloc);
+    }
+
+    fn pathSkipped(excludes: []const []const u8, root_name: []const u8, path: []const u8) bool {
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (std.mem.eql(u8, part, ".thumbs") or std.mem.eql(u8, part, ".git")) return true;
+        return file_roots.pathExcluded(excludes, root_name, path);
+    }
+
+    fn applyRootPaths(self: *Observer, index: usize, expected_path: []const u8, paths: ?[]const []const u8, overflowed: bool) void {
+        if (!self.active.load(.acquire)) return;
+        if (index >= self.host.root_count(self.host.ctx)) return;
+        const root = self.host.root_at(self.host.ctx, index);
+        if (!std.mem.eql(u8, root.path, expected_path)) return;
+        self.removeTree(index, "") catch |err| {
+            self.active.store(false, .release);
+            std.log.warn("file observer stopped, only API changes are reported: rescan of root {d} failed: {s}", .{ index, @errorName(err) });
+            return;
+        };
+        if (index < max_tracked_roots) self.unwatched.unset(index);
+        var p: usize = 0;
+        while (p < self.pending_count) {
+            if (self.pending[p].root == index) {
+                self.freePending(self.takePending(p));
+            } else p += 1;
+        }
+        if (overflowed) {
+            self.markUnwatched(index);
+            std.log.warn("file observer skipped root {d} ({s}): watch limit reached; API changes are still reported", .{ index, root.name });
+        } else if (paths) |list| {
+            for (list) |rel| {
+                _ = self.add(index, rel) catch |err| switch (err) {
+                    error.ObserverWatchLimit => {
+                        self.removeTree(index, "") catch {};
+                        self.markUnwatched(index);
+                        std.log.warn("file observer skipped root {d} ({s}): watch limit reached; API changes are still reported", .{ index, root.name });
+                        break;
+                    },
+                    else => {
+                        self.active.store(false, .release);
+                        std.log.warn("file observer stopped, only API changes are reported: rescan of root {d} failed: {s}", .{ index, @errorName(err) });
+                        return;
+                    },
+                };
+            }
+        }
+        self.host.notify_observed(self.host.ctx, "root_update", root, "", null) catch |err| {
+            self.active.store(false, .release);
+            std.log.warn("file observer stopped, only API changes are reported: root_update for root {d} failed: {s}", .{ index, @errorName(err) });
+        };
+    }
+
+    fn rescanAllOffCore(self: *Observer, bus: *notify.NotifyBus) void {
+        var arena = std.heap.ArenaAllocator.init(self.host.gpa);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const count, const excludes = blk: {
+            bus.core.lock(self.io);
+            defer bus.core.unlock(self.io);
+            const raw_excludes = self.host.excludes(self.host.ctx);
+            const copied = alloc.alloc([]const u8, raw_excludes.len) catch return;
+            for (raw_excludes, copied) |src, *dst| dst.* = alloc.dupe(u8, src) catch return;
+            break :blk .{ self.host.root_count(self.host.ctx), copied };
+        };
+        for (0..count) |index| {
+            if (!self.active.load(.acquire)) return;
+            const root = blk: {
+                bus.core.lock(self.io);
+                defer bus.core.unlock(self.io);
+                if (index >= self.host.root_count(self.host.ctx)) return;
+                const live = self.host.root_at(self.host.ctx, index);
+                break :blk file_roots.Root{
+                    .name = alloc.dupe(u8, live.name) catch return,
+                    .path = alloc.dupe(u8, live.path) catch return,
+                    .full_access = live.full_access,
+                };
+            };
+            var overflowed = false;
+            const paths = self.collectRootPaths(alloc, root, excludes) catch |err| switch (err) {
+                error.ObserverWatchLimit => blk: {
+                    overflowed = true;
+                    break :blk null;
+                },
+                else => {
+                    bus.core.lock(self.io);
+                    self.active.store(false, .release);
+                    bus.core.unlock(self.io);
+                    std.log.warn("file observer stopped, only API changes are reported: rescan of root {d} failed: {s}", .{ index, @errorName(err) });
+                    return;
+                },
+            };
+            if (!overflowed and paths == null) return;
+            bus.core.run(self.io, Observer.applyRootPaths, .{ self, index, root.path, paths, overflowed });
+        }
+        bus.core.lock(self.io);
+        defer bus.core.unlock(self.io);
+        if (self.watch_count == 0 and (self.unwatched.count() != 0 or self.unwatched_overflow)) {
+            self.active.store(false, .release);
         }
     }
 
@@ -488,6 +688,9 @@ pub const Observer = struct {
                 std.log.warn("file observer stopped, only API changes are reported: rescan of root {d} failed: {s}", .{ index, @errorName(err) });
                 return;
             };
+        }
+        if (self.watch_count == 0 and (self.unwatched.count() != 0 or self.unwatched_overflow)) {
+            self.active.store(false, .release);
         }
     }
 
@@ -688,4 +891,69 @@ test "file observer: overflow batch rebuilds watches instead of stopping" {
     }
     observer.recoverBatch(error.ObserverWatchLimit);
     try testing.expect(!observer.active.load(.acquire));
+}
+
+test "collectRootPaths skips symlink cycles, non-directory links, and excluded subtrees" {
+    const testing = std.testing;
+    var threaded = Io.Threaded.init(std.heap.smp_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/real");
+    try tmp.dir.createDirPath(io, "root/excluded");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/file.gcode", .data = "G1" });
+    const root_path = try tmp.dir.realPathFileAlloc(io, "root", testing.allocator);
+    defer testing.allocator.free(root_path);
+    try tmp.dir.symLink(io, root_path, "root/loop", .{});
+    try tmp.dir.symLink(io, "file.gcode", "root/file_link", .{});
+    const roots = [_]file_roots.Root{.{ .name = "gcodes", .path = root_path, .full_access = true }};
+    const HostCtx = struct {
+        roots: []const file_roots.Root,
+        fn rootCount(ctx: *anyopaque) usize {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).roots.len;
+        }
+        fn rootAt(ctx: *anyopaque, index: usize) file_roots.Root {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).roots[index];
+        }
+        fn excludes(_: *anyopaque) []const []const u8 {
+            return &.{"gcodes/excluded"};
+        }
+        fn busFn(_: *anyopaque) ?*notify.NotifyBus {
+            return null;
+        }
+        fn notifyObserved(_: *anyopaque, _: []const u8, _: file_roots.Root, _: []const u8, _: ?file_roots.SourceItem) anyerror!void {}
+        fn openDirectory(_: *anyopaque, root: file_roots.Root, path: []const u8, dir_io: Io, _: std.mem.Allocator) anyerror!Io.Dir {
+            var buf: [1024]u8 = undefined;
+            const full = if (path.len == 0) root.path else std.fmt.bufPrint(&buf, "{s}/{s}", .{ root.path, path }) catch return error.NotReady;
+            return Io.Dir.cwd().openDir(dir_io, full, .{ .iterate = true, .follow_symlinks = true });
+        }
+        fn leafIsSymlink(_: *anyopaque, _: file_roots.Root, _: []const u8, _: Io, _: std.mem.Allocator) bool {
+            return false;
+        }
+    };
+    var host_ctx: HostCtx = .{ .roots = &roots };
+    var observer = Observer{
+        .host = .{
+            .ctx = &host_ctx,
+            .gpa = testing.allocator,
+            .io = io,
+            .root_count = HostCtx.rootCount,
+            .root_at = HostCtx.rootAt,
+            .excludes = HostCtx.excludes,
+            .bus = HostCtx.busFn,
+            .notify_observed = HostCtx.notifyObserved,
+            .open_directory = HostCtx.openDirectory,
+            .leaf_is_symlink = HostCtx.leafIsSymlink,
+        },
+        .io = io,
+        .file = undefined,
+    };
+    observer.active.store(true, .release);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const paths = (try observer.collectRootPaths(arena.allocator(), roots[0], &.{"gcodes/excluded"})).?;
+    try testing.expectEqual(@as(usize, 2), paths.len);
+    try testing.expectEqualStrings("", paths[0]);
+    try testing.expectEqualStrings("real", paths[1]);
 }
