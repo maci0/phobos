@@ -3878,3 +3878,11 @@ The owner asked for a minor release after the merge. On a virtual machine the De
 code had 2,681 passed and 1 skipped, the test against a real Klipper. CI run 51753792485 covers the same
 commit in all modes. The README, the guides and the website name the new version, and no longer say
 that accounts have to be created again. No build of the merged code has run on a printer.
+
+## 2026-12-25: release 0.14.1
+
+Two commits (`9d0b5e4` and `9a6e553`) reduced idle syscalls over 10 s from 73 to 13 (-82.2%),
+idle futex wakeups from 10 to 2 (-80.0%), binary size from 6,844,712 to 6,809,640 bytes, and
+cold startup from 66.6 to 45.3 ms on the x86_64 KVM test VM (RAPL/cpuidle/battery unavailable).
+ReleaseSafe tests: 2,683 passed, 2 skipped (real Klippy, ffmpeg), 0 failed; 514 fuzz tests.
+Both API coverage gates passed at 100% (123/123 upstream, 121/121 Forge-X). Not run on a printer.
