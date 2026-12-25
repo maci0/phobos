@@ -1130,6 +1130,81 @@ test "REST and JSON-RPC preserve public missing-argument and namespace messages"
     }
 }
 
+test "failed requests give Moonraker's status, code and reason" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    alloc.free(try ts.uploadFile(alloc, "gcodes", null, "part.gcode", "G28\n"));
+    const Case = struct { []const u8, []const u8, i64, []const u8 };
+    for ([_]Case{
+        .{ "access.login", "{\"username\":\"u\",\"password\":\"p\",\"source\":\"x\"}", -32602, "Invalid 'source': x" },
+        .{ "access.refresh_jwt", "{\"refresh_token\":\"x\"}", -32602, "Invalid Refresh Token" },
+        .{ "access.delete_user", "{\"username\":\"nobody\"}", 400, "No registered user: nobody" },
+        .{ "access.delete_user", "{\"username\":\"_API_KEY_USER_\"}", 400, "Invalid Request for reserved user _API_KEY_USER_" },
+        .{ "server.announcements.dismiss", "{\"entry_id\":\"none\"}", 400, "No key matching entry id: none" },
+        .{ "server.announcements.delete_feed", "{\"name\":\"none\"}", 400, "Feed 'none' not stored" },
+        .{ "server.database.get_item", "{\"namespace\":\"webcams\",\"key\":[1,{}]}", 400, "Invalid Key Format: '[1, {}]'" },
+        .{ "server.database.post_backup", "{\"filename\":\"../x\"}", 400, "Invalid name ../x." },
+        .{ "server.database.delete_backup", "{\"filename\":\"none.db\"}", -32601, "Backup file none.db does not exist" },
+        .{ "server.database.restore", "{\"filename\":\"none.db\"}", 400, "Restoration File none.db does not exist" },
+        .{ "server.files.get_directory", "{\"path\":\"none\"}", 400, "Invalid root path (none)" },
+        .{ "server.files.get_directory", "{\"path\":\"gcodes/none\"}", 400, "Directory does not exist (gcodes/none)" },
+        .{ "server.files.get_directory", "{\"path\":\"gcodes/../../etc\"}", 400, "Invalid path request, 'gcodes/../../etc' is outside root 'gcodes'" },
+        .{ "server.files.delete_file", "{\"path\":\"gcodes/none.gcode\"}", 400, "Invalid file path: gcodes/none.gcode" },
+        .{ "server.files.metadata", "{\"filename\":\"none.gcode\"}", -32601, "Metadata not available for <none.gcode>" },
+        .{ "server.files.metascan", "{\"filename\":\"none.gcode\"}", -32601, "File 'none.gcode' does not exist" },
+        .{ "server.files.copy", "{\"source\":\"gcodes/none\",\"dest\":\"gcodes/x\"}", 400, "File gcodes/none does not exist" },
+        .{ "server.files.zip", "{\"items\":[]}", 400, "At least one file or directory must be specified" },
+        .{ "server.history.get_job", "{\"uid\":\"none\"}", -32601, "Invalid job uid: none" },
+        .{ "server.history.list", "{\"order\":\"up\"}", 400, "Invalid `order` value: up" },
+        .{ "server.history.list", "{\"limit\":\"many\"}", 400, "Unable to convert argument [limit] to <class 'int'>: value received: many" },
+        .{ "server.job_queue.post_job", "{\"filenames\":[\"none.gcode\"]}", 400, "G-Code File none.gcode does not exist" },
+        .{ "server.logs.rollover", "{\"application\":\"none\"}", 400, "Unknown application none" },
+        .{ "server.sensors.info", "{\"sensor\":\"none\"}", 400, "No valid sensor named none" },
+        .{ "server.webcams.get_item", "{\"name\":\"none\"}", -32601, "Webcam none not found" },
+        .{ "server.webcams.get_item", "{\"uid\":\"1\"}", -32601, "Webcam with UID 1 not found" },
+        .{ "server.webcams.post_item", "{\"name\":7}", 400, "Invalid value received for argument 'name'.  Expected str type, received int" },
+        .{ "machine.device_power.post_device", "{\"device\":\"none\",\"action\":\"on\"}", 400, "No valid device named none" },
+        .{ "machine.wled.get_strip", "{\"strip\":\"none\"}", 400, "No valid strip named none" },
+        .{ "machine.update.client", "{\"name\":\"none\"}", -32601, "Updater none not available" },
+        .{ "machine.update.refresh", "{\"name\":\"none\"}", 400, "No updater registered for 'none'" },
+    }) |case| {
+        const request = try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s},\"id\":1}}", .{ case[0], case[1] });
+        const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.postJson(a, "/server/jsonrpc", request), .{});
+        const failure = (reply.object.get("error") orelse return error.TestUnexpectedResult).object;
+        std.testing.expectEqualStrings(case[3], failure.get("message").?.string) catch |err| {
+            std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+            return err;
+        };
+        std.testing.expectEqual(case[2], failure.get("code").?.integer) catch |err| {
+            std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+            return err;
+        };
+    }
+    // The text of a failed request does not reach the next one.
+    const plain = try ts.get(alloc, "/server/files/gcodes/none.gcode");
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "none\"") == null);
+}
+
+test "printer.objects.query needs objects, and an HTTP query names them" {
+    const alloc = std.testing.allocator;
+    const ts = try TestServer.init(alloc);
+    defer ts.stop();
+    try ts.startKlippyBridge();
+    const missing = try ts.postJson(alloc, "/server/jsonrpc", "{\"jsonrpc\":\"2.0\",\"method\":\"printer.objects.query\",\"params\":{\"toolhead\":null},\"id\":1}");
+    defer alloc.free(missing);
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":400,\"message\":\"Missing Argument [objects]\"},\"id\":1}", missing);
+    for ([_][]const u8{ "/printer/objects/query", "/printer/objects/query?toolhead" }) |path| {
+        const answered = try ts.get(alloc, path);
+        defer alloc.free(answered);
+        try std.testing.expectEqualStrings("{\"result\":null}", answered);
+    }
+}
+
 // --- Server misc integration tests ---
 
 test "server_misc: POST /server/restart returns ok and is refused during a print" {

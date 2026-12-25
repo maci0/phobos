@@ -48,7 +48,7 @@ pub fn clear() void {
 /// error than the last one that got a text. Valid until the next `fail`.
 pub fn take(err: anyerror) ?Reason {
     defer clear();
-    if (pending != err) return null;
+    if (pending == null or pending.? != err) return null;
     return .{ .text = buffer[0..length], .status = pending_status };
 }
 

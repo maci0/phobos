@@ -35,13 +35,16 @@ const klippy_connection = @import("../components/klippy_connection.zig");
 const printer = @import("../components/printer.zig");
 const authz = @import("../components/authorization.zig");
 const DeadlineWriter = @import("../util/deadline_writer.zig").DeadlineWriter;
-const MessageBuffer = @import("../util/ws_message.zig").MessageBuffer;
+const ws_message = @import("../util/ws_message.zig");
+const MessageBuffer = ws_message.MessageBuffer;
 const ExtensionsCtx = @import("../components/extensions.zig").ExtensionsCtx;
+const python_repr = @import("../util/python_repr.zig");
 const unicode_case = @import("../util/unicode_case.zig");
 const turn = @import("../server/turn.zig");
 
 const Connections = connections.Connections;
-const Outbox = @import("../server/outbox.zig").Outbox;
+const outbox = @import("../server/outbox.zig");
+const Outbox = outbox.Outbox;
 const Connection = connections.Connection;
 
 /// JSON-RPC method names handled directly in the WS layer (bound to the live
@@ -50,16 +53,6 @@ pub const identify_method = "server.connection.identify";
 pub const websocket_id_method = "server.websocket.id";
 const subscribe_method = "printer.objects.subscribe";
 const login_method = "access.login";
-
-/// Read a string field from a JSON-RPC params object, defaulting to "".
-fn getStr(params: std.json.Value, key: []const u8) []const u8 {
-    if (params != .object) return "";
-    const v = params.object.get(key) orelse return "";
-    return switch (v) {
-        .string => |s| s,
-        else => "",
-    };
-}
 
 /// Build `{"connection_id": <id>}` / `{"websocket_id": <id>}` style results.
 fn idResult(alloc: std.mem.Allocator, key: []const u8, id: u64) !std.json.Value {
@@ -199,55 +192,63 @@ fn handleObjectsSubscribe(srv: *WsServer, conn: *Connection, params: std.json.Va
     return srv.klippy.?.subscribe(params, conn, objects, alloc);
 }
 
-/// Moonraker `_handle_identify` with `BaseRemoteConnection.authenticate`: an
-/// `access_token` must be a valid JWT, else an `api_key` (when no user is set
-/// yet) must match; a connection still needing auth without either fails.
+/// Moonraker `_handle_identify`. The client data of a connection never changes:
+/// one that lost its user by a logout may only authenticate again, which
+/// Moonraker refuses like any second identify.
 fn handleIdentify(srv: *WsServer, conn: *Connection, params: std.json.Value, alloc: std.mem.Allocator) !std.json.Value {
     // Logout cannot run between credential validation and identity publication.
     srv.conns.core.lock(srv.io);
     defer srv.conns.core.unlock(srv.io);
-    if (std.mem.eql(u8, conn.client.type, "agent") and conn.identified) return error.AgentDuplicate;
-    // An identified connection keeps its agent/non-agent class: switching
-    // at re-identify would let a web session acquire agent registration
-    // (remote-method ownership in Klippy) or let an agent shed its
-    // registration while its methods stay live. Same-class re-identify
-    // (re-auth after logout) stays allowed; agent->agent is refused
-    // above as a duplicate. Checked before credentials mutate conn.user
-    // so a refused switch changes nothing.
-    const requested_type = try unicode_case.lower(alloc, getStr(params, "type"));
-    defer alloc.free(requested_type);
-    if (conn.identified and std.mem.eql(u8, conn.client.type, "agent") != std.mem.eql(u8, requested_type, "agent"))
-        return error.AgentDuplicate;
-    if (srv.auth) |auth| {
-        const token = params.object.get("access_token");
-        const api_key = params.object.get("api_key");
-        if (token) |t| {
-            if (t != .string) return error.Unauthorized;
-            const user = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, t.string, null) orelse return error.Unauthorized;
-            try srv.conns.setUser(srv.io, conn, user);
-        } else if (api_key != null and (conn.user == null or conn.need_auth.load(.acquire))) {
-            if (api_key.? != .string) return error.Unauthorized;
-            _ = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, null, api_key.?.string) orelse return error.Unauthorized;
-            try srv.conns.setUser(srv.io, conn, authz.api_user);
-        } else if (conn.need_auth.load(.acquire)) return error.Unauthorized;
+    if (conn.identified) {
+        if (!conn.need_auth.load(.acquire)) return error_text.fail(
+            error.InvalidParams,
+            "Connection already identified: {{'name': {f}, 'version': {f}, 'type': {f}, 'url': {f}}}",
+            .{ quoted(conn.client.name), quoted(conn.client.version), quoted(conn.client.type), quoted(conn.client.url) },
+        );
+        try authenticate(srv, conn, params, alloc);
+        return idResult(alloc, "connection_id", conn.id);
     }
+    const name = try webreq.required([]const u8, params, "client_name");
+    const version = try webreq.required([]const u8, params, "version");
     // Full Unicode lower (Moonraker `type.lower()`): an "agent" spelled
     // with folds Python accepts (e.g. dotless ı) must not split identity.
-    const client_type = requested_type;
-    if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| {
-        _ = try webreq.required([]const u8, params, "client_name");
-        _ = try webreq.required([]const u8, params, "version");
-        _ = try webreq.required([]const u8, params, "url");
-        if (extensions.agents.contains(getStr(params, "client_name"))) return error.AgentDuplicate;
-    };
-    try srv.conns.identify(srv.io, conn, .{
-        .name = getStr(params, "client_name"),
-        .version = getStr(params, "version"),
-        .type = client_type,
-        .url = getStr(params, "url"),
-    });
-    if (std.mem.eql(u8, client_type, "agent")) if (srv.extensions) |extensions| try extensions.registerAgent(conn, alloc);
+    const client_type = try unicode_case.lower(alloc, try webreq.required([]const u8, params, "type"));
+    defer alloc.free(client_type);
+    const url = try webreq.required([]const u8, params, "url");
+    try authenticate(srv, conn, params, alloc);
+    for (client_types) |known| {
+        if (std.mem.eql(u8, client_type, known)) break;
+    } else return error_text.fail(error.InvalidParams, "Invalid Client Type: {s}", .{client_type});
+    const is_agent = std.mem.eql(u8, client_type, "agent");
+    if (is_agent) if (srv.extensions) |extensions| if (extensions.agents.contains(name)) return error.AgentDuplicate;
+    try srv.conns.identify(srv.io, conn, .{ .name = name, .version = version, .type = client_type, .url = url });
+    if (is_agent) if (srv.extensions) |extensions| try extensions.registerAgent(conn, alloc);
     return idResult(alloc, "connection_id", conn.id);
+}
+
+/// Moonraker `CLIENT_TYPES`.
+const client_types = [_][]const u8{ "web", "mobile", "desktop", "display", "bot", "agent", "other" };
+
+fn quoted(text: []const u8) python_repr.Quoted {
+    return .{ .text = text };
+}
+
+/// Moonraker `BaseRemoteConnection.authenticate`: an `access_token` must be a
+/// valid JWT, else an `api_key` (when no user is set yet) must match; a
+/// connection still needing auth without either fails. Caller holds Core.
+fn authenticate(srv: *WsServer, conn: *Connection, params: std.json.Value, alloc: std.mem.Allocator) !void {
+    const auth = srv.auth orelse return;
+    const token = params.object.get("access_token");
+    const api_key = params.object.get("api_key");
+    if (token) |t| {
+        if (t != .string) return error.Unauthorized;
+        const user = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, t.string, null) orelse return error.Unauthorized;
+        try srv.conns.setUser(srv.io, conn, user);
+    } else if (api_key != null and (conn.user == null or conn.need_auth.load(.acquire))) {
+        if (api_key.? != .string) return error.Unauthorized;
+        _ = authz.validateIdentifyCredential(auth, alloc, conn.remote_ip, null, api_key.?.string) orelse return error.Unauthorized;
+        try srv.conns.setUser(srv.io, conn, authz.api_user);
+    } else if (conn.need_auth.load(.acquire)) return error.Unauthorized;
 }
 
 /// `access.login`, which also authenticates the connection it arrives on
@@ -293,7 +294,16 @@ pub fn serveWebSocket(srv: *WsServer, req: *std.http.Server.Request, key: []cons
     var fw = FrameWriter{ .ws = &web_socket, .writer = srv.writer };
     acceptUpgrade(srv, req, key, conn, &fw) catch |err|
         return std.log.warn("websocket upgrade handshake failed: {s}", .{@errorName(err)});
-    serveSession(srv, &web_socket, conn);
+    serveSession(srv, .{ .websocket = &web_socket }, conn);
+}
+
+/// Serve a client of the local socket, whose messages end with `terminator`,
+/// like a WebSocket client. The caller owns the registry entry, as above.
+pub fn serveTerminated(srv: *WsServer, input: *Io.Reader, conn: *Connection) void {
+    var fw = FrameWriter{ .ws = null, .writer = srv.writer.? };
+    conn.outbox.framing = .terminated;
+    conn.outbox.attach(srv.io, .{ .context = &fw, .write = FrameWriter.write, .shutdown = FrameWriter.shutdown });
+    serveSession(srv, .{ .terminated = input }, conn);
 }
 
 /// Send the 101 and attach `fw`. A client that has the 101 gets every
@@ -301,15 +311,24 @@ pub fn serveWebSocket(srv: *WsServer, req: *std.http.Server.Request, key: []cons
 fn acceptUpgrade(srv: *WsServer, req: *std.http.Server.Request, key: []const u8, conn: *Connection, fw: *FrameWriter) !void {
     conn.outbox.hold(srv.io);
     if (srv.writer) |writer| writer.beginFrame();
-    fw.ws.* = try req.respondWebSocket(.{ .key = key });
-    try fw.ws.flush();
+    fw.ws.?.* = try req.respondWebSocket(.{ .key = key });
+    try fw.ws.?.flush();
     conn.outbox.attach(srv.io, .{ .context = fw, .write = FrameWriter.write, .shutdown = FrameWriter.shutdown });
 }
 
+/// Where a session's messages come from.
+const Input = union(enum) {
+    websocket: *std.http.Server.WebSocket,
+    terminated: *Io.Reader,
+};
+
 /// Serve messages until the session ends and its requests have ended.
-fn serveSession(srv: *WsServer, ws: *std.http.Server.WebSocket, conn: *Connection) void {
+fn serveSession(srv: *WsServer, input: Input, conn: *Connection) void {
     var requests: Requests = .{ .srv = srv, .conn = conn };
-    const end = readMessages(&requests, ws);
+    const end = switch (input) {
+        .websocket => |ws| readMessages(&requests, ws),
+        .terminated => |reader| readTerminated(&requests, reader),
+    };
     if (end != .failed) requests.waitIdle(.{ .duration = .{ .raw = close_grace, .clock = .awake } }) catch |err| switch (err) {
         error.Timeout => {},
         error.Canceled => requests.cancel(),
@@ -336,14 +355,17 @@ fn removeAgent(srv: *WsServer, conn: *Connection) void {
 
 /// The socket of a session as an `outbox.Sink`.
 const FrameWriter = struct {
-    ws: *std.http.Server.WebSocket,
+    /// Null on the local socket.
+    ws: ?*std.http.Server.WebSocket,
+    /// Null only in the in-memory tests of a WebSocket.
     writer: ?*DeadlineWriter,
 
     fn write(ctx: *anyopaque, parts: *const [2][]const u8, wait: bool) anyerror!usize {
         const self: *FrameWriter = @ptrCast(@alignCast(ctx));
         if (self.writer) |writer| return if (wait) writer.writeSome(parts) else writer.writeAvailable(parts);
-        for (parts) |part| try self.ws.output.writeAll(part);
-        try self.ws.output.flush();
+        const output = self.ws.?.output;
+        for (parts) |part| try output.writeAll(part);
+        try output.flush();
         return parts[0].len + parts[1].len;
     }
 
@@ -375,36 +397,61 @@ fn readMessages(requests: *Requests, ws: *std.http.Server.WebSocket) End {
     var input = MessageBuffer.init(std.heap.smp_allocator, ws.input);
     defer input.deinit();
     while (true) {
-        const msg = input.read(ws) catch |err| {
-            // The failed read used up a cancellation that must still end the
-            // session's requests.
-            if (srv.reader) |reader| if (reader.err) |cause| if (cause == error.Canceled) requests.cancel();
-            if (err == error.ConnectionClose) return .closed;
-            if (err == error.EndOfStream) return .eof;
-            // Clean EOF/close is the normal end of a session; anything else
-            // (oversize/unmasked frame, dropped socket) ends it too, but
-            // silently -- with no line naming the connection, an operator
-            // cannot tell a client bug or a network drop from a server fault.
-            std.log.warn("websocket read from connection {d} failed: {s}", .{ conn.id, @errorName(err) });
-            return .failed;
-        };
+        const msg = input.read(ws) catch |err| return readFailed(requests, err);
         switch (msg.opcode) {
             // Go on reading when it fails: an emergency stop may have arrived already.
             .ping => conn.outbox.send(srv.io, .pong, msg.data, .queue) catch {},
-            .text, .binary => {
-                const message = Message.parse(std.heap.smp_allocator, msg.data) catch {
-                    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-                    defer arena.deinit();
-                    respond(srv, conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error"), .queue);
-                    continue;
-                };
-                if (srv.extensions) |extensions| consumeResponses(extensions, conn, message.root);
-                requests.start(message);
-            },
+            .text, .binary => receive(requests, msg.data),
             // continuation/connection_close/pong are not surfaced as messages.
             else => return .failed,
         }
     }
+}
+
+/// Keep up to this much of the buffer for the next message.
+const max_kept_input = 64 * 1024;
+
+/// `readMessages` for the local socket.
+fn readTerminated(requests: *Requests, input: *Io.Reader) End {
+    var message: Io.Writer.Allocating = .init(std.heap.smp_allocator);
+    defer message.deinit();
+    while (true) {
+        _ = input.streamDelimiterLimit(&message.writer, outbox.terminator, .limited(ws_message.max_message_size + 1)) catch |err| return readFailed(requests, err);
+        // Without the terminator the client stopped sending, maybe inside a message.
+        if (input.bufferedLen() == 0) return .eof;
+        input.toss(1);
+        receive(requests, message.written());
+        if (message.writer.buffer.len > max_kept_input) {
+            message.deinit();
+            message = .init(std.heap.smp_allocator);
+        } else message.clearRetainingCapacity();
+    }
+}
+
+/// How the session ends after a read failed with `err`.
+fn readFailed(requests: *Requests, err: anyerror) End {
+    // The failed read used up a cancellation that must still end the
+    // session's requests.
+    if (requests.srv.reader) |reader| if (reader.err) |cause| if (cause == error.Canceled) requests.cancel();
+    if (err == error.ConnectionClose) return .closed;
+    if (err == error.EndOfStream) return .eof;
+    // Clean EOF/close is the normal end of a session; anything else
+    // (oversize/unmasked frame, dropped socket) ends it too, but
+    // silently -- with no line naming the connection, an operator
+    // cannot tell a client bug or a network drop from a server fault.
+    std.log.warn("read from connection {d} failed: {s}", .{ requests.conn.id, @errorName(err) });
+    return .failed;
+}
+
+/// Start the request, or pass on the answer, that `data` holds.
+fn receive(requests: *Requests, data: []const u8) void {
+    const message = Message.parse(std.heap.smp_allocator, data) catch {
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        return respond(requests.srv, requests.conn, jv.errorResponse(arena.allocator(), .null, -32700, "Parse error"), .queue);
+    };
+    if (requests.srv.extensions) |extensions| consumeResponses(extensions, requests.conn, message.root);
+    requests.start(message);
 }
 
 /// One received message. It owns its memory, itself included.
@@ -872,7 +919,7 @@ test "WS batches retain connection-bound methods and notification semantics" {
     defer arena.deinit();
     const a = arena.allocator();
     const response = try dispatchMessage(&f.srv, conn,
-        \\[{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"batch"},"id":1},{"jsonrpc":"2.0","method":"server.websocket.id","id":2},{"jsonrpc":"2.0","method":"server.websocket.id"},[],{"jsonrpc":"2.0","method":"server.info","id":3}]
+        \\[{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"batch","version":"1","type":"web","url":"u"},"id":1},{"jsonrpc":"2.0","method":"server.websocket.id","id":2},{"jsonrpc":"2.0","method":"server.websocket.id"},[],{"jsonrpc":"2.0","method":"server.info","id":3}]
     , a);
     const result = try std.json.parseFromSliceLeaky(std.json.Value, a, response, .{});
     try std.testing.expectEqual(@as(usize, 4), result.array.items.len);
@@ -1041,7 +1088,7 @@ test "server.connection.identify returns connection_id and stores client data" {
     try std.testing.expectEqualStrings("web", conn.client.type);
 }
 
-test "identify cannot switch a web connection into an agent (or back)" {
+test "a connection identifies once, whatever the second type" {
     const alloc = std.testing.allocator;
     var f: Fixture = undefined;
     try initFixture(&f, alloc);
@@ -1063,14 +1110,83 @@ test "identify cannot switch a web connection into an agent (or back)" {
     const escalated = try dispatchMessage(&f.srv, conn,
         \\{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"worker","version":"1","type":"agent","url":"local"},"id":2}
     , a);
-    try std.testing.expect(std.mem.find(u8, escalated, "\"error\"") != null);
+    const refused = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":400,\"message\":\"Connection already identified: {'name': 'fluidd', 'version': '1', 'type': 'web', 'url': 'http://h'}\"},\"id\":";
+    try std.testing.expectStringStartsWith(escalated, refused);
     try std.testing.expectEqualStrings("web", conn.client.type);
     try std.testing.expectEqualStrings("fluidd", conn.client.name);
 
     const again = try dispatchMessage(&f.srv, conn,
         \\{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"fluidd","version":"1","type":"web","url":"http://h"},"id":3}
     , a);
-    try std.testing.expect(std.mem.find(u8, again, "\"result\"") != null);
+    try std.testing.expectStringStartsWith(again, refused);
+
+    // After a logout it may authenticate again, and keeps its client data.
+    conn.need_auth.store(true, .release);
+    const restored = try dispatchMessage(&f.srv, conn,
+        \\{"jsonrpc":"2.0","method":"server.connection.identify","params":{"client_name":"other","version":"2","type":"agent","url":"x"},"id":4}
+    , a);
+    try std.testing.expect(std.mem.find(u8, restored, "\"connection_id\"") != null);
+    try std.testing.expectEqualStrings("fluidd", conn.client.name);
+    try std.testing.expectEqualStrings("web", conn.client.type);
+}
+
+test "identify needs every client field and a known type" {
+    const alloc = std.testing.allocator;
+    var f: Fixture = undefined;
+    try initFixture(&f, alloc);
+    defer deinitFixture(&f);
+    const conn = try f.conns.add(f.io(), false);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "{}", "No data for argument: client_name" },
+        .{ "{\"client_name\":\"n\"}", "No data for argument: version" },
+        .{ "{\"client_name\":\"n\",\"version\":\"1\"}", "No data for argument: type" },
+        .{ "{\"client_name\":\"n\",\"version\":\"1\",\"type\":\"web\"}", "No data for argument: url" },
+        .{ "{\"client_name\":\"n\",\"version\":\"1\",\"type\":\"Browser\",\"url\":\"u\"}", "Invalid Client Type: browser" },
+    }) |case| {
+        const request = try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"server.connection.identify\",\"params\":{s},\"id\":1}}", .{case[0]});
+        const expected = try a.print("{{\"jsonrpc\":\"2.0\",\"error\":{{\"code\":400,\"message\":\"{s}\"}},\"id\":1}}", .{case[1]});
+        try std.testing.expectEqualStrings(expected, try dispatchMessage(&f.srv, conn, request, a));
+        try std.testing.expect(!conn.identified);
+    }
+}
+
+test "fuzz readTerminated: every message up to a terminator gets one answer" {
+    const Replies = struct {
+        count: usize = 0,
+
+        fn write(ctx: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+        }
+    };
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var f: Fixture = undefined;
+            try initFixture(&f, std.testing.allocator);
+            defer deinitFixture(&f);
+            const conn = try f.conns.add(f.io(), false);
+            defer f.conns.remove(f.io(), conn);
+            var replies: Replies = .{};
+            f.conns.attachWriter(f.io(), conn, &replies, Replies.write);
+            // None of these messages is a notification.
+            const pieces = [_][]const u8{ "\x03", "{", "{\"jsonrpc\":\"2.0\",\"method\":\"server.websocket.id\",\"id\":1}\x03", " ", "\xff" };
+            var wire: [512]u8 = undefined;
+            var len: usize = 0;
+            for (0..smith.valueRangeAtMostWithHash(u8, 0, 8, 0)) |_| {
+                const piece = pieces[smith.valueRangeAtMostWithHash(u8, 0, pieces.len - 1, 1)];
+                @memcpy(wire[len..][0..piece.len], piece);
+                len += piece.len;
+            }
+            var source: Io.Reader = .fixed(wire[0..len]);
+            var buffer: [16]u8 = undefined;
+            var input = source.limited(.unlimited, &buffer);
+            serveSession(&f.srv, .{ .terminated = &input.interface }, conn);
+            try std.testing.expectEqual(std.mem.countScalar(u8, wire[0..len], outbox.terminator), replies.count);
+        }
+    }.run, .{});
 }
 
 test "two connections get distinct monotonic ids via identify" {
@@ -1206,28 +1322,6 @@ test "fuzz_ws: random bytes through dispatchMessage never crash, valid JSON or e
                     return error.FuzzNoResultOrError;
                 }
             }
-        }
-    }.run, .{});
-}
-
-test "fuzz_ws_getstr: getStr never crashes on arbitrary params" {
-    try std.testing.fuzz({}, struct {
-        fn run(_: void, smith: *std.testing.Smith) anyerror!void {
-            var buf: [128]u8 = undefined;
-            smith.bytesWithHash(&buf, 0);
-            const n = @as(usize, buf[0]) % buf.len;
-
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-
-            // Build a params object with a random string value under "type".
-            var obj: std.json.ObjectMap = .empty;
-            try obj.put(a, "type", .{ .string = buf[0..n] });
-            const params: std.json.Value = .{ .object = obj };
-            _ = getStr(params, "type");
-            _ = getStr(params, "missing");
-            _ = getStr(.null, "type");
         }
     }.run, .{});
 }
@@ -1600,7 +1694,7 @@ test "an emergency stop that has arrived runs after a pong cannot be sent" {
     var input = source.limited(.unlimited, &buffer);
     var output: Io.Writer = .failing;
     var ws: std.http.Server.WebSocket = .{ .key = "", .input = &input.interface, .output = &output };
-    serveSession(&f.srv, &ws, conn);
+    serveSession(&f.srv, .{ .websocket = &ws }, conn);
     try std.testing.expectEqual(1, stops.count);
 }
 

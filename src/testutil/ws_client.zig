@@ -701,10 +701,7 @@ test "WS: logout and deletion revoke method access and notifications" {
     const reauthenticated = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "server.connection.identify", api_identity), .{});
     try std.testing.expect(reauthenticated.object.contains("result"));
     const logged = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "access.login", "{\"username\":\"alice\",\"password\":\"pw\"}"), .{});
-    const next = logged.object.get("result").?.object.get("token").?.string;
-    const next_identity = try std.json.Stringify.valueAlloc(a, .{ .access_token = next }, .{});
-    const user_again = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "server.connection.identify", next_identity), .{});
-    try std.testing.expect(user_again.object.contains("result"));
+    try std.testing.expect(logged.object.contains("result"));
     const deleted = try std.json.parseFromSliceLeaky(std.json.Value, a, try ts.delete(a, "/access/user?username=alice"), .{});
     try std.testing.expectEqualStrings("user_deleted", deleted.object.get("result").?.object.get("action").?.string);
     const deleted_session = try std.json.parseFromSliceLeaky(std.json.Value, a, try client.call(a, "server.info", null), .{});

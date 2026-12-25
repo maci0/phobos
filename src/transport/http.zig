@@ -247,6 +247,56 @@ fn addQueryArgs(alloc: std.mem.Allocator, args: *std.json.ObjectMap, target: []c
     }
 }
 
+/// Moonraker `_object_parser`: `?heater_bed&toolhead=position,status` names the
+/// objects `{"objects":{"heater_bed":null,"toolhead":["position","status"]}}`.
+fn objectArgs(alloc: std.mem.Allocator, args: std.json.ObjectMap) error{OutOfMemory}!std.json.ObjectMap {
+    var objects: std.json.ObjectMap = .empty;
+    for (args.keys(), args.values()) |name, value| {
+        var fields: std.json.Array = .init(alloc);
+        var parts = std.mem.splitScalar(u8, value.string, ',');
+        while (parts.next()) |part| try fields.append(.{ .string = part });
+        try objects.put(alloc, name, if (value.string.len == 0) .null else .{ .array = fields });
+    }
+    var wrapped: std.json.ObjectMap = .empty;
+    try wrapped.put(alloc, "objects", .{ .object = objects });
+    return wrapped;
+}
+
+test "objectArgs maps query names to Klipper objects" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{
+        .{ "/printer/objects/query", "{\"objects\":{}}" },
+        .{ "/printer/objects/query?heater_bed&toolhead=position,status&token=x", "{\"objects\":{\"heater_bed\":null,\"toolhead\":[\"position\",\"status\"]}}" },
+    }) |case| {
+        var args: std.json.ObjectMap = .empty;
+        try addQueryArgs(a, &args, case[0], false);
+        const json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = try objectArgs(a, args) }, .{});
+        try std.testing.expectEqualStrings(case[1], json);
+    }
+}
+
+test "fuzz objectArgs: every query name becomes one object" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var text: [16]u8 = undefined;
+            smith.bytesWithHash(&text, 0);
+            var args: std.json.ObjectMap = .empty;
+            for (0..text.len / 2) |i| try args.put(a, text[i .. i + 1], .{ .string = text[i..][0 .. text[i] % 8] });
+            const objects = (try objectArgs(a, args)).get("objects").?.object;
+            try std.testing.expectEqual(args.count(), objects.count());
+            for (args.keys(), args.values()) |name, value| {
+                const fields = objects.get(name).?;
+                if (value.string.len == 0) try std.testing.expect(fields == .null) else try std.testing.expectEqual(std.mem.countScalar(u8, value.string, ',') + 1, fields.array.items.len);
+            }
+        }
+    }.run, .{});
+}
+
 fn convertArg(alloc: std.mem.Allocator, text: []const u8, hint: []const u8) error{OutOfMemory}!std.json.Value {
     const number = std.mem.trim(u8, text, " \t\r\n");
     if (std.mem.eql(u8, hint, "int")) {
@@ -423,6 +473,7 @@ fn routeResponse(
     // typo in it is never hidden by the query string. Any body that parses as
     // form pairs is form data: handleParsed receives no Content-Type.
     var args: std.json.ObjectMap = .empty;
+    var fields: std.json.ObjectMap = .empty;
     // `objects/` routes name Klipper objects, which may contain a colon.
     const typed = !std.mem.startsWith(u8, path, "/printer/objects/");
     addQueryArgs(alloc, &args, target, typed) catch |err| return fileErrResponse(alloc, err);
@@ -430,10 +481,7 @@ fn routeResponse(
         if (std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{})) |parsed| {
             if (jv.exceedsDepth(parsed, jv.max_value_depth)) return errorResponse(alloc, .bad_request, "Request body nested too deeply");
             switch (parsed) {
-                .object => |fields| {
-                    var it = fields.iterator();
-                    while (it.next()) |field| try args.put(alloc, field.key_ptr.*, field.value_ptr.*);
-                },
+                .object => |object| fields = object,
                 .null => {},
                 else => return errorResponse(alloc, .bad_request, "Invalid params"),
             }
@@ -447,6 +495,8 @@ fn routeResponse(
             addQueryArgs(alloc, &args, try alloc.print("?{s}", .{body}), typed) catch |err| return fileErrResponse(alloc, err);
         }
     }
+    if (std.mem.eql(u8, path, "/printer/objects/query")) args = try objectArgs(alloc, args);
+    for (fields.keys(), fields.values()) |key, value| try args.put(alloc, key, value);
     var params = try jsonrpc.requestParams(alloc, args, verb, caller, route.identity);
     if (pattern) |m| try params.object.put(alloc, m.name, .{ .string = m.value });
 

@@ -124,33 +124,14 @@ fn withField(alloc: std.mem.Allocator, object: std.json.ObjectMap, key: []const 
     return .{ .object = copy };
 }
 
-/// The params object sent to Klippy for a proxied request: the client's
-/// arguments without the keys a transport injects. Klippy expects an object, so
-/// other shapes become an empty one.
-///
-/// objects/query (`wrap_objects`) takes `{"objects":{name: null | [fields]}}`.
-/// An HTTP GET arrives as flat query keys (?heater_bed&toolhead=pos), parsed
-/// into {"heater_bed":"","toolhead":"pos"}, and is translated here.
-fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value, wrap_objects: bool) !std.json.Value {
+/// The params Klippy gets: those of the client without the transport keys.
+/// Klippy checks them, so an `objects/query` without `objects` gets its error.
+fn klippyParams(alloc: std.mem.Allocator, params: std.json.Value) !std.json.Value {
     var sent: std.json.ObjectMap = .empty;
-    if (params != .object) return .{ .object = sent };
-    const flat = wrap_objects and !params.object.contains("objects");
-    var it = params.object.iterator();
-    while (it.next()) |e| {
-        if (jsonrpc.isTransportKey(e.key_ptr.*)) continue;
-        var value = e.value_ptr.*;
-        if (flat) value = if (value == .string and value.string.len > 0) fields: {
-            var fields: std.json.Array = .init(alloc);
-            var parts = std.mem.splitScalar(u8, value.string, ',');
-            while (parts.next()) |part| try fields.append(.{ .string = part });
-            break :fields .{ .array = fields };
-        } else .null;
-        try sent.put(alloc, e.key_ptr.*, value);
-    }
-    if (!flat) return .{ .object = sent };
-    var wrapped: std.json.ObjectMap = .empty;
-    try wrapped.put(alloc, "objects", .{ .object = sent });
-    return .{ .object = wrapped };
+    if (params == .object) for (params.object.keys(), params.object.values()) |key, value| {
+        if (!jsonrpc.isTransportKey(key)) try sent.put(alloc, key, value);
+    };
+    return .{ .object = sent };
 }
 
 /// One Klipper-proxied endpoint (Moonraker `is_remote=True`). `endpoint` is the
@@ -177,12 +158,11 @@ pub const ProxyEndpoint = struct {
         // Klippy subscription (klippy_connection.py:622-626).
         if (std.mem.eql(u8, self.endpoint, "objects/subscribe")) return error.NoSubscriptionConnection;
 
-        const wraps_objects = std.mem.eql(u8, self.endpoint, "objects/query");
-        const result = try k.requestFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params, wraps_objects), alloc);
+        const result = try k.requestFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params), alloc);
         if (std.mem.eql(u8, self.endpoint, "objects/list")) {
             return filterObjectList(alloc, result, self.parent.hidden_objects);
         }
-        if (wraps_objects) return self.parent.queryResult(alloc, result);
+        if (std.mem.eql(u8, self.endpoint, "objects/query")) return self.parent.queryResult(alloc, result);
         return result;
     }
 };
@@ -517,22 +497,20 @@ test "ProxyEndpoint.handle: connectionless objects/subscribe is refused, never p
     try testing.expectError(error.KlippyDisconnected, ProxyEndpoint.handle(@ptrCast(&pe), .null, a));
 }
 
-test "klippyParams drops transport keys and wraps a flat objects query" {
+test "klippyParams drops only the transport keys" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Case = struct { []const u8, bool, []const u8 };
-    for ([_]Case{
-        .{ "null", false, "{}" },
-        .{ "[1]", true, "{}" },
-        .{ "{\"_method\":\"POST\",\"_idempotency_key\":\"k\",\"_connection_id\":3,\"script\":\"M105\"}", false, "{\"script\":\"M105\"}" },
-        .{ "{\"_method\":\"GET\",\"_idempotency_key\":\"k\",\"heater_bed\":\"\",\"toolhead\":\"position,status\"}", true, "{\"objects\":{\"heater_bed\":null,\"toolhead\":[\"position\",\"status\"]}}" },
-        .{ "{\"_method\":\"POST\",\"_connection_id\":3,\"objects\":{\"toolhead\":null}}", true, "{\"objects\":{\"toolhead\":null}}" },
-        .{ "{\"_method\":\"GET\"}", true, "{\"objects\":{}}" },
+    for ([_][2][]const u8{
+        .{ "null", "{}" },
+        .{ "[1]", "{}" },
+        .{ "{\"_method\":\"POST\",\"_idempotency_key\":\"k\",\"_connection_id\":3,\"script\":\"M105\"}", "{\"script\":\"M105\"}" },
+        .{ "{\"_method\":\"POST\",\"_connection_id\":3,\"objects\":{\"toolhead\":null}}", "{\"objects\":{\"toolhead\":null}}" },
+        .{ "{\"_method\":\"POST\",\"toolhead\":null}", "{\"toolhead\":null}" },
     }) |case| {
         const params = try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{});
-        const sent = try std.json.Stringify.valueAlloc(a, try klippyParams(a, params, case[1]), .{});
-        try testing.expectEqualStrings(case[2], sent);
+        const sent = try std.json.Stringify.valueAlloc(a, try klippyParams(a, params), .{});
+        try testing.expectEqualStrings(case[1], sent);
     }
 }
 
@@ -547,11 +525,9 @@ test "fuzz klippyParams: no transport key reaches Klippy" {
             const keys = [_][]const u8{ "_method", "_idempotency_key", "_connection_id", "_current_user", "_remote_ip", "objects", "toolhead" };
             var params: std.json.ObjectMap = .empty;
             for (buf[0..8]) |b| try params.put(a, keys[b % keys.len], if (b & 0x80 != 0) .{ .string = buf[8..] } else .null);
-            const wrap = buf[8] & 1 != 0;
-            const sent = (try klippyParams(a, .{ .object = params }, wrap)).object;
-            const names = if (wrap and !params.contains("objects")) sent.get("objects").?.object else sent;
-            for (names.keys()) |key| try testing.expect(!jsonrpc.isTransportKey(key));
-            try testing.expectEqual(params.contains("toolhead"), names.contains("toolhead"));
+            const sent = (try klippyParams(a, .{ .object = params })).object;
+            for (sent.keys()) |key| try testing.expect(!jsonrpc.isTransportKey(key));
+            for ([_][]const u8{ "objects", "toolhead" }) |key| try testing.expectEqual(params.contains(key), sent.contains(key));
         }
     }.run, .{});
 }

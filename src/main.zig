@@ -152,6 +152,7 @@ pub const print_start = @import("components/print_start.zig");
 pub const update_source = @import("components/update_source.zig");
 pub const server_enums = @import("server/enums.zig");
 pub const http_transport = @import("transport/http.zig");
+pub const local_socket = @import("transport/local_socket.zig");
 pub const connections = @import("server/connections.zig");
 pub const notify = @import("server/notify.zig");
 pub const ws_transport = @import("transport/ws.zig");
@@ -943,6 +944,10 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
     term_app = &server_app;
     server_app.core.run(aio, setRestart, .{&server_app});
     tcp_listener.on_overdue = exitOverdue;
+    // After the TCP port, which a second daemon on this data path cannot bind.
+    var local_listener = if (data_path) |path| openLocalSocket(aio, path) else null;
+    defer if (local_listener) |*local| local.deinit(aio);
+    var local_serving = if (local_listener) |*local| try aio.concurrent(serveLocalSocket, .{ local, aio, &srv }) else null;
     tcp_listener.serveWith(aio, @ptrCast(&srv), http_transport.connHandler) catch |err| {
         std.log.err("http listener on {s}:{d} serving failed: {s}", .{ startup.host, startup.port, @errorName(err) });
         fail(cli.output, .{
@@ -953,7 +958,24 @@ fn run(init: std.process.Init, cli: *const Cli) !void {
             .hint = "check the log above for the accept-loop fault; see journalctl/syslog for the daemon's previous lines",
         });
     };
+    if (local_serving) |*serving| serving.cancel(aio);
     exitAfterStop();
+}
+
+/// Moonraker's local socket under `data_path`. Like Moonraker, phobos serves
+/// without it when it cannot be created.
+fn openLocalSocket(aio: std.Io, data_path: []const u8) ?listener.Listener {
+    var local = local_socket.listen(aio, data_path) catch |err| {
+        std.log.warn("local socket " ++ local_socket.sub_path ++ " under the data path is not available: {s}", .{@errorName(err)});
+        return null;
+    };
+    local.on_overdue = exitOverdue;
+    return local;
+}
+
+fn serveLocalSocket(local: *listener.Listener, aio: std.Io, srv: *http_transport.Server) void {
+    local.serveWith(aio, @ptrCast(srv), local_socket.connHandler) catch |err|
+        std.log.warn("local socket stopped serving: {s}", .{@errorName(err)});
 }
 
 /// The App whose running job `exitAfterStop` records.

@@ -301,6 +301,8 @@ pub const KlippySim = struct {
                     "\"result\":{\"eventtime\":2,\"status\":{\"sim_changing\":{\"value\":2}}}"
                 else
                     "\"result\":{\"eventtime\":1,\"status\":{}}"
+            else if (std.mem.eql(u8, request.method, "objects/query") and request.params.objects == null)
+                "\"error\":{\"error\":\"WebRequestError\",\"message\":\"Missing Argument [objects]\"}"
             else if (std.mem.eql(u8, request.method, "objects/query") or std.mem.eql(u8, request.method, "register_remote_method"))
                 "\"result\":null"
             else

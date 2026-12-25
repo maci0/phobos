@@ -24,21 +24,47 @@ pub const identity_only = blk: {
     break :blk accepted;
 };
 
-/// `Client.request` that also accepts an IPv6 literal host in an http URL. The
-/// client refuses the brackets as a host name, but can connect to the address.
-/// An https URL with such a host still fails with `InvalidHostName`.
+/// `Client.request` that also accepts an IPv6 literal host. The client refuses
+/// the brackets as a host name, but can connect to the address. A certificate
+/// must name the address.
 pub fn openRequest(client: *http.Client, method: http.Method, uri: std.Uri, options: http.Client.RequestOptions) !http.Client.Request {
     var opened = options;
-    if (opened.connection == null and http.Client.Protocol.fromUri(uri) == .plain) {
+    if (opened.connection == null) if (http.Client.Protocol.fromUri(uri)) |protocol| {
         var buf: [Io.net.HostName.max_len]u8 = undefined;
         const host = (uri.host orelse return error.UriMissingHost).toRaw(&buf) catch return error.NameTooLong;
         const address = host_mod.unbracket(host);
         if (address.len != host.len) {
             _ = Io.net.IpAddress.parseIp6(address, 0) catch return error.InvalidHostName;
-            opened.connection = try client.connectTcp(.{ .bytes = address }, uri.port orelse 80, .plain);
+            if (protocol == .tls) try loadCertificates(client);
+            opened.connection = try client.connectTcp(.{ .bytes = address }, uri.port orelse switch (protocol) {
+                .plain => 80,
+                .tls => 443,
+            }, protocol);
         }
-    }
+    };
     return client.request(method, uri, opened);
+}
+
+/// Load the system's certificates once, as `Client.request` does before it
+/// opens a TLS connection itself.
+fn loadCertificates(client: *http.Client) !void {
+    const io = client.io;
+    {
+        try client.ca_bundle_lock.lockShared(io);
+        defer client.ca_bundle_lock.unlockShared(io);
+        if (client.now != null) return;
+    }
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    const now = Io.Clock.real.now(io);
+    bundle.rescan(client.allocator, io, now) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return error.CertificateBundleLoadFailure,
+    };
+    try client.ca_bundle_lock.lock(io);
+    defer client.ca_bundle_lock.unlock(io);
+    client.now = now;
+    std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
 }
 
 /// GitHub rate-limit headers from one response. Fields stay null when the
@@ -517,6 +543,72 @@ test "requestToWriter reaches an IPv6 literal host" {
     try testing.expectEqualStrings("hello", writer.buffered());
 }
 
+test "openRequest checks the certificate of an IPv6 literal host" {
+    const aio = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(aio, ".", alloc);
+    const cert = try Io.Dir.path.join(alloc, &.{ dir, "cert.pem" });
+    const key = try Io.Dir.path.join(alloc, &.{ dir, "key.pem" });
+    const gen = std.process.run(alloc, aio, .{ .argv = &.{ "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=printer", "-addext", "subjectAltName=IP:::1" } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expect(gen.term == .exited and gen.term.exited == 0);
+    var server = try EtagServer.bind(aio);
+    defer server.deinit();
+    var reserve = (try net.IpAddress.parseIp6("::1", 0)).listen(aio, .{}) catch |err| switch (err) {
+        // A host without IPv6.
+        error.AddressUnavailable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    const port = reserve.socket.address.getPort();
+    reserve.deinit(aio);
+    const listen = try alloc.print("OPENSSL-LISTEN:{d},pf=ip6,bind=[::1],cert={s},key={s},verify=0,reuseaddr,fork", .{ port, cert, key });
+    const forward = try alloc.print("TCP:127.0.0.1:{d}", .{server.port()});
+    var proxy = std.process.spawn(aio, .{ .argv = &.{ "socat", listen, forward }, .stdout = .ignore, .stderr = .ignore }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer proxy.kill(aio);
+    var serving = try aio.concurrent(EtagServer.serveOne, .{&server});
+    defer serving.cancel(aio);
+
+    const uri = try std.Uri.parse(try alloc.print("https://[::1]:{d}/", .{port}));
+    var client: http.Client = .{ .allocator = testing.allocator, .io = aio };
+    defer client.deinit();
+    client.now = Io.Clock.real.now(aio);
+    // Nothing trusts the certificate yet. Until socat listens, the connection is refused.
+    for (0..100) |_| {
+        if (openRequest(&client, .GET, uri, .{})) |_| return error.TestUnexpectedResult else |err| switch (err) {
+            error.ConnectionRefused => {},
+            else => {
+                try testing.expectEqual(error.TlsInitializationFailed, err);
+                break;
+            },
+        }
+        try aio.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    try client.ca_bundle.addCertsFromFilePathAbsolute(testing.allocator, aio, client.now.?, cert);
+    var req = try openRequest(&client, .GET, uri, .{});
+    defer req.deinit();
+    try req.sendBodiless();
+    const response = try req.receiveHead(&.{});
+    try testing.expectEqual(http.Status.ok, response.head.status);
+}
+
+test "loadCertificates keeps certificates that are already loaded" {
+    var client: http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+    client.now = .fromNanoseconds(1);
+    try loadCertificates(&client);
+    try testing.expectEqual(1, client.now.?.nanoseconds);
+    try testing.expectEqual(0, client.ca_bundle.bytes.items.len);
+}
+
 test "fuzz openRequest refuses bracketed hosts that are not IPv6 addresses" {
     try testing.fuzz({}, struct {
         fn run(_: void, smith: *testing.Smith) !void {
@@ -525,7 +617,7 @@ test "fuzz openRequest refuses bracketed hosts that are not IPv6 addresses" {
             for (host[1 .. host.len - 1]) |*ch| ch.* = 'g' + smith.value(u8) % 20;
             var client: http.Client = .{ .allocator = testing.allocator, .io = testing.io };
             defer client.deinit();
-            const uri: std.Uri = .{ .scheme = "http", .host = .{ .raw = &host } };
+            const uri: std.Uri = .{ .scheme = if (smith.value(bool)) "https" else "http", .host = .{ .raw = &host } };
             try testing.expectError(error.InvalidHostName, openRequest(&client, .GET, uri, .{}));
         }
     }.run, .{});
