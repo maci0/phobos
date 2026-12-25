@@ -66,6 +66,10 @@ pub const Waiter = struct {
     raw_is_falsy: bool = false,
     /// Set when the connection drops while waiting.
     failed: bool = false,
+    /// Set by the reader under `pending_mutex` after removing this waiter from
+    /// `pending` and populating its reply fields, so `callInner`'s defer can
+    /// skip a second `pending_mutex` lock/unlock + remove on normal replies.
+    removed: std.atomic.Value(bool) = .init(false),
 };
 
 pub const RawResult = union(enum) {
@@ -177,17 +181,21 @@ const RawReplyScan = union(enum) {
 /// `jv.max_value_depth`. Returns `false` on any syntax/depth/alloc error.
 fn skipValueChecked(scanner: *std.json.Scanner) bool {
     const base_depth = scanner.stackHeight();
+    var depth = base_depth;
     while (true) {
         const tok = scanner.next() catch return false;
         switch (tok) {
             .object_begin, .array_begin => {
-                if (scanner.stackHeight() > jv.max_value_depth) return false;
+                depth += 1;
+                if (depth > jv.max_value_depth) return false;
             },
             .object_end, .array_end => {
-                if (scanner.stackHeight() == base_depth) return true;
+                if (depth <= base_depth) return false;
+                depth -= 1;
+                if (depth == base_depth) return true;
             },
             .string, .number, .true, .false, .null => {
-                if (scanner.stackHeight() == base_depth) return true;
+                if (depth == base_depth) return true;
             },
             .partial_number,
             .partial_string,
@@ -1183,10 +1191,12 @@ pub const KlippyCtx = struct {
                     defer self.pending_mutex.unlock(io);
                     if (self.pending.get(m.id)) |waiter| {
                         if (waiter.subscriber == null and waiter.want_raw and waiter.raw == null and waiter.response == null and !waiter.failed) {
+                            _ = self.pending.remove(m.id);
                             waiter.raw = raw;
                             waiter.raw_result_start = m.result_start;
                             waiter.raw_result_len = m.result_len;
                             waiter.raw_is_falsy = m.falsy;
+                            waiter.removed.store(true, .release);
                             owned.* = true;
                             waiter.sem.post(io);
                             return;
@@ -1443,6 +1453,9 @@ pub const KlippyCtx = struct {
         subscriber: ?Subscriber = null,
         /// Optional flag set to true once `writeFrame` succeeds.
         sent: ?*bool = null,
+        /// When `want_raw` is set and the reply is non-falsy, allocate and return
+        /// `{"result":<raw>}` as `RawReply.raw_wrapped` in a single copy.
+        wrap_raw_http: bool = false,
     };
 
     /// Send one request and wait for its response. The result lives in `alloc`.
@@ -1458,7 +1471,7 @@ pub const KlippyCtx = struct {
     ) !std.json.Value {
         return switch (try self.callInner(method, params_json, options, false, alloc)) {
             .value => |v| v,
-            .raw_json, .raw_cached => unreachable,
+            .raw_json, .raw_wrapped, .raw_cached => unreachable,
         };
     }
 
@@ -1507,7 +1520,7 @@ pub const KlippyCtx = struct {
             break :registered true;
         };
         defer {
-            if (registered) {
+            if (registered and !waiter.removed.load(.acquire)) {
                 self.pending_mutex.lockUncancelable(io);
                 _ = self.pending.remove(id);
                 self.pending_mutex.unlock(io);
@@ -1542,7 +1555,7 @@ pub const KlippyCtx = struct {
             }
             turn.pass();
             if (!registered or !turn.awaitsReply()) {
-                return if (use_raw) .{ .raw_json = "\"ok\"" } else .{ .value = .{ .string = "ok" } };
+                return if (use_raw and !options.wrap_raw_http) .{ .raw_json = "\"ok\"" } else .{ .value = .{ .string = "ok" } };
             }
             waiter.sem.waitTimeout(io, deadline) catch |err| switch (err) {
                 error.Timeout => {
@@ -1556,8 +1569,17 @@ pub const KlippyCtx = struct {
                 },
             };
             if (waiter.raw) |raw| {
-                if (waiter.raw_is_falsy) return .{ .raw_json = "\"ok\"" };
-                return .{ .raw_json = try alloc.dupe(u8, raw[waiter.raw_result_start..][0..waiter.raw_result_len]) };
+                if (waiter.raw_is_falsy) return if (options.wrap_raw_http) .{ .value = .{ .string = "ok" } } else .{ .raw_json = "\"ok\"" };
+                const result_slice = raw[waiter.raw_result_start..][0..waiter.raw_result_len];
+                if (options.wrap_raw_http) {
+                    const prefix = "{\"result\":";
+                    const wrapped = try alloc.alloc(u8, prefix.len + result_slice.len + 1);
+                    @memcpy(wrapped[0..prefix.len], prefix);
+                    @memcpy(wrapped[prefix.len .. prefix.len + result_slice.len], result_slice);
+                    wrapped[prefix.len + result_slice.len] = '}';
+                    return .{ .raw_wrapped = wrapped };
+                }
+                return .{ .raw_json = try alloc.dupe(u8, result_slice) };
             }
             if (waiter.response) |response| {
                 const result = response.value.object.get("result");
@@ -1700,6 +1722,16 @@ pub const KlippyCtx = struct {
     /// Like `requestFor`, but returns raw validated JSON bytes when available
     /// to avoid cloning and re-stringifying Klippy replies.
     pub fn requestRawFor(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+        return self.requestRawForInner(client, held, method, params, false, alloc);
+    }
+
+    /// Like `requestRawFor`, but returns `RawReply.raw_wrapped` (`{"result":...}`)
+    /// for non-falsy raw replies so HTTP can respond without a second copy.
+    pub fn requestRawWrappedFor(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+        return self.requestRawForInner(client, held, method, params, true, alloc);
+    }
+
+    fn requestRawForInner(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, wrap_raw_http: bool, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
         if (std.mem.eql(u8, method, "gcode/script")) {
             if (held != null) {
                 try self.recordGcodeCommand(params);
@@ -1711,7 +1743,7 @@ pub const KlippyCtx = struct {
         }
         const params_json = try serializeParams(alloc, params);
         defer if (params_json.len > 0) alloc.free(params_json);
-        return self.callRaw(method, params_json, .{ .release = held, .client = client }, alloc);
+        return self.callRaw(method, params_json, .{ .release = held, .client = client, .wrap_raw_http = wrap_raw_http }, alloc);
     }
 
     /// Agent registration runs under Core and drops it for the Klippy RPC.

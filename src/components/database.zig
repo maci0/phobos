@@ -91,7 +91,7 @@ pub const DbCtx = struct {
     gpa: ?std.mem.Allocator = null,
     /// Guards the cached policy lists and `policy_gen`.
     policy_mutex: std.Io.Mutex = .init,
-    policy_gen: ?u64 = null,
+    policy_gen: ?u32 = null,
     cached_forbidden: [][]const u8 = &.{},
     cached_protected: [][]const u8 = &.{},
 
@@ -2127,7 +2127,7 @@ test "DbCtx policy cache tracks store policyGeneration without leaks" {
         defer ctx.deinit();
         const gen0 = store.policyGeneration().?;
         try requireNamespaceAccess(&ctx, a, "custom_ns", false, true);
-        try testing.expectEqual(@as(?u64, gen0), ctx.policy_gen);
+        try testing.expectEqual(@as(?u32, gen0), ctx.policy_gen);
 
         var forbidden_arr: std.json.Array = .init(a);
         try forbidden_arr.append(.{ .string = "custom_ns" });

@@ -122,6 +122,19 @@ fn lookup(params: std.json.Value, key: []const u8) ?std.json.Value {
 }
 
 fn parseInt(s: []const u8) Error!i64 {
+    if (s.len > 0) {
+        const start: usize = @intFromBool(s[0] == '+' or s[0] == '-');
+        if (start < s.len) {
+            var all_ascii_digits = true;
+            for (s[start..]) |b| {
+                if (!std.ascii.isDigit(b)) {
+                    all_ascii_digits = false;
+                    break;
+                }
+            }
+            if (all_ascii_digits) return std.fmt.parseInt(i64, s, 10) catch error.InvalidParams;
+        }
+    }
     const t = unicode_case.trim(s);
     try validateSeparators(t);
     // Python `int()` accepts Unicode decimal digits; spell them in ASCII

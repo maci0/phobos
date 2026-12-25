@@ -37,12 +37,16 @@ pub const SqliteStore = struct {
     stmts: std.EnumArray(Query, ?*c.sqlite3_stmt) = .initFill(null),
     /// Bumped after any committed mutation to the `"database"` namespace or
     /// restore, so `DbCtx` can cache policy lists safely.
-    policy_gen: std.atomic.Value(u64) = .init(0),
+    policy_gen: std.atomic.Value(u32) = .init(0),
+    /// Cached `PRAGMA schema_version` and `job_history` table presence, guarded by rmw_lock.
+    schema_version: ?i64 = null,
+    has_job_history: bool = false,
 
     /// Statements that run often enough to stay prepared.
     const Query = enum {
         namespaces,
         table_exists,
+        schema_version,
         record_get,
         record_put,
         record_delete,
@@ -81,6 +85,7 @@ pub const SqliteStore = struct {
             return switch (self) {
                 .namespaces => "SELECT DISTINCT namespace FROM namespace_store ORDER BY namespace",
                 .table_exists => "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
+                .schema_version => "PRAGMA schema_version",
                 .record_get => "SELECT value FROM namespace_store WHERE namespace=?1 AND key=?2",
                 .record_put => "INSERT INTO namespace_store (namespace,key,value) VALUES (?1,?2,?3) " ++
                     "ON CONFLICT DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
@@ -469,7 +474,7 @@ pub const SqliteStore = struct {
         if (std.mem.eql(u8, namespace, "database")) _ = self.policy_gen.fetchAdd(1, .release);
     }
 
-    pub fn policyGeneration(self: *SqliteStore) u64 {
+    pub fn policyGeneration(self: *SqliteStore) u32 {
         return self.policy_gen.load(.acquire);
     }
 
@@ -694,7 +699,7 @@ pub const SqliteStore = struct {
         const limit = if (page.limit > 0) std.math.lossyCast(usize, page.limit) else std.math.maxInt(usize);
         // Neither source can contribute an id past this many to the page.
         const bound = start +| limit;
-        if (!try self.hasTable("job_history")) {
+        if (!try self.hasJobHistory()) {
             const keys = try self.cachedStmt(if (page.ascending) .history_keys_asc else .history_keys_desc);
             defer resetStmt(keys);
             var result: std.ArrayList(ds.HistoryJob) = .empty;
@@ -782,6 +787,21 @@ pub const SqliteStore = struct {
             c.SQLITE_DONE => false,
             else => Error.BackendError,
         };
+    }
+
+    /// Cached `hasTable("job_history")`, re-checked only when `PRAGMA schema_version`
+    /// changes (avoiding a `SCAN sqlite_schema` on every history page while still
+    /// tracking direct-SQL `CREATE TABLE`/`DROP TABLE`). Caller holds rmw_lock.
+    fn hasJobHistory(self: *SqliteStore) Error!bool {
+        const stmt = try self.cachedStmt(.schema_version);
+        defer resetStmt(stmt);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return Error.BackendError;
+        const version = c.sqlite3_column_int64(stmt, 0);
+        if (self.schema_version != version) {
+            self.has_job_history = try self.hasTable("job_history");
+            self.schema_version = version;
+        }
+        return self.has_job_history;
     }
 
     /// Add each Moonraker `job_history` row to `obj` in the `{job_id: job}`
@@ -1025,6 +1045,7 @@ pub const SqliteStore = struct {
         self.lockRmw();
         defer self.unlockRmw();
         self.finalizeAllStmts();
+        self.schema_version = null;
         {
             const attach = try self.prepare("ATTACH DATABASE ?1 AS backup");
             defer _ = c.sqlite3_finalize(attach);

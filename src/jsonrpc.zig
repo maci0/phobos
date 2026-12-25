@@ -38,6 +38,8 @@ pub const CachedReply = struct {
 /// handler already holds validated JSON bytes.
 pub const RawReply = union(enum) {
     raw_json: []const u8,
+    /// Owned `alloc`-allocated JSON already wrapped as `{"result":<raw>}`.
+    raw_wrapped: []const u8,
     /// Pre-serialized JSON and its HTTP `{"result":...}` wrapper with
     /// process-lifetime ownership (never copied or freed per request).
     raw_cached: CachedReply,
@@ -838,6 +840,7 @@ pub const Dispatcher = struct {
             if (id == .null) return null;
             return switch (reply) {
                 .raw_json => |raw| try jv.successResponseRaw(alloc, id, raw),
+                .raw_wrapped => |wrapped| try jv.successResponseRaw(alloc, id, wrapped[10 .. wrapped.len - 1]),
                 .raw_cached => |c| try jv.successResponseRaw(alloc, id, c.json),
                 .value => |v| try jv.successResponse(alloc, id, v),
             };

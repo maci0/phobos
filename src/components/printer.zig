@@ -215,7 +215,7 @@ pub const ProxyEndpoint = struct {
         if (!k.isConnected()) return error.KlippyDisconnected;
         if (std.mem.eql(u8, self.endpoint, "objects/subscribe")) return error.NoSubscriptionConnection;
 
-        return k.requestRawFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params), alloc);
+        return k.requestRawWrappedFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params), alloc);
     }
 };
 

@@ -745,14 +745,9 @@ fn writeWarningJsonString(w: *std.Io.Writer, text: []const u8, raw: bool) error{
     w.writeByte('"') catch return error.OutOfMemory;
 }
 
-/// Format the `server.info` JSON payload directly into a pre-sized buffer,
-/// matching `buildServerInfo`'s exact keys, types, and field order without
-/// building an intermediate `std.json.Value` tree.
-pub fn writeServerInfoJson(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) ![]const u8 {
-    var out: std.Io.Writer.Allocating = try .initCapacity(alloc, 512);
-    errdefer out.deinit();
-    const w = &out.writer;
+const api_version_json = std.fmt.comptimePrint("[{d},{d},{d}]", .{ api_version[0], api_version[1], api_version[2] });
 
+fn writeServerInfoBody(w: *std.Io.Writer, info: *const ServerInfo, websocket_count: u64, raw: bool) error{OutOfMemory}!void {
     w.writeAll("{\"klippy_connected\":") catch return error.OutOfMemory;
     w.writeAll(if (info.klippy_connected) "true" else "false") catch return error.OutOfMemory;
 
@@ -808,12 +803,28 @@ pub fn writeServerInfoJson(info: *const ServerInfo, websocket_count: u64, raw: b
         try writeJsonString(w, @tagName(name));
     }
 
-    w.print("],\"api_version\":[{d},{d},{d}],\"api_version_string\":\"" ++ api_version_string ++ "\"}}", .{
-        api_version[0],
-        api_version[1],
-        api_version[2],
-    }) catch return error.OutOfMemory;
+    w.writeAll("],\"api_version\":" ++ api_version_json ++ ",\"api_version_string\":\"" ++ api_version_string ++ "\"}") catch return error.OutOfMemory;
+}
 
+/// Format the `server.info` JSON payload directly into a pre-sized buffer,
+/// matching `buildServerInfo`'s exact keys, types, and field order without
+/// building an intermediate `std.json.Value` tree.
+pub fn writeServerInfoJson(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) ![]const u8 {
+    var out: std.Io.Writer.Allocating = try .initCapacity(alloc, 512);
+    errdefer out.deinit();
+    try writeServerInfoBody(&out.writer, info, websocket_count, raw);
+    return out.toOwnedSlice();
+}
+
+/// Format the `server.info` payload directly wrapped as `{"result":...}` in a
+/// single buffer so HTTP responses avoid a second allocation and copy.
+pub fn writeServerInfoWrapped(info: *const ServerInfo, websocket_count: u64, raw: bool, alloc: std.mem.Allocator) ![]const u8 {
+    var out: std.Io.Writer.Allocating = try .initCapacity(alloc, 512);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.writeAll("{\"result\":") catch return error.OutOfMemory;
+    try writeServerInfoBody(w, info, websocket_count, raw);
+    w.writeByte('}') catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -827,7 +838,7 @@ pub fn serverInfoRawHandler(ctx: *anyopaque, params: std.json.Value, alloc: std.
     const info: *ServerInfo = @ptrCast(@alignCast(ctx));
     const raw = (try webreq.optional(bool, params, "raw")) orelse false;
     const s = snapshotServerInfo(info);
-    return .{ .raw_json = try writeServerInfoJson(&s.snap, s.websocket_count, raw, alloc) };
+    return .{ .raw_wrapped = try writeServerInfoWrapped(&s.snap, s.websocket_count, raw, alloc) };
 }
 
 pub fn serverConfigHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {

@@ -244,16 +244,26 @@ const excluded_args = [_][]const u8{ "_", "token", "access_token", "connection_i
 /// `name:int`, `:float`, `:bool` or `:json` suffix converts the value, which
 /// stays a string when it does not convert (Moonraker `_convert_type`).
 fn addQueryArgs(alloc: std.mem.Allocator, args: *std.json.ObjectMap, target: []const u8, typed: bool) !void {
-    const query = try queryParams(alloc, target);
-    if (query != .object) return;
-    var it = query.object.iterator();
-    next: while (it.next()) |arg| {
-        const key = arg.key_ptr.*;
+    const q_idx = std.mem.findScalar(u8, target, '?') orelse return;
+    var query = target[q_idx + 1 ..];
+    // Drop a trailing fragment if present.
+    if (std.mem.findScalar(u8, query, '#')) |h| query = query[0..h];
+    if (query.len == 0) return;
+
+    var it = std.mem.splitScalar(u8, query, '&');
+    next: while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.findScalar(u8, pair, '=');
+        const raw_key = if (eq) |e| pair[0..e] else pair;
+        if (raw_key.len == 0) continue;
+        const key = try decodeUriPart(alloc, raw_key, true);
+        const raw_val = if (eq) |e| pair[e + 1 ..] else "";
+        const decoded_val = try decodeUriPart(alloc, raw_val, true);
         for (excluded_args) |name| if (std.mem.eql(u8, key, name)) continue :next;
         const hint = if (typed) std.mem.findScalarLast(u8, key, ':') else null;
         const name = key[0 .. hint orelse key.len];
         if (jsonrpc.isTransportKey(name)) continue :next;
-        const value = if (hint) |i| try convertArg(alloc, arg.value_ptr.string, key[i + 1 ..]) else arg.value_ptr.*;
+        const value = if (hint) |i| try convertArg(alloc, decoded_val, key[i + 1 ..]) else std.json.Value{ .string = decoded_val };
         try args.put(alloc, name, value);
     }
 }
@@ -595,6 +605,12 @@ fn routeResponse(
                 out[prefix.len + raw.len] = '}';
                 break :blk .{ .status = .ok, .body = out };
             },
+            .raw_wrapped => |wrapped| blk: {
+                if (route.wrap_result) break :blk .{ .status = .ok, .body = wrapped };
+                const raw = wrapped[10 .. wrapped.len - 1];
+                if (std.mem.eql(u8, raw, "null")) break :blk .{ .status = .no_content, .body = "" };
+                break :blk .{ .status = .ok, .body = raw };
+            },
             .raw_cached => |c| blk: {
                 if (route.wrap_result) break :blk .{ .status = .ok, .body = c.http };
                 if (std.mem.eql(u8, c.json, "null")) break :blk .{ .status = .no_content, .body = "" };
@@ -745,10 +761,16 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // HEAD exists for file downloads only, as in Moonraker; std.http omits
         // the body.
         const verb: ?RequestType = if (req.head.method == .HEAD and srv.file_ctx != null and isFileServePath(path)) .GET else RequestType.fromHttp(req.head.method);
-        var creds = try extractCreds(&req, target, alloc, borrow_head);
-        const addr = authz.resolveClientAddr(peer_ip, creds.x_real_ip, creds.x_forwarded_for, srv.use_xheaders);
-        creds.remote_ip = addr.client;
-        creds.proxy_ip = addr.proxy;
+        const query_slice = if (path.len < target.len and target[path.len] == '?') target[path.len..] else "";
+        var creds = try extractCreds(&req, query_slice, alloc, borrow_head);
+        if (creds.x_real_ip != null or creds.x_forwarded_for != null) {
+            const addr = authz.resolveClientAddr(peer_ip, creds.x_real_ip, creds.x_forwarded_for, srv.use_xheaders);
+            creds.remote_ip = addr.client;
+            creds.proxy_ip = addr.proxy;
+        } else {
+            creds.remote_ip = peer_ip;
+            creds.proxy_ip = null;
+        }
         const headers = try buildResponseHeaders(alloc, srv.cors_domains, creds.origin, srv.auth);
 
         const is_jsonrpc = req.head.method == .POST and std.mem.eql(u8, path, "/server/jsonrpc");
@@ -952,10 +974,17 @@ const tchar_lut: [256]bool = blk: {
 /// headers, a transfer coding other than plain `chunked`, a Content-Length
 /// that is not all digits, a name that is not a token, or a bare CR, LF or NUL.
 /// `head` is a complete head that std.http already parsed.
+fn hasCtlBreak(s: []const u8) bool {
+    for (s) |c| {
+        if (c <= '\r' and (c == 0 or c == '\r' or c == '\n')) return true;
+    }
+    return false;
+}
+
 fn headUnambiguous(head: []const u8) bool {
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     const request_line = lines.first();
-    if (std.mem.findAny(u8, request_line, "\r\n\x00") != null) return false;
+    if (hasCtlBreak(request_line)) return false;
     var has_length = false;
     var has_coding = false;
     while (lines.next()) |line| {
@@ -964,7 +993,7 @@ fn headUnambiguous(head: []const u8) bool {
         const name = line[0..colon];
         if (name.len == 0) return false;
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.mem.findAny(u8, value, "\r\n\x00") != null) return false;
+        if (hasCtlBreak(value)) return false;
         for (name) |c| if (!tchar_lut[c]) return false;
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             has_length = true;
@@ -1790,8 +1819,8 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
 
     // Query params: access_token (JWT) and token (oneshot). Scan raw pairs so
     // unrelated parameters are neither decoded nor put in an ObjectMap.
-    if (std.mem.findScalar(u8, target, '?')) |q_idx| {
-        var query = target[q_idx + 1 ..];
+    if (target.len > 1 and target[0] == '?') {
+        var query = target[1..];
         if (std.mem.findScalar(u8, query, '#')) |h| query = query[0..h];
         const jwt_from_header = creds.jwt != null;
         var pairs = std.mem.splitScalar(u8, query, '&');

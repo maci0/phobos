@@ -30,7 +30,7 @@ pub const FileStore = struct {
     mutex: std.Io.Mutex = .init,
     /// Bumped after any committed mutation to the `"database"` namespace or
     /// restore, so `DbCtx` can cache policy lists safely.
-    policy_gen: std.atomic.Value(u64) = .init(0),
+    policy_gen: std.atomic.Value(u32) = .init(0),
 
     /// Per-namespace file size cap: bounds memory on a hostile/corrupt file.
     const max_file: usize = 64 * 1024 * 1024;
@@ -80,7 +80,7 @@ pub const FileStore = struct {
         if (std.mem.eql(u8, namespace, "database")) _ = self.policy_gen.fetchAdd(1, .release);
     }
 
-    pub fn policyGeneration(self: *FileStore) u64 {
+    pub fn policyGeneration(self: *FileStore) u32 {
         return self.policy_gen.load(.acquire);
     }
 

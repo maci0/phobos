@@ -263,7 +263,7 @@ pub const VTable = struct {
     /// Optional monotonic generation bumped whenever the `"database"`
     /// namespace is mutated (insertItem/insertItems/deleteItem/moveRecords/
     /// restoreDatabase). Null disables policy caching in `DbCtx`.
-    policyGeneration: ?*const fn (ctx: *anyopaque) u64 = null,
+    policyGeneration: ?*const fn (ctx: *anyopaque) u32 = null,
 };
 
 /// The vtable that calls the public methods of `Backend` named like the operations.
@@ -427,7 +427,7 @@ pub const DataStore = struct {
     }
     /// Monotonic generation bumped when the `"database"` namespace is mutated,
     /// or null if the backend does not track it.
-    pub fn policyGeneration(self: DataStore) ?u64 {
+    pub fn policyGeneration(self: DataStore) ?u32 {
         const op = self.vtable.policyGeneration orelse return null;
         return op(self.ctx);
     }

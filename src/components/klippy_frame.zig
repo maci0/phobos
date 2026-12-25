@@ -6,7 +6,7 @@ pub const max_size = 20 * 1024 * 1024;
 
 /// Returns an owned payload. A truncated or oversized frame closes the session.
 pub fn read(alloc: std.mem.Allocator, reader: *std.Io.Reader) ![]u8 {
-    var output: std.Io.Writer.Allocating = .init(alloc);
+    var output: std.Io.Writer.Allocating = try .initCapacity(alloc, 256);
     defer output.deinit();
     _ = reader.streamDelimiterLimit(&output.writer, delimiter, .limited(max_size)) catch |err| switch (err) {
         error.StreamTooLong => return error.FrameTooLarge,

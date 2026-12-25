@@ -934,8 +934,7 @@ fn jobMatchesSinceBefore(job_val: std.json.Value, since: f64, before: f64) bool 
     return true;
 }
 
-/// GET /server/history/list
-pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+fn listJobs(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Array {
     const c: *HistoryCtx = @ptrCast(@alignCast(ctx));
 
     const limit = (try webreq.optional(i64, params, "limit")) orelse 50;
@@ -1002,10 +1001,31 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
         page.limit *|= 2;
     }
 
+    return jobs;
+}
+
+/// GET /server/history/list
+pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value {
+    const jobs = try listJobs(ctx, params, alloc);
     var obj: std.json.ObjectMap = .empty;
     try obj.put(alloc, "count", .{ .integer = @intCast(jobs.items.len) });
     try obj.put(alloc, "jobs", .{ .array = jobs });
     return .{ .object = obj };
+}
+
+/// Raw-JSON fast path for GET /server/history/list.
+pub fn handleListRaw(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!registry.RawReply {
+    const jobs = try listJobs(ctx, params, alloc);
+    if (jobs.items.len == 0) {
+        return .{ .raw_cached = .{
+            .json = "{\"count\":0,\"jobs\":[]}",
+            .http = "{\"result\":{\"count\":0,\"jobs\":[]}}",
+        } };
+    }
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(alloc, "count", .{ .integer = @intCast(jobs.items.len) });
+    try obj.put(alloc, "jobs", .{ .array = jobs });
+    return .{ .value = .{ .object = obj } };
 }
 
 /// GET /server/history/totals
@@ -1115,10 +1135,11 @@ pub fn handleDeleteJob(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
 pub fn registerHistory(reg: *Registry, ctx: *HistoryCtx) !void {
     const c: *anyopaque = @ptrCast(ctx);
 
-    try reg.registerEndpoint(
-        .{ .path = "/server/history/list", .methods = &.{.GET} },
+    try reg.registerEndpointRaw(
+        .{ .path = "/server/history/list", .methods = &.{.GET}, .off_core = true, .brief = true },
         c,
         handleList,
+        handleListRaw,
     );
     try reg.registerEndpoint(
         .{ .path = "/server/history/totals", .methods = &.{.GET} },
