@@ -66,8 +66,9 @@ Release notes: [v0.1.0](docs/releases/v0.1.0.md),
 [v0.10.0](docs/releases/v0.10.0.md),
 [v0.11.0](docs/releases/v0.11.0.md),
 [v0.12.0](docs/releases/v0.12.0.md),
-[v0.13.0](docs/releases/v0.13.0.md), and
-[v0.13.1](docs/releases/v0.13.1.md).
+[v0.13.0](docs/releases/v0.13.0.md),
+[v0.13.1](docs/releases/v0.13.1.md), and
+[v0.13.2](docs/releases/v0.13.2.md).
 
 Versioned host and printer footprint/load measurements live
 in [MEMORY.md](docs/MEMORY.md) and [PERFORMANCE.md](docs/PERFORMANCE.md).

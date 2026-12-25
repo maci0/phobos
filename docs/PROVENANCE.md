@@ -3644,3 +3644,9 @@ browser or by request. Settings, history and webcams were unchanged. All CI jobs
 for that commit. The changes are not in a release. Feather's own update screen and a
 long print with heat were not tested. The test job and its file were deleted; the
 history totals still count the job.
+
+## 2026-12-25: release 0.13.2
+
+The owner approved this release. It is a patch version with the five fixes above. The
+[notes](releases/v0.13.2.md) list them. The program differs from the checked build
+`8d82b3a` only in its version.
