@@ -3886,3 +3886,13 @@ idle futex wakeups from 10 to 2 (-80.0%), binary size from 6,844,712 to 6,809,64
 cold startup from 66.6 to 45.3 ms on the x86_64 KVM test VM (RAPL/cpuidle/battery unavailable).
 ReleaseSafe tests: 2,683 passed, 2 skipped (real Klippy, ffmpeg), 0 failed; 514 fuzz tests.
 Both API coverage gates passed at 100% (123/123 upstream, 121/121 Forge-X). Not run on a printer.
+
+## 2026-12-25: release 0.14.2
+
+Commit `0761fe1` added a short-string ASCII fast path in `json/value.zig`, activity-based
+WebSocket keepalive reset in `ws_client.zig`, zero-alloc query token scanning in `http.zig`,
+`pollInfo` backoff in `klippy_connection.zig`, single-lock `proc_stat` and metadata cache
+improvements, and shared helpers (-5 net prod LoC overall, -71 in `src/components/`).
+Binary size: 6,808,232 bytes (-36,480 B vs v0.14.0). ReleaseSafe tests: 2,687 passed,
+2 skipped (real Klippy, ffmpeg), 0 failed; 516 fuzz tests. API coverage: 100% on both
+profiles. Not run on a printer.
