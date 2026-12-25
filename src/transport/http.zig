@@ -557,6 +557,39 @@ fn routeResponse(
     defer jsonrpc.logSlowDispatch(transport, path, started_ns, srv.io, .{});
     if (!route.off_core) srv.core.lock(srv.io);
     defer if (!route.off_core) srv.core.unlock(srv.io);
+    if (route.raw_handler) |raw_handler| {
+        const reply = raw_handler(route.ctx, params, alloc) catch |err| {
+            const err_reply = try jsonrpc.handlerErrorReply(err, params, alloc);
+            jsonrpc.logFault(transport, path, err, err_reply, .{});
+            const retry_after: ?[]const u8 = if (err_reply.retry_after) |secs| try alloc.print("{d}", .{secs}) else null;
+            if (err_reply.data) |data| return .{ .status = err_reply.status, .retry_after = retry_after, .body = try std.json.Stringify.valueAlloc(alloc, .{ .@"error" = .{ .code = @backingInt(err_reply.status), .message = err_reply.message, .data = data } }, .{}) };
+            var resp = try errorResponse(alloc, err_reply.status, err_reply.message);
+            resp.retry_after = retry_after;
+            return resp;
+        };
+        return switch (reply) {
+            .raw_json => |raw| blk: {
+                if (!route.wrap_result) {
+                    if (std.mem.eql(u8, raw, "null")) break :blk .{ .status = .no_content, .body = "" };
+                    break :blk .{ .status = .ok, .body = try alloc.dupe(u8, raw) };
+                }
+                const prefix = "{\"result\":";
+                const out = try alloc.alloc(u8, prefix.len + raw.len + 1);
+                @memcpy(out[0..prefix.len], prefix);
+                @memcpy(out[prefix.len..][0..raw.len], raw);
+                out[prefix.len + raw.len] = '}';
+                break :blk .{ .status = .ok, .body = out };
+            },
+            .value => |result| blk: {
+                if (!route.wrap_result and result == .null) break :blk .{ .status = .no_content, .body = "" };
+                const out = if (route.wrap_result)
+                    try wrapResult(alloc, result)
+                else
+                    try std.json.Stringify.valueAlloc(alloc, jv.StringifyValue{ .value = result }, .{});
+                break :blk .{ .status = .ok, .body = out };
+            },
+        };
+    }
     const result = callHandler(route.handler, route.ctx, params, alloc) catch |err| {
         const reply = try jsonrpc.handlerErrorReply(err, params, alloc);
         jsonrpc.logFault(transport, path, err, reply, .{});
@@ -683,7 +716,8 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // non-upgrade GET/HEAD requests never read a body, so borrow directly.
         const has_body = req.head.transfer_encoding != .none or (req.head.content_length orelse 0) != 0;
         const upgrade = if (reserved) .none else req.upgradeRequested();
-        const target = if (!has_body and upgrade == .none and (req.head.method == .GET or req.head.method == .HEAD))
+        const borrow_head = !has_body and upgrade == .none and (req.head.method == .GET or req.head.method == .HEAD);
+        const target = if (borrow_head)
             req.head.target
         else
             try alloc.dupe(u8, req.head.target);
@@ -691,7 +725,7 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // HEAD exists for file downloads only, as in Moonraker; std.http omits
         // the body.
         const verb: ?RequestType = if (req.head.method == .HEAD and srv.file_ctx != null and isFileServePath(path)) .GET else RequestType.fromHttp(req.head.method);
-        var creds = try extractCreds(&req, target, alloc);
+        var creds = try extractCreds(&req, target, alloc, borrow_head);
         const addr = authz.resolveClientAddr(peer_ip, creds.x_real_ip, creds.x_forwarded_for, srv.use_xheaders);
         creds.remote_ip = addr.client;
         creds.proxy_ip = addr.proxy;
@@ -715,7 +749,11 @@ fn serveConnInner(srv: *Server, stream: net.Stream, reserved: bool) !void {
         // timeout: the absolute head deadline no longer applies, and
         // without this a peer that sends headers then nothing pins the
         // connection indefinitely.
-        read_deadline.timeout = if (reserved) reserve_deadline else .{ .duration = .{ .raw = srv.http_body_timeout, .clock = .awake } };
+        if (reserved) {
+            read_deadline.timeout = reserve_deadline;
+        } else if (has_body) {
+            read_deadline.timeout = .{ .duration = .{ .raw = srv.http_body_timeout, .clock = .awake } };
+        }
 
         // CSRF guard for ambient (trusted-IP) auth: a cross-origin browser
         // "simple" request (e.g. text/plain POST, no preflight) carries the
@@ -1635,13 +1673,14 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
     const o = origin orelse return &base_response_headers;
     // Control bytes in a reflected value would split the response.
     for (o) |c| if (std.ascii.isControl(c)) return &base_response_headers;
-    if (!corsOriginAllowed(cors_domains, o, auth, true)) return &base_response_headers;
+    // An origin that only a wildcard admits gets no credentials: otherwise any
+    // website could read authenticated responses.
+    const allow_credentials = corsOriginAllowed(cors_domains, o, auth, false);
+    if (!allow_credentials and !corsOriginAllowed(cors_domains, o, auth, true)) return &base_response_headers;
     var list: std.ArrayList(std.http.Header) = try .initCapacity(alloc, base_response_headers.len + 4);
     list.appendSliceAssumeCapacity(&base_response_headers);
     list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Origin", .value = o });
-    // An origin that only a wildcard admits gets no credentials: otherwise any
-    // website could read authenticated responses.
-    if (corsOriginAllowed(cors_domains, o, auth, false)) list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Credentials", .value = "true" });
+    if (allow_credentials) list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Credentials", .value = "true" });
     list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, DELETE, OPTIONS" });
     list.appendAssumeCapacity(.{ .name = "Access-Control-Allow-Headers", .value = "Origin, Accept, Content-Type, X-Requested-With, X-CRSF-Token, Authorization, X-Access-Token, X-Api-Key" });
     return list.items;
@@ -1651,9 +1690,10 @@ fn buildResponseHeaders(alloc: std.mem.Allocator, cors_domains: []const []const 
 ///   * JWT: "Authorization: Bearer <t>" / "X-Access-Token" / "?access_token="
 ///   * Oneshot: "?token="
 ///   * API key: "X-Api-Key"
-/// plus the client headers the transport needs. All returned slices are duped
-/// into `alloc` so they survive the body read.
-fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.mem.Allocator) !HttpCreds {
+/// plus the client headers the transport needs. When `borrow_head` is true
+/// (bodyless non-upgrade GET/HEAD), slices borrow `req.head_buffer` directly;
+/// otherwise they are duped into `alloc` so they survive the body read.
+fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.mem.Allocator, borrow_head: bool) !HttpCreds {
     var creds = HttpCreds{};
 
     var it = req.iterateHeaders();
@@ -1661,13 +1701,13 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
         if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
             // Other schemes (a reverse proxy's Basic credentials) are not ours.
             const bearer = "Bearer ";
-            if (std.mem.startsWith(u8, h.value, bearer)) creds.jwt = try alloc.dupe(u8, h.value[bearer.len..]);
+            if (std.mem.startsWith(u8, h.value, bearer)) creds.jwt = if (borrow_head) h.value[bearer.len..] else try alloc.dupe(u8, h.value[bearer.len..]);
         } else if (std.ascii.eqlIgnoreCase(h.name, "x-access-token")) {
-            if (creds.jwt == null) creds.jwt = try alloc.dupe(u8, h.value);
+            if (creds.jwt == null) creds.jwt = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "sec-websocket-origin")) {
-            if (creds.origin == null) creds.origin = try alloc.dupe(u8, h.value);
+            if (creds.origin == null) creds.origin = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
         } else if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key")) {
-            if (h.value.len != 0) creds.idempotency_key = try alloc.dupe(u8, h.value);
+            if (h.value.len != 0) creds.idempotency_key = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
         } else inline for (.{
             .{ "x-api-key", "api_key" },
             .{ "x-real-ip", "x_real_ip" },
@@ -1682,7 +1722,7 @@ fn extractCreds(req: *std.http.Server.Request, target: []const u8, alloc: std.me
             .{ "if-modified-since", "if_modified_since" },
         }) |field| {
             if (std.ascii.eqlIgnoreCase(h.name, field[0])) {
-                @field(creds, field[1]) = try alloc.dupe(u8, h.value);
+                @field(creds, field[1]) = if (borrow_head) h.value else try alloc.dupe(u8, h.value);
                 continue :header;
             }
         }

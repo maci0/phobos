@@ -108,7 +108,7 @@ fn dispatchParsedRoot(srv: *WsServer, conn: *Connection, root: std.json.Value, a
     if (too_deep) return jsonrpc.Dispatcher.rejectTooDeep(alloc, caller);
     if (root == .array) {
         if (root.array.items.len == 0) return srv.dispatcher.handleParsedRoot(caller, root, alloc);
-        var out: Io.Writer.Allocating = .init(alloc);
+        var out: Io.Writer.Allocating = try .initCapacity(alloc, 128);
         defer out.deinit();
         for (root.array.items, 0..) |item, i| {
             const response = if (options.stop != null and options.stop.?.index == i)

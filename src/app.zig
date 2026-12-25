@@ -1339,6 +1339,7 @@ pub const App = struct {
             std.log.warn("history auxiliary totals not read yet: {}", .{err});
 
         try self.loadOptional(aio, .timelapse, loadTimelapse);
+        try self.info.cacheConfig(self.alloc);
     }
 
     const Loader = fn (*App, std.Io, *const config_helper.ConfigParser) anyerror!void;

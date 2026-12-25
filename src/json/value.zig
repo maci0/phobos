@@ -566,6 +566,42 @@ pub fn successResponse(alloc: std.mem.Allocator, id: std.json.Value, result: std
     return aw.toOwnedSlice();
 }
 
+/// `{"jsonrpc":"2.0","result":<raw_json>,"id":<id>}`. Caller owns the bytes.
+/// `raw_json` must be a single valid JSON value.
+pub fn successResponseRaw(alloc: std.mem.Allocator, id: std.json.Value, raw_json: []const u8) error{OutOfMemory}![]u8 {
+    const prefix = "{\"jsonrpc\":\"2.0\",\"result\":";
+    const mid = ",\"id\":";
+    var id_buf: [64]u8 = undefined;
+    var id_writer = std.Io.Writer.fixed(&id_buf);
+    const fast_id: ?[]const u8 = if (std.json.Stringify.value(id, .{}, &id_writer))
+        id_writer.buffered()
+    else |_|
+        null;
+    if (fast_id) |id_bytes| {
+        const total = prefix.len + raw_json.len + mid.len + id_bytes.len + 1;
+        const out = try alloc.alloc(u8, total);
+        @memcpy(out[0..prefix.len], prefix);
+        var pos: usize = prefix.len;
+        @memcpy(out[pos..][0..raw_json.len], raw_json);
+        pos += raw_json.len;
+        @memcpy(out[pos..][0..mid.len], mid);
+        pos += mid.len;
+        @memcpy(out[pos..][0..id_bytes.len], id_bytes);
+        pos += id_bytes.len;
+        out[pos] = '}';
+        return out;
+    }
+    var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, prefix.len + raw_json.len + mid.len + 32);
+    errdefer aw.deinit();
+    aw.writer.writeAll(prefix) catch return error.OutOfMemory;
+    aw.writer.writeAll(raw_json) catch return error.OutOfMemory;
+    aw.writer.writeAll(mid) catch return error.OutOfMemory;
+    var jw: std.json.Stringify = .{ .writer = &aw.writer };
+    jw.write(id) catch return error.OutOfMemory;
+    aw.writer.writeByte('}') catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
 /// `{"jsonrpc":"2.0","error":{"code":<code>,"message":<message>},"id":<id>}`.
 /// Caller owns the bytes.
 pub fn errorResponse(alloc: std.mem.Allocator, id: std.json.Value, code: i64, message: []const u8) error{OutOfMemory}![]u8 {
@@ -867,6 +903,56 @@ test "fuzz classifyAscii matches scalar expectation on arbitrary short and long 
                 if (byte < 0x20 or byte == '"' or byte == '\\') expected = .needs_escape;
             }
             try std.testing.expectEqual(expected, classifyAscii(slice));
+        }
+    }.run, .{});
+}
+
+test "successResponseRaw matches successResponse for short and long ids" {
+    const a = std.testing.allocator;
+    const raw = "{\"ok\":true,\"items\":[1,2,3]}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+
+    var long_id: [96]u8 = @splat('x');
+    for ([_]std.json.Value{
+        .{ .integer = 1 },
+        .{ .integer = -42 },
+        .{ .string = "req-7" },
+        .{ .string = &long_id },
+        .null,
+    }) |id| {
+        const expected = try successResponse(a, id, parsed.value);
+        defer a.free(expected);
+        const actual = try successResponseRaw(a, id, raw);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    try std.testing.checkAllAllocationFailures(a, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const out = try successResponseRaw(alloc, .{ .integer = 99 }, "{\"a\":1}");
+            defer alloc.free(out);
+        }
+    }.run, .{});
+}
+
+test "fuzz successResponseRaw preserves envelope structure for bounded ids and raw payloads" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const a = std.testing.allocator;
+            var id_buf: [80]u8 = undefined;
+            const id_len: usize = smith.valueRangeAtMostWithHash(u32, 0, id_buf.len, 0);
+            smith.bytesWithHash(id_buf[0..id_len], 1);
+            for (id_buf[0..id_len]) |*b| b.* = (b.* & 0x3f) + 0x20;
+            const id: std.json.Value = if (smith.value(bool))
+                .{ .integer = smith.value(i64) }
+            else
+                .{ .string = id_buf[0..id_len] };
+            const raw = "null";
+            const expected = try successResponse(a, id, .null);
+            defer a.free(expected);
+            const actual = try successResponseRaw(a, id, raw);
+            defer a.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
         }
     }.run, .{});
 }

@@ -691,7 +691,7 @@ pub const HistoryCtx = struct {
         if (files.len == 0) return;
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const all = try self.store.readWhole(scratch.allocator(), ns_file_metadata);
+        const all = if (files.len == 1) null else try self.store.readWhole(scratch.allocator(), ns_file_metadata);
         for (files) |*file| {
             if (file.filename.len == 0) continue;
             const record = (if (all) |records| records.object.get(file.filename) else blk: {
@@ -986,6 +986,7 @@ pub fn handleList(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Alloca
             if (!ascending) std.mem.reverse(JobEntry, all);
             break :all all;
         };
+        if (jobs.items.len == 0) try jobs.ensureTotalCapacity(@min(wanted, found.len));
         for (found) |job| {
             if (!jobMatchesSinceBefore(job.val, since, before)) continue;
             if (skip > 0) {

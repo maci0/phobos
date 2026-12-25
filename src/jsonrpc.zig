@@ -29,6 +29,16 @@ const TransportType = enums.TransportType;
 /// Erased handler function pointer.
 pub const HandlerFn = *const fn (ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!std.json.Value;
 
+/// Handler result that can bypass `std.json.Value` re-serialization when a
+/// handler already holds validated JSON bytes.
+pub const RawReply = union(enum) {
+    raw_json: []const u8,
+    value: std.json.Value,
+};
+
+/// Erased handler function pointer that may return pre-encoded JSON bytes.
+pub const RawHandlerFn = *const fn (ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!RawReply;
+
 /// Params keys owned by the transports. Client-supplied values are removed
 /// before injection.
 pub const method_key = "_method";
@@ -51,6 +61,8 @@ pub fn isTransportKey(key: []const u8) bool {
 pub const Entry = struct {
     ctx: *anyopaque,
     handler: HandlerFn,
+    /// Optional raw-JSON fast path used by transports when present.
+    raw_handler: ?RawHandlerFn = null,
     /// Run without the Core lock (read-only handler, see ApiDef.off_core).
     off_core: bool = false,
     /// Keep the connection's turn while an off-Core handler runs (see
@@ -809,6 +821,18 @@ pub const Dispatcher = struct {
         defer if (self.io) |io| logSlowDispatch(caller.transport, method, started_ns, io, log_ctx);
         if (!entry.off_core) if (self.core) |core| core.lock(self.io.?);
         defer if (!entry.off_core) if (self.core) |core| core.unlock(self.io.?);
+        if (entry.raw_handler) |raw_handler| {
+            const reply = raw_handler(entry.ctx, params, handler_alloc) catch |err| {
+                const err_reply = try handlerErrorReply(err, params, handler_alloc);
+                logFault(caller.transport, method, err, err_reply, log_ctx);
+                return try formatError(alloc, id, err_reply);
+            };
+            if (id == .null) return null;
+            return switch (reply) {
+                .raw_json => |raw| try jv.successResponseRaw(alloc, id, raw),
+                .value => |v| try jv.successResponse(alloc, id, v),
+            };
+        }
         const result = entry.handler(entry.ctx, params, handler_alloc) catch |err| {
             const reply = try handlerErrorReply(err, params, handler_alloc);
             logFault(caller.transport, method, err, reply, log_ctx);

@@ -396,46 +396,94 @@ pub const FileCtx = struct {
         if (self.io) |io| self.metadata_cache_mutex.unlock(io);
     }
 
-    /// The cached metadata for `abs` in `alloc`, an arena, when it is still valid
-    /// for (size, mtime). Its values have the types `buildMetadata` gives them.
-    fn cachedMetadata(self: *FileCtx, alloc: std.mem.Allocator, abs: []const u8, size: u64, mtime: f64) ?std.json.Value {
+    const MetaStamp = struct { size: u64, mtime: f64 };
+
+    fn lookupCachedMetadata(self: *FileCtx, alloc: std.mem.Allocator, abs: []const u8, stamp: ?MetaStamp) ?std.json.Value {
         const json = blk: {
             self.lockMeta();
             defer self.unlockMeta();
             const entry = self.metadata_cache.getPtr(abs) orelse return null;
-            if (entry.size != size or entry.mtime != mtime) return null;
+            if (stamp) |expected| {
+                if (entry.size != expected.size or entry.mtime != expected.mtime) return null;
+            }
             break :blk alloc.dupe(u8, entry.json) catch return null;
         };
-        return parseCachedRecord(alloc, json);
+        const record = std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch return null;
+        restoreFloats(record.object);
+        return record;
+    }
+
+    /// The cached metadata for `abs` in `alloc`, an arena, when it is still valid
+    /// for (size, mtime). Its values have the types `buildMetadata` gives them.
+    fn cachedMetadata(self: *FileCtx, alloc: std.mem.Allocator, abs: []const u8, size: u64, mtime: f64) ?std.json.Value {
+        return self.lookupCachedMetadata(alloc, abs, .{ .size = size, .mtime = mtime });
     }
 
     /// The metadata of a gcode file as it was last read, without a look at the
     /// file. Null when it is not cached.
     pub fn knownMetadata(self: *FileCtx, alloc: std.mem.Allocator, filename: []const u8) ?std.json.Value {
         const resolved = resolveGcode(self, alloc, filename) catch return null;
-        const json = blk: {
-            self.lockMeta();
-            defer self.unlockMeta();
-            const entry = self.metadata_cache.getPtr(resolved.abs) orelse return null;
-            break :blk alloc.dupe(u8, entry.json) catch return null;
-        };
-        return parseCachedRecord(alloc, json);
-    }
-
-    fn parseCachedRecord(alloc: std.mem.Allocator, json: []const u8) ?std.json.Value {
-        const record = std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch return null;
-        restoreFloats(record.object);
-        return record;
+        return self.lookupCachedMetadata(alloc, resolved.abs, null);
     }
 
     /// Cache a freshly built record, replacing the one for this path. Out of
     /// memory only means the record is parsed again next time.
     fn cacheMetadata(self: *FileCtx, abs: []const u8, size: u64, mtime: f64, value: std.json.Value) void {
-        const json = std.json.Stringify.valueAlloc(self.gpa, jv.StringifyValue{ .value = value }, .{}) catch return;
+        const BoundedWriter = struct {
+            writer: std.Io.Writer,
+            alloc: std.mem.Allocator,
+            buf: std.ArrayList(u8) = .empty,
+            max_len: usize,
+
+            fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+                const self_w: *@This() = @fieldParentPtr("writer", w);
+                const buffered = w.buffer[0..w.end];
+                var added: usize = buffered.len;
+                if (data.len > 0) {
+                    for (data[0 .. data.len - 1]) |slice| added +|= slice.len;
+                    added +|= data[data.len - 1].len *| splat;
+                }
+                if (self_w.buf.items.len +| added > self_w.max_len) return error.WriteFailed;
+                self_w.buf.ensureTotalCapacity(self_w.alloc, self_w.buf.items.len + added) catch return error.WriteFailed;
+                self_w.buf.appendSliceAssumeCapacity(buffered);
+                w.end = 0;
+                var consumed: usize = 0;
+                for (data, 0..) |slice, i| {
+                    if (i + 1 == data.len) {
+                        for (0..splat) |_| {
+                            self_w.buf.appendSliceAssumeCapacity(slice);
+                            consumed += slice.len;
+                        }
+                    } else {
+                        self_w.buf.appendSliceAssumeCapacity(slice);
+                        consumed += slice.len;
+                    }
+                }
+                return consumed;
+            }
+        };
+        var scratch: [256]u8 = undefined;
+        var bounded: BoundedWriter = .{
+            .writer = .{ .buffer = &scratch, .vtable = &.{ .drain = BoundedWriter.drain } },
+            .alloc = self.gpa,
+            .max_len = metadata_cache_max_bytes,
+        };
+        defer bounded.buf.deinit(self.gpa);
+        const ok = blk: {
+            std.json.Stringify.value(jv.StringifyValue{ .value = value }, .{}, &bounded.writer) catch break :blk false;
+            bounded.writer.flush() catch break :blk false;
+            break :blk true;
+        };
+        if (!ok) {
+            self.lockMeta();
+            defer self.unlockMeta();
+            self.evictEntry(abs);
+            return;
+        }
+        const json = bounded.buf.toOwnedSlice(self.gpa) catch return;
         self.lockMeta();
         defer self.unlockMeta();
         self.evictEntry(abs);
-        if (json.len > metadata_cache_max_bytes) return self.gpa.free(json);
         // Evict only until the new entry fits: clearing everything would make
         // each extended listing of more than `cap` files miss every file.
         while (self.metadata_cache.count() >= metadata_cache_cap or self.metadata_cache_bytes + json.len > metadata_cache_max_bytes) {

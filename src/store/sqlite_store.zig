@@ -52,6 +52,8 @@ pub const SqliteStore = struct {
         history_keys,
         history_keys_asc,
         history_keys_desc,
+        history_ids_asc,
+        history_ids_desc,
         table_page_asc,
         table_page_desc,
         table_ids_asc,
@@ -68,6 +70,10 @@ pub const SqliteStore = struct {
         /// (length, text). Selecting value inline avoids N+1 point lookups on
         /// every history page.
         const page_keys = "SELECT key, value FROM namespace_store WHERE namespace='history' ORDER BY ";
+        /// Merged job_history pages only need keys and the leading-brace shape
+        /// check during the scan; avoid loading full JSON blobs twice.
+        const page_key_ids = "SELECT key, length(CAST(value AS BLOB)) >= 2 AND substr(CAST(value AS BLOB), 1, 1) = x'7B' " ++
+            "FROM namespace_store WHERE namespace='history' ORDER BY ";
         const page_ids = "SELECT job_id FROM job_history WHERE job_id >= 0 AND NOT EXISTS " ++
             "(SELECT 1 FROM namespace_store WHERE namespace='history' AND key=printf('%06llX',job_history.job_id)) ORDER BY job_id ";
 
@@ -85,6 +91,8 @@ pub const SqliteStore = struct {
                 .history_keys => "SELECT key FROM namespace_store WHERE namespace='history'",
                 .history_keys_asc => page_keys ++ "length(key) ASC, key ASC",
                 .history_keys_desc => page_keys ++ "length(key) DESC, key DESC",
+                .history_ids_asc => page_key_ids ++ "length(key) ASC, key ASC",
+                .history_ids_desc => page_key_ids ++ "length(key) DESC, key DESC",
                 .table_page_asc => job_history_select ++ " WHERE job_id >= 0 ORDER BY job_id ASC LIMIT ?1 OFFSET ?2",
                 .table_page_desc => job_history_select ++ " WHERE job_id >= 0 ORDER BY job_id DESC LIMIT ?1 OFFSET ?2",
                 .table_ids_asc => page_ids ++ "ASC",
@@ -648,12 +656,24 @@ pub const SqliteStore = struct {
         return .{ .object = obj };
     }
 
-    fn canonicalHistoryId(key: []const u8, raw: []const u8) ?u64 {
-        const id = std.fmt.parseInt(u64, key, 16) catch return null;
-        var canonical: [16]u8 = undefined;
-        if (!std.mem.eql(u8, key, std.mem.print(&canonical, "{X:0>6}", .{id}) catch unreachable)) return null;
-        if (raw.len < 2 or raw[0] != '{') return null;
+    fn canonicalHistoryKey(key: []const u8) ?u64 {
+        if (key.len < 6 or key.len > 16) return null;
+        if (key.len > 6 and key[0] == '0') return null;
+        var id: u64 = 0;
+        for (key) |ch| {
+            const digit: u64 = switch (ch) {
+                '0'...'9' => ch - '0',
+                'A'...'F' => ch - 'A' + 10,
+                else => return null,
+            };
+            id = (id << 4) | digit;
+        }
         return id;
+    }
+
+    fn canonicalHistoryId(key: []const u8, raw: []const u8) ?u64 {
+        if (raw.len < 2 or raw[0] != '{') return null;
+        return canonicalHistoryKey(key);
     }
 
     /// Walk canonical history rows in page order, decoding selected KV values
@@ -674,12 +694,11 @@ pub const SqliteStore = struct {
         const limit = if (page.limit > 0) std.math.lossyCast(usize, page.limit) else std.math.maxInt(usize);
         // Neither source can contribute an id past this many to the page.
         const bound = start +| limit;
-        // Open until the page is read: in the merged job_history path, each
-        // record lookup would otherwise start and end a read transaction of its own.
-        const keys = try self.cachedStmt(if (page.ascending) .history_keys_asc else .history_keys_desc);
-        defer resetStmt(keys);
         if (!try self.hasTable("job_history")) {
+            const keys = try self.cachedStmt(if (page.ascending) .history_keys_asc else .history_keys_desc);
+            defer resetStmt(keys);
             var result: std.ArrayList(ds.HistoryJob) = .empty;
+            if (page.limit > 0) try result.ensureTotalCapacity(arena, @min(limit, 1024));
             var idx: usize = 0;
             while (idx < bound) : (idx += 1) {
                 switch (c.sqlite3_step(keys)) {
@@ -698,6 +717,10 @@ pub const SqliteStore = struct {
             }
             return try result.toOwnedSlice(arena);
         }
+        // Open until the page is read: in the merged job_history path, each
+        // record lookup would otherwise start and end a read transaction of its own.
+        const keys = try self.cachedStmt(if (page.ascending) .history_ids_asc else .history_ids_desc);
+        defer resetStmt(keys);
         var jobs: std.ArrayList(Job) = .empty;
         while (jobs.items.len < bound) {
             switch (c.sqlite3_step(keys)) {
@@ -705,7 +728,8 @@ pub const SqliteStore = struct {
                 c.SQLITE_DONE => break,
                 else => return Error.BackendError,
             }
-            const id = canonicalHistoryId(colBytes(keys, 0), colBytes(keys, 1)) orelse return null;
+            if (c.sqlite3_column_int64(keys, 1) == 0) return null;
+            const id = canonicalHistoryKey(colBytes(keys, 0)) orelse return null;
             try jobs.append(arena, .{ .id = id, .from_kv = true });
         }
         if (jobs.items.len == 0) return try self.tablePage(arena, page);

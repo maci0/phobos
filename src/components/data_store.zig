@@ -404,24 +404,32 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
     const include_monitors = ((try webreq.optional(bool, params, "include_monitors")) orelse false);
 
     const io = c.io orelse return .{ .object = .empty };
-    var result: std.json.ObjectMap = .empty;
 
     c.temp_mutex.lockUncancelable(io);
     defer c.temp_mutex.unlock(io);
     c.addDueSamples(awakeNow(io));
     // Sorted names: StringHashMap iteration is hash order, so an unsorted
     // walk makes response bytes depend on insertion/capacity history (DST).
-    var names: std.ArrayList([]const u8) = .empty;
+    var names: std.ArrayList([]const u8) = try .initCapacity(alloc, c.sensors.count());
     defer names.deinit(alloc);
     {
         var kit = c.sensors.keyIterator();
-        while (kit.next()) |k| try names.append(alloc, k.*);
+        while (kit.next()) |k| {
+            if (!include_monitors and c.monitors.contains(k.*)) continue;
+            names.appendAssumeCapacity(k.*);
+        }
     }
     sort_strings.sort(names.items);
+    var result: std.json.ObjectMap = .empty;
+    try result.ensureTotalCapacity(alloc, names.items.len);
     for (names.items) |name| {
-        if (!include_monitors and c.monitors.contains(name)) continue;
         const s = c.sensors.getPtr(name).?;
+        var field_count: usize = 0;
+        inline for (comptime std.enums.values(TempField)) |field| {
+            if (s.series.get(field) != null) field_count += 1;
+        }
         var obj: std.json.ObjectMap = .empty;
+        try obj.ensureTotalCapacity(alloc, field_count);
         inline for (comptime std.enums.values(TempField)) |field| {
             if (s.series.get(field)) |series| {
                 var samples = try std.json.Array.initCapacity(alloc, series.samples.len);
@@ -429,10 +437,10 @@ pub fn handleTempStore(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.A
                     const value = series.samples.at(i);
                     samples.appendAssumeCapacity(if (std.math.isNan(value)) .null else .{ .float = value });
                 }
-                try obj.put(alloc, @tagName(field) ++ "s", .{ .array = samples });
+                obj.putAssumeCapacity(@tagName(field) ++ "s", .{ .array = samples });
             }
         }
-        try result.put(alloc, try alloc.dupe(u8, name), .{ .object = obj });
+        result.putAssumeCapacity(try alloc.dupe(u8, name), .{ .object = obj });
     }
     return .{ .object = result };
 }

@@ -200,6 +200,23 @@ pub const ProxyEndpoint = struct {
         if (std.mem.eql(u8, self.endpoint, "objects/query")) return self.parent.queryResult(alloc, result);
         return result;
     }
+
+    /// Raw-JSON fast path for `handle`. Falls back to the parsed path when
+    /// `hidden_objects` filtering may drop entries from `objects/list` or
+    /// non-Forge-X `objects/query`.
+    pub fn handleRaw(ctx: *anyopaque, params: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+        const self: *ProxyEndpoint = @ptrCast(@alignCast(ctx));
+        const needs_filter = self.parent.hidden_objects.len > 0 and
+            (std.mem.eql(u8, self.endpoint, "objects/list") or
+                (self.parent.print_config.profile != .forge_x and std.mem.eql(u8, self.endpoint, "objects/query")));
+        if (needs_filter) return .{ .value = try handle(ctx, params, alloc) };
+
+        const k = self.parent.klippy orelse return error.KlippyDisconnected;
+        if (!k.isConnected()) return error.KlippyDisconnected;
+        if (std.mem.eql(u8, self.endpoint, "objects/subscribe")) return error.NoSubscriptionConnection;
+
+        return k.requestRawFor(params, if (self.off_core) null else k.bus.core, self.endpoint, try klippyParams(alloc, params), alloc);
+    }
 };
 
 /// Endpoints that Klipper names in `list_endpoints` and phobos has no route for,
@@ -266,6 +283,7 @@ pub const ExtraEndpoints = struct {
             .transports = std.enums.values(registry.TransportType),
             .ctx = &entry.proxy,
             .handler = ProxyEndpoint.handle,
+            .raw_handler = ProxyEndpoint.handleRaw,
             .off_core = true,
             .identity = false,
         });
@@ -287,7 +305,7 @@ pub const ExtraEndpoints = struct {
     fn rpc(ctx: *anyopaque, method: []const u8) ?jsonrpc.Entry {
         const self: *const ExtraEndpoints = @ptrCast(@alignCast(ctx));
         for (self.entries[0..self.count.load(.acquire)]) |entry| if (std.mem.eql(u8, entry.method, method)) {
-            return .{ .ctx = &entry.proxy, .handler = ProxyEndpoint.handle, .off_core = true, .keeps_turn = true, .verb = .GET };
+            return .{ .ctx = &entry.proxy, .handler = ProxyEndpoint.handle, .raw_handler = ProxyEndpoint.handleRaw, .off_core = true, .keeps_turn = true, .verb = .GET };
         };
         return null;
     }
@@ -421,10 +439,11 @@ pub fn registerPrinter(reg: *Registry, ctx: *PrinterCtx) !void {
     // returns the 503 disconnected shape when Klippy is absent.
     inline for (proxy_specs, 0..) |spec, i| {
         ctx.proxies[i] = .{ .parent = ctx, .endpoint = spec.endpoint, .off_core = spec.off_core };
-        try reg.registerEndpoint(
+        try reg.registerEndpointRaw(
             .{ .path = spec.path, .methods = &.{ .GET, .POST }, .is_remote = true, .off_core = spec.off_core },
             @ptrCast(&ctx.proxies[i]),
             ProxyEndpoint.handle,
+            ProxyEndpoint.handleRaw,
         );
     }
 }

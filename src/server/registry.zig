@@ -21,6 +21,8 @@ pub const TransportType = @import("enums.zig").TransportType;
 /// The handler signature is the Dispatcher's erased handler: it is invoked the
 /// same way for HTTP and JSON-RPC, and the transports differ only in framing.
 pub const HandlerFn = jsonrpc.HandlerFn;
+pub const RawReply = jsonrpc.RawReply;
+pub const RawHandlerFn = jsonrpc.RawHandlerFn;
 
 /// Definition of one endpoint. `methods` is the set of HTTP verbs the path
 /// accepts; `transports` the channels it is exposed on.
@@ -63,6 +65,8 @@ pub const Route = struct {
     transports: []const TransportType,
     ctx: *anyopaque,
     handler: HandlerFn,
+    /// Optional raw-JSON fast path used by transports when present.
+    raw_handler: ?RawHandlerFn = null,
     /// Run without the Core lock (see ApiDef.off_core).
     off_core: bool = false,
     /// See `jsonrpc.takesIdentity`.
@@ -150,6 +154,27 @@ pub const Registry = struct {
         ctx: *anyopaque,
         handler: HandlerFn,
     ) !void {
+        return self.registerEndpointWithRaw(def, ctx, handler, null);
+    }
+
+    /// Like `registerEndpoint`, with an optional raw-JSON fast path handler.
+    pub fn registerEndpointRaw(
+        self: *Registry,
+        comptime def: ApiDef,
+        ctx: *anyopaque,
+        handler: HandlerFn,
+        raw_handler: RawHandlerFn,
+    ) !void {
+        return self.registerEndpointWithRaw(def, ctx, handler, raw_handler);
+    }
+
+    fn registerEndpointWithRaw(
+        self: *Registry,
+        comptime def: ApiDef,
+        ctx: *anyopaque,
+        handler: HandlerFn,
+        raw_handler: ?RawHandlerFn,
+    ) !void {
         const multi = comptime (def.methods.len > 1 or def.multi_verb);
 
         // HTTP routes: one per verb.
@@ -163,6 +188,7 @@ pub const Registry = struct {
                 .transports = def.transports,
                 .ctx = ctx,
                 .handler = handler,
+                .raw_handler = raw_handler,
                 .off_core = def.off_core,
                 .identity = comptime jsonrpc.takesIdentity(deriveNameConst(def.path, verb, multi)),
             });
@@ -176,6 +202,7 @@ pub const Registry = struct {
             const entry: jsonrpc.Entry = .{
                 .ctx = ctx,
                 .handler = handler,
+                .raw_handler = raw_handler,
                 .off_core = def.off_core,
                 .keeps_turn = def.brief or def.is_remote,
                 .auth_required = def.auth_required,
@@ -201,10 +228,12 @@ pub const Registry = struct {
     pub fn replaceHandlers(self: *Registry, ctx: *anyopaque, handler: HandlerFn) void {
         for (self.routes.items) |*route| if (route.ctx == ctx) {
             route.handler = handler;
+            route.raw_handler = null;
         };
         var entries = self.dispatcher.methods.valueIterator();
         while (entries.next()) |entry| if (entry.ctx == ctx) {
             entry.handler = handler;
+            entry.raw_handler = null;
         };
     }
 

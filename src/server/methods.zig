@@ -9,6 +9,8 @@
 
 const std = @import("std");
 const webreq = @import("../json/params.zig");
+const jv = @import("../json/value.zig");
+const jsonrpc = @import("../jsonrpc.zig");
 const build_options = @import("build_options");
 const registry = @import("registry.zig");
 const config_mod = @import("../config/confighelper.zig");
@@ -110,6 +112,10 @@ pub const ServerInfo = struct {
     /// Config file path (set by App via setConfig). Used for the `files`
     /// field in server.config response.
     config_file_path: ?[]const u8 = null,
+    /// Pre-serialized `server.config` JSON payload and HTTP `{"result":...}`
+    /// wrapper, owned by `arena` and populated once at startup.
+    cached_config_json: ?[]const u8 = null,
+    cached_config_http: ?[]const u8 = null,
     /// Live connection registry (set by App.httpServer). When non-null,
     /// `serverInfoHandler` queries the live websocket count.
     conns: ?*Connections = null,
@@ -136,6 +142,23 @@ pub const ServerInfo = struct {
 
     pub fn ctx(self: *ServerInfo) *anyopaque {
         return @ptrCast(self);
+    }
+
+    /// Pre-serialize `server.config` once into `self.arena` using a temporary
+    /// scratch arena for the intermediate JSON tree.
+    pub fn cacheConfig(self: *ServerInfo, scratch_gpa: std.mem.Allocator) !void {
+        const arena = self.arena orelse return;
+        var scratch = std.heap.ArenaAllocator.init(scratch_gpa);
+        defer scratch.deinit();
+        const val = try buildServerConfig(scratch.allocator(), self.cfg, self.config_file_path);
+        const raw = try std.json.Stringify.valueAlloc(arena, jv.StringifyValue{ .value = val }, .{});
+        const prefix = "{\"result\":";
+        const http = try arena.alloc(u8, prefix.len + raw.len + 1);
+        @memcpy(http[0..prefix.len], prefix);
+        @memcpy(http[prefix.len..][0..raw.len], raw);
+        http[prefix.len + raw.len] = '}';
+        self.cached_config_json = raw;
+        self.cached_config_http = http;
     }
 
     /// Report the optional components of the configured sections, before the
@@ -700,6 +723,12 @@ pub fn serverConfigHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Al
     return buildServerConfig(alloc, info.cfg, info.config_file_path);
 }
 
+pub fn serverConfigRawHandler(ctx: *anyopaque, _: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+    const info: *const ServerInfo = @ptrCast(@alignCast(ctx));
+    if (info.cached_config_json) |raw| return .{ .raw_json = raw };
+    return .{ .value = try buildServerConfig(alloc, info.cfg, info.config_file_path) };
+}
+
 /// Register the core endpoints into a `Registry`.
 pub fn registerCore(reg: *registry.Registry, info: *ServerInfo) !void {
     try reg.registerEndpoint(
@@ -707,17 +736,17 @@ pub fn registerCore(reg: *registry.Registry, info: *ServerInfo) !void {
         info.ctx(),
         serverInfoHandler,
     );
-    try reg.registerEndpoint(
+    try reg.registerEndpointRaw(
         .{ .path = "/server/config", .methods = &.{.GET}, .wrap_result = true, .off_core = true, .brief = true },
         info.ctx(),
         serverConfigHandler,
+        serverConfigRawHandler,
     );
 }
 
 // --- tests ---------------------------------------------------------------
 
 const error_text = @import("../util/error_text.zig");
-const jsonrpc = @import("../jsonrpc.zig");
 
 test "buildServerInfo: disconnected shape and keys" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

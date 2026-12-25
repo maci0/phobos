@@ -54,9 +54,109 @@ pub const Waiter = struct {
     sem: std.Io.Semaphore = .{},
     /// gpa-owned decoded frame, set by the reader before posting.
     response: ?std.json.Parsed(std.json.Value) = null,
+    /// gpa-owned raw JSON frame bytes, transferred from `readerLoop` when
+    /// `want_raw` is set and the frame is a non-error reply.
+    raw: ?[]u8 = null,
+    /// Caller prefers raw JSON bytes over a cloned `std.json.Value` tree.
+    want_raw: bool = false,
     /// Set when the connection drops while waiting.
     failed: bool = false,
 };
+
+pub const RawResult = union(enum) {
+    value: []const u8,
+    falsy,
+    err,
+    none,
+};
+
+fn isJsonWhitespace(b: u8) bool {
+    return b == ' ' or b == '\t' or b == '\r' or b == '\n';
+}
+
+/// True when a validated raw JSON value slice is falsy under Python truthiness.
+fn isRawFalsy(slice: []const u8) bool {
+    if (slice.len == 0) return true;
+    if (std.mem.eql(u8, slice, "null") or std.mem.eql(u8, slice, "false") or std.mem.eql(u8, slice, "\"\"")) return true;
+    if (slice.len >= 2 and ((slice[0] == '[' and slice[slice.len - 1] == ']') or (slice[0] == '{' and slice[slice.len - 1] == '}'))) {
+        for (slice[1 .. slice.len - 1]) |b| {
+            if (!isJsonWhitespace(b)) return false;
+        }
+        return true;
+    }
+    var i: usize = 0;
+    if (slice[i] == '-') {
+        i += 1;
+        if (i >= slice.len) return false;
+    }
+    if (slice[i] != '0') return false;
+    i += 1;
+    if (i == slice.len) return true;
+    if (slice[i] == '.') {
+        i += 1;
+        if (i >= slice.len) return false;
+        while (i < slice.len and slice[i] == '0') i += 1;
+        if (i == slice.len) return true;
+    }
+    if (slice[i] == 'e' or slice[i] == 'E') {
+        i += 1;
+        if (i < slice.len and (slice[i] == '+' or slice[i] == '-')) i += 1;
+        if (i >= slice.len) return false;
+        while (i < slice.len) : (i += 1) {
+            if (slice[i] < '0' or slice[i] > '9') return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Extract the raw byte slice of the top-level `"result"` field from a
+/// validated JSON-RPC response frame without allocating on the heap.
+/// Returns `.err` if an `"error"` key exists or `"result"` is absent,
+/// `.falsy` for Python-falsy results, or `.none` on any scanner fallback case.
+pub fn extractRawResult(payload: []const u8) RawResult {
+    var stack_buf: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    var scanner = std.json.Scanner.initCompleteInput(fba.allocator(), payload);
+    defer scanner.deinit();
+
+    const first = scanner.next() catch return .none;
+    if (first != .object_begin) return .none;
+
+    var saw_result = false;
+    var result_slice: []const u8 = "";
+
+    while (true) {
+        const key_tok = scanner.next() catch return .none;
+        switch (key_tok) {
+            .object_end => break,
+            .string => |key| {
+                if (std.mem.eql(u8, key, "error")) return .err;
+                const is_result = std.mem.eql(u8, key, "result");
+                const raw_start = scanner.cursor;
+                scanner.skipValue() catch return .none;
+                const raw_end = scanner.cursor;
+                if (is_result) {
+                    var s = raw_start;
+                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
+                    if (s >= raw_end or payload[s] != ':') return .none;
+                    s += 1;
+                    while (s < raw_end and isJsonWhitespace(payload[s])) s += 1;
+                    var e = raw_end;
+                    while (e > s and isJsonWhitespace(payload[e - 1])) e -= 1;
+                    if (e <= s) return .none;
+                    result_slice = payload[s..e];
+                    saw_result = true;
+                }
+            },
+            else => return .none,
+        }
+    }
+
+    if (!saw_result) return .err;
+    if (isRawFalsy(result_slice)) return .falsy;
+    return .{ .value = result_slice };
+}
 
 /// Moonraker's message for a Klippy error result (`_process_command`): the
 /// string `error`, or `error.message`, else "Malformed Klippy Response".
@@ -940,6 +1040,18 @@ pub const KlippyCtx = struct {
     /// `call_remote_method`) run under Core; Moonraker sends no reply to them.
     /// Responses go to the waiter registered under their string id.
     pub fn dispatchFrame(self: *KlippyCtx, io: std.Io, payload: []const u8) !void {
+        var owned = false;
+        return self.dispatchFrameInner(io, payload, null, &owned);
+    }
+
+    /// Like `dispatchFrame`, but allows transferring ownership of `payload`
+    /// (allocated with `self.gpa`) to a waiter with `want_raw = true`. When
+    /// transferred, `owned.*` is set to true and the caller must not free it.
+    pub fn dispatchFrameOwned(self: *KlippyCtx, io: std.Io, payload: []u8, owned: *bool) !void {
+        return self.dispatchFrameInner(io, payload, payload, owned);
+    }
+
+    fn dispatchFrameInner(self: *KlippyCtx, io: std.Io, payload: []const u8, raw_payload: ?[]u8, owned: *bool) !void {
         const parsed = try json_parse.parse(self.gpa, payload);
         var retained = false;
         defer if (!retained) parsed.deinit();
@@ -958,6 +1070,19 @@ pub const KlippyCtx = struct {
             defer self.pending_mutex.unlock(io);
             const waiter = self.pending.get(id_num) orelse return;
             if (waiter.subscriber) |from| break :blk from;
+            if (raw_payload) |raw| {
+                if (waiter.want_raw and waiter.raw == null and waiter.response == null and !waiter.failed) {
+                    switch (extractRawResult(raw)) {
+                        .value, .falsy => {
+                            waiter.raw = raw;
+                            owned.* = true;
+                            waiter.sem.post(io);
+                            return;
+                        },
+                        .err, .none => {},
+                    }
+                }
+            }
             completeWaiterLocked(waiter, io, parsed, &retained);
             return;
         };
@@ -1045,10 +1170,11 @@ pub const KlippyCtx = struct {
     fn readerLoop(self: *KlippyCtx, io: std.Io) !void {
         while (!self.stopping.isSet()) {
             const payload = try self.readFrame();
-            defer self.gpa.free(payload);
+            var owned = false;
+            defer if (!owned) self.gpa.free(payload);
             // Malformed frames are skipped (Moonraker parity), but log so a
             // permanently-broken peer is not indistinguishable from silence.
-            self.dispatchFrame(io, payload) catch |err|
+            self.dispatchFrameOwned(io, payload, &owned) catch |err|
                 std.log.warn("klippy dispatch skipped malformed frame: {s}", .{@errorName(err)});
         }
     }
@@ -1199,15 +1325,42 @@ pub const KlippyCtx = struct {
         options: CallOptions,
         alloc: std.mem.Allocator,
     ) !std.json.Value {
+        return switch (try self.callInner(method, params_json, options, false, alloc)) {
+            .value => |v| v,
+            .raw_json => unreachable,
+        };
+    }
+
+    fn callRaw(
+        self: *KlippyCtx,
+        method: []const u8,
+        params_json: []const u8,
+        options: CallOptions,
+        alloc: std.mem.Allocator,
+    ) !jsonrpc.RawReply {
+        return self.callInner(method, params_json, options, true, alloc);
+    }
+
+    fn callInner(
+        self: *KlippyCtx,
+        method: []const u8,
+        params_json: []const u8,
+        options: CallOptions,
+        want_raw: bool,
+        alloc: std.mem.Allocator,
+    ) !jsonrpc.RawReply {
         const io = self.io orelse return error.KlippyDisconnected;
         const deadline = options.timeout.toDeadline(io);
-        const id = self.nextId(io);
         const started_ns = clock.monotonicNanos(io);
         const is_stop = std.mem.eql(u8, method, emergency_stop);
-        var waiter: Waiter = .{ .subscriber = options.subscriber };
+        const use_raw = want_raw and options.subscriber == null;
+        var waiter: Waiter = .{ .subscriber = options.subscriber, .want_raw = use_raw };
+        var id: u64 = 0;
         const registered = registered: {
             self.pending_mutex.lockUncancelable(io);
             defer self.pending_mutex.unlock(io);
+            self.next_id += 1;
+            id = self.next_id;
             if (!self.connected.load(.acquire)) {
                 // The socket may be open already, while Klippy starts.
                 if (is_stop) break :registered false;
@@ -1223,9 +1376,12 @@ pub const KlippyCtx = struct {
             break :registered true;
         };
         defer {
-            self.pending_mutex.lockUncancelable(io);
-            _ = self.pending.remove(id);
-            self.pending_mutex.unlock(io);
+            if (registered) {
+                self.pending_mutex.lockUncancelable(io);
+                _ = self.pending.remove(id);
+                self.pending_mutex.unlock(io);
+            }
+            if (waiter.raw) |raw| self.gpa.free(raw);
             if (waiter.response) |response| response.deinit();
             noteKlippyLatency(io, method, id, started_ns);
         }
@@ -1254,7 +1410,9 @@ pub const KlippyCtx = struct {
                 if (options.sent) |flag| flag.* = true;
             }
             turn.pass();
-            if (!registered or !turn.awaitsReply()) return .{ .string = "ok" };
+            if (!registered or !turn.awaitsReply()) {
+                return if (use_raw) .{ .raw_json = "\"ok\"" } else .{ .value = .{ .string = "ok" } };
+            }
             waiter.sem.waitTimeout(io, deadline) catch |err| switch (err) {
                 error.Timeout => {
                     std.log.warn("klippy request '{s}' timed out (id {d})", .{ method, id });
@@ -1266,6 +1424,13 @@ pub const KlippyCtx = struct {
                     return error.Canceled;
                 },
             };
+            if (waiter.raw) |raw| {
+                return switch (extractRawResult(raw)) {
+                    .falsy => .{ .raw_json = "\"ok\"" },
+                    .value => |slice| .{ .raw_json = try alloc.dupe(u8, slice) },
+                    .err, .none => error.KlippyRequestFailed,
+                };
+            }
             if (waiter.response) |response| {
                 const result = response.value.object.get("result");
                 if (result == null or response.value.object.contains("error")) {
@@ -1275,7 +1440,7 @@ pub const KlippyCtx = struct {
                 if (options.subscriber) |from| if (result.? == .object) if (result.?.object.getPtr("status")) |status| {
                     status.* = try connections.filterStatus(response.arena.allocator(), from.objects, status.*, true);
                 };
-                return if (isFalsy(result.?)) .{ .string = "ok" } else cloneValue(alloc, result.?);
+                return .{ .value = if (isFalsy(result.?)) .{ .string = "ok" } else try cloneValue(alloc, result.?) };
             }
             return if (waiter.failed) error.KlippyConnectionLost else error.OutOfMemory;
         }
@@ -1402,6 +1567,23 @@ pub const KlippyCtx = struct {
         const params_json = try serializeParams(alloc, params);
         defer if (params_json.len > 0) alloc.free(params_json);
         return self.call(method, params_json, .{ .release = held, .client = client, .timeout = timeout, .sent = sent }, alloc);
+    }
+
+    /// Like `requestFor`, but returns raw validated JSON bytes when available
+    /// to avoid cloning and re-stringifying Klippy replies.
+    pub fn requestRawFor(self: *KlippyCtx, client: std.json.Value, held: ?*server_core.Core, method: []const u8, params: std.json.Value, alloc: std.mem.Allocator) anyerror!jsonrpc.RawReply {
+        if (std.mem.eql(u8, method, "gcode/script")) {
+            if (held != null) {
+                try self.recordGcodeCommand(params);
+            } else if (self.io) |io| {
+                try self.bus.core.lockCancelable(io);
+                defer self.bus.core.unlock(io);
+                try self.recordGcodeCommand(params);
+            }
+        }
+        const params_json = try serializeParams(alloc, params);
+        defer if (params_json.len > 0) alloc.free(params_json);
+        return self.callRaw(method, params_json, .{ .release = held, .client = client }, alloc);
     }
 
     /// Agent registration runs under Core and drops it for the Klippy RPC.
@@ -3602,6 +3784,77 @@ test "fuzz cloneValue: preserves valid parsed JSON trees" {
             const actual = try std.json.Stringify.valueAlloc(alloc, cloned, .{});
             defer alloc.free(actual);
             try std.testing.expectEqualStrings(expected, actual);
+        }
+    }.run, .{});
+}
+
+test "extractRawResult extracts values, classifies falsy, and detects errors" {
+    switch (extractRawResult("{\"id\":\"1\",\"result\":{\"state\":\"ready\",\"n\":2}}")) {
+        .value => |slice| try std.testing.expectEqualStrings("{\"state\":\"ready\",\"n\":2}", slice),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (extractRawResult("{\"result\" : [1, 2, 3] , \"id\":\"2\"}")) {
+        .value => |slice| try std.testing.expectEqualStrings("[1, 2, 3]", slice),
+        else => return error.TestUnexpectedResult,
+    }
+    for ([_][]const u8{
+        "{\"id\":\"1\",\"result\":null}",
+        "{\"id\":\"1\",\"result\":false}",
+        "{\"id\":\"1\",\"result\":\"\"}",
+        "{\"id\":\"1\",\"result\":[]}",
+        "{\"id\":\"1\",\"result\":{}}",
+        "{\"id\":\"1\",\"result\":0}",
+        "{\"id\":\"1\",\"result\":-0.0}",
+        "{\"id\":\"1\",\"result\":0e0}",
+        "{\"id\":\"1\",\"result\":{ }}",
+    }) |frame| {
+        try std.testing.expectEqual(RawResult.falsy, extractRawResult(frame));
+    }
+    for ([_][]const u8{
+        "{\"id\":\"1\",\"error\":{\"message\":\"boom\"}}",
+        "{\"id\":\"1\",\"result\":{\"ok\":1},\"error\":\"after\"}",
+        "{\"id\":\"1\"}",
+    }) |frame| {
+        try std.testing.expectEqual(RawResult.err, extractRawResult(frame));
+    }
+    switch (extractRawResult("{\"id\":\"1\",\"result\":1e-5}")) {
+        .value => |slice| try std.testing.expectEqualStrings("1e-5", slice),
+        else => return error.TestUnexpectedResult,
+    }
+    // Escaped top-level key safely falls back to `.none`.
+    try std.testing.expectEqual(RawResult.none, extractRawResult("{\"\\u0072esult\":1}"));
+}
+
+test "fuzz extractRawResult agrees with parsed JSON result/error classification" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            const alloc = std.testing.allocator;
+            var buf: [96]u8 = undefined;
+            const len = smith.sliceWithHash(&buf, 0);
+            const slice = buf[0..len];
+            const parsed = json_parse.parse(alloc, slice) catch {
+                _ = extractRawResult(slice);
+                return;
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object or jv.exceedsDepth(parsed.value, jv.max_value_depth)) return;
+            const got = extractRawResult(slice);
+            const res = parsed.value.object.get("result");
+            const has_err = parsed.value.object.contains("error");
+            switch (got) {
+                .none => {},
+                .err => try std.testing.expect(res == null or has_err),
+                .falsy => {
+                    try std.testing.expect(res != null and !has_err);
+                    try std.testing.expect(isFalsy(res.?));
+                },
+                .value => |raw_val| {
+                    try std.testing.expect(res != null and !has_err);
+                    try std.testing.expect(!isFalsy(res.?));
+                    const reparsed = try json_parse.parse(alloc, raw_val);
+                    defer reparsed.deinit();
+                },
+            }
         }
     }.run, .{});
 }
