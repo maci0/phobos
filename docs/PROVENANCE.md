@@ -3758,3 +3758,83 @@ a peak of 11.6 MB of memory while all 278 objects were queried. The test files w
 and v0.13.2 stays installed.
 
 CI run 51734304809 of the last code commit passed all tests, checks, builds and smoke tests.
+
+
+## 2026-12-25: new design, website and text pass
+
+Requested by the user: a better design for the brand, the website and everything visible, a
+GitHub Pages site, and the humanizer and unslop rules applied to all text. The maintainer decided
+on the scope; the design was made for this change.
+
+Changed:
+
+- Mark, colors and type: [BRAND.md](BRAND.md). `tools/site/mark.py` draws the files in
+  `assets/brand/`, the banner, the icons and the link preview, and `--check` compares them with the
+  drawing. `assets/logo.svg` is gone.
+- Website in `site/`, built by `tools/site/build.py` without dependencies and published by
+  `.github/workflows/pages.yml`: [SITE.md](SITE.md). It loads nothing from other hosts.
+- The hero and the banner are to scale: the moon has 12.02 % of the area of the disc, as phobos
+  v0.2.3 (4,512 KiB) against Moonraker (37,536 KiB) in [MEMORY.md](MEMORY.md).
+- The shape of the moon comes from the USGS release of the Mars Express HRSC elevation model and
+  image mosaic (public domain), reduced by `tools/site/moon.py`. Two faulty columns at longitude
+  180 are replaced there. The fonts are Geologica and Martian Mono under OFL 1.1. [NOTICE](../NOTICE)
+  names both sources.
+- The charts in `docs/perf/optimization-20261023/` are redrawn. All 92 bars have their old values,
+  and `plot-inputs.json` is unchanged.
+- **Changed meaning**: `docs/api/coverage_heatmap.png` counts the statuses of the per-call table.
+  The old picture showed depth scores assigned by hand.
+- Correction: the README called Phobos the smaller moon of Mars. It is the larger one.
+- The README's download commands are chained with `&&`. `set -eu` closed the terminal of a reader who
+  pasted them when a checksum failed.
+- Text of the guides, the reference, the release notes, the tools and the comments in `src/` was
+  rewritten in plain words. This ledger keeps its old entries as they were. Afterwards every
+  rewritten document was compared with its old version and with the code. That found 30 wrong
+  statements, among them some that the old text had too, and they are corrected. In code, only
+  messages changed.
+- The API table counts 139 calls that differ from Moonraker, up from 94. The code did not change:
+  the notes of 45 calls already named a difference. "Klipper remote method (clients cannot call
+  it)" replaces a label that said clients could.
+- Comments in 39 files of `src/` were left as they were, apart from 25 dashes, because other
+  uncommitted work touches these files.
+- Correction: the second benchmark PC is a Ryzen 9 9950X. Two method records said 5950X.
+- `docs/BACKUP_RESTORE.md` and the website say that releases up to v0.13.2 do not take over the
+  user accounts and the API key of Moonraker.
+
+Measured for the website, on a PC and not on a printer:
+
+- `GET /server/info` of the published v0.13.2 and of Moonraker `73e8d79` with one configuration:
+  the same 11 fields and the same 23 components in another order. The version differs.
+- Idle memory, median of three starts: v0.13.2 6,284 KiB, v0.2.3 4,832 KiB, Moonraker 56,744 KiB
+  ([trials](perf/idle-20261225.json)).
+
+## 2026-12-25: a page at `/`
+
+Part of the same request. Moonraker shows a welcome page at `/` (`WelcomeHandler`). phobos answered
+404 there, so somebody who opened the printer's address with the port saw a JSON error.
+
+phobos now serves one HTML document (`src/transport/welcome.zig`, `welcome.html`) without a script, a
+font or a request to anything else. It says in one sentence whether Klipper is ready, and otherwise
+what to do. Below are failed components, warnings, addresses, versions and up to five announcements.
+For the page, the connection to Klippy keeps the last `state_message`, up to 1,024 bytes.
+
+Differences from Moonraker:
+
+- A visitor without access sees its own address, the requested host, whether other websites may send
+  requests, and the `trusted_clients` lines to add, or the advice to sign in where a login is
+  required. The page says to list 127.0.0.1 too when the section is new, because a list replaces
+  the trust in loopback. Moonraker also shows the version, the state of Klipper, warnings, announcements and the
+  names of its Linux user and service. The API of both servers refuses these to the same visitor.
+- There is no form for the sudo password.
+- Other methods get 405 with `Allow` as JSON, and OPTIONS gets 204.
+- phobos ignores `route_prefix`, for the page as for the API. Nothing said so before; the
+  [API surface](api/API_SURFACE.md) now does.
+
+The page has 6.2 to 6.8 KB. Eight states were looked at in Chromium at 390x844 and 1280x800, with a
+scripted Klippy. The Cortex-A7 release build grows by 30,720 bytes to 7,401,848. Not checked: a real
+printer, a screen reader and other browsers.
+
+Checked for both entries: 244 Python tests, the linters and Biome passed on this tree. `scripts/check.sh`
+and the ReleaseSafe tests (2,648 passed, 1 skipped) passed on a virtual machine before the page at `/`
+was added. The Debug tests with the page had 2,662 passed, 1 skipped and 1 failed: changing a password
+took 5.6 s on that slow machine, longer than the test waits. The user asked to push without waiting
+for CI, so run 51751411755 was still going at the time of the push.
